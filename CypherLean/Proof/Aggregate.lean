@@ -17,7 +17,7 @@ mutual
 theorem noAgg_grp (db : Tables α) (T : Stack α) (grp : List (Level α)) :
     ∀ e : Sql.Expr, e.noAgg = true → evalExpr db T grp e = evalExpr db T [] e
   | .col .., _ | .lit _, _ | .exists _, _ | .sub _, _ => rfl
-  | .cmp _ a b, h | .arith _ a b, h | .and a b, h | .or a b, h => by
+  | .cmp _ a b, h | .arith _ a b, h | .and a b, h | .or a b, h | .strPred _ a b, h => by
     simp only [Sql.Expr.noAgg, Bool.and_eq_true] at h
     simp only [evalExpr, noAgg_grp db T grp a h.1, noAgg_grp db T grp b h.2]
   | .not a, h | .isNull a, h | .isNotNull a, h | .size a, h | .abs a, h => by
@@ -27,7 +27,7 @@ theorem noAgg_grp (db : Tables α) (T : Stack α) (grp : List (Level α)) :
     simp only [Sql.Expr.noAgg, Bool.and_eq_true] at h
     simp only [evalExpr, noAggArms_grp db T grp arms h.1, noAgg_grp db T grp d h.2]
   | .countStar, h | .agg .., h => by simp [Sql.Expr.noAgg] at h
-  | .array xs, h => by simp only [evalExpr, noAggValues_grp db T grp xs h]
+  | .array xs, h | .fn _ xs, h => by simp only [evalExpr, noAggValues_grp db T grp xs h]
 
 theorem noAggValues_grp (db : Tables α) (T : Stack α) (grp : List (Level α)) :
     ∀ xs, noAggValues xs = true → evalValues db T grp xs = evalValues db T [] xs

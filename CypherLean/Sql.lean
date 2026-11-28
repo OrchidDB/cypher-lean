@@ -36,6 +36,8 @@ inductive Expr where
   | caseWhen (arms : List (Expr × Expr)) (otherwise : Expr)
   | size (a : Expr)
   | abs (a : Expr)
+  | strPred (op : StringOp) (a b : Expr)
+  | fn (name : String) (args : List Expr)
   | countStar
   | agg (fn : AggFn) (arg : Expr)
   | exists (q : Select)
@@ -115,6 +117,10 @@ def evalExpr (db : Tables α) (S : Stack α) (grp : List (Level α)) : Expr → 
   | .caseWhen arms d => caseCell (evalArms db S grp arms) (evalExpr db S grp d)
   | .size a => sizeCell (evalExpr db S grp a)
   | .abs a => (evalExpr db S grp a).bind Scalar.abs
+  | .strPred op a b => strPredCell (match op with
+      | .startsWith => "startsWith" | .endsWith => "endsWith" | .contains => "contains")
+      (evalExpr db S grp a) (evalExpr db S grp b)
+  | .fn name xs => Scalar.evalFn name (evalValues db S grp xs)
   | .countStar => some (Scalar.ofNat grp.length)
   | .agg fn a => aggCells fn (grp.map fun lv => evalExpr db (S.dropLast ++ [lv]) [] a)
   | .exists q => some (Scalar.ofBool !(evalSelect db S q).isEmpty)
@@ -203,10 +209,10 @@ mutual
 def Expr.scoped (k w d : Nat) : Expr → Bool
   | .col l p _ => l != k || p < w
   | .lit _ | .countStar => true
-  | .cmp _ a b | .arith _ a b | .and a b | .or a b => a.scoped k w d && b.scoped k w d
+  | .cmp _ a b | .arith _ a b | .and a b | .or a b | .strPred _ a b => a.scoped k w d && b.scoped k w d
   | .not a | .isNull a | .isNotNull a | .size a | .abs a | .agg _ a => a.scoped k w d
   | .caseWhen arms e => armsScoped k w d arms && e.scoped k w d
-  | .array xs => exprsScoped k w d xs
+  | .array xs | .fn _ xs => exprsScoped k w d xs
   | .exists q | .sub q => q.scoped k w (d + 1)
 
 def armsScoped (k w d : Nat) : List (Expr × Expr) → Bool

@@ -76,17 +76,24 @@ theorem strict_none (db : Tables α) (k w : Nat) (T : Stack α) (hn : NullFrom k
     simp only [Sql.Expr.strict] at h; simp only [evalExpr, strict_none db k w T hn a h]; rfl
   | .size a, h => by
     simp only [Sql.Expr.strict] at h; simp only [evalExpr, strict_none db k w T hn a h]; rfl
+  | .strPred op a b, h => by
+    simp only [Sql.Expr.strict, Bool.or_eq_true] at h
+    simp only [evalExpr]
+    rcases h with h | h
+    · rw [strict_none db k w T hn a h]; rfl
+    · rw [strict_none db k w T hn b h]; cases evalExpr db T [] a <;> rfl
   | .caseWhen [(c, v)] (.lit .null), h => by
     simp only [Sql.Expr.strict] at h
     simp only [evalExpr, evalArms, caseCell, nullFalse_false db k w T hn c h, Bool.false_eq_true, if_false,
       Scalar.ofLit_null]
   | .lit _, h | .and _ _, h | .or _ _, h | .not _, h | .isNull _, h | .isNotNull _, h | .countStar, h
-  | .agg _ _, h | .exists _, h | .sub _, h => by simp [Sql.Expr.strict] at h
+  | .agg _ _, h | .exists _, h | .sub _, h | .fn _ _, h => by simp [Sql.Expr.strict] at h
   | .caseWhen [] _, h | .caseWhen (_ :: _ :: _) _, h => by simp [Sql.Expr.strict] at h
   | .caseWhen [_] (.col ..), h | .caseWhen [_] (.cmp ..), h | .caseWhen [_] (.arith ..), h
   | .caseWhen [_] (.and ..), h | .caseWhen [_] (.or ..), h | .caseWhen [_] (.not ..), h
   | .caseWhen [_] (.isNull ..), h | .caseWhen [_] (.isNotNull ..), h | .caseWhen [_] (.caseWhen ..), h
-  | .caseWhen [_] (.size ..), h | .caseWhen [_] (.abs ..), h | .caseWhen [_] .countStar, h
+  | .caseWhen [_] (.size ..), h | .caseWhen [_] (.abs ..), h | .caseWhen [_] (.strPred ..), h
+  | .caseWhen [_] (.fn ..), h | .caseWhen [_] .countStar, h
   | .caseWhen [_] (.agg ..), h | .caseWhen [_] (.exists ..), h | .caseWhen [_] (.sub ..), h => by
     simp [Sql.Expr.strict] at h
   | .caseWhen [_] (.lit (.bool _)), h | .caseWhen [_] (.lit (.int _)), h | .caseWhen [_] (.lit (.float _)), h
@@ -109,8 +116,14 @@ theorem nullFalse_false (db : Tables α) (k w : Nat) (T : Stack α) (hn : NullFr
     rcases h with h | h
     · rw [strict_none db k w T hn a h]; rfl
     · rw [strict_none db k w T hn b h]; cases evalExpr db T [] a <;> rfl
+  | .strPred op a b, h => by
+    simp only [Sql.Expr.nullFalse, Bool.or_eq_true] at h
+    simp only [evalExpr]
+    rcases h with h | h
+    · rw [strict_none db k w T hn a h]; rfl
+    · rw [strict_none db k w T hn b h]; cases evalExpr db T [] a <;> rfl
   | .col .., h | .lit _, h | .arith .., h | .or .., h | .not _, h | .isNull _, h | .caseWhen .., h
-  | .size _, h | .abs _, h | .countStar, h | .agg .., h | .exists _, h | .sub _, h => by
+  | .size _, h | .abs _, h | .fn _ _, h | .countStar, h | .agg .., h | .exists _, h | .sub _, h => by
     simp [Sql.Expr.nullFalse] at h
 end
 

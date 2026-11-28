@@ -72,6 +72,10 @@ inductive BinaryOp where
   | eq | neq | lt | lte | gt | gte | add | sub | mul | div | and | or
   deriving ToJson, FromJson, Repr, DecidableEq
 
+inductive StringOp where
+  | startsWith | endsWith | contains
+  deriving ToJson, FromJson, Repr, DecidableEq
+
 /-- `IrExpr`, restricted to the variants that occur in the supported slice
 plus `call`, through which the Cypher planner emits comparisons such as
 `cypher_eq`. -/
@@ -80,6 +84,7 @@ inductive Expr where
   | binding (name : String)
   | property (binding : String) (name : String) (policy : PropertyMissing)
   | binary (op : BinaryOp) (lhs rhs : Expr)
+  | stringPredicate (op : StringOp) (target pattern : Expr)
   | not (inner : Expr)
   | isNull (inner : Expr)
   | isNotNull (inner : Expr)

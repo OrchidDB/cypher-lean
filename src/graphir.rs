@@ -6,7 +6,7 @@
 //! declare. Whether a mirrored value is inside the supported fragment is
 //! decided by the Lean lowerer.
 
-use orchiddb::ir::expr::{AggCall, AggKind, BinaryOp, IrExpr, Lit};
+use orchiddb::ir::expr::{AggCall, AggKind, BinaryOp, IrExpr, Lit, StringOp};
 use orchiddb::ir::plan::{
     ApplyKind, Direction, DistinctBulk, DistinctMode, GraphPlan, LabelExpr, Length, Node,
     NullsOrder, PathMaterialization, PathUpdate, ProjectErrorPolicy, ProjectMode, QuantifierKind,
@@ -384,6 +384,18 @@ fn expr(e: &IrExpr) -> Result<Value> {
         IrExpr::Binary { op, lhs, rhs } => ctor(
             "binary",
             json!({ "op": binary_op(*op), "lhs": expr(lhs)?, "rhs": expr(rhs)? }),
+        ),
+        IrExpr::StringPredicate { op, target, pattern } => ctor(
+            "stringPredicate",
+            json!({
+                "op": match op {
+                    StringOp::StartsWith => "startsWith",
+                    StringOp::EndsWith => "endsWith",
+                    StringOp::Contains => "contains",
+                },
+                "target": expr(target)?,
+                "pattern": expr(pattern)?,
+            }),
         ),
         IrExpr::Not(inner) => ctor("not", json!({ "inner": expr(inner)? })),
         IrExpr::IsNull(inner) => ctor("isNull", json!({ "inner": expr(inner)? })),

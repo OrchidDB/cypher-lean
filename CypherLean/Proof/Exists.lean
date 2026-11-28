@@ -23,7 +23,7 @@ theorem levelsBelow_push (db : Tables α) (T ext : Stack α) :
     simp only [Sql.Expr.levelsBelow, decide_eq_true_eq] at h
     simp only [evalExpr, lookupCol_push T ext l p c h]
   | .lit _, _ => rfl
-  | .cmp _ a b, h | .arith _ a b, h | .and a b, h | .or a b, h => by
+  | .cmp _ a b, h | .arith _ a b, h | .and a b, h | .or a b, h | .strPred _ a b, h => by
     simp only [Sql.Expr.levelsBelow, Bool.and_eq_true] at h
     simp only [evalExpr, levelsBelow_push db T ext a h.1, levelsBelow_push db T ext b h.2]
   | .not a, h | .isNull a, h | .isNotNull a, h | .size a, h | .abs a, h => by
@@ -34,7 +34,7 @@ theorem levelsBelow_push (db : Tables α) (T ext : Stack α) :
     simp only [evalExpr, levelsBelowArms_push db T ext arms h.1, levelsBelow_push db T ext d h.2]
   | .countStar, h | .agg _ _, h | .exists _, h | .sub _, h => by simp [Sql.Expr.levelsBelow] at h
 
-  | .array xs, h => by simp only [evalExpr, belowValues_push db T ext xs h]
+  | .array xs, h | .fn _ xs, h => by simp only [evalExpr, belowValues_push db T ext xs h]
 
 theorem belowValues_push (db : Tables α) (T ext : Stack α) :
     ∀ xs, belowValues T.length xs = true → evalValues db (T ++ ext) [] xs = evalValues db T [] xs

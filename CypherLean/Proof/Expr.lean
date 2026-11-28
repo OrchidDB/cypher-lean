@@ -169,39 +169,62 @@ theorem lowerExpr_ok (m : Mapping) (db : Tables α) (hv : ValidDb m db) :
     obtain ⟨fs, hfs, hrel⟩ := lowerAll_ok m db hv ctx args xs hxs
     have hlen := hrel.length
     simp only [denote, hfs, Option.bind_eq_bind, Option.some_bind, hlen]
-    match hrel with
-    | .nil =>
-      cases hk : callKind name 0 with
-      | none => simp [hk] at h
-      | some kind => cases kind <;> simp [hk] at h
-    | .cons ha .nil =>
-      cases hk : callKind name 1 with
-      | none => simp [hk] at h
-      | some kind =>
-        cases kind with
-        | cmp op => simp [hk] at h
-        | orderKey =>
-          simp [hk, pure_ok] at h; subst h
-          exact ⟨_, by simp only [List.length_cons, List.length_nil, Nat.zero_add, Nat.reduceAdd, hk]; rfl, ha⟩
-        | size =>
-          simp [hk, pure_ok] at h; subst h
-          refine ⟨_, by simp only [List.length_cons, List.length_nil, Nat.zero_add, Nat.reduceAdd, hk]; rfl, fun g T hag => ?_⟩
-          simp only [evalExpr, ha g T hag, cellOf_ofCell]
-    | .cons ha (.cons hb .nil) =>
-      cases hk : callKind name 2 with
-      | none => simp [hk] at h
-      | some kind =>
-        cases kind with
-        | cmp op =>
-          simp [hk, pure_ok] at h; subst h
-          refine ⟨_, by simp only [List.length_cons, List.length_nil, Nat.zero_add, Nat.reduceAdd, hk]; rfl, fun g T hag => ?_⟩
+    cases hk : callKind name xs.length with
+    | none => simp [hk] at h
+    | some kind =>
+      cases kind with
+      | fn fnName =>
+        simp [hk, pure_ok] at h; subst h
+        refine ⟨_, rfl, fun g T hag => ?_⟩
+        have he := Forall2.map_eq (f := fun f => cellOf (f g)) (g := evalExpr db T [])
+          (fun f e h => by change cellOf (f g) = _; rw [h g T hag, cellOf_ofCell]) hrel
+        simp [evalExpr, evalValues_map, he]
+      | cmp op =>
+        rw [hk] at h
+        match hrel with
+        | .cons ha (.cons hb .nil) =>
+          simp only [pure_ok, Except.ok.injEq] at h; subst h
+          refine ⟨_, rfl, fun g T hag => ?_⟩
           simp only [evalExpr, ha g T hag, hb g T hag, cmpG_ofCell]
-        | orderKey => simp [hk] at h
-        | size => simp [hk] at h
-    | .cons (xs := _ :: _ :: rest) _ (.cons _ (.cons _ _)) =>
-      cases hk : callKind name (rest.length + 1 + 1 + 1) with
-      | none => simp [hk] at h
-      | some kind => cases kind <;> simp [hk] at h
+        | .nil | .cons _ .nil | .cons _ (.cons _ (.cons _ _)) => cases h
+      | orderKey =>
+        rw [hk] at h
+        match hrel with
+        | .cons ha .nil =>
+          simp only [pure_ok, Except.ok.injEq] at h; subst h
+          exact ⟨_, rfl, ha⟩
+        | .nil | .cons _ (.cons _ _) => cases h
+      | size =>
+        rw [hk] at h
+        match hrel with
+        | .cons ha .nil =>
+          simp only [pure_ok, Except.ok.injEq] at h; subst h
+          refine ⟨_, rfl, fun g T hag => ?_⟩
+          simp only [evalExpr, ha g T hag, cellOf_ofCell]
+        | .nil | .cons _ (.cons _ _) => cases h
+      | abs =>
+        rw [hk] at h
+        match hrel with
+        | .cons ha .nil =>
+          simp only [pure_ok, Except.ok.injEq] at h; subst h
+          refine ⟨_, rfl, fun g T hag => ?_⟩
+          simp only [evalExpr, ha g T hag, cellOf_ofCell]
+        | .nil | .cons _ (.cons _ _) => cases h
+      | mod =>
+        rw [hk] at h
+        match hrel with
+        | .cons ha (.cons hb .nil) =>
+          simp only [pure_ok, Except.ok.injEq] at h; subst h
+          refine ⟨_, rfl, fun g T hag => ?_⟩
+          simp only [evalExpr, ha g T hag, hb g T hag, cellOf_ofCell]
+        | .nil | .cons _ .nil | .cons _ (.cons _ (.cons _ _)) => cases h
+  | ctx, .stringPredicate op a b, y, h => by
+    simp only [lowerExpr, bind_ok, pure_ok] at h
+    obtain ⟨x1, h1, x2, h2, rfl⟩ := h
+    obtain ⟨f1, hf1, e1⟩ := lowerExpr_ok m db hv ctx a x1 h1
+    obtain ⟨f2, hf2, e2⟩ := lowerExpr_ok m db hv ctx b x2 h2
+    refine ⟨_, by simp [denote, hf1, hf2]; rfl, fun g T hag => ?_⟩
+    simp only [evalExpr, e1 g T hag, e2 g T hag, cellOf_ofCell]; rfl
   | ctx, .binary op a b, y, h => by
     simp only [lowerExpr, bind_ok] at h
     obtain ⟨x1, h1, x2, h2, h⟩ := h

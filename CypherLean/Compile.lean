@@ -31,6 +31,8 @@ partial def Expr.json : Expr → Json
   | .array xs => Json.mkObj [("array", Json.arr (xs.map Expr.json).toArray)]
   | .size a => Json.mkObj [("size", a.json)]
   | .abs a => Json.mkObj [("abs", a.json)]
+  | .strPred op a b => Json.mkObj [("strPred", Json.mkObj [("op", toJson op), ("a", a.json), ("b", b.json)])]
+  | .fn name xs => Json.mkObj [("fn", Json.mkObj [("name", toJson name), ("args", Json.arr (xs.map Expr.json).toArray)])]
   | .countStar => "countStar"
   | .agg fn a => Json.mkObj [("agg", Json.mkObj [("fn", toJson fn), ("arg", a.json)])]
   | .exists q => Json.mkObj [("exists", q.json)]

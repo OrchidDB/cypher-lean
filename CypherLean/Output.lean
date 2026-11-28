@@ -103,7 +103,7 @@ def Expr.outputType (m : Mapping) (s : TypeStack) : Expr → Option OutputType
   | .arith op a b => do
     let t ← OutputType.commonOperand (← a.outputType m s) (← b.outputType m s)
     guard t.isNumeric
-    if op == .div then
+    if op == .div || op == .mod then
       guard ((match b with
         | .lit (.int n) => n != 0
         | .lit (.float bits) => bits % (2^63) != 0
@@ -113,6 +113,12 @@ def Expr.outputType (m : Mapping) (s : TypeStack) : Expr → Option OutputType
     let t ← a.outputType m s
     guard t.isNumeric
     return t
+  | .strPred _ a b => do
+    let ta ← a.outputType m s
+    let tb ← b.outputType m s
+    guard ((ta == .text || ta == .nullLit) && (tb == .text || tb == .nullLit))
+    return .boolean
+  | .fn name xs => fnOutputType m s name xs
   | .array xs => do return .array (← arrayType m s xs .nullLit).resolved
   | .caseWhen arms e => do
     return (← armType m s arms (← e.outputType m s)).resolved
@@ -139,6 +145,40 @@ private def arrayType (m : Mapping) (s : TypeStack) : List Expr → OutputType �
   | e :: es, t => do
     let u ← e.outputType m s
     if let .array _ := u then none else arrayType m s es (← t.merge u)
+
+private def coalesceType (m : Mapping) (s : TypeStack) : List Expr → OutputType → Option OutputType
+  | [], t => some t.resolved
+  | e :: es, t => do
+    let u ← e.outputType m s
+    coalesceType m s es (← t.merge u)
+
+private def fnOutputType (m : Mapping) (s : TypeStack) (name : String) (xs : List Expr) : Option OutputType :=
+  match name, xs with
+  | "toLower", [a] | "toUpper", [a] | "trim", [a] | "ltrim", [a] | "rtrim", [a] | "reverse", [a] => do
+    let t ← a.outputType m s
+    guard (t == .text || t == .nullLit)
+    return .text
+  | "left", [a, b] | "right", [a, b] | "substring", [a, b] => do
+    let ta ← a.outputType m s
+    let tb ← b.outputType m s
+    guard ((ta == .text || ta == .nullLit) && (tb == .int64 || tb == .nullLit))
+    return .text
+  | "substring", [a, b, c] => do
+    let ta ← a.outputType m s
+    let tb ← b.outputType m s
+    let tc ← c.outputType m s
+    guard ((ta == .text || ta == .nullLit) && (tb == .int64 || tb == .nullLit) && (tc == .int64 || tc == .nullLit))
+    return .text
+  | "replace", [a, b, c] => do
+    let ta ← a.outputType m s
+    let tb ← b.outputType m s
+    let tc ← c.outputType m s
+    guard ((ta == .text || ta == .nullLit) && (tb == .text || tb == .nullLit) && (tc == .text || tc == .nullLit))
+    return .text
+  | "cypher_coalesce", e :: es => do
+    let t ← e.outputType m s
+    coalesceType m s es t
+  | _, _ => none
 
 private def armType (m : Mapping) (s : TypeStack) : List (Expr × Expr) → OutputType → Option OutputType
   | [], t => some t

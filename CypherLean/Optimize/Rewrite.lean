@@ -227,7 +227,7 @@ theorem holdsAll_simplifyFilterHead {α : Type} [Scalar α] [DecidableEq α]
   | .lit (.bool false), _ | .lit (.int _), _ | .lit (.float _), _ | .lit (.string _), _ | .lit .null, _
   | .col _ _ _, _ | .cmp _ _ _, _ | .arith _ _ _, _ | .or _ _, _
   | .not _, _ | .isNull _, _ | .isNotNull _, _ | .caseWhen _ _, _
-  | .array _, _ | .size _, _ | .abs _, _ | .countStar, _ | .agg _ _, _
+  | .array _, _ | .size _, _ | .abs _, _ | .strPred _ _ _, _ | .fn _ _, _ | .countStar, _ | .agg _ _, _
   | .exists _, _ | .sub _, _ => rfl
 
 theorem holdsAll_simplifyFilters {α : Type} [Scalar α] [DecidableEq α]
@@ -292,7 +292,7 @@ private theorem checkExprs_simplifyFilterHead (m : Mapping) (s : List (List (Lis
   | .lit (.bool false), _ | .lit (.int _), _ | .lit (.float _), _ | .lit (.string _), _ | .lit .null, _
   | .col _ _ _, _ | .cmp _ _ _, _ | .arith _ _ _, _ | .or _ _, _
   | .not _, _ | .isNull _, _ | .isNotNull _, _ | .caseWhen _ _, _
-  | .array _, _ | .size _, _ | .abs _, _ | .countStar, _ | .agg _ _, _
+  | .array _, _ | .size _, _ | .abs _, _ | .strPred _ _ _, _ | .fn _ _, _ | .countStar, _ | .agg _ _, _
   | .exists _, _ | .sub _, _ => rfl
 
 private theorem checkExprs_simplifyFilters (m : Mapping) (s : List (List (List (String × OutputType)))) :

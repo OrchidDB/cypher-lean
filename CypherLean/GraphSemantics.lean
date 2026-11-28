@@ -170,6 +170,9 @@ inductive CallKind where
   | cmp (op : CmpOp)
   | orderKey
   | size
+  | abs
+  | mod
+  | fn (name : String)
 
 /-- The planner's built-in functions by name and arity. -/
 def callKind (name : String) (arity : Nat) : Option CallKind :=
@@ -178,6 +181,14 @@ def callKind (name : String) (arity : Nat) : Option CallKind :=
   | none =>
     if name = "cypher_order_key" ∧ arity = 1 then some .orderKey
     else if name = "size" ∧ arity = 1 then some .size
+    else if name = "abs" ∧ arity = 1 then some .abs
+    else if name = "mod" ∧ arity = 2 then some .mod
+    else if (name = "toLower" ∨ name = "toUpper" ∨ name = "trim" ∨ name = "ltrim" ∨
+        name = "rtrim" ∨ name = "reverse") ∧ arity = 1 then some (.fn name)
+    else if (name = "left" ∨ name = "right") ∧ arity = 2 then some (.fn name)
+    else if name = "replace" ∧ arity = 3 then some (.fn name)
+    else if name = "substring" ∧ (arity = 2 ∨ arity = 3) then some (.fn name)
+    else if name = "cypher_coalesce" ∧ arity ≥ 1 then some (.fn name)
     else none
 
 def cmpOfBinary : BinaryOp → Option CmpOp
@@ -217,6 +228,9 @@ def denote : Expr → Option (Den α)
     | some (.cmp op), [f, g] => pure fun r => cmpG op (f r) (g r)
     | some .orderKey, [f] => pure f
     | some .size, [f] => pure fun r => ofCell (sizeCell (cellOf (f r)))
+    | some .abs, [f] => pure fun r => ofCell ((cellOf (f r)).bind Scalar.abs)
+    | some .mod, [f, g] => pure fun r => ofCell (arithCell .mod (cellOf (f r)) (cellOf (g r)))
+    | some (.fn fnName), fs => pure fun r => ofCell (Scalar.evalFn fnName (fs.map fun f => cellOf (f r)))
     | _, _ => none
   | .binary op a b => do
     let f ← denote a; let g ← denote b
@@ -226,6 +240,10 @@ def denote : Expr → Option (Den α)
     | _, _, .and => pure fun r => ofCell (andCell (cellOf (f r)) (cellOf (g r)))
     | _, _, .or => pure fun r => ofCell (orCell (cellOf (f r)) (cellOf (g r)))
     | _, _, _ => none
+  | .stringPredicate op a b => do
+    let f ← denote a; let g ← denote b
+    let s := match op with | .startsWith => "startsWith" | .endsWith => "endsWith" | .contains => "contains"
+    pure fun r => ofCell (strPredCell s (cellOf (f r)) (cellOf (g r)))
   | .not a => do let f ← denote a; pure fun r => ofCell (notCell (cellOf (f r)))
   | .isNull a => do let f ← denote a; pure fun r => ofCell (some (Scalar.ofBool (f r).isNull))
   | .isNotNull a => do let f ← denote a; pure fun r => ofCell (some (Scalar.ofBool !(f r).isNull))

@@ -241,6 +241,83 @@ fn render_expr(v: &Json, lvl: usize) -> Result<Expr, String> {
     if let Some(e) = obj.get("abs") {
         return Ok(fn_call("ABS", vec![render_expr(e, lvl)?], false, None));
     }
+    if let Some(sp) = obj.get("strPred") {
+        let a = render_expr(&sp["a"], lvl)?;
+        let b = render_expr(&sp["b"], lvl)?;
+        return Ok(match sp["op"].as_str().ok_or("strPred.op")? {
+            "startsWith" => fn_call("STARTS_WITH", vec![a, b], false, None),
+            "endsWith" => Expr::Nested(Box::new(Expr::BinaryOp {
+                left: Box::new(fn_call(
+                    "RIGHT",
+                    vec![a, fn_call("CHAR_LENGTH", vec![b.clone()], false, None)],
+                    false,
+                    None,
+                )),
+                op: BinaryOperator::Eq,
+                right: Box::new(b),
+            })),
+            "contains" => Expr::Nested(Box::new(Expr::BinaryOp {
+                left: Box::new(fn_call("STRPOS", vec![a, b], false, None)),
+                op: BinaryOperator::Gt,
+                right: Box::new(num_expr(0)),
+            })),
+            other => return Err(format!("unknown strPred op: {other}")),
+        });
+    }
+    if let Some(f) = obj.get("fn") {
+        let name = f["name"].as_str().ok_or("fn.name")?;
+        let args = f["args"]
+            .as_array()
+            .ok_or("fn.args")?
+            .iter()
+            .map(|e| render_expr(e, lvl))
+            .collect::<Result<Vec<_>, _>>()?;
+        let cast_int = |e: Expr| Expr::Cast {
+            kind: ast::CastKind::DoubleColon,
+            expr: Box::new(Expr::Nested(Box::new(e))),
+            data_type: ast::DataType::Integer(None),
+            array: false,
+            format: None,
+        };
+        return Ok(match (name, args.as_slice()) {
+            ("toLower", [a]) => fn_call("LOWER", vec![a.clone()], false, None),
+            ("toUpper", [a]) => fn_call("UPPER", vec![a.clone()], false, None),
+            ("trim", [a]) => fn_call("BTRIM", vec![a.clone()], false, None),
+            ("ltrim", [a]) => fn_call("LTRIM", vec![a.clone()], false, None),
+            ("rtrim", [a]) => fn_call("RTRIM", vec![a.clone()], false, None),
+            ("reverse", [a]) => fn_call("REVERSE", vec![a.clone()], false, None),
+            ("replace", [a, b, c]) => {
+                fn_call("REPLACE", vec![a.clone(), b.clone(), c.clone()], false, None)
+            }
+            ("left", [a, b]) => fn_call("LEFT", vec![a.clone(), cast_int(b.clone())], false, None),
+            ("right", [a, b]) => {
+                fn_call("RIGHT", vec![a.clone(), cast_int(b.clone())], false, None)
+            }
+            ("substring", [a, b]) => {
+                let start = Expr::BinaryOp {
+                    left: Box::new(b.clone()),
+                    op: BinaryOperator::Plus,
+                    right: Box::new(num_expr(1)),
+                };
+                fn_call("SUBSTR", vec![a.clone(), cast_int(start)], false, None)
+            }
+            ("substring", [a, b, c]) => {
+                let start = Expr::BinaryOp {
+                    left: Box::new(b.clone()),
+                    op: BinaryOperator::Plus,
+                    right: Box::new(num_expr(1)),
+                };
+                fn_call(
+                    "SUBSTR",
+                    vec![a.clone(), cast_int(start), cast_int(c.clone())],
+                    false,
+                    None,
+                )
+            }
+            ("cypher_coalesce", _) => fn_call("COALESCE", args, false, None),
+            _ => return Err(format!("unsupported SQL function {name}")),
+        });
+    }
     if let Some(a) = obj.get("agg") {
         let arg = render_expr(&a["arg"], lvl)?;
         return Ok(match a["fn"].as_str().ok_or("agg.fn")? {

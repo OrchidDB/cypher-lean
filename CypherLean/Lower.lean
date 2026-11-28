@@ -114,6 +114,9 @@ def lowerExpr (ctx : Ctx) : Expr → Except String Sql.Expr
     | some (.cmp op), [a, b] => pure (.cmp op a b)
     | some .orderKey, [a] => pure a
     | some .size, [a] => pure (.size a)
+    | some .abs, [a] => pure (.abs a)
+    | some .mod, [a, b] => pure (.arith .mod a b)
+    | some (.fn fnName), xs => pure (.fn fnName xs)
     | _, _ => throw s!"unsupported function {name}"
   | .binary op a b => do
     let x ← lowerExpr ctx a; let y ← lowerExpr ctx b
@@ -123,6 +126,9 @@ def lowerExpr (ctx : Ctx) : Expr → Except String Sql.Expr
     | _, _, .and => pure (.and x y)
     | _, _, .or => pure (.or x y)
     | _, _, _ => throw "unsupported operator"
+  | .stringPredicate op a b => do
+    let x ← lowerExpr ctx a; let y ← lowerExpr ctx b
+    pure (.strPred op x y)
   | .not a => do let x ← lowerExpr ctx a; pure (.not x)
   | .isNull a => do let x ← lowerPresence ctx a; pure (.isNull x)
   | .isNotNull a => do let x ← lowerPresence ctx a; pure (.isNotNull x)
@@ -339,10 +345,10 @@ does not change when deeper levels are pushed. -/
 def Sql.Expr.levelsBelow (n : Nat) : Sql.Expr → Bool
   | .col l _ _ => l < n
   | .lit _ => true
-  | .cmp _ a b | .arith _ a b | .and a b | .or a b => a.levelsBelow n && b.levelsBelow n
+  | .cmp _ a b | .arith _ a b | .and a b | .or a b | .strPred _ a b => a.levelsBelow n && b.levelsBelow n
   | .not a | .isNull a | .isNotNull a | .size a | .abs a => a.levelsBelow n
   | .caseWhen arms d => levelsBelowArms n arms && d.levelsBelow n
-  | .array xs => belowValues n xs
+  | .array xs | .fn _ xs => belowValues n xs
   | _ => false
 def belowValues (n : Nat) : List Sql.Expr → Bool
   | [] => true
@@ -498,7 +504,7 @@ mutual
 /-- Reads NULL whenever the FROM positions of level `k` from `w` on are NULL. -/
 def Sql.Expr.strict (k w : Nat) : Sql.Expr → Bool
   | .col l p _ => l == k && w ≤ p
-  | .cmp _ a b | .arith _ a b => a.strict k w || b.strict k w
+  | .cmp _ a b | .arith _ a b | .strPred _ a b => a.strict k w || b.strict k w
   | .abs a | .size a => a.strict k w
   | .caseWhen [(c, _)] (.lit .null) => c.nullFalse k w
   | _ => false
@@ -507,7 +513,7 @@ def Sql.Expr.strict (k w : Nat) : Sql.Expr → Bool
 def Sql.Expr.nullFalse (k w : Nat) : Sql.Expr → Bool
   | .isNotNull a => a.strict k w
   | .and a b => a.nullFalse k w || b.nullFalse k w
-  | .cmp _ a b => a.strict k w || b.strict k w
+  | .cmp _ a b | .strPred _ a b => a.strict k w || b.strict k w
   | _ => false
 end
 
@@ -545,10 +551,10 @@ mutual
 def Sql.Expr.noAgg : Sql.Expr → Bool
   | .countStar | .agg .. => false
   | .col .. | .lit _ | .exists _ | .sub _ => true
-  | .cmp _ a b | .arith _ a b | .and a b | .or a b => a.noAgg && b.noAgg
+  | .cmp _ a b | .arith _ a b | .and a b | .or a b | .strPred _ a b => a.noAgg && b.noAgg
   | .not a | .isNull a | .isNotNull a | .size a | .abs a => a.noAgg
   | .caseWhen arms d => noAggArms arms && d.noAgg
-  | .array xs => noAggValues xs
+  | .array xs | .fn _ xs => noAggValues xs
 def noAggValues : List Sql.Expr → Bool
   | [] => true
   | x :: xs => x.noAgg && noAggValues xs

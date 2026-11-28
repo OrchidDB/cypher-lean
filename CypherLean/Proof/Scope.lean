@@ -167,6 +167,13 @@ theorem evalExpr_ext (db : Tables α) (k w : Nat) (ext : Level α) :
   | .abs a, T, T', grp, grp', h, hw, hg, hgw, hk, hs => by
     simp only [Expr.scoped] at hs
     simp only [evalExpr, evalExpr_ext db k w ext a T T' grp grp' h hw hg hgw hk hs]
+  | .strPred _ a b, T, T', grp, grp', h, hw, hg, hgw, hk, hs => by
+    simp only [Expr.scoped, Bool.and_eq_true] at hs
+    simp only [evalExpr, evalExpr_ext db k w ext a T T' grp grp' h hw hg hgw hk hs.1,
+      evalExpr_ext db k w ext b T T' grp grp' h hw hg hgw hk hs.2]
+  | .fn _ xs, T, T', grp, grp', h, hw, hg, hgw, hk, hs => by
+    simp only [Expr.scoped] at hs
+    simp only [evalExpr, evalValues_ext db k w ext xs T T' grp grp' h hw hg hgw hk hs]
   | .caseWhen arms d, T, T', grp, grp', h, hw, hg, hgw, hk, hs => by
     simp only [Expr.scoped, Bool.and_eq_true] at hs
     simp only [evalExpr, evalArms_ext db k w ext arms T T' grp grp' h hw hg hgw hk hs.1,

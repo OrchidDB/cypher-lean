@@ -39,7 +39,8 @@ theorem nodes_far {m : Mapping} {db : Tables α} {far : String} {tnm : NodeMappi
 theorem levelsBelow_mono : ∀ (e : Sql.Expr) {n n' : Nat}, n ≤ n' → e.levelsBelow n = true → e.levelsBelow n' = true
   | .col l _ _, n, n', h, he => by simp only [Sql.Expr.levelsBelow, decide_eq_true_eq] at he ⊢; omega
   | .lit _, _, _, _, _ => rfl
-  | .cmp _ a b, _, _, h, he | .arith _ a b, _, _, h, he | .and a b, _, _, h, he | .or a b, _, _, h, he => by
+  | .cmp _ a b, _, _, h, he | .arith _ a b, _, _, h, he | .and a b, _, _, h, he | .or a b, _, _, h, he
+  | .strPred _ a b, _, _, h, he => by
     simp only [Sql.Expr.levelsBelow, Bool.and_eq_true] at he ⊢
     exact ⟨levelsBelow_mono a h he.1, levelsBelow_mono b h he.2⟩
   | .not a, _, _, h, he | .isNull a, _, _, h, he | .isNotNull a, _, _, h, he | .size a, _, _, h, he
@@ -48,7 +49,7 @@ theorem levelsBelow_mono : ∀ (e : Sql.Expr) {n n' : Nat}, n ≤ n' → e.level
   | .caseWhen arms d, _, _, h, he => by
     simp only [Sql.Expr.levelsBelow, Bool.and_eq_true] at he ⊢
     exact ⟨armsMono arms h he.1, levelsBelow_mono d h he.2⟩
-  | .array xs, _, _, h, he => valuesMono xs h he
+  | .array xs, _, _, h, he | .fn _ xs, _, _, h, he => valuesMono xs h he
   | .countStar, _, _, _, he | .agg .., _, _, _, he | .exists _, _, _, _, he | .sub _, _, _, _, he => by
     simp [Sql.Expr.levelsBelow] at he
 where
