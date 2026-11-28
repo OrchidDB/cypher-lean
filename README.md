@@ -200,7 +200,7 @@ In contrast, a ranked computed relationship (`ORDER BY score DESC LIMIT 1` insid
 
 `CypherLean/Cypher/` defines an executable, structurally recursive semantics for read-only openCypher 9 (AST, 64-bit overflow-checked integers, exact IEEE-754 float bits, three-valued logic, `ORDER BY` total order, `DISTINCT`/grouping equivalence, temporal types, scalar/aggregate functions, and static checker).
 
-`CypherLean/Elaborate/` elaborates `Cypher.Query → GraphIR.Plan` and proves `elabExpr_correct`, `elaboration_correct_match_where_return`, `elaboration_correct_return`, and `elaboration_correct_unionAll`. `CypherLean/Proof/EndToEnd.lean` composes elaboration, lowering, and optimization:
+`CypherLean/Elaborate/` elaborates `Cypher.Query → GraphIR.Plan` and proves `elabExpr_correct`, `elaboration_correct_match_where_return`, `elaboration_correct_match_hop_where_return` (single-hop directed relationship traversals `MATCH (a:L1)-[r:R]->(b:L2)` / `<-[r:R]-`, named or anonymous), `elaboration_correct_return`, and `elaboration_correct_unionAll`. `CypherLean/Proof/EndToEnd.lean` composes elaboration, lowering, and optimization:
 
 ```lean
 theorem end_to_end
@@ -219,7 +219,26 @@ theorem end_to_end
     Forall2 (OutRowRel (graphOf m db)) rows ((evalQuery db sql').map outS)
 ```
 
-Concrete instantiations (`end_to_end_match_where_return`, `end_to_end_return`) discharge `helabCorrect` directly. Full clause-by-clause coverage of `elaboration_correct` and `elaboration_complete` is ongoing (see [ROADMAP.md](ROADMAP.md)).
+Concrete instantiations (`end_to_end_match_where_return`, `end_to_end_match_hop_where_return`, `end_to_end_return`) discharge `helabCorrect` directly with zero unproved assumptions. Full clause-by-clause coverage of `elaboration_correct` and `elaboration_complete` is ongoing (see [ROADMAP.md](ROADMAP.md)).
+
+### 4. Validated mapping ⇒ well-formed property graph (`CypherLean/Proof/WellFormed.lean`)
+
+`validateMapping : Mapping → Except String Unit` is an executable mapping validator checking duplicate node labels, non-empty composite keys, and valid relationship endpoint labels. Combined with `ValidDb m db` and referential integrity (`RefIntegrity m db`, foreign keys of mapped relationship tables pointing to existing endpoint nodes — computed edges satisfy this automatically), `CypherLean/Proof/WellFormed.lean` proves that `graphOf m db` and its openCypher embedding `embedGraph (graphOf m db)` are well-formed property graphs:
+
+```lean
+theorem graphOf_uniqueNodeKeys {α : Type} [Scalar α] [DecidableEq α]
+    {m : Mapping} {db : Tables α}
+    (hv : ValidDb m db) (hlab : (m.nodes.map (·.label)).Nodup) :
+    (graphOf m db).UniqueNodeKeys
+
+theorem validatedMapping_embedGraph_wellFormed
+    {m : Mapping} {db : Tables CypherScalar}
+    (hval : validateMapping m = .ok ())
+    (hv : ValidDb m db) (hri : RefIntegrity m db) :
+    (embedGraph (graphOf m db)).WellFormed
+```
+
+Specifically: every node has a unique non-NULL `(label, key)`, every edge has non-NULL source/target keys and edge ID, every edge endpoint resolves to a unique in-bounds node index, and `embedGraph (graphOf m db)` has consecutive 0-based node/relationship IDs with no dangling endpoints.
 
 ## openCypher TCK Conformance
 

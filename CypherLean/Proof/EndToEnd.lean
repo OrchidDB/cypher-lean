@@ -1,4 +1,5 @@
 import CypherLean.Elaborate.Clauses
+import CypherLean.Elaborate.Hop
 import CypherLean.Proof.Output
 import CypherLean.Optimize.Pipeline
 
@@ -145,6 +146,44 @@ theorem end_to_end_return
   exact end_to_end m db hv params procs _ helab hcomp
     (fun hr => elaboration_correct_return (graphOf m db) params procs
       items skip limit hnoAgg hnd hcoreItems helab hr)
+    hrun
+
+/-- **Concrete End-to-End Theorem for `MATCH (a:L1)-[r:R]->(b:L2) [WHERE p] RETURN items [SKIP s] [LIMIT l]`:**
+Composes `validateMapping` (`graphOf_uniqueNodeKeys`), `elaboration_correct_match_hop_where_return`,
+`lowerPlan_correct`, and `optimizeFor_correct` into a single theorem from Cypher AST to
+optimized PostgreSQL SQL, with zero unproved assumptions. Supports both `->` and `<-`,
+both named (`some r`) and anonymous (`none`) relationships. -/
+theorem end_to_end_match_hop_where_return
+    (m : Mapping) (db : Tables CypherScalar) (hv : ValidDb m db)
+    (hval : validateMapping m = .ok ())
+    (params : List (String × Cypher.Value)) (procs : Cypher.Procs)
+    (a b : String) (hba : b ≠ a) (rv : Option String) (hrv : rv ≠ some a ∧ rv ≠ some b)
+    (ls1 ls2 rtypes : List String) (dir : Cypher.Direction) (hdir : dir = .right ∨ dir = .left)
+    (pred : Option Cypher.Expr) (items : List Cypher.Item) (skip limit : Option Cypher.Expr)
+    (hnoAgg : Cypher.itemsAgg items = false)
+    (hnd : (items.map fun | .mk _ n _ => n).Nodup)
+    (hcorePred : ∀ p, pred = some p → ∀ r gr,
+      RowRel (graphOf m db) r gr → CoreExpr (graphOf m db) ⟨embedGraph (graphOf m db), params, procs⟩ r gr p)
+    (hcoreItems : ∀ it ∈ items, ∀ r gr,
+      RowRel (graphOf m db) r gr → CoreExpr (graphOf m db) ⟨embedGraph (graphOf m db), params, procs⟩ r gr it.expr)
+    {sql' : Sql.Query}
+    (hcomp : compileCypher m (hopQuery a b ls1 ls2 rv rtypes dir pred items skip limit) = .ok sql')
+    {rows : List Cypher.Row}
+    (hrun : Cypher.run ⟨embedGraph (graphOf m db), params, procs⟩
+      (hopQuery a b ls1 ls2 rv rtypes dir pred items skip limit) = .ok rows) :
+    ResultContract m sql' ∧
+    Forall2 (OutRowRel (graphOf m db)) rows ((evalQuery db sql').map outS) := by
+  have hu : (graphOf m db).UniqueNodeKeys :=
+    graphOf_uniqueNodeKeys hv (validateMapping_nodup hval)
+  have ⟨plan, helab⟩ : ∃ plan,
+      Elaborate.elaborate (hopQuery a b ls1 ls2 rv rtypes dir pred items skip limit) = .ok plan := by
+    simp only [compileCypher, bind_ok, pure_ok] at hcomp
+    obtain ⟨plan, hp, _, _, _⟩ := hcomp
+    exact ⟨plan, hp⟩
+  exact end_to_end m db hv params procs _ helab hcomp
+    (fun hr => elaboration_correct_match_hop_where_return (graphOf m db) hu params procs
+      a b hba rv hrv ls1 ls2 rtypes dir hdir pred items skip limit
+      hnoAgg hnd hcorePred hcoreItems helab hr)
     hrun
 
 end CypherLean

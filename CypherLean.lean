@@ -40,6 +40,8 @@ import CypherLean.Elaborate.Embed
 import CypherLean.Elaborate.Expr
 import CypherLean.Elaborate.Query
 import CypherLean.Elaborate.Clauses
+import CypherLean.Proof.WellFormed
+import CypherLean.Elaborate.Hop
 import CypherLean.Proof.Recursive
 import CypherLean.Optimize.Rewrite
 import CypherLean.Optimize.RecTrailReduce
