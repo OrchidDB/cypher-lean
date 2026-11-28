@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""Run the pinned openCypher TCK against the Lean specification (Cypher.Semantics).
+
+Read-only scenarios only: the executed query must not update the graph. Setup
+queries (`having executed:`) run through the fixture-only CREATE in Cypher.Run.
+Expected values are parsed with the TCK value grammar of
+orchiddb/conformance/upstream/cypher.py (copied: that module imports the Neo4j
+driver at load time).
+
+usage: tck_spec.py [--filter TEXT] [--limit N] [--show-failures N] [--out FILE]
+Needs `lark` and `json5`.
+"""
+import argparse, json, math, re, struct, subprocess, sys
+from collections import Counter
+from pathlib import Path
+from lark import Lark, Transformer
+import json5
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+CATALOG = REPO / 'orchiddb/conformance/upstream/catalog.json'
+BINARY = HERE.parent / 'target/debug/cypher-lean'
+
+GRAMMAR = r'''
+?start: value
+?value: STRING -> string
+ | SIGNED_NUMBER -> number
+ | "true" -> true
+ | "false" -> false
+ | "null" -> null
+ | "NaN" -> nan
+ | "Inf" -> inf
+ | "-Inf" -> ninf
+ | list | map | node | relationship | path
+list: "[" [value ("," value)*] "]"
+map: "{" [pair ("," pair)*] "}"
+pair: key ":" value
+?key: NAME | STRING -> string | BACKTICK -> tick
+node: "(" label* [map] ")"
+label: ":" key
+relationship: "[" label [map] "]"
+path: "<" node path_segment* ">"
+path_segment: "-" relationship "->" node -> forward
+ | "<-" relationship "-" node -> backward
+STRING: /'(?:\\.|[^'\\])*'/ | /"(?:\\.|[^"\\])*"/
+BACKTICK: /`(?:``|[^`])*`/
+NAME: /[A-Za-z_][A-Za-z_0-9]*/
+%import common.SIGNED_NUMBER
+%import common.WS
+%ignore WS
+'''
+
+
+class Values(Transformer):
+    def string(self, x):
+        text = str(x[0])[1:-1]
+        escapes = {'b': '\b', 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t', "'": "'", '"': '"', '\\': '\\'}
+        def decode(m):
+            token = m.group(1)
+            if token.startswith(('u', 'U')):
+                return chr(int(token[1:], 16))
+            return escapes[token]
+        return re.sub(r'\\(u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|.)', decode, text)
+    def tick(self, x): return str(x[0])[1:-1].replace('``', '`')
+    def number(self, x):
+        s = str(x[0]); return float(s) if any(c in s.lower() for c in '.e') else int(s)
+    def true(self, x): return True
+    def false(self, x): return False
+    def null(self, x): return None
+    def nan(self, x): return {'$float': 'NaN'}
+    def inf(self, x): return {'$float': 'Infinity'}
+    def ninf(self, x): return {'$float': '-Infinity'}
+    def list(self, x): return list(x)
+    def pair(self, x): return (str(x[0]), x[1])
+    def map(self, x): return dict(x)
+    def label(self, x): return str(x[0])
+    def node(self, x): return {'$node': {'labels': sorted(v for v in x if isinstance(v, str)),
+                                         'properties': next((v for v in x if isinstance(v, dict)), {})}}
+    def forward(self, x): return {'direction': 'forward', 'relationship': x[0], 'node': x[1]}
+    def backward(self, x): return {'direction': 'backward', 'relationship': x[0], 'node': x[1]}
+    def path(self, x): return {'$path': {'start': x[0], 'segments': x[1:]}}
+    def relationship(self, x):
+        return {'$relationship': {'type': x[0], 'properties': x[1] if len(x) > 1 and x[1] else {}}}
+
+
+PARSE = Lark(GRAMMAR, parser='lalr', transformer=Values(), maybe_placeholders=False)
+
+
+def value(text): return PARSE.parse(text)
+
+
+def to_wire(v):
+    """Python value → spec JSON; floats travel as exact IEEE bits."""
+    if isinstance(v, bool) or v is None or isinstance(v, (int, str)): return v
+    if isinstance(v, float): return {'$bits': str(struct.unpack('<Q', struct.pack('<d', v))[0])}
+    if isinstance(v, list): return [to_wire(x) for x in v]
+    if isinstance(v, dict):
+        if set(v) == {'$float'}: return v
+        return {k: to_wire(x) for k, x in v.items()}
+    return v
+
+
+def from_wire(v):
+    if isinstance(v, list): return [from_wire(x) for x in v]
+    if isinstance(v, dict):
+        if set(v) == {'$bits'}:
+            f = struct.unpack('<d', struct.pack('<Q', int(v['$bits'])))[0]
+            if math.isnan(f): return {'$float': 'NaN'}
+            if math.isinf(f): return {'$float': 'Infinity' if f > 0 else '-Infinity'}
+            return f
+        return {k: from_wire(x) for k, x in v.items()}
+    return v
+
+
+def equal(a, b, unordered_lists=False):
+    if a is None or b is None: return a is b
+    if isinstance(a, bool) or isinstance(b, bool): return type(a) == type(b) and a == b
+    if isinstance(a, int) and isinstance(b, int): return a == b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        if isinstance(a, int) != isinstance(b, int): return False
+        return math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-9)
+    if isinstance(a, list) and isinstance(b, list): return rows_equal(a, b, not unordered_lists, unordered_lists)
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(equal(a[k], b[k], unordered_lists) for k in a)
+    return type(a) == type(b) and a == b
+
+
+def rows_equal(actual, expected, ordered, unordered_lists=False):
+    if len(actual) != len(expected): return False
+    if ordered: return all(equal(a, b, unordered_lists) for a, b in zip(actual, expected))
+    remaining = list(actual)
+    for row in expected:
+        hit = next((i for i, x in enumerate(remaining) if equal(x, row, unordered_lists)), None)
+        if hit is None: return False
+        remaining.pop(hit)
+    return True
+
+
+UPDATING = re.compile(r'\b(CREATE|MERGE|SET|DELETE|REMOVE|DETACH)\b', re.I)
+
+
+def scenario(case):
+    """Message for the spec server, or a skip reason."""
+    msg = {'op': 'scenario', 'setup': [], 'params': {}, 'procedures': []}
+    expect = None
+    for s in case['steps']:
+        t = s['text']
+        if t == 'having executed:': msg['setup'].append(s['doc'])
+        elif t == 'parameters are:': msg['params'] = {r[0]: to_wire(value(r[1])) for r in s['table']}
+        elif t == 'executing query:': msg['query'] = s['doc']
+        elif t.startswith('the binary-tree'): return None, 'named graph fixture'
+        elif t.startswith('there exists a procedure'):
+            m = re.fullmatch(r'there exists a procedure\s+([^()]+)\((.*?)\)\s*::\s*\((.*?)\)\s*:', t)
+            names = lambda txt: [f.split('::')[0].strip() for f in txt.split(',') if f.strip()]
+            ins, outs = names(m[2]), names(m[3])
+            table = s.get('table', [])
+            rows = [[to_wire(value(r[table[0].index(n)])) for n in ins + outs] for r in table[1:]] if table else []
+            msg['procedures'].append({'name': m[1].strip(), 'inputs': ins, 'outputs': outs, 'rows': rows})
+        elif t.startswith('the result should be'):
+            table = s.get('table', [])
+            expect = {'kind': 'rows', 'ordered': t == 'the result should be, in order:',
+                      'unordered_lists': 'ignoring element order' in t,
+                      'columns': table[0] if table else [],
+                      'rows': [[value(x) for x in r] for r in table[1:]]}
+        elif t == 'the result should be empty': expect = {'kind': 'rows', 'ordered': False,
+                                                         'unordered_lists': False, 'columns': None, 'rows': []}
+        elif re.match(r'an? \w+ should be raised', t):
+            m = re.fullmatch(r'an? (\w+) should be raised at (compile time|runtime|any time): (\w+|\*)', t)
+            expect = {'kind': 'error', 'type': m[1], 'phase': m[2], 'detail': m[3]}
+        elif t.startswith('the side effects should be'): return None, 'updates'
+    if UPDATING.search(msg['query']): return None, 'updates'
+    if expect is None: return None, 'no expectation'
+    return (msg, expect), None
+
+
+def judge(reply, expect):
+    if 'setup_error' in reply: return 'setup-error', reply['setup_error']
+    if expect['kind'] == 'error':
+        want = expect['detail']
+        if 'compile_error' in reply:
+            if expect['phase'] == 'runtime': return 'error-phase', f"compile-time {reply['compile_error']}, expected runtime {want}"
+            if want in ('*', reply['compile_error']): return 'pass', None
+            return 'wrong-error', f"{reply['compile_error']} != {want}"
+        if 'parse_error' in reply:
+            return ('pass', None) if expect['type'] == 'SyntaxError' else ('wrong-error', reply['parse_error'])
+        if 'runtime_error' in reply:
+            return ('pass', None) if expect['phase'] != 'compile time' else ('error-phase', f"runtime: {reply['runtime_error']}, expected compile-time {want}")
+        if 'error' in reply: return 'error', reply['error']
+        return 'fail', f'expected {want}'
+    for k in ('compile_error', 'parse_error', 'runtime_error', 'error'):
+        if k in reply: return k.replace('_', '-'), reply[k]
+    cols = expect['columns']
+    got = from_wire(reply['rows'])
+    if cols:
+        if set(cols) != set(reply['columns']): return 'fail', f"columns {reply['columns']} != {cols}"
+        got = [[row[reply['columns'].index(c)] for c in cols] for row in got]
+    if rows_equal(got, expect['rows'], expect['ordered'], expect['unordered_lists']): return 'pass', None
+    return 'fail', {'expected': expect['rows'], 'actual': got}
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument('--filter', default='')
+    p.add_argument('--limit', type=int)
+    p.add_argument('--show-failures', type=int, default=0)
+    p.add_argument('--out', type=Path)
+    a = p.parse_args()
+    cases = [c for c in json.loads(CATALOG.read_text())['cases'] if c['suite'] == 'opencypher' and a.filter in c['id']]
+    if a.limit: cases = cases[:a.limit]
+    start = lambda: subprocess.Popen([str(BINARY), '--spec-server'], stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    server = start()
+    results, counts = [], Counter()
+    for c in cases:
+        built, skip = scenario(c)
+        if skip:
+            counts['skip: ' + skip] += 1; continue
+        msg, expect = built
+        try:
+            server.stdin.write(json.dumps(msg) + '\n'); server.stdin.flush()
+            reply = json.loads(server.stdout.readline())
+        except (BrokenPipeError, json.JSONDecodeError):
+            server.kill(); server = start()
+            reply = {'error': 'spec server crashed'}
+        status, detail = judge(reply, expect)
+        counts[status] += 1
+        results.append({'id': c['id'], 'status': status, 'query': msg['query'], 'detail': detail})
+    server.stdin.close(); server.wait()
+    for k, v in sorted(counts.items()): print(f'{v:6d}  {k}')
+    shown = 0
+    for r in results:
+        if r['status'] != 'pass' and shown < a.show_failures:
+            print('---', r['id'], r['status']); print(r['query']); print(json.dumps(r['detail'])[:600]); shown += 1
+    if a.out: a.out.write_text(json.dumps(results, indent=1))
+
+
+if __name__ == '__main__':
+    sys.exit(main())
