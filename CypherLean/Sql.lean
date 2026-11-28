@@ -50,6 +50,12 @@ inductive Item where
   /-- A `LATERAL` subquery: it sees the FROM positions to its left. -/
   | lateral (q : Select)
   | unnest (array : Expr)
+  /-- Unbounded variable-length trail expansion (`*min..`), rendered as PostgreSQL
+  `LATERAL (WITH RECURSIVE ...)` with visited-edge uniqueness. -/
+  | recTrail (edgeTable : String) (near far edgeId : List String)
+      (targetTable : String) (targetKey targetCols : List String)
+      (minDepth : Nat) (srcKey : List Expr) (srcCols : List (String × Expr))
+      (priorIds : List (List Expr))
 
 inductive From where
   | item (i : Item)
@@ -101,6 +107,37 @@ def window (offset : Nat) (limit : Option Nat) (rows : List β) : List β :=
   | some n => (rows.drop offset).take n
   | none => rows.drop offset
 
+/-- Semi-naive trail expansion of exact length `k` over relational tables `edges` and `targets`,
+forbidding reuse of any edge whose `edgeId` appears in `usedIds`. -/
+def recTrailStep (edges targets : List (Row α)) (near far edgeId targetKey : List String) :
+    Nat → List (Option α) → List (List (Option α)) → List (Row α)
+  | 0, _, _ => []
+  | 1, curKey, usedIds =>
+    edges.flatMap fun er =>
+      let eid := edgeId.map er
+      if keyEq curKey (near.map er) && !usedIds.contains eid then
+        (targets.filter fun tr => keyEq (far.map er) (targetKey.map tr)).map fun tr =>
+          fun c => match c.data with | 't' :: '.' :: rest => tr ⟨rest⟩ | _ => none
+      else []
+  | k + 2, curKey, usedIds =>
+    edges.flatMap fun er =>
+      let eid := edgeId.map er
+      if keyEq curKey (near.map er) && !usedIds.contains eid then
+        (targets.filter fun tr => keyEq (far.map er) (targetKey.map tr)).flatMap fun tr =>
+          recTrailStep edges targets near far edgeId targetKey (k + 1) (targetKey.map tr) (usedIds ++ [eid])
+      else []
+
+/-- Unbounded trail expansion (`minDepth .. edges.length`) matching PostgreSQL `WITH RECURSIVE`. -/
+def evalRecTrail (edges targets : List (Row α)) (near far edgeId targetKey : List String)
+    (minDepth : Nat) (srcKey : List (Option α)) (srcRow : OutRow α)
+    (priorIds : List (List (Option α))) : List (Row α) :=
+  if srcKey.any Option.isNone || srcKey.isEmpty then []
+  else
+    (List.range' minDepth (edges.length + 1 - minDepth)).flatMap fun k =>
+      match k with
+      | 0 => [lookupCell srcRow]
+      | k' + 1 => recTrailStep edges targets near far edgeId targetKey (k' + 1) srcKey priorIds
+
 mutual
 /-- An expression on stack `S` (current level last). `grp` is the group of
 current-level rows that aggregates range over. -/
@@ -134,6 +171,16 @@ def evalValues (db : Tables α) (S : Stack α) (grp : List (Level α)) : List Ex
   | [] => []
   | e :: es => evalExpr db S grp e :: evalValues db S grp es
 
+def evalValueLists (db : Tables α) (S : Stack α) (grp : List (Level α)) :
+    List (List Expr) → List (List (Option α))
+  | [] => []
+  | xs :: rest => evalValues db S grp xs :: evalValueLists db S grp rest
+
+def evalNamedExprs (db : Tables α) (S : Stack α) (grp : List (Level α)) :
+    List (String × Expr) → OutRow α
+  | [] => []
+  | (n, e) :: rest => (n, evalExpr db S grp e) :: evalNamedExprs db S grp rest
+
 def evalArms (db : Tables α) (S : Stack α) (grp : List (Level α)) :
     List (Expr × Expr) → List (Option α × Option α)
   | [] => []
@@ -159,6 +206,11 @@ def evalItem (db : Tables α) (S : Stack α) (lv : Level α) : Item → List (Ro
   | .table n => db n
   | .derived q => (evalSelect db S q).map lookupCell
   | .lateral q => (evalSelect db (S ++ [lv]) q).map lookupCell
+  | .recTrail et near far eid tt tk _ minD sk sc prior =>
+    evalRecTrail (db et) (db tt) near far eid tk minD
+      (evalValues db (S ++ [lv]) [] sk)
+      (evalNamedExprs db (S ++ [lv]) [] sc)
+      (evalValueLists db (S ++ [lv]) [] prior)
 
 def crossItems (db : Tables α) (S : Stack α) : List Item → List (Level α) → List (Level α)
   | [], acc => acc
@@ -223,6 +275,14 @@ def exprsScoped (k w d : Nat) : List Expr → Bool
   | [] => true
   | e :: rest => e.scoped k w d && exprsScoped k w d rest
 
+def exprListsScoped (k w d : Nat) : List (List Expr) → Bool
+  | [] => true
+  | xs :: rest => exprsScoped k w d xs && exprListsScoped k w d rest
+
+def namedExprsScoped (k w d : Nat) : List (String × Expr) → Bool
+  | [] => true
+  | (_, e) :: rest => e.scoped k w d && namedExprsScoped k w d rest
+
 def itemsScoped (k w d : Nat) : List (Expr × String) → Bool
   | [] => true
   | (e, _) :: rest => e.scoped k w d && itemsScoped k w d rest
@@ -232,6 +292,8 @@ def Item.scoped (k w d : Nat) : Item → Bool
   | .derived q => d == k || q.scoped k w d
   | .unnest e => e.scoped k w d
   | .lateral q => q.scoped k w (d + 1)
+  | .recTrail _ _ _ _ _ _ _ _ sk sc prior =>
+    exprsScoped k w d sk && namedExprsScoped k w d sc && exprListsScoped k w d prior
 
 def itemListScoped (k w d : Nat) : List Item → Bool
   | [] => true

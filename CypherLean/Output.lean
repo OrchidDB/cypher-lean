@@ -154,7 +154,8 @@ private def coalesceType (m : Mapping) (s : TypeStack) : List Expr → OutputTyp
 
 private def fnOutputType (m : Mapping) (s : TypeStack) (name : String) (xs : List Expr) : Option OutputType :=
   match name, xs with
-  | "toLower", [a] | "toUpper", [a] | "trim", [a] | "ltrim", [a] | "rtrim", [a] | "reverse", [a] => do
+  | "pi", [] | "e", [] | "rand", [] => some .double
+  | "tolower", [a] | "toupper", [a] | "trim", [a] | "ltrim", [a] | "rtrim", [a] | "reverse", [a] => do
     let t ← a.outputType m s
     guard (t == .text || t == .nullLit)
     return .text
@@ -175,6 +176,81 @@ private def fnOutputType (m : Mapping) (s : TypeStack) (name : String) (xs : Lis
     let tc ← c.outputType m s
     guard ((ta == .text || ta == .nullLit) && (tb == .text || tb == .nullLit) && (tc == .text || tc == .nullLit))
     return .text
+  | "split", [a, b] => do
+    let ta ← a.outputType m s
+    let tb ← b.outputType m s
+    guard ((ta == .text || ta == .nullLit) && (tb == .text || tb == .nullLit))
+    return .array .text
+  | "regex_match", [a, b] | "regexp_full_match", [a, b] => do
+    let ta ← a.outputType m s
+    let tb ← b.outputType m s
+    guard ((ta == .text || ta == .nullLit) && (tb == .text || tb == .nullLit))
+    return .boolean
+  | "ceil", [a] | "floor", [a] | "round", [a] | "sqrt", [a] | "exp", [a] | "log", [a] | "log10", [a]
+  | "sin", [a] | "cos", [a] | "tan", [a] | "cot", [a] | "asin", [a] | "acos", [a] | "atan", [a]
+  | "degrees", [a] | "radians", [a] | "haversin", [a] => do
+    let t ← a.outputType m s
+    guard (t.isNumeric || t == .nullLit)
+    return .double
+  | "sign", [a] => do
+    let t ← a.outputType m s
+    guard (t.isNumeric || t == .nullLit)
+    return .int64
+  | "isnan", [a] => do
+    let t ← a.outputType m s
+    guard (t.isNumeric || t == .nullLit)
+    return .boolean
+  | "negate", [a] => do
+    let t ← a.outputType m s
+    guard (t.isNumeric || t == .nullLit)
+    return t
+  | "atan2", [a, b] | "pow", [a, b] | "power", [a, b] => do
+    let ta ← a.outputType m s
+    let tb ← b.outputType m s
+    guard ((ta.isNumeric || ta == .nullLit) && (tb.isNumeric || tb == .nullLit))
+    return .double
+  | "round", [a, b] => do
+    let ta ← a.outputType m s
+    let tb ← b.outputType m s
+    guard ((ta.isNumeric || ta == .nullLit) && (tb == .int64 || tb == .nullLit))
+    return .double
+  | "cypher_convert.tostring", [a] => do
+    let _ ← a.outputType m s
+    return .text
+  | "cypher_convert.tointeger", [a] => do
+    let t ← a.outputType m s
+    guard (t.isNumeric || t == .text || t == .nullLit)
+    return .int64
+  | "cypher_convert.tofloat", [a] => do
+    let t ← a.outputType m s
+    guard (t.isNumeric || t == .text || t == .nullLit)
+    return .double
+  | "cypher_convert.toboolean", [a] => do
+    let t ← a.outputType m s
+    guard (t == .boolean || t == .text || t == .nullLit)
+    return .boolean
+  | "cypher_range", [a, b] => do
+    let ta ← a.outputType m s
+    let tb ← b.outputType m s
+    guard ((ta == .int64 || ta == .nullLit) && (tb == .int64 || tb == .nullLit))
+    return .array .int64
+  | "cypher_range", [a, b, c] => do
+    let ta ← a.outputType m s
+    let tb ← b.outputType m s
+    let tc ← c.outputType m s
+    guard ((ta == .int64 || ta == .nullLit) && (tb == .int64 || tb == .nullLit) && (tc == .int64 || tc == .nullLit))
+    return .array .int64
+  | "head", [a] | "last", [a] => do
+    let .array t ← a.outputType m s | none
+    return t
+  | "tail", [a] => do
+    let .array t ← a.outputType m s | none
+    return .array t
+  | "isempty", [a] => do
+    let t ← a.outputType m s
+    match t with
+    | .array _ | .text | .nullLit => return .boolean
+    | _ => none
   | "cypher_coalesce", e :: es => do
     let t ← e.outputType m s
     coalesceType m s es t
@@ -198,6 +274,22 @@ private def itemColumns (m : Mapping) (outer : TypeStack) (level : TypeLevel) : 
     return [("value", t)]
   | .lateral q => do
     return (← q.outputSchema m (outer ++ [level])).map fun (n, t) => (n, t.resolved)
+  | .recTrail et near far eid tt tk tc _ sk sc prior => do
+    guard (validOutputName et && validOutputName tt)
+    let etab ← lookupUnique m.tables (·.name == et)
+    let ttab ← lookupUnique m.tables (·.name == tt)
+    guard (near.all fun c => etab.columns.any (·.name == c))
+    guard (far.all fun c => etab.columns.any (·.name == c))
+    guard (eid.all fun c => etab.columns.any (·.name == c))
+    guard (tk.all fun c => ttab.columns.any (·.name == c))
+    let s := outer ++ [level]
+    checkExprs m s false sk
+    checkNamedExprs m s sc
+    checkExprLists m s prior
+    tc.mapM fun c => do
+      guard (validOutputName ("t." ++ c))
+      let col ← lookupUnique ttab.columns (·.name == c)
+      return ("t." ++ c, OutputType.ofTy col.type)
 
 private def extendItems (m : Mapping) (outer : TypeStack) (level : TypeLevel) : List Item → Option TypeLevel
   | [] => some level
@@ -217,6 +309,18 @@ def checkExprs (m : Mapping) (s : TypeStack) (predicate : Bool) : List Expr → 
     let t ← e.outputType m s
     guard (!predicate || t.isPredicate)
     checkExprs m s predicate es
+
+private def checkNamedExprs (m : Mapping) (s : TypeStack) : List (String × Expr) → Option Unit
+  | [] => some ()
+  | (_, e) :: rest => do
+    let _ ← e.outputType m s
+    checkNamedExprs m s rest
+
+private def checkExprLists (m : Mapping) (s : TypeStack) : List (List Expr) → Option Unit
+  | [] => some ()
+  | xs :: rest => do
+    checkExprs m s false xs
+    checkExprLists m s rest
 
 private def projectionTypes (m : Mapping) (s : TypeStack) : List (Expr × String) → Option OutputSchema
   | [] => some []

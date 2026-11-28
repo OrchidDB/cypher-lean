@@ -536,7 +536,8 @@ theorem elabExpr_denote_isSome_aux :
                   simp only [bind_ok, Except.ok.injEq] at h
                   obtain ⟨ga, hga, rfl⟩ := h
                   obtain ⟨fa, hfa⟩ := ihE a ga (by simp at hsz; omega) hga
-                  simp [denote, denoteAll, hfa, callKind, cmpOfCall]
+                  have hck : callKind "size" 1 = some .size := rfl
+                  simp [denote, denoteAll, hfa, hck]
             · cases h
         | param _ | map _ | hasLabels _ _ | index _ _ | slice _ _ _ | strPred _ _ _
         | countStar | listComp _ _ _ _ | quant _ _ _ _ | patternComp _ _ _ _ | patternPred _ | «exists» _ | reduce _ _ _ _ _ =>

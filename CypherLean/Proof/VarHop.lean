@@ -538,4 +538,420 @@ theorem row_var (hu : (relList m).filter (okRel s snm.label) = [.table em])
 
 end VarRow
 
+section VarUnbounded
+variable {m : Mapping} {db : Tables α} (hv : ValidDb m db) (hlab : (m.nodes.map (·.label)).Nodup)
+
+private theorem evalValues_eq_map (db : Tables α) (T : Stack α) :
+    ∀ xs : List Sql.Expr, evalValues db T [] xs = xs.map (evalExpr db T [])
+  | [] => rfl
+  | _ :: xs => by simp [evalValues, evalValues_eq_map db T xs]
+
+private theorem evalValueLists_eq_map (db : Tables α) (T : Stack α) :
+    ∀ xss : List (List Sql.Expr), evalValueLists db T [] xss = xss.map (fun xs => xs.map (evalExpr db T []))
+  | [] => rfl
+  | xs :: rest => by simp [evalValueLists, evalValues_eq_map, evalValueLists_eq_map db T rest]
+
+private theorem evalNamedExprs_eq_map (db : Tables α) (T : Stack α) :
+    ∀ xs : List (String × Sql.Expr), evalNamedExprs db T [] xs = xs.map (fun p => (p.1, evalExpr db T [] p.2))
+  | [] => rfl
+  | (_, _) :: rest => by simp [evalNamedExprs, evalNamedExprs_eq_map db T rest]
+
+include hv hlab in
+private theorem usedIds_contains_eq {s : ExpandSpec} {nl : String} {em : EdgeMapping}
+    (hu : (relList m).filter (okRel s nl) = [.table em])
+    {er : Row α} (hem : em ∈ m.edges) (her : er ∈ db em.table)
+    {used : List (GEdge α)} {usedIds : List (List (Option α))}
+    (hrel : ∀ e ∈ used, ∃ r, EdgeFrom m db r e)
+    (hids : ∀ id, id ∈ usedIds ↔ ∃ e ∈ used, EdgeFrom m db (.table em) e ∧ e.id = id) :
+    usedIds.contains (em.id.map er) = used.contains (edgeOf em er) := by
+  have he : EdgeFrom m db (.table em) (edgeOf em er) := ⟨hem, er, her, rfl⟩
+  cases hc : used.contains (edgeOf em er) with
+  | true =>
+    have hmem : edgeOf em er ∈ used := List.contains_iff_mem.mp hc
+    exact List.contains_iff_mem.mpr ((hids _).mpr ⟨edgeOf em er, hmem, he, rfl⟩)
+  | false =>
+    rw [Bool.eq_false_iff]; intro hct
+    obtain ⟨e, heu, heem, heid⟩ := (hids _).mp (List.contains_iff_mem.mp hct)
+    have heq : e = edgeOf em er := (edge_eq_iff hv hlab hu he heem).mpr ⟨rfl, heid⟩
+    have : edgeOf em er ∈ used := heq ▸ heu
+    rw [List.contains_iff_mem.mpr this] at hc; cases hc
+
+private theorem unusedTable_le_append (xs used : List (GEdge α)) (e : GEdge α) :
+    (xs.filter fun y => !(used ++ [e]).contains y).length ≤
+    (xs.filter fun y => !used.contains y).length := by
+  induction xs with
+  | nil => simp
+  | cons z zs ih =>
+    simp only [List.filter_cons]
+    cases hzu : used.contains z with
+    | true =>
+      have hz2 : (used ++ [e]).contains z = true := by
+        simp [List.contains_iff_mem] at hzu ⊢; exact Or.inl hzu
+      simp only [hz2, Bool.not_true, Bool.false_eq_true, if_false]; exact ih
+    | false =>
+      cases hzu2 : (used ++ [e]).contains z with
+      | true => simp only [Bool.not_true, Bool.false_eq_true, if_false, Bool.not_false, if_true, List.length_cons]; omega
+      | false => simp only [Bool.not_false, if_true, List.length_cons]; omega
+
+private theorem unusedTable_lt_of_mem (xs used : List (GEdge α)) {e : GEdge α}
+    (he : e ∈ xs) (hnu : used.contains e = false) :
+    (xs.filter fun y => !(used ++ [e]).contains y).length <
+    (xs.filter fun y => !used.contains y).length := by
+  induction xs with
+  | nil => simp at he
+  | cons z zs ih =>
+    simp only [List.filter_cons]
+    rcases List.mem_cons.mp he with rfl | hzs
+    · have hz2 : (used ++ [e]).contains e = true := List.contains_iff_mem.mpr (by simp)
+      simp only [hnu, hz2, Bool.not_true, Bool.false_eq_true, Bool.not_false, if_true, if_false, List.length_cons]
+      have := unusedTable_le_append zs used e; omega
+    · cases hzu : used.contains z with
+      | true =>
+        have hz2 : (used ++ [e]).contains z = true := by
+          simp [List.contains_iff_mem] at hzu ⊢; exact Or.inl hzu
+        simp only [hz2, Bool.not_true, Bool.false_eq_true, if_false]; exact ih hzs
+      | false =>
+        cases hzu2 : (used ++ [e]).contains z with
+        | true =>
+          simp only [Bool.not_true, Bool.false_eq_true, if_false, Bool.not_false, if_true, List.length_cons]
+          have := ih hzs; omega
+        | false =>
+          simp only [Bool.not_false, if_true, List.length_cons]
+          have := ih hzs; omega
+
+include hv hlab in
+private theorem walksFrom_nil_of_gt_table {s : ExpandSpec} {nl : String} {em : EdgeMapping}
+    {near far : List String} {tnm : NodeMapping}
+    (hu : (relList m).filter (okRel s nl) = [.table em])
+    (hT : (relList m).filter (fun r => labelMatch s.relTypes r.type) = [.table em])
+    (hnf : nearFarKeys s.dir em = (near, far))
+    (htnm : m.nodes.filter (fun x => x.label == (nearFarLabels s.dir (.table em)).2) = [tnm])
+    (hrep : (nearFarLabels s.dir (.table em)).1 = (nearFarLabels s.dir (.table em)).2) :
+    ∀ (k : Nat) (nm : NodeMapping) (nr : Row α) (used : List (GEdge α)),
+      nm.label = (nearFarLabels s.dir (.table em)).1 →
+      ((db em.table).map (edgeOf em) |>.filter fun e => !used.contains e).length < k →
+      walksFrom (graphOf m db) s k (nodeOf nm nr) used = []
+  | 0, _, _, _, _, hlt => by omega
+  | k + 1, nm, nr, used, hnl, hlt => by
+    rw [walk_step hv hlab hu hT hnf htnm k nm nr used hnl]
+    rw [List.flatMap_eq_nil_iff]
+    intro er her
+    split
+    · rename_i hcond
+      simp only [Bool.and_eq_true, Bool.not_eq_true'] at hcond
+      rw [List.flatMap_eq_nil_iff]
+      intro tr _
+      have htl : tnm.label = (nearFarLabels s.dir (.table em)).1 := by
+        have hmem : tnm ∈ m.nodes.filter (fun x => x.label == (nearFarLabels s.dir (.table em)).2) := by
+          rw [htnm]; simp
+        have h2 : tnm.label = (nearFarLabels s.dir (.table em)).2 := by simpa using (List.mem_filter.mp hmem).2
+        rw [h2, hrep]
+      have hlt' : (((db em.table).map (edgeOf em)).filter fun e => !(used ++ [edgeOf em er]).contains e).length < k := by
+        have := unusedTable_lt_of_mem ((db em.table).map (edgeOf em)) used (List.mem_map_of_mem her) hcond.2
+        omega
+      rw [walksFrom_nil_of_gt_table hu hT hnf htnm hrep k tnm tr (used ++ [edgeOf em er]) htl hlt']
+      rfl
+    · rfl
+
+private theorem forall2_map_left_snd {R : (List (GEdge α) × GNode α) → Row α → Prop}
+    (hR : ∀ e w r, R w r → R (e :: w.1, w.2) r) (e : GEdge α) :
+    ∀ {ws : List (List (GEdge α) × GNode α)} {rs : List (Row α)},
+      Forall2 R ws rs → Forall2 R (ws.map fun w => (e :: w.1, w.2)) rs
+  | [], [], .nil => .nil
+  | _ :: _, _ :: _, .cons h hs => .cons (hR e _ _ h) (forall2_map_left_snd hR e hs)
+
+include hv hlab in
+private theorem recTrailStep_sim {s : ExpandSpec} {nl : String} {em : EdgeMapping}
+    {near far : List String} {tnm : NodeMapping}
+    (hu : (relList m).filter (okRel s nl) = [.table em])
+    (hT : (relList m).filter (fun r => labelMatch s.relTypes r.type) = [.table em])
+    (hnf : nearFarKeys s.dir em = (near, far))
+    (htnm : m.nodes.filter (fun x => x.label == (nearFarLabels s.dir (.table em)).2) = [tnm])
+    (hrep : (nearFarLabels s.dir (.table em)).1 = (nearFarLabels s.dir (.table em)).2) :
+    ∀ (k : Nat) (nm : NodeMapping) (nr : Row α) (used : List (GEdge α)) (usedIds : List (List (Option α))),
+      nm.label = (nearFarLabels s.dir (.table em)).1 →
+      (∀ e ∈ used, ∃ r, EdgeFrom m db r e) →
+      (∀ id, id ∈ usedIds ↔ ∃ e ∈ used, EdgeFrom m db (.table em) e ∧ e.id = id) →
+      Forall2 (fun w (r : Row α) => ∃ tr ∈ db tnm.table, w.2 = nodeOf tnm tr ∧ ∀ c ∈ nodeCols tnm, r ("t." ++ c) = tr c)
+        (walksFrom (graphOf m db) s (k + 1) (nodeOf nm nr) used)
+        (recTrailStep (db em.table) (db tnm.table) near far em.id tnm.key (k + 1) (nm.key.map nr) usedIds)
+  | 0, nm, nr, used, usedIds, hnl, hrel, hids => by
+    have hem : em ∈ m.edges := by have := (okRel_of_filter hu).1; simpa [relList] using this
+    rw [walk_step hv hlab hu hT hnf htnm 0 nm nr used hnl, recTrailStep]
+    refine Forall2.flatMap_same fun er her => ?_
+    dsimp only
+    rw [usedIds_contains_eq hv hlab hu hem her hrel hids]
+    split
+    · simp only [walksFrom, List.flatMap_map, List.map_cons, List.map_nil, flatMap_single_eq_map]
+      refine Forall2.map_same fun tr htr => ⟨tr, (List.mem_filter.mp htr).1, rfl, fun c _ => ?_⟩
+      cases c; rfl
+    · exact .nil
+  | k + 1, nm, nr, used, usedIds, hnl, hrel, hids => by
+    have hem : em ∈ m.edges := by have := (okRel_of_filter hu).1; simpa [relList] using this
+    have htl : tnm.label = (nearFarLabels s.dir (.table em)).1 := by
+      have hmem : tnm ∈ m.nodes.filter (fun x => x.label == (nearFarLabels s.dir (.table em)).2) := by
+        rw [htnm]; simp
+      have h2 : tnm.label = (nearFarLabels s.dir (.table em)).2 := by simpa using (List.mem_filter.mp hmem).2
+      rw [h2, hrep]
+    rw [walk_step hv hlab hu hT hnf htnm (k + 1) nm nr used hnl, recTrailStep]
+    refine Forall2.flatMap_same fun er her => ?_
+    dsimp only
+    rw [usedIds_contains_eq hv hlab hu hem her hrel hids]
+    split
+    · refine Forall2.flatMap_same fun tr _ => ?_
+      have hrel' : ∀ e ∈ used ++ [edgeOf em er], ∃ r, EdgeFrom m db r e := by
+        intro e he; rcases List.mem_append.mp he with h1 | h2
+        · exact hrel e h1
+        · simp at h2; subst h2; exact ⟨.table em, hem, er, her, rfl⟩
+      have hids' : ∀ id, id ∈ usedIds ++ [em.id.map er] ↔ ∃ e ∈ used ++ [edgeOf em er], EdgeFrom m db (.table em) e ∧ e.id = id := by
+        intro id; simp only [List.mem_append, List.mem_singleton]
+        constructor
+        · rintro (h1 | rfl)
+          · obtain ⟨e, heu, heem, rfl⟩ := (hids id).mp h1; exact ⟨e, Or.inl heu, heem, rfl⟩
+          · exact ⟨edgeOf em er, Or.inr rfl, ⟨hem, er, her, rfl⟩, rfl⟩
+        · rintro ⟨e, heu | rfl, heem, rfl⟩
+          · exact Or.inl ((hids _).mpr ⟨e, heu, heem, rfl⟩)
+          · exact Or.inr rfl
+      have ih := recTrailStep_sim hu hT hnf htnm hrep k tnm tr (used ++ [edgeOf em er]) (usedIds ++ [em.id.map er]) htl hrel' hids'
+      exact forall2_map_left_snd (fun _ _ _ h => h) (edgeOf em er) ih
+    · exact .nil
+
+include hv hlab in
+theorem row_var_unbounded {s : ExpandSpec} {em : EdgeMapping} {near far : List String}
+    {tnm snm : NodeMapping} {sl sp : Nat} {spre : String} {F : Frag}
+    {prior : List (RelMapping × List Sql.Expr)} {S : Stack α} {lv : Level α} {g : BRow α}
+    (hu : (relList m).filter (okRel s snm.label) = [.table em])
+    (hT : (relList m).filter (fun r => labelMatch s.relTypes r.type) = [.table em])
+    (hnf : nearFarKeys s.dir em = (near, far))
+    (htnm : m.nodes.filter (fun x => x.label == (nearFarLabels s.dir (.table em)).2) = [tnm])
+    (hsk : snm.key ≠ [] ∧ snm.key.length = near.length)
+    (hmx : s.length.max = none) (hzero : s.length.min = 0 → snm = tnm)
+    (hrep : (nearFarLabels s.dir (.table em)).1 = (nearFarLabels s.dir (.table em)).2)
+    (hsrc : ctxSlot F.ctx s.source = some (.node sl sp snm spre)) (hsl : sl ≤ S.length)
+    (hFsc : F.ctx.all (fun p => p.2.scoped S.length lv.length) = true)
+    (hprior : historyEdges F.ctx s.history = .ok prior)
+    (hag : Agrees m db F.ctx g (S ++ [lv])) (hcl : Closed F.ctx g) :
+    Forall2 (fun g' lv' =>
+        Agrees m db ((s.target, .node S.length lv.length tnm "t.") :: match s.history with
+          | some h => (h, Slot.untracked) :: F.ctx
+          | none => F.ctx) g' (S ++ [lv']) ∧
+        Closed ((s.target, .node S.length lv.length tnm "t.") :: match s.history with
+          | some h => (h, Slot.untracked) :: F.ctx
+          | none => F.ctx) g')
+      (expandVar (graphOf m db) s g)
+      ((evalFroms db S [.item (.recTrail em.table near far em.id tnm.table tnm.key (nodeCols tnm)
+          s.length.min (nodeKey sl sp snm spre)
+          ((nodeCols tnm).map fun c => ("t." ++ c, Sql.Expr.col sl sp (spre ++ c)))
+          ((prior.filter fun p => p.1 == .table em).map (·.2)))] [lv]).filter fun lv' =>
+        holdsAll db (S ++ [lv']) []) := by
+  have hh : ∀ lv' : Level α, holdsAll db (S ++ [lv']) [] = true := fun _ => rfl
+  rw [List.filter_eq_self.mpr (fun x _ => hh x)]
+  simp only [evalFroms, evalItem, List.flatMap_cons, List.flatMap_nil, List.append_nil]
+  have hok := okRel_of_filter hu
+  obtain ⟨_, hk2, hk3⟩ := okRel_parts hok.2
+  have htm : tnm ∈ m.nodes := by
+    have : tnm ∈ m.nodes.filter (fun x => x.label == (nearFarLabels s.dir (.table em)).2) := by rw [htnm]; simp
+    exact (List.mem_filter.mp this).1
+  have htl : tnm.label = (nearFarLabels s.dir (.table em)).2 := by
+    have : tnm ∈ m.nodes.filter (fun x => x.label == (nearFarLabels s.dir (.table em)).2) := by rw [htnm]; simp
+    simpa using (List.mem_filter.mp this).2
+  have hem : em ∈ m.edges := by have := hok.1; simpa [relList] using this
+  rcases hag s.source _ hsrc with ⟨hsnm, nr, hnr, hgs, hcols⟩ | ⟨hnull, hcols⟩
+  rotate_left
+  · simp only [expandVar, hnull]
+    have hsk_eval : evalValues db (S ++ [lv]) [] (nodeKey sl sp snm spre) = snm.key.map (fun _ => (none : Option α)) := by
+      rw [evalValues_eq_map]; simp only [nodeKey, List.map_map, Function.comp_def, evalExpr]
+      exact List.map_congr_left fun c hc => hcols c (mem_nodeCols_key hc)
+    have hany : (evalValues db (S ++ [lv]) [] (nodeKey sl sp snm spre)).any Option.isNone = true := by
+      rw [hsk_eval]
+      obtain ⟨c, hcm⟩ := List.exists_mem_of_ne_nil _ hsk.1
+      exact List.any_eq_true.mpr ⟨none, List.mem_map.mpr ⟨c, hcm, rfl⟩, rfl⟩
+    simp [evalRecTrail, hany]; exact .nil
+  · simp only [expandVar, hgs, hmx, expandUnbounded]
+    have hsk_eval : evalValues db (S ++ [lv]) [] (nodeKey sl sp snm spre) = snm.key.map nr := by
+      rw [evalValues_eq_map]; simp only [nodeKey, List.map_map, Function.comp_def, evalExpr]
+      exact List.map_congr_left fun c hc => hcols c (mem_nodeCols_key hc)
+    have hnone_false : ((snm.key.map nr).any Option.isNone || (snm.key.map nr).isEmpty) = false := by
+      have hne : (snm.key.map nr).isEmpty = false := by
+        cases h : snm.key with | nil => exact absurd h hsk.1 | cons _ _ => rfl
+      have hna : (snm.key.map nr).any Option.isNone = false := by
+        rw [Bool.eq_false_iff]; intro ha
+        obtain ⟨x, hx, hxn⟩ := List.any_eq_true.mp ha
+        obtain ⟨c, hc, rfl⟩ := List.mem_map.mp hx
+        have := (hv.1 snm hsnm).1 nr hnr c hc
+        cases hrc : nr c <;> simp_all
+      simp [hne, hna]
+    simp only [evalRecTrail, hsk_eval, hnone_false, Bool.false_eq_true, if_false, List.map_flatMap]
+    -- Show G.edges.length ≥ (db em.table).length and tail range maps to []
+    have hle : (db em.table).length ≤ (graphOf m db).edges.length := by
+      have hfm : ∀ {β γ : Type} (f : β → List γ) (l : List β) (x : β), x ∈ l → (f x).length ≤ (l.flatMap f).length := by
+        intro β γ f l x hx
+        induction l with
+        | nil => simp at hx
+        | cons y ys ih =>
+          simp only [List.flatMap_cons, List.length_append]
+          rcases List.mem_cons.mp hx with rfl | hys
+          · omega
+          · have := ih hys; omega
+      have h1 := hfm (fun e => (db e.table).map (edgeOf e)) m.edges em hem
+      simp only [List.length_map] at h1
+      simp only [graphOf, List.length_append]
+      omega
+    have hrange_eq :
+        ((List.range' s.length.min ((graphOf m db).edges.length + 1 - s.length.min)).flatMap fun k =>
+          ((walksFrom (graphOf m db) s k (nodeOf snm nr) (historyOf g s.history)).filter
+            fun w => labelMatch s.targetLabels w.2.label).map fun w =>
+            setB (match s.history with | some h => setB g h (.path (historyOf g s.history ++ w.1)) | none => g)
+              s.target (.node w.2)) =
+        ((List.range' s.length.min ((db em.table).length + 1 - s.length.min)).flatMap fun k =>
+          ((walksFrom (graphOf m db) s k (nodeOf snm nr) (historyOf g s.history)).filter
+            fun w => labelMatch s.targetLabels w.2.label).map fun w =>
+            setB (match s.history with | some h => setB g h (.path (historyOf g s.history ++ w.1)) | none => g)
+              s.target (.node w.2)) := by
+      have hsplit : (graphOf m db).edges.length + 1 - s.length.min =
+          ((db em.table).length + 1 - s.length.min) +
+            ((graphOf m db).edges.length + 1 - max s.length.min ((db em.table).length + 1)) := by omega
+      rw [hsplit, ← List.range'_append, List.flatMap_append]
+      have htail : (List.range' (s.length.min + ((db em.table).length + 1 - s.length.min))
+          ((graphOf m db).edges.length + 1 - max s.length.min ((db em.table).length + 1))).flatMap (fun k =>
+          ((walksFrom (graphOf m db) s k (nodeOf snm nr) (historyOf g s.history)).filter
+            fun w => labelMatch s.targetLabels w.2.label).map fun w =>
+            setB (match s.history with | some h => setB g h (.path (historyOf g s.history ++ w.1)) | none => g)
+              s.target (.node w.2)) = [] := by
+        rw [List.flatMap_eq_nil_iff]
+        intro k hk
+        simp only [List.mem_range'] at hk
+        have hkgt : (db em.table).length < k := by omega
+        have hlt : (((db em.table).map (edgeOf em)).filter fun e => !(historyOf g s.history).contains e).length < k := by
+          have := List.length_filter_le (fun e => !(historyOf g s.history).contains e) ((db em.table).map (edgeOf em))
+          rw [List.length_map] at this; omega
+        rw [walksFrom_nil_of_gt_table hv hlab hu hT hnf htnm hrep k snm nr (historyOf g s.history) hk2.symm hlt]
+        rfl
+      rw [Nat.one_mul, htail, List.append_nil]
+    refine hrange_eq ▸ ?_
+    have hha := hist_agrees hag hcl hprior
+    have hrel_used : ∀ e ∈ historyOf g s.history, ∃ r, EdgeFrom m db r e := by
+      have aux : ∀ {hs : List (GEdge α)} {ps : List (RelMapping × List Sql.Expr)},
+          Forall2 (fun h p => EdgeFrom m db p.1 h ∧ p.2.map (evalExpr db (S ++ [lv]) []) = h.id) hs ps →
+          ∀ e ∈ hs, ∃ r, EdgeFrom m db r e := by
+        intro hs ps hfa
+        induction hfa with
+        | nil => intro _ he; simp at he
+        | cons hp _ ih =>
+          intro e he
+          rcases List.mem_cons.mp he with rfl | he'
+          · exact ⟨_, hp.1⟩
+          · exact ih e he'
+      exact aux hha
+    have hids_used : ∀ id, id ∈ evalValueLists db (S ++ [lv]) [] ((prior.filter fun p => p.1 == .table em).map (·.2)) ↔
+        ∃ e ∈ historyOf g s.history, EdgeFrom m db (.table em) e ∧ e.id = id := by
+      rw [evalValueLists_eq_map, List.map_map]
+      have aux : ∀ {hs : List (GEdge α)} {ps : List (RelMapping × List Sql.Expr)},
+          Forall2 (fun h p => EdgeFrom m db p.1 h ∧ p.2.map (evalExpr db (S ++ [lv]) []) = h.id) hs ps →
+          ∀ id, id ∈ (ps.filter fun p => p.1 == .table em).map (fun x => x.2.map (evalExpr db (S ++ [lv]) [])) ↔
+            ∃ e ∈ hs, EdgeFrom m db (.table em) e ∧ e.id = id := by
+        intro hs ps hfa
+        induction hfa with
+        | nil => intro _; simp
+        | @cons e p _ _ hp _ ih =>
+          intro id
+          simp only [List.filter_cons, List.mem_cons]
+          by_cases hpe : p.1 = .table em
+          · simp only [hpe, beq_self_eq_true, if_true, List.map_cons, List.mem_cons]
+            rw [ih id]
+            constructor
+            · rintro (rfl | ⟨e', he', heem, rfl⟩)
+              · exact ⟨e, Or.inl rfl, hpe ▸ hp.1, hp.2.symm⟩
+              · exact ⟨e', Or.inr he', heem, rfl⟩
+            · rintro ⟨e', rfl | he', heem, rfl⟩
+              · exact Or.inl hp.2.symm
+              · exact Or.inr ⟨e', he', heem, rfl⟩
+          · simp only [show (p.1 == .table em) = false from by simpa using hpe, Bool.false_eq_true, if_false]
+            rw [ih id]
+            constructor
+            · rintro ⟨e', he', heem, rfl⟩; exact ⟨e', Or.inr he', heem, rfl⟩
+            · rintro ⟨e', rfl | he', heem, rfl⟩
+              · exact absurd ((edge_eq_iff hv hlab hu heem hp.1).mp rfl).1 hpe
+              · exact ⟨e', he', heem, rfl⟩
+      exact aux hha
+    refine Forall2.flatMap_same (fun k hk => ?_)
+    have hw : Forall2 (fun w (r : Row α) => ∃ tr ∈ db tnm.table, w.2 = nodeOf tnm tr ∧ ∀ c ∈ nodeCols tnm, r ("t." ++ c) = tr c)
+        (walksFrom (graphOf m db) s k (nodeOf snm nr) (historyOf g s.history))
+        (Nat.rec
+          [lookupCell (evalNamedExprs db (S ++ [lv]) [] ((nodeCols tnm).map fun c => ("t." ++ c, Sql.Expr.col sl sp (spre ++ c))))]
+          (fun k' _ => recTrailStep (db em.table) (db tnm.table) near far em.id tnm.key (k' + 1) (snm.key.map nr)
+              (evalValueLists db (S ++ [lv]) [] ((prior.filter fun p => p.1 == .table em).map (·.2))))
+          k) := by
+      cases k with
+      | zero =>
+        have hz : s.length.min = 0 := by simp [List.mem_range'] at hk; omega
+        obtain rfl := hzero hz
+        simp only [walksFrom]
+        apply Forall2.cons _ Forall2.nil
+        refine ⟨nr, hnr, rfl, fun c hm => ?_⟩
+        rw [evalNamedExprs_eq_map, List.map_map]
+        have hnd : ((((nodeCols snm).map fun c => ("t." ++ c, Sql.Expr.col sl sp (spre ++ c))).map
+            fun p => (p.1, evalExpr db (S ++ [lv]) [] p.2)).map (·.1)).Nodup := by
+          rw [List.map_map, List.map_map]
+          exact nodup_map_inj (fun a b h => string_append_left_cancel "t." a b h) (uniqueBy_id_nodup _)
+        have hmem_pair : ("t." ++ c, evalExpr db (S ++ [lv]) [] (Sql.Expr.col sl sp (spre ++ c))) ∈
+            ((nodeCols snm).map fun x => ("t." ++ x, evalExpr db (S ++ [lv]) [] (Sql.Expr.col sl sp (spre ++ x)))) :=
+          List.mem_map.mpr ⟨c, hm, rfl⟩
+        have hlk : lookupCell ((nodeCols snm).map fun x => ("t." ++ x, evalExpr db (S ++ [lv]) [] (Sql.Expr.col sl sp (spre ++ x)))) ("t." ++ c) =
+            evalExpr db (S ++ [lv]) [] (Sql.Expr.col sl sp (spre ++ c)) := by
+          have hnd' : (((nodeCols snm).map fun x => ("t." ++ x, evalExpr db (S ++ [lv]) [] (Sql.Expr.col sl sp (spre ++ x)))).map (·.1)).Nodup := by
+            simpa [List.map_map] using hnd
+          have aux : ∀ (rows : List (String × Option α)) (k : String) (v : Option α),
+              (rows.map (·.1)).Nodup → (k, v) ∈ rows → lookupCell rows k = v := by
+            intro rows k v hnd_r hmem_r
+            induction rows with
+            | nil => simp at hmem_r
+            | cons p ps ih =>
+              simp only [List.map_cons, List.nodup_cons] at hnd_r
+              simp only [lookupCell, List.find?_cons]
+              rcases List.mem_cons.mp hmem_r with rfl | hps
+              · simp
+              · have hne : (p.1 == k) = false := by
+                  rw [beq_eq_false_iff_ne]; intro heq; rw [heq] at hnd_r
+                  exact hnd_r.1 (List.mem_map.mpr ⟨_, hps, rfl⟩)
+                rw [hne]; exact ih hnd_r.2 hps
+          exact aux _ _ _ hnd' hmem_pair
+        simpa [evalExpr, hcols c hm] using hlk
+      | succ k' =>
+        exact recTrailStep_sim hv hlab hu hT hnf htnm hrep k' snm nr (historyOf g s.history)
+          (evalValueLists db (S ++ [lv]) [] ((prior.filter fun p => p.1 == .table em).map (·.2)))
+          hk2.symm hrel_used hids_used
+    have hw' : Forall2 (fun w (r : Row α) => ∃ tr ∈ db tnm.table, w.2 = nodeOf tnm tr ∧ ∀ c ∈ nodeCols tnm, r ("t." ++ c) = tr c)
+        (walksFrom (graphOf m db) s k (nodeOf snm nr) (historyOf g s.history))
+        (match k with
+          | 0 => [lookupCell (evalNamedExprs db (S ++ [lv]) [] ((nodeCols tnm).map fun c => ("t." ++ c, Sql.Expr.col sl sp (spre ++ c))))]
+          | k' + 1 => recTrailStep (db em.table) (db tnm.table) near far em.id tnm.key (k' + 1) (snm.key.map nr)
+              (evalValueLists db (S ++ [lv]) [] ((prior.filter fun p => p.1 == .table em).map (·.2)))) := by
+      cases k <;> exact hw
+    have hf := hw'.filter (p := fun w => labelMatch s.targetLabels w.2.label) (q := fun _ => true)
+      (fun w row ⟨tr, _, hw2, _⟩ => by show labelMatch s.targetLabels w.2.label = true; rw [hw2]; simp [nodeOf, htl, hk3])
+    rw [List.filter_eq_self.mpr (fun _ _ => rfl)] at hf
+    refine hf.map (fun w row ⟨tr, htr, hw2, hcl'⟩ => ?_)
+    have hA0 : Agrees m db F.ctx g (S ++ [lv ++ [row]]) :=
+      Agrees.grow S lv _ lv.length (Nat.le_refl _) hFsc hag
+    have hbase : Agrees m db (match s.history with
+        | some h => (h, Slot.untracked) :: F.ctx
+        | none => F.ctx) (match s.history with
+        | some h => setB g h (.path (historyOf g s.history ++ w.1))
+        | none => g) (S ++ [lv ++ [row]]) ∧
+        Closed (match s.history with
+        | some h => (h, Slot.untracked) :: F.ctx
+        | none => F.ctx) (match s.history with
+        | some h => setB g h (.path (historyOf g s.history ++ w.1))
+        | none => g) := by
+      cases s.history with
+      | none => exact ⟨hA0, hcl⟩
+      | some h => exact ⟨hA0.cons h trivial, hcl.setB h _ _⟩
+    refine ⟨hbase.1.cons s.target (Or.inl ⟨htm, tr, htr, by rw [hw2], fun col hc => ?_⟩), hbase.2.setB _ _ _⟩
+    have := lookupCol_at S lv [row] 0 _ rfl ("t." ++ col)
+    simp only [Nat.add_zero] at this
+    rw [this]; exact hcl' col hc
+
+end VarUnbounded
+
 end CypherLean

@@ -220,6 +220,28 @@ theorem evalValues_ext (db : Tables α) (k w : Nat) (ext : Level α) :
     simp only [evalValues, evalExpr_ext db k w ext e T T' grp grp' h hw hg hgw hk hs.1,
       evalValues_ext db k w ext es T T' grp grp' h hw hg hgw hk hs.2]
 
+theorem evalValueLists_ext (db : Tables α) (k w : Nat) (ext : Level α) :
+    ∀ (xs : List (List Expr)) (T T' : Stack α) (grp grp' : List (Level α)),
+      Ext k ext T T' → Wide k w T → GrpExt k ext T grp grp' → GrpWide k w T grp →
+      k < T.length → exprListsScoped k w (T.length - 1) xs = true →
+      evalValueLists db T' grp' xs = evalValueLists db T grp xs
+  | [], _, _, _, _, _, _, _, _, _, _ => rfl
+  | x :: xs, T, T', grp, grp', h, hw, hg, hgw, hk, hs => by
+    simp only [exprListsScoped, Bool.and_eq_true] at hs
+    simp only [evalValueLists, evalValues_ext db k w ext x T T' grp grp' h hw hg hgw hk hs.1,
+      evalValueLists_ext db k w ext xs T T' grp grp' h hw hg hgw hk hs.2]
+
+theorem evalNamedExprs_ext (db : Tables α) (k w : Nat) (ext : Level α) :
+    ∀ (xs : List (String × Expr)) (T T' : Stack α) (grp grp' : List (Level α)),
+      Ext k ext T T' → Wide k w T → GrpExt k ext T grp grp' → GrpWide k w T grp →
+      k < T.length → namedExprsScoped k w (T.length - 1) xs = true →
+      evalNamedExprs db T' grp' xs = evalNamedExprs db T grp xs
+  | [], _, _, _, _, _, _, _, _, _, _ => rfl
+  | (_, e) :: xs, T, T', grp, grp', h, hw, hg, hgw, hk, hs => by
+    simp only [namedExprsScoped, Bool.and_eq_true] at hs
+    simp only [evalNamedExprs, evalExpr_ext db k w ext e T T' grp grp' h hw hg hgw hk hs.1,
+      evalNamedExprs_ext db k w ext xs T T' grp grp' h hw hg hgw hk hs.2]
+
 theorem evalArms_ext (db : Tables α) (k w : Nat) (ext : Level α) :
     ∀ (arms : List (Expr × Expr)) (T T' : Stack α) (grp grp' : List (Level α)), Ext k ext T T' → Wide k w T →
       GrpExt k ext T grp grp' → GrpWide k w T grp → k < T.length →
@@ -276,6 +298,15 @@ theorem evalItem_ext (db : Tables α) (k w : Nat) (ext : Level α) :
     simp only [Item.scoped] at hs
     simp only [evalItem, evalSelect_ext db k w ext q (S ++ [lv]) (S' ++ [lv]) (h.snoc hk lv) (hw.snoc hk lv)
       (by simpa using hs)]
+  | .recTrail _ _ _ _ _ _ _ _ sk sc prior, S, S', lv, h, hw, hk, hs => by
+    simp only [Item.scoped, Bool.and_eq_true] at hs
+    have hsk := evalValues_ext db k w ext sk (S ++ [lv]) (S' ++ [lv]) [] []
+      (h.snoc hk lv) (hw.snoc hk lv) (by simp [GrpExt]) (by simp [GrpWide]) (by simp; omega) (by simpa using hs.1.1)
+    have hsc := evalNamedExprs_ext db k w ext sc (S ++ [lv]) (S' ++ [lv]) [] []
+      (h.snoc hk lv) (hw.snoc hk lv) (by simp [GrpExt]) (by simp [GrpWide]) (by simp; omega) (by simpa using hs.1.2)
+    have hp := evalValueLists_ext db k w ext prior (S ++ [lv]) (S' ++ [lv]) [] []
+      (h.snoc hk lv) (hw.snoc hk lv) (by simp [GrpExt]) (by simp [GrpWide]) (by simp; omega) (by simpa using hs.2)
+    simp only [evalItem, hsk, hsc, hp]
 
 theorem crossItems_ext (db : Tables α) (k w : Nat) (ext : Level α) :
     ∀ (is : List Item) (S S' : Stack α) (acc : List (Level α)), Ext k ext S S' → Wide k w S → k < S.length →

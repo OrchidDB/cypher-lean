@@ -272,22 +272,45 @@ fn render_expr(v: &Json, lvl: usize) -> Result<Expr, String> {
             .iter()
             .map(|e| render_expr(e, lvl))
             .collect::<Result<Vec<_>, _>>()?;
-        let cast_int = |e: Expr| Expr::Cast {
+        let cast_ty = |e: Expr, ty: ast::DataType| Expr::Cast {
             kind: ast::CastKind::DoubleColon,
             expr: Box::new(Expr::Nested(Box::new(e))),
-            data_type: ast::DataType::Integer(None),
+            data_type: ty,
             array: false,
             format: None,
         };
+        let cast_int = |e: Expr| cast_ty(e, ast::DataType::Integer(None));
+        let cast_bigint = |e: Expr| cast_ty(e, ast::DataType::BigInt(None));
+        let cast_f64 = |e: Expr| cast_ty(e, ast::DataType::DoublePrecision);
+        let cast_num = |e: Expr| cast_ty(e, ast::DataType::Numeric(ast::ExactNumberInfo::None));
+        let cast_text = |e: Expr| cast_ty(e, ast::DataType::Text);
+        let cast_bool = |e: Expr| cast_ty(e, ast::DataType::Boolean);
+        let pg_expr = |sql: &str| -> Result<Expr, String> {
+            use datafusion::sql::sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
+            Parser::new(&PostgreSqlDialect {})
+                .try_with_sql(sql)
+                .map_err(|e| e.to_string())?
+                .parse_expr()
+                .map_err(|e| e.to_string())
+        };
         return Ok(match (name, args.as_slice()) {
-            ("toLower", [a]) => fn_call("LOWER", vec![a.clone()], false, None),
-            ("toUpper", [a]) => fn_call("UPPER", vec![a.clone()], false, None),
+            ("pi", []) => fn_call("PI", vec![], false, None),
+            ("e", []) => fn_call("EXP", vec![cast_f64(num_expr(1))], false, None),
+            ("rand", []) => fn_call("RANDOM", vec![], false, None),
+            ("tolower", [a]) => fn_call("LOWER", vec![a.clone()], false, None),
+            ("toupper", [a]) => fn_call("UPPER", vec![a.clone()], false, None),
             ("trim", [a]) => fn_call("BTRIM", vec![a.clone()], false, None),
             ("ltrim", [a]) => fn_call("LTRIM", vec![a.clone()], false, None),
             ("rtrim", [a]) => fn_call("RTRIM", vec![a.clone()], false, None),
             ("reverse", [a]) => fn_call("REVERSE", vec![a.clone()], false, None),
             ("replace", [a, b, c]) => {
                 fn_call("REPLACE", vec![a.clone(), b.clone(), c.clone()], false, None)
+            }
+            ("split", [a, b]) => {
+                fn_call("STRING_TO_ARRAY", vec![a.clone(), b.clone()], false, None)
+            }
+            ("regex_match" | "regexp_full_match", [a, b]) => {
+                pg_expr(&format!("({a}) ~ ('^(?:' || ({b}) || ')$')"))?
             }
             ("left", [a, b]) => fn_call("LEFT", vec![a.clone(), cast_int(b.clone())], false, None),
             ("right", [a, b]) => {
@@ -313,6 +336,68 @@ fn render_expr(v: &Json, lvl: usize) -> Result<Expr, String> {
                     false,
                     None,
                 )
+            }
+            ("ceil", [a]) => fn_call("CEIL", vec![cast_f64(a.clone())], false, None),
+            ("floor", [a]) => fn_call("FLOOR", vec![cast_f64(a.clone())], false, None),
+            ("round", [a]) => {
+                cast_f64(fn_call("ROUND", vec![cast_num(a.clone())], false, None))
+            }
+            ("round", [a, b]) => cast_f64(fn_call(
+                "ROUND",
+                vec![cast_num(a.clone()), cast_int(b.clone())],
+                false,
+                None,
+            )),
+            ("sign", [a]) => cast_bigint(fn_call("SIGN", vec![a.clone()], false, None)),
+            ("sqrt", [a]) => fn_call("SQRT", vec![cast_f64(a.clone())], false, None),
+            ("exp", [a]) => fn_call("EXP", vec![cast_f64(a.clone())], false, None),
+            ("log", [a]) => fn_call("LN", vec![cast_f64(a.clone())], false, None),
+            ("log10", [a]) => fn_call("LOG", vec![cast_f64(a.clone())], false, None),
+            ("sin", [a]) => fn_call("SIN", vec![cast_f64(a.clone())], false, None),
+            ("cos", [a]) => fn_call("COS", vec![cast_f64(a.clone())], false, None),
+            ("tan", [a]) => fn_call("TAN", vec![cast_f64(a.clone())], false, None),
+            ("cot", [a]) => fn_call("COT", vec![cast_f64(a.clone())], false, None),
+            ("asin", [a]) => fn_call("ASIN", vec![cast_f64(a.clone())], false, None),
+            ("acos", [a]) => fn_call("ACOS", vec![cast_f64(a.clone())], false, None),
+            ("atan", [a]) => fn_call("ATAN", vec![cast_f64(a.clone())], false, None),
+            ("degrees", [a]) => fn_call("DEGREES", vec![cast_f64(a.clone())], false, None),
+            ("radians", [a]) => fn_call("RADIANS", vec![cast_f64(a.clone())], false, None),
+            ("haversin", [a]) => {
+                pg_expr(&format!("((1.0::double precision - COS(({a})::double precision)) / 2.0::double precision)"))?
+            }
+            ("isnan", [a]) => pg_expr(&format!("(({a})::double precision = 'NaN'::double precision)"))?,
+            ("negate", [a]) => Expr::UnaryOp {
+                op: UnaryOperator::Minus,
+                expr: Box::new(Expr::Nested(Box::new(a.clone()))),
+            },
+            ("atan2", [a, b]) => {
+                fn_call("ATAN2", vec![cast_f64(a.clone()), cast_f64(b.clone())], false, None)
+            }
+            ("pow" | "power", [a, b]) => {
+                fn_call("POWER", vec![cast_f64(a.clone()), cast_f64(b.clone())], false, None)
+            }
+            ("cypher_convert.tostring", [a]) => cast_text(a.clone()),
+            ("cypher_convert.tointeger", [a]) => cast_bigint(a.clone()),
+            ("cypher_convert.tofloat", [a]) => cast_f64(a.clone()),
+            ("cypher_convert.toboolean", [a]) => cast_bool(a.clone()),
+            ("cypher_range", [a, b]) => pg_expr(&format!(
+                "ARRAY(SELECT v FROM generate_series(({a})::bigint, ({b})::bigint) AS _g(v))"
+            ))?,
+            ("cypher_range", [a, b, c]) => pg_expr(&format!(
+                "ARRAY(SELECT v FROM generate_series(({a})::bigint, ({b})::bigint, ({c})::bigint) AS _g(v))"
+            ))?,
+            ("head", [a]) => pg_expr(&format!("({a})[1]"))?,
+            ("last", [a]) => pg_expr(&format!("({a})[CARDINALITY({a})]"))?,
+            ("tail", [a]) => pg_expr(&format!("({a})[2:CARDINALITY({a})]"))?,
+            ("isempty", [a]) => {
+                let arg = match a {
+                    Expr::Value(ValueWithSpan {
+                        value: Value::SingleQuotedString(_),
+                        ..
+                    }) => cast_text(a.clone()),
+                    _ => a.clone(),
+                };
+                pg_expr(&format!("(to_jsonb({arg}) IN ('[]'::jsonb, '\"\"'::jsonb))"))?
             }
             ("cypher_coalesce", _) => fn_call("COALESCE", args, false, None),
             _ => return Err(format!("unsupported SQL function {name}")),
@@ -395,6 +480,156 @@ fn render_item(v: &Json, lvl: usize, pos: usize) -> Result<TableFactor, String> 
         b.alias(Some(table_alias(&a, &["value"])))
             .array_exprs(vec![render_expr(e, lvl)?]);
         return b.build().map_err(|e| e.to_string());
+    }
+    if let Some(rt) = obj.get("recTrail") {
+        let edge_table = rt["edgeTable"].as_str().ok_or("recTrail.edgeTable")?;
+        let target_table = rt["targetTable"].as_str().ok_or("recTrail.targetTable")?;
+        let near: Vec<&str> = rt["near"]
+            .as_array()
+            .ok_or("recTrail.near")?
+            .iter()
+            .map(|x| x.as_str().ok_or("recTrail.near elem"))
+            .collect::<Result<_, _>>()?;
+        let far: Vec<&str> = rt["far"]
+            .as_array()
+            .ok_or("recTrail.far")?
+            .iter()
+            .map(|x| x.as_str().ok_or("recTrail.far elem"))
+            .collect::<Result<_, _>>()?;
+        let edge_id: Vec<&str> = rt["edgeId"]
+            .as_array()
+            .ok_or("recTrail.edgeId")?
+            .iter()
+            .map(|x| x.as_str().ok_or("recTrail.edgeId elem"))
+            .collect::<Result<_, _>>()?;
+        let target_key: Vec<&str> = rt["targetKey"]
+            .as_array()
+            .ok_or("recTrail.targetKey")?
+            .iter()
+            .map(|x| x.as_str().ok_or("recTrail.targetKey elem"))
+            .collect::<Result<_, _>>()?;
+        let target_cols: Vec<&str> = rt["targetCols"]
+            .as_array()
+            .ok_or("recTrail.targetCols")?
+            .iter()
+            .map(|x| x.as_str().ok_or("recTrail.targetCols elem"))
+            .collect::<Result<_, _>>()?;
+        let min_depth = rt["minDepth"].as_u64().ok_or("recTrail.minDepth")?;
+        let src_key: Vec<Expr> = rt["srcKey"]
+            .as_array()
+            .ok_or("recTrail.srcKey")?
+            .iter()
+            .map(|e| render_expr(e, lvl))
+            .collect::<Result<_, _>>()?;
+        let src_cols: Vec<(String, Expr)> = rt["srcCols"]
+            .as_array()
+            .ok_or("recTrail.srcCols")?
+            .iter()
+            .map(|p| {
+                Ok((
+                    p["name"].as_str().ok_or("recTrail.srcCols.name")?.to_owned(),
+                    render_expr(&p["expr"], lvl)?,
+                ))
+            })
+            .collect::<Result<_, String>>()?;
+        let prior_ids: Vec<Vec<Expr>> = rt["priorIds"]
+            .as_array()
+            .ok_or("recTrail.priorIds")?
+            .iter()
+            .map(|xs| {
+                xs.as_array()
+                    .ok_or("recTrail.priorIds elem")?
+                    .iter()
+                    .map(|e| render_expr(e, lvl))
+                    .collect::<Result<Vec<_>, String>>()
+            })
+            .collect::<Result<_, _>>()?;
+
+        let qi = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+        let col_list = target_cols
+            .iter()
+            .map(|c| qi(&format!("t.{c}")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let base_proj = src_cols
+            .iter()
+            .map(|(n, e)| format!("{e} AS {}", qi(n)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let base_where = if src_key.is_empty() {
+            "FALSE".to_string()
+        } else {
+            src_key
+                .iter()
+                .map(|k| format!("({k}) IS NOT NULL"))
+                .collect::<Vec<_>>()
+                .join(" AND ")
+        };
+        let edge_id_expr = format!(
+            "to_jsonb(ARRAY[{}])::TEXT",
+            edge_id
+                .iter()
+                .map(|c| format!("(\"_e\".{})::TEXT", qi(c)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let step_proj = target_cols
+            .iter()
+            .map(|c| format!("\"_t\".{} AS {}", qi(c), qi(&format!("t.{c}"))))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let on_near = target_key
+            .iter()
+            .zip(near.iter())
+            .map(|(tk, nc)| format!("\"_r\".{} = \"_e\".{}", qi(&format!("t.{tk}")), qi(nc)))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let on_far = far
+            .iter()
+            .zip(target_key.iter())
+            .map(|(fc, tk)| format!("\"_e\".{} = \"_t\".{}", qi(fc), qi(tk)))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let mut step_where = vec![format!("NOT (({edge_id_expr}) = ANY(\"_r\".\"_visited\"))")];
+        for pid in &prior_ids {
+            let eqs = edge_id
+                .iter()
+                .zip(pid.iter())
+                .map(|(c, pe)| format!("\"_e\".{} = ({pe})", qi(c)))
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            if !eqs.is_empty() {
+                step_where.push(format!("NOT ({eqs})"));
+            }
+        }
+        let rec_sql = format!(
+            "WITH RECURSIVE \"__rec\" (\"_depth\", \"_visited\", {col_list}) AS (\
+             SELECT 0 AS \"_depth\", ARRAY[]::TEXT[] AS \"_visited\", {base_proj} WHERE {base_where} \
+             UNION ALL \
+             SELECT \"_r\".\"_depth\" + 1, \"_r\".\"_visited\" || ({edge_id_expr}), {step_proj} \
+             FROM \"__rec\" AS \"_r\" \
+             INNER JOIN {} AS \"_e\" ON {on_near} \
+             INNER JOIN {} AS \"_t\" ON {on_far} \
+             WHERE {}\
+             ) SELECT {col_list} FROM \"__rec\" WHERE \"_depth\" >= {min_depth}",
+            qi(edge_table),
+            qi(target_table),
+            step_where.join(" AND "),
+        );
+        use datafusion::sql::sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
+        let mut stmts = Parser::parse_sql(&PostgreSqlDialect {}, &rec_sql)
+            .map_err(|e| format!("recTrail SQL parse error: {e} in {rec_sql}"))?;
+        let Some(ast::Statement::Query(q)) = stmts.pop() else {
+            return Err("recTrail did not parse as Query".into());
+        };
+        let mut b = DerivedRelationBuilder::default();
+        b.lateral(true).subquery(q).alias(Some(table_alias(&a, &[])));
+        let mut rel = RelationBuilder::default();
+        rel.derived(b);
+        return rel
+            .build()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "empty recTrail relation".to_string());
     }
     Err(format!("unsupported FROM item: {v}"))
 }

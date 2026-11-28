@@ -116,27 +116,37 @@ theorem sim_expand {m : Mapping} {db : Tables α} (hv : ValidDb m db) {lvl base 
     cases r with
     | computed => cases hF
     | table em =>
-      simp only [bind_ok, ensure_ok, pure_ok] at hF
-      obtain ⟨_, hT, hF⟩ := hF
+      simp only [bind_ok, ensure_ok, pure_ok, nearFarKeys_eq] at hF
+      obtain ⟨_, hT, tnm, htnm, _, hzero, _, hk1, _, hk2, _, hk3, prior, hprior, _, hpb, _, hsl, hF⟩ := hF
       have hT' : (relList m).filter (fun r => labelMatch s.relTypes r.type) = [.table em] := by simpa using hT
+      have hu := relMapping_filter hr
+      have heval : ∀ r, eval (graphOf m db) (.graphExpand s input) r =
+          (eval (graphOf m db) input r).map (·.flatMap (expandVar (graphOf m db) s)) := by
+        intro r; simp [eval, hsupp, hsh]
+      obtain ⟨hsc1, hsc2⟩ := Frag.scoped_parts hsc
+      have hsrc' := ctxLookup_ok hsrc
       cases hmx : s.length.max with
-      | none => rw [hmx] at hF; cases hF
+      | none =>
+        rw [hmx] at hF
+        simp only [bind_ok, ensure_ok, pure_ok] at hF
+        obtain ⟨_, hrep, _, _, rfl⟩ := hF
+        rw [show F.conds = F.conds ++ [] from (List.append_nil _).symm]
+        apply sim_of_rows _ ih hsc heval
+        intro S lv g hS hlv hg hgc
+        subst hS
+        rw [← hlv]
+        exact row_var_unbounded hv hlab hu hT' rfl (findUnique_filter htnm) (checkKeys_ok hk3) hmx
+          (fun hz => by simpa [hz] using hzero) (by simpa using hrep) hsrc' (by simpa using hsl) (by rwa [hlv])
+          hprior hg hgc
       | some mx =>
         rw [hmx] at hF
-        simp only [bind_ok, ensure_ok, pure_ok, nearFarKeys_eq] at hF
-        obtain ⟨y, hy, _, hrep, tnm, htnm, _, hzero, _, hk1, _, hk2, _, hk3, prior, hprior, _, hpb, _, hsl, hF⟩ := hF
-        cases hy
+        simp only [bind_ok, ensure_ok, pure_ok] at hF
+        obtain ⟨_, hrep, hF⟩ := hF
         split at hF
         · cases hF
         · rename_i c cs hq
           simp only [bind_ok, pure_ok] at hF
           obtain ⟨_, rfl, rfl⟩ := hF
-          have hu := relMapping_filter hr
-          have heval : ∀ r, eval (graphOf m db) (.graphExpand s input) r =
-              (eval (graphOf m db) input r).map (·.flatMap (expandVar (graphOf m db) s)) := by
-            intro r; simp [eval, hsupp, hsh]
-          obtain ⟨hsc1, hsc2⟩ := Frag.scoped_parts hsc
-          have hsrc' := ctxLookup_ok hsrc
           rw [show F.conds = F.conds ++ [] from (List.append_nil _).symm]
           apply sim_of_rows _ ih hsc heval
           intro S lv g hS hlv hg hgc

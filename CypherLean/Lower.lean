@@ -389,7 +389,7 @@ def walkLength (em : EdgeMapping) (near far : List String) (tnm : NodeMapping) (
       [] [.isNotNull (.col sl sp (pre ++ nm.key.headD ""))] none [] 0 none
   | k+1 => walkQ em near far tnm k l sl sp nm pre prior
 
-/-- `*min..max`: a LATERAL union of the walks of each length. -/
+/-- `*min..max` (LATERAL union) or `*min..` (LATERAL `WITH RECURSIVE` trail). -/
 def lowerVarHop (m : Mapping) (lvl base : Nat) (F : Frag) (s : ExpandSpec)
     (sl sp : Nat) (snm : NodeMapping) (spre : String) : Except String Frag := do
   let .table em ← relMapping m s snm.label | throw "variable-length hops need a table relationship"
@@ -399,10 +399,6 @@ def lowerVarHop (m : Mapping) (lvl base : Nat) (F : Frag) (s : ExpandSpec)
   let (near, far) := match s.dir with
     | .inbound => (em.targetKey, em.sourceKey)
     | _ => (em.sourceKey, em.targetKey)
-  let mx ← match s.length.max with
-    | some n => pure n
-    | none => throw "unbounded variable-length hops are not supported"
-  ensure (nearL == farL || mx ≤ 1) "a repeated hop must return to its own label"
   let tnm ← findUnique m.nodes (fun nm => nm.label == farL) s!"node mapping for {farL}"
   ensure (s.length.min != 0 || snm == tnm) "a zero-length branch needs the source and target node mapping to agree"
   checkKeys near tnm.key "relationship source"
@@ -412,16 +408,28 @@ def lowerVarHop (m : Mapping) (lvl base : Nat) (F : Frag) (s : ExpandSpec)
   ensure (prior.all fun p => p.2.all (·.levelsBelow (lvl + 1)))
     "relationship history must come from enclosing rows"
   ensure (sl ≤ lvl) "internal: hop source below its query level"
-  let lengths := List.range' s.length.min (mx + 1 - s.length.min)
-  let names := (nodeCols tnm).map ("t." ++ ·)
-  let q ← match lengths.map (fun k => walkLength em near far tnm k (lvl + 1) sl sp snm spre prior) with
-    | [] => throw "empty length range"
-    | c :: cs => pure (cs.foldl (fun acc x => Sql.Select.unionAll names acc x) c)
   let f := base + width F.froms
   let ctx := match s.history with
     | some h => (h, Slot.untracked) :: F.ctx
     | none => F.ctx
-  pure ⟨F.froms ++ [.item (.lateral q)], F.conds, (s.target, .node lvl f tnm "t.") :: ctx⟩
+  match s.length.max with
+  | some mx => do
+    ensure (nearL == farL || mx ≤ 1) "a repeated hop must return to its own label"
+    let lengths := List.range' s.length.min (mx + 1 - s.length.min)
+    let names := (nodeCols tnm).map ("t." ++ ·)
+    let q ← match lengths.map (fun k => walkLength em near far tnm k (lvl + 1) sl sp snm spre prior) with
+      | [] => throw "empty length range"
+      | c :: cs => pure (cs.foldl (fun acc x => Sql.Select.unionAll names acc x) c)
+    pure ⟨F.froms ++ [.item (.lateral q)], F.conds, (s.target, .node lvl f tnm "t.") :: ctx⟩
+  | none => do
+    ensure (nearL == farL) "an unbounded variable-length hop must return to its own label"
+    ensure (!em.id.isEmpty) "unbounded variable-length hops require a relationship id"
+    let srcKey := nodeKey sl sp snm spre
+    let srcCols := (nodeCols tnm).map fun c => ("t." ++ c, Sql.Expr.col sl sp (spre ++ c))
+    let priorIds := (prior.filter fun p => p.1 == .table em).map (·.2)
+    let item := Sql.Item.recTrail em.table near far em.id tnm.table tnm.key (nodeCols tnm)
+      s.length.min srcKey srcCols priorIds
+    pure ⟨F.froms ++ [.item item], F.conds, (s.target, .node lvl f tnm "t.") :: ctx⟩
 
 def lowerExpand (m : Mapping) (lvl base : Nat) (F : Frag) (s : ExpandSpec) : Except String Frag := do
   ensure (expandSupported s) "unsupported expansion (direction, path value, or length)"

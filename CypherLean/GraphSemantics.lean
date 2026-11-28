@@ -181,14 +181,30 @@ def callKind (name : String) (arity : Nat) : Option CallKind :=
   | none =>
     if name = "cypher_order_key" ∧ arity = 1 then some .orderKey
     else if name = "size" ∧ arity = 1 then some .size
-    else if name = "abs" ∧ arity = 1 then some .abs
-    else if name = "mod" ∧ arity = 2 then some .mod
-    else if (name = "toLower" ∨ name = "toUpper" ∨ name = "trim" ∨ name = "ltrim" ∨
-        name = "rtrim" ∨ name = "reverse") ∧ arity = 1 then some (.fn name)
-    else if (name = "left" ∨ name = "right") ∧ arity = 2 then some (.fn name)
-    else if name = "replace" ∧ arity = 3 then some (.fn name)
-    else if name = "substring" ∧ (arity = 2 ∨ arity = 3) then some (.fn name)
-    else if name = "cypher_coalesce" ∧ arity ≥ 1 then some (.fn name)
+    else
+    let lo := name.toLower
+    if lo = "cypher_order_key" ∧ arity = 1 then some .orderKey
+    else if lo = "size" ∧ arity = 1 then some .size
+    else if lo = "abs" ∧ arity = 1 then some .abs
+    else if lo = "mod" ∧ arity = 2 then some .mod
+    else if (lo = "pi" ∨ lo = "e" ∨ lo = "rand") ∧ arity = 0 then some (.fn lo)
+    else if (lo = "tolower" ∨ lo = "toupper" ∨ lo = "trim" ∨ lo = "ltrim" ∨
+        lo = "rtrim" ∨ lo = "reverse" ∨ lo = "ceil" ∨ lo = "floor" ∨
+        lo = "round" ∨ lo = "sign" ∨ lo = "sqrt" ∨ lo = "exp" ∨ lo = "log" ∨
+        lo = "log10" ∨ lo = "sin" ∨ lo = "cos" ∨ lo = "tan" ∨ lo = "cot" ∨
+        lo = "asin" ∨ lo = "acos" ∨ lo = "atan" ∨ lo = "degrees" ∨ lo = "radians" ∨
+        lo = "haversin" ∨ lo = "isnan" ∨ lo = "negate" ∨ lo = "head" ∨ lo = "last" ∨
+        lo = "tail" ∨ lo = "isempty" ∨
+        lo = "cypher_convert.tostring" ∨ lo = "cypher_convert.tointeger" ∨
+        lo = "cypher_convert.tofloat" ∨ lo = "cypher_convert.toboolean") ∧ arity = 1 then
+      some (.fn lo)
+    else if (lo = "left" ∨ lo = "right" ∨ lo = "split" ∨ lo = "regex_match" ∨ lo = "regexp_full_match" ∨
+        lo = "atan2" ∨ lo = "pow" ∨ lo = "power" ∨ lo = "round" ∨
+        lo = "cypher_range") ∧ arity = 2 then
+      some (.fn lo)
+    else if (lo = "replace" ∨ lo = "cypher_range") ∧ arity = 3 then some (.fn lo)
+    else if lo = "substring" ∧ (arity = 2 ∨ arity = 3) then some (.fn lo)
+    else if lo = "cypher_coalesce" ∧ arity ≥ 1 then some (.fn lo)
     else none
 
 def cmpOfBinary : BinaryOp → Option CmpOp
@@ -279,7 +295,7 @@ def expandSupported (s : ExpandSpec) : Bool :=
   s.pathUpdate == .none &&
   if singleHop s then s.targetMode == .bindNew || s.targetMode == .existing
   else s.targetMode == .bindNew && s.relBinding.isNone &&
-    (s.length.max.all (s.length.min ≤ ·)) && s.length.max.isSome
+    (s.length.max.all (s.length.min ≤ ·))
 
 /-- The near and far endpoint identities of an edge for a traversal direction. -/
 def ends (dir : Direction) (e : GEdge α) : (String × List (Option α)) × (String × List (Option α)) :=
