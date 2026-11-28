@@ -48,6 +48,7 @@ instance : Scalar Int where
   truth_ofBool b := by cases b <;> rfl
   ofLit_null := rfl
   ofLit_bool b := by cases b <;> rfl
+  ofLit_zero := rfl
 
 def person : NodeMapping := ⟨"Person", "person", ["id"], [("name", "name")]⟩
 def knows : EdgeMapping := ⟨"KNOWS", "knows", "Person", "Person", ["src"], ["dst"], ["kid"], []⟩

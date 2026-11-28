@@ -76,11 +76,15 @@ Decisions (2026-11-27):
   - `CypherLean/Optimize/Rewrite.lean`: `RewritesTo`, `rewritesTo_sound`,
     derivation-emitting `optimize` / `optimizeSql`, `optimization_correct`, and
     `ResultContract_optimize`.
+  - `CypherLean/Optimize/Decorrelate.lean` (`decorrelateSql_sound`) and
+    `CypherLean/Optimize/CountDecorrelate.lean` (`countDecorrelate_sound`): LATERAL
+    decorrelation, composed with the filter simplifier as `optimizeFor m` in
+    `CypherLean/Optimize/Pipeline.lean` (`optimizeFor_correct`, `ResultContract_optimizeFor`).
 - **End-to-End Composition & FFI (`end_to_end`):**
   - `CypherLean/Proof/EndToEnd.lean`: `compileOptimized_verified`, `compileCypher`,
     `end_to_end`, `end_to_end_match_where_return`, `end_to_end_return`.
   - `CypherLean/FFI.lean`: `orchid_lean_compile` runs `compileOptimized`;
-    `orchid_lean_compile_cypher` runs `check → elaborate → lowerPlan → optimizeSql`.
+    `orchid_lean_compile_cypher` runs `check → elaborate → lowerPlan → optimizeFor`.
 - **Spec + TCK harness:**
   - `CypherLean/Cypher/{Syntax,Temporal,Value,Graph,Functions,Semantics,Check,Json,Run}.lean`.
   - Trust boundary: OrchidDB's ANTLR parser + parse-tree lowering

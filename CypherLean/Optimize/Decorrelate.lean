@@ -225,7 +225,7 @@ private theorem flatMap_congr {β γ : Type} {xs : List β} {f g : β → List �
     simp only [List.flatMap_cons, h a (List.mem_cons_self ..),
       ih (fun x hx => h x (List.mem_cons_of_mem _ hx))]
 
-private theorem evalSelect_mk_congr (db : Tables α)
+theorem evalSelect_mk_congr (db : Tables α)
     (S S' : Stack α) (d : Bool) (items items' : List (Expr × String))
     (froms froms' : List From) (filter filter' : List Expr)
     (grp grp' : Option (List Expr))

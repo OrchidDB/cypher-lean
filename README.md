@@ -46,14 +46,19 @@ The lowering proofs (`lower_sim` in `CypherLean/Proof/Main.lean`) cover:
 
 Unbounded variable-length trails (`*`, `*min..`) lower to `Sql.Item.recTrail` (`LATERAL (WITH RECURSIVE ...)` with injective edge-ID trail uniqueness), proved in `CypherLean/Proof/VarHop.lean` (`row_var_unbounded`) and `CypherLean/Proof/Recursive.lean` (`evalRecQuery_fixpoint`, `walksFrom_nil_of_gt_edges`, `expandUnbounded_complete`).
 
-### 2. Certified SQL optimization, fixed-point reductions & LATERAL decorrelation (`CypherLean/Optimize/Rewrite.lean`, `CypherLean/Optimize/RecTrailReduce.lean`, `CypherLean/Optimize/Decorrelate.lean`)
+### 2. Certified SQL optimization, decorrelation & fixed-point reductions (`CypherLean/Optimize/`)
 
-`RewritesTo` is an inductive equivalence relation on `Sql.Select`. The optimizer returns a query paired with its soundness derivation (`optimize : (q : Select) → { q' : Select // RewritesTo q q' }`), preserving both evaluation and `ResultContract`:
+`RewritesTo` is an inductive equivalence relation on `Sql.Select`. The filter simplifier returns a query paired with its soundness derivation (`optimize : (q : Select) → { q' : Select // RewritesTo q q' }`).
+
+Every query the compiler emits goes through `optimizeFor m` (`CypherLean/Optimize/Pipeline.lean`). It decorrelates `LATERAL` joins (see below), then simplifies filters. `compileOptimized_verified` and `end_to_end` are stated over its output:
 
 ```lean
-theorem optimization_correct {α : Type} [Scalar α] [DecidableEq α]
-    (db : Tables α) (q : Query) :
-    evalQuery db (optimizeSql q) = evalQuery db q
+theorem optimizeFor_correct {α : Type} [Scalar α] [DecidableEq α]
+    (m : Mapping) (db : Tables α) (q : Query) :
+    evalQuery db (optimizeFor m q) = evalQuery db q
+
+theorem ResultContract_optimizeFor {m : Mapping} {q : Query} (h : ResultContract m q) :
+    ResultContract m (optimizeFor m q)
 ```
 
 `CypherLean/Optimize/RecTrailReduce.lean` proves exact conditions under which an unbounded fixed-point trail (`WITH RECURSIVE`) reduces identically to a **non-recursive** normal SQL query:
@@ -83,40 +88,79 @@ WHERE "p"."id" = 1
 
 Similarly, for `MATCH (p:Person)-[:WORKS_AT*2..]->(c:Company)`, `evalRecTrail_nonchainable_ge2` proves the result is identically empty (`[]`), and for an org-chart hierarchy with maximum depth `B = 3` (`rank(manager) < rank(report) ≤ 3`), `recTrailStep_dag_rank_nil` proves `[:MANAGES*1..]` reduces identically to a 3-branch non-recursive `UNION ALL` (depths 1, 2, 3) with zero recursion.
 
-#### Formally Verified LATERAL Join Decorrelation (`CypherLean/Optimize/Decorrelate.lean`)
+#### Formally Verified LATERAL Join Decorrelation (`CypherLean/Optimize/Decorrelate.lean`, `CypherLean/Optimize/CountDecorrelate.lean`)
 
-Decorrelating `LATERAL` joins is notoriously subtle under SQL bag semantics (the COUNT bug on `GROUP BY`, NULL-padding on `LEFT JOIN`, per-outer-row top-K on `LIMIT`, and row-order / multiplicity preservation). `CypherLean/Optimize/Decorrelate.lean` proves two exact, bag- and order-preserving decorrelation rules with all soundness preconditions machine-checked:
+Decorrelation is a common source of optimizer bugs under SQL bag semantics. The classic examples are the COUNT bug (a missing group reads `NULL` or loses the row instead of `0`), NULL padding on `LEFT JOIN`, per-row top-K on `LIMIT`, and broken multiplicities or row order. The compiler runs two decorrelation rules, each proved exact (same rows, multiplicities, NULLs and order on every database). The pipeline keeps a decorrelated query only when it passes the proved output checker (`checkOutput`), so the static `ResultContract` is re-established by `checkOutput_sound`, not assumed.
 
-1. **Uncorrelated `LATERAL` → Plain Derived Table (`evalItem_lateral_to_derived`, `decorrelateSql_sound`)**: Whenever a `LATERAL` subquery `q` at nesting depth `k` never references level `k` (`q.noLevel k = true`), shifting all higher level references down by 1 (`q.shiftDown k`) turns `.lateral q` into an uncorrelated `.derived` table with identical evaluation at every stack depth. The bottom-up pass `decorrelateSql` composes safely across arbitrarily nested chains of `LATERAL` joins, `LEFT JOIN`s, `GROUP BY`, `DISTINCT`, `ORDER BY`, `LIMIT`, and `UNION ALL`:
-   ```lean
-   theorem decorrelateSql_sound (db : Tables α) (q : Query) :
-       evalQuery db (decorrelateSql q) = evalQuery db q
-   ```
-2. **Correlated Filter-Pull-Up Decorrelation (`evalFroms_lateral_filter_pullup`)**: For a correlated `CROSS JOIN LATERAL (SELECT items FROM R_froms WHERE R_local ++ R_corr)`, pulling the correlated predicates `R_corr` up into the enclosing `WHERE` (as `lifted`) and turning the subquery into an uncorrelated `.derived` table is proved exact **under explicit machine-checked side conditions**: `distinct = false`, `groupBy = none`, `orderBy = []`, `offset = 0`, `limit = none`, and a `CROSS JOIN` (not `LEFT JOIN`) — statically excluding the COUNT, NULL-padding, and top-K counterexamples.
+**Rule 1: uncorrelated `LATERAL` → plain derived table (`decorrelateSql_sound`).** A `LATERAL` subquery at depth `k` that never reads level `k` (`q.noLevel k`) becomes `.derived (q.shiftDown k)`. The pass works bottom-up through nested `LATERAL`s, `LEFT JOIN`s, subqueries, `GROUP BY`, `DISTINCT`, `ORDER BY`, `LIMIT` and `UNION ALL`:
 
-For example, a correlated bounded-hop `LATERAL` whose correlation lives purely in `WHERE`:
+```lean
+theorem decorrelateSql_sound (db : Tables α) (q : Query) :
+    evalQuery db (decorrelateSql q) = evalQuery db q
+```
+
+```cypher
+MATCH (p:Person) RETURN p.name AS n, COUNT { MATCH (e:Employee) } AS k
+```
 ```sql
--- Before (correlated LATERAL):
-SELECT ...
+-- before:  … FROM "people" AS "t0_0" CROSS JOIN LATERAL (SELECT … FROM (SELECT COUNT(*) … FROM "employees" …)) AS "t0_1"
+-- after:   … FROM "people" AS "t0_0" CROSS JOIN         (SELECT … FROM (SELECT COUNT(*) … FROM "employees" …)) AS "t0_1"
+```
+
+**Rule 2: correlated `COUNT` subquery → grouped `LEFT JOIN` (`countDecorrelate_sound`).** `COUNT { … }` lowers to a correlated scalar subquery, which the database evaluates once per outer row. `countDecorrelate` turns it into one grouped aggregate that is joined back to the outer rows and reads `0` for outer rows with no group:
+
+```cypher
+MATCH (p:Person)
+RETURN p.name AS n, COUNT { MATCH (p)-[:KNOWS]->(:Employee) } AS k
+```
+
+Before (as lowered):
+```sql
+SELECT "t0_0"."display_name" AS "n", "t0_1"."__cypher_count_subquery_0" AS "k"
 FROM "people" AS "t0_0"
 CROSS JOIN LATERAL (
-  SELECT "t1_0"."id" AS "t.id", "t1_0"."tenant" AS "t.tenant", "t1_0"."display_name" AS "t.name"
-  FROM "people" AS "t1_0"
-  WHERE "t1_0"."active" = true AND "t1_0"."tenant" = "t0_0"."tenant"
+  SELECT "t1_0"."__cypher_count_subquery_value_1" AS "__cypher_count_subquery_0"
+  FROM (SELECT COUNT(*) AS "__cypher_count_subquery_value_1"
+        FROM "links" AS "t1_0" CROSS JOIN "employees" AS "t1_1"
+        WHERE ("t0_0"."tenant" = "t1_0"."tenant") AND ("t0_0"."id" = "t1_0"."person_id")
+          AND ("t1_0"."tenant" = "t1_1"."tenant") AND ("t1_0"."employee_id" = "t1_1"."id")) AS "t1_0"
 ) AS "t0_1"
-WHERE "t0_0"."id" = 1
-
--- After (decorrelated plain derived table + lifted join predicate):
-SELECT ...
-FROM "people" AS "t0_0"
-CROSS JOIN (
-  SELECT "t0_0"."id" AS "t.id", "t0_0"."tenant" AS "t.tenant", "t0_0"."display_name" AS "t.name"
-  FROM "people" AS "t0_0"
-  WHERE "t0_0"."active" = true
-) AS "t0_1"
-WHERE "t0_1"."t.tenant" = "t0_0"."tenant" AND "t0_0"."id" = 1
 ```
-In contrast, a ranked computed relationship (`ORDER BY score DESC LIMIT 1` inside `LATERAL`) violates `limit = none` and is **not** decorrelated by filter-pull-up, keeping per-outer-row top-1 semantics intact.
+
+After (what `cypher-lean --emit sql` prints):
+```sql
+SELECT "t0_0"."display_name" AS "n",
+       CASE WHEN ("t0_1"."__cypher_count_subquery_0" IS NULL) THEN 0
+            ELSE "t0_1"."__cypher_count_subquery_0" END AS "k"
+FROM "people" AS "t0_0"
+LEFT OUTER JOIN (
+  SELECT "t0_0"."tenant" AS "__ck0", "t0_0"."person_id" AS "__ck1",
+         COUNT(*) AS "__cypher_count_subquery_0"
+  FROM "links" AS "t0_0" CROSS JOIN "employees" AS "t0_1"
+  WHERE ("t0_0"."tenant" = "t0_1"."tenant") AND ("t0_0"."employee_id" = "t0_1"."id")
+  GROUP BY "t0_0"."tenant", "t0_0"."person_id"
+) AS "t0_1" ON (("t0_0"."tenant" = "t0_1"."__ck0") AND ("t0_0"."id" = "t0_1"."__ck1"))
+```
+
+```lean
+theorem countDecorrelate_sound (db : Tables α) (q : Query) :
+    evalQuery db (countDecorrelate q) = evalQuery db q
+```
+
+The proof covers the cases that make the naive rewrite wrong:
+- **Outer rows with no match.** A plain join would drop these rows, and a `LEFT JOIN` without the `CASE` would read `NULL`. Here they read `0`.
+- **NULLs.** A NULL correlation value, or a NULL inner key, matches no group.
+- **Duplicates.** Duplicate outer rows are each kept once, and each outer row matches at most one group.
+- **The outer query.** Outer `WHERE`, `GROUP BY`, aggregates, `DISTINCT`, `ORDER BY`, `LIMIT` and `UNION ALL` branches all preserve their results.
+
+Two facts make it sound for every `Scalar`: SQL `=` on non-NULL values is the same equality `GROUP BY` uses, and the literal `0` is the count of an empty group (the `Scalar.ofLit_zero` law). The pass checks its side conditions and otherwise leaves the query unchanged:
+- The `LATERAL` is the last FROM entry of the top-level query, or of a `UNION ALL` branch.
+- The outer projections, filter and grouping keys contain no subqueries, and the outer query is not an implicit global aggregate.
+- Each inner `WHERE` conjunct either ignores the outer row or is `outer.c = inner.d`, and at least one such equality exists.
+
+On a local PostgreSQL with adversarial data (NULL `tenant`/`id` on both sides, duplicate outer rows, duplicate links, links to missing employees, people with no links), 10 `COUNT { … }` queries were run in their `LATERAL` and decorrelated forms. They returned identical results: 9 row-for-row, plus 1 `DISTINCT` query without `ORDER BY` that returned the same rows in a different order. The 10 queries covered `WHERE`, `ORDER BY … LIMIT`, `DISTINCT`, outer `WITH … count(*)`, `sum(COUNT {…})`, an inner filter, two `COUNT`s, `UNION ALL` and a `COUNT` after a hop. The two nested queries (`WITH … count(*)` and `sum(COUNT {…})`) are outside the rewrite's scope and stay `LATERAL`.
+
+**Proved but not run: correlated filter pull-up (`evalFroms_lateral_filter_pullup`).** For `CROSS JOIN LATERAL (SELECT items FROM R WHERE local ++ corr)` with no `DISTINCT`, grouping, ordering, `OFFSET` or `LIMIT`, moving `corr` into the enclosing `WHERE` (as `lifted`) over an uncorrelated derived table is proved exact. The theorem takes `lifted` as a semantic hypothesis, and the compiler currently emits no query of this shape, so the pipeline does not apply it. A ranked computed relationship (`ORDER BY score DESC LIMIT 1` inside `LATERAL`) violates `limit = none` and keeps its per-row top-1 semantics.
 
 ### 3. OpenCypher 9 specification, elaboration, and composition (`CypherLean/Cypher/`, `CypherLean/Elaborate/`, `CypherLean/Proof/EndToEnd.lean`)
 

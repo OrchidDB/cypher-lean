@@ -204,6 +204,7 @@ instance : Scalar CypherScalar where
   truth_ofBool _ := rfl
   ofLit_null := rfl
   ofLit_bool _ := rfl
+  ofLit_zero := rfl
 
 /-! ## Graph Embedding: `PGraph CypherScalar → Cypher.Graph` -/
 

@@ -66,6 +66,8 @@ class Scalar (α : Type) where
   truth_ofBool : ∀ b, truth (ofBool b) = some b
   ofLit_null : ofLit .null = none
   ofLit_bool : ∀ b, ofLit (.bool b) = some (ofBool b)
+  /-- The SQL literal `0` is the count of an empty group. -/
+  ofLit_zero : ofLit (.int 0) = some (ofNat 0)
 
 def uniqueBy [DecidableEq β] (f : γ → β) : List γ → List γ
   | [] => []

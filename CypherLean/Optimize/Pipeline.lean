@@ -1,0 +1,101 @@
+import CypherLean.Optimize.Rewrite
+import CypherLean.Optimize.Decorrelate
+import CypherLean.Optimize.CountDecorrelate
+
+/-!
+# The certified SQL optimization pipeline
+
+`optimizeFor m q` is what the compiler emits after lowering:
+
+1. `decorrelateChecked m`: correlated `COUNT` subqueries become a grouped
+   `LEFT JOIN` (`countDecorrelate`, proved exact by `countDecorrelate_sound`), then
+   uncorrelated `LATERAL` joins become plain derived tables (`decorrelateSql`, proved
+   exact by `decorrelateSql_sound`). The result is kept only when it passes the proved
+   output checker `checkOutput m`, so the static `ResultContract` is re-established by
+   `checkOutput_sound` rather than assumed;
+2. `optimizeSql`: the derivation-emitting filter simplifier (`optimization_correct`).
+
+Both steps preserve rows, multiplicities and order on every database, the declared
+output column names, and `ResultContract m`.
+-/
+
+namespace CypherLean.Sql
+
+open CypherLean
+
+/-! ## Output names are untouched by decorrelation -/
+
+private theorem itemsDecorrelate_names (lvl : Nat) :
+    ∀ its : List (Expr × String), (itemsDecorrelate lvl its).map Prod.snd = its.map Prod.snd
+  | [] => rfl
+  | (_, _) :: rest => by simp [itemsDecorrelate, itemsDecorrelate_names lvl rest]
+
+theorem Select.decorrelate_outputNames (lvl : Nat) :
+    ∀ q : Select, (q.decorrelate lvl).outputNames = q.outputNames
+  | .mk .. => by simp [Select.decorrelate, Select.outputNames, itemsDecorrelate_names]
+  | .unionAll .. => by simp [Select.decorrelate, Select.outputNames]
+
+theorem decorrelateSql_outputNames (q : Query) : (decorrelateSql q).outputNames = q.outputNames :=
+  Select.decorrelate_outputNames 0 q
+
+/-! ## Decorrelation with a re-checked output contract -/
+
+/-- Both decorrelation passes. -/
+def decorrelateAll (q : Query) : Query := decorrelateSql (countDecorrelate q)
+
+theorem decorrelateAll_sound {α : Type} [Scalar α] [DecidableEq α] (db : Tables α) (q : Query) :
+    evalQuery db (decorrelateAll q) = evalQuery db q := by
+  rw [decorrelateAll, decorrelateSql_sound, countDecorrelate_sound]
+
+theorem decorrelateAll_outputNames (q : Query) : (decorrelateAll q).outputNames = q.outputNames := by
+  rw [decorrelateAll, decorrelateSql_outputNames, countDecorrelate_outputNames]
+
+/-- Decorrelate, keeping the result only when it passes the output checker. -/
+def decorrelateChecked (m : Mapping) (q : Query) : Query :=
+  match checkOutput m (decorrelateAll q) with
+  | .ok () => decorrelateAll q
+  | .error _ => q
+
+theorem decorrelateChecked_correct {α : Type} [Scalar α] [DecidableEq α]
+    (m : Mapping) (db : Tables α) (q : Query) :
+    evalQuery db (decorrelateChecked m q) = evalQuery db q := by
+  unfold decorrelateChecked
+  split
+  · exact decorrelateAll_sound db q
+  · rfl
+
+theorem decorrelateChecked_outputNames (m : Mapping) (q : Query) :
+    (decorrelateChecked m q).outputNames = q.outputNames := by
+  unfold decorrelateChecked
+  split
+  · exact decorrelateAll_outputNames q
+  · rfl
+
+theorem ResultContract_decorrelateChecked {m : Mapping} {q : Query} (h : ResultContract m q) :
+    ResultContract m (decorrelateChecked m q) := by
+  unfold decorrelateChecked
+  split
+  · rename_i hc; exact checkOutput_sound _ hc
+  · exact h
+
+/-! ## The pipeline -/
+
+/-- Decorrelate `LATERAL` joins, then simplify filters. -/
+def optimizeFor (m : Mapping) (q : Query) : Query := optimizeSql (decorrelateChecked m q)
+
+/-- **`optimizeFor_correct`**: the full SQL optimizer preserves rows, multiplicities
+and order on every database. -/
+theorem optimizeFor_correct {α : Type} [Scalar α] [DecidableEq α]
+    (m : Mapping) (db : Tables α) (q : Query) :
+    evalQuery db (optimizeFor m q) = evalQuery db q := by
+  rw [optimizeFor, optimization_correct, decorrelateChecked_correct]
+
+theorem optimizeFor_outputNames (m : Mapping) (q : Query) :
+    (optimizeFor m q).outputNames = q.outputNames := by
+  rw [optimizeFor, optimizeSql_outputNames, decorrelateChecked_outputNames]
+
+theorem ResultContract_optimizeFor {m : Mapping} {q : Query} (h : ResultContract m q) :
+    ResultContract m (optimizeFor m q) :=
+  ResultContract_optimize (ResultContract_decorrelateChecked h)
+
+end CypherLean.Sql

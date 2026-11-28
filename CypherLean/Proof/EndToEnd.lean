@@ -1,6 +1,6 @@
 import CypherLean.Elaborate.Clauses
 import CypherLean.Proof.Output
-import CypherLean.Optimize.Rewrite
+import CypherLean.Optimize.Pipeline
 
 /-!
 # End-to-End Correctness Composition (`Cypher AST → Graph IR → SQL IR → Optimized SQL IR`)
@@ -12,9 +12,10 @@ equivalence theorem:
    semantics on `embedGraph G` (exact row-for-row `OutRowRel G`).
 2. `lowerPlan_correct`: `GraphIR.Plan → Sql.Query` preserves Graph IR semantics
    on `graphOf m db` for every `ValidDb m db`, plus `ResultContract m q`.
-3. `optimization_correct`: `Sql.Query → Sql.optimizeSql q` preserves SQL
-   evaluation row-for-row (with identical multiplicities and order) and
-   preserves `ResultContract m`.
+3. `optimizeFor_correct`: `Sql.Query → Sql.optimizeFor m q` (LATERAL
+   decorrelation, then filter simplification) preserves SQL evaluation
+   row-for-row (with identical multiplicities and order) and preserves
+   `ResultContract m`.
 
 Together, `end_to_end` proves that for every accepted Cypher query `q`, mapping `m`,
 and valid database `db`, the openCypher evaluation of `q` on `embedGraph (graphOf m db)`
@@ -29,7 +30,7 @@ open Sql GraphIR Elaborate
 /-- Lower a Graph IR request and run the certified SQL optimizer. -/
 def compileOptimized (req : Request) : Except String Sql.Query := do
   let q ← compile req
-  pure (Sql.optimizeSql q)
+  pure (Sql.optimizeFor req.mapping q)
 
 /-- End-to-end verified Graph IR → Optimized SQL IR theorem. -/
 theorem compileOptimized_verified {req : Request} {q' : Sql.Query}
@@ -40,22 +41,22 @@ theorem compileOptimized_verified {req : Request} {q' : Sql.Query}
   simp only [compileOptimized, bind_ok, pure_ok] at h
   obtain ⟨q, hq, rfl⟩ := h
   obtain ⟨hc, hn, heval⟩ := compile_verified hq
-  refine ⟨ResultContract_optimize hc, ?_, ?_⟩
-  · rw [optimizeSql_outputNames]; exact hn
+  refine ⟨ResultContract_optimizeFor hc, ?_, ?_⟩
+  · rw [optimizeFor_outputNames]; exact hn
   · intro α _ _ db hv
-    rw [optimization_correct db q]
+    rw [optimizeFor_correct req.mapping db q]
     exact heval db hv
 
 /-- Full end-to-end Cypher AST → Graph IR → SQL IR → Optimized SQL IR compiler. -/
 def compileCypher (m : Mapping) (q : Cypher.Query) : Except String Sql.Query := do
   let plan ← Elaborate.elaborate q
   let sql ← lowerPlan m plan
-  pure (Sql.optimizeSql sql)
+  pure (Sql.optimizeFor m sql)
 
 /-- **General End-to-End Composition Theorem (`end_to_end`):**
 Given any Cypher query `q` that compiles via `compileCypher m q = .ok sql'`
 (passing through `elaborate q = .ok plan`, `lowerPlan m plan = .ok sql`,
-and `sql' = optimizeSql sql`), whenever `plan` satisfies `elaboration_correct`
+and `sql' = optimizeFor m sql`), whenever `plan` satisfies `elaboration_correct`
 against `q` on `graphOf m db`, the optimized SQL query `sql'` satisfies
 `ResultContract m sql'` and evaluates on `db` to rows in exact
 `Forall2 (OutRowRel (graphOf m db))` correspondence with `Cypher.run`. -/
@@ -79,13 +80,13 @@ theorem end_to_end
   have hsql := lowerPlan_correct hv plan sql hlower
   rw [hgrows] at hsql
   cases hsql
-  refine ⟨ResultContract_optimize (lowerPlan_resultContract hlower), ?_⟩
-  rw [optimization_correct db sql]
+  refine ⟨ResultContract_optimizeFor (lowerPlan_resultContract hlower), ?_⟩
+  rw [optimizeFor_correct m db sql]
   exact hrel
 
 /-- **Concrete End-to-End Theorem for `MATCH (v:L) [WHERE p] RETURN items [SKIP s] [LIMIT l]`:**
 Composes `elaboration_correct_match_where_return`, `lowerPlan_correct`, and
-`optimization_correct` with zero unproved assumptions. -/
+`optimizeFor_correct` with zero unproved assumptions. -/
 theorem end_to_end_match_where_return
     (m : Mapping) (db : Tables CypherScalar) (hv : ValidDb m db)
     (params : List (String × Cypher.Value)) (procs : Cypher.Procs)
@@ -119,7 +120,7 @@ theorem end_to_end_match_where_return
     hrun
 
 /-- **Concrete End-to-End Theorem for standalone `RETURN items [SKIP s] [LIMIT l]`:**
-Composes `elaboration_correct_return`, `lowerPlan_correct`, and `optimization_correct`. -/
+Composes `elaboration_correct_return`, `lowerPlan_correct`, and `optimizeFor_correct`. -/
 theorem end_to_end_return
     (m : Mapping) (db : Tables CypherScalar) (hv : ValidDb m db)
     (params : List (String × Cypher.Value)) (procs : Cypher.Procs)
