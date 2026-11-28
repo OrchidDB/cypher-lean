@@ -15,10 +15,11 @@ RETURN p.name AS person, e.name AS employee
 ```
 
 ```bash
-./target/debug/cypher-lean examples/mapping.json < examples/optional.cypher
+./target/debug/cypher-lean examples/mapping.json --emit sql < examples/optional.cypher
+./target/debug/cypher-lean examples/mapping.json --emit sql --params '{"minId": 1}' < query.cypher
 ```
 
-Lean validates the plan against the mapping, lowers it to a positional SQL IR (here: `people LEFT JOIN (links, employees)` on the composite `(tenant, id)` keys, projecting `display_name` from FROM positions `0` and `2`), runs the certified filter simplifier, and rejects queries that cannot be safely lowered (ambiguous column types, unsafe numeric coercions, division by zero, invalid PostgreSQL output identifiers, missing mappings).
+Lean validates the plan against the mapping, lowers it to a positional SQL IR (here: `people LEFT JOIN (links, employees)` on the composite `(tenant, id)` keys, projecting `display_name` from FROM positions `0` and `2`), runs the certified filter simplifier, renders PostgreSQL SQL (`--emit sql`, via `sqlparser` AST), and rejects queries that cannot be safely lowered (ambiguous column types, unsafe numeric coercions, division by zero, invalid PostgreSQL output identifiers, missing mappings).
 
 ## What is proved
 
@@ -43,9 +44,9 @@ The lowering proofs (`lower_sim` in `CypherLean/Proof/Main.lean`) cover:
 - static PostgreSQL output contracts (valid identifier names, 63-byte UTF-8 limit, column type inference, `UNION` type compatibility)
 - rewrite and completeness witnesses (`ColumnScan`, `HopWitness`, `OptionalWitness`, `FilterSwap`)
 
-Unbounded variable-length trails (`*`, `*min..`) and `WITH RECURSIVE` semi-naive fixpoint semantics are modeled in `CypherLean/Proof/Recursive.lean` (`evalRecQuery_fixpoint`, `walksFrom_nil_of_gt_edges`, `expandUnbounded_complete`).
+Unbounded variable-length trails (`*`, `*min..`) lower to `Sql.Item.recTrail` (`LATERAL (WITH RECURSIVE ...)` with injective edge-ID trail uniqueness), proved in `CypherLean/Proof/VarHop.lean` (`row_var_unbounded`) and `CypherLean/Proof/Recursive.lean` (`evalRecQuery_fixpoint`, `walksFrom_nil_of_gt_edges`, `expandUnbounded_complete`).
 
-### 2. Certified SQL optimization (`CypherLean/Optimize/Rewrite.lean`)
+### 2. Certified SQL optimization & fixed-point reductions (`CypherLean/Optimize/Rewrite.lean`, `CypherLean/Optimize/RecTrailReduce.lean`)
 
 `RewritesTo` is an inductive equivalence relation on `Sql.Select`. The optimizer returns a query paired with its soundness derivation (`optimize : (q : Select) → { q' : Select // RewritesTo q q' }`), preserving both evaluation and `ResultContract`:
 
@@ -54,6 +55,33 @@ theorem optimization_correct {α : Type} [Scalar α] [DecidableEq α]
     (db : Tables α) (q : Query) :
     evalQuery db (optimizeSql q) = evalQuery db q
 ```
+
+`CypherLean/Optimize/RecTrailReduce.lean` proves exact conditions under which an unbounded fixed-point trail (`WITH RECURSIVE`) reduces identically to a **non-recursive** normal SQL query:
+
+1. **Trail Finiteness & Cardinality Bound (`recTrailStep_gt_avail`, `evalRecTrail_eq_bounded`)**: Because trails forbid reusing any edge ID (`!usedIds.contains eid`), any trail has length `≤ availEdges ≤ edges.length`. For any known bound `B ≥ edges.length`, `evalRecTrail` is provably identical to the finite non-recursive union of depths `minDepth..B`.
+2. **Disjoint-Endpoint / Non-Chainable Elimination (`recTrailStep_nonchainable_ge2`, `evalRecTrail_nonchainable_one`, `evalRecTrail_nonchainable_ge2`)**: Whenever no target row's key can match any edge's source key (e.g., bipartite or disjoint-label relationships), no trail of length `≥ 2` exists — so `minDepth = 1` reduces identically to a **single non-recursive 1-hop join**, and `minDepth ≥ 2` reduces identically to the **empty relation `[]`**.
+3. **Bounded-Depth Acyclic DAG Reduction (`recTrailStep_dag_rank_nil`)**: Whenever a rank function strictly increases across every edge and is bounded above by `B`, no trail exceeds length `B - rank curKey`, reducing `WITH RECURSIVE` identically to a non-recursive union up to depth `B`.
+
+#### Example: Disjoint-Endpoint Fixed-Point Elimination (`Person -[:WORKS_AT*1..]-> Company`)
+
+Consider an unbounded trail over a bipartite relationship where `WORKS_AT` edges go from `people(id)` to `companies(id)` (disjoint endpoint domains, so no `Company` key ever matches a `WORKS_AT` source key):
+
+```cypher
+MATCH (p:Person {id: 1})-[:WORKS_AT*1..]->(c:Company)
+RETURN c.id AS cid, c.name AS name
+```
+
+In general, `*1..` lowers to a `LATERAL (WITH RECURSIVE ...)` fixed-point CTE. Because `evalRecTrail_nonchainable_one` proves that all depths `k ≥ 2` evaluate to `[]`, the recursive query is **provably identical** to a single plain 1-hop join:
+
+```sql
+SELECT "c"."id" AS "cid", "c"."name" AS "name"
+FROM "people" AS "p"
+INNER JOIN "works_at" AS "e" ON "p"."id" = "e"."person_id"
+INNER JOIN "companies" AS "c" ON "e"."company_id" = "c"."id"
+WHERE "p"."id" = 1
+```
+
+Similarly, for `MATCH (p:Person)-[:WORKS_AT*2..]->(c:Company)`, `evalRecTrail_nonchainable_ge2` proves the result is identically empty (`[]`), and for an org-chart hierarchy with maximum depth `B = 3` (`rank(manager) < rank(report) ≤ 3`), `recTrailStep_dag_rank_nil` proves `[:MANAGES*1..]` reduces identically to a 3-branch non-recursive `UNION ALL` (depths 1, 2, 3) with zero recursion.
 
 ### 3. OpenCypher 9 specification, elaboration, and composition (`CypherLean/Cypher/`, `CypherLean/Elaborate/`, `CypherLean/Proof/EndToEnd.lean`)
 
@@ -134,6 +162,145 @@ Running `tools/tck_spec.py` against `cypher-lean --spec-server` on the pinned op
 Skipped scenarios (382 of 3,897 total):
 - 318 updating queries (`CREATE`/`MERGE`/`SET`/`DELETE`/`REMOVE`) — outside the read-only specification
 - 64 `rand()` queries — nondeterministic, not modeled in a pure deterministic semantics (compile-time error checks on `rand()`, such as `RETURN count(rand())`, are still executed and pass)
+
+## Live PostgreSQL Execution & Visual SQL Inspection (`--emit sql`)
+
+### 1. Differential Verification Against Local PostgreSQL
+
+Tested against local PostgreSQL over a multi-tenant composite-key relational schema (`people`, `employees`, `links` (`KNOWS`), cyclic `follows` (`FOLLOWS`: `Alice → Bob → Carol → Alice`)):
+- **34 / 34** compiled to PostgreSQL SQL and executed cleanly (0 compile errors, 0 Postgres errors)
+- **32 / 32** openCypher-9-spec queries matched Lean's `specRun` **row-for-row** (including 4 cyclic `WITH RECURSIVE` trail queries)
+- **2 / 2** extension queries (`=~` regex and `isEmpty('')`) returned the exact expected rows in PostgreSQL
+
+### 2. Full openCypher 9 TCK Corpus Through PostgreSQL
+
+Running the 3,897-scenario openCypher 9 TCK corpus through `cypher-lean --emit sql` (strictly typed relational `CREATE TEMP TABLE` mappings per label/relationship — no schemaless graph layout) against local PostgreSQL:
+
+| Category | Count | Notes |
+|---|---:|---|
+| **`pg_pass` (exact match vs TCK expected)** | **1,412** | **0** `unsupported function` and **0** `quantifier inputs` rejects |
+| **`pg_err` (PostgreSQL execution error)** | **117** | 116 in `expressions/temporal`, **1** non-temporal |
+| **`pg_diff` (result mismatch)** | **426** | 406 in `expressions/temporal` (PG 6-digit µs vs 9-digit ns & UTC), 20 non-temporal |
+| `compile_reject` | 610 | Fail-closed rejections (unlabeled patterns, graph elements, list comprehensions, etc.) |
+| `unmappable` | 259 | Unlabeled/multi-label (257) or heterogeneous-type (2) TCK graph setups |
+| `skip` | 1,073 | 655 error-expecting, 318 updates, 64 `rand()`, 36 procedures |
+| **Total TCK scenarios** | **3,897** | |
+
+<details>
+<summary>Generated PostgreSQL SQL Examples (Recursive Trails, OPTIONAL MATCH, Aggregates, Scalar Functions, PostgreSQL Extensions)</summary>
+
+#### Unbounded Variable-Length Trail (`WITH RECURSIVE` on Cyclic Graph)
+```cypher
+MATCH (a:Person {tenant: 1, id: 1})-[:FOLLOWS*]->(b:Person)
+RETURN b.id AS dst, b.name AS name
+ORDER BY dst
+```
+```sql
+SELECT "t0_1"."t.id" AS "dst", "t0_1"."t.display_name" AS "name"
+FROM "people" AS "t0_0"
+CROSS JOIN LATERAL (
+  WITH RECURSIVE "__rec" ("_depth", "_visited", "t.display_name", "t.id", "t.tenant") AS (
+    SELECT 0 AS "_depth", ARRAY[]::TEXT[] AS "_visited",
+           "t0_0"."display_name" AS "t.display_name",
+           "t0_0"."id" AS "t.id",
+           "t0_0"."tenant" AS "t.tenant"
+    WHERE ("t0_0"."tenant") IS NOT NULL AND ("t0_0"."id") IS NOT NULL
+    UNION ALL
+    SELECT "_r"."_depth" + 1,
+           "_r"."_visited" || (to_jsonb(ARRAY[("_e"."edge_id")::TEXT])::TEXT),
+           "_t"."display_name" AS "t.display_name",
+           "_t"."id" AS "t.id",
+           "_t"."tenant" AS "t.tenant"
+    FROM "__rec" AS "_r"
+    INNER JOIN "follows" AS "_e"
+      ON "_r"."t.tenant" = "_e"."tenant" AND "_r"."t.id" = "_e"."src_id"
+    INNER JOIN "people" AS "_t"
+      ON "_e"."tenant" = "_t"."tenant" AND "_e"."dst_id" = "_t"."id"
+    WHERE NOT ((to_jsonb(ARRAY[("_e"."edge_id")::TEXT])::TEXT) = ANY("_r"."_visited"))
+  )
+  SELECT "t.display_name", "t.id", "t.tenant"
+  FROM "__rec"
+  WHERE "_depth" >= 1
+) AS "t0_1"
+WHERE "t0_0"."tenant" = 1 AND "t0_0"."id" = 1
+ORDER BY 1 ASC NULLS LAST
+```
+Result: `[{"dst": 1, "name": "Alice"}, {"dst": 2, "name": "Bob"}, {"dst": 3, "name": "Carol"}]`
+
+#### `OPTIONAL MATCH` & Predicate Placement
+```cypher
+MATCH (p:Person)
+OPTIONAL MATCH (p)-[:KNOWS]->(e:Employee)
+WHERE e.name = 'Mary'
+RETURN p.tenant AS t, p.name AS person, e.name AS employee
+ORDER BY t, person, employee
+```
+```sql
+SELECT "t0_0"."tenant" AS "t", "t0_0"."display_name" AS "person", "t0_2"."display_name" AS "employee"
+FROM "people" AS "t0_0"
+LEFT OUTER JOIN ("links" AS "t0_1" CROSS JOIN "employees" AS "t0_2")
+  ON ("t0_0"."tenant" = "t0_1"."tenant"
+      AND ("t0_0"."id" = "t0_1"."person_id"
+      AND ("t0_1"."tenant" = "t0_2"."tenant"
+      AND ("t0_1"."employee_id" = "t0_2"."id"
+      AND "t0_2"."display_name" = 'Mary'))))
+ORDER BY 1 ASC NULLS LAST, 2 ASC NULLS LAST, 3 ASC NULLS LAST
+```
+
+#### PostgreSQL Mapping Extensions (UDFs, Relationship UDFs, Table Functions, Dependent Window Tables)
+- **Catalog & user-defined scalar functions (`mapping.functions`)**:
+  ```cypher
+  MATCH (p:Person) WHERE p.tenant = 1
+  RETURN initcap(p.name) AS cap, my_bonus(p.id) AS bonus, md5(p.name) AS h
+  ORDER BY p.id
+  ```
+  ```sql
+  SELECT "t0_0"."cap" AS "cap", "t0_0"."bonus" AS "bonus", "t0_0"."h" AS "h"
+  FROM (
+    SELECT "initcap"("t0_0"."display_name") AS "cap",
+           "pg_temp"."my_bonus"("t0_0"."id") AS "bonus",
+           "md5"("t0_0"."display_name") AS "h",
+           "t0_0"."id" AS "__cypher_sort_0"
+    FROM "people" AS "t0_0"
+    WHERE "t0_0"."tenant" = 1
+    ORDER BY 4 ASC NULLS LAST
+  ) AS "t0_0"
+  ```
+- **UDFs for computed/ranked relationships (`PExpr.fn`)**:
+  ```sql
+  CROSS JOIN LATERAL (
+    SELECT "t1_0"."display_name" AS "t.display_name", "t1_0"."id" AS "t.id", "t1_0"."tenant" AS "t.tenant",
+           "pg_temp"."pair_score"("t0_0"."id", "t1_0"."id") AS "e.score",
+           "pg_temp"."pair_score"("t0_0"."id", "t1_0"."id") AS "k0"
+    FROM "people" AS "t1_0"
+    WHERE ("t0_0"."id" <> "t1_0"."id" AND "t0_0"."tenant" = "t1_0"."tenant")
+    ORDER BY 5 DESC NULLS LAST
+    LIMIT 1
+  ) AS "t0_1"
+  ```
+- **Table functions (`mapping.tableFunctions`)**:
+  ```sql
+  SELECT "t0_0"."id" AS "id", "t0_0"."query" AS "q", "t0_0"."mode" AS "m", "t0_0"."score" AS "sc"
+  FROM "pg_temp"."search_docs"('graph', "mode" := 'standard') AS "t0_0"
+  WHERE "t0_0"."query" = 'graph' AND "t0_0"."score" > 5
+  ```
+- **Dependent window tables (`mapping.dependentTables`)**:
+  ```sql
+  SELECT "t0_0"."tenant" AS "t", "t0_0"."display_name" AS "name",
+         "t0_0"."rn" AS "rn", "t0_0"."prev_name" AS "prev", "t0_0"."running_id" AS "run"
+  FROM (
+    SELECT "tenant", "id", "display_name",
+           ROW_NUMBER() OVER (PARTITION BY "tenant" ORDER BY "id" ASC) AS "rn",
+           LAG("display_name", 1) OVER (PARTITION BY "tenant" ORDER BY "id" ASC) AS "prev_name",
+           SUM("id") OVER (PARTITION BY "tenant" ORDER BY "id" ASC) AS "running_id"
+    FROM "people"
+  ) AS "t0_0"
+  WHERE "t0_0"."rn" <= 2
+  ORDER BY 1 ASC NULLS LAST, 3 ASC NULLS LAST
+  ```
+- **Compile-time safety rejections**: missing required table-function arguments, contradictory table-function bindings, and UDF argument type mismatches are rejected statically before SQL emission.
+
+</details>
 
 ## Building
 
