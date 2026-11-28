@@ -1,21 +1,26 @@
 import CypherLean.Optimize.Rewrite
 import CypherLean.Optimize.Decorrelate
 import CypherLean.Optimize.CountDecorrelate
+import CypherLean.Optimize.PullupDecorrelate
 
 /-!
 # The certified SQL optimization pipeline
 
 `optimizeFor m q` is what the compiler emits after lowering:
 
-1. `decorrelateChecked m`: correlated `COUNT` subqueries become a grouped
-   `LEFT JOIN` (`countDecorrelate`, proved exact by `countDecorrelate_sound`), then
-   uncorrelated `LATERAL` joins become plain derived tables (`decorrelateSql`, proved
-   exact by `decorrelateSql_sound`). The result is kept only when it passes the proved
-   output checker `checkOutput m`, so the static `ResultContract` is re-established by
-   `checkOutput_sound` rather than assumed;
+1. `decorrelateChecked m`:
+   - correlated `COUNT` subqueries become grouped `LEFT JOIN`s (`countDecorrelate`,
+     proved exact by `countDecorrelate_sound`),
+   - correlated plain `LATERAL` subqueries (such as bounded variable-length hops `walkQ`)
+     pull correlated filters up to the enclosing `WHERE` over an uncorrelated derived table
+     (`pullupDecorrelate`, proved exact by `pullupDecorrelate_sound`),
+   - remaining uncorrelated `LATERAL` joins become plain derived tables (`decorrelateSql`,
+     proved exact by `decorrelateSql_sound`).
+   The result is kept only when it passes the proved output checker `checkOutput m`, so
+   the static `ResultContract` is re-established by `checkOutput_sound` rather than assumed;
 2. `optimizeSql`: the derivation-emitting filter simplifier (`optimization_correct`).
 
-Both steps preserve rows, multiplicities and order on every database, the declared
+All steps preserve rows, multiplicities and order on every database, the declared
 output column names, and `ResultContract m`.
 -/
 
@@ -40,15 +45,16 @@ theorem decorrelateSql_outputNames (q : Query) : (decorrelateSql q).outputNames 
 
 /-! ## Decorrelation with a re-checked output contract -/
 
-/-- Both decorrelation passes. -/
-def decorrelateAll (q : Query) : Query := decorrelateSql (countDecorrelate q)
+/-- All three verified LATERAL decorrelation passes. -/
+def decorrelateAll (q : Query) : Query :=
+  decorrelateSql (pullupDecorrelate (countDecorrelate q))
 
 theorem decorrelateAll_sound {α : Type} [Scalar α] [DecidableEq α] (db : Tables α) (q : Query) :
     evalQuery db (decorrelateAll q) = evalQuery db q := by
-  rw [decorrelateAll, decorrelateSql_sound, countDecorrelate_sound]
+  rw [decorrelateAll, decorrelateSql_sound, pullupDecorrelate_sound, countDecorrelate_sound]
 
 theorem decorrelateAll_outputNames (q : Query) : (decorrelateAll q).outputNames = q.outputNames := by
-  rw [decorrelateAll, decorrelateSql_outputNames, countDecorrelate_outputNames]
+  rw [decorrelateAll, decorrelateSql_outputNames, pullupDecorrelate_outputNames, countDecorrelate_outputNames]
 
 /-- Decorrelate, keeping the result only when it passes the output checker. -/
 def decorrelateChecked (m : Mapping) (q : Query) : Query :=
