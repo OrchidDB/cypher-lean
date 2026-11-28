@@ -1,0 +1,248 @@
+import CypherLean.Mapping
+
+/-!
+# SQL IR
+
+A positional relational IR for the PostgreSQL fragment. A column reference
+`col lvl pos c` names column `c` of the row at FROM position `pos` of query
+level `lvl`, where level 0 is the outermost query and each subquery adds a
+level. Positions count FROM items left to right; a LEFT JOIN group occupies
+one position per joined item. Appending FROM items therefore never changes
+the meaning of an existing reference. The renderer gives every position an
+alias.
+
+Bag semantics: FROM is a nested loop, `WHERE` and `ON` keep rows whose
+condition is true, an unmatched LEFT JOIN row is padded with NULLs once,
+`GROUP BY` groups in order of first appearance (no keys: exactly one group),
+`DISTINCT` keeps one row per value, `ORDER BY` is stable and refers to output
+columns by ordinal, then `OFFSET`/`LIMIT`.
+-/
+
+namespace CypherLean.Sql
+
+open CypherLean GraphIR
+
+mutual
+inductive Expr where
+  | col (lvl pos : Nat) (column : String)
+  | lit (value : Lit)
+  | cmp (op : CmpOp) (a b : Expr)
+  | arith (op : ArithOp) (a b : Expr)
+  | and (a b : Expr)
+  | or (a b : Expr)
+  | not (a : Expr)
+  | isNull (a : Expr)
+  | isNotNull (a : Expr)
+  | caseWhen (arms : List (Expr × Expr)) (otherwise : Expr)
+  | size (a : Expr)
+  | abs (a : Expr)
+  | countStar
+  | agg (fn : AggFn) (arg : Expr)
+  | exists (q : Select)
+  | sub (q : Select)
+  | array (items : List Expr)
+
+inductive Item where
+  | table (name : String)
+  | derived (q : Select)
+  /-- A `LATERAL` subquery: it sees the FROM positions to its left. -/
+  | lateral (q : Select)
+  | unnest (array : Expr)
+
+inductive From where
+  | item (i : Item)
+  | leftJoin (items : List Item) (on : Expr)
+
+inductive Select where
+  | mk (distinct : Bool) (items : List (Expr × String)) (froms : List From) (filter : List Expr)
+      (groupBy : Option (List Expr)) (orderBy : List (Nat × SortDir × NullsOrder))
+      (offset : Nat) (limit : Option Nat)
+  /-- `UNION ALL` aligns by position and takes the names `names`. -/
+  | unionAll (names : List String) (a b : Select)
+end
+
+abbrev Query := Select
+
+def From.width : From → Nat
+  | .item _ => 1
+  | .leftJoin is _ => is.length
+
+abbrev Level (α : Type) := List (Row α)
+/-- Index 0 is the outermost query level; the current level is last. -/
+abbrev Stack (α : Type) := List (Level α)
+abbrev OutRow (α : Type) := List (String × Option α)
+
+def nullRow : Row α := fun _ => none
+
+def lookupCol (S : Stack α) (lvl pos : Nat) (c : String) : Option α :=
+  match S[lvl]? with
+  | some lv => match lv[pos]? with
+    | some row => row c
+    | none => none
+  | none => none
+
+def lookupCell (row : OutRow α) (name : String) : Option α :=
+  match row.find? (·.1 == name) with
+  | some p => p.2
+  | none => none
+
+section
+variable {α : Type} [Scalar α] [DecidableEq α]
+
+/-- Stable ORDER BY over output columns given by ordinal. -/
+def orderRows (keys : List (Nat × SortDir × NullsOrder)) (rows : List (OutRow α)) : List (OutRow α) :=
+  sortBy (fun x y => cmpKeys (keys.map fun k => (k.2.1, k.2.2))
+    (keys.map fun k => (x[k.1]?.bind (·.2))) (keys.map fun k => (y[k.1]?.bind (·.2))) == .lt) rows
+
+def window (offset : Nat) (limit : Option Nat) (rows : List β) : List β :=
+  match limit with
+  | some n => (rows.drop offset).take n
+  | none => rows.drop offset
+
+mutual
+/-- An expression on stack `S` (current level last). `grp` is the group of
+current-level rows that aggregates range over. -/
+def evalExpr (db : Tables α) (S : Stack α) (grp : List (Level α)) : Expr → Option α
+  | .col l p c => lookupCol S l p c
+  | .lit v => Scalar.ofLit v
+  | .cmp op a b => cmpCell op (evalExpr db S grp a) (evalExpr db S grp b)
+  | .arith op a b => arithCell op (evalExpr db S grp a) (evalExpr db S grp b)
+  | .and a b => andCell (evalExpr db S grp a) (evalExpr db S grp b)
+  | .or a b => orCell (evalExpr db S grp a) (evalExpr db S grp b)
+  | .not a => notCell (evalExpr db S grp a)
+  | .isNull a => some (Scalar.ofBool (evalExpr db S grp a).isNone)
+  | .isNotNull a => some (Scalar.ofBool (evalExpr db S grp a).isSome)
+  | .caseWhen arms d => caseCell (evalArms db S grp arms) (evalExpr db S grp d)
+  | .size a => sizeCell (evalExpr db S grp a)
+  | .abs a => (evalExpr db S grp a).bind Scalar.abs
+  | .countStar => some (Scalar.ofNat grp.length)
+  | .agg fn a => aggCells fn (grp.map fun lv => evalExpr db (S.dropLast ++ [lv]) [] a)
+  | .exists q => some (Scalar.ofBool !(evalSelect db S q).isEmpty)
+  | .sub q => match evalSelect db S q with
+    | row :: _ => (row.head?).bind (·.2)
+    | [] => none
+
+  | .array xs => some (Scalar.nullableList (evalValues db S grp xs))
+
+def evalValues (db : Tables α) (S : Stack α) (grp : List (Level α)) : List Expr → List (Option α)
+  | [] => []
+  | e :: es => evalExpr db S grp e :: evalValues db S grp es
+
+def evalArms (db : Tables α) (S : Stack α) (grp : List (Level α)) :
+    List (Expr × Expr) → List (Option α × Option α)
+  | [] => []
+  | (c, v) :: rest => (evalExpr db S grp c, evalExpr db S grp v) :: evalArms db S grp rest
+
+def evalItems (db : Tables α) (S : Stack α) (grp : List (Level α)) : List (Expr × String) → OutRow α
+  | [] => []
+  | (e, n) :: rest => (n, evalExpr db S grp e) :: evalItems db S grp rest
+
+def evalKeys (db : Tables α) (S : Stack α) : List Expr → List (Option α)
+  | [] => []
+  | e :: rest => evalExpr db S [] e :: evalKeys db S rest
+
+def holdsAll (db : Tables α) (S : Stack α) : List Expr → Bool
+  | [] => true
+  | e :: rest => isTrue (evalExpr db S [] e) && holdsAll db S rest
+
+/-- Rows of one FROM item; `lv` is the current level built so far. -/
+def evalItem (db : Tables α) (S : Stack α) (lv : Level α) : Item → List (Row α)
+  | .unnest e =>
+    ((evalExpr db (S ++ [lv]) [] e).toList.flatMap Scalar.elements).map
+      (fun v c => if c = "value" then v else none)
+  | .table n => db n
+  | .derived q => (evalSelect db S q).map lookupCell
+  | .lateral q => (evalSelect db (S ++ [lv]) q).map lookupCell
+
+def crossItems (db : Tables α) (S : Stack α) : List Item → List (Level α) → List (Level α)
+  | [], acc => acc
+  | i :: is, acc => crossItems db S is (acc.flatMap fun lv => (evalItem db S lv i).map fun row => lv ++ [row])
+
+/-- FROM evaluation; `S` holds the enclosing levels. -/
+def evalFroms (db : Tables α) (S : Stack α) : List From → List (Level α) → List (Level α)
+  | [], acc => acc
+  | .item i :: rest, acc =>
+    evalFroms db S rest (acc.flatMap fun lv => (evalItem db S lv i).map fun row => lv ++ [row])
+  | .leftJoin is on :: rest, acc =>
+    evalFroms db S rest (acc.flatMap fun lv =>
+      let ms := (crossItems db S is [lv]).filter fun lv' => isTrue (evalExpr db (S ++ [lv']) [] on)
+      if ms.isEmpty then [lv ++ is.map fun _ => nullRow] else ms)
+
+/-- A query with enclosing levels `S`. -/
+def evalSelect (db : Tables α) (S : Stack α) : Select → List (OutRow α)
+  | .mk d items froms filter grp ord off lim =>
+    let kept := (evalFroms db S froms [[]]).filter fun lv => holdsAll db (S ++ [lv]) filter
+    let groups : List (Level α × List (Level α)) := match grp with
+      | none => kept.map fun lv => (lv, [lv])
+      | some [] => [(kept.headD [], kept)]
+      | some ks => (groupBy (fun lv => evalKeys db (S ++ [lv]) ks) kept).map fun g => (g.headD [], g)
+    let out := groups.map fun p => evalItems db (S ++ [p.1]) p.2 items
+    let out := if d then uniqueBy id out else out
+    window off lim (orderRows ord out)
+  | .unionAll names a b =>
+    (evalSelect db S a).map (fun row => names.zip (row.map (·.2))) ++
+      (evalSelect db S b).map fun row => names.zip (row.map (·.2))
+end
+
+def evalQuery (db : Tables α) (q : Query) : List (OutRow α) := evalSelect db [] q
+
+end
+
+end CypherLean.Sql
+
+namespace CypherLean.Sql
+
+/-! ## Scope
+
+`scoped k w d e`: every reference in `e` to query level `k` names a FROM
+position below `w`. `d` is the level at which `e` is evaluated. A derived
+table evaluated at level `k` has its own level `k`, so it cannot see the
+outer one and is not inspected. -/
+
+mutual
+def Expr.scoped (k w d : Nat) : Expr → Bool
+  | .col l p _ => l != k || p < w
+  | .lit _ | .countStar => true
+  | .cmp _ a b | .arith _ a b | .and a b | .or a b => a.scoped k w d && b.scoped k w d
+  | .not a | .isNull a | .isNotNull a | .size a | .abs a | .agg _ a => a.scoped k w d
+  | .caseWhen arms e => armsScoped k w d arms && e.scoped k w d
+  | .array xs => exprsScoped k w d xs
+  | .exists q | .sub q => q.scoped k w (d + 1)
+
+def armsScoped (k w d : Nat) : List (Expr × Expr) → Bool
+  | [] => true
+  | (c, v) :: rest => c.scoped k w d && v.scoped k w d && armsScoped k w d rest
+
+def exprsScoped (k w d : Nat) : List Expr → Bool
+  | [] => true
+  | e :: rest => e.scoped k w d && exprsScoped k w d rest
+
+def itemsScoped (k w d : Nat) : List (Expr × String) → Bool
+  | [] => true
+  | (e, _) :: rest => e.scoped k w d && itemsScoped k w d rest
+
+def Item.scoped (k w d : Nat) : Item → Bool
+  | .table _ => true
+  | .derived q => d == k || q.scoped k w d
+  | .unnest e => e.scoped k w d
+  | .lateral q => q.scoped k w (d + 1)
+
+def itemListScoped (k w d : Nat) : List Item → Bool
+  | [] => true
+  | i :: rest => i.scoped k w d && itemListScoped k w d rest
+
+def fromsScoped (k w d : Nat) : List From → Bool
+  | [] => true
+  | .item i :: rest => i.scoped k w d && fromsScoped k w d rest
+  | .leftJoin is on :: rest => itemListScoped k w d is && on.scoped k w d && fromsScoped k w d rest
+
+def Select.scoped (k w d : Nat) : Select → Bool
+  | .mk _ items froms filter grp _ _ _ =>
+    d == k || (itemsScoped k w d items && fromsScoped k w d froms && exprsScoped k w d filter &&
+      match grp with
+      | some ks => exprsScoped k w d ks
+      | none => true)
+  | .unionAll _ a b => a.scoped k w d && b.scoped k w d
+end
+
+end CypherLean.Sql

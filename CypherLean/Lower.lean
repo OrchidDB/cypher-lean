@@ -1,0 +1,817 @@
+import CypherLean.GraphSemantics
+import CypherLean.Output
+
+/-!
+# Graph IR → SQL IR
+
+The production lowerer. It is compositional: every Graph IR operator extends
+a fragment of the SELECT being built (FROM items, WHERE conjuncts, and the
+place of each graph binding), so arbitrary chains of hops, filters, applies,
+projections and aggregations lower without special cases.
+
+All planning decisions are made here:
+* a label or relationship type names exactly one mapping;
+* a hop joins its edge table and, for a fresh target, the target table, with
+  key equalities in `WHERE`; relationship uniqueness compares edge ids;
+* `OPTIONAL MATCH` becomes `LEFT JOIN (…) ON …` holding the optional part's
+  conditions; `EXISTS`/`NOT EXISTS` become correlated subqueries;
+* pattern comprehensions become correlated `array_agg` subqueries;
+* aggregation (and `WITH` over it) becomes a `GROUP BY` derived table;
+* `RETURN`, `DISTINCT`, `ORDER BY`, `SKIP`/`LIMIT`, `UNION ALL` form the final query.
+-/
+
+namespace CypherLean
+
+open GraphIR
+
+/-- The mapping a relationship comes from. -/
+inductive RelMapping where
+  | table (em : EdgeMapping)
+  | computed (ce : ComputedEdge)
+  deriving DecidableEq
+
+/-- Where a graph binding lives in SQL. `pre` prefixes column names of a
+binding stored inside a derived table. -/
+inductive Slot where
+  | node (lvl pos : Nat) (nm : NodeMapping) (pre : String)
+  /-- A relationship: its property reads and its identity. -/
+  | rel (r : RelMapping) (props : List (String × Sql.Expr)) (id : List Sql.Expr)
+  | val (e : Sql.Expr)
+  /-- Relationships already traversed in this pattern: mapping and identity. -/
+  | path (edges : List (RelMapping × List Sql.Expr))
+  /-- A binding the lowerer does not track; any use fails to lower. -/
+  | untracked
+
+abbrev Ctx := List (String × Slot)
+
+def ctxLookup (ctx : Ctx) (b : String) : Except String Slot :=
+  match ctx.find? (·.1 == b) with
+  | some (_, v) => .ok v
+  | none => .error s!"unbound variable {b}"
+
+structure Frag where
+  froms : List Sql.From
+  conds : List Sql.Expr
+  ctx : Ctx
+
+def width (fs : List Sql.From) : Nat := (fs.map Sql.From.width).sum
+
+def Slot.scoped (k w : Nat) : Slot → Bool
+  | .node l p _ _ => l != k || p < w
+  | .rel _ props id => Sql.exprsScoped k w k (props.map (·.2)) && Sql.exprsScoped k w k id
+  | .val e => e.scoped k w k
+  | .path es => es.all fun p => Sql.exprsScoped k w k p.2
+  | .untracked => true
+
+/-- Everything `F` refers to at level `k` lies below position `w`, so it keeps
+its meaning when more FROM items are appended. -/
+def Frag.scoped (k w : Nat) (F : Frag) : Bool :=
+  Sql.exprsScoped k w k F.conds && F.ctx.all fun p => p.2.scoped k w
+
+def eqCols (l₁ p₁ : Nat) (pre₁ : String) (c₁ : List String) (l₂ p₂ : Nat) (pre₂ : String)
+    (c₂ : List String) : List Sql.Expr :=
+  (c₁.zip c₂).map fun p => .cmp .eq (.col l₁ p₁ (pre₁ ++ p.1)) (.col l₂ p₂ (pre₂ ++ p.2))
+
+def conjE : List Sql.Expr → Sql.Expr
+  | [] => .lit (.bool true)
+  | [e] => e
+  | e :: es => .and e (conjE es)
+
+/-- `p₁ AND (p₂ AND … TRUE)`: three-valued conjunction of every element. -/
+def andAll (ps : List Sql.Expr) : Sql.Expr := ps.foldr (fun p acc => .and p acc) (.lit (.bool true))
+
+/-- `p₁ OR (p₂ OR … FALSE)`. -/
+def orAll (ps : List Sql.Expr) : Sql.Expr := ps.foldr (fun p acc => .or p acc) (.lit (.bool false))
+
+def disjE : List Sql.Expr → Sql.Expr
+  | [] => .lit (.bool false)
+  | [e] => e
+  | e :: es => .or e (disjE es)
+
+/-! ## Expressions -/
+
+def propCol (props : List (String × String)) (name : String) (what : String) : Except String String := do
+  let p ← findUnique props (·.1 == name) s!"property {what}.{name}"
+  pure p.2
+
+mutual
+/-- A scalar-valued expression. -/
+def lowerExpr (ctx : Ctx) : Expr → Except String Sql.Expr
+  | .lit l => .ok (.lit l)
+  | .binding b => do
+    match ← ctxLookup ctx b with
+    | .val e => pure e
+    | _ => throw s!"{b} is not a scalar value"
+  | .property b name .nullOnMissing => do
+    match ← ctxLookup ctx b with
+    | .node l p nm pre => do let c ← propCol nm.properties name nm.label; pure (.col l p (pre ++ c))
+    | .rel _ props _ => do let p ← findUnique props (·.1 == name) s!"relationship property {name}"; pure p.2
+    | _ => throw s!"{b} has no properties"
+  | .property _ _ _ => .error "only NullOnMissing property reads are supported"
+  | .call name args => do
+    let xs ← lowerAll ctx args
+    match callKind name xs.length, xs with
+    | some (.cmp op), [a, b] => pure (.cmp op a b)
+    | some .orderKey, [a] => pure a
+    | some .size, [a] => pure (.size a)
+    | _, _ => throw s!"unsupported function {name}"
+  | .binary op a b => do
+    let x ← lowerExpr ctx a; let y ← lowerExpr ctx b
+    match cmpOfBinary op, arithOfBinary op, op with
+    | some c, _, _ => pure (.cmp c x y)
+    | _, some ar, _ => pure (.arith ar x y)
+    | _, _, .and => pure (.and x y)
+    | _, _, .or => pure (.or x y)
+    | _, _, _ => throw "unsupported operator"
+  | .not a => do let x ← lowerExpr ctx a; pure (.not x)
+  | .isNull a => do let x ← lowerPresence ctx a; pure (.isNull x)
+  | .isNotNull a => do let x ← lowerPresence ctx a; pure (.isNotNull x)
+  | .caseWhen arms d => do
+    let xs ← lowerArms ctx arms
+    let y ← lowerOpt ctx d
+    pure (.caseWhen xs y)
+  | .list xs => do pure (.array (← lowerAll ctx xs))
+
+/-- For `IS [NOT] NULL`: a node or relationship binding is present when its
+key (or id) is; otherwise the scalar itself. -/
+def lowerPresence (ctx : Ctx) : Expr → Except String Sql.Expr
+  | .binding b => do
+    match ← ctxLookup ctx b with
+    | .node l p nm pre => match nm.key with
+      | c :: _ => pure (.col l p (pre ++ c))
+      | [] => throw "node mapping without key"
+    | .rel _ _ id => match id with
+      | c :: _ => pure c
+      | [] => throw "relationship without id"
+    | .val e => pure e
+    | _ => throw s!"{b} cannot be tested for NULL"
+  | e => lowerExpr ctx e
+
+def lowerAll (ctx : Ctx) : List Expr → Except String (List Sql.Expr)
+  | [] => .ok []
+  | e :: es => do let x ← lowerExpr ctx e; let xs ← lowerAll ctx es; pure (x :: xs)
+
+def lowerOpt (ctx : Ctx) : Option Expr → Except String Sql.Expr
+  | some e => lowerExpr ctx e
+  | none => .ok (.lit .null)
+
+def lowerArms (ctx : Ctx) : List (Expr × Expr) → Except String (List (Sql.Expr × Sql.Expr))
+  | [] => .ok []
+  | (c, v) :: rest => do
+    let x ← lowerExpr ctx c; let y ← lowerExpr ctx v; let xs ← lowerArms ctx rest
+    pure ((x, y) :: xs)
+end
+
+/-! ## Hops -/
+
+def nodeCols (nm : NodeMapping) : List String := uniqueBy id (nm.key ++ nm.properties.map (·.2))
+
+def nearFar (dir : Direction) (em : EdgeMapping) : (String × List String) × (String × List String) :=
+  match dir with
+  | .inbound => ((em.targetLabel, em.targetKey), (em.sourceLabel, em.sourceKey))
+  | _ => ((em.sourceLabel, em.sourceKey), (em.targetLabel, em.targetKey))
+
+def checkKeys (left right : List String) (what : String) : Except String Unit := do
+  ensure (!left.isEmpty && left.length == right.length) s!"key arity mismatch at {what}"
+
+def historyEdges (ctx : Ctx) : Option String → Except String (List (RelMapping × List Sql.Expr))
+  | none => .ok []
+  | some h => match ctx.find? (·.1 == h) with
+    | some (_, .path es) => .ok es
+    | some _ => .error s!"{h} is not a relationship history"
+    | none => .ok []
+
+def eqExprs (a b : List Sql.Expr) : List Sql.Expr := (a.zip b).map fun p => .cmp .eq p.1 p.2
+
+/-- `NOT (e₁.id = e₂.id)` for each earlier relationship of the same mapping;
+relationships of different mappings are always distinct. -/
+def distinctFrom (r : RelMapping) (id : List Sql.Expr) (prior : List (RelMapping × List Sql.Expr)) :
+    List Sql.Expr :=
+  (prior.filter fun p => p.1 == r).map fun p => .not (conjE (eqExprs id p.2))
+
+def nodeKey (lvl pos : Nat) (nm : NodeMapping) (pre : String) : List Sql.Expr :=
+  nm.key.map fun c => .col lvl pos (pre ++ c)
+
+def cols (lvl pos : Nat) (pre : String) (cs : List String) : List Sql.Expr :=
+  cs.map fun c => .col lvl pos (pre ++ c)
+
+/-- A computed-relationship expression with each side read from SQL. -/
+def lowerP (src tgt : String → Sql.Expr) : PExpr → Sql.Expr
+  | .col .source c => src c
+  | .col .target c => tgt c
+  | .lit l => .lit l
+  | .cmp op a b => .cmp op (lowerP src tgt a) (lowerP src tgt b)
+  | .arith op a b => .arith op (lowerP src tgt a) (lowerP src tgt b)
+  | .abs a => .abs (lowerP src tgt a)
+  | .and a b => .and (lowerP src tgt a) (lowerP src tgt b)
+  | .or a b => .or (lowerP src tgt a) (lowerP src tgt b)
+  | .not a => .not (lowerP src tgt a)
+
+/-- The endpoint columns a computed-relationship expression reads on one side. -/
+def PExpr.reads (side : Side) : PExpr → List String
+  | .col s c => if s = side then [c] else []
+  | .lit _ => []
+  | .cmp _ a b | .arith _ a b | .and a b | .or a b => a.reads side ++ b.reads side
+  | .abs a | .not a => a.reads side
+
+def ComputedEdge.exprs (ce : ComputedEdge) : List PExpr :=
+  ce.predicate :: ce.properties.map (·.2) ++ ce.orderBy.map (·.1)
+
+/-- Every column read on `side` is a column of that endpoint's node. -/
+def readsWithin (ce : ComputedEdge) (side : Side) (nm : NodeMapping) : Bool :=
+  ce.exprs.all fun p => (p.reads side).all (· ∈ nodeCols nm)
+
+def RelMapping.ends : RelMapping → (String × String)
+  | .table em => (em.sourceLabel, em.targetLabel)
+  | .computed ce => (ce.sourceLabel, ce.targetLabel)
+
+def RelMapping.type : RelMapping → String
+  | .table em => em.relationship
+  | .computed ce => ce.relationship
+
+def nearFarLabels (dir : Direction) (r : RelMapping) : String × String :=
+  match dir with
+  | .inbound => (r.ends.2, r.ends.1)
+  | _ => (r.ends.1, r.ends.2)
+
+/-- Every relationship mapping, table-backed then computed. -/
+def relList (m : Mapping) : List RelMapping := m.edges.map .table ++ m.computed.map .computed
+
+/-- The one mapping (table-backed or computed) a hop can traverse. -/
+def relMapping (m : Mapping) (s : ExpandSpec) (nearLabel : String) : Except String RelMapping :=
+  let ok (r : RelMapping) := labelMatch s.relTypes r.type && (nearFarLabels s.dir r).1 == nearLabel &&
+    labelMatch s.targetLabels (nearFarLabels s.dir r).2
+  match (relList m).filter ok with
+  | [r] => .ok r
+  | [] => .error s!"missing relationship mapping from {nearLabel}"
+  | _ => .error s!"ambiguous relationship mapping from {nearLabel}"
+
+/-- Where the hop lands: an existing node slot, or a fresh node table. -/
+def farNode (m : Mapping) (F : Frag) (s : ExpandSpec) (farLabel : String) (lvl pos : Nat) :
+    Except String (Option (Nat × Nat × NodeMapping × String)) := do
+  if s.targetMode = .existing then
+    match ← ctxLookup F.ctx s.target with
+    | .node l p nm pre => do
+      ensure (nm.label == farLabel) s!"{s.target} cannot be an endpoint of this relationship"
+      pure (some (l, p, nm, pre))
+    | _ => throw s!"{s.target} is not a node"
+  else
+    let nm ← findUnique m.nodes (fun nm => nm.label == farLabel) s!"node mapping for {farLabel}"
+    pure (some (lvl, pos, nm, ""))
+
+def bindHop (s : ExpandSpec) (ctx : Ctx) (prior : List (RelMapping × List Sql.Expr))
+    (r : RelMapping) (props : List (String × Sql.Expr)) (id : List Sql.Expr) : Ctx :=
+  let ctx := match s.relBinding with
+    | some b => (b, .rel r props id) :: ctx
+    | none => ctx
+  match s.history with
+  | some h => (h, .path (prior ++ [(r, id)])) :: ctx
+  | none => ctx
+
+def lowerSingleHop (m : Mapping) (lvl base : Nat) (F : Frag) (s : ExpandSpec)
+    (sl sp : Nat) (snm : NodeMapping) (spre : String) : Except String Frag := do
+  let r ← relMapping m s snm.label
+  let farLabel := (nearFarLabels s.dir r).2
+  let prior ← historyEdges F.ctx s.history
+  let srcKey := nodeKey sl sp snm spre
+  let fresh := s.targetMode != .existing
+  match r with
+  | .table em => do
+    let (near, far) := match s.dir with
+      | .inbound => (em.targetKey, em.sourceKey)
+      | _ => (em.sourceKey, em.targetKey)
+    let e := base + width F.froms
+    let some (tl, tp, tnm, tpre) ← farNode m F s farLabel lvl (e + 1) | throw "no target"
+    checkKeys snm.key near "relationship source"
+    checkKeys far tnm.key "relationship target"
+    ensure (em.properties.map (·.1)).Nodup "duplicate relationship property"
+    let id := cols lvl e "" em.id
+    let conds := eqExprs srcKey (cols lvl e "" near) ++ distinctFrom r id prior ++
+      eqExprs (cols lvl e "" far) (nodeKey tl tp tnm tpre)
+    let ctx := bindHop s F.ctx prior r (em.properties.map fun p => (p.1, .col lvl e p.2)) id
+    pure ⟨F.froms ++ [.item (.table em.table)] ++ (if fresh then [.item (.table tnm.table)] else []),
+      F.conds ++ conds, if fresh then (s.target, .node tl tp tnm tpre) :: ctx else ctx⟩
+  | .computed ce => do
+    let srcSide (sc tc : String → Sql.Expr) := if s.dir = .inbound then (tc, sc) else (sc, tc)
+    ensure (ce.properties.map (·.1)).Nodup "duplicate relationship property"
+    ensure (!snm.key.isEmpty) "relationship source needs a key"
+    if ce.orderBy.isEmpty && ce.limit.isNone then do
+      let f := base + width F.froms
+      let some (tl, tp, tnm, tpre) ← farNode m F s farLabel lvl f | throw "no target"
+      ensure (!tnm.key.isEmpty) "relationship target needs a key"
+      let (sNm, tNm) := if s.dir = .inbound then (tnm, snm) else (snm, tnm)
+      ensure (readsWithin ce .source sNm && readsWithin ce .target tNm)
+        "computed relationship reads a column outside its endpoints' mappings"
+      let (a, b) := srcSide (fun c => .col sl sp (spre ++ c)) (fun c => .col tl tp (tpre ++ c))
+      let id := if s.dir = .inbound then nodeKey tl tp tnm tpre ++ srcKey else srcKey ++ nodeKey tl tp tnm tpre
+      -- a computed property reads NULL when the relationship is absent (null-extended)
+      let present := conjE (id.map Sql.Expr.isNotNull)
+      let ctx := bindHop s F.ctx prior r
+        (ce.properties.map fun p => (p.1, .caseWhen [(present, lowerP a b p.2)] (.lit .null))) id
+      -- both endpoints exist (a NULL endpoint has no relationships)
+      pure ⟨F.froms ++ (if fresh then [.item (.table tnm.table)] else []),
+        F.conds ++ (id.map Sql.Expr.isNotNull ++ [lowerP a b ce.predicate]) ++ distinctFrom r id prior,
+        if fresh then (s.target, .node tl tp tnm tpre) :: ctx else ctx⟩
+    else do
+      ensure (fresh && s.dir == .out) "ranked relationships are only supported outgoing to a fresh target"
+      ensure (readsWithin ce .source snm) "computed relationship reads a column outside its source mapping"
+      let tnm ← findUnique m.nodes (fun nm => nm.label == farLabel) s!"node mapping for {farLabel}"
+      let f := base + width F.froms
+      let tcol (c : String) : Sql.Expr := .col (lvl + 1) 0 c
+      let scol (c : String) : Sql.Expr := .col sl sp (spre ++ c)
+      let tcols := nodeCols tnm
+      let items := tcols.map (fun c => (tcol c, "t." ++ c)) ++
+        ce.properties.map (fun p => (lowerP scol tcol p.2, "e." ++ p.1)) ++
+        (ce.orderBy.zip (List.range ce.orderBy.length)).map fun p => (lowerP scol tcol p.1.1, s!"k{p.2}")
+      let ord := (List.range ce.orderBy.length).zip ce.orderBy |>.map fun p =>
+        (tcols.length + ce.properties.length + p.1, p.2.2, NullsOrder.last)
+      ensure (items.map (·.2)).Nodup "duplicate column in ranked relationship"
+      let q := Sql.Select.mk false items [.item (.table tnm.table)] [lowerP scol tcol ce.predicate]
+        none ord 0 ce.limit
+      let id := srcKey ++ nodeKey lvl f tnm "t."
+      let ctx := bindHop s F.ctx prior r (ce.properties.map fun p => (p.1, .col lvl f ("e." ++ p.1))) id
+      pure ⟨F.froms ++ [.item (.lateral q)], F.conds ++ (srcKey.map Sql.Expr.isNotNull ++ distinctFrom r id prior),
+        (s.target, .node lvl f tnm "t.") :: ctx⟩
+
+mutual
+/-- Columns only from levels below `n`, no subqueries, no aggregates: the value
+does not change when deeper levels are pushed. -/
+def Sql.Expr.levelsBelow (n : Nat) : Sql.Expr → Bool
+  | .col l _ _ => l < n
+  | .lit _ => true
+  | .cmp _ a b | .arith _ a b | .and a b | .or a b => a.levelsBelow n && b.levelsBelow n
+  | .not a | .isNull a | .isNotNull a | .size a | .abs a => a.levelsBelow n
+  | .caseWhen arms d => levelsBelowArms n arms && d.levelsBelow n
+  | .array xs => belowValues n xs
+  | _ => false
+def belowValues (n : Nat) : List Sql.Expr → Bool
+  | [] => true
+  | x :: xs => x.levelsBelow n && belowValues n xs
+def levelsBelowArms (n : Nat) : List (Sql.Expr × Sql.Expr) → Bool
+  | [] => true
+  | (c, v) :: rest => c.levelsBelow n && v.levelsBelow n && levelsBelowArms n rest
+end
+
+/-- Conditions of one step of a walk at query level `l`: the relationship row
+(position 0) leaves the node in slot `(sl, sp, nm, pre)`, the node row
+(position 1) is its far end, and the relationship is not one already used. -/
+def walkConds (em : EdgeMapping) (near far : List String) (tnm : NodeMapping) (l sl sp : Nat) (nm : NodeMapping)
+    (pre : String) (prior : List (RelMapping × List Sql.Expr)) : List Sql.Expr :=
+  eqExprs (nodeKey sl sp nm pre) (cols l 0 "" near) ++ eqExprs (cols l 0 "" far) (nodeKey l 1 tnm "") ++
+    distinctFrom (.table em) (cols l 0 "" em.id) prior
+
+/-- Walks of `k + 1` steps as a query at level `l`: the first step, then the rest
+of the walk in a LATERAL subquery. Returns the last node as `t.<column>`. -/
+def walkQ (em : EdgeMapping) (near far : List String) (tnm : NodeMapping) :
+    Nat → Nat → Nat → Nat → NodeMapping → String → List (RelMapping × List Sql.Expr) → Sql.Select
+  | 0, l, sl, sp, nm, pre, prior =>
+    .mk false ((nodeCols tnm).map fun c => (.col l 1 c, "t." ++ c))
+      [.item (.table em.table), .item (.table tnm.table)] (walkConds em near far tnm l sl sp nm pre prior)
+      none [] 0 none
+  | k + 1, l, sl, sp, nm, pre, prior =>
+    .mk false ((nodeCols tnm).map fun c => (.col l 2 ("t." ++ c), "t." ++ c))
+      [.item (.table em.table), .item (.table tnm.table),
+        .item (.lateral (walkQ em near far tnm k (l + 1) l 1 tnm "" (prior ++ [(.table em, cols l 0 "" em.id)])))]
+      (walkConds em near far tnm l sl sp nm pre prior) none [] 0 none
+
+/-- A zero-step walk exposes the source itself. A null-extended binding
+has no source node and therefore contributes no walk. -/
+def walkLength (em : EdgeMapping) (near far : List String) (tnm : NodeMapping) (k l sl sp : Nat)
+    (nm : NodeMapping) (pre : String) (prior : List (RelMapping × List Sql.Expr)) : Sql.Select :=
+  match k with
+  | 0 => .mk false ((nodeCols tnm).map fun c => (.col sl sp (pre ++ c), "t." ++ c))
+      [] [.isNotNull (.col sl sp (pre ++ nm.key.headD ""))] none [] 0 none
+  | k+1 => walkQ em near far tnm k l sl sp nm pre prior
+
+/-- `*min..max`: a LATERAL union of the walks of each length. -/
+def lowerVarHop (m : Mapping) (lvl base : Nat) (F : Frag) (s : ExpandSpec)
+    (sl sp : Nat) (snm : NodeMapping) (spre : String) : Except String Frag := do
+  let .table em ← relMapping m s snm.label | throw "variable-length hops need a table relationship"
+  ensure (decide ((relList m).filter (fun r => labelMatch s.relTypes r.type) = [.table em]))
+    "a variable-length hop's relationship type must name exactly one mapping"
+  let (nearL, farL) := nearFarLabels s.dir (.table em)
+  let (near, far) := match s.dir with
+    | .inbound => (em.targetKey, em.sourceKey)
+    | _ => (em.sourceKey, em.targetKey)
+  let mx ← match s.length.max with
+    | some n => pure n
+    | none => throw "unbounded variable-length hops are not supported"
+  ensure (nearL == farL || mx ≤ 1) "a repeated hop must return to its own label"
+  let tnm ← findUnique m.nodes (fun nm => nm.label == farL) s!"node mapping for {farL}"
+  ensure (s.length.min != 0 || snm == tnm) "a zero-length branch needs the source and target node mapping to agree"
+  checkKeys near tnm.key "relationship source"
+  checkKeys far tnm.key "relationship target"
+  checkKeys snm.key near "relationship source"
+  let prior ← historyEdges F.ctx s.history
+  ensure (prior.all fun p => p.2.all (·.levelsBelow (lvl + 1)))
+    "relationship history must come from enclosing rows"
+  ensure (sl ≤ lvl) "internal: hop source below its query level"
+  let lengths := List.range' s.length.min (mx + 1 - s.length.min)
+  let names := (nodeCols tnm).map ("t." ++ ·)
+  let q ← match lengths.map (fun k => walkLength em near far tnm k (lvl + 1) sl sp snm spre prior) with
+    | [] => throw "empty length range"
+    | c :: cs => pure (cs.foldl (fun acc x => Sql.Select.unionAll names acc x) c)
+  let f := base + width F.froms
+  let ctx := match s.history with
+    | some h => (h, Slot.untracked) :: F.ctx
+    | none => F.ctx
+  pure ⟨F.froms ++ [.item (.lateral q)], F.conds, (s.target, .node lvl f tnm "t.") :: ctx⟩
+
+def lowerExpand (m : Mapping) (lvl base : Nat) (F : Frag) (s : ExpandSpec) : Except String Frag := do
+  ensure (expandSupported s) "unsupported expansion (direction, path value, or length)"
+  ensure (F.scoped lvl (base + width F.froms)) "internal: fragment refers past its FROM items"
+  ensure (m.nodes.map (·.label)).Nodup "two node mappings share a label"
+  match ← ctxLookup F.ctx s.source with
+  | .node sl sp snm spre =>
+    if singleHop s then lowerSingleHop m lvl base F s sl sp snm spre
+    else lowerVarHop m lvl base F s sl sp snm spre
+  | _ => throw s!"{s.source} is not a node"
+
+/-! ## Aggregation -/
+
+def keyCol (slot : Slot) : Except String Sql.Expr :=
+  match slot with
+  | .node l p nm pre => match nm.key with
+    | [c] => .ok (.col l p (pre ++ c))
+    | _ => .error "counting nodes requires a single-column key"
+  | .rel (.table _) _ id => match id with
+    | [c] => .ok c
+    | _ => .error "counting relationships requires a single-column id"
+  | .rel (.computed _) _ _ => .error "counting computed relationships is not supported"
+  | .val e => .ok e
+  | _ => .error "this binding cannot be aggregated"
+
+def countable (kind : AggKind) : Bool := kind == .countRows || kind == .countDistinct
+
+/-- The SQL argument of an aggregate: `count` of a node or relationship counts
+its key or id (present exactly when the element is); other aggregates need a
+scalar. -/
+def aggArg (ctx : Ctx) (kind : AggKind) : Option Expr → Except String (Option Sql.Expr)
+  | none => pure none
+  | some (.binding b) => do
+    let s ← ctxLookup ctx b
+    match s with
+    | .val e => pure (some e)
+    | s => if countable kind then (keyCol s).map some else throw s!"{b} is not a scalar"
+  | some e => (lowerExpr ctx e).map some
+
+def lowerAgg (ctx : Ctx) (a : AggCall) : Except String Sql.Expr := do
+  let arg ← aggArg ctx a.kind a.arg
+  match a.kind, a.distinct, arg with
+  | .countRows, false, none => pure .countStar
+  | .countRows, false, some x => pure (.agg .count x)
+  | .countRows, true, some x => pure (.agg .countDistinct x)
+  | .countDistinct, _, some x => pure (.agg .countDistinct x)
+  | .sumOrZero, false, some x => pure (.agg .sum x)
+  | .avgOrNull, false, some x => pure (.agg .avg x)
+  | .minOrNull, false, some x => pure (.agg .min x)
+  | .maxOrNull, false, some x => pure (.agg .max x)
+  | .collectNonNull, false, some x => pure (.agg .collect x)
+  | _, _, _ => throw s!"unsupported aggregate for {a.alias}"
+
+/-- Columns and key expressions for one group item of a derived GROUP BY table. -/
+def groupItem (ctx : Ctx) (it : ProjectionItem) :
+    Except String (List (Sql.Expr × String) × List Sql.Expr × (Nat → Nat → Slot)) := do
+  match it.expr with
+  | .binding b => match ← ctxLookup ctx b with
+    | .node l p nm pre => do
+      ensure (!nm.key.isEmpty) "grouping by a node needs its key"
+      let cols := nodeCols nm
+      let es := cols.map fun c => (Sql.Expr.col l p (pre ++ c), it.alias ++ "." ++ c)
+      pure (es, es.map (·.1), fun lvl pos => .node lvl pos nm (it.alias ++ "."))
+    | .val e => pure ([(e, it.alias)], [e], fun lvl pos => .val (.col lvl pos it.alias))
+    | _ => throw s!"cannot group by {b}"
+  | e => do
+    let x ← lowerExpr ctx e
+    pure ([(x, it.alias)], [x], fun lvl pos => .val (.col lvl pos it.alias))
+
+/-! ## Operators -/
+
+def corrCtx (ctx : Ctx) (corr : List String) : Ctx := ctx.filter fun p => p.1 ∈ corr
+
+def projSlot (ctx : Ctx) (it : ProjectionItem) : Except String (String × Slot) :=
+  match it.expr with
+  | .binding b => do let s ← ctxLookup ctx b; pure (it.alias, s)
+  | e => do let x ← lowerExpr ctx e; pure (it.alias, Slot.val x)
+
+mutual
+/-- Reads NULL whenever the FROM positions of level `k` from `w` on are NULL. -/
+def Sql.Expr.strict (k w : Nat) : Sql.Expr → Bool
+  | .col l p _ => l == k && w ≤ p
+  | .cmp _ a b | .arith _ a b => a.strict k w || b.strict k w
+  | .abs a | .size a => a.strict k w
+  | .caseWhen [(c, _)] (.lit .null) => c.nullFalse k w
+  | _ => false
+
+/-- Not true whenever those positions are NULL. -/
+def Sql.Expr.nullFalse (k w : Nat) : Sql.Expr → Bool
+  | .isNotNull a => a.strict k w
+  | .and a b => a.nullFalse k w || b.nullFalse k w
+  | .cmp _ a b => a.strict k w || b.strict k w
+  | _ => false
+end
+
+/-- An output of an OPTIONAL MATCH reads NULL when the match is absent. -/
+def Slot.strict (k w : Nat) : Slot → Bool
+  | .node l p _ _ => l == k && w ≤ p
+  | .rel _ props id => props.all (·.2.strict k w) && id.all (·.strict k w) && !id.isEmpty
+  | .val e => e.strict k w
+  | .path _ => false
+  | .untracked => true
+
+
+def Slot.levelsBelow (n : Nat) : Slot → Bool
+  | .node l .. => l < n
+  | .untracked => true
+  | .rel _ props id => props.all (·.2.levelsBelow n) && id.all (·.levelsBelow n)
+  | .val e => e.levelsBelow n
+  | .path es => es.all fun p => p.2.all (·.levelsBelow n)
+
+def untrackPaths (ctx : Ctx) : Ctx := ctx.map fun p => match p.2 with
+  | .path _ => (p.1, Slot.untracked)
+  | _ => p
+
+/-- Outputs of an apply replace the left row's slots for those names. -/
+def mergeCtx (l r : Ctx) (outs : List String) : Ctx :=
+  (r.filter fun p => p.1 ∈ outs) ++ (l.filter fun p => p.1 ∉ outs)
+
+def asItems : List Sql.From → Except String (List Sql.Item)
+  | [] => .ok []
+  | .item i :: rest => do let is ← asItems rest; pure (i :: is)
+  | .leftJoin _ _ :: _ => .error "nested OPTIONAL MATCH is not supported"
+
+mutual
+/-- No aggregate outside a subquery: the value ignores the GROUP BY context. -/
+def Sql.Expr.noAgg : Sql.Expr → Bool
+  | .countStar | .agg .. => false
+  | .col .. | .lit _ | .exists _ | .sub _ => true
+  | .cmp _ a b | .arith _ a b | .and a b | .or a b => a.noAgg && b.noAgg
+  | .not a | .isNull a | .isNotNull a | .size a | .abs a => a.noAgg
+  | .caseWhen arms d => noAggArms arms && d.noAgg
+  | .array xs => noAggValues xs
+def noAggValues : List Sql.Expr → Bool
+  | [] => true
+  | x :: xs => x.noAgg && noAggValues xs
+def noAggArms : List (Sql.Expr × Sql.Expr) → Bool
+  | [] => true
+  | (c, v) :: rest => c.noAgg && v.noAgg && noAggArms rest
+end
+
+def singleSql : List Sql.Expr → Sql.Expr
+  | [] => .lit (.bool false)
+  | p :: ps => .or (.and p (.not (orAll ps))) (.and (.not p) (singleSql ps))
+
+def quantSql (kind : QuantifierKind) (ps : List Sql.Expr) : Except String Sql.Expr :=
+  match kind with
+  | .all => pure (andAll ps)
+  | .any => pure (orAll ps)
+  | .none => pure (.not (orAll ps))
+  | .single => pure (singleSql ps)
+
+def sortBinding : Expr → Option String
+  | .call "cypher_order_key" [.binding b] => some b
+  | .binding b => some b
+  | _ => none
+
+def indexOf (b : String) : List String → Option Nat
+  | [] => none
+  | x :: xs => if x = b then some 0 else (indexOf b xs).map (· + 1)
+
+def ordinal (fields : List String) (k : SortKey) : Except String (Nat × SortDir × NullsOrder) :=
+  match sortBinding k.expr with
+  | none => .error "ORDER BY must name a returned column"
+  | some b =>
+    match indexOf b fields with
+    | some i => do
+      ensure (k.nulls != .providerDefined) "ORDER BY needs an explicit NULL placement"
+      pure (i, k.dir, k.nulls)
+    | none => .error s!"ORDER BY {b} is not a returned column"
+
+def returnItem (ctx : Ctx) (f : String) : Except String (Sql.Expr × String) := do
+  match ← ctxLookup ctx f with
+  | .val e => do
+    ensure e.noAgg "returned value must not aggregate"
+    pure (e, f)
+  | _ => throw s!"returning graph element {f} is not supported"
+
+/-- Materialize the currently visible scalar bindings at a WITH boundary. -/
+def stageCtx (lvl : Nat) (fields : List String) (pos : Nat := 0) : Ctx :=
+  fields.map fun name => (name, .val (.col lvl pos name))
+
+def stageFrag (lvl : Nat) (F : Frag) (fields : List String) (items : List (Sql.Expr × String))
+    (distinct : Bool) (ord : List (Nat × SortDir × NullsOrder)) (off : Nat) (lim : Option Nat) : Frag :=
+  let q := Sql.Select.mk distinct items F.froms F.conds none ord off lim
+  ⟨[.item (.derived q)], [], stageCtx lvl fields⟩
+
+def lowerStage (lvl base : Nat) (F : Frag) (distinct : Option (List String))
+    (keys : List SortKey) (off : Nat) (lim : Option Nat) : Except String Frag := do
+  ensure (base == 0) "WITH modifiers need a separate query level"
+  let fields := F.ctx.map Prod.fst
+  ensure fields.Nodup "duplicate WITH column"
+  ensure (distinct.all (· == fields)) "WITH DISTINCT must cover the projected bindings"
+  let items ← fields.mapM (returnItem F.ctx)
+  let ord ← keys.mapM (ordinal fields)
+  pure (stageFrag lvl F fields items distinct.isSome ord off lim)
+
+/-- Operators whose successful evaluation always returns exactly one row. -/
+def GraphIR.Node.singleRow : Node → Bool
+  | .graphOneRow | .graphCorrelate _ | .graphAggregate [] .. => true
+  | .graphProject _ _ _ child => child.singleRow
+  | .graphApply .scalar _ _ _ left _ => left.singleRow
+  | _ => false
+
+def scalarFrag (lvl base : Nat) (outs : List String) (L R : Frag) (items : List (Sql.Expr × String)) : Frag :=
+  let q := Sql.Select.mk false items R.froms R.conds none [] 0 none
+  ⟨L.froms ++ [.item (.lateral q)], L.conds, mergeCtx L.ctx (stageCtx lvl outs (base + width L.froms)) outs⟩
+
+/-- Each list expression contributes one row, including a NULL element. -/
+def unwindQuery (b : String) (outer : Bool) : List Sql.Expr → Sql.Query
+  | [] => .mk false [(.lit .null, b)] [] [] none [] 0 (if outer then none else some 0)
+  | [e] => .mk false [(e, b)] [] [] none [] 0 none
+  | e :: f :: rest => .unionAll [b] (.mk false [(e, b)] [] [] none [] 0 none)
+      (unwindQuery b outer (f :: rest))
+
+/-- Inspect the qualifying array elements. OFFSET 1 witnesses a second
+match for single(), without requiring a total order among the matches. -/
+def arrayWitness (a condition : Sql.Expr) (skip : Nat := 0) : Sql.Expr :=
+  .exists (.mk false [(.lit (.int 1), "one")] [.item (.unnest a)] [condition] none [] skip none)
+
+def arrayQuantSql (kind : QuantifierKind) (a p : Sql.Expr) : Sql.Expr :=
+  let t := Sql.Expr.lit (.bool true)
+  let f := Sql.Expr.lit (.bool false)
+  let u := Sql.Expr.lit .null
+  let unknown := arrayWitness a (.caseWhen [(p, f), (.not p, f)] t)
+  let onNull := (Sql.Expr.isNull a, u)
+  match kind with
+  | .all => .caseWhen [onNull, (arrayWitness a (.not p), f), (unknown, u)] t
+  | .any => .caseWhen [onNull, (arrayWitness a p, t), (unknown, u)] f
+  | .none => .caseWhen [onNull, (arrayWitness a p, f), (unknown, u)] t
+  | .single => .caseWhen [onNull, (arrayWitness a p 1, f), (unknown, u)] (arrayWitness a p)
+
+def lower (m : Mapping) (lvl base : Nat) (octx : Ctx) : Node → Except String Frag
+  | .graphOneRow => .ok ⟨[], [], []⟩
+  | .graphCorrelate _ => .ok ⟨[], [], octx⟩
+  | .graphNodeScan _ b ls => do
+    let nm ← findUnique m.nodes (fun nm => labelMatch ls nm.label) s!"node mapping for {b}"
+    pure ⟨[.item (.table nm.table)], [], [(b, .node lvl base nm "")]⟩
+  | .graphExpand s input => do
+    let F ← lower m lvl base octx input
+    lowerExpand m lvl base F s
+  | .graphFilter c input => do
+    let F ← lower m lvl base octx input
+    let x ← lowerExpr F.ctx c
+    pure ⟨F.froms, F.conds ++ [x], F.ctx⟩
+  | .graphProject mode items ep input => do
+    ensure (mode == .replaceScope && ep == .propagateError) "only RETURN/WITH projections are supported"
+    let F ← lower m lvl base octx input
+    let slots ← items.mapM (projSlot F.ctx)
+    pure ⟨F.froms, F.conds, slots⟩
+  | .graphApply kind corr outs om left right => do
+    ensure (om == .null) "OPTIONAL MATCH must null-extend"
+    let L ← lower m lvl base octx left
+    ensure (L.scoped lvl (base + width L.froms)) "internal: fragment refers past its FROM items"
+    let rctx := corrCtx L.ctx corr
+    match kind with
+    | .inner => do
+      let R ← lower m lvl (base + width L.froms) rctx right
+      pure ⟨L.froms ++ R.froms, L.conds ++ R.conds, mergeCtx L.ctx R.ctx outs⟩
+    | .optional => do
+      let R ← lower m lvl (base + width L.froms) rctx right
+      let items ← asItems R.froms
+      ensure (!items.isEmpty) "OPTIONAL MATCH must match at least one table"
+      let rctx := untrackPaths R.ctx
+      ensure ((rctx.filter fun p => p.1 ∈ outs).all fun p => p.2.strict lvl (base + width L.froms))
+        "OPTIONAL MATCH outputs must come from the optional part"
+      pure ⟨L.froms ++ [.leftJoin items (conjE R.conds)], L.conds, mergeCtx L.ctx rctx outs⟩
+    | .semi | .anti => do
+      ensure (rctx.all (·.2.levelsBelow (lvl + 1))) "correlated subquery inputs must be plain values"
+      let R ← lower m (lvl + 1) 0 rctx right
+      let q := Sql.Select.mk false [(.lit (.int 1), "one")] R.froms R.conds none [] 0 none
+      let c := if kind = .semi then Sql.Expr.exists q else .not (.exists q)
+      pure ⟨L.froms, L.conds ++ [c], L.ctx⟩
+    | .scalar => match hright : right with
+      | .graphCollect value false [] alias inner => do
+        ensure (outs == [alias]) "a pattern comprehension outputs its list"
+        ensure (rctx.all (·.2.levelsBelow (lvl + 1))) "correlated subquery inputs must be plain values"
+        let R ← lower m (lvl + 1) 0 rctx inner
+        let v ← lowerExpr R.ctx value
+        let q := Sql.Select.mk false [(.agg .collect v, alias)] R.froms R.conds (some []) [] 0 none
+        pure ⟨L.froms, L.conds, (alias, .val (.sub q)) :: L.ctx⟩
+      | _ => do
+        ensure right.singleRow "scalar subquery must produce exactly one row"
+        ensure (rctx.all (·.2.levelsBelow (lvl + 1))) "correlated subquery inputs must be plain values"
+        let R ← lower m (lvl + 1) 0 rctx right
+        let items ← outs.mapM (returnItem R.ctx)
+        pure (scalarFrag lvl base outs L R items)
+  | .graphAggregate group aggs _ input => do
+    ensure (base == 0) "aggregation needs a separate query level"
+    let F ← lower m lvl 0 octx input
+    let gs ← group.mapM (groupItem F.ctx)
+    let as ← aggs.mapM fun a => do let x ← lowerAgg F.ctx a; pure (x, a.alias)
+    let items := (gs.map (·.1)).flatten ++ as
+    ensure (items.map (·.2)).Nodup "duplicate column in aggregation"
+    ensure ((group.map (·.alias)) ++ aggs.map (·.alias)).Nodup "duplicate name in aggregation"
+    ensure (gs.all fun g => !g.2.1.isEmpty && g.2.1.all Sql.Expr.noAgg) "empty or aggregating group key"
+    let q := Sql.Select.mk false items F.froms F.conds (some (gs.map (·.2.1)).flatten) [] 0 none
+    let slots := (group.zip gs).map (fun p => (p.1.alias, p.2.2.2 lvl 0)) ++
+      aggs.map fun a => (a.alias, Slot.val (.col lvl 0 a.alias))
+    pure ⟨[.item (.derived q)], [], slots⟩
+  | .graphQuantifier kind item (.list xs) pred output input => do
+    let F ← lower m lvl base octx input
+    let vs ← lowerAll F.ctx xs
+    let _ ← lowerExpr ((item, .val (.lit .null)) :: F.ctx) pred
+    let ps ← vs.mapM fun v => lowerExpr ((item, .val v) :: F.ctx) pred
+    let r ← quantSql kind ps
+    pure ⟨F.froms, F.conds, (output, .val r) :: F.ctx⟩
+  | .graphQuantifier kind item e pred output input => do
+    let F ← lower m lvl base octx input
+    let a ← lowerExpr F.ctx e
+    ensure (a.levelsBelow (lvl+1) && F.ctx.all (·.2.levelsBelow (lvl+1))) "quantifier inputs must be plain values"
+    let p ← lowerExpr ((item, .val (.col (lvl+1) 0 "value")) :: F.ctx) pred
+    pure ⟨F.froms, F.conds, (output, .val (arrayQuantSql kind a p)) :: F.ctx⟩
+  | .graphDistinct fields .row _ input => do
+    lowerStage lvl base (← lower m lvl base octx input) (some fields) [] 0 none
+  | .graphDistinct .. => .error "expected row DISTINCT"
+  | .graphSort keys input => do
+    lowerStage lvl base (← lower m lvl base octx input) none keys 0 none
+  | .graphSlice off lim none input => do
+    match hinput : input with
+    | .graphSort keys child =>
+      lowerStage lvl base (← lower m lvl base octx child) none keys off lim
+    | _ => lowerStage lvl base (← lower m lvl base octx input) none [] off lim
+  | .graphSlice .. => .error "tail slicing is not supported"
+  | .graphUnwind (.list xs) b outer input => do
+    let F ← lower m lvl base octx input
+    ensure (F.scoped lvl (base + width F.froms)) "UNWIND input scope is invalid"
+    let vs ← lowerAll F.ctx xs
+    ensure (vs.all fun e => e.levelsBelow (lvl + 1) && e.noAgg) "UNWIND requires scalar list elements"
+    let q := unwindQuery b outer vs
+    pure ⟨F.froms ++ [.item (.lateral q)], F.conds, (b, .val (.col lvl (base + width F.froms) b)) :: F.ctx⟩
+  | .graphUnwind e b false input => do
+    let F ← lower m lvl base octx input
+    ensure (F.scoped lvl (base + width F.froms)) "UNWIND input scope is invalid"
+    let v ← lowerExpr F.ctx e
+    pure ⟨F.froms ++ [.item (.unnest v)], F.conds, (b, .val (.col lvl (base + width F.froms) "value")) :: F.ctx⟩
+  | .graphUnwind .. => .error "outer UNWIND requires an explicit list"
+  | .graphCollect .. => .error "collect() is only supported in pattern comprehensions"
+  | .graphReturn .. => .error "nested RETURN"
+  | .graphUnion .. => .error "UNION is only supported at the top level"
+
+termination_by n => sizeOf n
+decreasing_by all_goals simp_all +arith <;> omega
+
+/-! ## Returned rows -/
+
+def peelSlice : Node → Nat × Option Nat × Node
+  | .graphSlice off lim none n => (off, lim, n)
+  | n => (0, none, n)
+
+def peelSort : Node → List SortKey × Node
+  | .graphSort ks n => (ks, n)
+  | n => ([], n)
+
+def peelDistinct : Node → Option (List String) × Node
+  | .graphDistinct ks .row _ n => (some ks, n)
+  | n => (none, n)
+
+
+/-- `RETURN` with optional `DISTINCT`, `ORDER BY` and `SKIP`/`LIMIT`. -/
+def lowerReturn (m : Mapping) : Node → Except String Sql.Select
+  | .graphReturn fields .rowSet input => do
+    let (off, lim, n1) := peelSlice input
+    let (keys, n2) := peelSort n1
+    let (distinct, n3) := peelDistinct n2
+    ensure (distinct.all (· == fields)) "DISTINCT must cover the returned columns"
+    ensure fields.Nodup "duplicate returned column"
+    let F ← lower m 0 0 [] n3
+    let items ← fields.mapM (returnItem F.ctx)
+    let ord ← keys.mapM (ordinal fields)
+    pure (.mk distinct.isSome items F.froms F.conds none ord off lim)
+  | _ => .error "expected a RowSet GraphReturn"
+
+/-- Expose the positional union through its left branch's column names. -/
+def unionResult (all : Bool) (names : List String) (a b : Sql.Query) : Sql.Query :=
+  let q := Sql.Select.unionAll names a b
+  if all then q else
+    .mk true (names.map fun n => (.col 0 0 n, n)) [.item (.derived q)] [] none [] 0 none
+
+/-- Carry column names through the union tree, including branches with no rows. -/
+def lowerQuery (m : Mapping) : Node → Except String (List String × Sql.Query)
+  | .graphUnion all .byPosition l r => do
+    let (fl, a) ← lowerQuery m l
+    let (fr, b) ← lowerQuery m r
+    ensure (fl.length == fr.length) "UNION sides must return the same number of columns"
+    ensure fl.Nodup "duplicate UNION output name"
+    pure (fl, unionResult all fl a b)
+  | root@(.graphReturn fields .rowSet _) => do
+    let q ← lowerReturn m root
+    pure (fields, q)
+  | _ => .error "expected a RowSet GraphReturn or positional UNION"
+
+def lowerPlan (m : Mapping) (p : Plan) : Except String Sql.Query := do
+  ensure (policySupported p.policy) "the plan policy must be Cypher row-set bag semantics"
+  let (_, q) ← lowerQuery m p.root
+  Sql.checkOutput m q
+  pure q
+
+end CypherLean
