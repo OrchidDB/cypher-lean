@@ -1,5 +1,6 @@
 mod cypherast;
 mod graphir;
+mod sqlrender;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -115,11 +116,12 @@ fn run() -> Result<(), String> {
         [mapping, flag, emit] if flag == "--emit" => (mapping, emit.as_str()),
         _ => {
             return Err(
-                "usage: cypher-lean MAPPING.json [--emit explain|graph|ir] < query.cypher".into(),
+                "usage: cypher-lean MAPPING.json [--emit explain|graph|ir|sql] < query.cypher"
+                    .into(),
             );
         }
     };
-    if !matches!(emit, "explain" | "graph" | "ir") {
+    if !matches!(emit, "explain" | "graph" | "ir" | "sql") {
         return Err(format!("unknown output format {emit}"));
     }
     let mapping: Value =
@@ -144,7 +146,11 @@ fn run() -> Result<(), String> {
     let response: Response =
         serde_json::from_value(run_lean(&json!({ "plan": graph, "mapping": mapping }))?)
             .map_err(|e| e.to_string())?;
-    let rendered = serde_json::to_string_pretty(&response.query).map_err(|e| e.to_string())?;
+    let rendered = if emit == "sql" {
+        sqlrender::render(&response.query)?
+    } else {
+        serde_json::to_string_pretty(&response.query).map_err(|e| e.to_string())?
+    };
     writeln!(io::stdout().lock(), "{rendered}").map_err(|e| e.to_string())
 }
 

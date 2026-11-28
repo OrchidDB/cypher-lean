@@ -114,3 +114,11 @@ fn rejects_unsafe_numeric_coercions_and_ill_typed_expressions() {
         assert!(err(query).contains("unsupported SQL expression type"), "{query}");
     }
 }
+
+#[test]
+fn emits_postgresql_sql_from_verified_ir() {
+    let sql = ok(OPTIONAL_FILTER, "sql");
+    assert!(sql.contains("LEFT OUTER JOIN"), "{sql}");
+    assert!(sql.contains("\"people\" AS \"t0_0\""), "{sql}");
+    assert!(sql.contains("\"t0_2\".\"display_name\" = 'Mary'"), "{sql}");
+}

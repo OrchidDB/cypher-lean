@@ -1,0 +1,562 @@
+use datafusion::sql::{
+    sqlparser::ast::{
+        self, BinaryOperator, CaseWhen, Distinct, Expr, Function, FunctionArg, FunctionArgExpr,
+        FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, Join, JoinConstraint,
+        JoinOperator, ObjectName, ObjectNamePart, Offset, OffsetRows, OrderByExpr, OrderByKind,
+        OrderByOptions, Query, SelectItem, SetExpr, SetOperator, SetQuantifier, TableAlias,
+        TableAliasColumnDef, TableFactor, TableWithJoins, UnaryOperator, Value, ValueWithSpan,
+    },
+    unparser::ast::{
+        DerivedRelationBuilder, QueryBuilder, RelationBuilder, SelectBuilder, TableRelationBuilder,
+        TableWithJoinsBuilder, UnnestRelationBuilder,
+    },
+};
+use serde_json::Value as Json;
+
+fn qident(name: &str) -> Ident {
+    Ident::with_quote('"', name)
+}
+
+fn alias_name(lvl: usize, pos: usize) -> String {
+    format!("t{lvl}_{pos}")
+}
+
+fn table_alias(name: &str, columns: &[&str]) -> TableAlias {
+    TableAlias {
+        explicit: true,
+        name: qident(name),
+        columns: columns
+            .iter()
+            .map(|c| TableAliasColumnDef {
+                name: qident(c),
+                data_type: None,
+            })
+            .collect(),
+    }
+}
+
+fn num_expr(n: u64) -> Expr {
+    Expr::Value(ValueWithSpan::from(Value::Number(n.to_string(), false)))
+}
+
+fn str_expr(s: &str) -> Expr {
+    Expr::Value(ValueWithSpan::from(Value::SingleQuotedString(s.to_owned())))
+}
+
+fn fn_call(name: &str, args: Vec<Expr>, distinct: bool, filter: Option<Expr>) -> Expr {
+    Expr::Function(Function {
+        name: ObjectName(vec![ObjectNamePart::Identifier(Ident::new(name))]),
+        uses_odbc_syntax: false,
+        parameters: FunctionArguments::None,
+        args: FunctionArguments::List(FunctionArgumentList {
+            duplicate_treatment: distinct.then_some(ast::DuplicateTreatment::Distinct),
+            args: args
+                .into_iter()
+                .map(|e| FunctionArg::Unnamed(FunctionArgExpr::Expr(e)))
+                .collect(),
+            clauses: vec![],
+        }),
+        filter: filter.map(Box::new),
+        null_treatment: None,
+        over: None,
+        within_group: vec![],
+    })
+}
+
+fn render_lit(v: &Json) -> Result<Expr, String> {
+    if v.as_str() == Some("null") {
+        return Ok(Expr::Value(ValueWithSpan::from(Value::Null)));
+    }
+    let obj = v.as_object().ok_or_else(|| format!("invalid lit: {v}"))?;
+    if let Some(b) = obj.get("bool").and_then(|x| x["value"].as_bool()) {
+        return Ok(Expr::Value(ValueWithSpan::from(Value::Boolean(b))));
+    }
+    if let Some(i) = obj.get("int").and_then(|x| x["value"].as_i64()) {
+        return Ok(if i < 0 {
+            Expr::UnaryOp {
+                op: UnaryOperator::Minus,
+                expr: Box::new(num_expr(i.unsigned_abs())),
+            }
+        } else {
+            num_expr(i as u64)
+        });
+    }
+    if let Some(bits) = obj.get("float").and_then(|x| x["bits"].as_u64()) {
+        let f = f64::from_bits(bits);
+        let cast_f64 = |s: &str| Expr::Cast {
+            kind: ast::CastKind::DoubleColon,
+            expr: Box::new(str_expr(s)),
+            data_type: ast::DataType::DoublePrecision,
+            array: false,
+            format: None,
+        };
+        if f.is_nan() {
+            return Ok(cast_f64("NaN"));
+        }
+        if f.is_infinite() {
+            return Ok(cast_f64(if f.is_sign_positive() {
+                "Infinity"
+            } else {
+                "-Infinity"
+            }));
+        }
+        let mut s = f.to_string();
+        if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+            s.push_str(".0");
+        }
+        return Ok(Expr::Cast {
+            kind: ast::CastKind::DoubleColon,
+            expr: Box::new(Expr::Value(ValueWithSpan::from(Value::Number(s, false)))),
+            data_type: ast::DataType::DoublePrecision,
+            array: false,
+            format: None,
+        });
+    }
+    if let Some(s) = obj.get("string").and_then(|x| x["value"].as_str()) {
+        return Ok(str_expr(s));
+    }
+    Err(format!("unsupported SQL literal: {v}"))
+}
+
+fn render_expr(v: &Json, lvl: usize) -> Result<Expr, String> {
+    if v.as_str() == Some("countStar") {
+        return Ok(Expr::Function(Function {
+            name: ObjectName(vec![ObjectNamePart::Identifier(Ident::new("COUNT"))]),
+            uses_odbc_syntax: false,
+            parameters: FunctionArguments::None,
+            args: FunctionArguments::List(FunctionArgumentList {
+                duplicate_treatment: None,
+                args: vec![FunctionArg::Unnamed(FunctionArgExpr::Wildcard)],
+                clauses: vec![],
+            }),
+            filter: None,
+            null_treatment: None,
+            over: None,
+            within_group: vec![],
+        }));
+    }
+    let obj = v.as_object().ok_or_else(|| format!("invalid SQL expr: {v}"))?;
+    if let Some(c) = obj.get("col") {
+        let l = c["lvl"].as_u64().ok_or("col.lvl")? as usize;
+        let p = c["pos"].as_u64().ok_or("col.pos")? as usize;
+        let col = c["column"].as_str().ok_or("col.column")?;
+        return Ok(Expr::CompoundIdentifier(vec![
+            qident(&alias_name(l, p)),
+            qident(col),
+        ]));
+    }
+    if let Some(lit) = obj.get("lit") {
+        return render_lit(lit);
+    }
+    if let Some(c) = obj.get("cmp") {
+        let op = match c["op"].as_str().ok_or("cmp.op")? {
+            "eq" => BinaryOperator::Eq,
+            "ne" => BinaryOperator::NotEq,
+            "lt" => BinaryOperator::Lt,
+            "le" => BinaryOperator::LtEq,
+            "gt" => BinaryOperator::Gt,
+            "ge" => BinaryOperator::GtEq,
+            other => return Err(format!("unknown cmp op: {other}")),
+        };
+        return Ok(Expr::BinaryOp {
+            left: Box::new(render_expr(&c["a"], lvl)?),
+            op,
+            right: Box::new(render_expr(&c["b"], lvl)?),
+        });
+    }
+    if let Some(a) = obj.get("arith") {
+        let op = match a["op"].as_str().ok_or("arith.op")? {
+            "add" => BinaryOperator::Plus,
+            "sub" => BinaryOperator::Minus,
+            "mul" => BinaryOperator::Multiply,
+            "div" => BinaryOperator::Divide,
+            "mod" => BinaryOperator::Modulo,
+            "pow" => BinaryOperator::PGExp,
+            other => return Err(format!("unknown arith op: {other}")),
+        };
+        return Ok(Expr::Nested(Box::new(Expr::BinaryOp {
+            left: Box::new(render_expr(&a["a"], lvl)?),
+            op,
+            right: Box::new(render_expr(&a["b"], lvl)?),
+        })));
+    }
+    if let Some(a) = obj.get("and") {
+        return Ok(Expr::Nested(Box::new(Expr::BinaryOp {
+            left: Box::new(render_expr(&a["a"], lvl)?),
+            op: BinaryOperator::And,
+            right: Box::new(render_expr(&a["b"], lvl)?),
+        })));
+    }
+    if let Some(o) = obj.get("or") {
+        return Ok(Expr::Nested(Box::new(Expr::BinaryOp {
+            left: Box::new(render_expr(&o["a"], lvl)?),
+            op: BinaryOperator::Or,
+            right: Box::new(render_expr(&o["b"], lvl)?),
+        })));
+    }
+    if let Some(n) = obj.get("not") {
+        return Ok(Expr::UnaryOp {
+            op: UnaryOperator::Not,
+            expr: Box::new(Expr::Nested(Box::new(render_expr(n, lvl)?))),
+        });
+    }
+    if let Some(e) = obj.get("isNull") {
+        return Ok(Expr::IsNull(Box::new(render_expr(e, lvl)?)));
+    }
+    if let Some(e) = obj.get("isNotNull") {
+        return Ok(Expr::IsNotNull(Box::new(render_expr(e, lvl)?)));
+    }
+    if let Some(c) = obj.get("case") {
+        let arms = c["arms"].as_array().ok_or("case.arms")?;
+        let mut conditions = Vec::with_capacity(arms.len());
+        for arm in arms {
+            let pair = arm.as_array().ok_or("case arm pair")?;
+            conditions.push(CaseWhen {
+                condition: render_expr(&pair[0], lvl)?,
+                result: render_expr(&pair[1], lvl)?,
+            });
+        }
+        let else_result = Some(Box::new(render_expr(&c["else"], lvl)?));
+        return Ok(Expr::Case {
+            case_token: ast::helpers::attached_token::AttachedToken::empty(),
+            end_token: ast::helpers::attached_token::AttachedToken::empty(),
+            operand: None,
+            conditions,
+            else_result,
+        });
+    }
+    if let Some(xs) = obj.get("array").and_then(Json::as_array) {
+        let elem = xs
+            .iter()
+            .map(|e| render_expr(e, lvl))
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(Expr::Array(ast::Array {
+            elem,
+            named: true,
+        }));
+    }
+    if let Some(e) = obj.get("size") {
+        return Ok(fn_call("CARDINALITY", vec![render_expr(e, lvl)?], false, None));
+    }
+    if let Some(e) = obj.get("abs") {
+        return Ok(fn_call("ABS", vec![render_expr(e, lvl)?], false, None));
+    }
+    if let Some(a) = obj.get("agg") {
+        let arg = render_expr(&a["arg"], lvl)?;
+        return Ok(match a["fn"].as_str().ok_or("agg.fn")? {
+            "countStar" => render_expr(&Json::String("countStar".into()), lvl)?,
+            "count" => fn_call("COUNT", vec![arg], false, None),
+            "countDistinct" => fn_call("COUNT", vec![arg], true, None),
+            "sum" => fn_call(
+                "COALESCE",
+                vec![fn_call("SUM", vec![arg], false, None), num_expr(0)],
+                false,
+                None,
+            ),
+            "avg" => fn_call("AVG", vec![arg], false, None),
+            "min" => fn_call("MIN", vec![arg], false, None),
+            "max" => fn_call("MAX", vec![arg], false, None),
+            "collect" => {
+                let agg = fn_call(
+                    "ARRAY_AGG",
+                    vec![arg.clone()],
+                    false,
+                    Some(Expr::IsNotNull(Box::new(arg))),
+                );
+                fn_call("COALESCE", vec![agg, str_expr("{}")], false, None)
+            }
+            other => return Err(format!("unknown agg fn: {other}")),
+        });
+    }
+    if let Some(q) = obj.get("exists") {
+        return Ok(Expr::Exists {
+            subquery: Box::new(render_query(q, lvl + 1)?),
+            negated: false,
+        });
+    }
+    if let Some(q) = obj.get("sub") {
+        return Ok(Expr::Subquery(Box::new(render_query(q, lvl + 1)?)));
+    }
+    Err(format!("unsupported SQL expr: {v}"))
+}
+
+fn render_item(v: &Json, lvl: usize, pos: usize) -> Result<TableFactor, String> {
+    let obj = v.as_object().ok_or_else(|| format!("invalid FROM item: {v}"))?;
+    let a = alias_name(lvl, pos);
+    if let Some(name) = obj.get("table").and_then(Json::as_str) {
+        let mut b = TableRelationBuilder::default();
+        b.name(ObjectName(vec![ObjectNamePart::Identifier(qident(name))]))
+            .alias(Some(table_alias(&a, &[])));
+        return b.build().map_err(|e| e.to_string());
+    }
+    if let Some(q) = obj.get("derived") {
+        let mut b = DerivedRelationBuilder::default();
+        b.lateral(false)
+            .subquery(Box::new(render_query(q, lvl)?))
+            .alias(Some(table_alias(&a, &[])));
+        let mut rel = RelationBuilder::default();
+        rel.derived(b);
+        return rel
+            .build()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "empty derived relation".to_string());
+    }
+    if let Some(q) = obj.get("lateral") {
+        let mut b = DerivedRelationBuilder::default();
+        b.lateral(true)
+            .subquery(Box::new(render_query(q, lvl + 1)?))
+            .alias(Some(table_alias(&a, &[])));
+        let mut rel = RelationBuilder::default();
+        rel.derived(b);
+        return rel
+            .build()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "empty lateral relation".to_string());
+    }
+    if let Some(e) = obj.get("unnest") {
+        let mut b = UnnestRelationBuilder::default();
+        b.alias(Some(table_alias(&a, &["value"])))
+            .array_exprs(vec![render_expr(e, lvl)?]);
+        return b.build().map_err(|e| e.to_string());
+    }
+    Err(format!("unsupported FROM item: {v}"))
+}
+
+fn render_froms(froms: &[Json], lvl: usize) -> Result<Vec<TableWithJoins>, String> {
+    if froms.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut pos = 0usize;
+    let mut base: Option<TableWithJoins> = None;
+
+    for f in froms {
+        let obj = f.as_object().ok_or_else(|| format!("invalid FROM entry: {f}"))?;
+        if let Some(item) = obj.get("item") {
+            let tf = render_item(item, lvl, pos)?;
+            pos += 1;
+            match &mut base {
+                None => {
+                    base = Some(TableWithJoins {
+                        relation: tf,
+                        joins: vec![],
+                    });
+                }
+                Some(twj) => {
+                    twj.joins.push(Join {
+                        relation: tf,
+                        global: false,
+                        join_operator: JoinOperator::CrossJoin(JoinConstraint::None),
+                    });
+                }
+            }
+        } else if let Some(lj) = obj.get("leftJoin") {
+            let items = lj["items"].as_array().ok_or("leftJoin.items")?;
+            if items.is_empty() {
+                return Err("empty leftJoin.items".into());
+            }
+            let mut right_factors = Vec::with_capacity(items.len());
+            for item in items {
+                right_factors.push(render_item(item, lvl, pos)?);
+                pos += 1;
+            }
+            let on = render_expr(&lj["on"], lvl)?;
+            let right_relation = if right_factors.len() == 1 {
+                right_factors.remove(0)
+            } else {
+                let first = right_factors.remove(0);
+                let joins = right_factors
+                    .into_iter()
+                    .map(|rf| Join {
+                        relation: rf,
+                        global: false,
+                        join_operator: JoinOperator::CrossJoin(JoinConstraint::None),
+                    })
+                    .collect();
+                TableFactor::NestedJoin {
+                    table_with_joins: Box::new(TableWithJoins {
+                        relation: first,
+                        joins,
+                    }),
+                    alias: None,
+                }
+            };
+            let twj = base.get_or_insert_with(|| TableWithJoins {
+                relation: TableFactor::Derived {
+                    lateral: false,
+                    subquery: Box::new(
+                        QueryBuilder::default()
+                            .body(Box::new(SetExpr::Select(Box::new(
+                                SelectBuilder::default()
+                                    .projection(vec![SelectItem::UnnamedExpr(num_expr(1))])
+                                    .build()
+                                    .unwrap(),
+                            ))))
+                            .build()
+                            .unwrap(),
+                    ),
+                    alias: Some(table_alias("_one", &[])),
+                    sample: None,
+                },
+                joins: vec![],
+            });
+            twj.joins.push(Join {
+                relation: right_relation,
+                global: false,
+                join_operator: JoinOperator::LeftOuter(JoinConstraint::On(on)),
+            });
+        } else {
+            return Err(format!("unsupported FROM entry: {f}"));
+        }
+    }
+
+    Ok(base.into_iter().collect())
+}
+
+fn render_query(v: &Json, lvl: usize) -> Result<Query, String> {
+    let obj = v.as_object().ok_or_else(|| format!("invalid SQL query: {v}"))?;
+    if let Some(u) = obj.get("unionAll") {
+        let names = u["names"]
+            .as_array()
+            .ok_or("unionAll.names")?
+            .iter()
+            .map(|n| n.as_str().ok_or("unionAll name").map(str::to_owned))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut left = render_query(&u["left"], lvl)?;
+        // Apply UNION ALL output column names onto the left branch.
+        if let SetExpr::Select(sel) = left.body.as_mut() {
+            for (item, name) in sel.projection.iter_mut().zip(names.iter()) {
+                if let SelectItem::ExprWithAlias { alias, .. } = item {
+                    *alias = qident(name);
+                }
+            }
+        }
+        let right = render_query(&u["right"], lvl)?;
+        let wrap = |q: Query| -> Box<SetExpr> {
+            if q.order_by.is_some()
+                || matches!(
+                    &q.limit_clause,
+                    Some(ast::LimitClause::LimitOffset {
+                        limit: Some(_),
+                        ..
+                    }) | Some(ast::LimitClause::LimitOffset {
+                        offset: Some(_),
+                        ..
+                    })
+                )
+            {
+                Box::new(SetExpr::Query(Box::new(q)))
+            } else {
+                q.body
+            }
+        };
+        let mut qb = QueryBuilder::default();
+        qb.body(Box::new(SetExpr::SetOperation {
+            op: SetOperator::Union,
+            set_quantifier: SetQuantifier::All,
+            left: wrap(left),
+            right: wrap(right),
+        }));
+        return qb.build().map_err(|e| e.to_string());
+    }
+
+    let distinct = obj
+        .get("distinct")
+        .and_then(Json::as_bool)
+        .unwrap_or(false);
+    let items = obj
+        .get("items")
+        .and_then(Json::as_array)
+        .ok_or("select.items")?;
+    let projection = items
+        .iter()
+        .map(|it| {
+            let expr = render_expr(&it["expr"], lvl)?;
+            let name = it["name"].as_str().ok_or("item.name")?;
+            Ok(SelectItem::ExprWithAlias {
+                expr,
+                alias: qident(name),
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+
+    let froms = obj
+        .get("from")
+        .and_then(Json::as_array)
+        .ok_or("select.from")?;
+    let from = render_froms(froms, lvl)?;
+
+    let filters = obj
+        .get("filter")
+        .and_then(Json::as_array)
+        .ok_or("select.filter")?;
+    let mut sb = SelectBuilder::default();
+    if distinct {
+        sb.distinct(Some(Distinct::Distinct));
+    }
+    sb.projection(projection);
+    for f in filters {
+        sb.selection(Some(render_expr(f, lvl)?));
+    }
+    if let Some(grp) = obj.get("groupBy").and_then(Json::as_array) {
+        let exprs = grp
+            .iter()
+            .map(|e| render_expr(e, lvl))
+            .collect::<Result<Vec<_>, _>>()?;
+        sb.group_by(GroupByExpr::Expressions(exprs, vec![]));
+    }
+    let mut select = sb.build().map_err(|e| e.to_string())?;
+    select.from = from;
+    // Unused TableWithJoinsBuilder import prevention: keep SelectBuilder clean
+    let _ = TableWithJoinsBuilder::default();
+
+    let mut qb = QueryBuilder::default();
+    qb.body(Box::new(SetExpr::Select(Box::new(select))));
+
+    if let Some(ords) = obj.get("orderBy").and_then(Json::as_array)
+        && !ords.is_empty()
+    {
+        let order_exprs = ords
+            .iter()
+            .map(|k| {
+                let ord = k["ordinal"].as_u64().ok_or("orderBy.ordinal")? + 1;
+                let asc = match k["dir"].as_str().ok_or("orderBy.dir")? {
+                    "asc" => Some(true),
+                    "desc" => Some(false),
+                    other => return Err(format!("unknown sort dir: {other}")),
+                };
+                let nulls_first = match k["nulls"].as_str().ok_or("orderBy.nulls")? {
+                    "first" => Some(true),
+                    "last" => Some(false),
+                    "providerDefined" => None,
+                    other => return Err(format!("unknown nulls order: {other}")),
+                };
+                Ok(OrderByExpr {
+                    expr: num_expr(ord),
+                    options: OrderByOptions { asc, nulls_first },
+                    with_fill: None,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        qb.order_by(OrderByKind::Expressions(order_exprs));
+    }
+
+    if let Some(lim) = obj.get("limit").and_then(Json::as_u64) {
+        qb.limit(Some(num_expr(lim)));
+    }
+    if let Some(off) = obj.get("offset").and_then(Json::as_u64)
+        && off > 0
+    {
+        qb.offset(Some(Offset {
+            value: num_expr(off),
+            rows: OffsetRows::None,
+        }));
+    }
+
+    qb.build().map_err(|e| e.to_string())
+}
+
+/// Render Lean's SQL IR JSON into PostgreSQL SQL text via DataFusion's `sqlparser` AST.
+pub fn render(query: &Json) -> Result<String, String> {
+    let ast = render_query(query, 0)?;
+    Ok(ast.to_string())
+}
