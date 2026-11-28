@@ -55,7 +55,8 @@ def knows : EdgeMapping := ⟨"KNOWS", "knows", "Person", "Person", ["src"], ["d
 def mapping : Mapping :=
   ⟨[person], [knows], [],
     [⟨"person", [⟨"id", .int64, false⟩, ⟨"name", .int64, true⟩]⟩,
-     ⟨"knows", [⟨"kid", .int64, false⟩, ⟨"src", .int64, false⟩, ⟨"dst", .int64, false⟩]⟩]⟩
+     ⟨"knows", [⟨"kid", .int64, false⟩, ⟨"src", .int64, false⟩, ⟨"dst", .int64, false⟩]⟩],
+    [], [], []⟩
 
 def personRow (id name : Int) : Row Int := fun c =>
   if c = "id" then some id else if c = "name" then some name else none

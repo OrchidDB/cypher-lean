@@ -118,7 +118,7 @@ fn render_lit(v: &Json) -> Result<Expr, String> {
     Err(format!("unsupported SQL literal: {v}"))
 }
 
-fn render_expr(v: &Json, lvl: usize) -> Result<Expr, String> {
+fn render_expr(v: &Json, lvl: usize, mapping: &Json) -> Result<Expr, String> {
     if v.as_str() == Some("countStar") {
         return Ok(Expr::Function(Function {
             name: ObjectName(vec![ObjectNamePart::Identifier(Ident::new("COUNT"))]),
@@ -159,9 +159,9 @@ fn render_expr(v: &Json, lvl: usize) -> Result<Expr, String> {
             other => return Err(format!("unknown cmp op: {other}")),
         };
         return Ok(Expr::BinaryOp {
-            left: Box::new(render_expr(&c["a"], lvl)?),
+            left: Box::new(render_expr(&c["a"], lvl, mapping)?),
             op,
-            right: Box::new(render_expr(&c["b"], lvl)?),
+            right: Box::new(render_expr(&c["b"], lvl, mapping)?),
         });
     }
     if let Some(a) = obj.get("arith") {
@@ -175,36 +175,36 @@ fn render_expr(v: &Json, lvl: usize) -> Result<Expr, String> {
             other => return Err(format!("unknown arith op: {other}")),
         };
         return Ok(Expr::Nested(Box::new(Expr::BinaryOp {
-            left: Box::new(render_expr(&a["a"], lvl)?),
+            left: Box::new(render_expr(&a["a"], lvl, mapping)?),
             op,
-            right: Box::new(render_expr(&a["b"], lvl)?),
+            right: Box::new(render_expr(&a["b"], lvl, mapping)?),
         })));
     }
     if let Some(a) = obj.get("and") {
         return Ok(Expr::Nested(Box::new(Expr::BinaryOp {
-            left: Box::new(render_expr(&a["a"], lvl)?),
+            left: Box::new(render_expr(&a["a"], lvl, mapping)?),
             op: BinaryOperator::And,
-            right: Box::new(render_expr(&a["b"], lvl)?),
+            right: Box::new(render_expr(&a["b"], lvl, mapping)?),
         })));
     }
     if let Some(o) = obj.get("or") {
         return Ok(Expr::Nested(Box::new(Expr::BinaryOp {
-            left: Box::new(render_expr(&o["a"], lvl)?),
+            left: Box::new(render_expr(&o["a"], lvl, mapping)?),
             op: BinaryOperator::Or,
-            right: Box::new(render_expr(&o["b"], lvl)?),
+            right: Box::new(render_expr(&o["b"], lvl, mapping)?),
         })));
     }
     if let Some(n) = obj.get("not") {
         return Ok(Expr::UnaryOp {
             op: UnaryOperator::Not,
-            expr: Box::new(Expr::Nested(Box::new(render_expr(n, lvl)?))),
+            expr: Box::new(Expr::Nested(Box::new(render_expr(n, lvl, mapping)?))),
         });
     }
     if let Some(e) = obj.get("isNull") {
-        return Ok(Expr::IsNull(Box::new(render_expr(e, lvl)?)));
+        return Ok(Expr::IsNull(Box::new(render_expr(e, lvl, mapping)?)));
     }
     if let Some(e) = obj.get("isNotNull") {
-        return Ok(Expr::IsNotNull(Box::new(render_expr(e, lvl)?)));
+        return Ok(Expr::IsNotNull(Box::new(render_expr(e, lvl, mapping)?)));
     }
     if let Some(c) = obj.get("case") {
         let arms = c["arms"].as_array().ok_or("case.arms")?;
@@ -212,11 +212,11 @@ fn render_expr(v: &Json, lvl: usize) -> Result<Expr, String> {
         for arm in arms {
             let pair = arm.as_array().ok_or("case arm pair")?;
             conditions.push(CaseWhen {
-                condition: render_expr(&pair[0], lvl)?,
-                result: render_expr(&pair[1], lvl)?,
+                condition: render_expr(&pair[0], lvl, mapping)?,
+                result: render_expr(&pair[1], lvl, mapping)?,
             });
         }
-        let else_result = Some(Box::new(render_expr(&c["else"], lvl)?));
+        let else_result = Some(Box::new(render_expr(&c["else"], lvl, mapping)?));
         return Ok(Expr::Case {
             case_token: ast::helpers::attached_token::AttachedToken::empty(),
             end_token: ast::helpers::attached_token::AttachedToken::empty(),
@@ -228,7 +228,7 @@ fn render_expr(v: &Json, lvl: usize) -> Result<Expr, String> {
     if let Some(xs) = obj.get("array").and_then(Json::as_array) {
         let elem = xs
             .iter()
-            .map(|e| render_expr(e, lvl))
+            .map(|e| render_expr(e, lvl, mapping))
             .collect::<Result<Vec<_>, _>>()?;
         return Ok(Expr::Array(ast::Array {
             elem,
@@ -236,14 +236,14 @@ fn render_expr(v: &Json, lvl: usize) -> Result<Expr, String> {
         }));
     }
     if let Some(e) = obj.get("size") {
-        return Ok(fn_call("CARDINALITY", vec![render_expr(e, lvl)?], false, None));
+        return Ok(fn_call("CARDINALITY", vec![render_expr(e, lvl, mapping)?], false, None));
     }
     if let Some(e) = obj.get("abs") {
-        return Ok(fn_call("ABS", vec![render_expr(e, lvl)?], false, None));
+        return Ok(fn_call("ABS", vec![render_expr(e, lvl, mapping)?], false, None));
     }
     if let Some(sp) = obj.get("strPred") {
-        let a = render_expr(&sp["a"], lvl)?;
-        let b = render_expr(&sp["b"], lvl)?;
+        let a = render_expr(&sp["a"], lvl, mapping)?;
+        let b = render_expr(&sp["b"], lvl, mapping)?;
         return Ok(match sp["op"].as_str().ok_or("strPred.op")? {
             "startsWith" => fn_call("STARTS_WITH", vec![a, b], false, None),
             "endsWith" => Expr::Nested(Box::new(Expr::BinaryOp {
@@ -270,7 +270,7 @@ fn render_expr(v: &Json, lvl: usize) -> Result<Expr, String> {
             .as_array()
             .ok_or("fn.args")?
             .iter()
-            .map(|e| render_expr(e, lvl))
+            .map(|e| render_expr(e, lvl, mapping))
             .collect::<Result<Vec<_>, _>>()?;
         let cast_ty = |e: Expr, ty: ast::DataType| Expr::Cast {
             kind: ast::CastKind::DoubleColon,
@@ -400,13 +400,51 @@ fn render_expr(v: &Json, lvl: usize) -> Result<Expr, String> {
                 pg_expr(&format!("(to_jsonb({arg}) IN ('[]'::jsonb, '\"\"'::jsonb))"))?
             }
             ("cypher_coalesce", _) => fn_call("COALESCE", args, false, None),
-            _ => return Err(format!("unsupported SQL function {name}")),
+            _ => {
+                // User-defined or PostgreSQL catalog function declared in mapping.functions
+                let decl = mapping
+                    .get("functions")
+                    .and_then(Json::as_array)
+                    .and_then(|fns| {
+                        fns.iter().find(|d| {
+                            d.get("name")
+                                .and_then(Json::as_str)
+                                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                                && d.get("argTypes")
+                                    .and_then(Json::as_array)
+                                    .is_some_and(|a| a.len() == args.len())
+                        })
+                    })
+                    .ok_or_else(|| format!("unsupported SQL function {name}"))?;
+                let sql_name = decl["sqlName"].as_str().ok_or("function.sqlName")?;
+                let parts: Vec<ObjectNamePart> = sql_name
+                    .split('.')
+                    .map(|p| ObjectNamePart::Identifier(qident(p)))
+                    .collect();
+                Expr::Function(Function {
+                    name: ObjectName(parts),
+                    uses_odbc_syntax: false,
+                    parameters: FunctionArguments::None,
+                    args: FunctionArguments::List(FunctionArgumentList {
+                        duplicate_treatment: None,
+                        args: args
+                            .into_iter()
+                            .map(|e| FunctionArg::Unnamed(FunctionArgExpr::Expr(e)))
+                            .collect(),
+                        clauses: vec![],
+                    }),
+                    filter: None,
+                    null_treatment: None,
+                    over: None,
+                    within_group: vec![],
+                })
+            }
         });
     }
     if let Some(a) = obj.get("agg") {
-        let arg = render_expr(&a["arg"], lvl)?;
+        let arg = render_expr(&a["arg"], lvl, mapping)?;
         return Ok(match a["fn"].as_str().ok_or("agg.fn")? {
-            "countStar" => render_expr(&Json::String("countStar".into()), lvl)?,
+            "countStar" => render_expr(&Json::String("countStar".into()), lvl, mapping)?,
             "count" => fn_call("COUNT", vec![arg], false, None),
             "countDistinct" => fn_call("COUNT", vec![arg], true, None),
             "sum" => fn_call(
@@ -432,20 +470,208 @@ fn render_expr(v: &Json, lvl: usize) -> Result<Expr, String> {
     }
     if let Some(q) = obj.get("exists") {
         return Ok(Expr::Exists {
-            subquery: Box::new(render_query(q, lvl + 1)?),
+            subquery: Box::new(render_query(q, lvl + 1, mapping)?),
             negated: false,
         });
     }
     if let Some(q) = obj.get("sub") {
-        return Ok(Expr::Subquery(Box::new(render_query(q, lvl + 1)?)));
+        return Ok(Expr::Subquery(Box::new(render_query(q, lvl + 1, mapping)?)));
     }
     Err(format!("unsupported SQL expr: {v}"))
 }
 
-fn render_item(v: &Json, lvl: usize, pos: usize) -> Result<TableFactor, String> {
+fn find_eq_lit(expr: &Json, lvl: usize, pos: usize, col: &str) -> Option<Json> {
+    let obj = expr.as_object()?;
+    if let Some(and) = obj.get("and") {
+        return find_eq_lit(&and["a"], lvl, pos, col)
+            .or_else(|| find_eq_lit(&and["b"], lvl, pos, col));
+    }
+    if let Some(cmp) = obj.get("cmp")
+        && cmp["op"].as_str() == Some("eq")
+    {
+        let match_col = |x: &Json| {
+            x.get("col").is_some_and(|c| {
+                c["lvl"].as_u64() == Some(lvl as u64)
+                    && c["pos"].as_u64() == Some(pos as u64)
+                    && c["column"].as_str() == Some(col)
+            })
+        };
+        if match_col(&cmp["a"]) && cmp["b"].get("lit").is_some() {
+            return cmp["b"].get("lit").cloned();
+        }
+        if match_col(&cmp["b"]) && cmp["a"].get("lit").is_some() {
+            return cmp["a"].get("lit").cloned();
+        }
+    }
+    None
+}
+
+fn render_dependent_table(dt: &Json, alias: &str) -> Result<TableFactor, String> {
+    let qi = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    let src = dt["sourceTable"].as_str().ok_or("dependentTable.sourceTable")?;
+    let mut proj: Vec<String> = dt["passThrough"]
+        .as_array()
+        .ok_or("dependentTable.passThrough")?
+        .iter()
+        .map(|c| Ok(qi(c.as_str().ok_or("passThrough col")?)))
+        .collect::<Result<_, String>>()?;
+    for w in dt["windows"].as_array().ok_or("dependentTable.windows")? {
+        let w_alias = w["alias"].as_str().ok_or("window.alias")?;
+        let fn_sql = if let Some(s) = w["fn"].as_str() {
+            match s {
+                "rowNumber" => "ROW_NUMBER()".to_string(),
+                "rank" => "RANK()".to_string(),
+                "denseRank" => "DENSE_RANK()".to_string(),
+                other => return Err(format!("unknown window fn: {other}")),
+            }
+        } else if let Some(obj) = w["fn"].as_object() {
+            if let Some(x) = obj.get("lag") {
+                format!(
+                    "LAG({}, {})",
+                    qi(x["column"].as_str().ok_or("lag.column")?),
+                    x["offset"].as_u64().ok_or("lag.offset")?
+                )
+            } else if let Some(x) = obj.get("lead") {
+                format!(
+                    "LEAD({}, {})",
+                    qi(x["column"].as_str().ok_or("lead.column")?),
+                    x["offset"].as_u64().ok_or("lead.offset")?
+                )
+            } else if let Some(x) = obj.get("sum") {
+                format!("SUM({})", qi(x["column"].as_str().ok_or("sum.column")?))
+            } else if let Some(x) = obj.get("avg") {
+                format!("AVG({})", qi(x["column"].as_str().ok_or("avg.column")?))
+            } else if let Some(x) = obj.get("min") {
+                format!("MIN({})", qi(x["column"].as_str().ok_or("min.column")?))
+            } else if let Some(x) = obj.get("max") {
+                format!("MAX({})", qi(x["column"].as_str().ok_or("max.column")?))
+            } else if let Some(x) = obj.get("count") {
+                match x["column"].as_str() {
+                    Some(c) => format!("COUNT({})", qi(c)),
+                    None => "COUNT(*)".to_string(),
+                }
+            } else {
+                return Err(format!("unknown window fn: {}", w["fn"]));
+            }
+        } else {
+            return Err(format!("invalid window fn: {}", w["fn"]));
+        };
+        let mut over_parts = Vec::new();
+        let part_by: Vec<String> = w["partitionBy"]
+            .as_array()
+            .ok_or("window.partitionBy")?
+            .iter()
+            .map(|c| Ok(qi(c.as_str().ok_or("partitionBy col")?)))
+            .collect::<Result<_, String>>()?;
+        if !part_by.is_empty() {
+            over_parts.push(format!("PARTITION BY {}", part_by.join(", ")));
+        }
+        let ord_by: Vec<String> = w["orderBy"]
+            .as_array()
+            .ok_or("window.orderBy")?
+            .iter()
+            .map(|p| {
+                let pair = p.as_array().ok_or("orderBy pair")?;
+                let col = pair[0].as_str().ok_or("orderBy col")?;
+                let dir = match pair[1].as_str().ok_or("orderBy dir")? {
+                    "asc" => "ASC",
+                    "desc" => "DESC",
+                    other => return Err(format!("unknown dir {other}")),
+                };
+                Ok(format!("{} {dir}", qi(col)))
+            })
+            .collect::<Result<_, String>>()?;
+        if !ord_by.is_empty() {
+            over_parts.push(format!("ORDER BY {}", ord_by.join(", ")));
+        }
+        proj.push(format!("{fn_sql} OVER ({}) AS {}", over_parts.join(" "), qi(w_alias)));
+    }
+    let sql = format!("SELECT {} FROM {}", proj.join(", "), qi(src));
+    use datafusion::sql::sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
+    let mut stmts = Parser::parse_sql(&PostgreSqlDialect {}, &sql)
+        .map_err(|e| format!("dependentTable SQL parse error: {e} in {sql}"))?;
+    let Some(ast::Statement::Query(q)) = stmts.pop() else {
+        return Err("dependentTable did not parse as Query".into());
+    };
+    let mut b = DerivedRelationBuilder::default();
+    b.lateral(false).subquery(q).alias(Some(table_alias(alias, &[])));
+    let mut rel = RelationBuilder::default();
+    rel.derived(b);
+    rel.build()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "empty dependentTable relation".to_string())
+}
+
+fn render_table_function(
+    tf: &Json,
+    lvl: usize,
+    pos: usize,
+    conds: &[Json],
+    alias: &str,
+) -> Result<TableFactor, String> {
+    let sql_fn = tf["sqlFunction"].as_str().ok_or("tableFunction.sqlFunction")?;
+    let mut fn_args = Vec::new();
+    for arg in tf["arguments"].as_array().ok_or("tableFunction.arguments")? {
+        let col = arg["column"].as_str().ok_or("tableFnArg.column")?;
+        let bound = conds
+            .iter()
+            .find_map(|c| find_eq_lit(c, lvl, pos, col))
+            .or_else(|| {
+                let dv = &arg["defaultValue"];
+                if dv.is_null() { None } else { Some(dv.clone()) }
+            });
+        let Some(lit) = bound else {
+            if arg["optional"].as_bool().unwrap_or(false) {
+                continue;
+            }
+            return Err(format!("missing required table function argument {col}"));
+        };
+        let expr = render_lit(&lit)?;
+        if let Some(pname) = arg["paramName"].as_str() {
+            fn_args.push(FunctionArg::Named {
+                name: qident(pname),
+                arg: FunctionArgExpr::Expr(expr),
+                operator: ast::FunctionArgOperator::Assignment,
+            });
+        } else {
+            fn_args.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)));
+        }
+    }
+    let parts: Vec<ObjectNamePart> = sql_fn
+        .split('.')
+        .map(|p| ObjectNamePart::Identifier(qident(p)))
+        .collect();
+    let mut b = TableRelationBuilder::default();
+    b.name(ObjectName(parts))
+        .args(Some(fn_args))
+        .alias(Some(table_alias(alias, &[])));
+    b.build().map_err(|e| e.to_string())
+}
+
+fn render_item(
+    v: &Json,
+    lvl: usize,
+    pos: usize,
+    conds: &[Json],
+    mapping: &Json,
+) -> Result<TableFactor, String> {
     let obj = v.as_object().ok_or_else(|| format!("invalid FROM item: {v}"))?;
     let a = alias_name(lvl, pos);
     if let Some(name) = obj.get("table").and_then(Json::as_str) {
+        if let Some(dt) = mapping
+            .get("dependentTables")
+            .and_then(Json::as_array)
+            .and_then(|dts| dts.iter().find(|d| d["name"].as_str() == Some(name)))
+        {
+            return render_dependent_table(dt, &a);
+        }
+        if let Some(tf) = mapping
+            .get("tableFunctions")
+            .and_then(Json::as_array)
+            .and_then(|tfs| tfs.iter().find(|t| t["table"].as_str() == Some(name)))
+        {
+            return render_table_function(tf, lvl, pos, conds, &a);
+        }
         let mut b = TableRelationBuilder::default();
         b.name(ObjectName(vec![ObjectNamePart::Identifier(qident(name))]))
             .alias(Some(table_alias(&a, &[])));
@@ -454,7 +680,7 @@ fn render_item(v: &Json, lvl: usize, pos: usize) -> Result<TableFactor, String> 
     if let Some(q) = obj.get("derived") {
         let mut b = DerivedRelationBuilder::default();
         b.lateral(false)
-            .subquery(Box::new(render_query(q, lvl)?))
+            .subquery(Box::new(render_query(q, lvl, mapping)?))
             .alias(Some(table_alias(&a, &[])));
         let mut rel = RelationBuilder::default();
         rel.derived(b);
@@ -466,7 +692,7 @@ fn render_item(v: &Json, lvl: usize, pos: usize) -> Result<TableFactor, String> 
     if let Some(q) = obj.get("lateral") {
         let mut b = DerivedRelationBuilder::default();
         b.lateral(true)
-            .subquery(Box::new(render_query(q, lvl + 1)?))
+            .subquery(Box::new(render_query(q, lvl + 1, mapping)?))
             .alias(Some(table_alias(&a, &[])));
         let mut rel = RelationBuilder::default();
         rel.derived(b);
@@ -478,7 +704,7 @@ fn render_item(v: &Json, lvl: usize, pos: usize) -> Result<TableFactor, String> 
     if let Some(e) = obj.get("unnest") {
         let mut b = UnnestRelationBuilder::default();
         b.alias(Some(table_alias(&a, &["value"])))
-            .array_exprs(vec![render_expr(e, lvl)?]);
+            .array_exprs(vec![render_expr(e, lvl, mapping)?]);
         return b.build().map_err(|e| e.to_string());
     }
     if let Some(rt) = obj.get("recTrail") {
@@ -519,7 +745,7 @@ fn render_item(v: &Json, lvl: usize, pos: usize) -> Result<TableFactor, String> 
             .as_array()
             .ok_or("recTrail.srcKey")?
             .iter()
-            .map(|e| render_expr(e, lvl))
+            .map(|e| render_expr(e, lvl, mapping))
             .collect::<Result<_, _>>()?;
         let src_cols: Vec<(String, Expr)> = rt["srcCols"]
             .as_array()
@@ -528,7 +754,7 @@ fn render_item(v: &Json, lvl: usize, pos: usize) -> Result<TableFactor, String> 
             .map(|p| {
                 Ok((
                     p["name"].as_str().ok_or("recTrail.srcCols.name")?.to_owned(),
-                    render_expr(&p["expr"], lvl)?,
+                    render_expr(&p["expr"], lvl, mapping)?,
                 ))
             })
             .collect::<Result<_, String>>()?;
@@ -540,7 +766,7 @@ fn render_item(v: &Json, lvl: usize, pos: usize) -> Result<TableFactor, String> 
                 xs.as_array()
                     .ok_or("recTrail.priorIds elem")?
                     .iter()
-                    .map(|e| render_expr(e, lvl))
+                    .map(|e| render_expr(e, lvl, mapping))
                     .collect::<Result<Vec<_>, String>>()
             })
             .collect::<Result<_, _>>()?;
@@ -634,7 +860,12 @@ fn render_item(v: &Json, lvl: usize, pos: usize) -> Result<TableFactor, String> 
     Err(format!("unsupported FROM item: {v}"))
 }
 
-fn render_froms(froms: &[Json], lvl: usize) -> Result<Vec<TableWithJoins>, String> {
+fn render_froms(
+    froms: &[Json],
+    lvl: usize,
+    conds: &[Json],
+    mapping: &Json,
+) -> Result<Vec<TableWithJoins>, String> {
     if froms.is_empty() {
         return Ok(vec![]);
     }
@@ -644,7 +875,7 @@ fn render_froms(froms: &[Json], lvl: usize) -> Result<Vec<TableWithJoins>, Strin
     for f in froms {
         let obj = f.as_object().ok_or_else(|| format!("invalid FROM entry: {f}"))?;
         if let Some(item) = obj.get("item") {
-            let tf = render_item(item, lvl, pos)?;
+            let tf = render_item(item, lvl, pos, conds, mapping)?;
             pos += 1;
             match &mut base {
                 None => {
@@ -666,12 +897,14 @@ fn render_froms(froms: &[Json], lvl: usize) -> Result<Vec<TableWithJoins>, Strin
             if items.is_empty() {
                 return Err("empty leftJoin.items".into());
             }
+            let mut lj_conds = vec![lj["on"].clone()];
+            lj_conds.extend_from_slice(conds);
             let mut right_factors = Vec::with_capacity(items.len());
             for item in items {
-                right_factors.push(render_item(item, lvl, pos)?);
+                right_factors.push(render_item(item, lvl, pos, &lj_conds, mapping)?);
                 pos += 1;
             }
-            let on = render_expr(&lj["on"], lvl)?;
+            let on = render_expr(&lj["on"], lvl, mapping)?;
             let right_relation = if right_factors.len() == 1 {
                 right_factors.remove(0)
             } else {
@@ -724,7 +957,7 @@ fn render_froms(froms: &[Json], lvl: usize) -> Result<Vec<TableWithJoins>, Strin
     Ok(base.into_iter().collect())
 }
 
-fn render_query(v: &Json, lvl: usize) -> Result<Query, String> {
+fn render_query(v: &Json, lvl: usize, mapping: &Json) -> Result<Query, String> {
     let obj = v.as_object().ok_or_else(|| format!("invalid SQL query: {v}"))?;
     if let Some(u) = obj.get("unionAll") {
         let names = u["names"]
@@ -733,7 +966,7 @@ fn render_query(v: &Json, lvl: usize) -> Result<Query, String> {
             .iter()
             .map(|n| n.as_str().ok_or("unionAll name").map(str::to_owned))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut left = render_query(&u["left"], lvl)?;
+        let mut left = render_query(&u["left"], lvl, mapping)?;
         // Apply UNION ALL output column names onto the left branch.
         if let SetExpr::Select(sel) = left.body.as_mut() {
             for (item, name) in sel.projection.iter_mut().zip(names.iter()) {
@@ -742,7 +975,7 @@ fn render_query(v: &Json, lvl: usize) -> Result<Query, String> {
                 }
             }
         }
-        let right = render_query(&u["right"], lvl)?;
+        let right = render_query(&u["right"], lvl, mapping)?;
         let wrap = |q: Query| -> Box<SetExpr> {
             if q.order_by.is_some()
                 || matches!(
@@ -782,7 +1015,7 @@ fn render_query(v: &Json, lvl: usize) -> Result<Query, String> {
     let projection = items
         .iter()
         .map(|it| {
-            let expr = render_expr(&it["expr"], lvl)?;
+            let expr = render_expr(&it["expr"], lvl, mapping)?;
             let name = it["name"].as_str().ok_or("item.name")?;
             Ok(SelectItem::ExprWithAlias {
                 expr,
@@ -791,28 +1024,28 @@ fn render_query(v: &Json, lvl: usize) -> Result<Query, String> {
         })
         .collect::<Result<Vec<_>, String>>()?;
 
-    let froms = obj
-        .get("from")
-        .and_then(Json::as_array)
-        .ok_or("select.from")?;
-    let from = render_froms(froms, lvl)?;
-
     let filters = obj
         .get("filter")
         .and_then(Json::as_array)
         .ok_or("select.filter")?;
+    let froms = obj
+        .get("from")
+        .and_then(Json::as_array)
+        .ok_or("select.from")?;
+    let from = render_froms(froms, lvl, filters, mapping)?;
+
     let mut sb = SelectBuilder::default();
     if distinct {
         sb.distinct(Some(Distinct::Distinct));
     }
     sb.projection(projection);
     for f in filters {
-        sb.selection(Some(render_expr(f, lvl)?));
+        sb.selection(Some(render_expr(f, lvl, mapping)?));
     }
     if let Some(grp) = obj.get("groupBy").and_then(Json::as_array) {
         let exprs = grp
             .iter()
-            .map(|e| render_expr(e, lvl))
+            .map(|e| render_expr(e, lvl, mapping))
             .collect::<Result<Vec<_>, _>>()?;
         sb.group_by(GroupByExpr::Expressions(exprs, vec![]));
     }
@@ -868,7 +1101,7 @@ fn render_query(v: &Json, lvl: usize) -> Result<Query, String> {
 }
 
 /// Render Lean's SQL IR JSON into PostgreSQL SQL text via DataFusion's `sqlparser` AST.
-pub fn render(query: &Json) -> Result<String, String> {
-    let ast = render_query(query, 0)?;
+pub fn render(query: &Json, mapping: &Json) -> Result<String, String> {
+    let ast = render_query(query, 0, mapping)?;
     Ok(ast.to_string())
 }

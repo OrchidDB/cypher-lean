@@ -22,13 +22,15 @@ theorem columnScan_complete {m : Mapping} {nm : NodeMapping} {table : Table} {co
     (ht : m.tables.filter (·.name == nm.table) = [table])
     (hc : table.columns.filter (·.name == column.name) = [column])
     (nt : validOutputName nm.table) (nc : validOutputName column.name) (na : validOutputName alias)
+    (hntf : m.tableFunctions.find? (·.table == nm.table) = none)
     (off : Nat) (lim : Option Nat) :
     lowerPlan m (columnScanPlan policy graph binding labels property alias off lim) =
       .ok (columnScanQuery nm.table column.name alias off lim) := by
   have hs := columnScan_schema ht hc nt nc na off lim
   simp [lowerPlan, columnScanPlan, columnScanQuery, hp, ensure, lowerQuery, lowerReturn,
     peelSlice, peelSort, peelDistinct, lower, findUnique, hn, projSlot, lowerExpr, propCol,
-    hm, ctxLookup, returnItem, Sql.Expr.noAgg, checkOutput, hs, na, bind, Except.bind, pure, Except.pure]
+    hm, ctxLookup, returnItem, Sql.Expr.noAgg, checkOutput, checkTableFnFroms, checkTableFnItem,
+    hntf, hs, na, bind, Except.bind, pure, Except.pure]
 
 theorem columnScan_rows {α : Type} [Scalar α] [DecidableEq α] (db : Tables α)
     (table column alias : String) (off : Nat) (lim : Option Nat) :

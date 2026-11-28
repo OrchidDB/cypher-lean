@@ -71,7 +71,7 @@ theorem checkOutput_sound {m : Mapping} : ∀ q, checkOutput m q = .ok () → Re
   | .mk .., h => by
     simp only [checkOutput, bind_ok, ensure_ok, decide_eq_true_eq, List.all_eq_true,
       List.length_map] at h
-    obtain ⟨_, hn, _, hd, _, ho, ht⟩ := h
+    obtain ⟨_, hn, _, hd, _, ho, _, _, ht⟩ := h
     exact .select (Option.isSome_iff_exists.mp ht) hd hn ho
   | .unionAll names a b, h => by
     simp only [checkOutput, bind_ok, ensure_ok, beq_iff_eq] at h

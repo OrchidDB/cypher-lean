@@ -2,15 +2,92 @@ mod cypherast;
 mod graphir;
 mod sqlrender;
 
+use arrow::datatypes::DataType;
+use datafusion::common::{DFSchema, Result as DfResult};
+use datafusion::logical_expr::Expr as DfExpr;
+use orchiddb::ir::functions::{FunctionKind, FunctionOverload, OperatorTable, with_operator_table};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     env,
     ffi::{CStr, CString, c_char, c_int},
     fs,
     io::{self, Read, Write},
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
 };
+
+struct MappingOperatorTable {
+    overloads: HashMap<String, Vec<FunctionOverload>>,
+    return_types: HashMap<(String, usize), DataType>,
+}
+
+fn mapping_ty_to_arrow(ty: &Value) -> DataType {
+    match ty.as_str() {
+        Some("int64") => DataType::Int64,
+        Some("double") => DataType::Float64,
+        Some("decimal12_2") => DataType::Decimal128(12, 2),
+        Some("text") => DataType::Utf8,
+        Some("boolean") => DataType::Boolean,
+        Some("date") => DataType::Date32,
+        Some("timestamp") => DataType::Timestamp(arrow::datatypes::TimeUnit::Microsecond, None),
+        _ => DataType::Utf8,
+    }
+}
+
+impl MappingOperatorTable {
+    fn from_mapping(mapping: &Value) -> Self {
+        let mut overloads: HashMap<String, Vec<FunctionOverload>> = HashMap::new();
+        let mut return_types = HashMap::new();
+        if let Some(fns) = mapping.get("functions").and_then(Value::as_array) {
+            for f in fns {
+                let Some(name) = f.get("name").and_then(Value::as_str) else { continue };
+                let lo = name.to_ascii_lowercase();
+                let arg_types = f
+                    .get("argTypes")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let ret = f
+                    .get("returnType")
+                    .map(mapping_ty_to_arrow)
+                    .unwrap_or(DataType::Utf8);
+                return_types.insert((lo.clone(), arg_types.len()), ret);
+                overloads.entry(lo.clone()).or_default().push(FunctionOverload {
+                    name: lo,
+                    kind: FunctionKind::Scalar,
+                    parameter_types: arg_types
+                        .iter()
+                        .map(|t| t.as_str().unwrap_or("text").to_owned())
+                        .collect(),
+                    varargs: None,
+                    return_type: f.get("returnType").and_then(Value::as_str).map(str::to_owned),
+                    stability: Some("CONSISTENT".to_owned()),
+                });
+            }
+        }
+        Self { overloads, return_types }
+    }
+}
+
+impl OperatorTable for MappingOperatorTable {
+    fn engine(&self) -> &str {
+        "postgres"
+    }
+    fn overloads(&self, name: &str) -> &[FunctionOverload] {
+        self.overloads
+            .get(&name.to_ascii_lowercase())
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+    fn bind(&self, name: &str, _kind: FunctionKind, args: &[DfExpr], _schema: &DFSchema) -> DfResult<DataType> {
+        Ok(self
+            .return_types
+            .get(&(name.to_ascii_lowercase(), args.len()))
+            .cloned()
+            .unwrap_or(DataType::Utf8))
+    }
+}
 
 #[derive(Deserialize)]
 struct Response {
@@ -131,9 +208,13 @@ fn run() -> Result<(), String> {
     io::stdin()
         .read_to_string(&mut text)
         .map_err(|e| e.to_string())?;
-    // OrchidDB's own frontend: parse, bind, analyze, and plan into Graph IR.
-    let plan = orchiddb::language::cypher::preparation::prepare(&text, &Default::default(), None)
-        .map_err(|e| e.to_string())?;
+    // OrchidDB's own frontend: parse, bind, analyze, and plan into Graph IR,
+    // with any mapping-declared PostgreSQL functions registered in the operator table.
+    let op_table = Arc::new(MappingOperatorTable::from_mapping(&mapping));
+    let plan = with_operator_table(op_table, || {
+        orchiddb::language::cypher::preparation::prepare(&text, &Default::default(), None)
+    })
+    .map_err(|e| e.to_string())?;
     if emit == "explain" {
         let rendered = format!("{}\n{:#?}", orchiddb::ir::plan::explain(&plan), plan.root);
         return writeln!(io::stdout().lock(), "{rendered}").map_err(|e| e.to_string());
@@ -147,7 +228,7 @@ fn run() -> Result<(), String> {
         serde_json::from_value(run_lean(&json!({ "plan": graph, "mapping": mapping }))?)
             .map_err(|e| e.to_string())?;
     let rendered = if emit == "sql" {
-        sqlrender::render(&response.query)?
+        sqlrender::render(&response.query, &mapping)?
     } else {
         serde_json::to_string_pretty(&response.query).map_err(|e| e.to_string())?
     };

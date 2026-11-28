@@ -63,6 +63,96 @@ private def lookupUnique {α : Type} (xs : List α) (p : α → Bool) : Option �
 def validOutputName (s : String) : Bool :=
   !s.isEmpty && s.utf8ByteSize ≤ 63 && !s.contains (Char.ofNat 0)
 
+def validSqlFnName (s : String) : Bool :=
+  let parts := s.splitOn "."
+  !parts.isEmpty && parts.all validOutputName
+
+private def windowColType (cols : List Column) (w : WindowCol) : Option OutputType := do
+  guard (validOutputName w.alias)
+  guard (w.partitionBy.all fun c => cols.any (·.name == c))
+  guard (w.orderBy.all fun p => cols.any (·.name == p.1))
+  match w.fn with
+  | .rowNumber | .rank | .denseRank => some .int64
+  | .count none => some .int64
+  | .count (some c) => do
+    let _ ← lookupUnique cols (·.name == c)
+    some .int64
+  | .lag c _ | .lead c _ | .min c | .max c => do
+    let col ← lookupUnique cols (·.name == c)
+    some (OutputType.ofTy col.type)
+  | .sum c | .avg c => do
+    let col ← lookupUnique cols (·.name == c)
+    let t := OutputType.ofTy col.type
+    guard t.isNumeric
+    return if t == .int64 then .decimal else t
+
+private def dependentTableSchema (m : Mapping) (dt : DependentTable) : Option OutputSchema := do
+  guard (validOutputName dt.name && validOutputName dt.sourceTable)
+  let src ← lookupUnique m.tables (·.name == dt.sourceTable)
+  let baseCols ← dt.passThrough.mapM fun c => do
+    let col ← lookupUnique src.columns (·.name == c)
+    return (col.name, OutputType.ofTy col.type)
+  let winCols ← dt.windows.mapM fun w => do
+    return (w.alias, ← windowColType src.columns w)
+  let all := baseCols ++ winCols
+  guard (decide (all.map Prod.fst).Nodup)
+  return all
+
+private def mergeAll : List OutputType → OutputType → Option OutputType
+  | [], t => some t.resolved
+  | u :: us, t => do mergeAll us (← t.merge u)
+
+private def matchDeclaredArgs : List OutputType → List Ty → Bool
+  | [], [] => true
+  | t :: ts, ty :: tys => (t == OutputType.ofTy ty || t == .nullLit) && matchDeclaredArgs ts tys
+  | _, _ => false
+
+private def fnReturnType (m : Mapping) (name : String) (ts : List OutputType) : Option OutputType :=
+  match name, ts with
+  | "pi", [] | "e", [] | "rand", [] => some .double
+  | "tolower", [t] | "toupper", [t] | "trim", [t] | "ltrim", [t] | "rtrim", [t] | "reverse", [t] => do
+    guard (t == .text || t == .nullLit); return .text
+  | "left", [ta, tb] | "right", [ta, tb] | "substring", [ta, tb] => do
+    guard ((ta == .text || ta == .nullLit) && (tb == .int64 || tb == .nullLit)); return .text
+  | "substring", [ta, tb, tc] => do
+    guard ((ta == .text || ta == .nullLit) && (tb == .int64 || tb == .nullLit) && (tc == .int64 || tc == .nullLit))
+    return .text
+  | "replace", [ta, tb, tc] => do
+    guard ((ta == .text || ta == .nullLit) && (tb == .text || tb == .nullLit) && (tc == .text || tc == .nullLit))
+    return .text
+  | "split", [ta, tb] => do
+    guard ((ta == .text || ta == .nullLit) && (tb == .text || tb == .nullLit)); return .array .text
+  | "regex_match", [ta, tb] | "regexp_full_match", [ta, tb] => do
+    guard ((ta == .text || ta == .nullLit) && (tb == .text || tb == .nullLit)); return .boolean
+  | "ceil", [t] | "floor", [t] | "round", [t] | "sqrt", [t] | "exp", [t] | "log", [t] | "log10", [t]
+  | "sin", [t] | "cos", [t] | "tan", [t] | "cot", [t] | "asin", [t] | "acos", [t] | "atan", [t]
+  | "degrees", [t] | "radians", [t] | "haversin", [t] => do
+    guard (t.isNumeric || t == .nullLit); return .double
+  | "sign", [t] => do guard (t.isNumeric || t == .nullLit); return .int64
+  | "isnan", [t] => do guard (t.isNumeric || t == .nullLit); return .boolean
+  | "negate", [t] => do guard (t.isNumeric || t == .nullLit); return t
+  | "atan2", [ta, tb] | "pow", [ta, tb] | "power", [ta, tb] => do
+    guard ((ta.isNumeric || ta == .nullLit) && (tb.isNumeric || tb == .nullLit)); return .double
+  | "round", [ta, tb] => do
+    guard ((ta.isNumeric || ta == .nullLit) && (tb == .int64 || tb == .nullLit)); return .double
+  | "cypher_convert.tostring", [_] => some .text
+  | "cypher_convert.tointeger", [t] => do guard (t.isNumeric || t == .text || t == .nullLit); return .int64
+  | "cypher_convert.tofloat", [t] => do guard (t.isNumeric || t == .text || t == .nullLit); return .double
+  | "cypher_convert.toboolean", [t] => do guard (t == .boolean || t == .text || t == .nullLit); return .boolean
+  | "cypher_range", [ta, tb] => do
+    guard ((ta == .int64 || ta == .nullLit) && (tb == .int64 || tb == .nullLit)); return .array .int64
+  | "cypher_range", [ta, tb, tc] => do
+    guard ((ta == .int64 || ta == .nullLit) && (tb == .int64 || tb == .nullLit) && (tc == .int64 || tc == .nullLit))
+    return .array .int64
+  | "head", [.array t] | "last", [.array t] => some t
+  | "tail", [.array t] => some (.array t)
+  | "isempty", [t] => match t with | .array _ | .text | .nullLit => some .boolean | _ => none
+  | "cypher_coalesce", t :: rest => mergeAll rest t
+  | _, _ => do
+    let f ← lookupUnique m.functions (fun d => d.name.toLower == name && d.argTypes.length == ts.length)
+    guard (validSqlFnName f.sqlName && matchDeclaredArgs ts f.argTypes)
+    return OutputType.ofTy f.returnType
+
 mutual
 def Expr.outputType (m : Mapping) (s : TypeStack) : Expr → Option OutputType
   | .col lvl pos name => do
@@ -118,7 +208,7 @@ def Expr.outputType (m : Mapping) (s : TypeStack) : Expr → Option OutputType
     let tb ← b.outputType m s
     guard ((ta == .text || ta == .nullLit) && (tb == .text || tb == .nullLit))
     return .boolean
-  | .fn name xs => fnOutputType m s name xs
+  | .fn name xs => do fnReturnType m name (← exprTypes m s xs)
   | .array xs => do return .array (← arrayType m s xs .nullLit).resolved
   | .caseWhen arms e => do
     return (← armType m s arms (← e.outputType m s)).resolved
@@ -146,115 +236,9 @@ private def arrayType (m : Mapping) (s : TypeStack) : List Expr → OutputType �
     let u ← e.outputType m s
     if let .array _ := u then none else arrayType m s es (← t.merge u)
 
-private def coalesceType (m : Mapping) (s : TypeStack) : List Expr → OutputType → Option OutputType
-  | [], t => some t.resolved
-  | e :: es, t => do
-    let u ← e.outputType m s
-    coalesceType m s es (← t.merge u)
-
-private def fnOutputType (m : Mapping) (s : TypeStack) (name : String) (xs : List Expr) : Option OutputType :=
-  match name, xs with
-  | "pi", [] | "e", [] | "rand", [] => some .double
-  | "tolower", [a] | "toupper", [a] | "trim", [a] | "ltrim", [a] | "rtrim", [a] | "reverse", [a] => do
-    let t ← a.outputType m s
-    guard (t == .text || t == .nullLit)
-    return .text
-  | "left", [a, b] | "right", [a, b] | "substring", [a, b] => do
-    let ta ← a.outputType m s
-    let tb ← b.outputType m s
-    guard ((ta == .text || ta == .nullLit) && (tb == .int64 || tb == .nullLit))
-    return .text
-  | "substring", [a, b, c] => do
-    let ta ← a.outputType m s
-    let tb ← b.outputType m s
-    let tc ← c.outputType m s
-    guard ((ta == .text || ta == .nullLit) && (tb == .int64 || tb == .nullLit) && (tc == .int64 || tc == .nullLit))
-    return .text
-  | "replace", [a, b, c] => do
-    let ta ← a.outputType m s
-    let tb ← b.outputType m s
-    let tc ← c.outputType m s
-    guard ((ta == .text || ta == .nullLit) && (tb == .text || tb == .nullLit) && (tc == .text || tc == .nullLit))
-    return .text
-  | "split", [a, b] => do
-    let ta ← a.outputType m s
-    let tb ← b.outputType m s
-    guard ((ta == .text || ta == .nullLit) && (tb == .text || tb == .nullLit))
-    return .array .text
-  | "regex_match", [a, b] | "regexp_full_match", [a, b] => do
-    let ta ← a.outputType m s
-    let tb ← b.outputType m s
-    guard ((ta == .text || ta == .nullLit) && (tb == .text || tb == .nullLit))
-    return .boolean
-  | "ceil", [a] | "floor", [a] | "round", [a] | "sqrt", [a] | "exp", [a] | "log", [a] | "log10", [a]
-  | "sin", [a] | "cos", [a] | "tan", [a] | "cot", [a] | "asin", [a] | "acos", [a] | "atan", [a]
-  | "degrees", [a] | "radians", [a] | "haversin", [a] => do
-    let t ← a.outputType m s
-    guard (t.isNumeric || t == .nullLit)
-    return .double
-  | "sign", [a] => do
-    let t ← a.outputType m s
-    guard (t.isNumeric || t == .nullLit)
-    return .int64
-  | "isnan", [a] => do
-    let t ← a.outputType m s
-    guard (t.isNumeric || t == .nullLit)
-    return .boolean
-  | "negate", [a] => do
-    let t ← a.outputType m s
-    guard (t.isNumeric || t == .nullLit)
-    return t
-  | "atan2", [a, b] | "pow", [a, b] | "power", [a, b] => do
-    let ta ← a.outputType m s
-    let tb ← b.outputType m s
-    guard ((ta.isNumeric || ta == .nullLit) && (tb.isNumeric || tb == .nullLit))
-    return .double
-  | "round", [a, b] => do
-    let ta ← a.outputType m s
-    let tb ← b.outputType m s
-    guard ((ta.isNumeric || ta == .nullLit) && (tb == .int64 || tb == .nullLit))
-    return .double
-  | "cypher_convert.tostring", [a] => do
-    let _ ← a.outputType m s
-    return .text
-  | "cypher_convert.tointeger", [a] => do
-    let t ← a.outputType m s
-    guard (t.isNumeric || t == .text || t == .nullLit)
-    return .int64
-  | "cypher_convert.tofloat", [a] => do
-    let t ← a.outputType m s
-    guard (t.isNumeric || t == .text || t == .nullLit)
-    return .double
-  | "cypher_convert.toboolean", [a] => do
-    let t ← a.outputType m s
-    guard (t == .boolean || t == .text || t == .nullLit)
-    return .boolean
-  | "cypher_range", [a, b] => do
-    let ta ← a.outputType m s
-    let tb ← b.outputType m s
-    guard ((ta == .int64 || ta == .nullLit) && (tb == .int64 || tb == .nullLit))
-    return .array .int64
-  | "cypher_range", [a, b, c] => do
-    let ta ← a.outputType m s
-    let tb ← b.outputType m s
-    let tc ← c.outputType m s
-    guard ((ta == .int64 || ta == .nullLit) && (tb == .int64 || tb == .nullLit) && (tc == .int64 || tc == .nullLit))
-    return .array .int64
-  | "head", [a] | "last", [a] => do
-    let .array t ← a.outputType m s | none
-    return t
-  | "tail", [a] => do
-    let .array t ← a.outputType m s | none
-    return .array t
-  | "isempty", [a] => do
-    let t ← a.outputType m s
-    match t with
-    | .array _ | .text | .nullLit => return .boolean
-    | _ => none
-  | "cypher_coalesce", e :: es => do
-    let t ← e.outputType m s
-    coalesceType m s es t
-  | _, _ => none
+private def exprTypes (m : Mapping) (s : TypeStack) : List Expr → Option (List OutputType)
+  | [] => some []
+  | e :: es => do return (← e.outputType m s) :: (← exprTypes m s es)
 
 private def armType (m : Mapping) (s : TypeStack) : List (Expr × Expr) → OutputType → Option OutputType
   | [], t => some t
@@ -265,8 +249,11 @@ private def armType (m : Mapping) (s : TypeStack) : List (Expr × Expr) → Outp
 private def itemColumns (m : Mapping) (outer : TypeStack) (level : TypeLevel) : Item → Option OutputSchema
   | .table n => do
     guard (validOutputName n)
-    let table ← lookupUnique m.tables (·.name == n)
-    return table.columns.map fun c => (c.name, OutputType.ofTy c.type)
+    match lookupUnique m.tables (·.name == n) with
+    | some table => return table.columns.map fun c => (c.name, OutputType.ofTy c.type)
+    | none =>
+      let dt ← lookupUnique m.dependentTables (·.name == n)
+      dependentTableSchema m dt
   | .derived q => do
     return (← q.outputSchema m outer).map fun (n, t) => (n, t.resolved)
   | .unnest e => do
@@ -349,13 +336,51 @@ def Select.outputNames : Select → List String
   | .unionAll names .. => names
 
 
+private def eqLitsInExpr (lvl pos : Nat) (col : String) : Expr → List GraphIR.Lit
+  | .and a b => eqLitsInExpr lvl pos col a ++ eqLitsInExpr lvl pos col b
+  | .cmp .eq (.col l p c) (.lit v) => if l == lvl && p == pos && c == col && v != .null then [v] else []
+  | .cmp .eq (.lit v) (.col l p c) => if l == lvl && p == pos && c == col && v != .null then [v] else []
+  | _ => []
+
+private def eqLitsInConds (lvl pos : Nat) (col : String) (conds : List Expr) : List GraphIR.Lit :=
+  conds.flatMap (eqLitsInExpr lvl pos col)
+
+private def checkTableFnArgs (tf : TableFunctionDecl) (lvl pos : Nat) (conds : List Expr) : Except String Unit := do
+  ensure (validSqlFnName tf.sqlFunction) s!"invalid table function name {tf.sqlFunction}"
+  for arg in tf.arguments do
+    let lits := uniqueBy id (eqLitsInConds lvl pos arg.column conds)
+    if lits.length > 1 then
+      throw s!"contradictory bindings for table function argument {arg.column}"
+    if lits.isEmpty && !arg.optional && arg.defaultValue.isNone then
+      throw s!"required argument {arg.column} is missing for table function {tf.sqlFunction}"
+
+def checkTableFnItem (m : Mapping) (lvl pos : Nat) (conds : List Expr) : Item → Except String Unit
+  | .table n =>
+    match m.tableFunctions.find? (·.table == n) with
+    | some tf => checkTableFnArgs tf lvl pos conds
+    | none => pure ()
+  | _ => pure ()
+
+def checkTableFnFroms (m : Mapping) (lvl : Nat) (conds : List Expr) : Nat → List From → Except String Unit
+  | _, [] => pure ()
+  | pos, .item i :: rest => do
+    checkTableFnItem m lvl pos conds i
+    checkTableFnFroms m lvl conds (pos + 1) rest
+  | pos, .leftJoin is on :: rest => do
+    let mut p := pos
+    for i in is do
+      checkTableFnItem m lvl p (on :: conds) i
+      p := p + 1
+    checkTableFnFroms m lvl conds p rest
+
 /-- Check each SELECT and set operation in the outer result tree. -/
 def checkOutput (m : Mapping) : Select → Except String Unit
-  | q@(.mk _ items _ _ _ ord _ _) => do
+  | q@(.mk _ items froms cond _ ord _ _) => do
     let names := items.map Prod.snd
     ensure (names.all validOutputName) "invalid PostgreSQL output column name"
     ensure names.Nodup "duplicate output column name"
     ensure (ord.all fun k => k.1 < names.length) "ORDER BY ordinal outside output columns"
+    checkTableFnFroms m 0 cond 0 froms
     ensure (q.outputSchema m []).isSome "unsupported SQL expression type, unresolved column, or unsafe division"
   | .unionAll names a b => do
     checkOutput m a

@@ -205,6 +205,7 @@ def callKind (name : String) (arity : Nat) : Option CallKind :=
     else if (lo = "replace" ∨ lo = "cypher_range") ∧ arity = 3 then some (.fn lo)
     else if lo = "substring" ∧ (arity = 2 ∨ arity = 3) then some (.fn lo)
     else if lo = "cypher_coalesce" ∧ arity ≥ 1 then some (.fn lo)
+    else if !lo.startsWith "cypher_" then some (.fn lo)
     else none
 
 def cmpOfBinary : BinaryOp → Option CmpOp

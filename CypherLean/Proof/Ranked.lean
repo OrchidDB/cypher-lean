@@ -75,6 +75,7 @@ theorem rank_dirs (ob : List (PExpr × SortDir)) (A : Nat) :
   conv => rhs; rw [hz, List.map_map]
   rfl
 
+mutual
 theorem lowerP_noAgg (src tgt : String → Sql.Expr) (hs : ∀ c, (src c).noAgg = true) (ht : ∀ c, (tgt c).noAgg = true) :
     ∀ p : PExpr, (lowerP src tgt p).noAgg = true
   | .col .source c => hs c
@@ -83,6 +84,13 @@ theorem lowerP_noAgg (src tgt : String → Sql.Expr) (hs : ∀ c, (src c).noAgg 
   | .cmp _ a b | .arith _ a b | .and a b | .or a b => by
     simp [lowerP, Sql.Expr.noAgg, lowerP_noAgg src tgt hs ht a, lowerP_noAgg src tgt hs ht b]
   | .abs a | .not a => by simp [lowerP, Sql.Expr.noAgg, lowerP_noAgg src tgt hs ht a]
+  | .fn _ args => by simp [lowerP, Sql.Expr.noAgg, lowerPList_noAgg src tgt hs ht args]
+
+theorem lowerPList_noAgg (src tgt : String → Sql.Expr) (hs : ∀ c, (src c).noAgg = true) (ht : ∀ c, (tgt c).noAgg = true) :
+    ∀ args : List PExpr, noAggValues (lowerPList src tgt args) = true
+  | [] => rfl
+  | a :: rest => by simp [lowerPList, noAggValues, lowerP_noAgg src tgt hs ht a, lowerPList_noAgg src tgt hs ht rest]
+end
 
 /-- The ranked relationship's subquery returns one row per ranked target. -/
 theorem lateral_eval (db : Tables α) (T0 : Stack α) (ce : ComputedEdge) (tnm : NodeMapping) (nr : Row α)

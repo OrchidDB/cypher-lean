@@ -12,6 +12,7 @@ set_option linter.unusedSectionVars false
 
 variable {α : Type} [Scalar α] [DecidableEq α]
 
+mutual
 /-- A computed-relationship expression read from SQL columns means the same
 as over the endpoint rows, when the columns it reads agree. -/
 theorem lowerP_eval (db : Tables α) (T : Stack α) (src tgt : String → Sql.Expr) (srow trow : Row α) :
@@ -49,6 +50,23 @@ theorem lowerP_eval (db : Tables α) (T : Stack α) (src tgt : String → Sql.Ex
     simp only [PExpr.reads] at hs ht
     simp only [lowerP, evalP, evalExpr]
     rw [lowerP_eval db T src tgt srow trow a hs ht]
+  | .fn name args, hs, ht => by
+    simp only [PExpr.reads] at hs ht
+    simp only [lowerP, evalP, evalExpr]
+    rw [lowerPList_eval db T src tgt srow trow args hs ht]
+
+theorem lowerPList_eval (db : Tables α) (T : Stack α) (src tgt : String → Sql.Expr) (srow trow : Row α) :
+    ∀ args : List PExpr,
+      (∀ c ∈ PExpr.readsList .source args, evalExpr db T [] (src c) = srow c) →
+      (∀ c ∈ PExpr.readsList .target args, evalExpr db T [] (tgt c) = trow c) →
+      evalValues db T [] (lowerPList src tgt args) = evalPList srow trow args
+  | [], _, _ => rfl
+  | a :: rest, hs, ht => by
+    simp only [PExpr.readsList, List.mem_append] at hs ht
+    simp only [lowerPList, evalPList, evalValues]
+    rw [lowerP_eval db T src tgt srow trow a (fun c h => hs c (.inl h)) (fun c h => ht c (.inl h)),
+      lowerPList_eval db T src tgt srow trow rest (fun c h => hs c (.inr h)) (fun c h => ht c (.inr h))]
+end
 
 theorem rankTargets_unranked {ce : ComputedEdge} (h1 : ce.orderBy = []) (h2 : ce.limit = none) (s : Row α)
     (ts : List (Row α)) : rankTargets ce s ts = ts.filter fun t => isTrue (evalP s t ce.predicate) := by

@@ -58,7 +58,158 @@ inductive PExpr where
   | and (a b : PExpr)
   | or (a b : PExpr)
   | not (a : PExpr)
-  deriving Lean.FromJson, Repr, DecidableEq
+  /-- Built-in PostgreSQL function or user-defined scalar UDF declared in `Mapping.functions`. -/
+  | fn (name : String) (args : List PExpr)
+  deriving Lean.FromJson, Repr
+
+mutual
+def PExpr.beq : PExpr → PExpr → Bool
+  | .col s1 c1, .col s2 c2 => s1 == s2 && c1 == c2
+  | .lit l1, .lit l2 => l1 == l2
+  | .cmp o1 a1 b1, .cmp o2 a2 b2 => o1 == o2 && PExpr.beq a1 a2 && PExpr.beq b1 b2
+  | .arith o1 a1 b1, .arith o2 a2 b2 => o1 == o2 && PExpr.beq a1 a2 && PExpr.beq b1 b2
+  | .abs a1, .abs a2 => PExpr.beq a1 a2
+  | .and a1 b1, .and a2 b2 => PExpr.beq a1 a2 && PExpr.beq b1 b2
+  | .or a1 b1, .or a2 b2 => PExpr.beq a1 a2 && PExpr.beq b1 b2
+  | .not a1, .not a2 => PExpr.beq a1 a2
+  | .fn n1 xs1, .fn n2 xs2 => n1 == n2 && PExpr.beqList xs1 xs2
+  | _, _ => false
+
+def PExpr.beqList : List PExpr → List PExpr → Bool
+  | [], [] => true
+  | x :: xs, y :: ys => PExpr.beq x y && PExpr.beqList xs ys
+  | _, _ => false
+end
+
+mutual
+def PExpr.decEq : (a b : PExpr) → Decidable (a = b)
+  | .col s1 c1, .col s2 c2 =>
+    match _root_.decEq s1 s2, _root_.decEq c1 c2 with
+    | .isTrue h1, .isTrue h2 => .isTrue (h1 ▸ h2 ▸ rfl)
+    | .isFalse h, _ => .isFalse fun e => h (PExpr.col.inj e).1
+    | _, .isFalse h => .isFalse fun e => h (PExpr.col.inj e).2
+  | .lit l1, .lit l2 =>
+    match _root_.decEq l1 l2 with
+    | .isTrue h => .isTrue (h ▸ rfl)
+    | .isFalse h => .isFalse fun e => h (PExpr.lit.inj e)
+  | .cmp o1 a1 b1, .cmp o2 a2 b2 =>
+    match _root_.decEq o1 o2, PExpr.decEq a1 a2, PExpr.decEq b1 b2 with
+    | .isTrue h1, .isTrue h2, .isTrue h3 => .isTrue (h1 ▸ h2 ▸ h3 ▸ rfl)
+    | .isFalse h, _, _ => .isFalse fun e => h (PExpr.cmp.inj e).1
+    | _, .isFalse h, _ => .isFalse fun e => h (PExpr.cmp.inj e).2.1
+    | _, _, .isFalse h => .isFalse fun e => h (PExpr.cmp.inj e).2.2
+  | .arith o1 a1 b1, .arith o2 a2 b2 =>
+    match _root_.decEq o1 o2, PExpr.decEq a1 a2, PExpr.decEq b1 b2 with
+    | .isTrue h1, .isTrue h2, .isTrue h3 => .isTrue (h1 ▸ h2 ▸ h3 ▸ rfl)
+    | .isFalse h, _, _ => .isFalse fun e => h (PExpr.arith.inj e).1
+    | _, .isFalse h, _ => .isFalse fun e => h (PExpr.arith.inj e).2.1
+    | _, _, .isFalse h => .isFalse fun e => h (PExpr.arith.inj e).2.2
+  | .abs a1, .abs a2 =>
+    match PExpr.decEq a1 a2 with
+    | .isTrue h => .isTrue (h ▸ rfl)
+    | .isFalse h => .isFalse fun e => h (PExpr.abs.inj e)
+  | .and a1 b1, .and a2 b2 =>
+    match PExpr.decEq a1 a2, PExpr.decEq b1 b2 with
+    | .isTrue h1, .isTrue h2 => .isTrue (h1 ▸ h2 ▸ rfl)
+    | .isFalse h, _ => .isFalse fun e => h (PExpr.and.inj e).1
+    | _, .isFalse h => .isFalse fun e => h (PExpr.and.inj e).2
+  | .or a1 b1, .or a2 b2 =>
+    match PExpr.decEq a1 a2, PExpr.decEq b1 b2 with
+    | .isTrue h1, .isTrue h2 => .isTrue (h1 ▸ h2 ▸ rfl)
+    | .isFalse h, _ => .isFalse fun e => h (PExpr.or.inj e).1
+    | _, .isFalse h => .isFalse fun e => h (PExpr.or.inj e).2
+  | .not a1, .not a2 =>
+    match PExpr.decEq a1 a2 with
+    | .isTrue h => .isTrue (h ▸ rfl)
+    | .isFalse h => .isFalse fun e => h (PExpr.not.inj e)
+  | .fn n1 xs1, .fn n2 xs2 =>
+    match _root_.decEq n1 n2, PExpr.decEqList xs1 xs2 with
+    | .isTrue h1, .isTrue h2 => .isTrue (h1 ▸ h2 ▸ rfl)
+    | .isFalse h, _ => .isFalse fun e => h (PExpr.fn.inj e).1
+    | _, .isFalse h => .isFalse fun e => h (PExpr.fn.inj e).2
+  | .col _ _, .lit _ | .col _ _, .cmp _ _ _ | .col _ _, .arith _ _ _ | .col _ _, .abs _ | .col _ _, .and _ _ | .col _ _, .or _ _ | .col _ _, .not _ | .col _ _, .fn _ _
+  | .lit _, .col _ _ | .lit _, .cmp _ _ _ | .lit _, .arith _ _ _ | .lit _, .abs _ | .lit _, .and _ _ | .lit _, .or _ _ | .lit _, .not _ | .lit _, .fn _ _
+  | .cmp _ _ _, .col _ _ | .cmp _ _ _, .lit _ | .cmp _ _ _, .arith _ _ _ | .cmp _ _ _, .abs _ | .cmp _ _ _, .and _ _ | .cmp _ _ _, .or _ _ | .cmp _ _ _, .not _ | .cmp _ _ _, .fn _ _
+  | .arith _ _ _, .col _ _ | .arith _ _ _, .lit _ | .arith _ _ _, .cmp _ _ _ | .arith _ _ _, .abs _ | .arith _ _ _, .and _ _ | .arith _ _ _, .or _ _ | .arith _ _ _, .not _ | .arith _ _ _, .fn _ _
+  | .abs _, .col _ _ | .abs _, .lit _ | .abs _, .cmp _ _ _ | .abs _, .arith _ _ _ | .abs _, .and _ _ | .abs _, .or _ _ | .abs _, .not _ | .abs _, .fn _ _
+  | .and _ _, .col _ _ | .and _ _, .lit _ | .and _ _, .cmp _ _ _ | .and _ _, .arith _ _ _ | .and _ _, .abs _ | .and _ _, .or _ _ | .and _ _, .not _ | .and _ _, .fn _ _
+  | .or _ _, .col _ _ | .or _ _, .lit _ | .or _ _, .cmp _ _ _ | .or _ _, .arith _ _ _ | .or _ _, .abs _ | .or _ _, .and _ _ | .or _ _, .not _ | .or _ _, .fn _ _
+  | .not _, .col _ _ | .not _, .lit _ | .not _, .cmp _ _ _ | .not _, .arith _ _ _ | .not _, .abs _ | .not _, .and _ _ | .not _, .or _ _ | .not _, .fn _ _
+  | .fn _ _, .col _ _ | .fn _ _, .lit _ | .fn _ _, .cmp _ _ _ | .fn _ _, .arith _ _ _ | .fn _ _, .abs _ | .fn _ _, .and _ _ | .fn _ _, .or _ _ | .fn _ _, .not _ =>
+    .isFalse (by intro h; cases h)
+
+def PExpr.decEqList : (a b : List PExpr) → Decidable (a = b)
+  | [], [] => .isTrue rfl
+  | [], _ :: _ => .isFalse (by intro h; cases h)
+  | _ :: _, [] => .isFalse (by intro h; cases h)
+  | x :: xs, y :: ys =>
+    match PExpr.decEq x y, PExpr.decEqList xs ys with
+    | .isTrue h1, .isTrue h2 => .isTrue (h1 ▸ h2 ▸ rfl)
+    | .isFalse h, _ => .isFalse fun e => h (List.cons.inj e).1
+    | _, .isFalse h => .isFalse fun e => h (List.cons.inj e).2
+end
+
+instance : DecidableEq PExpr := PExpr.decEq
+
+/-- A PostgreSQL scalar function (built-in or user-defined) declared in the mapping. -/
+structure FunctionDecl where
+  name : String
+  sqlName : String
+  argTypes : List Ty
+  returnType : Ty
+  deriving Lean.FromJson, Lean.ToJson, Repr, DecidableEq
+
+/-- An argument of a PostgreSQL set-returning table function. -/
+structure TableFnArg where
+  column : String
+  paramName : Option String := none
+  defaultValue : Option GraphIR.Lit := none
+  optional : Bool := false
+  deriving Lean.ToJson, Repr, DecidableEq
+
+instance : Lean.FromJson TableFnArg where
+  fromJson? j := do
+    let column ← j.getObjValAs? String "column"
+    let paramName := (j.getObjValAs? (Option String) "paramName").toOption.join
+    let defaultValue := (j.getObjValAs? (Option GraphIR.Lit) "defaultValue").toOption.join
+    let optional := (j.getObjValAs? Bool "optional").toOption.getD false
+    pure ⟨column, paramName, defaultValue, optional⟩
+
+/-- A logical table backed by a PostgreSQL set-returning table function. -/
+structure TableFunctionDecl where
+  table : String
+  sqlFunction : String
+  arguments : List TableFnArg
+  deriving Lean.FromJson, Lean.ToJson, Repr, DecidableEq
+
+/-- Window functions for dependent tables mapped to PostgreSQL `OVER (...)`. -/
+inductive WindowFn where
+  | rowNumber
+  | rank
+  | denseRank
+  | lag (column : String) (offset : Nat)
+  | lead (column : String) (offset : Nat)
+  | sum (column : String)
+  | avg (column : String)
+  | min (column : String)
+  | max (column : String)
+  | count (column : Option String)
+  deriving Lean.FromJson, Lean.ToJson, Repr, DecidableEq
+
+structure WindowCol where
+  alias : String
+  fn : WindowFn
+  partitionBy : List String
+  orderBy : List (String × GraphIR.SortDir)
+  deriving Lean.FromJson, Lean.ToJson, Repr, DecidableEq
+
+/-- A dependent table computed from a base table via PostgreSQL window functions. -/
+structure DependentTable where
+  name : String
+  sourceTable : String
+  passThrough : List String
+  windows : List WindowCol
+  deriving Lean.FromJson, Lean.ToJson, Repr, DecidableEq
 
 /-- A relationship defined by a predicate between its endpoints rather than
 by a table. With `orderBy`/`limit`, each source keeps only its first
@@ -78,7 +229,21 @@ structure Mapping where
   edges : List EdgeMapping
   computed : List ComputedEdge
   tables : List Table
-  deriving Lean.FromJson, Repr
+  functions : List FunctionDecl := []
+  tableFunctions : List TableFunctionDecl := []
+  dependentTables : List DependentTable := []
+  deriving Repr
+
+instance : Lean.FromJson Mapping where
+  fromJson? j := do
+    let nodes ← j.getObjValAs? (List NodeMapping) "nodes"
+    let edges ← j.getObjValAs? (List EdgeMapping) "edges"
+    let computed := (j.getObjValAs? (List ComputedEdge) "computed").toOption.getD []
+    let tables ← j.getObjValAs? (List Table) "tables"
+    let functions := (j.getObjValAs? (List FunctionDecl) "functions").toOption.getD []
+    let tableFunctions := (j.getObjValAs? (List TableFunctionDecl) "tableFunctions").toOption.getD []
+    let dependentTables := (j.getObjValAs? (List DependentTable) "dependentTables").toOption.getD []
+    pure ⟨nodes, edges, computed, tables, functions, tableFunctions, dependentTables⟩
 
 /-- A physical row: a nullable cell per column name. -/
 abbrev Row (α : Type) := String → Option α
@@ -120,6 +285,7 @@ def edgeOf (em : EdgeMapping) (row : Row α) : GEdge α :=
 section
 variable [Scalar α] [DecidableEq α]
 
+mutual
 def evalP (s t : Row α) : PExpr → Option α
   | .col .source c => s c
   | .col .target c => t c
@@ -130,6 +296,12 @@ def evalP (s t : Row α) : PExpr → Option α
   | .and a b => andCell (evalP s t a) (evalP s t b)
   | .or a b => orCell (evalP s t a) (evalP s t b)
   | .not a => notCell (evalP s t a)
+  | .fn name args => Scalar.evalFn name.toLower (evalPList s t args)
+
+def evalPList (s t : Row α) : List PExpr → List (Option α)
+  | [] => []
+  | e :: es => evalP s t e :: evalPList s t es
+end
 
 /-- The targets a computed relationship keeps for one source row. -/
 def rankTargets (ce : ComputedEdge) (s : Row α) (ts : List (Row α)) : List (Row α) :=

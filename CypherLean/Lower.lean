@@ -201,6 +201,7 @@ def nodeKey (lvl pos : Nat) (nm : NodeMapping) (pre : String) : List Sql.Expr :=
 def cols (lvl pos : Nat) (pre : String) (cs : List String) : List Sql.Expr :=
   cs.map fun c => .col lvl pos (pre ++ c)
 
+mutual
 /-- A computed-relationship expression with each side read from SQL. -/
 def lowerP (src tgt : String → Sql.Expr) : PExpr → Sql.Expr
   | .col .source c => src c
@@ -212,13 +213,26 @@ def lowerP (src tgt : String → Sql.Expr) : PExpr → Sql.Expr
   | .and a b => .and (lowerP src tgt a) (lowerP src tgt b)
   | .or a b => .or (lowerP src tgt a) (lowerP src tgt b)
   | .not a => .not (lowerP src tgt a)
+  | .fn name args => .fn name.toLower (lowerPList src tgt args)
 
+def lowerPList (src tgt : String → Sql.Expr) : List PExpr → List Sql.Expr
+  | [] => []
+  | e :: es => lowerP src tgt e :: lowerPList src tgt es
+end
+
+mutual
 /-- The endpoint columns a computed-relationship expression reads on one side. -/
 def PExpr.reads (side : Side) : PExpr → List String
   | .col s c => if s = side then [c] else []
   | .lit _ => []
   | .cmp _ a b | .arith _ a b | .and a b | .or a b => a.reads side ++ b.reads side
   | .abs a | .not a => a.reads side
+  | .fn _ args => PExpr.readsList side args
+
+def PExpr.readsList (side : Side) : List PExpr → List String
+  | [] => []
+  | e :: es => e.reads side ++ PExpr.readsList side es
+end
 
 def ComputedEdge.exprs (ce : ComputedEdge) : List PExpr :=
   ce.predicate :: ce.properties.map (·.2) ++ ce.orderBy.map (·.1)
