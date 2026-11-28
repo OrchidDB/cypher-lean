@@ -16,7 +16,7 @@ namespace CypherLean.Cypher
 /-- What a variable statically holds. `scalar` is a boolean, number or
 string; `any` is unknown (including `null`). -/
 inductive Kind where
-  | node | rel | relList | path | map | list | scalar | any
+  | node | rel | relList | path | map | list | scalar | bool | str | any
   deriving DecidableEq, Repr, Inhabited
 
 abbrev Scope := List (String × Kind)
@@ -24,8 +24,8 @@ abbrev Scope := List (String × Kind)
 /-- A compile-time error, named as in the TCK. -/
 abbrev CheckResult (α : Type) := Except String α
 
-/-- Procedure signatures: input and output field names. -/
-abbrev ProcSigs := String → Option (List String × List String)
+/-- Procedure signatures: input names, input type strings, and output field names. -/
+abbrev ProcSigs := String → Option (List String × List String × List String)
 
 def knownFunctions : List String :=
   ["coalesce", "exists", "head", "last", "tail", "size", "length", "reverse", "range", "id",
@@ -128,14 +128,37 @@ def Expr.notBoolean : Expr → Bool
 def staticKind (sc : Scope) : Expr → Kind
   | .var x => (sc.kind? x).getD .any
   | .lit .null => .any
-  | .lit _ | .cmp .. | .and .. | .or .. | .xor .. | .not _ | .isNull _ | .isNotNull _
-  | .inList .. | .strPred .. | .countStar | .quant .. | .patternPred _ | .exists _ => .scalar
+  | .lit (.bool _) | .cmp .. | .and .. | .or .. | .xor .. | .not _ | .isNull _ | .isNotNull _
+  | .inList .. | .strPred .. | .quant .. | .patternPred _ | .exists _ => .bool
+  | .lit (.string _) => .str
+  | .lit _ | .countStar => .scalar
   | .list _ | .listComp .. | .patternComp .. => .list
   | .map _ => .map
   | _ => .any
 
+/-- Element kind of a literal list when all elements share a known non-numeric kind. -/
+def listElemKind : Expr → Kind
+  | .list [] => .any
+  | .list xs =>
+    if xs.all (fun | .lit (.string _) => true | _ => false) then .str
+    else if xs.all (fun | .lit (.bool _) => true | _ => false) then .bool
+    else .any
+  | _ => .any
+
+/-- Whether a literal expression conflicts with a declared procedure parameter type. -/
+def badProcArgType (ty : String) (e : Expr) : Bool :=
+  let t := ty.trim.toUpper
+  let base := if t.endsWith "?" then t.dropRight 1 else t
+  match base, e with
+  | "INTEGER", .lit (.bool _) | "INTEGER", .lit (.string _) | "INTEGER", .lit (.float _) => true
+  | "FLOAT", .lit (.bool _) | "FLOAT", .lit (.string _) => true
+  | "STRING", .lit (.bool _) | "STRING", .lit (.int _) | "STRING", .lit (.float _) => true
+  | "BOOLEAN", .lit (.int _) | "BOOLEAN", .lit (.float _) | "BOOLEAN", .lit (.string _) => true
+  | _, _ => false
+
 /-- Kinds an argument may not have, per function. -/
 def badArgKind (fn : String) (k : Kind) : Bool :=
+  let k : Kind := match k with | .bool | .str => .scalar | k => k
   match fn, k with
   | "type", .node | "type", .path | "type", .scalar | "type", .map | "type", .list => true
   | "length", .node | "length", .rel | "length", .scalar | "length", .map => true
@@ -188,7 +211,7 @@ def checkE (sc : Scope) (cx : Ctx) (e : Expr) : CheckResult Unit :=
     | _ => pure ()
   | .prop t k => do
     match staticKind sc t with
-    | .scalar | .list | .path | .relList => throw "InvalidArgumentType"
+    | .scalar | .bool | .str | .list | .path | .relList => throw "InvalidArgumentType"
     | _ => pure ()
     match cx, (Expr.prop t k).simplePath? with
     | .aggItem keys, some p =>
@@ -205,10 +228,16 @@ def checkE (sc : Scope) (cx : Ctx) (e : Expr) : CheckResult Unit :=
     boolOperand a; boolOperand b; checkE sc cx a; checkE sc cx b
   | .inList a b => do
     match staticKind sc b with
-    | .scalar | .map | .node | .rel | .path => throw "InvalidArgumentType"
+    | .scalar | .bool | .str | .map | .node | .rel | .path => throw "InvalidArgumentType"
     | _ => pure ()
     checkE sc cx a; checkE sc cx b
-  | .index a b | .arith _ a b | .strPred _ a b => do
+  | .arith op a b => do
+    if op != .add then
+      match staticKind sc a, staticKind sc b with
+      | .str, _ | _, .str | .bool, _ | _, .bool => throw "InvalidArgumentType"
+      | _, _ => pure ()
+    checkE sc cx a; checkE sc cx b
+  | .index a b | .strPred _ a b => do
     checkE sc cx a; checkE sc cx b
   | .slice t lo hi => do checkE sc cx t; checkOptE sc cx lo; checkOptE sc cx hi
   | .not e => do boolOperand e; checkE sc cx e
@@ -227,6 +256,8 @@ def checkE (sc : Scope) (cx : Ctx) (e : Expr) : CheckResult Unit :=
       if let [.patternPred _] := args then throw "UnexpectedSyntax"
     if let [a] := args then
       if badArgKind n (staticKind sc a) then throw "InvalidArgumentType"
+    if n == "rand" then
+      if let .inAgg := cx then throw "NonConstantExpression"
     if isAggregateName n then
       match cx with
       | .aggItem _ | .order _ true => checkEs sc .inAgg args
@@ -235,9 +266,9 @@ def checkE (sc : Scope) (cx : Ctx) (e : Expr) : CheckResult Unit :=
     else checkEs sc cx args
   | .listComp v c p e => do
     checkE sc cx c
-    let sc' := sc.add v .any
+    let sc' := sc.add v (listElemKind c)
     checkOptE sc' (inner cx) p; checkOptE sc' (inner cx) e
-  | .quant _ v c p => do checkE sc cx c; checkE (sc.add v .any) (inner cx) p
+  | .quant _ v c p => do checkE sc cx c; checkE (sc.add v (listElemKind c)) (inner cx) p
   | .reduce acc i v c s => do
     checkE sc cx i; checkE sc cx c; checkE ((sc.add acc .any).add v .any) (inner cx) s
   | .patternComp pv pat p e => do
@@ -250,7 +281,7 @@ def checkE (sc : Scope) (cx : Ctx) (e : Expr) : CheckResult Unit :=
   | .exists (.pattern parts p) => do
     let sc' ← checkParts sc [] parts
     checkOptE sc'.1 .plain p
-  | .exists (.query q) => do let _ ← checkQuery (fun _ => none) sc q
+  | .exists (.query q) => do let _ ← checkQuery (fun _ => none) [] sc q
 
 /-- Inside a comprehension the aggregation context is kept, except that an
 aggregating item's keys no longer cover the new variable. -/
@@ -359,6 +390,58 @@ def checkOrder (sc : Scope) (cx : Ctx) : List (Expr × SortDir) → CheckResult 
   | [] => pure ()
   | (e, _) :: rest => do checkE sc cx e; checkOrder sc cx rest
 
+def exprHasKey (ks : List String) (e : Expr) : Bool :=
+  if ks.contains e.key then true
+  else match e with
+    | .prop t _ | .hasLabels t _ | .not t | .neg t | .pos t | .isNull t | .isNotNull t =>
+      exprHasKey ks t
+    | .index a b | .and a b | .or a b | .xor a b | .arith _ a b | .inList a b | .strPred _ a b =>
+      exprHasKey ks a || exprHasKey ks b
+    | .slice t lo hi =>
+      exprHasKey ks t || exprHasKeyOpt ks lo || exprHasKeyOpt ks hi
+    | .list xs => exprHasKeyList ks xs
+    | .map es => exprHasKeyEntries ks es
+    | .cmp a rest => exprHasKey ks a || exprHasKeyCmp ks rest
+    | .caseSimple s arms d =>
+      exprHasKey ks s || exprHasKeyArms ks arms || exprHasKeyOpt ks d
+    | .caseGeneric arms d =>
+      exprHasKeyArms ks arms || exprHasKeyOpt ks d
+    | .fn _ _ args => exprHasKeyList ks args
+    | _ => false
+
+def exprHasKeyOpt (ks : List String) : Option Expr → Bool
+  | none => false
+  | some e => exprHasKey ks e
+
+def exprHasKeyList (ks : List String) : List Expr → Bool
+  | [] => false
+  | e :: es => exprHasKey ks e || exprHasKeyList ks es
+
+def exprHasKeyEntries (ks : List String) : List (String × Expr) → Bool
+  | [] => false
+  | (_, e) :: es => exprHasKey ks e || exprHasKeyEntries ks es
+
+def exprHasKeyCmp (ks : List String) : List (CmpOp × Expr) → Bool
+  | [] => false
+  | (_, e) :: es => exprHasKey ks e || exprHasKeyCmp ks es
+
+def exprHasKeyArms (ks : List String) : List (Expr × Expr) → Bool
+  | [] => false
+  | (a, b) :: es => exprHasKey ks a || exprHasKey ks b || exprHasKeyArms ks es
+
+def checkOrderAgg (projected : Scope) (cov simpleCov compoundCov : List String) (agg : Bool) :
+    List (Expr × SortDir) → CheckResult Unit
+  | [] => pure ()
+  | (oe, _) :: rest => do
+    if agg && oe.hasAgg && !cov.contains oe.key then
+      if exprHasKey compoundCov oe then
+        throw "AmbiguousAggregationExpression"
+      else
+        checkE projected (.order simpleCov true) oe
+    else
+      checkE projected (.order cov agg) oe
+    checkOrderAgg projected cov simpleCov compoundCov agg rest
+
 /-- The scope after a projection. -/
 def checkProjection (sc : Scope) (isWith : Bool) : Projection → CheckResult Scope
   | .mk distinct star items order skip limit => do
@@ -366,14 +449,27 @@ def checkProjection (sc : Scope) (isWith : Bool) : Projection → CheckResult Sc
     let names := items.map fun | .mk _ n _ => n
     if names.length != names.eraseDups.length then throw "ColumnNameConflict"
     let agg := itemsAgg items
-    checkItems sc agg (itemKeys items) isWith items
     let kindOf : Expr → Kind := staticKind sc
     let projected : Scope := (if star then sc else []) ++ items.map fun | .mk e n _ => (n, kindOf e)
     let projected := projected.foldl (fun (acc : Scope) (x, k) => Scope.add acc x k) []
+    -- Check ambiguous aggregation in ORDER BY before NoExpressionAlias
+    if agg then
+      let cov := items.map (·.expr.key)
+      let compoundCov := items.filterMap fun
+        | .mk e _ _ => if !e.hasAgg && e.simplePath?.isNone then some e.key else none
+      for (oe, _) in order do
+        if oe.hasAgg && !cov.contains oe.key && exprHasKey compoundCov oe then
+          throw "AmbiguousAggregationExpression"
+    checkItems sc agg (itemKeys items) isWith items
     -- ORDER BY: after DISTINCT or aggregation only the projected columns, and
     -- expressions equal to projected items, are visible
     if agg || distinct then
-      checkOrder projected (.order (items.map (·.expr.key)) agg) order
+      let cov := items.map (·.expr.key)
+      let compoundCov := items.filterMap fun
+        | .mk e _ _ => if !e.hasAgg && e.simplePath?.isNone then some e.key else none
+      let simpleCov := items.filterMap fun
+        | .mk e _ _ => if e.hasAgg || e.simplePath?.isSome then some e.key else none
+      checkOrderAgg projected cov simpleCov compoundCov agg order
     else
       checkOrder (projected.foldl (fun (acc : Scope) (x, k) => Scope.add acc x k) sc) .plain order
     checkWindow skip
@@ -382,7 +478,7 @@ def checkProjection (sc : Scope) (isWith : Bool) : Projection → CheckResult Sc
     checkConst limit
     pure projected
 
-def checkClause (procs : ProcSigs) (sc : Scope) (last : Bool) : Clause → CheckResult Scope
+def checkClause (procs : ProcSigs) (paramNames : List String) (sc : Scope) (last : Bool) : Clause → CheckResult Scope
   | .match _ parts pred => do
     let (sc, _) ← checkParts sc [] parts
     if let some p := pred then boolOperandIn sc p
@@ -398,9 +494,15 @@ def checkClause (procs : ProcSigs) (sc : Scope) (last : Bool) : Clause → Check
     | none => pure ()
     match procs proc.toLower with
     | none => throw "ProcedureNotFound"
-    | some (ins, outs) =>
-      if let some as := args then
+    | some (ins, inTypes, outs) =>
+      match args with
+      | some as =>
         if as.length != ins.length then throw "InvalidNumberOfArguments"
+        for (a, ty) in as.zip inTypes do
+          if badProcArgType ty a then throw "InvalidArgumentType"
+      | none =>
+        for inp in ins do
+          unless paramNames.contains inp do throw "MissingParameter"
       let bound ← match yields with
         | some ys => do
           for (f, _) in ys do
@@ -423,34 +525,38 @@ def checkClause (procs : ProcSigs) (sc : Scope) (last : Bool) : Clause → Check
     checkOptE visible .plain pred
     pure out
   | .return proj => checkProjection sc false proj
-  | .create _ => pure sc
+  | .create _ | .delete _ => pure sc
 
-def checkClauses (procs : ProcSigs) (sc : Scope) : List Clause → CheckResult Scope
+def checkClauses (procs : ProcSigs) (paramNames : List String) (sc : Scope) : List Clause → CheckResult Scope
   | [] => pure sc
-  | [c] => checkClause procs sc true c
+  | [c] => checkClause procs paramNames sc true c
   | c :: cs => do
     if let .return _ := c then throw "InvalidClauseComposition"
-    checkClauses procs (← checkClause procs sc false c) cs
+    checkClauses procs paramNames (← checkClause procs paramNames sc false c) cs
 
-def checkUnions (procs : ProcSigs) (sc : Scope) (cols : List String) :
+def checkUnions (procs : ProcSigs) (paramNames : List String) (sc : Scope) (cols : List String) :
     List (Bool × List Clause) → CheckResult Unit
   | [] => pure ()
   | (_, cs) :: rest => do
-    let out ← checkClauses procs sc cs
+    let out ← checkClauses procs paramNames sc cs
     if out.map (·.1) != cols then throw "DifferentColumnsInUnion"
-    checkUnions procs sc cols rest
+    checkUnions procs paramNames sc cols rest
 
 /-- Check a query in an outer scope; returns its output columns. -/
-def checkQuery (procs : ProcSigs) (sc : Scope) : Query → CheckResult Scope
+def checkQuery (procs : ProcSigs) (paramNames : List String) (sc : Scope) : Query → CheckResult Scope
   | .mk first rest => do
-    let out ← checkClauses procs sc first
+    let out ← checkClauses procs paramNames sc first
     if !rest.isEmpty && !(rest.all (·.1) || rest.all (!·.1)) then throw "InvalidClauseComposition"
-    checkUnions procs sc (out.map (·.1)) rest
+    checkUnions procs paramNames sc (out.map (·.1)) rest
     pure out
 end
 
+/-- Well-formed with known parameter names: `checkWithParams` accepts. Returns the result columns. -/
+def checkWithParams (procs : ProcSigs) (paramNames : List String) (q : Query) : CheckResult (List String) := do
+  pure ((← checkQuery procs paramNames [] q).map (·.1))
+
 /-- Well-formed: `check` accepts. Returns the result columns. -/
-def check (procs : ProcSigs) (q : Query) : CheckResult (List String) := do
-  pure ((← checkQuery procs [] q).map (·.1))
+def check (procs : ProcSigs) (q : Query) : CheckResult (List String) :=
+  checkWithParams procs [] q
 
 end CypherLean.Cypher

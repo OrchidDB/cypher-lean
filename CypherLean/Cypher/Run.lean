@@ -81,6 +81,15 @@ def exec (params : List (String × Value)) (procs : Procs) (G : Graph) (q : Quer
         t.foldlM (fun (acc : Graph × List Row) r => do
           let (G', r') ← createRow params procs acc.1 r parts
           pure (G', acc.2 ++ [r'])) (G, [])
+      | .delete exprs =>
+        let G' ← t.foldlM (fun G r =>
+          exprs.foldlM (fun G e => do
+            match ← evalE ⟨G, params, procs⟩ none r e with
+            | .rel i => pure { G with rels := G.rels.filter (·.id != i) }
+            | .node i => pure { G with nodes := G.nodes.filter (·.id != i) }
+            | .null => pure G
+            | _ => pure G) G) G
+        pure (G', t)
       | c => do pure (G, ← evalClause ⟨G, params, procs⟩ t c)) (G, [[]])
   | q => do pure (G, ← run ⟨G, params, procs⟩ q)
 
@@ -89,18 +98,28 @@ columns equal the arguments, projected to the output columns. -/
 structure TableProc where
   name : String
   inputs : List String
+  inputTypes : List String
   outputs : List String
   rows : List (List Value)
 
-def tableProcs (ps : List TableProc) : Procs := fun name args =>
+def tableProcs (params : List (String × Value)) (ps : List TableProc) : Procs := fun name optArgs =>
   (ps.find? (·.name.toLower == name)).map fun p =>
-    if args.length != p.inputs.length then .error s!"{p.name}: wrong number of arguments"
-    else
-      let n := p.inputs.length
-      let hits := p.rows.filter fun row =>
-        (row.take n).zip args |>.all fun (a, b) => equiv a b
-      -- A procedure without outputs passes each input row through once.
-      if p.outputs.isEmpty then .ok [[]] else .ok (hits.map fun row => p.outputs.zip (row.drop n))
+    let argsRes : Result (List Value) := match optArgs with
+      | some args => .ok args
+      | none => p.inputs.mapM fun inp =>
+          match params.lookup inp with
+          | some v => .ok v
+          | none => .error s!"missing parameter {inp}"
+    match argsRes with
+    | .error e => .error e
+    | .ok args =>
+      if args.length != p.inputs.length then .error s!"{p.name}: wrong number of arguments"
+      else
+        let n := p.inputs.length
+        let hits := p.rows.filter fun row =>
+          (row.take n).zip args |>.all fun (a, b) => equiv a b
+        -- A procedure without outputs passes each input row through once.
+        if p.outputs.isEmpty then .ok [[]] else .ok (hits.map fun row => p.outputs.zip (row.drop n))
 
 /-- Columns of a query's final `RETURN`, when they are static. -/
 def returnColumns : Query → Option (List String)
@@ -118,7 +137,10 @@ def params (j : Json) : Except String (List (String × Value)) :=
   | _ => throw "parameters must be an object"
 
 def tableProc (j : Json) : Except String TableProc := do
-  pure ⟨← str j "name", ← strs j "inputs", ← strs j "outputs",
+  let inTypes ← match Wire.opt j "input_types" with
+    | some a => (← a.getArr?).toList.mapM (·.getStr?)
+    | none => pure []
+  pure ⟨← str j "name", ← strs j "inputs", inTypes, ← strs j "outputs",
     ← (← arr j "rows").toList.mapM fun r => do (← r.getArr?).toList.mapM value⟩
 
 end Wire
@@ -128,15 +150,15 @@ def specRun (j : Json) : Except String Json := do
   let ps ← (match Wire.opt j "procedures" with
     | some a => do (← a.getArr?).toList.mapM Wire.tableProc
     | none => pure [])
-  let procs := tableProcs ps
   let params ← Wire.params ((Wire.opt j "params").getD .null)
+  let procs := tableProcs params ps
   let setup ← (match Wire.opt j "setup" with
     | some a => do (← a.getArr?).toList.mapM Wire.query
     | none => pure [])
   let G ← setup.foldlM (fun G q => do pure (← exec params procs G q).1) (⟨[], []⟩ : Graph)
   let q ← Wire.query (← Wire.field j "query")
-  let sigs : ProcSigs := fun n => (ps.find? (·.name.toLower == n)).map fun p => (p.inputs, p.outputs)
-  match check sigs q with
+  let sigs : ProcSigs := fun n => (ps.find? (·.name.toLower == n)).map fun p => (p.inputs, p.inputTypes, p.outputs)
+  match checkWithParams sigs (params.map (·.1)) q with
   | .error code => pure (Json.mkObj [("compile_error", code)])
   | .ok cols =>
   match exec params procs G q with

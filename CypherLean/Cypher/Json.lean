@@ -186,6 +186,7 @@ partial def clause (j : Json) : Except String Clause := do
   | "with" => pure (.with (← projection (← field j "proj")) (← pred))
   | "return" => pure (.return (← projection (← field j "proj")))
   | "create" => pure (.create (← (← arr j "pattern").toList.mapM part))
+  | "delete" => pure (.delete (← (← arr j "exprs").toList.mapM expr))
   | k => throw s!"unknown clause kind {k}"
 
 partial def query (j : Json) : Except String Query := do

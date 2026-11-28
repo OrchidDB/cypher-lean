@@ -137,10 +137,8 @@ pub fn expr(e: &Expr) -> R {
         Expr::ListFilter { variable, collection, predicate } => json!({"k": "listComp",
             "v": variable, "coll": expr(collection)?, "pred": expr(predicate)?, "proj": null}),
         Expr::PatternComprehension { variable, pattern, predicate, map } => {
-            if pattern.variable.is_some() {
-                return Err("path variable inside a pattern comprehension's pattern".into());
-            }
-            json!({"k": "patternComp", "pathVar": variable, "pattern": element(&pattern.element)?,
+            let path_var = variable.as_ref().or(pattern.variable.as_ref());
+            json!({"k": "patternComp", "pathVar": path_var, "pattern": element(&pattern.element)?,
                 "pred": opt(predicate)?, "proj": expr(map)?})
         }
         Expr::Quantifier { kind, variable, collection, predicate } => json!({"k": "quant",
@@ -230,8 +228,9 @@ fn clause(c: &Clause) -> R {
             "pred": opt_unboxed(&w.predicate)?}),
         Clause::Return(r) => json!({"k": "return", "proj": projection(&r.projection)?}),
         Clause::Create(c) => json!({"k": "create", "pattern": parts(&c.patterns)?}),
+        Clause::Delete(d) => json!({"k": "delete", "exprs": exprs(&d.expressions)?}),
         Clause::Subquery(_) => return Err("CALL { … } subqueries are not openCypher 9".into()),
-        Clause::Merge(_) | Clause::Set(_) | Clause::Delete(_) => {
+        Clause::Merge(_) | Clause::Set(_) => {
             return Err("updating clauses are not part of the read-only specification".into());
         }
     })

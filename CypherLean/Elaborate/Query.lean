@@ -212,6 +212,7 @@ def elabClause (scope : List String) (acc : GraphIR.Node) :
     .ok (.graphReturn fields .rowSet n1, fields, true)
   | .call proc _ _ _ => .error s!"procedure CALL {proc} is not supported on the mapped SQL path"
   | .create _ => .error "CREATE is a write clause; only read-only openCypher queries are supported"
+  | .delete _ => .error "DELETE is a write clause; only read-only openCypher queries are supported"
 
 def elabClauses (scope : List String) (acc : GraphIR.Node) :
     List Cypher.Clause → Except String GraphIR.Node

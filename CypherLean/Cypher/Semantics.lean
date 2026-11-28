@@ -24,8 +24,8 @@ open Value
 
 abbrev Row := List (String × Value)
 
-/-- Read-only procedures: name and arguments to rows, `none` if unknown. -/
-abbrev Procs := String → List Value → Option (Result (List Row))
+/-- Read-only procedures: name and optional arguments (`none` = implicit params) to rows, `none` if unknown. -/
+abbrev Procs := String → Option (List Value) → Option (Result (List Row))
 
 structure Env where
   G : Graph
@@ -586,8 +586,8 @@ def evalClause (E : Env) (t : List Row) : Clause → Result (List Row)
   | .call proc args yields pred => do
     let out ← t.mapM fun r => do
       let vs ← match args with
-        | some as => evalEs E none r as
-        | none => pure []
+        | some as => pure (some (← evalEs E none r as))
+        | none => pure none
       match E.procs proc.toLower vs with
       | none => throw s!"unknown procedure {proc}"
       | some res => do
@@ -609,6 +609,7 @@ def evalClause (E : Env) (t : List Row) : Clause → Result (List Row)
     return kept.map (·.1)
   | .return proj => do return (← evalProjection E t proj).map (·.1)
   | .create _ => .error "CREATE is not part of the read-only semantics"
+  | .delete _ => .error "DELETE is not part of the read-only semantics"
 
 def evalClauses (E : Env) (t : List Row) : List Clause → Result (List Row)
   | [] => .ok t

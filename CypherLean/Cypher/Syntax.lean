@@ -147,6 +147,8 @@ inductive Clause where
   /-- `CREATE pattern`. Used only to build test fixtures: the semantics of
   updates is not part of any theorem, and the elaborator rejects it. -/
   | create (pattern : List PatternPart)
+  /-- `DELETE exprs`. Used only to build test fixtures in `Cypher.Run`. -/
+  | delete (exprs : List Expr)
 
 /-- `q₁ UNION [ALL] q₂ …`; openCypher forbids mixing `UNION` and `UNION ALL`. -/
 inductive Query where
