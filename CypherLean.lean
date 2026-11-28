@@ -43,6 +43,7 @@ import CypherLean.Elaborate.Clauses
 import CypherLean.Proof.Recursive
 import CypherLean.Optimize.Rewrite
 import CypherLean.Optimize.RecTrailReduce
+import CypherLean.Optimize.Decorrelate
 import CypherLean.Proof.EndToEnd
 
 /-!
