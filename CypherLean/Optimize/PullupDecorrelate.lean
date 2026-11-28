@@ -210,12 +210,35 @@ def liftNames (n : Nat) : List String := (List.range n).map fun i => s!"__lk{i}"
 def liftItems (lvl : Nat) (pairs : List ((Nat × String) × String)) : List (Expr × String) :=
   pairs.map fun pr => (.col (lvl + 1) pr.1.1 pr.1.2, pr.2)
 
-/-- Split `conds` into `(locals, corrs)` according to `c.noLevel lvl`. -/
-def splitLocalCorr (lvl : Nat) : List Expr → List Expr × List Expr
+mutual
+/-- True when `e` references any ancestor level strictly below `lvl`. -/
+def Expr.hasLevelBelow (lvl : Nat) : Expr → Bool
+  | .col l _ _ => decide (l < lvl)
+  | .lit _ | .countStar => false
+  | .cmp _ a b | .arith _ a b | .and a b | .or a b | .strPred _ a b =>
+    a.hasLevelBelow lvl || b.hasLevelBelow lvl
+  | .not a | .isNull a | .isNotNull a | .size a | .abs a | .agg _ a => a.hasLevelBelow lvl
+  | .caseWhen arms e => armsHasLevelBelow lvl arms || e.hasLevelBelow lvl
+  | .array xs | .fn _ xs => exprsHasLevelBelow lvl xs
+  | .exists _ | .sub _ => false
+
+def armsHasLevelBelow (lvl : Nat) : List (Expr × Expr) → Bool
+  | [] => false
+  | (c, v) :: rest => c.hasLevelBelow lvl || v.hasLevelBelow lvl || armsHasLevelBelow lvl rest
+
+def exprsHasLevelBelow (lvl : Nat) : List Expr → Bool
+  | [] => false
+  | e :: rest => e.hasLevelBelow lvl || exprsHasLevelBelow lvl rest
+end
+
+/-- Split `conds` into `(locals, corrs)`: keep `c` local only when it neither references `lvl`
+nor is a liftable predicate referencing an ancestor level `< lvl` (so multi-hop trail
+inequalities referencing outer hops lift out step-by-step). -/
+def splitLocalCorr (lvl p : Nat) : List Expr → List Expr × List Expr
   | [] => ([], [])
   | c :: cs =>
-    let (ls, ks) := splitLocalCorr lvl cs
-    if c.noLevel lvl then (c :: ls, ks) else (ls, c :: ks)
+    let (ls, ks) := splitLocalCorr lvl p cs
+    if c.noLevel lvl && (!c.hasLevelBelow lvl || !c.liftable lvl p) then (c :: ls, ks) else (ls, c :: ks)
 
 /-- Try pulling up correlated `WHERE` filters from a plain `LATERAL` at split `(L, i, R)`
 of a `SELECT` at nesting level `lvl`. -/
@@ -225,7 +248,7 @@ def tryPullupSplit (lvl : Nat) (d : Bool) (items : List (Expr × String)) (filte
   match i with
   | .lateral (.mk false qItems qFroms qConds none [] 0 none) =>
     let p := width L
-    let (locals, corrs) := splitLocalCorr lvl qConds
+    let (locals, corrs) := splitLocalCorr lvl p qConds
     if !corrs.isEmpty && fromsNoLevel lvl qFroms && itemsNoLevel lvl qItems &&
         exprsLiftable lvl p corrs then
       let refs := uniqueBy id (exprsInnerCols (lvl + 1) corrs)
@@ -830,20 +853,21 @@ private theorem evalFroms_agree (db : Tables α) (S : Stack α) {p : Nat} {forb 
 
 /-! ### Semantics of `liftInner` and `splitLocalCorr` -/
 
-private theorem splitLocalCorr_spec (db : Tables α) (S : Stack α) (lvl : Nat) :
+private theorem splitLocalCorr_spec (db : Tables α) (S : Stack α) (lvl p : Nat) :
     ∀ conds : List Expr,
-      let (ls, ks) := splitLocalCorr lvl conds
+      let (ls, ks) := splitLocalCorr lvl p conds
       exprsNoLevel lvl ls = true ∧
       holdsAll db S conds = (holdsAll db S ls && holdsAll db S ks)
   | [] => ⟨rfl, rfl⟩
   | c :: cs => by
-    have ih := splitLocalCorr_spec db S lvl cs
+    have ih := splitLocalCorr_spec db S lvl p cs
     simp only [splitLocalCorr]
-    generalize hsp : splitLocalCorr lvl cs = pr at ih ⊢
+    generalize hsp : splitLocalCorr lvl p cs = pr at ih ⊢
     obtain ⟨ls, ks⟩ := pr
-    by_cases hc : c.noLevel lvl = true
-    · simp only [hc, if_true, exprsNoLevel, holdsAll, Bool.and_eq_true]
-      exact ⟨⟨trivial, ih.1⟩, by rw [ih.2, Bool.and_assoc]⟩
+    by_cases hc : (c.noLevel lvl && (!c.hasLevelBelow lvl || !c.liftable lvl p)) = true
+    · have hno : c.noLevel lvl = true := (Bool.and_eq_true _ _ |>.mp hc).1
+      simp only [hc, if_true, exprsNoLevel, holdsAll, Bool.and_eq_true]
+      exact ⟨⟨hno, ih.1⟩, by rw [ih.2, Bool.and_assoc]⟩
     · simp only [hc, Bool.false_eq_true, if_false, holdsAll]
       refine ⟨ih.1, ?_⟩
       rw [ih.2]
@@ -1176,6 +1200,139 @@ private theorem holdsAll_append_p (db : Tables α) (T : Stack α) :
 
 private theorem orderRows_nil_p (rows : List (OutRow α)) : orderRows [] rows = rows := sortBy_never rows
 
+/-- Shared post-`hmid` lifting theorem: if replacing `iLat` with `iDer` filtered by
+prefix-invariant `lifted` produces `LevAgree (width L) aliases`-related rows after `L`,
+and `R`, `items`, `filter`, `grp` do not mention `(S.length, width L, c)` for `c ∈ aliases`,
+then the entire enclosing `SELECT` evaluates identically. -/
+theorem evalSelect_from_mid_agree (db : Tables α) (S : Stack α)
+    (d : Bool) (items : List (Expr × String)) (L R : List From)
+    (iLat iDer : Item) (filter lifted : List Expr) (grp : Option (List Expr))
+    (ord : List (Nat × GraphIR.SortDir × GraphIR.NullsOrder)) (off : Nat) (lim : Option Nat)
+    (aliases : List String)
+    (hmid : Forall2 (LevAgree (width L) aliases)
+      (evalFroms db S (L ++ [.item iLat]) [[]])
+      ((evalFroms db S (L ++ [.item iDer]) [[]]).filter fun cur =>
+        holdsAll db (S ++ [cur]) lifted))
+    (hlifted_inv : ∀ cur ∈ evalFroms db S (L ++ [.item iDer]) [[]],
+      ∀ ext : Level α,
+        holdsAll db (S ++ [cur ++ ext]) lifted = holdsAll db (S ++ [cur]) lifted)
+    (hR : fromsNoColNames S.length (width L) aliases R = true)
+    (hIts : itemsNoColNames S.length (width L) aliases items = true)
+    (hFilt : exprsNoColNames S.length (width L) aliases filter = true)
+    (hGrp : optExprsNoColNames S.length (width L) aliases grp = true) :
+    evalSelect db S (.mk d items (L ++ [.item iDer] ++ R) (filter ++ lifted) grp ord off lim) =
+    evalSelect db S (.mk d items (L ++ [.item iLat] ++ R) filter grp ord off lim) := by
+  have hrows_lifted : Forall2 (LevAgree (width L) aliases)
+      (evalFroms db S (L ++ [.item iLat] ++ R) [[]])
+      ((evalFroms db S (L ++ [.item iDer] ++ R) [[]]).filter fun cur =>
+        holdsAll db (S ++ [cur]) lifted) := by
+    have ha := evalFroms_append db S (L ++ [.item iLat]) R [[]]
+    have hb := evalFroms_append db S (L ++ [.item iDer]) R [[]]
+    rw [ha, hb, ← evalFroms_filter_comm db S R (fun cur => holdsAll db (S ++ [cur]) lifted) _ hlifted_inv]
+    exact evalFroms_agree db S R hR hmid
+  have hkept : Forall2 (LevAgree (width L) aliases)
+      ((evalFroms db S (L ++ [.item iLat] ++ R) [[]]).filter
+        fun cur => holdsAll db (S ++ [cur]) filter)
+      ((evalFroms db S (L ++ [.item iDer] ++ R) [[]]).filter
+        fun cur => holdsAll db (S ++ [cur]) (filter ++ lifted)) := by
+    have hff : (evalFroms db S (L ++ [.item iDer] ++ R) [[]]).filter
+        (fun cur => holdsAll db (S ++ [cur]) (filter ++ lifted)) =
+        ((evalFroms db S (L ++ [.item iDer] ++ R) [[]]).filter
+          (fun cur => holdsAll db (S ++ [cur]) lifted)).filter
+          (fun cur => holdsAll db (S ++ [cur]) filter) := by
+      rw [List.filter_filter]
+      apply List.filter_congr
+      intro cur _
+      rw [holdsAll_append_p, Bool.and_comm]
+    rw [hff]
+    exact Forall2.filter (p := fun cur => holdsAll db (S ++ [cur]) filter)
+      (q := fun cur => holdsAll db (S ++ [cur]) filter)
+      (fun a b hab => by
+        have hsr : StackAgree S.length (width L) aliases (S ++ [a]) (S ++ [b]) :=
+          ⟨S, [], a, b, rfl, (List.append_nil _).symm, (List.append_nil _).symm, hab⟩
+        have hfilt_eq : ∀ es : List Expr, exprsNoColNames S.length (width L) aliases es = true →
+            holdsAll db (S ++ [b]) es = holdsAll db (S ++ [a]) es := by
+          intro es; induction es with
+          | nil => intro _; rfl
+          | cons e rest ihf =>
+            intro hnce
+            simp only [exprsNoColNames, Bool.and_eq_true] at hnce
+            simp only [holdsAll,
+              (agree_aux db S.length (width L) aliases (sizeOf e)).1 e _ _ [] [] (Nat.le_refl _) hnce.1 hsr (Or.inr (Or.inr ⟨rfl, rfl⟩)),
+              ihf hnce.2]
+        exact (hfilt_eq filter hFilt).symm)
+      hrows_lifted
+  have hitems_eq : ∀ {a b : Level α} {ga gb : List (Level α)},
+      LevAgree (width L) aliases a b → Forall2 (LevAgree (width L) aliases) ga gb →
+      evalItems db (S ++ [b]) gb items = evalItems db (S ++ [a]) ga items := by
+    intro a b ga gb hab hg
+    have hsr : StackAgree S.length (width L) aliases (S ++ [a]) (S ++ [b]) :=
+      ⟨S, [], a, b, rfl, (List.append_nil _).symm, (List.append_nil _).symm, hab⟩
+    exact (agree_aux db S.length (width L) aliases (sizeOf items)).2.2.2.2.2.1 items _ _ ga gb
+      (Nat.le_refl _) hIts hsr (Or.inr (Or.inl ⟨by simp, hg⟩))
+  rcases grp with _ | _ | ⟨k, ks⟩
+  · unfold evalSelect
+    apply congrArg (fun out => window off lim (orderRows ord (if d then uniqueBy id out else out)))
+    simp only [List.map_map]
+    exact (Forall2.map_eq' (R := LevAgree (width L) aliases) (fun a b hab =>
+      (hitems_eq hab (.cons hab .nil)).symm) hkept).symm
+  · unfold evalSelect
+    apply congrArg (fun out => window off lim (orderRows ord (if d then uniqueBy id out else out)))
+    generalize hk1 : (evalFroms db S (L ++ [.item iLat] ++ R) [[]]).filter
+      (fun cur => holdsAll db (S ++ [cur]) filter) = k1 at hkept ⊢
+    generalize hk2 : (evalFroms db S (L ++ [.item iDer] ++ R) [[]]).filter
+      (fun cur => holdsAll db (S ++ [cur]) (filter ++ lifted)) = k2 at hkept ⊢
+    cases hkept with
+    | nil => rfl
+    | cons hab hrest =>
+      simp only [List.headD, List.map_cons, List.map_nil]
+      congr 1
+      exact hitems_eq hab (.cons hab hrest)
+  · unfold evalSelect
+    apply congrArg (fun out => window off lim (orderRows ord (if d then uniqueBy id out else out)))
+    simp only [List.map_map]
+    have hks_eq : ∀ {a b : Level α}, LevAgree (width L) aliases a b →
+        evalKeys db (S ++ [b]) (k :: ks) = evalKeys db (S ++ [a]) (k :: ks) := by
+      intro a b hab
+      have hsr : StackAgree S.length (width L) aliases (S ++ [a]) (S ++ [b]) :=
+        ⟨S, [], a, b, rfl, (List.append_nil _).symm, (List.append_nil _).symm, hab⟩
+      have haux : ∀ es : List Expr, exprsNoColNames S.length (width L) aliases es = true →
+          evalKeys db (S ++ [b]) es = evalKeys db (S ++ [a]) es := by
+        intro es; induction es with
+        | nil => intro _; rfl
+        | cons e rest ihk =>
+          intro hnce
+          simp only [exprsNoColNames, Bool.and_eq_true] at hnce
+          simp only [evalKeys,
+            (agree_aux db S.length (width L) aliases (sizeOf e)).1 e _ _ [] [] (Nat.le_refl _) hnce.1 hsr (Or.inr (Or.inr ⟨rfl, rfl⟩)),
+            ihk hnce.2]
+      exact haux (k :: ks) hGrp
+    have hg := Forall2.groupBy (kG := fun cur => evalKeys db (S ++ [cur]) (k :: ks))
+      (kS := fun cur => evalKeys db (S ++ [cur]) (k :: ks))
+      (fun a b c e hab hce => by dsimp only; rw [hks_eq hab, hks_eq hce])
+      _ (Nat.le_refl _) hkept
+    have hne_fn : ∀ (n : Nat) (l : List (Level α)), l.length ≤ n →
+        ∀ g ∈ groupBy (fun cur => evalKeys db (S ++ [cur]) (k :: ks)) l, g ≠ [] := by
+      intro n; induction n with
+      | zero => intro l hl g hg; cases l with | nil => rw [groupBy_nil] at hg; cases hg | cons => simp at hl
+      | succ n ihn =>
+        intro l hl g hg
+        cases l with
+        | nil => rw [groupBy_nil] at hg; cases hg
+        | cons x xs =>
+          rw [groupBy_cons] at hg
+          rcases List.mem_cons.mp hg with rfl | hg
+          · simp
+          · exact ihn _ (by simp at hl; exact Nat.le_trans (List.length_filter_le _ _) (by omega)) g hg
+    have hg' := hg.imp_mem fun gO gN hmem hrel => And.intro hrel (hne_fn _ _ (Nat.le_refl _) gN hmem)
+    refine (Forall2.map_eq' (fun gO gN hrel => ?_) hg').symm
+    obtain ⟨hrel, hne⟩ := hrel
+    cases hrel with
+    | nil => exact absurd rfl hne
+    | cons hab hrest =>
+      simp only [Function.comp_def, List.headD_cons]
+      exact (hitems_eq hab (.cons hab hrest)).symm
+
 /-! ### Main soundness theorem for one pull-up step -/
 
 theorem evalSelect_pullupStep (db : Tables α) (S : Stack α)
@@ -1183,7 +1340,7 @@ theorem evalSelect_pullupStep (db : Tables α) (S : Stack α)
     (qItems : List (Expr × String)) (qFroms : List From) (qConds : List Expr)
     (filter : List Expr) (grp : Option (List Expr))
     (ord : List (Nat × GraphIR.SortDir × GraphIR.NullsOrder)) (off : Nat) (lim : Option Nat)
-    (locals corrs : List Expr) (hsp : splitLocalCorr S.length qConds = (locals, corrs))
+    (locals corrs : List Expr) (hsp : splitLocalCorr S.length (width L) qConds = (locals, corrs))
     (hF : fromsNoLevel S.length qFroms = true) (hQI : itemsNoLevel S.length qItems = true)
     (hlf : exprsLiftable S.length (width L) corrs = true)
     (hnd : (qItems.map Prod.snd ++ liftNames (uniqueBy id (exprsInnerCols (S.length + 1) corrs)).length).Nodup)
@@ -1208,7 +1365,7 @@ theorem evalSelect_pullupStep (db : Tables α) (S : Stack α)
   have hal_nd : aliases.Nodup := (List.pairwise_append.mp hnd).2.1
   -- Show `qDer` is uncorrelated with `S.length`.
   have hloc_no : exprsNoLevel S.length locals = true := by
-    have h := splitLocalCorr_spec (α := α) db S S.length qConds
+    have h := splitLocalCorr_spec (α := α) db S S.length (width L) qConds
     rw [hsp] at h; exact h.1
   have hli_no : itemsNoLevel S.length (liftItems S.length pairs) = true := by
     have : ∀ ps : List ((Nat × String) × String), itemsNoLevel S.length (liftItems S.length ps) = true := by
@@ -1267,7 +1424,7 @@ theorem evalSelect_pullupStep (db : Tables α) (S : Stack α)
       rw [List.filter_filter]
       apply List.filter_congr
       intro c _
-      have h := splitLocalCorr_spec (α := α) db (S ++ [lv, c]) S.length qConds
+      have h := splitLocalCorr_spec (α := α) db (S ++ [lv, c]) S.length (width L) qConds
       rw [hsp] at h
       rw [h.2, Bool.and_comm]
     rw [hlat_filt]
@@ -1591,7 +1748,7 @@ theorem tryPullupSplit_sound (db : Tables α) (S : Stack α)
   split at h
   · rename_i qItems qFroms qConds
     simp only at h
-    generalize hsp : splitLocalCorr S.length qConds = pr at h
+    generalize hsp : splitLocalCorr S.length (width L) qConds = pr at h
     obtain ⟨locals, corrs⟩ := pr
     split at h
     · rename_i h1

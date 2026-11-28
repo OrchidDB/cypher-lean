@@ -2,6 +2,7 @@ import CypherLean.Optimize.Rewrite
 import CypherLean.Optimize.Decorrelate
 import CypherLean.Optimize.CountDecorrelate
 import CypherLean.Optimize.PullupDecorrelate
+import CypherLean.Optimize.UnionPullup
 
 /-!
 # The certified SQL optimization pipeline
@@ -45,16 +46,17 @@ theorem decorrelateSql_outputNames (q : Query) : (decorrelateSql q).outputNames 
 
 /-! ## Decorrelation with a re-checked output contract -/
 
-/-- All three verified LATERAL decorrelation passes. -/
+/-- All four verified LATERAL decorrelation passes. -/
 def decorrelateAll (q : Query) : Query :=
-  decorrelateSql (pullupDecorrelate (countDecorrelate q))
+  decorrelateSql (unionPullup (pullupDecorrelate (countDecorrelate q)))
 
 theorem decorrelateAll_sound {α : Type} [Scalar α] [DecidableEq α] (db : Tables α) (q : Query) :
     evalQuery db (decorrelateAll q) = evalQuery db q := by
-  rw [decorrelateAll, decorrelateSql_sound, pullupDecorrelate_sound, countDecorrelate_sound]
+  rw [decorrelateAll, decorrelateSql_sound, unionPullup_sound, pullupDecorrelate_sound, countDecorrelate_sound]
 
 theorem decorrelateAll_outputNames (q : Query) : (decorrelateAll q).outputNames = q.outputNames := by
-  rw [decorrelateAll, decorrelateSql_outputNames, pullupDecorrelate_outputNames, countDecorrelate_outputNames]
+  rw [decorrelateAll, decorrelateSql_outputNames, unionPullup_outputNames,
+    pullupDecorrelate_outputNames, countDecorrelate_outputNames]
 
 /-- Decorrelate, keeping the result only when it passes the output checker. -/
 def decorrelateChecked (m : Mapping) (q : Query) : Query :=

@@ -88,9 +88,9 @@ WHERE "p"."id" = 1
 
 Similarly, for `MATCH (p:Person)-[:WORKS_AT*2..]->(c:Company)`, `evalRecTrail_nonchainable_ge2` proves the result is identically empty (`[]`), and for an org-chart hierarchy with maximum depth `B = 3` (`rank(manager) < rank(report) ≤ 3`), `recTrailStep_dag_rank_nil` proves `[:MANAGES*1..]` reduces identically to a 3-branch non-recursive `UNION ALL` (depths 1, 2, 3) with zero recursion.
 
-#### Formally Verified LATERAL Join Decorrelation (`CypherLean/Optimize/Decorrelate.lean`, `CypherLean/Optimize/CountDecorrelate.lean`, `CypherLean/Optimize/PullupDecorrelate.lean`)
+#### Formally Verified LATERAL Join Decorrelation (`CypherLean/Optimize/Decorrelate.lean`, `CypherLean/Optimize/CountDecorrelate.lean`, `CypherLean/Optimize/PullupDecorrelate.lean`, `CypherLean/Optimize/UnionPullup.lean`)
 
-Decorrelation is a common source of optimizer bugs under SQL bag semantics. The classic examples are the COUNT bug (a missing group reads `NULL` or loses the row instead of `0`), NULL padding on `LEFT JOIN`, per-row top-K on `LIMIT`, and broken multiplicities or row order. The compiler runs three decorrelation passes (`countDecorrelate`, `pullupDecorrelate`, and `decorrelateSql`), each proved exact (same rows, multiplicities, NULLs and order on every database). The pipeline keeps a decorrelated query only when it passes the proved output checker (`checkOutput`), so the static `ResultContract` is re-established by `checkOutput_sound`, not assumed.
+Decorrelation is a common source of optimizer bugs under SQL bag semantics. The classic examples are the COUNT bug (a missing group reads `NULL` or loses the row instead of `0`), NULL padding on `LEFT JOIN`, per-row top-K on `LIMIT`, and broken multiplicities or row order. The compiler runs four decorrelation passes (`countDecorrelate`, `pullupDecorrelate`, `unionPullup`, and `decorrelateSql`), each proved exact (same rows, multiplicities, NULLs and order on every database). The pipeline keeps a decorrelated query only when it passes the proved output checker (`checkOutput`), so the static `ResultContract` is re-established by `checkOutput_sound`, not assumed.
 
 **Rule 1: uncorrelated `LATERAL` → plain derived table (`decorrelateSql_sound`).** A `LATERAL` subquery at depth `k` that never reads level `k` (`q.noLevel k`) becomes `.derived (q.shiftDown k)`. The pass works bottom-up through nested `LATERAL`s, `LEFT JOIN`s, subqueries, `GROUP BY`, `DISTINCT`, `ORDER BY`, `LIMIT` and `UNION ALL`:
 
@@ -185,6 +185,13 @@ CROSS JOIN (
     AND (NOT (("t0_2"."__lk1" = "t0_0"."eid")))
 ) AS "t0_1"
 WHERE ("t0_0"."id" = "t0_1"."__lk0")
+```
+
+**Rule 4: `UNION ALL` `LATERAL` decorrelation (`unionPullup_sound`, `CypherLean/Optimize/UnionPullup.lean`).** For `CROSS JOIN LATERAL (q₁ UNION ALL q₂ …)` where every leaf branch shares the same outer correlation keys `outer.k = inner.c` (and has `distinct = false`, `groupBy = none`, `orderBy = []`, `offset = 0`, `limit = none`, and uncorrelated `FROM`/`SELECT`), `unionPullup` appends each branch's inner key columns under shared aliases (`__uk0`, …), replaces the `LATERAL` with a single uncorrelated `UNION ALL` derived table, and lifts `outer.k = t.__uk0` into the enclosing `WHERE`. Combined with Rule 3's ancestor-level filter lifting, bounded variable-length hops like `MATCH (a:Person)-[:KNOWS*1..3]->(b:Person)` and `*3..3` compile with **zero `LATERAL` joins**:
+
+```lean
+theorem unionPullup_sound (db : Tables α) (q : Query) :
+    evalQuery db (unionPullup q) = evalQuery db q
 ```
 
 In contrast, a ranked computed relationship (`ORDER BY score DESC LIMIT 1` inside `LATERAL`) violates `limit = none` and keeps its per-row top-1 semantics.
