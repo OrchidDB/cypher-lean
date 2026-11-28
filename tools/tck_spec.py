@@ -108,6 +108,10 @@ def from_wire(v):
             if math.isnan(f): return {'$float': 'NaN'}
             if math.isinf(f): return {'$float': 'Infinity' if f > 0 else '-Infinity'}
             return f
+        if len(v) == 1:
+            k, val = next(iter(v.items()))
+            if k in ('$date', '$localtime', '$time', '$localdatetime', '$datetime', '$duration'):
+                return val
         return {k: from_wire(x) for k, x in v.items()}
     return v
 
@@ -136,6 +140,25 @@ def rows_equal(actual, expected, ordered, unordered_lists=False):
     return True
 
 
+NAMED_GRAPHS = {
+    'binary-tree-1': """CREATE (a:A {name: 'a'}),
+       (b1:X {name: 'b1'}), (b2:X {name: 'b2'}), (b3:X {name: 'b3'}), (b4:X {name: 'b4'}),
+       (c11:X {name: 'c11'}), (c12:X {name: 'c12'}), (c21:X {name: 'c21'}), (c22:X {name: 'c22'}),
+       (c31:X {name: 'c31'}), (c32:X {name: 'c32'}), (c41:X {name: 'c41'}), (c42:X {name: 'c42'})
+CREATE (a)-[:KNOWS]->(b1), (a)-[:KNOWS]->(b2), (a)-[:FOLLOWS]->(b3), (a)-[:FOLLOWS]->(b4)
+CREATE (b1)-[:FRIEND]->(c11), (b1)-[:FRIEND]->(c12), (b2)-[:FRIEND]->(c21), (b2)-[:FRIEND]->(c22),
+       (b3)-[:FRIEND]->(c31), (b3)-[:FRIEND]->(c32), (b4)-[:FRIEND]->(c41), (b4)-[:FRIEND]->(c42)
+CREATE (b1)-[:FRIEND]->(b2), (b2)-[:FRIEND]->(b3), (b3)-[:FRIEND]->(b4), (b4)-[:FRIEND]->(b1)""",
+    'binary-tree-2': """CREATE (a:A {name: 'a'}),
+       (b1:X {name: 'b1'}), (b2:X {name: 'b2'}), (b3:X {name: 'b3'}), (b4:X {name: 'b4'}),
+       (c11:X {name: 'c11'}), (c12:Y {name: 'c12'}), (c21:X {name: 'c21'}), (c22:Y {name: 'c22'}),
+       (c31:X {name: 'c31'}), (c32:Y {name: 'c32'}), (c41:X {name: 'c41'}), (c42:Y {name: 'c42'})
+CREATE (a)-[:KNOWS]->(b1), (a)-[:KNOWS]->(b2), (a)-[:FOLLOWS]->(b3), (a)-[:FOLLOWS]->(b4)
+CREATE (b1)-[:FRIEND]->(c11), (b1)-[:FRIEND]->(c12), (b2)-[:FRIEND]->(c21), (b2)-[:FRIEND]->(c22),
+       (b3)-[:FRIEND]->(c31), (b3)-[:FRIEND]->(c32), (b4)-[:FRIEND]->(c41), (b4)-[:FRIEND]->(c42)
+CREATE (b1)-[:FRIEND]->(b2), (b2)-[:FRIEND]->(b3), (b3)-[:FRIEND]->(b4), (b4)-[:FRIEND]->(b1)""",
+}
+
 UPDATING = re.compile(r'\b(CREATE|MERGE|SET|DELETE|REMOVE|DETACH)\b', re.I)
 
 
@@ -148,14 +171,23 @@ def scenario(case):
         if t == 'having executed:': msg['setup'].append(s['doc'])
         elif t == 'parameters are:': msg['params'] = {r[0]: to_wire(value(r[1])) for r in s['table']}
         elif t == 'executing query:': msg['query'] = s['doc']
-        elif t.startswith('the binary-tree'): return None, 'named graph fixture'
+        elif re.fullmatch(r'the binary-tree-[12] graph', t):
+            name = t.split()[1]
+            graph_file = CATALOG.parent / 'cache/opencypher/tck/graphs' / name / f'{name}.cypher'
+            if graph_file.exists():
+                msg['setup'].append(graph_file.read_text().rstrip(';\n '))
+            elif name in NAMED_GRAPHS:
+                msg['setup'].append(NAMED_GRAPHS[name])
+            else:
+                return None, 'named graph fixture'
         elif t.startswith('there exists a procedure'):
             m = re.fullmatch(r'there exists a procedure\s+([^()]+)\((.*?)\)\s*::\s*\((.*?)\)\s*:', t)
             names = lambda txt: [f.split('::')[0].strip() for f in txt.split(',') if f.strip()]
-            ins, outs = names(m[2]), names(m[3])
+            types = lambda txt: [f.split('::')[1].strip() if '::' in f else '' for f in txt.split(',') if f.strip()]
+            ins, in_types, outs = names(m[2]), types(m[2]), names(m[3])
             table = s.get('table', [])
             rows = [[to_wire(value(r[table[0].index(n)])) for n in ins + outs] for r in table[1:]] if table else []
-            msg['procedures'].append({'name': m[1].strip(), 'inputs': ins, 'outputs': outs, 'rows': rows})
+            msg['procedures'].append({'name': m[1].strip(), 'inputs': ins, 'input_types': in_types, 'outputs': outs, 'rows': rows})
         elif t.startswith('the result should be'):
             table = s.get('table', [])
             expect = {'kind': 'rows', 'ordered': t == 'the result should be, in order:',
@@ -170,6 +202,8 @@ def scenario(case):
         elif t.startswith('the side effects should be'): return None, 'updates'
     if UPDATING.search(msg['query']): return None, 'updates'
     if expect is None: return None, 'no expectation'
+    if expect['kind'] != 'error' and re.search(r'\brand\s*\(\s*\)', msg['query'], re.I):
+        return None, 'nondeterministic (rand())'
     return (msg, expect), None
 
 

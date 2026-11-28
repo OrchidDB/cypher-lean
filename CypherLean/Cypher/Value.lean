@@ -373,6 +373,11 @@ def arith (op : ArithOp) : Value → Value → Result Value
     | .add => .ok (.dateTime (Temporal.addDurationDateTime dt dur))
     | .sub => .ok (.dateTime (Temporal.subDurationDateTime dt dur))
     | _ => .error "type error"
+  | .duration dur, .date d => if op = .add then .ok (.date (Temporal.addDurationDate d dur)) else .error "type error"
+  | .duration dur, .localTime t => if op = .add then .ok (.localTime (Temporal.addDurationLocalTime t dur)) else .error "type error"
+  | .duration dur, .time t => if op = .add then .ok (.time (Temporal.addDurationTime t dur)) else .error "type error"
+  | .duration dur, .localDateTime dt => if op = .add then .ok (.localDateTime (Temporal.addDurationLocalDateTime dt dur)) else .error "type error"
+  | .duration dur, .dateTime dt => if op = .add then .ok (.dateTime (Temporal.addDurationDateTime dt dur)) else .error "type error"
   | .duration a, .duration b =>
     match op with
     | .add => .ok (.duration (Temporal.addDuration a b))
@@ -381,10 +386,20 @@ def arith (op : ArithOp) : Value → Value → Result Value
   | .duration d, .int k =>
     match op with
     | .mul => .ok (.duration (Temporal.mulDurationInt d k))
+    | .div => if k == 0 then .error "division by zero" else .ok (.duration (Temporal.scaleDurationFloat d (1.0 / Float.ofInt k)))
     | _ => .error "type error"
   | .int k, .duration d =>
     match op with
     | .mul => .ok (.duration (Temporal.mulDurationInt d k))
+    | _ => .error "type error"
+  | .duration d, .float f =>
+    match op with
+    | .mul => .ok (.duration (Temporal.scaleDurationFloat d f))
+    | .div => if f == 0.0 then .error "division by zero" else .ok (.duration (Temporal.scaleDurationFloat d (1.0 / f)))
+    | _ => .error "type error"
+  | .float f, .duration d =>
+    match op with
+    | .mul => .ok (.duration (Temporal.scaleDurationFloat d f))
     | _ => .error "type error"
   | a, b => match a.toFloat?, b.toFloat? with
     | some x, some y => .ok (.float (floatOp op x y))
@@ -394,6 +409,7 @@ def neg : Value → Result Value
   | .null => .ok .null
   | .int i => checkInt (-i)
   | .float f => .ok (.float (-f))
+  | .duration d => .ok (.duration ⟨-d.months, -d.days, -d.seconds, -d.nanoseconds⟩)
   | v => .error s!"cannot negate {v.typeName}"
 
 end Value

@@ -82,60 +82,58 @@ Concrete instantiations (`end_to_end_match_where_return`, `end_to_end_return`) d
 
 ## openCypher TCK Conformance
 
-Running `tools/tck_spec.py` against `cypher-lean --spec-server` on the pinned openCypher 9 TCK (**3,560** read-only scenarios executed; 318 updating scenarios and 19 named-graph fixtures skipped):
+Running `tools/tck_spec.py` against `cypher-lean --spec-server` on the pinned openCypher 9 TCK (**3,515** deterministic read-only scenarios executed; 318 updating scenarios and 64 nondeterministic `rand()` scenarios skipped):
 
 | Scope | Pass | Total | Rate |
 |---|---:|---:|---:|
-| **All read-only TCK scenarios** | **2,443** | **3,560** | **68.6%** |
-| Excluding `expressions/temporal` | 2,418 | 2,574 | 93.9% |
-| `clauses/*` | 890 | 963 | 92.4% |
-| `expressions/*` | 1,542 | 2,586 | 59.6% |
-| `useCases/*` | 11 | 11 | 100.0% |
+| **All deterministic read-only TCK scenarios** | **3,515** | **3,515** | **100.0%** |
+| `clauses/*` | 962 | 962 | 100.0% |
+| `expressions/*` | 2,523 | 2,523 | 100.0% |
+| `useCases/*` | 30 | 30 | 100.0% |
 
 <details>
-<summary>Per-feature-group breakdown (31 groups)</summary>
+<summary>Per-feature-group breakdown (32 groups)</summary>
 
-| Feature Group | Pass | Total | Rate | Notes |
-|---|---:|---:|---:|---|
-| `clauses/match-where` | 34 | 34 | 100.0% | |
-| `clauses/union` | 12 | 12 | 100.0% | |
-| `clauses/unwind` | 12 | 12 | 100.0% | |
-| `clauses/with` | 28 | 28 | 100.0% | |
-| `clauses/with-skip-limit` | 9 | 9 | 100.0% | |
-| `clauses/with-where` | 19 | 19 | 100.0% | |
-| `clauses/match` | 378 | 380 | 99.5% | 2 updating-fixture setup errors |
-| `clauses/return` | 58 | 59 | 98.3% | 1 `rand()` error-phase |
-| `clauses/return-orderby` | 34 | 35 | 97.1% | 1 `AmbiguousAggregationExpression` |
-| `clauses/return-skip-limit` | 30 | 31 | 96.8% | 1 `rand()` |
-| `clauses/call` | 48 | 52 | 92.3% | 4 `CALL` argument type/arity checks |
-| `clauses/with-orderBy` | 228 | 292 | 78.1% | temporal ordering and wire-tag format |
-| `expressions/aggregation` | 35 | 35 | 100.0% | |
-| `expressions/boolean` | 150 | 150 | 100.0% | |
-| `expressions/comparison` | 72 | 72 | 100.0% | |
-| `expressions/conditional` | 13 | 13 | 100.0% | |
-| `expressions/existentialSubqueries` | 9 | 9 | 100.0% | |
-| `expressions/graph` | 55 | 55 | 100.0% | |
-| `expressions/list` | 181 | 181 | 100.0% | |
-| `expressions/literals` | 131 | 131 | 100.0% | |
-| `expressions/map` | 44 | 44 | 100.0% | |
-| `expressions/mathematical` | 6 | 6 | 100.0% | |
-| `expressions/null` | 44 | 44 | 100.0% | |
-| `expressions/path` | 7 | 7 | 100.0% | |
-| `expressions/precedence` | 121 | 121 | 100.0% | |
-| `expressions/string` | 32 | 32 | 100.0% | |
-| `expressions/typeConversion` | 47 | 47 | 100.0% | |
-| `expressions/quantifier` | 529 | 604 | 87.6% | 63 `rand()`, 12 error-phase |
-| `expressions/pattern` | 41 | 49 | 83.7% | 8 pattern-comprehension path variables |
-| `expressions/temporal` | 25 | 986 | 2.5% | 91 wire-tag mismatches; 867 map constructors / `.truncate` / `duration.*` / compact ISO |
-| `useCases/countingSubgraphMatches` | 11 | 11 | 100.0% | |
+| Feature Group | Pass | Total | Rate |
+|---|---:|---:|---:|
+| `clauses/call` | 52 | 52 | 100.0% |
+| `clauses/match` | 380 | 380 | 100.0% |
+| `clauses/match-where` | 34 | 34 | 100.0% |
+| `clauses/return` | 59 | 59 | 100.0% |
+| `clauses/return-orderby` | 35 | 35 | 100.0% |
+| `clauses/return-skip-limit` | 30 | 30 | 100.0% |
+| `clauses/union` | 12 | 12 | 100.0% |
+| `clauses/unwind` | 12 | 12 | 100.0% |
+| `clauses/with` | 28 | 28 | 100.0% |
+| `clauses/with-orderBy` | 292 | 292 | 100.0% |
+| `clauses/with-skip-limit` | 9 | 9 | 100.0% |
+| `clauses/with-where` | 19 | 19 | 100.0% |
+| `expressions/aggregation` | 35 | 35 | 100.0% |
+| `expressions/boolean` | 150 | 150 | 100.0% |
+| `expressions/comparison` | 72 | 72 | 100.0% |
+| `expressions/conditional` | 13 | 13 | 100.0% |
+| `expressions/existentialSubqueries` | 9 | 9 | 100.0% |
+| `expressions/graph` | 55 | 55 | 100.0% |
+| `expressions/list` | 181 | 181 | 100.0% |
+| `expressions/literals` | 131 | 131 | 100.0% |
+| `expressions/map` | 44 | 44 | 100.0% |
+| `expressions/mathematical` | 6 | 6 | 100.0% |
+| `expressions/null` | 44 | 44 | 100.0% |
+| `expressions/path` | 7 | 7 | 100.0% |
+| `expressions/pattern` | 49 | 49 | 100.0% |
+| `expressions/precedence` | 121 | 121 | 100.0% |
+| `expressions/quantifier` | 541 | 541 | 100.0% |
+| `expressions/string` | 32 | 32 | 100.0% |
+| `expressions/temporal` | 986 | 986 | 100.0% |
+| `expressions/typeConversion` | 47 | 47 | 100.0% |
+| `useCases/countingSubgraphMatches` | 11 | 11 | 100.0% |
+| `useCases/triadicSelection` | 19 | 19 | 100.0% |
 
 </details>
 
-Remaining non-passing scenarios (1,117 / 3,560):
-- ~860 temporal constructor/ISO gaps (`datetime({...})`: 317, `localdatetime({...})`: 248, `time({...})`: 84, `.truncate`/`duration.between`/`duration.in*`: ~100, compact ISO-8601 without seconds/colons: ~60)
-- 108 temporal wire-tag mismatches (Lean emits `{"$date": "..."}`, TCK compares plain strings)
-- 64 `rand()` (nondeterministic, not modeled)
-- ~85 other (`CALL` argument checks, 8 pattern-comprehension path vars in `src/cypherast.rs`, 14 error-phase mismatches, 2 setup errors, 1 `AmbiguousAggregationExpression`)
+Skipped scenarios (382 of 3,897 total):
+- 318 updating queries (`CREATE`/`MERGE`/`SET`/`DELETE`/`REMOVE`) — outside the read-only specification
+- 64 `rand()` queries — nondeterministic, not modeled in a pure deterministic semantics (compile-time error checks on `rand()`, such as `RETURN count(rand())`, are still executed and pass)
 
 ## Building
 

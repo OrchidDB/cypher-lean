@@ -54,7 +54,9 @@ def dateProp (d : CypherDate) : String → Value
   | "day" => .int d.day
   | "ordinalDay" => .int (Temporal.ordinalDay d)
   | "dayOfQuarter" => .int (Temporal.dayOfQuarter d)
-  | "dayOfWeek" => .int (Temporal.dayOfWeek d)
+  | "dayOfWeek" | "weekDay" => .int (Temporal.dayOfWeek d)
+  | "week" => .int (Temporal.week d)
+  | "weekYear" => .int (Temporal.weekYear d)
   | "epochDays" => .int (Temporal.dateToEpochDays d)
   | _ => .null
 
@@ -80,6 +82,10 @@ def durationProp (d : CypherDuration) : String → Value
   | "microseconds" => .int (d.seconds * 1000000 + Int.tdiv d.nanoseconds 1000)
   | "nanoseconds" => .int (d.seconds * 1000000000 + d.nanoseconds)
   | "monthsOfYear" => .int (Int.tmod d.months 12)
+  | "quartersOfYear" => .int (Int.tmod (Int.tdiv d.months 3) 4)
+  | "monthsOfQuarter" => .int (Int.tmod d.months 3)
+  | "daysOfWeek" => .int (Int.tmod d.days 7)
+  | "hoursOfDay" => .int (Int.tmod (Int.tdiv d.seconds 3600) 24)
   | "minutesOfHour" => .int (Int.tmod (Int.tdiv d.seconds 60) 60)
   | "secondsOfMinute" => .int (Int.tmod d.seconds 60)
   | "millisecondsOfSecond" => .int (Int.tdiv d.nanoseconds 1000000)
@@ -96,7 +102,7 @@ def propOf (G : Graph) : Value → String → Result Value
   | .date d, k => .ok (dateProp d k)
   | .localTime t, k => .ok (localTimeProp t k)
   | .time t, k => .ok (match k with
-      | "offset" => .string (Temporal.formatOffset t.offsetSeconds)
+      | "offset" | "timezone" => .string (Temporal.formatOffset t.offsetSeconds)
       | "offsetMinutes" => .int (Int.tdiv t.offsetSeconds 60)
       | "offsetSeconds" => .int t.offsetSeconds
       | _ => localTimeProp t.localTime k)

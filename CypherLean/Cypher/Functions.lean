@@ -113,6 +113,436 @@ def mathFn (name : String) (f : Float → Float) : List Value → Result Value
 
 def pi : Float := 3.141592653589793
 
+private def mapOptInt (es : List (String × Value)) (k : String) : Result (Option Int) :=
+  match es.find? (·.1 == k) with
+  | none | some (_, .null) => .ok none
+  | some (_, .int i) => .ok (some i)
+  | some (_, v) => .error s!"expected integer for {k}, got {v.typeName}"
+
+private def mapOptStr (es : List (String × Value)) (k : String) : Result (Option String) :=
+  match es.find? (·.1 == k) with
+  | none | some (_, .null) => .ok none
+  | some (_, .string s) => .ok (some s)
+  | some (_, v) => .error s!"expected string for {k}, got {v.typeName}"
+
+private def mapOptNumFloat (es : List (String × Value)) (k : String) : Result (Option Float) :=
+  match es.find? (·.1 == k) with
+  | none | some (_, .null) => .ok none
+  | some (_, .int i) => .ok (some (Float.ofInt i))
+  | some (_, .float f) => .ok (some f)
+  | some (_, v) => .error s!"expected number for {k}, got {v.typeName}"
+
+private def extractDateBase (es : List (String × Value)) : Result (Option CypherDate) :=
+  match es.find? (·.1 == "date") with
+  | some (_, .date d) => .ok (some d)
+  | some (_, .localDateTime dt) => .ok (some dt.date)
+  | some (_, .dateTime dt) => .ok (some dt.date)
+  | some (_, .null) | none =>
+    match es.find? (·.1 == "datetime") with
+    | some (_, .localDateTime dt) => .ok (some dt.date)
+    | some (_, .dateTime dt) => .ok (some dt.date)
+    | some (_, .date d) => .ok (some d)
+    | some (_, .null) | none => .ok none
+    | some (_, v) => .error s!"cannot extract date from {v.typeName}"
+  | some (_, v) => .error s!"cannot extract date from {v.typeName}"
+
+private def extractLocalTimeBase (es : List (String × Value)) : Result (Option CypherLocalTime) :=
+  match es.find? (·.1 == "time") with
+  | some (_, .localTime t) => .ok (some t)
+  | some (_, .time t) => .ok (some t.localTime)
+  | some (_, .localDateTime dt) => .ok (some dt.time)
+  | some (_, .dateTime dt) => .ok (some dt.time)
+  | some (_, .null) | none =>
+    match es.find? (·.1 == "datetime") with
+    | some (_, .localDateTime dt) => .ok (some dt.time)
+    | some (_, .dateTime dt) => .ok (some dt.time)
+    | some (_, .null) | none => .ok none
+    | some (_, v) => .error s!"cannot extract time from {v.typeName}"
+  | some (_, v) => .error s!"cannot extract time from {v.typeName}"
+
+private def extractZoneBase (es : List (String × Value)) : Option (Int × Option String) :=
+  match es.find? (·.1 == "time") with
+  | some (_, .time t) => some (t.offsetSeconds, none)
+  | some (_, .dateTime dt) => some (dt.offsetSeconds, dt.zone)
+  | _ =>
+    match es.find? (·.1 == "datetime") with
+    | some (_, .dateTime dt) => some (dt.offsetSeconds, dt.zone)
+    | _ => none
+
+private def buildDateFromMap (es : List (String × Value)) : Result CypherDate := do
+  let base ← extractDateBase es
+  let yOpt ← mapOptInt es "year"
+  let moOpt ← mapOptInt es "month"
+  let dOpt ← mapOptInt es "day"
+  let wOpt ← mapOptInt es "week"
+  let dowOpt ← mapOptInt es "dayOfWeek"
+  let qOpt ← mapOptInt es "quarter"
+  let doqOpt ← mapOptInt es "dayOfQuarter"
+  let ordOpt ← mapOptInt es "ordinalDay"
+  let toPosNat (name : String) : Option Int → Result (Option Nat)
+    | none => .ok none
+    | some i => if i < 1 then .error s!"{name} must be positive" else .ok (some i.toNat)
+  let mo ← toPosNat "month" moOpt
+  let dy ← toPosNat "day" dOpt
+  let wk ← toPosNat "week" wOpt
+  let dow ← toPosNat "dayOfWeek" dowOpt
+  let q ← toPosNat "quarter" qOpt
+  let doq ← toPosNat "dayOfQuarter" doqOpt
+  let ord ← toPosNat "ordinalDay" ordOpt
+  let y := yOpt.getD (match base with | some b => b.year | none => 1970)
+  if wk.isSome || dow.isSome then
+    if mo.isSome || dy.isSome || q.isSome || doq.isSome || ord.isSome then
+      throw "conflicting date components"
+    let wy := yOpt.getD (match base with | some b => Temporal.weekYear b | none => 1970)
+    let w := wk.getD (match base with | some b => Temporal.week b | none => 1)
+    let dw := dow.getD (match base with | some b => Temporal.dayOfWeek b | none => 1)
+    match Temporal.fromIsoWeekDate wy w dw with
+    | some dt => .ok dt
+    | none => .error "invalid week date components"
+  else if q.isSome || doq.isSome then
+    if mo.isSome || dy.isSome || ord.isSome then
+      throw "conflicting date components"
+    let qv := q.getD (match base with | some b => Temporal.quarter b | none => 1)
+    let dq := doq.getD (match base with | some b => Temporal.dayOfQuarter b | none => 1)
+    match Temporal.fromQuarterDate y qv dq with
+    | some dt => .ok dt
+    | none => .error "invalid quarter date components"
+  else if let some ov := ord then
+    if mo.isSome || dy.isSome then throw "conflicting date components"
+    match Temporal.fromOrdinalDate y ov with
+    | some dt => .ok dt
+    | none => .error "invalid ordinal date components"
+  else
+    let moVal := mo.getD (match base with | some b => b.month | none => 1)
+    let dyVal := dy.getD (match base with | some b => b.day | none => 1)
+    let dt : CypherDate := ⟨y, moVal, dyVal⟩
+    if Temporal.validDate dt then .ok dt else .error "invalid date components"
+
+private def buildLocalTimeFromMap (es : List (String × Value)) : Result CypherLocalTime := do
+  let base ← extractLocalTimeBase es
+  let toNonNeg (name : String) : Option Int → Result (Option Nat)
+    | none => .ok none
+    | some i => if i < 0 then .error s!"{name} must be non-negative" else .ok (some i.toNat)
+  let hOpt ← toNonNeg "hour" (← mapOptInt es "hour")
+  let mOpt ← toNonNeg "minute" (← mapOptInt es "minute")
+  let sOpt ← toNonNeg "second" (← mapOptInt es "second")
+  let msOpt ← toNonNeg "millisecond" (← mapOptInt es "millisecond")
+  let usOpt ← toNonNeg "microsecond" (← mapOptInt es "microsecond")
+  let nsOpt ← toNonNeg "nanosecond" (← mapOptInt es "nanosecond")
+  let h := hOpt.getD (match base with | some b => b.hour | none => 0)
+  let mi := mOpt.getD (match base with | some b => b.minute | none => 0)
+  let sec := sOpt.getD (match base with | some b => b.second | none => 0)
+  let baseNs := match base with | some b => b.nanosecond | none => 0
+  let ns :=
+    if msOpt.isSome || usOpt.isSome || nsOpt.isSome then
+      let ms := msOpt.getD 0
+      let us := usOpt.getD 0
+      let n := nsOpt.getD 0
+      if ms ≥ 1000 || us ≥ 1000000 || n ≥ 1000000000 then 1000000000
+      else ms * 1000000 + us * 1000 + n
+    else baseNs
+  let t : CypherLocalTime := ⟨h, mi, sec, ns⟩
+  if Temporal.validLocalTime t then .ok t else .error "invalid localtime components"
+
+private def resolveTimezoneForTime (es : List (String × Value)) : Result Int := do
+  match ← mapOptStr es "timezone" with
+  | some tz =>
+    match Temporal.parseOffsetStr tz with
+    | some off => .ok off
+    | none => .error s!"invalid timezone offset for time: {tz}"
+  | none =>
+    match extractZoneBase es with
+    | some (off, _) => .ok off
+    | none => .ok 0
+
+private def resolveTimezoneForDateTime (es : List (String × Value)) (d : CypherDate) (t : CypherLocalTime) :
+    Result (Int × Option String) := do
+  match ← mapOptStr es "timezone" with
+  | some tz =>
+    match Temporal.parseOffsetStr tz with
+    | some off => .ok (off, none)
+    | none =>
+      match Temporal.ianaOffsetSeconds tz d t with
+      | some off => .ok (off, some tz)
+      | none => .error s!"unknown timezone: {tz}"
+  | none =>
+    match extractZoneBase es with
+    | some (off, z) =>
+      match z with
+      | some zn => .ok ((Temporal.ianaOffsetSeconds zn d t).getD off, some zn)
+      | none => .ok (off, none)
+    | none => .ok (0, none)
+
+private def buildDateTimeFromEpoch (secs : Int) (nanos : Int) (tzOpt : Option String) : Result CypherDateTime := do
+  let totalNanos := secs * 1000000000 + nanos
+  let dayNanos : Int := 86400000000000
+  let utcDate := Temporal.epochDaysToDate (Int.ediv totalNanos dayNanos)
+  let utcTime := Temporal.nanosToLocalTime (Int.emod totalNanos dayNanos)
+  match tzOpt with
+  | none => .ok ⟨utcDate, utcTime, 0, none⟩
+  | some tz =>
+    match Temporal.parseOffsetStr tz with
+    | some off =>
+      let loc := totalNanos + off * 1000000000
+      .ok ⟨Temporal.epochDaysToDate (Int.ediv loc dayNanos), Temporal.nanosToLocalTime (Int.emod loc dayNanos), off, none⟩
+    | none =>
+      match Temporal.ianaOffsetSeconds tz utcDate utcTime with
+      | some off =>
+        let loc := totalNanos + off * 1000000000
+        let d1 := Temporal.epochDaysToDate (Int.ediv loc dayNanos)
+        let t1 := Temporal.nanosToLocalTime (Int.emod loc dayNanos)
+        let off2 := (Temporal.ianaOffsetSeconds tz d1 t1).getD off
+        let loc2 := totalNanos + off2 * 1000000000
+        .ok ⟨Temporal.epochDaysToDate (Int.ediv loc2 dayNanos), Temporal.nanosToLocalTime (Int.emod loc2 dayNanos), off2, some tz⟩
+      | none => .error s!"unknown timezone: {tz}"
+
+private def buildDurationFromMap (es : List (String × Value)) : Result CypherDuration := do
+  let getF (k : String) : Result Float := do pure ((← mapOptNumFloat es k).getD 0.0)
+  let yrs ← getF "years"
+  let qtrs ← getF "quarters"
+  let mos ← getF "months"
+  let wks ← getF "weeks"
+  let dys ← getF "days"
+  let hrs ← getF "hours"
+  let mins ← getF "minutes"
+  let secs ← getF "seconds"
+  let ms ← getF "milliseconds"
+  let us ← getF "microseconds"
+  let ns ← getF "nanoseconds"
+  let totalMonthsF := yrs * 12.0 + qtrs * 3.0 + mos
+  let monthsInt := totalMonthsF.toInt64.toInt
+  let monthsFrac := totalMonthsF - Float.ofInt monthsInt
+  let totalDaysF := wks * 7.0 + dys + monthsFrac * 30.436875
+  let daysInt := totalDaysF.toInt64.toInt
+  let daysFrac := totalDaysF - Float.ofInt daysInt
+  let totalSecsF := hrs * 3600.0 + mins * 60.0 + secs + daysFrac * 86400.0
+  let secsInt := totalSecsF.toInt64.toInt
+  let secsFrac := totalSecsF - Float.ofInt secsInt
+  let extraNanos := (secsFrac * 1e9 + ms * 1e6 + us * 1e3 + ns).round.toInt64.toInt
+  .ok (Temporal.normDuration monthsInt daysInt secsInt extraNanos)
+
+private def fixedClockDate : CypherDate := ⟨2026, 1, 1⟩
+private def fixedClockTime : CypherLocalTime := ⟨0, 0, 0, 0⟩
+
+private def applyDateAdjust (d : CypherDate) (adj : List (String × Value)) : Result CypherDate := do
+  if adj.isEmpty then .ok d
+  else buildDateFromMap (("date", .date d) :: adj)
+
+private def applyLocalTimeAdjust (t : CypherLocalTime) (adj : List (String × Value)) : Result CypherLocalTime := do
+  if adj.isEmpty then .ok t
+  else
+    let toNonNeg (name : String) : Option Int → Result (Option Nat)
+      | none => .ok none
+      | some i => if i < 0 then .error s!"{name} must be non-negative" else .ok (some i.toNat)
+    let hOpt ← toNonNeg "hour" (← mapOptInt adj "hour")
+    let mOpt ← toNonNeg "minute" (← mapOptInt adj "minute")
+    let sOpt ← toNonNeg "second" (← mapOptInt adj "second")
+    let msOpt ← toNonNeg "millisecond" (← mapOptInt adj "millisecond")
+    let usOpt ← toNonNeg "microsecond" (← mapOptInt adj "microsecond")
+    let nsOpt ← toNonNeg "nanosecond" (← mapOptInt adj "nanosecond")
+    let h := hOpt.getD t.hour
+    let mi := mOpt.getD t.minute
+    let sec := sOpt.getD t.second
+    let addNs := msOpt.getD 0 * 1000000 + usOpt.getD 0 * 1000 + nsOpt.getD 0
+    let ns := t.nanosecond + addNs
+    let t' : CypherLocalTime := ⟨h, mi, sec, ns⟩
+    if Temporal.validLocalTime t' then .ok t' else .error "invalid localtime adjustment"
+
+private def truncateDateFn (unit : String) (v : Value) (adj : List (String × Value)) : Result Value := do
+  let d ← match v with
+    | .date d => .ok d
+    | .localDateTime dt => .ok dt.date
+    | .dateTime dt => .ok dt.date
+    | _ => .error s!"date.truncate: unsupported input {v.typeName}"
+  match Temporal.truncateDate unit d with
+  | some d' => .ok (.date (← applyDateAdjust d' adj))
+  | none => .error s!"date.truncate: invalid unit {unit}"
+
+private def truncateLocalTimeFn (unit : String) (v : Value) (adj : List (String × Value)) : Result Value := do
+  let t ← match v with
+    | .localTime t => .ok t
+    | .time t => .ok t.localTime
+    | .localDateTime dt => .ok dt.time
+    | .dateTime dt => .ok dt.time
+    | _ => .error s!"localtime.truncate: unsupported input {v.typeName}"
+  match Temporal.truncateLocalTime unit t with
+  | some t' => .ok (.localTime (← applyLocalTimeAdjust t' adj))
+  | none => .error s!"localtime.truncate: invalid unit {unit}"
+
+private def truncateTimeFn (unit : String) (v : Value) (adj : List (String × Value)) : Result Value := do
+  let (t, off) ← match v with
+    | .time t => .ok (t.localTime, t.offsetSeconds)
+    | .localTime t => .ok (t, 0)
+    | .localDateTime dt => .ok (dt.time, 0)
+    | .dateTime dt => .ok (dt.time, dt.offsetSeconds)
+    | _ => .error s!"time.truncate: unsupported input {v.typeName}"
+  match Temporal.truncateLocalTime unit t with
+  | some t' =>
+    let t'' ← applyLocalTimeAdjust t' adj
+    let off' ← match ← mapOptStr adj "timezone" with
+      | some tz => match Temporal.parseOffsetStr tz with
+        | some o => .ok o
+        | none => .error s!"invalid timezone: {tz}"
+      | none => .ok off
+    .ok (.time ⟨t'', off'⟩)
+  | none => .error s!"time.truncate: invalid unit {unit}"
+
+private def truncateLocalDateTimeFn (unit : String) (v : Value) (adj : List (String × Value)) : Result Value := do
+  let (d, t) ← match v with
+    | .localDateTime dt => .ok (dt.date, dt.time)
+    | .dateTime dt => .ok (dt.date, dt.time)
+    | .date d => .ok (d, ⟨0, 0, 0, 0⟩)
+    | _ => .error s!"localdatetime.truncate: unsupported input {v.typeName}"
+  if Temporal.isTimeUnit unit then
+    match Temporal.truncateLocalTime unit t with
+    | some t' =>
+      let d' ← applyDateAdjust d adj
+      let t'' ← applyLocalTimeAdjust t' adj
+      .ok (.localDateTime ⟨d', t''⟩)
+    | none => .error s!"localdatetime.truncate: invalid unit {unit}"
+  else
+    match Temporal.truncateDate unit d with
+    | some d' =>
+      let d'' ← applyDateAdjust d' adj
+      let t'' ← applyLocalTimeAdjust ⟨0, 0, 0, 0⟩ adj
+      .ok (.localDateTime ⟨d'', t''⟩)
+    | none => .error s!"localdatetime.truncate: invalid unit {unit}"
+
+private def truncateDateTimeFn (unit : String) (v : Value) (adj : List (String × Value)) : Result Value := do
+  let (d, t, off, zone) ← match v with
+    | .dateTime dt => .ok (dt.date, dt.time, dt.offsetSeconds, dt.zone)
+    | .localDateTime dt => .ok (dt.date, dt.time, 0, none)
+    | .date d => .ok (d, ⟨0, 0, 0, 0⟩, 0, none)
+    | _ => .error s!"datetime.truncate: unsupported input {v.typeName}"
+  let (d0, t0) ←
+    if Temporal.isTimeUnit unit then
+      match Temporal.truncateLocalTime unit t with
+      | some t' => .ok (d, t')
+      | none => .error s!"datetime.truncate: invalid unit {unit}"
+    else
+      match Temporal.truncateDate unit d with
+      | some d' => .ok (d', ⟨0, 0, 0, 0⟩)
+      | none => .error s!"datetime.truncate: invalid unit {unit}"
+  let d1 ← applyDateAdjust d0 adj
+  let t1 ← applyLocalTimeAdjust t0 adj
+  let (off1, z1) ← match ← mapOptStr adj "timezone" with
+    | some _ => resolveTimezoneForDateTime adj d1 t1
+    | none =>
+      match zone with
+      | some zn => .ok ((Temporal.ianaOffsetSeconds zn d1 t1).getD off, some zn)
+      | none => .ok (off, none)
+  .ok (.dateTime ⟨d1, t1, off1, z1⟩)
+
+private def inSecsDT (da db : CypherDateTime) : CypherDuration :=
+  Temporal.normDuration 0 0 0 (Temporal.dateTimeToEpochNanos db - Temporal.dateTimeToEpochNanos da)
+
+private def promoteWithZone (d : CypherDate) (t : CypherLocalTime) (off : Int) (zone : Option String) : CypherDateTime :=
+  let off' := match zone with
+    | some z => (Temporal.ianaOffsetSeconds z d t).getD off
+    | none => off
+  ⟨d, t, off', zone⟩
+
+private def durationBetweenVal (a b : Value) : Result CypherDuration :=
+  match a, b with
+  | .date da, .date db => .ok (Temporal.durationBetweenDates da db)
+  | .localTime ta, .localTime tb => .ok (Temporal.durationBetweenLocalTimes ta tb)
+  | .time ta, .time tb => .ok (Temporal.durationBetweenTimes ta tb)
+  | .localDateTime da, .localDateTime db => .ok (Temporal.durationBetweenLocalDateTimes da db)
+  | .dateTime da, .dateTime db => .ok (Temporal.durationBetweenDateTimes da db)
+  | .date da, .localDateTime db => .ok (Temporal.durationBetweenLocalDateTimes ⟨da, ⟨0, 0, 0, 0⟩⟩ db)
+  | .localDateTime da, .date db => .ok (Temporal.durationBetweenLocalDateTimes da ⟨db, ⟨0, 0, 0, 0⟩⟩)
+  | .date da, .dateTime db => .ok (Temporal.durationBetweenDateTimes (promoteWithZone da ⟨0, 0, 0, 0⟩ db.offsetSeconds db.zone) db)
+  | .dateTime da, .date db => .ok (Temporal.durationBetweenDateTimes da (promoteWithZone db ⟨0, 0, 0, 0⟩ da.offsetSeconds da.zone))
+  | .localDateTime da, .dateTime db => .ok (Temporal.durationBetweenDateTimes (promoteWithZone da.date da.time db.offsetSeconds db.zone) db)
+  | .dateTime da, .localDateTime db => .ok (Temporal.durationBetweenDateTimes da (promoteWithZone db.date db.time da.offsetSeconds da.zone))
+  | .localTime ta, .time tb => .ok (Temporal.durationBetweenLocalTimes ta tb.localTime)
+  | .time ta, .localTime tb => .ok (Temporal.durationBetweenLocalTimes ta.localTime tb)
+  -- Mixed Date / Time-only pairs: time-only inherits the other's date
+  | .date _, .localTime tb => .ok (Temporal.durationBetweenLocalTimes ⟨0, 0, 0, 0⟩ tb)
+  | .localTime ta, .date _ => .ok (Temporal.durationBetweenLocalTimes ta ⟨0, 0, 0, 0⟩)
+  | .date _, .time tb => .ok (Temporal.durationBetweenLocalTimes ⟨0, 0, 0, 0⟩ tb.localTime)
+  | .time ta, .date _ => .ok (Temporal.durationBetweenLocalTimes ta.localTime ⟨0, 0, 0, 0⟩)
+  | .localTime ta, .localDateTime db => .ok (Temporal.durationBetweenLocalTimes ta db.time)
+  | .localDateTime da, .localTime tb => .ok (Temporal.durationBetweenLocalTimes da.time tb)
+  | .localTime ta, .dateTime db => .ok (inSecsDT (promoteWithZone db.date ta db.offsetSeconds db.zone) db)
+  | .dateTime da, .localTime tb => .ok (inSecsDT da (promoteWithZone da.date tb da.offsetSeconds da.zone))
+  | .time ta, .localDateTime db => .ok (Temporal.durationBetweenLocalTimes ta.localTime db.time)
+  | .localDateTime da, .time tb => .ok (Temporal.durationBetweenLocalTimes da.time tb.localTime)
+  | .time ta, .dateTime db => .ok (Temporal.durationBetweenTimes ta ⟨db.time, db.offsetSeconds⟩)
+  | .dateTime da, .time tb => .ok (Temporal.durationBetweenTimes ⟨da.time, da.offsetSeconds⟩ tb)
+  | _, _ => .error s!"duration.between: incompatible types {a.typeName} and {b.typeName}"
+
+private def durationInMonthsVal (a b : Value) : Result CypherDuration := do
+  let dur ← durationBetweenVal a b
+  .ok ⟨dur.months, 0, 0, 0⟩
+
+private def inDaysLDT (da db : CypherLocalDateTime) : CypherDuration :=
+  let d := Temporal.dateToEpochDays db.date - Temporal.dateToEpochDays da.date
+  let aN := Temporal.localTimeToNanos da.time
+  let bN := Temporal.localTimeToNanos db.time
+  let adj := if d > 0 && bN < aN then d - 1 else if d < 0 && bN > aN then d + 1 else d
+  ⟨0, adj, 0, 0⟩
+
+private def inDaysDT (da db : CypherDateTime) : CypherDuration :=
+  let dayNanos : Int := 86400000000000
+  let diff := Temporal.dateTimeToEpochNanos db - Temporal.dateTimeToEpochNanos da
+  ⟨0, Int.tdiv diff dayNanos, 0, 0⟩
+
+private def durationInDaysVal (a b : Value) : Result CypherDuration :=
+  match a, b with
+  | .date da, .date db => .ok ⟨0, Temporal.dateToEpochDays db - Temporal.dateToEpochDays da, 0, 0⟩
+  | .localDateTime da, .localDateTime db => .ok (inDaysLDT da db)
+  | .dateTime da, .dateTime db => .ok (inDaysDT da db)
+  | .date da, .localDateTime db => .ok (inDaysLDT ⟨da, ⟨0, 0, 0, 0⟩⟩ db)
+  | .localDateTime da, .date db => .ok (inDaysLDT da ⟨db, ⟨0, 0, 0, 0⟩⟩)
+  | .date da, .dateTime db => .ok (inDaysDT (promoteWithZone da ⟨0, 0, 0, 0⟩ db.offsetSeconds db.zone) db)
+  | .dateTime da, .date db => .ok (inDaysDT da (promoteWithZone db ⟨0, 0, 0, 0⟩ da.offsetSeconds da.zone))
+  | .localDateTime da, .dateTime db => .ok (inDaysDT (promoteWithZone da.date da.time db.offsetSeconds db.zone) db)
+  | .dateTime da, .localDateTime db => .ok (inDaysDT da (promoteWithZone db.date db.time da.offsetSeconds da.zone))
+  | .date _, .localTime _ | .localTime _, .date _ | .date _, .time _ | .time _, .date _
+  | .localTime _, .localDateTime _ | .localDateTime _, .localTime _
+  | .localTime _, .dateTime _ | .dateTime _, .localTime _
+  | .time _, .localDateTime _ | .localDateTime _, .time _
+  | .time _, .dateTime _ | .dateTime _, .time _
+  | .localTime _, .localTime _ | .time _, .time _ | .localTime _, .time _ | .time _, .localTime _ =>
+    .ok ⟨0, 0, 0, 0⟩
+  | _, _ => .error s!"duration.inDays: incompatible types {a.typeName} and {b.typeName}"
+
+private def inSecsLDT (da db : CypherLocalDateTime) : CypherDuration :=
+  let dayNanos : Int := 86400000000000
+  let diff := (Temporal.dateToEpochDays db.date - Temporal.dateToEpochDays da.date) * dayNanos +
+              (Temporal.localTimeToNanos db.time - Temporal.localTimeToNanos da.time)
+  Temporal.normDuration 0 0 0 diff
+
+private def durationInSecondsVal (a b : Value) : Result CypherDuration :=
+  match a, b with
+  | .localTime ta, .localTime tb => .ok (Temporal.durationBetweenLocalTimes ta tb)
+  | .time ta, .time tb => .ok (Temporal.durationBetweenTimes ta tb)
+  | .date da, .date db => .ok (Temporal.normDuration 0 0 ((Temporal.dateToEpochDays db - Temporal.dateToEpochDays da) * 86400) 0)
+  | .localDateTime da, .localDateTime db => .ok (inSecsLDT da db)
+  | .dateTime da, .dateTime db => .ok (inSecsDT da db)
+  | .date da, .localDateTime db => .ok (inSecsLDT ⟨da, ⟨0, 0, 0, 0⟩⟩ db)
+  | .localDateTime da, .date db => .ok (inSecsLDT da ⟨db, ⟨0, 0, 0, 0⟩⟩)
+  | .date da, .dateTime db => .ok (inSecsDT (promoteWithZone da ⟨0, 0, 0, 0⟩ db.offsetSeconds db.zone) db)
+  | .dateTime da, .date db => .ok (inSecsDT da (promoteWithZone db ⟨0, 0, 0, 0⟩ da.offsetSeconds da.zone))
+  | .localDateTime da, .dateTime db => .ok (inSecsDT (promoteWithZone da.date da.time db.offsetSeconds db.zone) db)
+  | .dateTime da, .localDateTime db => .ok (inSecsDT da (promoteWithZone db.date db.time da.offsetSeconds da.zone))
+  | .localTime ta, .time tb => .ok (Temporal.durationBetweenLocalTimes ta tb.localTime)
+  | .time ta, .localTime tb => .ok (Temporal.durationBetweenLocalTimes ta.localTime tb)
+  | .date _, .localTime tb => .ok (Temporal.durationBetweenLocalTimes ⟨0, 0, 0, 0⟩ tb)
+  | .localTime ta, .date _ => .ok (Temporal.durationBetweenLocalTimes ta ⟨0, 0, 0, 0⟩)
+  | .date _, .time tb => .ok (Temporal.durationBetweenLocalTimes ⟨0, 0, 0, 0⟩ tb.localTime)
+  | .time ta, .date _ => .ok (Temporal.durationBetweenLocalTimes ta.localTime ⟨0, 0, 0, 0⟩)
+  | .localTime ta, .localDateTime db => .ok (Temporal.durationBetweenLocalTimes ta db.time)
+  | .localDateTime da, .localTime tb => .ok (Temporal.durationBetweenLocalTimes da.time tb)
+  | .localTime ta, .dateTime db => .ok (inSecsDT (promoteWithZone db.date ta db.offsetSeconds db.zone) db)
+  | .dateTime da, .localTime tb => .ok (inSecsDT da (promoteWithZone da.date tb da.offsetSeconds da.zone))
+  | .time ta, .localDateTime db => .ok (Temporal.durationBetweenLocalTimes ta.localTime db.time)
+  | .localDateTime da, .time tb => .ok (Temporal.durationBetweenLocalTimes da.time tb.localTime)
+  | .time ta, .dateTime db => .ok (Temporal.durationBetweenTimes ta ⟨db.time, db.offsetSeconds⟩)
+  | .dateTime da, .time tb => .ok (Temporal.durationBetweenTimes ⟨da.time, da.offsetSeconds⟩ tb)
+  | _, _ => .error s!"duration.inSeconds: incompatible types {a.typeName} and {b.typeName}"
+
 /-- A scalar function call. `name` is lower-cased by the caller. -/
 def callFn (G : Graph) (name : String) (args : List Value) : Result Value :=
   match name, args with
@@ -191,59 +621,175 @@ def callFn (G : Graph) (name : String) (args : List Value) : Result Value :=
   | "tostring", [.localDateTime dt] => .ok (.string (Temporal.formatLocalDateTime dt))
   | "tostring", [.dateTime dt] => .ok (.string (Temporal.formatDateTime dt))
   | "tostring", [.duration d] => .ok (.string (Temporal.formatDuration d))
-  -- temporal constructors
-  | "date", [.null] => .ok .null
+  -- temporal constructors & clock functions
+  | "date", [] | "date.transaction", [] | "date.statement", [] | "date.realtime", [] =>
+    .ok (.date fixedClockDate)
+  | "date", [.null] | "date.transaction", [.null] | "date.statement", [.null] | "date.realtime", [.null] =>
+    .ok .null
+  | "date.transaction", [.string _] | "date.statement", [.string _] | "date.realtime", [.string _] =>
+    .ok (.date fixedClockDate)
+  | "date", [.date d] => .ok (.date d)
+  | "date", [.localDateTime dt] => .ok (.date dt.date)
+  | "date", [.dateTime dt] => .ok (.date dt.date)
   | "date", [.string s] =>
     match Temporal.parseDateStr s with
     | some d => .ok (.date d)
     | none => .error s!"invalid date string: {s}"
-  | "date", [.map es] =>
-    let y := match lookupProp es "year" with | .int i => i | _ => 1970
-    let mo := match lookupProp es "month" with | .int i => i.toNat | _ => 1
-    let d := match lookupProp es "day" with | .int i => i.toNat | _ => 1
-    let dt : CypherDate := ⟨y, mo, d⟩
-    if Temporal.validDate dt then .ok (.date dt) else .error "invalid date components"
-  | "localtime", [.null] => .ok .null
+  | "date", [.map es] => do .ok (.date (← buildDateFromMap es))
+  | "localtime", [] | "localtime.transaction", [] | "localtime.statement", [] | "localtime.realtime", [] =>
+    .ok (.localTime fixedClockTime)
+  | "localtime", [.null] | "localtime.transaction", [.null] | "localtime.statement", [.null] | "localtime.realtime", [.null] =>
+    .ok .null
+  | "localtime.transaction", [.string _] | "localtime.statement", [.string _] | "localtime.realtime", [.string _] =>
+    .ok (.localTime fixedClockTime)
+  | "localtime", [.localTime t] => .ok (.localTime t)
+  | "localtime", [.time t] => .ok (.localTime t.localTime)
+  | "localtime", [.localDateTime dt] => .ok (.localTime dt.time)
+  | "localtime", [.dateTime dt] => .ok (.localTime dt.time)
   | "localtime", [.string s] =>
     match Temporal.parseLocalTimeStr s with
     | some t => .ok (.localTime t)
     | none => .error s!"invalid localtime string: {s}"
-  | "localtime", [.map es] =>
-    let h := match lookupProp es "hour" with | .int i => i.toNat | _ => 0
-    let mi := match lookupProp es "minute" with | .int i => i.toNat | _ => 0
-    let sec := match lookupProp es "second" with | .int i => i.toNat | _ => 0
-    let ms := match lookupProp es "millisecond" with | .int i => i.toNat | _ => 0
-    let us := match lookupProp es "microsecond" with | .int i => i.toNat | _ => 0
-    let ns := match lookupProp es "nanosecond" with | .int i => i.toNat | _ => 0
-    let t : CypherLocalTime := ⟨h, mi, sec, ms * 1000000 + us * 1000 + ns⟩
-    if Temporal.validLocalTime t then .ok (.localTime t) else .error "invalid localtime components"
-  | "time", [.null] => .ok .null
+  | "localtime", [.map es] => do .ok (.localTime (← buildLocalTimeFromMap es))
+  | "time", [] | "time.transaction", [] | "time.statement", [] | "time.realtime", [] =>
+    .ok (.time ⟨fixedClockTime, 0⟩)
+  | "time", [.null] | "time.transaction", [.null] | "time.statement", [.null] | "time.realtime", [.null] =>
+    .ok .null
+  | "time.transaction", [.string tz] | "time.statement", [.string tz] | "time.realtime", [.string tz] =>
+    match Temporal.parseOffsetStr tz with
+    | some off => .ok (.time ⟨fixedClockTime, off⟩)
+    | none => .ok (.time ⟨fixedClockTime, (Temporal.ianaOffsetSeconds tz fixedClockDate fixedClockTime).getD 0⟩)
+  | "time", [.time t] => .ok (.time t)
+  | "time", [.dateTime dt] => .ok (.time ⟨dt.time, dt.offsetSeconds⟩)
+  | "time", [.localDateTime dt] => .ok (.time ⟨dt.time, 0⟩)
+  | "time", [.localTime t] => .ok (.time ⟨t, 0⟩)
   | "time", [.string s] =>
     match Temporal.parseTimeStr s with
     | some t => .ok (.time t)
     | none => .error s!"invalid time string: {s}"
-  | "localdatetime", [.null] => .ok .null
+  | "time", [.map es] => do
+    let off ← resolveTimezoneForTime es
+    let es' := match extractZoneBase es, (← mapOptStr es "timezone") with
+      | some (oldOff, _), some _ =>
+        match extractLocalTimeBase es with
+        | .ok (some bt) =>
+          let shifted := Temporal.nanosToLocalTime (Temporal.localTimeToNanos bt + (off - oldOff) * 1000000000)
+          ("time", .localTime shifted) :: (es.filter fun p => p.1 != "time" && p.1 != "datetime")
+        | _ => es
+      | _, _ => es
+    let lt ← buildLocalTimeFromMap es'
+    .ok (.time ⟨lt, off⟩)
+  | "localdatetime", [] | "localdatetime.transaction", [] | "localdatetime.statement", [] | "localdatetime.realtime", [] =>
+    .ok (.localDateTime ⟨fixedClockDate, fixedClockTime⟩)
+  | "localdatetime", [.null] | "localdatetime.transaction", [.null] | "localdatetime.statement", [.null] | "localdatetime.realtime", [.null] =>
+    .ok .null
+  | "localdatetime.transaction", [.string _] | "localdatetime.statement", [.string _] | "localdatetime.realtime", [.string _] =>
+    .ok (.localDateTime ⟨fixedClockDate, fixedClockTime⟩)
+  | "localdatetime", [.localDateTime dt] => .ok (.localDateTime dt)
+  | "localdatetime", [.dateTime dt] => .ok (.localDateTime ⟨dt.date, dt.time⟩)
+  | "localdatetime", [.date d] => .ok (.localDateTime ⟨d, ⟨0, 0, 0, 0⟩⟩)
   | "localdatetime", [.string s] =>
     match Temporal.parseLocalDateTimeStr s with
     | some dt => .ok (.localDateTime dt)
     | none => .error s!"invalid localdatetime string: {s}"
-  | "datetime", [.null] => .ok .null
+  | "localdatetime", [.map es] => do
+    let d ← buildDateFromMap es
+    let t ← buildLocalTimeFromMap es
+    .ok (.localDateTime ⟨d, t⟩)
+  | "datetime", [] | "datetime.transaction", [] | "datetime.statement", [] | "datetime.realtime", [] =>
+    .ok (.dateTime ⟨fixedClockDate, fixedClockTime, 0, none⟩)
+  | "datetime", [.null] | "datetime.transaction", [.null] | "datetime.statement", [.null] | "datetime.realtime", [.null] =>
+    .ok .null
+  | "datetime.transaction", [.string tz] | "datetime.statement", [.string tz] | "datetime.realtime", [.string tz] => do
+    let (off, z) ← resolveTimezoneForDateTime [("timezone", .string tz)] fixedClockDate fixedClockTime
+    .ok (.dateTime ⟨fixedClockDate, fixedClockTime, off, z⟩)
+  | "datetime", [.dateTime dt] => .ok (.dateTime dt)
+  | "datetime", [.localDateTime dt] => .ok (.dateTime ⟨dt.date, dt.time, 0, none⟩)
+  | "datetime", [.date d] => .ok (.dateTime ⟨d, ⟨0, 0, 0, 0⟩, 0, none⟩)
   | "datetime", [.string s] =>
     match Temporal.parseDateTimeStr s with
     | some dt => .ok (.dateTime dt)
     | none => .error s!"invalid datetime string: {s}"
+  | "datetime", [.map es] => do
+    let epSec ← mapOptInt es "epochSeconds"
+    let epMs ← mapOptInt es "epochMillis"
+    if let some s := epSec then
+      let ns := (← mapOptInt es "nanosecond").getD 0
+      let tz ← mapOptStr es "timezone"
+      .ok (.dateTime (← buildDateTimeFromEpoch s ns tz))
+    else if let some ms := epMs then
+      let tz ← mapOptStr es "timezone"
+      let s := Int.ediv ms 1000
+      let ns := Int.emod ms 1000 * 1000000
+      .ok (.dateTime (← buildDateTimeFromEpoch s ns tz))
+    else
+      let tzOpt ← mapOptStr es "timezone"
+      match extractZoneBase es, tzOpt with
+      | some (oldOff, oldZone), some tz =>
+        let baseDate ← buildDateFromMap es
+        let baseTime := (← extractLocalTimeBase es).getD ⟨0, 0, 0, 0⟩
+        let effOldOff := match oldZone with
+          | some zn => (Temporal.ianaOffsetSeconds zn baseDate baseTime).getD oldOff
+          | none => oldOff
+        let baseEpochNanos := Temporal.dateTimeToEpochNanos ⟨baseDate, baseTime, effOldOff, none⟩
+        let shifted ← buildDateTimeFromEpoch 0 baseEpochNanos (some tz)
+        let esOverrides := es.filter fun p => p.1 != "date" && p.1 != "time" && p.1 != "datetime"
+        let d ← buildDateFromMap (("date", .date shifted.date) :: esOverrides)
+        let t ← buildLocalTimeFromMap (("time", .localTime shifted.time) :: esOverrides)
+        let (off, z) ← resolveTimezoneForDateTime es d t
+        .ok (.dateTime ⟨d, t, off, z⟩)
+      | _, _ =>
+        let d ← buildDateFromMap es
+        let t ← buildLocalTimeFromMap es
+        let (off, z) ← resolveTimezoneForDateTime es d t
+        .ok (.dateTime ⟨d, t, off, z⟩)
+  | "datetime.fromepoch", [.null, _] | "datetime.fromepoch", [_, .null] => .ok .null
+  | "datetime.fromepoch", [.int s, .int ns] => do
+    .ok (.dateTime (← buildDateTimeFromEpoch s ns none))
+  | "datetime.fromepoch", [.float s, .int ns] => do
+    .ok (.dateTime (← buildDateTimeFromEpoch s.toInt64.toInt ns none))
+  | "datetime.fromepochmillis", [.null] => .ok .null
+  | "datetime.fromepochmillis", [.int ms] => do
+    let s := Int.ediv ms 1000
+    let ns := Int.emod ms 1000 * 1000000
+    .ok (.dateTime (← buildDateTimeFromEpoch s ns none))
   | "duration", [.null] => .ok .null
+  | "duration", [.duration d] => .ok (.duration d)
   | "duration", [.string s] =>
     match Temporal.parseDurationStr s with
     | some d => .ok (.duration d)
     | none => .error s!"invalid duration string: {s}"
-  | "duration", [.map es] =>
-    let getInt (k : String) : Int := match lookupProp es k with | .int i => i | _ => 0
-    let months := getInt "years" * 12 + getInt "quarters" * 3 + getInt "months"
-    let days := getInt "weeks" * 7 + getInt "days"
-    let secs := getInt "hours" * 3600 + getInt "minutes" * 60 + getInt "seconds"
-    let nanos := getInt "milliseconds" * 1000000 + getInt "microseconds" * 1000 + getInt "nanoseconds"
-    .ok (.duration (Temporal.normDuration months days secs nanos))
+  | "duration", [.map es] => do .ok (.duration (← buildDurationFromMap es))
+  -- temporal truncation
+  | "date.truncate", [.null, _] | "date.truncate", [_, .null]
+  | "date.truncate", [.null, _, _] | "date.truncate", [_, .null, _] => .ok .null
+  | "date.truncate", [.string u, v] => truncateDateFn u v []
+  | "date.truncate", [.string u, v, .map adj] => truncateDateFn u v adj
+  | "localtime.truncate", [.null, _] | "localtime.truncate", [_, .null]
+  | "localtime.truncate", [.null, _, _] | "localtime.truncate", [_, .null, _] => .ok .null
+  | "localtime.truncate", [.string u, v] => truncateLocalTimeFn u v []
+  | "localtime.truncate", [.string u, v, .map adj] => truncateLocalTimeFn u v adj
+  | "time.truncate", [.null, _] | "time.truncate", [_, .null]
+  | "time.truncate", [.null, _, _] | "time.truncate", [_, .null, _] => .ok .null
+  | "time.truncate", [.string u, v] => truncateTimeFn u v []
+  | "time.truncate", [.string u, v, .map adj] => truncateTimeFn u v adj
+  | "localdatetime.truncate", [.null, _] | "localdatetime.truncate", [_, .null]
+  | "localdatetime.truncate", [.null, _, _] | "localdatetime.truncate", [_, .null, _] => .ok .null
+  | "localdatetime.truncate", [.string u, v] => truncateLocalDateTimeFn u v []
+  | "localdatetime.truncate", [.string u, v, .map adj] => truncateLocalDateTimeFn u v adj
+  | "datetime.truncate", [.null, _] | "datetime.truncate", [_, .null]
+  | "datetime.truncate", [.null, _, _] | "datetime.truncate", [_, .null, _] => .ok .null
+  | "datetime.truncate", [.string u, v] => truncateDateTimeFn u v []
+  | "datetime.truncate", [.string u, v, .map adj] => truncateDateTimeFn u v adj
+  -- duration.between / inMonths / inDays / inSeconds
+  | "duration.between", [.null, _] | "duration.between", [_, .null] => .ok .null
+  | "duration.between", [a, b] => do .ok (.duration (← durationBetweenVal a b))
+  | "duration.inmonths", [.null, _] | "duration.inmonths", [_, .null] => .ok .null
+  | "duration.inmonths", [a, b] => do .ok (.duration (← durationInMonthsVal a b))
+  | "duration.indays", [.null, _] | "duration.indays", [_, .null] => .ok .null
+  | "duration.indays", [a, b] => do .ok (.duration (← durationInDaysVal a b))
+  | "duration.inseconds", [.null, _] | "duration.inseconds", [_, .null] => .ok .null
+  | "duration.inseconds", [a, b] => do .ok (.duration (← durationInSecondsVal a b))
   -- math
   | "abs", [.null] => .ok .null
   | "abs", [.int i] => checkInt i.natAbs
