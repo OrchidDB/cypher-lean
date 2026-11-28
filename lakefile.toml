@@ -1,0 +1,10 @@
+name = "cypher-lean"
+version = "0.1.0"
+defaultTargets = ["cypher-lower"]
+
+[[lean_lib]]
+name = "CypherLean"
+
+[[lean_exe]]
+name = "cypher-lower"
+root = "Main"

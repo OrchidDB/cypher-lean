@@ -1,0 +1,133 @@
+{
+  "nodes": [
+    {
+      "label": "Person",
+      "table": "people",
+      "key": [
+        "tenant",
+        "id"
+      ],
+      "properties": [
+        [
+          "name",
+          "display_name"
+        ],
+        [
+          "id",
+          "id"
+        ],
+        [
+          "tenant",
+          "tenant"
+        ]
+      ]
+    },
+    {
+      "label": "Employee",
+      "table": "employees",
+      "key": [
+        "tenant",
+        "id"
+      ],
+      "properties": [
+        [
+          "name",
+          "display_name"
+        ],
+        [
+          "id",
+          "id"
+        ],
+        [
+          "tenant",
+          "tenant"
+        ]
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "relationship": "KNOWS",
+      "table": "links",
+      "sourceLabel": "Person",
+      "targetLabel": "Employee",
+      "sourceKey": [
+        "tenant",
+        "person_id"
+      ],
+      "targetKey": [
+        "tenant",
+        "employee_id"
+      ],
+      "id": [
+        "tenant",
+        "person_id",
+        "employee_id"
+      ],
+      "properties": []
+    }
+  ],
+  "tables": [
+    {
+      "name": "people",
+      "columns": [
+        {
+          "name": "tenant",
+          "type": "int64",
+          "nullable": false
+        },
+        {
+          "name": "id",
+          "type": "int64",
+          "nullable": false
+        },
+        {
+          "name": "display_name",
+          "type": "text",
+          "nullable": false
+        }
+      ]
+    },
+    {
+      "name": "employees",
+      "columns": [
+        {
+          "name": "tenant",
+          "type": "int64",
+          "nullable": false
+        },
+        {
+          "name": "id",
+          "type": "int64",
+          "nullable": false
+        },
+        {
+          "name": "display_name",
+          "type": "text",
+          "nullable": false
+        }
+      ]
+    },
+    {
+      "name": "links",
+      "columns": [
+        {
+          "name": "tenant",
+          "type": "int64",
+          "nullable": false
+        },
+        {
+          "name": "person_id",
+          "type": "int64",
+          "nullable": false
+        },
+        {
+          "name": "employee_id",
+          "type": "int64",
+          "nullable": true
+        }
+      ]
+    }
+  ],
+  "computed": []
+}

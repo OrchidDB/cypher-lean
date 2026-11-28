@@ -1,0 +1,30 @@
+# Lean / Lake
+.lake/
+*.olean
+*.ilean
+*.trace
+
+# Rust / Cargo
+target/
+**/*.rs.bk
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# macOS / Editors / Local tooling
+.DS_Store
+.AppleDouble
+.LSOverride
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+.claude/
+
+# Local scratch / archived prototypes
+archive/
