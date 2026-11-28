@@ -158,11 +158,11 @@ fn render_expr(v: &Json, lvl: usize, mapping: &Json) -> Result<Expr, String> {
             "ge" => BinaryOperator::GtEq,
             other => return Err(format!("unknown cmp op: {other}")),
         };
-        return Ok(Expr::BinaryOp {
+        return Ok(Expr::Nested(Box::new(Expr::BinaryOp {
             left: Box::new(render_expr(&c["a"], lvl, mapping)?),
             op,
             right: Box::new(render_expr(&c["b"], lvl, mapping)?),
-        });
+        })));
     }
     if let Some(a) = obj.get("arith") {
         let op = match a["op"].as_str().ok_or("arith.op")? {
@@ -195,16 +195,20 @@ fn render_expr(v: &Json, lvl: usize, mapping: &Json) -> Result<Expr, String> {
         })));
     }
     if let Some(n) = obj.get("not") {
-        return Ok(Expr::UnaryOp {
+        return Ok(Expr::Nested(Box::new(Expr::UnaryOp {
             op: UnaryOperator::Not,
             expr: Box::new(Expr::Nested(Box::new(render_expr(n, lvl, mapping)?))),
-        });
+        })));
     }
     if let Some(e) = obj.get("isNull") {
-        return Ok(Expr::IsNull(Box::new(render_expr(e, lvl, mapping)?)));
+        return Ok(Expr::Nested(Box::new(Expr::IsNull(Box::new(render_expr(
+            e, lvl, mapping,
+        )?)))));
     }
     if let Some(e) = obj.get("isNotNull") {
-        return Ok(Expr::IsNotNull(Box::new(render_expr(e, lvl, mapping)?)));
+        return Ok(Expr::Nested(Box::new(Expr::IsNotNull(Box::new(render_expr(
+            e, lvl, mapping,
+        )?)))));
     }
     if let Some(c) = obj.get("case") {
         let arms = c["arms"].as_array().ok_or("case.arms")?;
@@ -230,10 +234,23 @@ fn render_expr(v: &Json, lvl: usize, mapping: &Json) -> Result<Expr, String> {
             .iter()
             .map(|e| render_expr(e, lvl, mapping))
             .collect::<Result<Vec<_>, _>>()?;
-        return Ok(Expr::Array(ast::Array {
+        let arr = Expr::Array(ast::Array {
             elem,
             named: true,
-        }));
+        });
+        if xs.is_empty() {
+            return Ok(Expr::Cast {
+                kind: ast::CastKind::DoubleColon,
+                expr: Box::new(arr),
+                data_type: ast::DataType::Array(ast::ArrayElemTypeDef::SquareBracket(
+                    Box::new(ast::DataType::Text),
+                    None,
+                )),
+                array: false,
+                format: None,
+            });
+        }
+        return Ok(arr);
     }
     if let Some(e) = obj.get("size") {
         return Ok(fn_call("CARDINALITY", vec![render_expr(e, lvl, mapping)?], false, None));
@@ -377,9 +394,24 @@ fn render_expr(v: &Json, lvl: usize, mapping: &Json) -> Result<Expr, String> {
                 fn_call("POWER", vec![cast_f64(a.clone()), cast_f64(b.clone())], false, None)
             }
             ("cypher_convert.tostring", [a]) => cast_text(a.clone()),
-            ("cypher_convert.tointeger", [a]) => cast_bigint(a.clone()),
-            ("cypher_convert.tofloat", [a]) => cast_f64(a.clone()),
-            ("cypher_convert.toboolean", [a]) => cast_bool(a.clone()),
+            ("cypher_convert.tointeger", [a]) => pg_expr(&format!(
+                "(SELECT CASE WHEN v IS NULL THEN NULL \
+                 WHEN pg_typeof(v)::TEXT IN ('double precision', 'real', 'numeric') THEN TRUNC(v::TEXT::NUMERIC)::BIGINT \
+                 WHEN BTRIM(v::TEXT) ~ '^[+-]?[0-9]+$' THEN \
+                   CASE WHEN BTRIM(v::TEXT)::NUMERIC BETWEEN -9223372036854775808 AND 9223372036854775807 \
+                   THEN BTRIM(v::TEXT)::BIGINT ELSE NULL END \
+                 ELSE NULL END FROM (SELECT ({a}) AS v OFFSET 0) AS _conv)"
+            ))?,
+            ("cypher_convert.tofloat", [a]) => pg_expr(&format!(
+                "(SELECT CASE WHEN v IS NULL THEN NULL \
+                 WHEN BTRIM(v::TEXT) ~ '^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$' THEN BTRIM(v::TEXT)::DOUBLE PRECISION \
+                 ELSE NULL END FROM (SELECT ({a}) AS v OFFSET 0) AS _conv)"
+            ))?,
+            ("cypher_convert.toboolean", [a]) => pg_expr(&format!(
+                "(SELECT CASE WHEN v IS NULL THEN NULL \
+                 WHEN LOWER(BTRIM(v::TEXT)) IN ('true', 'false') THEN LOWER(BTRIM(v::TEXT))::BOOLEAN \
+                 ELSE NULL END FROM (SELECT ({a}) AS v OFFSET 0) AS _conv)"
+            ))?,
             ("cypher_range", [a, b]) => pg_expr(&format!(
                 "ARRAY(SELECT v FROM generate_series(({a})::bigint, ({b})::bigint) AS _g(v))"
             ))?,
