@@ -152,6 +152,29 @@ fn render_expr(v: &Json, lvl: usize, mapping: &Json) -> Result<Expr, String> {
         let op_str = c["op"].as_str().ok_or("cmp.op")?;
         let lhs = render_expr(&c["a"], lvl, mapping)?;
         let rhs = render_expr(&c["b"], lvl, mapping)?;
+        if is_jsonb_expr(&c["a"]) || is_jsonb_expr(&c["b"]) {
+            let sym = match op_str {
+                "eq" => "=",
+                "ne" => "<>",
+                "lt" => "<",
+                "le" => "<=",
+                "gt" => ">",
+                "ge" => ">=",
+                other => return Err(format!("unknown cmp op: {other}")),
+            };
+            let a_sql = match &lhs {
+                Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(_) | Value::Null, .. }) => format!("({lhs})::TEXT"),
+                _ => format!("({lhs})"),
+            };
+            let b_sql = match &rhs {
+                Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(_) | Value::Null, .. }) => format!("({rhs})::TEXT"),
+                _ => format!("({rhs})"),
+            };
+            return pg_expr(&format!(
+                "(SELECT CASE WHEN _a IS NULL OR _b IS NULL THEN NULL ELSE (to_jsonb(_a) {sym} to_jsonb(_b)) END \
+                 FROM (SELECT {a_sql} AS _a, {b_sql} AS _b OFFSET 0) AS _jc)"
+            ));
+        }
         if is_array_expr(&c["a"]) || is_array_expr(&c["b"]) {
             return render_array_cmp(op_str, &lhs, &rhs);
         }
@@ -171,7 +194,42 @@ fn render_expr(v: &Json, lvl: usize, mapping: &Json) -> Result<Expr, String> {
         })));
     }
     if let Some(a) = obj.get("arith") {
-        let op = match a["op"].as_str().ok_or("arith.op")? {
+        let op_str = a["op"].as_str().ok_or("arith.op")?;
+        let lhs = render_expr(&a["a"], lvl, mapping)?;
+        let rhs = render_expr(&a["b"], lvl, mapping)?;
+        if op_str == "add" {
+            if is_text_expr(&a["a"]) || is_text_expr(&a["b"]) {
+                return pg_expr(&format!("(({lhs})::TEXT || ({rhs})::TEXT)"));
+            }
+            if is_jsonb_expr(&a["a"]) || is_jsonb_expr(&a["b"]) {
+                return pg_expr(&format!(
+                    "(SELECT CASE WHEN _a IS NULL OR _b IS NULL THEN NULL \
+                     WHEN jsonb_typeof(to_jsonb(_a)) = 'array' AND jsonb_typeof(to_jsonb(_b)) = 'array' THEN to_jsonb(_a) || to_jsonb(_b) \
+                     WHEN jsonb_typeof(to_jsonb(_a)) = 'array' THEN to_jsonb(_a) || jsonb_build_array(to_jsonb(_b)) \
+                     WHEN jsonb_typeof(to_jsonb(_b)) = 'array' THEN jsonb_build_array(to_jsonb(_a)) || to_jsonb(_b) \
+                     ELSE to_jsonb(((_a)::TEXT)::NUMERIC + ((_b)::TEXT)::NUMERIC) END \
+                     FROM (SELECT ({lhs}) AS _a, ({rhs}) AS _b OFFSET 0) AS _ja)"
+                ));
+            }
+            if is_array_expr(&a["a"]) || is_array_expr(&a["b"]) {
+                if is_array_expr(&a["a"]) && is_array_expr(&a["b"]) {
+                    return pg_expr(&format!("(({lhs}) || ({rhs}))"));
+                }
+                return pg_expr(&format!(
+                    "(SELECT CASE WHEN _a IS NULL OR _b IS NULL THEN NULL \
+                     WHEN jsonb_typeof(to_jsonb(_a)) = 'array' AND jsonb_typeof(to_jsonb(_b)) = 'array' THEN to_jsonb(_a) || to_jsonb(_b) \
+                     WHEN jsonb_typeof(to_jsonb(_a)) = 'array' THEN to_jsonb(_a) || jsonb_build_array(to_jsonb(_b)) \
+                     ELSE jsonb_build_array(to_jsonb(_a)) || to_jsonb(_b) END \
+                     FROM (SELECT ({lhs}) AS _a, ({rhs}) AS _b OFFSET 0) AS _ja)"
+                ));
+            }
+        }
+        if op_str == "mod" && (is_float_expr(&a["a"]) || is_float_expr(&a["b"])) {
+            return pg_expr(&format!(
+                "(MOD(({lhs})::NUMERIC, ({rhs})::NUMERIC))::DOUBLE PRECISION"
+            ));
+        }
+        let op = match op_str {
             "add" => BinaryOperator::Plus,
             "sub" => BinaryOperator::Minus,
             "mul" => BinaryOperator::Multiply,
@@ -181,9 +239,9 @@ fn render_expr(v: &Json, lvl: usize, mapping: &Json) -> Result<Expr, String> {
             other => return Err(format!("unknown arith op: {other}")),
         };
         return Ok(Expr::Nested(Box::new(Expr::BinaryOp {
-            left: Box::new(render_expr(&a["a"], lvl, mapping)?),
+            left: Box::new(lhs),
             op,
-            right: Box::new(render_expr(&a["b"], lvl, mapping)?),
+            right: Box::new(rhs),
         })));
     }
     if let Some(a) = obj.get("and") {
@@ -240,6 +298,10 @@ fn render_expr(v: &Json, lvl: usize, mapping: &Json) -> Result<Expr, String> {
             .iter()
             .map(|e| render_expr(e, lvl, mapping))
             .collect::<Result<Vec<_>, _>>()?;
+        if array_needs_jsonb(xs) {
+            let args_sql: Vec<String> = elem.iter().map(to_jsonb_sql).collect();
+            return pg_expr(&format!("jsonb_build_array({})", args_sql.join(", ")));
+        }
         let arr = Expr::Array(ast::Array {
             elem,
             named: true,
@@ -259,7 +321,16 @@ fn render_expr(v: &Json, lvl: usize, mapping: &Json) -> Result<Expr, String> {
         return Ok(arr);
     }
     if let Some(e) = obj.get("size") {
-        return Ok(fn_call("CARDINALITY", vec![render_expr(e, lvl, mapping)?], false, None));
+        if e.get("lit").and_then(Json::as_str) == Some("null") {
+            return pg_expr("NULL::BIGINT");
+        }
+        let inner = render_expr(e, lvl, mapping)?;
+        if is_jsonb_expr(e) {
+            return pg_expr(&format!(
+                "(SELECT CASE WHEN _v IS NULL THEN NULL ELSE jsonb_array_length(to_jsonb(_v))::BIGINT END FROM (SELECT ({inner}) AS _v OFFSET 0) AS _sz)"
+            ));
+        }
+        return Ok(fn_call("CARDINALITY", vec![inner], false, None));
     }
     if let Some(e) = obj.get("abs") {
         return Ok(fn_call("ABS", vec![render_expr(e, lvl, mapping)?], false, None));
@@ -289,9 +360,8 @@ fn render_expr(v: &Json, lvl: usize, mapping: &Json) -> Result<Expr, String> {
     }
     if let Some(f) = obj.get("fn") {
         let name = f["name"].as_str().ok_or("fn.name")?;
-        let args = f["args"]
-            .as_array()
-            .ok_or("fn.args")?
+        let raw_args = f["args"].as_array().ok_or("fn.args")?;
+        let args = raw_args
             .iter()
             .map(|e| render_expr(e, lvl, mapping))
             .collect::<Result<Vec<_>, _>>()?;
@@ -316,7 +386,19 @@ fn render_expr(v: &Json, lvl: usize, mapping: &Json) -> Result<Expr, String> {
             ("trim", [a]) => fn_call("BTRIM", vec![a.clone()], false, None),
             ("ltrim", [a]) => fn_call("LTRIM", vec![a.clone()], false, None),
             ("rtrim", [a]) => fn_call("RTRIM", vec![a.clone()], false, None),
-            ("reverse", [a]) => fn_call("REVERSE", vec![a.clone()], false, None),
+            ("reverse", [a]) => {
+                if is_array_expr(&raw_args[0]) {
+                    pg_expr(&format!(
+                        "(SELECT CASE WHEN _v IS NULL THEN NULL ELSE ARRAY(SELECT _e FROM unnest(_v) WITH ORDINALITY AS _t(_e, _o) ORDER BY _o DESC) END FROM (SELECT ({a}) AS _v OFFSET 0) AS _rv)"
+                    ))?
+                } else if is_jsonb_expr(&raw_args[0]) {
+                    pg_expr(&format!(
+                        "(SELECT CASE WHEN _v IS NULL THEN NULL ELSE COALESCE((SELECT jsonb_agg(_e ORDER BY _o DESC) FROM jsonb_array_elements(to_jsonb(_v)) WITH ORDINALITY AS _t(_e, _o)), '[]'::JSONB) END FROM (SELECT ({a}) AS _v OFFSET 0) AS _rv)"
+                    ))?
+                } else {
+                    fn_call("REVERSE", vec![a.clone()], false, None)
+                }
+            }
             ("replace", [a, b, c]) => {
                 fn_call("REPLACE", vec![a.clone(), b.clone(), c.clone()], false, None)
             }
@@ -429,6 +511,50 @@ fn render_expr(v: &Json, lvl: usize, mapping: &Json) -> Result<Expr, String> {
                 pg_expr(&format!("(to_jsonb({arg}) IN ('[]'::jsonb, '\"\"'::jsonb))"))?
             }
             ("cypher_coalesce", _) => fn_call("COALESCE", args, false, None),
+            ("cypher_xor", [a, b]) => pg_expr(&format!("(({a}) <> ({b}))"))?,
+            ("map", _) => {
+                if args.is_empty() {
+                    pg_expr("'{}'::JSONB")?
+                } else {
+                    let mut parts = Vec::with_capacity(args.len());
+                    for pair in args.chunks(2) {
+                        parts.push(format!("({})::TEXT", pair[0]));
+                        parts.push(to_jsonb_sql(&pair[1]));
+                    }
+                    pg_expr(&format!("jsonb_build_object({})", parts.join(", ")))?
+                }
+            }
+            ("property", [obj_e, key_e]) => render_property_fn(obj_e, key_e, &raw_args[0], &raw_args[1])?,
+            ("cypher_subscript", [xs_e, idx_e]) => render_subscript_fn(xs_e, idx_e, &raw_args[0])?,
+            ("cypher_slice", [xs_e, s_e, e_e]) => render_slice_fn(xs_e, s_e, e_e, &raw_args[0])?,
+            ("cypher_in", [x_e, xs_e]) => {
+                let x_sql = match x_e {
+                    Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(_) | Value::Null, .. }) => format!("({x_e})::TEXT"),
+                    _ => format!("({x_e})"),
+                };
+                let xs_sql = match xs_e {
+                    Expr::Value(ValueWithSpan { value: Value::Null, .. }) => "NULL::JSONB".to_string(),
+                    _ => format!("({xs_e})"),
+                };
+                pg_expr(&format!(
+                    "(SELECT CASE \
+                     WHEN _xs IS NULL THEN NULL \
+                     WHEN jsonb_array_length(to_jsonb(_xs)) = 0 THEN FALSE \
+                     WHEN _x IS NOT NULL AND EXISTS ( \
+                       SELECT 1 FROM jsonb_array_elements(to_jsonb(_xs)) AS _e(v) \
+                       WHERE jsonb_typeof(_e.v) <> 'null' AND _e.v = to_jsonb(_x) \
+                     ) THEN TRUE \
+                     WHEN _x IS NULL OR EXISTS ( \
+                       SELECT 1 FROM jsonb_array_elements(to_jsonb(_xs)) AS _e(v) \
+                       WHERE jsonb_typeof(_e.v) = 'null' \
+                     ) THEN NULL \
+                     ELSE FALSE END \
+                     FROM (SELECT {x_sql} AS _x, {xs_sql} AS _xs OFFSET 0) AS _in)"
+                ))?
+            }
+            (n, _) if n.starts_with("cypher_temporal.") => {
+                render_temporal_fn(n, &args, raw_args, lvl, mapping)?
+            }
             _ => {
                 // User-defined or PostgreSQL catalog function declared in mapping.functions
                 let decl = mapping
@@ -494,6 +620,15 @@ fn render_expr(v: &Json, lvl: usize, mapping: &Json) -> Result<Expr, String> {
                 );
                 fn_call("COALESCE", vec![agg, str_expr("{}")], false, None)
             }
+            "collectDistinct" => {
+                let agg = fn_call(
+                    "ARRAY_AGG",
+                    vec![arg.clone()],
+                    true,
+                    Some(Expr::IsNotNull(Box::new(arg))),
+                );
+                fn_call("COALESCE", vec![agg, str_expr("{}")], false, None)
+            }
             other => return Err(format!("unknown agg fn: {other}")),
         });
     }
@@ -518,12 +653,143 @@ fn pg_expr(sql: &str) -> Result<Expr, String> {
         .map_err(|e| e.to_string())
 }
 
+fn to_jsonb_sql(e: &Expr) -> String {
+    match e {
+        Expr::Value(ValueWithSpan {
+            value: Value::SingleQuotedString(_) | Value::Null,
+            ..
+        }) => format!("to_jsonb(({e})::TEXT)"),
+        _ => format!("to_jsonb({e})"),
+    }
+}
+
+fn is_float_expr(v: &Json) -> bool {
+    let Some(obj) = v.as_object() else {
+        return false;
+    };
+    if let Some(lit) = obj.get("lit") {
+        return lit.get("float").is_some();
+    }
+    if let Some(f) = obj.get("fn")
+        && let Some(name) = f.get("name").and_then(Json::as_str)
+    {
+        return matches!(
+            name.to_ascii_lowercase().as_str(),
+            "pow" | "power" | "sqrt" | "exp" | "log" | "log10" | "sin" | "cos" | "tan"
+                | "cot" | "asin" | "acos" | "atan" | "atan2" | "ceil" | "floor" | "round"
+                | "pi" | "e" | "rand" | "degrees" | "radians" | "haversin"
+                | "cypher_convert.tofloat"
+        );
+    }
+    if let Some(a) = obj.get("arith") {
+        return is_float_expr(&a["a"]) || is_float_expr(&a["b"]);
+    }
+    false
+}
+
+fn is_text_expr(v: &Json) -> bool {
+    let Some(obj) = v.as_object() else {
+        return false;
+    };
+    if let Some(lit) = obj.get("lit") {
+        return lit.get("string").is_some();
+    }
+    if let Some(f) = obj.get("fn")
+        && let Some(name) = f.get("name").and_then(Json::as_str)
+    {
+        return matches!(
+            name.to_ascii_lowercase().as_str(),
+            "tolower" | "toupper" | "trim" | "ltrim" | "rtrim" | "left" | "right" | "substring" | "replace" | "cypher_convert.tostring"
+        );
+    }
+    false
+}
+
+fn lit_kind(v: &Json) -> Option<&'static str> {
+    let obj = v.as_object()?;
+    if let Some(lit) = obj.get("lit") {
+        if lit.as_str() == Some("null") {
+            return None;
+        }
+        if lit.get("int").is_some() {
+            return Some("int");
+        }
+        if lit.get("float").is_some() {
+            return Some("float");
+        }
+        if lit.get("string").is_some() {
+            return Some("string");
+        }
+        if lit.get("bool").is_some() {
+            return Some("bool");
+        }
+    }
+    if obj.contains_key("array") {
+        return Some("array");
+    }
+    if let Some(f) = obj.get("fn")
+        && let Some(name) = f.get("name").and_then(Json::as_str)
+    {
+        if name.eq_ignore_ascii_case("map") {
+            return Some("map");
+        }
+        if name.to_ascii_lowercase().starts_with("cypher_temporal.") {
+            return Some("temporal");
+        }
+    }
+    None
+}
+
+fn array_needs_jsonb(xs: &[Json]) -> bool {
+    let mut kind: Option<&'static str> = None;
+    for e in xs {
+        if e.get("array").is_some() || is_jsonb_expr(e) {
+            return true;
+        }
+        if let Some(k) = lit_kind(e) {
+            match kind {
+                None => kind = Some(k),
+                Some(prev) if prev == k => {}
+                Some(_) => return true,
+            }
+        }
+    }
+    false
+}
+
+fn is_jsonb_expr(v: &Json) -> bool {
+    let Some(obj) = v.as_object() else {
+        return false;
+    };
+    if let Some(xs) = obj.get("array").and_then(Json::as_array) {
+        return array_needs_jsonb(xs);
+    }
+    if let Some(a) = obj.get("arith") {
+        return is_jsonb_expr(&a["a"]) || is_jsonb_expr(&a["b"]);
+    }
+    if let Some(f) = obj.get("fn")
+        && let Some(name) = f.get("name").and_then(Json::as_str)
+    {
+        let lo = name.to_ascii_lowercase();
+        if matches!(lo.as_str(), "map" | "property") {
+            return true;
+        }
+        if matches!(lo.as_str(), "cypher_subscript" | "cypher_slice" | "head" | "last" | "tail" | "reverse")
+            && let Some(args) = f.get("args").and_then(Json::as_array)
+            && let Some(first) = args.first()
+        {
+            return is_jsonb_expr(first);
+        }
+    }
+    false
+}
+
 fn is_array_expr(v: &Json) -> bool {
     let Some(obj) = v.as_object() else {
         return false;
     };
-    if obj.contains_key("array") {
-        return true;
+    if let Some(xs) = obj.get("array").and_then(Json::as_array) {
+        return !array_needs_jsonb(xs);
     }
     if let Some(f) = obj.get("fn")
         && let Some(name) = f.get("name").and_then(Json::as_str)
@@ -534,9 +800,499 @@ fn is_array_expr(v: &Json) -> bool {
         );
     }
     if let Some(a) = obj.get("agg") {
-        return a.get("fn").and_then(Json::as_str) == Some("collect");
+        return matches!(
+            a.get("fn").and_then(Json::as_str),
+            Some("collect") | Some("collectDistinct")
+        );
     }
     false
+}
+
+fn render_subscript_fn(xs_e: &Expr, idx_e: &Expr, raw_xs: &Json) -> Result<Expr, String> {
+    if is_array_expr(raw_xs) {
+        pg_expr(&format!(
+            "(SELECT CASE \
+             WHEN _a IS NULL OR _i IS NULL THEN NULL \
+             WHEN _i < 0 THEN _a[CARDINALITY(_a) + _i + 1] \
+             ELSE _a[_i + 1] END \
+             FROM (SELECT ({xs_e}) AS _a, ({idx_e})::BIGINT AS _i OFFSET 0) AS _sub)"
+        ))
+    } else {
+        pg_expr(&format!(
+            "(SELECT CASE \
+             WHEN _a IS NULL OR _i IS NULL THEN NULL \
+             WHEN jsonb_typeof(to_jsonb(_a)) = 'object' THEN \
+               CASE WHEN jsonb_typeof(to_jsonb(_a) -> (_i::TEXT)) = 'null' THEN NULL ELSE to_jsonb(_a) -> (_i::TEXT) END \
+             WHEN jsonb_typeof(to_jsonb(_a)) = 'array' THEN \
+               CASE WHEN jsonb_typeof(to_jsonb(_a) -> ((_i::TEXT)::INT)) = 'null' THEN NULL ELSE to_jsonb(_a) -> ((_i::TEXT)::INT) END \
+             ELSE NULL END \
+             FROM (SELECT ({xs_e}) AS _a, ({idx_e}) AS _i OFFSET 0) AS _sub)"
+        ))
+    }
+}
+
+fn render_slice_fn(xs_e: &Expr, s_e: &Expr, e_e: &Expr, raw_xs: &Json) -> Result<Expr, String> {
+    if is_array_expr(raw_xs) {
+        pg_expr(&format!(
+            "(SELECT CASE \
+             WHEN _a IS NULL OR _s IS NULL OR _e IS NULL THEN NULL \
+             ELSE _a[ \
+               GREATEST(1, CASE WHEN _s < 0 THEN CARDINALITY(_a) + _s + 1 ELSE _s + 1 END) : \
+               LEAST(CARDINALITY(_a), CASE WHEN _e < 0 THEN CARDINALITY(_a) + _e ELSE _e END) \
+             ] END \
+             FROM (SELECT ({xs_e}) AS _a, ({s_e})::BIGINT AS _s, ({e_e})::BIGINT AS _e OFFSET 0) AS _sl)"
+        ))
+    } else {
+        pg_expr(&format!(
+            "(SELECT CASE \
+             WHEN _a IS NULL OR _s IS NULL OR _e IS NULL THEN NULL \
+             ELSE COALESCE((SELECT jsonb_agg(_v ORDER BY _o) \
+               FROM jsonb_array_elements(to_jsonb(_a)) WITH ORDINALITY AS _t(_v, _o) \
+               WHERE _o >= GREATEST(1, CASE WHEN _s < 0 THEN jsonb_array_length(to_jsonb(_a)) + _s + 1 ELSE _s + 1 END) \
+                 AND _o <= LEAST(jsonb_array_length(to_jsonb(_a)), CASE WHEN _e < 0 THEN jsonb_array_length(to_jsonb(_a)) + _e ELSE _e END)), '[]'::JSONB) \
+             END \
+             FROM (SELECT ({xs_e}) AS _a, ({s_e})::BIGINT AS _s, ({e_e})::BIGINT AS _e OFFSET 0) AS _sl)"
+        ))
+    }
+}
+
+fn render_property_fn(obj_e: &Expr, key_e: &Expr, _raw_obj: &Json, raw_key: &Json) -> Result<Expr, String> {
+    let key_lit = raw_key
+        .get("lit")
+        .and_then(|l| l.get("string"))
+        .and_then(|s| s.get("value"))
+        .and_then(Json::as_str);
+    if let Some(k) = key_lit {
+        let temporal_sql = match k {
+            "year" => Some("EXTRACT(YEAR FROM _o)::BIGINT"),
+            "quarter" => Some("EXTRACT(QUARTER FROM _o)::BIGINT"),
+            "month" => Some("EXTRACT(MONTH FROM _o)::BIGINT"),
+            "week" => Some("EXTRACT(WEEK FROM _o)::BIGINT"),
+            "weekYear" => Some("EXTRACT(ISOYEAR FROM _o)::BIGINT"),
+            "day" => Some("EXTRACT(DAY FROM _o)::BIGINT"),
+            "ordinalDay" => Some("EXTRACT(DOY FROM _o)::BIGINT"),
+            "dayOfWeek" | "weekDay" => Some("EXTRACT(ISODOW FROM _o)::BIGINT"),
+            "dayOfQuarter" => Some("(_o::DATE - DATE_TRUNC('quarter', _o::DATE)::DATE + 1)::BIGINT"),
+            "hour" => Some("EXTRACT(HOUR FROM _o)::BIGINT"),
+            "minute" => Some("EXTRACT(MINUTE FROM _o)::BIGINT"),
+            "second" => Some("FLOOR(EXTRACT(SECOND FROM _o))::BIGINT"),
+            "millisecond" => Some("(FLOOR(EXTRACT(MILLISECONDS FROM _o))::BIGINT % 1000)"),
+            "microsecond" => Some("(FLOOR(EXTRACT(MICROSECONDS FROM _o))::BIGINT % 1000000)"),
+            "nanosecond" => Some("((FLOOR(EXTRACT(MICROSECONDS FROM _o))::BIGINT % 1000000) * 1000)"),
+            "epochSeconds" => Some("FLOOR(EXTRACT(EPOCH FROM _o))::BIGINT"),
+            "epochMillis" => Some("FLOOR(EXTRACT(EPOCH FROM _o) * 1000)::BIGINT"),
+            "years" => Some("EXTRACT(YEAR FROM _o)::BIGINT"),
+            "quarters" => Some("(EXTRACT(YEAR FROM _o)::BIGINT * 4 + EXTRACT(MONTH FROM _o)::BIGINT / 3)"),
+            "months" => Some("(EXTRACT(YEAR FROM _o)::BIGINT * 12 + EXTRACT(MONTH FROM _o)::BIGINT)"),
+            "weeks" => Some("(EXTRACT(DAY FROM _o)::BIGINT / 7)"),
+            "days" => Some("EXTRACT(DAY FROM _o)::BIGINT"),
+            "hours" => Some("TRUNC(EXTRACT(EPOCH FROM _o) / 3600)::BIGINT"),
+            "minutes" => Some("TRUNC(EXTRACT(EPOCH FROM _o) / 60)::BIGINT"),
+            "seconds" => Some("TRUNC(EXTRACT(EPOCH FROM _o))::BIGINT"),
+            "milliseconds" => Some("TRUNC(EXTRACT(EPOCH FROM _o) * 1000)::BIGINT"),
+            "microseconds" => Some("TRUNC(EXTRACT(EPOCH FROM _o) * 1000000)::BIGINT"),
+            "nanoseconds" => Some("TRUNC(EXTRACT(EPOCH FROM _o) * 1000000000)::BIGINT"),
+            "monthsOfYear" => Some("(EXTRACT(MONTH FROM _o)::BIGINT % 12)"),
+            "minutesOfHour" => Some("(EXTRACT(MINUTE FROM _o)::BIGINT % 60)"),
+            "secondsOfMinute" => Some("(FLOOR(EXTRACT(SECOND FROM _o))::BIGINT % 60)"),
+            "millisecondsOfSecond" => Some("(FLOOR(EXTRACT(MILLISECONDS FROM _o))::BIGINT % 1000)"),
+            "microsecondsOfSecond" => Some("(FLOOR(EXTRACT(MICROSECONDS FROM _o))::BIGINT % 1000000)"),
+            "nanosecondsOfSecond" => Some("((FLOOR(EXTRACT(MICROSECONDS FROM _o))::BIGINT % 1000000) * 1000)"),
+            _ => None,
+        };
+        if let Some(tsql) = temporal_sql {
+            return pg_expr(&format!(
+                "(SELECT CASE \
+                 WHEN _o IS NULL THEN NULL \
+                 WHEN pg_typeof(_o)::TEXT = 'jsonb' THEN \
+                   CASE WHEN jsonb_typeof(_o -> {key_e}) = 'null' THEN NULL ELSE _o -> {key_e} END \
+                 ELSE to_jsonb({tsql}) END \
+                 FROM (SELECT ({obj_e}) AS _o OFFSET 0) AS _p)"
+            ));
+        }
+    }
+    pg_expr(&format!(
+        "(SELECT CASE \
+         WHEN _o IS NULL OR _k IS NULL THEN NULL \
+         WHEN jsonb_typeof(to_jsonb(_o) -> (_k::TEXT)) = 'null' THEN NULL \
+         ELSE to_jsonb(_o) -> (_k::TEXT) END \
+         FROM (SELECT ({obj_e}) AS _o, ({key_e}) AS _k OFFSET 0) AS _p)"
+    ))
+}
+
+fn extract_map_fields(raw: &Json, lvl: usize, mapping: &Json) -> Result<Option<std::collections::HashMap<String, Expr>>, String> {
+    let Some(f) = raw.get("fn") else {
+        return Ok(None);
+    };
+    if f.get("name").and_then(Json::as_str) != Some("map") {
+        return Ok(None);
+    }
+    let Some(args) = f.get("args").and_then(Json::as_array) else {
+        return Ok(None);
+    };
+    let mut map = std::collections::HashMap::new();
+    for pair in args.chunks(2) {
+        if pair.len() != 2 {
+            return Ok(None);
+        }
+        let Some(k) = pair[0]
+            .get("lit")
+            .and_then(|l| l.get("string"))
+            .and_then(|s| s.get("value"))
+            .and_then(Json::as_str)
+        else {
+            return Ok(None);
+        };
+        map.insert(k.to_string(), render_expr(&pair[1], lvl, mapping)?);
+    }
+    Ok(Some(map))
+}
+
+fn date_from_map(fields: &std::collections::HashMap<String, Expr>) -> String {
+    let base = fields
+        .get("date")
+        .or_else(|| fields.get("datetime"))
+        .map(|e| format!("({e})::DATE"));
+    let y = fields
+        .get("year")
+        .map(|e| format!("({e})::INT"))
+        .unwrap_or_else(|| match &base {
+            Some(b) if fields.contains_key("week") => format!("EXTRACT(ISOYEAR FROM {b})::INT"),
+            Some(b) => format!("EXTRACT(YEAR FROM {b})::INT"),
+            None => "1".into(),
+        });
+    if let Some(w) = fields.get("week") {
+        let dow = fields
+            .get("dayOfWeek")
+            .map(|e| format!("({e})::INT"))
+            .unwrap_or_else(|| match &base {
+                Some(b) => format!("EXTRACT(ISODOW FROM {b})::INT"),
+                None => "1".into(),
+            });
+        return format!(
+            "(MAKE_DATE({y}, 1, 4) - (EXTRACT(ISODOW FROM MAKE_DATE({y}, 1, 4))::INT - 1) + (({w})::INT - 1) * 7 + ({dow} - 1))"
+        );
+    }
+    if let Some(od) = fields.get("ordinalDay") {
+        return format!("(MAKE_DATE({y}, 1, 1) + (({od})::INT - 1))");
+    }
+    if let Some(q) = fields.get("quarter") {
+        let doq = fields
+            .get("dayOfQuarter")
+            .map(|e| format!("({e})::INT"))
+            .unwrap_or_else(|| match &base {
+                Some(b) => format!("({b} - DATE_TRUNC('quarter', {b})::DATE + 1)::INT"),
+                None => "1".into(),
+            });
+        return format!("(MAKE_DATE({y}, (({q})::INT - 1) * 3 + 1, 1) + ({doq} - 1))");
+    }
+    let m = fields
+        .get("month")
+        .map(|e| format!("({e})::INT"))
+        .unwrap_or_else(|| match &base {
+            Some(b) => format!("EXTRACT(MONTH FROM {b})::INT"),
+            None => "1".into(),
+        });
+    let d = fields
+        .get("day")
+        .map(|e| format!("({e})::INT"))
+        .unwrap_or_else(|| match &base {
+            Some(b) => format!("EXTRACT(DAY FROM {b})::INT"),
+            None => "1".into(),
+        });
+    format!("MAKE_DATE({y}, {m}, {d})")
+}
+
+fn time_secs_from_map(fields: &std::collections::HashMap<String, Expr>) -> String {
+    let s = fields.get("second").map(|e| format!("({e})::DOUBLE PRECISION")).unwrap_or_else(|| "0.0".into());
+    let ms = fields.get("millisecond").map(|e| format!(" + ({e})::DOUBLE PRECISION / 1000.0")).unwrap_or_default();
+    let us = fields.get("microsecond").map(|e| format!(" + ({e})::DOUBLE PRECISION / 1000000.0")).unwrap_or_default();
+    let ns = fields.get("nanosecond").map(|e| format!(" + ({e})::DOUBLE PRECISION / 1000000000.0")).unwrap_or_default();
+    format!("({s}{ms}{us}{ns})")
+}
+
+fn time_from_map(fields: &std::collections::HashMap<String, Expr>) -> String {
+    let base = fields
+        .get("time")
+        .or_else(|| fields.get("datetime"))
+        .map(|e| format!("({e})::TIME"));
+    let h = fields
+        .get("hour")
+        .map(|e| format!("({e})::INT"))
+        .unwrap_or_else(|| match &base {
+            Some(b) => format!("EXTRACT(HOUR FROM {b})::INT"),
+            None => "0".into(),
+        });
+    let mi = fields
+        .get("minute")
+        .map(|e| format!("({e})::INT"))
+        .unwrap_or_else(|| match &base {
+            Some(b) => format!("EXTRACT(MINUTE FROM {b})::INT"),
+            None => "0".into(),
+        });
+    let has_sec = fields.contains_key("second")
+        || fields.contains_key("millisecond")
+        || fields.contains_key("microsecond")
+        || fields.contains_key("nanosecond");
+    let sec = if has_sec {
+        time_secs_from_map(fields)
+    } else if let Some(b) = &base {
+        format!("EXTRACT(SECOND FROM {b})::DOUBLE PRECISION")
+    } else {
+        "0.0".into()
+    };
+    format!("MAKE_TIME({h}, {mi}, {sec})")
+}
+
+fn render_temporal_fn(
+    name: &str,
+    args: &[Expr],
+    raw_args: &[Json],
+    lvl: usize,
+    mapping: &Json,
+) -> Result<Expr, String> {
+    let is_null_lit = |i: usize| raw_args.get(i).and_then(|v| v.get("lit")).and_then(Json::as_str) == Some("null");
+    match name {
+        "cypher_temporal.date" => match args {
+            [] => pg_expr("CURRENT_DATE"),
+            [a] => {
+                if is_null_lit(0) {
+                    return pg_expr("NULL::DATE");
+                }
+                if let Some(fields) = extract_map_fields(&raw_args[0], lvl, mapping)? {
+                    return pg_expr(&date_from_map(&fields));
+                }
+                pg_expr(&format!(
+                    "(SELECT CASE WHEN _v IS NULL THEN NULL \
+                     WHEN pg_typeof(_v)::TEXT IN ('date', 'timestamp without time zone', 'timestamp with time zone') THEN _v::DATE \
+                     WHEN _v::TEXT ~ '^[0-9]{{4}}$' THEN (_v::TEXT || '-01-01')::DATE \
+                     WHEN _v::TEXT ~ '^[0-9]{{4}}-[0-9]{{2}}$' THEN (_v::TEXT || '-01')::DATE \
+                     ELSE _v::TEXT::DATE END FROM (SELECT ({a}) AS _v OFFSET 0) AS _t)"
+                ))
+            }
+            _ => Err(format!("unsupported arity for {name}")),
+        },
+        "cypher_temporal.localdatetime" => match args {
+            [] => pg_expr("LOCALTIMESTAMP"),
+            [a] => {
+                if is_null_lit(0) {
+                    return pg_expr("NULL::TIMESTAMP");
+                }
+                if let Some(fields) = extract_map_fields(&raw_args[0], lvl, mapping)? {
+                    let d = date_from_map(&fields);
+                    let t = time_from_map(&fields);
+                    return pg_expr(&format!("(({d}) + {t})"));
+                }
+                pg_expr(&format!(
+                    "(SELECT CASE WHEN _v IS NULL THEN NULL \
+                     WHEN pg_typeof(_v)::TEXT IN ('timestamp without time zone', 'timestamp with time zone', 'date') THEN _v::TIMESTAMP \
+                     ELSE _v::TEXT::TIMESTAMP END FROM (SELECT ({a}) AS _v OFFSET 0) AS _t)"
+                ))
+            }
+            _ => Err(format!("unsupported arity for {name}")),
+        },
+        "cypher_temporal.datetime" => match args {
+            [] => pg_expr("CURRENT_TIMESTAMP"),
+            [a] => {
+                if is_null_lit(0) {
+                    return pg_expr("NULL::TIMESTAMPTZ");
+                }
+                if let Some(fields) = extract_map_fields(&raw_args[0], lvl, mapping)? {
+                    if let Some(es) = fields.get("epochSeconds") {
+                        let ns = fields.get("nanosecond").map(|e| format!(" + ({e})::DOUBLE PRECISION / 1000000000.0")).unwrap_or_default();
+                        return pg_expr(&format!("to_timestamp(({es})::DOUBLE PRECISION{ns})"));
+                    }
+                    if let Some(em) = fields.get("epochMillis") {
+                        return pg_expr(&format!("to_timestamp(({em})::DOUBLE PRECISION / 1000.0)"));
+                    }
+                    let d = date_from_map(&fields);
+                    let t = time_from_map(&fields);
+                    let tz = fields.get("timezone").map(|e| format!("({e})::TEXT")).unwrap_or_else(|| "'UTC'".into());
+                    return pg_expr(&format!("((({d}) + {t}) AT TIME ZONE {tz})"));
+                }
+                pg_expr(&format!(
+                    "(SELECT CASE WHEN _v IS NULL THEN NULL \
+                     WHEN pg_typeof(_v)::TEXT IN ('timestamp with time zone', 'timestamp without time zone', 'date') THEN _v::TIMESTAMPTZ \
+                     ELSE _v::TEXT::TIMESTAMPTZ END FROM (SELECT ({a}) AS _v OFFSET 0) AS _t)"
+                ))
+            }
+            _ => Err(format!("unsupported arity for {name}")),
+        },
+        "cypher_temporal.localtime" => match args {
+            [] => pg_expr("LOCALTIME"),
+            [a] => {
+                if is_null_lit(0) {
+                    return pg_expr("NULL::TIME");
+                }
+                if let Some(fields) = extract_map_fields(&raw_args[0], lvl, mapping)? {
+                    return pg_expr(&time_from_map(&fields));
+                }
+                pg_expr(&format!(
+                    "(SELECT CASE WHEN _v IS NULL THEN NULL \
+                     WHEN pg_typeof(_v)::TEXT IN ('time without time zone', 'time with time zone', 'timestamp without time zone', 'timestamp with time zone') THEN _v::TIME \
+                     ELSE _v::TEXT::TIME END FROM (SELECT ({a}) AS _v OFFSET 0) AS _t)"
+                ))
+            }
+            _ => Err(format!("unsupported arity for {name}")),
+        },
+        "cypher_temporal.time" => match args {
+            [] => pg_expr("CURRENT_TIME"),
+            [a] => {
+                if is_null_lit(0) {
+                    return pg_expr("NULL::TIMETZ");
+                }
+                if let Some(fields) = extract_map_fields(&raw_args[0], lvl, mapping)? {
+                    let t = time_from_map(&fields);
+                    let tz = fields.get("timezone").map(|e| format!("({e})::TEXT")).unwrap_or_else(|| "'+00:00'".into());
+                    return pg_expr(&format!("(({t})::TEXT || {tz})::TIMETZ"));
+                }
+                pg_expr(&format!(
+                    "(SELECT CASE WHEN _v IS NULL THEN NULL \
+                     WHEN pg_typeof(_v)::TEXT IN ('time with time zone', 'timestamp with time zone') THEN _v::TIMETZ \
+                     WHEN pg_typeof(_v)::TEXT IN ('time without time zone', 'timestamp without time zone') THEN (_v::TIME::TEXT || '+00:00')::TIMETZ \
+                     ELSE _v::TEXT::TIMETZ END FROM (SELECT ({a}) AS _v OFFSET 0) AS _t)"
+                ))
+            }
+            _ => Err(format!("unsupported arity for {name}")),
+        },
+        "cypher_temporal.duration" => match args {
+            [a] => {
+                if is_null_lit(0) {
+                    return pg_expr("NULL::INTERVAL");
+                }
+                if let Some(fields) = extract_map_fields(&raw_args[0], lvl, mapping)? {
+                    let yrs = fields.get("years").map(|e| format!("({e})::INT")).unwrap_or_else(|| "0".into());
+                    let qtrs = fields.get("quarters").map(|e| format!(" + ({e})::INT * 3")).unwrap_or_default();
+                    let mons = fields.get("months").map(|e| format!("({e})::INT")).unwrap_or_else(|| "0".into());
+                    let wks = fields.get("weeks").map(|e| format!("({e})::INT")).unwrap_or_else(|| "0".into());
+                    let days = fields.get("days").map(|e| format!("({e})::INT")).unwrap_or_else(|| "0".into());
+                    let hrs = fields.get("hours").map(|e| format!("({e})::INT")).unwrap_or_else(|| "0".into());
+                    let mins = fields.get("minutes").map(|e| format!("({e})::INT")).unwrap_or_else(|| "0".into());
+                    let secs = time_secs_from_map(&fields);
+                    return pg_expr(&format!(
+                        "MAKE_INTERVAL(years => {yrs}, months => ({mons}{qtrs}), weeks => {wks}, days => {days}, hours => {hrs}, mins => {mins}, secs => {secs})"
+                    ));
+                }
+                pg_expr(&format!(
+                    "(SELECT CASE WHEN _v IS NULL THEN NULL \
+                     WHEN pg_typeof(_v)::TEXT = 'interval' THEN _v::INTERVAL \
+                     ELSE _v::TEXT::INTERVAL END FROM (SELECT ({a}) AS _v OFFSET 0) AS _t)"
+                ))
+            }
+            _ => Err(format!("unsupported arity for {name}")),
+        },
+        "cypher_temporal.datetime.fromepoch" => match args {
+            [s, ns] => pg_expr(&format!("to_timestamp(({s})::DOUBLE PRECISION + ({ns})::DOUBLE PRECISION / 1000000000.0)")),
+            [s] => pg_expr(&format!("to_timestamp(({s})::DOUBLE PRECISION)")),
+            _ => Err(format!("unsupported arity for {name}")),
+        },
+        "cypher_temporal.datetime.fromepochmillis" => match args {
+            [ms] => pg_expr(&format!("to_timestamp(({ms})::DOUBLE PRECISION / 1000.0)")),
+            _ => Err(format!("unsupported arity for {name}")),
+        },
+        "cypher_temporal.duration.between" => match args {
+            [a, b] => pg_expr(&format!(
+                "(SELECT CASE WHEN _a IS NULL OR _b IS NULL THEN NULL \
+                 WHEN pg_typeof(_a)::TEXT IN ('time without time zone', 'time with time zone') \
+                   OR pg_typeof(_b)::TEXT IN ('time without time zone', 'time with time zone') \
+                   THEN (CASE WHEN pg_typeof(_b)::TEXT = 'date' THEN TIME '00:00:00' ELSE _b::TEXT::TIME END \
+                       - CASE WHEN pg_typeof(_a)::TEXT = 'date' THEN TIME '00:00:00' ELSE _a::TEXT::TIME END) \
+                 ELSE AGE(_b::TEXT::TIMESTAMP, _a::TEXT::TIMESTAMP) END \
+                 FROM (SELECT ({a}) AS _a, ({b}) AS _b OFFSET 0) AS _db)"
+            )),
+            _ => Err(format!("unsupported arity for {name}")),
+        },
+        "cypher_temporal.duration.indays" => match args {
+            [a, b] => pg_expr(&format!(
+                "(SELECT CASE WHEN _a IS NULL OR _b IS NULL THEN NULL \
+                 WHEN pg_typeof(_a)::TEXT IN ('time without time zone', 'time with time zone') \
+                   OR pg_typeof(_b)::TEXT IN ('time without time zone', 'time with time zone') THEN INTERVAL '0' \
+                 ELSE MAKE_INTERVAL(days => (_b::TEXT::DATE - _a::TEXT::DATE)) END \
+                 FROM (SELECT ({a}) AS _a, ({b}) AS _b OFFSET 0) AS _dd)"
+            )),
+            _ => Err(format!("unsupported arity for {name}")),
+        },
+        "cypher_temporal.duration.inseconds" => match args {
+            [a, b] => pg_expr(&format!(
+                "(SELECT CASE WHEN _a IS NULL OR _b IS NULL THEN NULL \
+                 WHEN pg_typeof(_a)::TEXT IN ('time without time zone', 'time with time zone') \
+                   OR pg_typeof(_b)::TEXT IN ('time without time zone', 'time with time zone') \
+                   THEN MAKE_INTERVAL(secs => EXTRACT(EPOCH FROM ( \
+                     CASE WHEN pg_typeof(_b)::TEXT = 'date' THEN TIME '00:00:00' ELSE _b::TEXT::TIME END \
+                     - CASE WHEN pg_typeof(_a)::TEXT = 'date' THEN TIME '00:00:00' ELSE _a::TEXT::TIME END))) \
+                 ELSE MAKE_INTERVAL(secs => EXTRACT(EPOCH FROM (_b::TEXT::TIMESTAMPTZ - _a::TEXT::TIMESTAMPTZ))) END \
+                 FROM (SELECT ({a}) AS _a, ({b}) AS _b OFFSET 0) AS _ds)"
+            )),
+            _ => Err(format!("unsupported arity for {name}")),
+        },
+        "cypher_temporal.duration.inmonths" => match args {
+            [a, b] => pg_expr(&format!(
+                "(SELECT CASE WHEN _a IS NULL OR _b IS NULL THEN NULL \
+                 WHEN pg_typeof(_a)::TEXT IN ('time without time zone', 'time with time zone') \
+                   OR pg_typeof(_b)::TEXT IN ('time without time zone', 'time with time zone') THEN INTERVAL '0' \
+                 ELSE MAKE_INTERVAL(months => (EXTRACT(YEAR FROM AGE(_b::TEXT::DATE, _a::TEXT::DATE))::INT * 12 + EXTRACT(MONTH FROM AGE(_b::TEXT::DATE, _a::TEXT::DATE))::INT)) END \
+                 FROM (SELECT ({a}) AS _a, ({b}) AS _b OFFSET 0) AS _dm)"
+            )),
+            _ => Err(format!("unsupported arity for {name}")),
+        },
+        n if n.ends_with(".truncate") => {
+            let cast = if n.contains(".date.") {
+                "DATE"
+            } else if n.contains(".localdatetime.") {
+                "TIMESTAMP"
+            } else if n.contains(".datetime.") {
+                "TIMESTAMPTZ"
+            } else if n.contains(".localtime.") {
+                "TIME"
+            } else {
+                "TIMETZ"
+            };
+            match args {
+                [u, v] | [u, v, _] => pg_expr(&format!(
+                    "(SELECT CASE WHEN _u IS NULL OR _v IS NULL THEN NULL \
+                     WHEN LOWER(_u::TEXT) = 'millennium' THEN MAKE_DATE((EXTRACT(YEAR FROM _v::TIMESTAMP)::INT / 1000) * 1000, 1, 1)::{cast} \
+                     WHEN LOWER(_u::TEXT) = 'century' THEN MAKE_DATE((EXTRACT(YEAR FROM _v::TIMESTAMP)::INT / 100) * 100, 1, 1)::{cast} \
+                     WHEN LOWER(_u::TEXT) = 'decade' THEN MAKE_DATE((EXTRACT(YEAR FROM _v::TIMESTAMP)::INT / 10) * 10, 1, 1)::{cast} \
+                     WHEN LOWER(_u::TEXT) = 'weekyear' THEN (MAKE_DATE(EXTRACT(ISOYEAR FROM _v::TIMESTAMP)::INT, 1, 4) - (EXTRACT(ISODOW FROM MAKE_DATE(EXTRACT(ISOYEAR FROM _v::TIMESTAMP)::INT, 1, 4))::INT - 1))::{cast} \
+                     ELSE DATE_TRUNC(_u::TEXT, _v::TIMESTAMP)::{cast} END \
+                     FROM (SELECT ({u}) AS _u, ({v}) AS _v OFFSET 0) AS _tr)"
+                )),
+                _ => Err(format!("unsupported arity for {name}")),
+            }
+        }
+        n if n.ends_with(".transaction") || n.ends_with(".statement") || n.ends_with(".realtime") => {
+            let base = if n.ends_with(".statement") {
+                "STATEMENT_TIMESTAMP()"
+            } else if n.ends_with(".realtime") {
+                "CLOCK_TIMESTAMP()"
+            } else {
+                "CURRENT_TIMESTAMP"
+            };
+            let cast = if n.contains(".date.") {
+                "DATE"
+            } else if n.contains(".localdatetime.") {
+                "TIMESTAMP"
+            } else if n.contains(".datetime.") {
+                "TIMESTAMPTZ"
+            } else if n.contains(".localtime.") {
+                "TIME"
+            } else {
+                "TIMETZ"
+            };
+            match args {
+                [] => pg_expr(&format!("({base})::{cast}")),
+                [a] => {
+                    if is_null_lit(0) {
+                        pg_expr(&format!("NULL::{cast}"))
+                    } else {
+                        pg_expr(&format!("(CASE WHEN ({a}) IS NULL THEN NULL ELSE ({base})::{cast} END)"))
+                    }
+                }
+                _ => Err(format!("unsupported arity for {name}")),
+            }
+        }
+        _ => Err(format!("unsupported temporal function {name}")),
+    }
 }
 
 fn render_array_cmp(op: &str, lhs: &Expr, rhs: &Expr) -> Result<Expr, String> {
@@ -806,9 +1562,33 @@ fn render_item(
             .ok_or_else(|| "empty lateral relation".to_string());
     }
     if let Some(e) = obj.get("unnest") {
+        if e.get("lit").and_then(Json::as_str) == Some("null") {
+            let mut b = UnnestRelationBuilder::default();
+            b.alias(Some(table_alias(&a, &["value"])))
+                .array_exprs(vec![pg_expr("ARRAY[]::TEXT[]")?]);
+            return b.build().map_err(|e| e.to_string());
+        }
+        let expr = render_expr(e, lvl, mapping)?;
+        if is_jsonb_expr(e) {
+            let sql = format!(
+                "SELECT CASE WHEN jsonb_typeof(_v) = 'null' THEN NULL ELSE _v END AS \"value\" \
+                 FROM jsonb_array_elements(to_jsonb({expr})) AS _je(_v)"
+            );
+            use datafusion::sql::sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
+            let mut stmts = Parser::parse_sql(&PostgreSqlDialect {}, &sql).map_err(|e| e.to_string())?;
+            let ast::Statement::Query(q) = stmts.remove(0) else {
+                return Err("expected query for jsonb unnest".into());
+            };
+            return Ok(TableFactor::Derived {
+                lateral: true,
+                subquery: q,
+                alias: Some(table_alias(&a, &[])),
+                sample: None,
+            });
+        }
         let mut b = UnnestRelationBuilder::default();
         b.alias(Some(table_alias(&a, &["value"])))
-            .array_exprs(vec![render_expr(e, lvl, mapping)?]);
+            .array_exprs(vec![expr]);
         return b.build().map_err(|e| e.to_string());
     }
     if let Some(rt) = obj.get("recTrail") {

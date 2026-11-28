@@ -495,6 +495,7 @@ def lowerAgg (ctx : Ctx) (a : AggCall) : Except String Sql.Expr := do
   | .minOrNull, false, some x => pure (.agg .min x)
   | .maxOrNull, false, some x => pure (.agg .max x)
   | .collectNonNull, false, some x => pure (.agg .collect x)
+  | .collectNonNull, true, some x => pure (.agg .collectDistinct x)
   | _, _, _ => throw s!"unsupported aggregate for {a.alias}"
 
 /-- Columns and key expressions for one group item of a derived GROUP BY table. -/

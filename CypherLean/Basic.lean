@@ -29,7 +29,7 @@ inductive ArithOp where
   deriving Lean.ToJson, Lean.FromJson, Repr, DecidableEq
 
 inductive AggFn where
-  | countStar | count | countDistinct | sum | avg | min | max | collect
+  | countStar | count | countDistinct | sum | avg | min | max | collect | collectDistinct
   deriving Lean.ToJson, Lean.FromJson, Repr, DecidableEq
 
 class Scalar (α : Type) where
@@ -186,6 +186,7 @@ def aggCells (fn : AggFn) (cells : List (Option α)) : Option α :=
   | .min => Scalar.min vals
   | .max => Scalar.max vals
   | .collect => some (Scalar.mkList vals)
+  | .collectDistinct => some (Scalar.mkList (uniqueBy id vals))
 
 /-! ## ORDER BY -/
 

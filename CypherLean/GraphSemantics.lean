@@ -200,11 +200,12 @@ def callKind (name : String) (arity : Nat) : Option CallKind :=
       some (.fn lo)
     else if (lo = "left" ∨ lo = "right" ∨ lo = "split" ∨ lo = "regex_match" ∨ lo = "regexp_full_match" ∨
         lo = "atan2" ∨ lo = "pow" ∨ lo = "power" ∨ lo = "round" ∨
-        lo = "cypher_range") ∧ arity = 2 then
+        lo = "cypher_range" ∨ lo = "cypher_subscript" ∨ lo = "cypher_in" ∨ lo = "cypher_xor") ∧ arity = 2 then
       some (.fn lo)
-    else if (lo = "replace" ∨ lo = "cypher_range") ∧ arity = 3 then some (.fn lo)
+    else if (lo = "replace" ∨ lo = "cypher_range" ∨ lo = "cypher_slice") ∧ arity = 3 then some (.fn lo)
     else if lo = "substring" ∧ (arity = 2 ∨ arity = 3) then some (.fn lo)
     else if lo = "cypher_coalesce" ∧ arity ≥ 1 then some (.fn lo)
+    else if lo.startsWith "cypher_temporal." then some (.fn lo)
     else if !lo.startsWith "cypher_" then some (.fn lo)
     else none
 
@@ -408,7 +409,7 @@ def aggG (kind : AggKind) (distinct : Bool) (arg : Option (Den α)) (rows : List
   | .minOrNull, some f => if distinct then none else some (ofCell (aggCells .min (rows.map (cellOf ∘ f))))
   | .maxOrNull, some f => if distinct then none else some (ofCell (aggCells .max (rows.map (cellOf ∘ f))))
   | .collectNonNull, some f =>
-    if distinct then none else some (ofCell (aggCells .collect (rows.map (cellOf ∘ f))))
+    some (ofCell (aggCells (if distinct then .collectDistinct else .collect) (rows.map (cellOf ∘ f))))
   | _, _ => none
 
 def denoteAggs : List AggCall → Option (List (String × AggKind × Bool × Option (Den α)))

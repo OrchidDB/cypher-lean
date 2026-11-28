@@ -6,7 +6,9 @@ namespace CypherLean.Sql
 /-- Type families used for positional compatibility. Numeric types remain distinct.
 A bare NULL can acquire the type of the other union operand. -/
 inductive OutputType where
-  | nullLit | int64 | decimal | double | text | boolean | date | timestamp | array (elem : OutputType)
+  | nullLit | int64 | decimal | double | text | boolean
+  | date | time | timetz | timestamp | timestamptz | duration
+  | jsonb | array (elem : OutputType)
   deriving DecidableEq, Repr
 
 namespace OutputType
@@ -36,11 +38,23 @@ def isNumeric : OutputType → Bool
   | .int64 | .double | .decimal => true
   | _ => false
 
-def isPredicate (t : OutputType) : Bool := t == .boolean || t == .nullLit
+def isTemporal : OutputType → Bool
+  | .date | .time | .timetz | .timestamp | .timestamptz | .duration => true
+  | _ => false
+
+def isPredicate (t : OutputType) : Bool := t == .boolean || t == .nullLit || t == .jsonb
 
 private def commonOperand (a b : OutputType) : Option OutputType :=
   if (a == .int64 && b == .decimal) || (a == .decimal && b == .int64)
-  then some .decimal else a.merge b
+  then some .decimal
+  else if a == .jsonb || b == .jsonb then some .jsonb
+  else a.merge b
+
+private def arithOperand (a b : OutputType) : Option OutputType :=
+  if (a == .int64 && b == .double) || (a == .double && b == .int64) ||
+     (a == .decimal && b == .double) || (a == .double && b == .decimal)
+  then some .double
+  else commonOperand a b
 
 end OutputType
 
@@ -110,44 +124,88 @@ private def matchDeclaredArgs : List OutputType → List Ty → Bool
 private def fnReturnType (m : Mapping) (name : String) (ts : List OutputType) : Option OutputType :=
   match name, ts with
   | "pi", [] | "e", [] | "rand", [] => some .double
-  | "tolower", [t] | "toupper", [t] | "trim", [t] | "ltrim", [t] | "rtrim", [t] | "reverse", [t] => do
-    guard (t == .text || t == .nullLit); return .text
+  | "tolower", [t] | "toupper", [t] | "trim", [t] | "ltrim", [t] | "rtrim", [t] => do
+    guard (t == .text || t == .nullLit || t == .jsonb); return .text
+  | "reverse", [t] => match t with
+    | .text | .nullLit => some .text
+    | .array u => some (.array u)
+    | .jsonb => some .jsonb
+    | _ => none
   | "left", [ta, tb] | "right", [ta, tb] | "substring", [ta, tb] => do
-    guard ((ta == .text || ta == .nullLit) && (tb == .int64 || tb == .nullLit)); return .text
+    guard ((ta == .text || ta == .nullLit || ta == .jsonb) && (tb == .int64 || tb == .nullLit || tb == .jsonb)); return .text
   | "substring", [ta, tb, tc] => do
-    guard ((ta == .text || ta == .nullLit) && (tb == .int64 || tb == .nullLit) && (tc == .int64 || tc == .nullLit))
+    guard ((ta == .text || ta == .nullLit || ta == .jsonb) && (tb == .int64 || tb == .nullLit || tb == .jsonb) && (tc == .int64 || tc == .nullLit || tc == .jsonb))
     return .text
   | "replace", [ta, tb, tc] => do
-    guard ((ta == .text || ta == .nullLit) && (tb == .text || tb == .nullLit) && (tc == .text || tc == .nullLit))
+    guard ((ta == .text || ta == .nullLit || ta == .jsonb) && (tb == .text || tb == .nullLit || tb == .jsonb) && (tc == .text || tc == .nullLit || tc == .jsonb))
     return .text
   | "split", [ta, tb] => do
-    guard ((ta == .text || ta == .nullLit) && (tb == .text || tb == .nullLit)); return .array .text
+    guard ((ta == .text || ta == .nullLit || ta == .jsonb) && (tb == .text || tb == .nullLit || tb == .jsonb)); return .array .text
   | "regex_match", [ta, tb] | "regexp_full_match", [ta, tb] => do
-    guard ((ta == .text || ta == .nullLit) && (tb == .text || tb == .nullLit)); return .boolean
+    guard ((ta == .text || ta == .nullLit || ta == .jsonb) && (tb == .text || tb == .nullLit || tb == .jsonb)); return .boolean
   | "ceil", [t] | "floor", [t] | "round", [t] | "sqrt", [t] | "exp", [t] | "log", [t] | "log10", [t]
   | "sin", [t] | "cos", [t] | "tan", [t] | "cot", [t] | "asin", [t] | "acos", [t] | "atan", [t]
   | "degrees", [t] | "radians", [t] | "haversin", [t] => do
-    guard (t.isNumeric || t == .nullLit); return .double
-  | "sign", [t] => do guard (t.isNumeric || t == .nullLit); return .int64
-  | "isnan", [t] => do guard (t.isNumeric || t == .nullLit); return .boolean
-  | "negate", [t] => do guard (t.isNumeric || t == .nullLit); return t
+    guard (t.isNumeric || t == .nullLit || t == .jsonb); return .double
+  | "sign", [t] => do guard (t.isNumeric || t == .nullLit || t == .jsonb); return .int64
+  | "isnan", [t] => do guard (t.isNumeric || t == .nullLit || t == .jsonb); return .boolean
+  | "negate", [t] => do guard (t.isNumeric || t == .nullLit || t == .duration || t == .jsonb); return t
   | "atan2", [ta, tb] | "pow", [ta, tb] | "power", [ta, tb] => do
-    guard ((ta.isNumeric || ta == .nullLit) && (tb.isNumeric || tb == .nullLit)); return .double
+    guard ((ta.isNumeric || ta == .nullLit || ta == .jsonb) && (tb.isNumeric || tb == .nullLit || tb == .jsonb)); return .double
   | "round", [ta, tb] => do
-    guard ((ta.isNumeric || ta == .nullLit) && (tb == .int64 || tb == .nullLit)); return .double
+    guard ((ta.isNumeric || ta == .nullLit || ta == .jsonb) && (tb == .int64 || tb == .nullLit || tb == .jsonb)); return .double
   | "cypher_convert.tostring", [_] => some .text
-  | "cypher_convert.tointeger", [t] => do guard (t.isNumeric || t == .text || t == .nullLit); return .int64
-  | "cypher_convert.tofloat", [t] => do guard (t.isNumeric || t == .text || t == .nullLit); return .double
-  | "cypher_convert.toboolean", [t] => do guard (t == .boolean || t == .text || t == .nullLit); return .boolean
+  | "cypher_convert.tointeger", [t] => do guard (t.isNumeric || t == .text || t == .nullLit || t == .jsonb); return .int64
+  | "cypher_convert.tofloat", [t] => do guard (t.isNumeric || t == .text || t == .nullLit || t == .jsonb); return .double
+  | "cypher_convert.toboolean", [t] => do guard (t == .boolean || t == .text || t == .nullLit || t == .jsonb); return .boolean
   | "cypher_range", [ta, tb] => do
-    guard ((ta == .int64 || ta == .nullLit) && (tb == .int64 || tb == .nullLit)); return .array .int64
+    guard ((ta == .int64 || ta == .nullLit || ta == .jsonb) && (tb == .int64 || tb == .nullLit || tb == .jsonb)); return .array .int64
   | "cypher_range", [ta, tb, tc] => do
-    guard ((ta == .int64 || ta == .nullLit) && (tb == .int64 || tb == .nullLit) && (tc == .int64 || tc == .nullLit))
+    guard ((ta == .int64 || ta == .nullLit || ta == .jsonb) && (tb == .int64 || tb == .nullLit || tb == .jsonb) && (tc == .int64 || tc == .nullLit || tc == .jsonb))
     return .array .int64
   | "head", [.array t] | "last", [.array t] => some t
+  | "head", [.jsonb] | "last", [.jsonb] => some .jsonb
+  | "head", [.nullLit] | "last", [.nullLit] => some .nullLit
   | "tail", [.array t] => some (.array t)
-  | "isempty", [t] => match t with | .array _ | .text | .nullLit => some .boolean | _ => none
-  | "cypher_coalesce", t :: rest => mergeAll rest t
+  | "tail", [.jsonb] => some .jsonb
+  | "tail", [.nullLit] => some .nullLit
+  | "isempty", [t] => match t with | .array _ | .text | .jsonb | .nullLit => some .boolean | _ => none
+  | "cypher_coalesce", t :: rest => match mergeAll rest t with | some u => some u | none => some .jsonb
+  | "cypher_xor", [ta, tb] => do guard (ta.isPredicate && tb.isPredicate); return .boolean
+  | "map", args => do guard (args.length % 2 == 0); return .jsonb
+  | "property", [_, tk] => do guard (tk == .text || tk == .nullLit || tk == .jsonb); return .jsonb
+  | "cypher_subscript", [ta, ti] => match ta with
+    | .array t => do guard (ti == .int64 || ti == .nullLit || ti == .jsonb); return t
+    | .jsonb => some .jsonb
+    | .nullLit => some .nullLit
+    | _ => none
+  | "cypher_slice", [ta, _, _] => match ta with
+    | .array t => some (.array t)
+    | .jsonb => some .jsonb
+    | .nullLit => some .nullLit
+    | _ => none
+  | "cypher_in", [_, tb] => match tb with
+    | .array _ | .jsonb | .nullLit => some .boolean
+    | _ => none
+  | "cypher_temporal.date", _ | "cypher_temporal.date.truncate", _
+  | "cypher_temporal.date.transaction", _ | "cypher_temporal.date.statement", _
+  | "cypher_temporal.date.realtime", _ => some .date
+  | "cypher_temporal.time", _ | "cypher_temporal.time.truncate", _
+  | "cypher_temporal.time.transaction", _ | "cypher_temporal.time.statement", _
+  | "cypher_temporal.time.realtime", _ => some .timetz
+  | "cypher_temporal.localtime", _ | "cypher_temporal.localtime.truncate", _
+  | "cypher_temporal.localtime.transaction", _ | "cypher_temporal.localtime.statement", _
+  | "cypher_temporal.localtime.realtime", _ => some .time
+  | "cypher_temporal.datetime", _ | "cypher_temporal.datetime.fromepoch", _
+  | "cypher_temporal.datetime.fromepochmillis", _ | "cypher_temporal.datetime.truncate", _
+  | "cypher_temporal.datetime.transaction", _ | "cypher_temporal.datetime.statement", _
+  | "cypher_temporal.datetime.realtime", _ => some .timestamptz
+  | "cypher_temporal.localdatetime", _ | "cypher_temporal.localdatetime.truncate", _
+  | "cypher_temporal.localdatetime.transaction", _ | "cypher_temporal.localdatetime.statement", _
+  | "cypher_temporal.localdatetime.realtime", _ => some .timestamp
+  | "cypher_temporal.duration", _ | "cypher_temporal.duration.between", _
+  | "cypher_temporal.duration.inmonths", _ | "cypher_temporal.duration.indays", _
+  | "cypher_temporal.duration.inseconds", _ => some .duration
   | _, _ => do
     let f ← lookupUnique m.functions (fun d => d.name.toLower == name && d.argTypes.length == ts.length)
     guard (validSqlFnName f.sqlName && matchDeclaredArgs ts f.argTypes)
@@ -187,29 +245,47 @@ def Expr.outputType (m : Mapping) (s : TypeStack) : Expr → Option OutputType
     let _ ← q.outputSchema m s
     return .boolean
   | .size a => do
-    let .array _ ← a.outputType m s | none
-    return .int64
+    match ← a.outputType m s with
+    | .array _ | .jsonb | .nullLit => return .int64
+    | _ => none
   | .countStar => some .int64
   | .arith op a b => do
-    let t ← OutputType.commonOperand (← a.outputType m s) (← b.outputType m s)
-    guard t.isNumeric
+    let ta ← a.outputType m s
+    let tb ← b.outputType m s
     if op == .div || op == .mod then
-      guard ((match b with
-        | .lit (.int n) => n != 0
-        | .lit (.float bits) => bits % (2^63) != 0
-        | _ => false) = true)
-    return t
+      match b with
+      | .lit (.int 0) => none
+      | .lit (.float bits) => if bits % (2^63) == 0 then none else pure ()
+      | _ => pure ()
+    match op, ta, tb with
+    | .add, .text, .text | .add, .text, .nullLit | .add, .nullLit, .text => return .text
+    | .add, .array u, .array v => match u.merge v with | some w => return .array w.resolved | none => return .jsonb
+    | .add, .array u, v | .add, v, .array u => match u.merge v with | some w => return .array w.resolved | none => return .jsonb
+    | .add, .jsonb, _ | .add, _, .jsonb => return .jsonb
+    | .add, t, .duration | .add, .duration, t => if t.isTemporal || t == .nullLit then return t else none
+    | .sub, t, .duration => if t.isTemporal || t == .nullLit then return t else none
+    | .mul, .duration, t | .mul, t, .duration => if t.isNumeric || t == .nullLit then return .duration else none
+    | .div, .duration, t => if t.isNumeric || t == .nullLit then return .duration else none
+    | _, _, _ =>
+      let t ← OutputType.arithOperand ta tb
+      guard (t.isNumeric || t == .nullLit || t == .jsonb)
+      return t
   | .abs a => do
     let t ← a.outputType m s
-    guard t.isNumeric
+    guard (t.isNumeric || t == .nullLit || t == .jsonb)
     return t
   | .strPred _ a b => do
     let ta ← a.outputType m s
     let tb ← b.outputType m s
-    guard ((ta == .text || ta == .nullLit) && (tb == .text || tb == .nullLit))
+    guard ((ta == .text || ta == .nullLit || ta == .jsonb) && (tb == .text || tb == .nullLit || tb == .jsonb))
     return .boolean
   | .fn name xs => do fnReturnType m name (← exprTypes m s xs)
-  | .array xs => do return .array (← arrayType m s xs .nullLit).resolved
+  | .array xs => do
+    match arrayType m s xs .nullLit with
+    | some t => return .array t.resolved
+    | none =>
+      let _ ← exprTypes m s xs
+      return .jsonb
   | .caseWhen arms e => do
     return (← armType m s arms (← e.outputType m s)).resolved
   | .agg fn e => do
@@ -218,14 +294,13 @@ def Expr.outputType (m : Mapping) (s : TypeStack) : Expr → Option OutputType
     | .countStar => none
     | .count | .countDistinct => return .int64
     | .sum | .avg =>
-      guard t.isNumeric
+      guard (t.isNumeric || t == .nullLit || t == .jsonb)
       return if t == .int64 then .decimal else t
     | .min | .max =>
-      guard (t.isNumeric || t == .text || t == .date || t == .timestamp)
+      guard (t.isNumeric || t == .text || t == .boolean || t.isTemporal || t == .jsonb || t == .nullLit)
       return t
-    | .collect =>
-      guard (t != .nullLit)
-      return .array t
+    | .collect | .collectDistinct =>
+      return if t == .jsonb then .jsonb else .array t.resolved
   | .sub q => do
     let [(_, t)] ← q.outputSchema m s | none
     return t.resolved
@@ -257,8 +332,11 @@ private def itemColumns (m : Mapping) (outer : TypeStack) (level : TypeLevel) : 
   | .derived q => do
     return (← q.outputSchema m outer).map fun (n, t) => (n, t.resolved)
   | .unnest e => do
-    let .array t ← e.outputType m (outer ++ [level]) | none
-    return [("value", t)]
+    match ← e.outputType m (outer ++ [level]) with
+    | .array t => return [("value", t)]
+    | .jsonb => return [("value", .jsonb)]
+    | .nullLit => return [("value", .nullLit)]
+    | _ => none
   | .lateral q => do
     return (← q.outputSchema m (outer ++ [level])).map fun (n, t) => (n, t.resolved)
   | .recTrail et near far eid tt tk tc _ sk sc prior => do
