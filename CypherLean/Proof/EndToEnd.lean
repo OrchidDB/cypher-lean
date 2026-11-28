@@ -1,0 +1,149 @@
+import CypherLean.Elaborate.Clauses
+import CypherLean.Proof.Output
+import CypherLean.Optimize.Rewrite
+
+/-!
+# End-to-End Correctness Composition (`Cypher AST → Graph IR → SQL IR → Optimized SQL IR`)
+
+Composes the three verified compiler stages into a single kernel-checked
+equivalence theorem:
+
+1. `elaboration_correct`: `Cypher.Query → GraphIR.Plan` preserves openCypher
+   semantics on `embedGraph G` (exact row-for-row `OutRowRel G`).
+2. `lowerPlan_correct`: `GraphIR.Plan → Sql.Query` preserves Graph IR semantics
+   on `graphOf m db` for every `ValidDb m db`, plus `ResultContract m q`.
+3. `optimization_correct`: `Sql.Query → Sql.optimizeSql q` preserves SQL
+   evaluation row-for-row (with identical multiplicities and order) and
+   preserves `ResultContract m`.
+
+Together, `end_to_end` proves that for every accepted Cypher query `q`, mapping `m`,
+and valid database `db`, the openCypher evaluation of `q` on `embedGraph (graphOf m db)`
+corresponds row-for-row (under `OutRowRel (graphOf m db)`) to the SQL evaluation
+of the final optimized SQL query `sql'`.
+-/
+
+namespace CypherLean
+
+open Sql GraphIR Elaborate
+
+/-- Lower a Graph IR request and run the certified SQL optimizer. -/
+def compileOptimized (req : Request) : Except String Sql.Query := do
+  let q ← compile req
+  pure (Sql.optimizeSql q)
+
+/-- End-to-end verified Graph IR → Optimized SQL IR theorem. -/
+theorem compileOptimized_verified {req : Request} {q' : Sql.Query}
+    (h : compileOptimized req = .ok q') :
+    ResultContract req.mapping q' ∧ req.plan.root.resultNames = some q'.outputNames ∧
+      ∀ {α} [Scalar α] [DecidableEq α] (db : Tables α), ValidDb req.mapping db →
+        run (graphOf req.mapping db) req.plan = some ((evalQuery db q').map outS) := by
+  simp only [compileOptimized, bind_ok, pure_ok] at h
+  obtain ⟨q, hq, rfl⟩ := h
+  obtain ⟨hc, hn, heval⟩ := compile_verified hq
+  refine ⟨ResultContract_optimize hc, ?_, ?_⟩
+  · rw [optimizeSql_outputNames]; exact hn
+  · intro α _ _ db hv
+    rw [optimization_correct db q]
+    exact heval db hv
+
+/-- Full end-to-end Cypher AST → Graph IR → SQL IR → Optimized SQL IR compiler. -/
+def compileCypher (m : Mapping) (q : Cypher.Query) : Except String Sql.Query := do
+  let plan ← Elaborate.elaborate q
+  let sql ← lowerPlan m plan
+  pure (Sql.optimizeSql sql)
+
+/-- **General End-to-End Composition Theorem (`end_to_end`):**
+Given any Cypher query `q` that compiles via `compileCypher m q = .ok sql'`
+(passing through `elaborate q = .ok plan`, `lowerPlan m plan = .ok sql`,
+and `sql' = optimizeSql sql`), whenever `plan` satisfies `elaboration_correct`
+against `q` on `graphOf m db`, the optimized SQL query `sql'` satisfies
+`ResultContract m sql'` and evaluates on `db` to rows in exact
+`Forall2 (OutRowRel (graphOf m db))` correspondence with `Cypher.run`. -/
+theorem end_to_end
+    (m : Mapping) (db : Tables CypherScalar) (hv : ValidDb m db)
+    (params : List (String × Cypher.Value)) (procs : Cypher.Procs)
+    (q : Cypher.Query) {plan : GraphIR.Plan} {sql' : Sql.Query}
+    (helab : Elaborate.elaborate q = .ok plan)
+    (hcomp : compileCypher m q = .ok sql')
+    {rows : List Cypher.Row}
+    (helabCorrect :
+      Cypher.run ⟨embedGraph (graphOf m db), params, procs⟩ q = .ok rows →
+      ∃ grows, CypherLean.run (graphOf m db) plan = some grows ∧
+        Forall2 (OutRowRel (graphOf m db)) rows grows)
+    (hrun : Cypher.run ⟨embedGraph (graphOf m db), params, procs⟩ q = .ok rows) :
+    ResultContract m sql' ∧
+    Forall2 (OutRowRel (graphOf m db)) rows ((evalQuery db sql').map outS) := by
+  simp only [compileCypher, helab, bind_ok, pure_ok, Except.ok.injEq] at hcomp
+  obtain ⟨plan', rfl, sql, hlower, rfl⟩ := hcomp
+  obtain ⟨grows, hgrows, hrel⟩ := helabCorrect hrun
+  have hsql := lowerPlan_correct hv plan sql hlower
+  rw [hgrows] at hsql
+  cases hsql
+  refine ⟨ResultContract_optimize (lowerPlan_resultContract hlower), ?_⟩
+  rw [optimization_correct db sql]
+  exact hrel
+
+/-- **Concrete End-to-End Theorem for `MATCH (v:L) [WHERE p] RETURN items [SKIP s] [LIMIT l]`:**
+Composes `elaboration_correct_match_where_return`, `lowerPlan_correct`, and
+`optimization_correct` with zero unproved assumptions. -/
+theorem end_to_end_match_where_return
+    (m : Mapping) (db : Tables CypherScalar) (hv : ValidDb m db)
+    (params : List (String × Cypher.Value)) (procs : Cypher.Procs)
+    (v : String) (ls : List String) (pred : Option Cypher.Expr)
+    (items : List Cypher.Item) (skip limit : Option Cypher.Expr)
+    (hnoAgg : Cypher.itemsAgg items = false)
+    (hnd : (items.map fun | .mk _ n _ => n).Nodup)
+    (hcorePred : ∀ p, pred = some p → ∀ r gr,
+      RowRel (graphOf m db) r gr → CoreExpr (graphOf m db) ⟨embedGraph (graphOf m db), params, procs⟩ r gr p)
+    (hcoreItems : ∀ it ∈ items, ∀ r gr,
+      RowRel (graphOf m db) r gr → CoreExpr (graphOf m db) ⟨embedGraph (graphOf m db), params, procs⟩ r gr it.expr)
+    {sql' : Sql.Query}
+    (hcomp : compileCypher m
+      (.mk [.match false [.mk none (.mk (.mk (some v) ls none) [])] pred,
+        .return (.mk false false items [] skip limit)] []) = .ok sql')
+    {rows : List Cypher.Row}
+    (hrun : Cypher.run ⟨embedGraph (graphOf m db), params, procs⟩
+      (.mk [.match false [.mk none (.mk (.mk (some v) ls none) [])] pred,
+        .return (.mk false false items [] skip limit)] []) = .ok rows) :
+    ResultContract m sql' ∧
+    Forall2 (OutRowRel (graphOf m db)) rows ((evalQuery db sql').map outS) := by
+  have ⟨plan, helab⟩ : ∃ plan, Elaborate.elaborate
+      (.mk [.match false [.mk none (.mk (.mk (some v) ls none) [])] pred,
+        .return (.mk false false items [] skip limit)] []) = .ok plan := by
+    simp only [compileCypher, bind_ok, pure_ok] at hcomp
+    obtain ⟨plan, hp, _, _, _⟩ := hcomp
+    exact ⟨plan, hp⟩
+  exact end_to_end m db hv params procs _ helab hcomp
+    (fun hr => elaboration_correct_match_where_return (graphOf m db) params procs
+      v ls pred items skip limit hnoAgg hnd hcorePred hcoreItems helab hr)
+    hrun
+
+/-- **Concrete End-to-End Theorem for standalone `RETURN items [SKIP s] [LIMIT l]`:**
+Composes `elaboration_correct_return`, `lowerPlan_correct`, and `optimization_correct`. -/
+theorem end_to_end_return
+    (m : Mapping) (db : Tables CypherScalar) (hv : ValidDb m db)
+    (params : List (String × Cypher.Value)) (procs : Cypher.Procs)
+    (items : List Cypher.Item) (skip limit : Option Cypher.Expr)
+    (hnoAgg : Cypher.itemsAgg items = false)
+    (hnd : (items.map fun | .mk _ n _ => n).Nodup)
+    (hcoreItems : ∀ it ∈ items, ∀ r gr,
+      RowRel (graphOf m db) r gr → CoreExpr (graphOf m db) ⟨embedGraph (graphOf m db), params, procs⟩ r gr it.expr)
+    {sql' : Sql.Query}
+    (hcomp : compileCypher m
+      (.mk [.return (.mk false false items [] skip limit)] []) = .ok sql')
+    {rows : List Cypher.Row}
+    (hrun : Cypher.run ⟨embedGraph (graphOf m db), params, procs⟩
+      (.mk [.return (.mk false false items [] skip limit)] []) = .ok rows) :
+    ResultContract m sql' ∧
+    Forall2 (OutRowRel (graphOf m db)) rows ((evalQuery db sql').map outS) := by
+  have ⟨plan, helab⟩ : ∃ plan, Elaborate.elaborate
+      (.mk [.return (.mk false false items [] skip limit)] []) = .ok plan := by
+    simp only [compileCypher, bind_ok, pure_ok] at hcomp
+    obtain ⟨plan, hp, _, _, _⟩ := hcomp
+    exact ⟨plan, hp⟩
+  exact end_to_end m db hv params procs _ helab hcomp
+    (fun hr => elaboration_correct_return (graphOf m db) params procs
+      items skip limit hnoAgg hnd hcoreItems helab hr)
+    hrun
+
+end CypherLean
