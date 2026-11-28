@@ -81,9 +81,9 @@ theorem lower_sim {m : Mapping} {db : Tables α} (hv : ValidDb m db) :
       obtain ⟨F0, h0, vs, hvs, q0, hq0, ps, hps, e, he, rfl⟩ := h
       exact sim_quantifier hv (lower_sim hv input lvl base octx F0 h0) hq0 hvs hps he
     · have hn : ∀ xs, e ≠ .list xs := fun xs eq => he ⟨xs,eq⟩
-      simp only [lower, hn, bind_ok, ensure_ok, pure_ok, Bool.and_eq_true] at h
-      obtain ⟨F0,hi,a,hx,_,⟨ha,hc⟩,p,hp,rfl⟩ := h
-      exact sim_arrayQuant hv hn (lower_sim hv input lvl base octx F0 hi) hx ha hc hp
+      simp only [lower, hn, bind_ok, ensure_ok, pure_ok] at h
+      obtain ⟨F0,hi,a,hx,_,ha,p,hp,rfl⟩ := h
+      exact sim_arrayQuant hv hn (lower_sim hv input lvl base octx F0 hi) hx ha hp
   | .graphDistinct fields mode bulk input, lvl, base, octx, F, h => by
     cases mode <;> try solve | simp [lower] at h
     simp only [lower, bind_ok] at h

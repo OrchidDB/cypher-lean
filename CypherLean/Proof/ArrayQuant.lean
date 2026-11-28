@@ -72,12 +72,43 @@ private theorem quant_result (db : Tables α) (T : Stack α) (a p : Sql.Expr) (k
         List.contains_eq_any_beq, List.any_map, Function.comp_def, choose, boolCell, isEmpty_filter, unknown, distribute]
       all_goals split <;> simp_all [truth, unknown, distribute, tailEmpty]
 
+private theorem ctxSlot_mask (n : Nat) (b : String) :
+    ∀ ctx : Ctx, ctxSlot (ctx.map fun p => if p.2.levelsBelow n then p else (p.1, .untracked)) b =
+      (ctxSlot ctx b).map fun s => if s.levelsBelow n then s else .untracked
+  | [] => rfl
+  | hd :: tl => by
+    simp only [List.map_cons, ctxSlot, List.find?]
+    by_cases hlb : hd.2.levelsBelow n = true <;> by_cases hbe : (hd.1 == b) = true
+    · simp [Option.map, hlb, hbe]
+    · have hbe' : (hd.1 == b) = false := by cases hc : (hd.1 == b) <;> simp_all
+      simp only [hlb, ↓reduceIte, hbe']
+      exact ctxSlot_mask n b tl
+    · simp [Option.map, hlb, hbe]
+    · have hbe' : (hd.1 == b) = false := by cases hc : (hd.1 == b) <;> simp_all
+      simp only [hlb, Bool.false_eq_true, ↓reduceIte, hbe']
+      exact ctxSlot_mask n b tl
+
+private theorem agrees_mask_below {m : Mapping} {db : Tables α} {n : Nat} {g : BRow α} {T : Stack α}
+    {ctx : Ctx} (h : Agrees m db ctx g T) :
+    Agrees m db (ctx.map fun p => if p.2.levelsBelow n then p else (p.1, .untracked)) g T := by
+  intro b s hs
+  rw [ctxSlot_mask] at hs
+  cases h0 : ctxSlot ctx b with
+  | none => simp [h0] at hs
+  | some s0 =>
+    rw [h0] at hs
+    simp only [Option.map, Option.some.injEq] at hs
+    by_cases hlb : s0.levelsBelow n = true
+    · rw [if_pos hlb] at hs; subst hs; exact h b s0 h0
+    · rw [if_neg hlb] at hs; subst hs; trivial
+
 theorem sim_arrayQuant {m : Mapping} {db : Tables α} (hv : ValidDb m db) {lvl base : Nat}
     {octx : Ctx} {input : Node} {F : Frag} {kind : QuantifierKind} {item out : String}
     {e pred : GraphIR.Expr} {a p : Sql.Expr} (hn : ∀ xs, e ≠ .list xs)
     (ih : Sim m db lvl base octx input F) (he : lowerExpr F.ctx e = .ok a)
-    (ha : a.levelsBelow (lvl+1)) (hc : F.ctx.all (·.2.levelsBelow (lvl+1)))
-    (hp : lowerExpr ((item,.val (.col (lvl+1) 0 "value")) :: F.ctx) pred = .ok p) :
+    (ha : a.levelsBelow (lvl+1))
+    (hp : lowerExpr ((item,.val (.col (lvl+1) 0 "value")) ::
+      F.ctx.map fun p => if p.2.levelsBelow (lvl+1) then p else (p.1, .untracked)) pred = .ok p) :
     Sim m db lvl base octx (.graphQuantifier kind item e pred out input)
       ⟨F.froms,F.conds,(out,.val (arrayQuantSql kind a p)) :: F.ctx⟩ := by
   intro S lv r hs h0 hag hcl
@@ -99,7 +130,13 @@ theorem sim_arrayQuant {m : Mapping} {db : Tables α} (hv : ValidDb m db) {lvl b
       congr 1
       apply List.map_congr_left
       intro c _
-      have pushed := hx.push (by simpa [hs] using hc) [[elemRow c]]
+      have hfc : (F.ctx.map fun p => if p.2.levelsBelow (lvl+1) then p else (p.1, .untracked)).all
+          (·.2.levelsBelow (lvl+1)) = true := by
+        simp only [List.all_eq_true, List.mem_map, forall_exists_index, and_imp, forall_apply_eq_imp_iff₂]
+        intro q _
+        split <;> simp_all [Slot.levelsBelow]
+      have hxf := agrees_mask_below (n := lvl+1) hx
+      have pushed := hxf.push (by simp [hs, hfc]) [[elemRow c]]
       have itemValue : ofCell c = ofCell (evalExpr db ((S ++ [lv]) ++ [[elemRow c]]) [] (.col (lvl+1) 0 "value")) := by
         have width : lvl+1 = (S ++ [lv]).length := by simp [hs]
         rw [evalExpr, width, lookupCol_derived]

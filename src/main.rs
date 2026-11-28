@@ -177,6 +177,28 @@ fn run_lean(request: &Value) -> Result<Value, String> {
     Ok(value)
 }
 
+fn json_to_ir_value(v: &Value) -> orchiddb::ir::value::Value {
+    use orchiddb::ir::value::Value as IrVal;
+    match v {
+        Value::Null => IrVal::Null,
+        Value::Bool(b) => IrVal::Bool(*b),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                IrVal::Int(i)
+            } else {
+                IrVal::Float(n.as_f64().unwrap_or(0.0))
+            }
+        }
+        Value::String(s) => IrVal::String(s.clone()),
+        Value::Array(xs) => IrVal::List(xs.iter().map(json_to_ir_value).collect()),
+        Value::Object(m) => IrVal::Map(
+            m.iter()
+                .map(|(k, val)| (k.clone(), json_to_ir_value(val)))
+                .collect(),
+        ),
+    }
+}
+
 fn run() -> Result<(), String> {
     let args = env::args().skip(1).collect::<Vec<_>>();
     if args.first().map(String::as_str) == Some("--spec-server") {
@@ -188,16 +210,36 @@ fn run() -> Result<(), String> {
             .join()
             .map_err(|_| "spec server panicked".to_string())?;
     }
-    let (mapping_file, emit) = match args.as_slice() {
-        [mapping] => (mapping, "ir"),
-        [mapping, flag, emit] if flag == "--emit" => (mapping, emit.as_str()),
-        _ => {
-            return Err(
-                "usage: cypher-lean MAPPING.json [--emit explain|graph|ir|sql] < query.cypher"
-                    .into(),
-            );
+    if args.is_empty() {
+        return Err(
+            "usage: cypher-lean MAPPING.json [--emit explain|graph|ir|sql] [--params JSON] < query.cypher"
+                .into(),
+        );
+    }
+    let mapping_file = &args[0];
+    let mut emit = "ir";
+    let mut params_map: std::collections::BTreeMap<String, orchiddb::ir::value::Value> =
+        Default::default();
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--emit" => {
+                i += 1;
+                emit = args.get(i).map(String::as_str).ok_or("missing value for --emit")?;
+            }
+            "--params" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value for --params")?;
+                let parsed: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+                let obj = parsed.as_object().ok_or("--params must be a JSON object")?;
+                for (k, v) in obj {
+                    params_map.insert(k.clone(), json_to_ir_value(v));
+                }
+            }
+            other => return Err(format!("unknown argument {other}")),
         }
-    };
+        i += 1;
+    }
     if !matches!(emit, "explain" | "graph" | "ir" | "sql") {
         return Err(format!("unknown output format {emit}"));
     }
@@ -212,7 +254,7 @@ fn run() -> Result<(), String> {
     // with any mapping-declared PostgreSQL functions registered in the operator table.
     let op_table = Arc::new(MappingOperatorTable::from_mapping(&mapping));
     let plan = with_operator_table(op_table, || {
-        orchiddb::language::cypher::preparation::prepare(&text, &Default::default(), None)
+        orchiddb::language::cypher::preparation::prepare(&text, &params_map, None)
     })
     .map_err(|e| e.to_string())?;
     if emit == "explain" {

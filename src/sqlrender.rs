@@ -338,25 +338,40 @@ fn render_expr(v: &Json, lvl: usize, mapping: &Json) -> Result<Expr, String> {
     if let Some(sp) = obj.get("strPred") {
         let a = render_expr(&sp["a"], lvl, mapping)?;
         let b = render_expr(&sp["b"], lvl, mapping)?;
-        return Ok(match sp["op"].as_str().ok_or("strPred.op")? {
-            "startsWith" => fn_call("STARTS_WITH", vec![a, b], false, None),
-            "endsWith" => Expr::Nested(Box::new(Expr::BinaryOp {
-                left: Box::new(fn_call(
-                    "RIGHT",
-                    vec![a, fn_call("CHAR_LENGTH", vec![b.clone()], false, None)],
-                    false,
-                    None,
-                )),
-                op: BinaryOperator::Eq,
-                right: Box::new(b),
-            })),
-            "contains" => Expr::Nested(Box::new(Expr::BinaryOp {
-                left: Box::new(fn_call("STRPOS", vec![a, b], false, None)),
-                op: BinaryOperator::Gt,
-                right: Box::new(num_expr(0)),
-            })),
+        let op = sp["op"].as_str().ok_or("strPred.op")?;
+        let unbox = |e: &Expr, name: &str| {
+            let e_sql = match e {
+                Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(_) | Value::Null, .. }) => format!("({e})::TEXT"),
+                _ => format!("({e})"),
+            };
+            format!(
+                "CASE WHEN {name} IS NULL THEN NULL \
+                 WHEN pg_typeof({name})::TEXT = 'jsonb' THEN \
+                   CASE WHEN jsonb_typeof({name}::TEXT::JSONB) = 'string' THEN ({name}::TEXT::JSONB #>> '{{}}') ELSE NULL END \
+                 ELSE {name}::TEXT END",
+                name = name
+            )
+            .replace("__E__", &e_sql)
+        };
+        let a_in = match &a {
+            Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(_) | Value::Null, .. }) => format!("({a})::TEXT"),
+            _ => format!("({a})"),
+        };
+        let b_in = match &b {
+            Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(_) | Value::Null, .. }) => format!("({b})::TEXT"),
+            _ => format!("({b})"),
+        };
+        let sa = unbox(&a, "_a");
+        let sb = unbox(&b, "_b");
+        let pred = match op {
+            "startsWith" => format!("STARTS_WITH(({sa}), ({sb}))"),
+            "endsWith" => format!("(RIGHT(({sa}), CHAR_LENGTH(({sb}))) = ({sb}))"),
+            "contains" => format!("(STRPOS(({sa}), ({sb})) > 0)"),
             other => return Err(format!("unknown strPred op: {other}")),
-        });
+        };
+        return pg_expr(&format!(
+            "(SELECT {pred} FROM (SELECT {a_in} AS _a, {b_in} AS _b OFFSET 0) AS _sp)"
+        ));
     }
     if let Some(f) = obj.get("fn") {
         let name = f["name"].as_str().ok_or("fn.name")?;
@@ -765,7 +780,9 @@ fn is_jsonb_expr(v: &Json) -> bool {
         return array_needs_jsonb(xs);
     }
     if let Some(a) = obj.get("arith") {
-        return is_jsonb_expr(&a["a"]) || is_jsonb_expr(&a["b"]);
+        return is_jsonb_expr(&a["a"])
+            || is_jsonb_expr(&a["b"])
+            || (a["op"].as_str() == Some("add") && is_array_expr(&a["a"]) != is_array_expr(&a["b"]));
     }
     if let Some(f) = obj.get("fn")
         && let Some(name) = f.get("name").and_then(Json::as_str)

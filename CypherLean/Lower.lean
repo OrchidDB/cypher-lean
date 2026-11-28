@@ -755,8 +755,9 @@ def lower (m : Mapping) (lvl base : Nat) (octx : Ctx) : Node → Except String F
   | .graphQuantifier kind item e pred output input => do
     let F ← lower m lvl base octx input
     let a ← lowerExpr F.ctx e
-    ensure (a.levelsBelow (lvl+1) && F.ctx.all (·.2.levelsBelow (lvl+1))) "quantifier inputs must be plain values"
-    let p ← lowerExpr ((item, .val (.col (lvl+1) 0 "value")) :: F.ctx) pred
+    ensure (a.levelsBelow (lvl+1)) "quantifier inputs must be plain values"
+    let fctx := F.ctx.map fun p => if p.2.levelsBelow (lvl+1) then p else (p.1, .untracked)
+    let p ← lowerExpr ((item, .val (.col (lvl+1) 0 "value")) :: fctx) pred
     pure ⟨F.froms, F.conds, (output, .val (arrayQuantSql kind a p)) :: F.ctx⟩
   | .graphDistinct fields .row _ input => do
     lowerStage lvl base (← lower m lvl base octx input) (some fields) [] 0 none
