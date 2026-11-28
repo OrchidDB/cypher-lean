@@ -149,7 +149,13 @@ fn render_expr(v: &Json, lvl: usize, mapping: &Json) -> Result<Expr, String> {
         return render_lit(lit);
     }
     if let Some(c) = obj.get("cmp") {
-        let op = match c["op"].as_str().ok_or("cmp.op")? {
+        let op_str = c["op"].as_str().ok_or("cmp.op")?;
+        let lhs = render_expr(&c["a"], lvl, mapping)?;
+        let rhs = render_expr(&c["b"], lvl, mapping)?;
+        if is_array_expr(&c["a"]) || is_array_expr(&c["b"]) {
+            return render_array_cmp(op_str, &lhs, &rhs);
+        }
+        let op = match op_str {
             "eq" => BinaryOperator::Eq,
             "ne" => BinaryOperator::NotEq,
             "lt" => BinaryOperator::Lt,
@@ -159,9 +165,9 @@ fn render_expr(v: &Json, lvl: usize, mapping: &Json) -> Result<Expr, String> {
             other => return Err(format!("unknown cmp op: {other}")),
         };
         return Ok(Expr::Nested(Box::new(Expr::BinaryOp {
-            left: Box::new(render_expr(&c["a"], lvl, mapping)?),
+            left: Box::new(lhs),
             op,
-            right: Box::new(render_expr(&c["b"], lvl, mapping)?),
+            right: Box::new(rhs),
         })));
     }
     if let Some(a) = obj.get("arith") {
@@ -301,15 +307,6 @@ fn render_expr(v: &Json, lvl: usize, mapping: &Json) -> Result<Expr, String> {
         let cast_f64 = |e: Expr| cast_ty(e, ast::DataType::DoublePrecision);
         let cast_num = |e: Expr| cast_ty(e, ast::DataType::Numeric(ast::ExactNumberInfo::None));
         let cast_text = |e: Expr| cast_ty(e, ast::DataType::Text);
-        let cast_bool = |e: Expr| cast_ty(e, ast::DataType::Boolean);
-        let pg_expr = |sql: &str| -> Result<Expr, String> {
-            use datafusion::sql::sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
-            Parser::new(&PostgreSqlDialect {})
-                .try_with_sql(sql)
-                .map_err(|e| e.to_string())?
-                .parse_expr()
-                .map_err(|e| e.to_string())
-        };
         return Ok(match (name, args.as_slice()) {
             ("pi", []) => fn_call("PI", vec![], false, None),
             ("e", []) => fn_call("EXP", vec![cast_f64(num_expr(1))], false, None),
@@ -510,6 +507,81 @@ fn render_expr(v: &Json, lvl: usize, mapping: &Json) -> Result<Expr, String> {
         return Ok(Expr::Subquery(Box::new(render_query(q, lvl + 1, mapping)?)));
     }
     Err(format!("unsupported SQL expr: {v}"))
+}
+
+fn pg_expr(sql: &str) -> Result<Expr, String> {
+    use datafusion::sql::sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
+    Parser::new(&PostgreSqlDialect {})
+        .try_with_sql(sql)
+        .map_err(|e| e.to_string())?
+        .parse_expr()
+        .map_err(|e| e.to_string())
+}
+
+fn is_array_expr(v: &Json) -> bool {
+    let Some(obj) = v.as_object() else {
+        return false;
+    };
+    if obj.contains_key("array") {
+        return true;
+    }
+    if let Some(f) = obj.get("fn")
+        && let Some(name) = f.get("name").and_then(Json::as_str)
+    {
+        return matches!(
+            name.to_ascii_lowercase().as_str(),
+            "cypher_range" | "tail" | "split"
+        );
+    }
+    if let Some(a) = obj.get("agg") {
+        return a.get("fn").and_then(Json::as_str) == Some("collect");
+    }
+    false
+}
+
+fn render_array_cmp(op: &str, lhs: &Expr, rhs: &Expr) -> Result<Expr, String> {
+    match op {
+        "eq" | "ne" => {
+            let eq_sql = format!(
+                "(SELECT CASE \
+                 WHEN _a IS NULL OR _b IS NULL THEN NULL \
+                 WHEN CARDINALITY(_a) <> CARDINALITY(_b) THEN FALSE \
+                 WHEN EXISTS (SELECT 1 FROM generate_series(1, CARDINALITY(_a)) AS _g(i) WHERE _a[i] <> _b[i]) THEN FALSE \
+                 WHEN EXISTS (SELECT 1 FROM generate_series(1, CARDINALITY(_a)) AS _g(i) WHERE _a[i] IS NULL OR _b[i] IS NULL) THEN NULL \
+                 ELSE TRUE END \
+                 FROM (SELECT ({lhs}) AS _a, ({rhs}) AS _b) AS _p)"
+            );
+            if op == "ne" {
+                pg_expr(&format!("(NOT {eq_sql})"))
+            } else {
+                pg_expr(&eq_sql)
+            }
+        }
+        "lt" | "le" | "gt" | "ge" => {
+            let sym = match op {
+                "lt" => "<",
+                "le" => "<=",
+                "gt" => ">",
+                "ge" => ">=",
+                _ => unreachable!(),
+            };
+            pg_expr(&format!(
+                "(SELECT CASE \
+                 WHEN _a IS NULL OR _b IS NULL THEN NULL \
+                 WHEN _diff.i IS NOT NULL THEN \
+                   CASE WHEN _a[_diff.i] IS NULL OR _b[_diff.i] IS NULL THEN NULL \
+                        ELSE (_a[_diff.i] {sym} _b[_diff.i]) END \
+                 ELSE (CARDINALITY(_a) {sym} CARDINALITY(_b)) END \
+                 FROM (SELECT ({lhs}) AS _a, ({rhs}) AS _b) AS _p \
+                 LEFT JOIN LATERAL ( \
+                   SELECT i FROM generate_series(1, LEAST(CARDINALITY(_a), CARDINALITY(_b))) AS _g(i) \
+                   WHERE _a[i] IS NULL OR _b[i] IS NULL OR _a[i] <> _b[i] \
+                   ORDER BY i LIMIT 1 \
+                 ) AS _diff ON TRUE)"
+            ))
+        }
+        other => Err(format!("unknown cmp op: {other}")),
+    }
 }
 
 fn find_eq_lit(expr: &Json, lvl: usize, pos: usize, col: &str) -> Option<Json> {
