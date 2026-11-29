@@ -1,12 +1,36 @@
 # cypher-lean
 
-A Lean 4 compiler and proof suite for translating read-only openCypher 9 queries over mapped relational tables into SQL IR. It compiles to a static library (`libCypherLean`) linked into the `cypher-lean` Rust CLI and used by [OrchidDB](https://github.com/OrchidDB).
+A graph pattern and a relational query can ask the same question about the same data. **cypher-lean aims to prove that equivalence for read-only Cypher queries.** A mapping tells us how to read tables as a property graph: which rows are nodes, which columns are properties, and which keys connect the endpoints of a relationship. We can then follow a pattern on that graph or evaluate the compiled query on the original tables. The proof compares the two results for every database satisfying the mapping’s key constraints.
 
-Lean 4.19.0, zero external Lean dependencies, no `sorry`, no custom `axiom`.
+## What successful compilation guarantees
 
-## What it does
+**If a Graph IR plan compiles, its optimized SQL IR produces the same rows as the graph plan on every valid database.** Lean proves that the output column names agree and that the two evaluators agree row for row, including duplicate counts, null values, and order in the model. The theorem applies to every successful compilation, so a new schema or query needs no separate lowering proof. [Compiler correctness theorem](CypherLean/Proof/EndToEnd.lean)
 
-Given a relational schema mapping (`examples/mapping.json`) that maps node labels and relationship types to tables and composite keys, and a Cypher query (`examples/optional.cypher`):
+The proof works in three stages:
+
+1. **Give Cypher an executable meaning.** Evaluate the Cypher syntax tree on the mapped graph and show that elaboration preserves its results in Graph IR. The end-to-end theorems compose this step for supported forms of `RETURN`, node matches, and directed single-hop matches when Cypher evaluation succeeds.
+2. **Prove each graph operation by its effect on rows.** A node scan enumerates mapped rows. A hop joins on endpoint keys. An optional match preserves an input row even when the hop finds nothing. The lowering proof combines these local arguments over the structure of the plan. [Lowering proof](CypherLean/Proof/Main.lean)
+3. **Prove each optimization preserves evaluation.** For example, replacing a per-person count with a grouped join must still return zero for a person with no matches. Composing the rewrite proofs with lowering gives the guarantee for the optimized query. The CLI renders the SQL IR as PostgreSQL text, which the project also checks by executing queries against PostgreSQL. [Optimization pipeline](CypherLean/Optimize/Pipeline.lean)
+
+## Two translations using the same mapping
+
+### A node scan with a filter
+
+In the [example mapping](examples/mapping.json), a `Person` is a row of `people`, and its `name` property comes from `display_name`. To prove this translation, pair each node with its source row. Both evaluators read the same tenant value, retain the row when the predicate is true, and project the same name. Two matching people with the same name contribute two rows.
+
+```cypher
+MATCH (p:Person)
+WHERE p.tenant = 1
+RETURN p.name AS person
+```
+
+```sql
+SELECT "t0_0"."display_name" AS "person"
+FROM "people" AS "t0_0"
+WHERE ("t0_0"."tenant" = 1)
+```
+
+### An optional hop
 
 ```cypher
 MATCH (p:Person)
@@ -14,12 +38,25 @@ OPTIONAL MATCH (p)-[:KNOWS]->(e:Employee)
 RETURN p.name AS person, e.name AS employee
 ```
 
-```bash
-./target/debug/cypher-lean examples/mapping.json --emit sql < examples/optional.cypher
-./target/debug/cypher-lean examples/mapping.json --emit sql --params '{"minId": 1}' < query.cypher
+```sql
+SELECT "t0_0"."display_name" AS "person", "t0_2"."display_name" AS "employee"
+FROM "people" AS "t0_0"
+LEFT OUTER JOIN ("links" AS "t0_1" CROSS JOIN "employees" AS "t0_2")
+  ON (("t0_0"."tenant" = "t0_1"."tenant") AND
+      (("t0_0"."id" = "t0_1"."person_id") AND
+       (("t0_1"."tenant" = "t0_2"."tenant") AND
+        ("t0_1"."employee_id" = "t0_2"."id"))))
 ```
 
-Lean validates the plan against the mapping, lowers it to a positional SQL IR (here: `people LEFT JOIN (links, employees)` on the composite `(tenant, id)` keys, projecting `display_name` from FROM positions `0` and `2`), runs the certified filter simplifier, renders PostgreSQL SQL (`--emit sql`, via `sqlparser` AST), and rejects queries that cannot be safely lowered (ambiguous column types, unsafe numeric coercions, division by zero, invalid PostgreSQL output identifiers, missing mappings).
+Fix one person and consider two cases. If the hop succeeds, each matching link and employee contributes one row on both sides. Comparing both tenant and ID at each endpoint keeps people in different tenants distinct even when their IDs coincide. If the hop finds no employee, Cypher keeps the person and binds `e` to null. The left join pads the right side with nulls exactly once, yielding the same row.
+
+To reproduce the second translation with the Rust CLI:
+
+```bash
+./target/debug/cypher-lean examples/mapping.json --emit sql < examples/optional.cypher
+```
+
+The CLI links the Lean compiler as a static library (`libCypherLean`), also used by [OrchidDB](https://github.com/OrchidDB). The proof suite uses Lean 4.19.0 with zero external Lean dependencies, no `sorry`, and no custom `axiom`.
 
 ## What is proved
 

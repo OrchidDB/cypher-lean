@@ -31,6 +31,27 @@ Decisions (2026-11-27):
 - `optimization_correct`: soundness of a `RewritesTo` relation on `Sql.Select`;
   the optimizer emits derivations, so any rule set it uses is covered.
 
+## Candidate future proofs
+
+- **Carry correctness through an optional match and an aggregate.** Start with `MATCH (p:Person) OPTIONAL MATCH (p)-[:KNOWS]->(e:Employee) RETURN p.id AS id, count(e.name) AS n`. Prove that Cypher and optimized SQL IR form the same groups and count the same non-null names. A person with no match contributes a null-padded row, two matching edges to the same named employee contribute twice, and people with the same projected ID belong to the same group. Compose the clause proofs so the end-to-end theorem follows directly from successful compilation and the mapping assumptions.
+- **Characterize a fragment that always compiles.** Start with a labeled node scan, one directed edge, and a projection of mapped scalar properties. State sufficient conditions on endpoint labels, key columns, property types, and output aliases. Then prove that *every* query satisfying those conditions compiles. Paired with correctness, this tells a caller both when translation will succeed and what the result means.
+- **Prove which result orders a client can observe.** For an unordered query, compare bags so every duplicate counts. For `ORDER BY`, characterize the permitted permutations within ties. Prove that when the sort keys determine a unique order, applying `SKIP` and `LIMIT` on either side selects the same sequence. This connects the evaluator’s list semantics to a contract a SQL client can rely on.
+- **Connect mapped keys to database constraints.** For a mapping backed by ordinary node and edge tables, prove that specified primary keys, non-null endpoint columns, and composite foreign keys imply the key and referential-integrity hypotheses used by the graph proofs. For a multi-tenant schema, the argument must match the whole `(tenant, id)` key at each endpoint.
+- **Extend equivalence through PostgreSQL rendering.** Begin with scans, projections, equality filters, and joins over a stated set of scalar types. Give the emitted SQL constructs a PostgreSQL semantics and prove that decoding their result yields the rows of the SQL IR evaluator under the ordering contract above. A first case is an optional hop whose target predicate belongs in `LEFT JOIN … ON`: the rendered statement must retain the source row when every target fails the predicate.
+
+## Candidate optimization proofs
+
+Each candidate pairs a cheaper relational plan with the condition that makes it equivalent. A rule can join the verified optimizer once its proof preserves the result rows, their multiplicities, the required order, and the output contract.
+
+| Candidate | Example rewrite | What to prove |
+|---|---|---|
+| Eliminate a redundant endpoint join | For `MATCH (p:Person)-[:KNOWS]->(e:Employee) RETURN e.id AS id`, read the employee ID from the edge’s foreign key and omit the join to employees. | Every surviving edge refers to exactly one employee on the full composite key. The projected value equals the referenced key component, and the query uses no other employee properties or filters. Parallel edges still produce separate rows. |
+| Remove an unused optional branch | For `MATCH (p:Person) OPTIONAL MATCH (p)-[:HAS_PROFILE]->(x:Profile) RETURN p.name AS name`, scan only people if each person can match at most one profile. | With zero matches, null padding contributes one row. With one match, projection contributes that same row. The cardinality bound must cover matching edges as well as target nodes, since two edges would duplicate the name. |
+| Convert a filtered outer join to an inner join | After an optional employee match, `WITH p, e WHERE e.name IS NOT NULL` lets SQL use an inner join. | The downstream predicate rejects every null-padded row under three-valued logic. A predicate inside the optional pattern has different scope and must still preserve an unmatched person. |
+| Evaluate existence as a semijoin | For `WHERE EXISTS { MATCH (p)-[:KNOWS]->(:Employee) }`, stop searching for each person after the first witness. | A source row survives exactly when the correlated pattern has a match. Multiple witnesses contribute one decision, and repeated source rows each retain their own decision and position. |
+| Prune columns through a subquery | If an outer query reads only an employee name, carry just that value and the columns still needed by inner operators. | Track dependencies through join keys, filters, grouping, and sorting. In particular, dropping an ID before `DISTINCT` can merge two employees with the same name even when the outer query never displays the ID. |
+| Push a row limit into ordered union branches | For two branches combined with `UNION ALL`, take the first `k` rows of each under the final ordering, then merge and take the first `k` overall. | Under a common total ordering with a unique tie-breaker, every discarded row already has at least `k` predecessors in its own branch. For `SKIP s LIMIT k`, retain `s + k` rows per branch and apply the offset only after the merge. |
+
 ## Phases (each ends sorry-free and building)
 1. **Spec**: `Cypher/Syntax` (faithful AST, JSON), `Cypher/Value` (null, bool,
    Int64 with overflow errors, float, string, list, map, node, relationship,
