@@ -842,7 +842,7 @@ private theorem unionPullup_aux (db : Tables α) : ∀ n, UnionPullP db n := fun
           | unnest _ =>
             simp only [unionPullupFroms, evalFroms]
             exact ihF (by simp at hsz; omega) rest _ (Nat.le_refl _)
-          | recTrail _ _ _ _ _ _ _ _ _ _ _ =>
+          | recTrail _ _ _ _ _ _ _ _ _ _ _ _ =>
             simp only [unionPullupFroms, evalFroms]
             exact ihF (by simp at hsz; omega) rest _ (Nat.le_refl _)
         | leftJoin is on =>
@@ -873,7 +873,7 @@ private theorem unionPullup_aux (db : Tables α) : ∀ n, UnionPullP db n := fun
         | unnest _ =>
           simp only [unionPullupItems, crossItems]
           exact ihI (by simp at hsz; omega) rest _ (Nat.le_refl _)
-        | recTrail _ _ _ _ _ _ _ _ _ _ _ =>
+        | recTrail _ _ _ _ _ _ _ _ _ _ _ _ =>
           simp only [unionPullupItems, crossItems]
           exact ihI (by simp at hsz; omega) rest _ (Nat.le_refl _)
 

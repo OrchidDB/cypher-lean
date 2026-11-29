@@ -442,7 +442,7 @@ def lowerVarHop (m : Mapping) (lvl base : Nat) (F : Frag) (s : ExpandSpec)
     let srcCols := (nodeCols tnm).map fun c => ("t." ++ c, Sql.Expr.col sl sp (spre ++ c))
     let priorIds := (prior.filter fun p => p.1 == .table em).map (·.2)
     let item := Sql.Item.recTrail em.table near far em.id tnm.table tnm.key (nodeCols tnm)
-      s.length.min srcKey srcCols priorIds
+      s.length.min srcKey srcCols priorIds []
     pure ⟨F.froms ++ [.item item], F.conds, (s.target, .node lvl f tnm "t.") :: ctx⟩
 
 def lowerExpand (m : Mapping) (lvl base : Nat) (F : Frag) (s : ExpandSpec) : Except String Frag := do

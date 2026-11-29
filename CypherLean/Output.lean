@@ -339,7 +339,7 @@ private def itemColumns (m : Mapping) (outer : TypeStack) (level : TypeLevel) : 
     | _ => none
   | .lateral q => do
     return (← q.outputSchema m (outer ++ [level])).map fun (n, t) => (n, t.resolved)
-  | .recTrail et near far eid tt tk tc _ sk sc prior => do
+  | .recTrail et near far eid tt tk tc _ sk sc prior kf => do
     guard (validOutputName et && validOutputName tt)
     let etab ← lookupUnique m.tables (·.name == et)
     let ttab ← lookupUnique m.tables (·.name == tt)
@@ -347,10 +347,12 @@ private def itemColumns (m : Mapping) (outer : TypeStack) (level : TypeLevel) : 
     guard (far.all fun c => etab.columns.any (·.name == c))
     guard (eid.all fun c => etab.columns.any (·.name == c))
     guard (tk.all fun c => ttab.columns.any (·.name == c))
+    guard (kf.all fun p => p.1 < tk.length && p.1 < near.length && p.1 < sk.length)
     let s := outer ++ [level]
     checkExprs m s false sk
     checkNamedExprs m s sc
     checkExprLists m s prior
+    checkKeyFilters m s kf
     tc.mapM fun c => do
       guard (validOutputName ("t." ++ c))
       let col ← lookupUnique ttab.columns (·.name == c)
@@ -380,6 +382,12 @@ private def checkNamedExprs (m : Mapping) (s : TypeStack) : List (String × Expr
   | (_, e) :: rest => do
     let _ ← e.outputType m s
     checkNamedExprs m s rest
+
+private def checkKeyFilters (m : Mapping) (s : TypeStack) : List (Nat × Expr) → Option Unit
+  | [] => some ()
+  | (_, e) :: rest => do
+    let _ ← e.outputType m s
+    checkKeyFilters m s rest
 
 private def checkExprLists (m : Mapping) (s : TypeStack) : List (List Expr) → Option Unit
   | [] => some ()

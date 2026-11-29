@@ -196,6 +196,46 @@ theorem unionPullup_sound (db : Tables α) (q : Query) :
 
 In contrast, a ranked computed relationship (`ORDER BY score DESC LIMIT 1` inside `LATERAL`) violates `limit = none` and keeps its per-row top-1 semantics.
 
+#### Formally Verified Recursive Predicate Pushdown Across the Fixed-Point Boundary (`CypherLean/Optimize/RecPushdown.lean`)
+
+When an unbounded variable-length traversal (`*1..`, `*0..`) lowers to `Sql.Item.recTrail` (`LATERAL (WITH RECURSIVE ...)`), outer `WHERE` predicates on the target node initially sit outside the fixed point. Whenever the relational mapping guarantees that a key column is preserved across every edge (`near[i] = far[i]`, such as a shared `tenant` partition key in a composite key `(tenant, id)`), `recPushdown` pushes `b.<key> = rhs` **across the `WITH RECURSIVE` boundary** into the base case and both mapped table scans (`_e` and `_t`) inside the recursive step, removing the redundant outer conjunct while leaving non-invariant predicates (like `b.id = 7`) safely outside:
+
+```lean
+theorem recPushdown_sound (db : Tables α) (q : Query) :
+    evalQuery db (recPushdown q) = evalQuery db q
+```
+
+```cypher
+MATCH (a:Person)-[:KNOWS*1..]->(b:Person)
+WHERE b.tenant = 42 AND b.id = 7
+RETURN a.name AS a, b.name AS b
+```
+
+Emitted PostgreSQL SQL (with `tenant = 42` pushed into the base case and recursive step, and `b.id = 7` kept in the outer `WHERE`):
+```sql
+SELECT "t0_0"."name" AS "a", "t0_1"."t.name" AS "b"
+FROM "people" AS "t0_0"
+CROSS JOIN LATERAL (
+  WITH RECURSIVE "__rec" ("_depth", "_visited", "t.tenant", "t.id", "t.name") AS (
+    SELECT 0 AS "_depth", ARRAY[]::TEXT[] AS "_visited",
+           "t0_0"."tenant" AS "t.tenant", "t0_0"."id" AS "t.id", "t0_0"."name" AS "t.name"
+    WHERE ("t0_0"."tenant") IS NOT NULL AND ("t0_0"."id") IS NOT NULL AND ("t0_0"."tenant") = (42)
+    UNION ALL
+    SELECT "_r"."_depth" + 1, "_r"."_visited" || (to_jsonb(ARRAY[("_e"."tenant")::TEXT, ("_e"."eid")::TEXT])::TEXT),
+           "_t"."tenant" AS "t.tenant", "_t"."id" AS "t.id", "_t"."name" AS "t.name"
+    FROM "__rec" AS "_r"
+    INNER JOIN "knows" AS "_e" ON "_r"."t.tenant" = "_e"."tenant" AND "_r"."t.id" = "_e"."src_id"
+    INNER JOIN "people" AS "_t" ON "_e"."tenant" = "_t"."tenant" AND "_e"."dst_id" = "_t"."id"
+    WHERE NOT ((to_jsonb(ARRAY[("_e"."tenant")::TEXT, ("_e"."eid")::TEXT])::TEXT) = ANY("_r"."_visited"))
+      AND "_e"."tenant" = (42) AND "_t"."tenant" = (42)
+  )
+  SELECT "t.tenant", "t.id", "t.name" FROM "__rec" WHERE "_depth" >= 1
+) AS "t0_1"
+WHERE ("t0_1"."t.id" = 7)
+```
+
+`recPushdown` is wired into `optimizeFor` (`CypherLean/Optimize/Pipeline.lean`), so `compileOptimized_verified` and `end_to_end` cover its output with exact bag/order equivalence and re-checked `ResultContract`.
+
 ### 3. OpenCypher 9 specification, elaboration, and composition (`CypherLean/Cypher/`, `CypherLean/Elaborate/`, `CypherLean/Proof/EndToEnd.lean`)
 
 `CypherLean/Cypher/` defines an executable, structurally recursive semantics for read-only openCypher 9 (AST, 64-bit overflow-checked integers, exact IEEE-754 float bits, three-valued logic, `ORDER BY` total order, `DISTINCT`/grouping equivalence, temporal types, scalar/aggregate functions, and static checker).

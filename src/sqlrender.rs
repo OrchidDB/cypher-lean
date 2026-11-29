@@ -1671,6 +1671,19 @@ fn render_item(
                     .collect::<Result<Vec<_>, String>>()
             })
             .collect::<Result<_, _>>()?;
+        let key_filters: Vec<(usize, Expr)> = match rt.get("keyFilters").and_then(|v| v.as_array()) {
+            Some(arr) => arr
+                .iter()
+                .map(|p| {
+                    let idx = p["index"]
+                        .as_u64()
+                        .ok_or("recTrail.keyFilters.index")? as usize;
+                    let expr = render_expr(&p["expr"], lvl, mapping)?;
+                    Ok((idx, expr))
+                })
+                .collect::<Result<Vec<_>, String>>()?,
+            None => Vec::new(),
+        };
 
         let qi = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
         let col_list = target_cols
@@ -1683,15 +1696,20 @@ fn render_item(
             .map(|(n, e)| format!("{e} AS {}", qi(n)))
             .collect::<Vec<_>>()
             .join(", ");
-        let base_where = if src_key.is_empty() {
-            "FALSE".to_string()
+        let mut base_conds: Vec<String> = if src_key.is_empty() {
+            vec!["FALSE".to_string()]
         } else {
             src_key
                 .iter()
                 .map(|k| format!("({k}) IS NOT NULL"))
-                .collect::<Vec<_>>()
-                .join(" AND ")
+                .collect()
         };
+        for (idx, rhs) in &key_filters {
+            if let Some(sk) = src_key.get(*idx) {
+                base_conds.push(format!("({sk}) = ({rhs})"));
+            }
+        }
+        let base_where = base_conds.join(" AND ");
         let edge_id_expr = format!(
             "to_jsonb(ARRAY[{}])::TEXT",
             edge_id
@@ -1718,6 +1736,14 @@ fn render_item(
             .collect::<Vec<_>>()
             .join(" AND ");
         let mut step_where = vec![format!("NOT (({edge_id_expr}) = ANY(\"_r\".\"_visited\"))")];
+        for (idx, rhs) in &key_filters {
+            if let Some(nc) = near.get(*idx) {
+                step_where.push(format!("\"_e\".{} = ({rhs})", qi(nc)));
+            }
+            if let Some(tc) = target_key.get(*idx) {
+                step_where.push(format!("\"_t\".{} = ({rhs})", qi(tc)));
+            }
+        }
         for pid in &prior_ids {
             let eqs = edge_id
                 .iter()

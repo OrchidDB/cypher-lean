@@ -173,13 +173,18 @@ def itemsNoColNames (lvl pos : Nat) (forbidden : List String) : List (Expr × St
   | [] => true
   | (e, _) :: rest => e.noColNames lvl pos forbidden && itemsNoColNames lvl pos forbidden rest
 
+def keyFiltersNoColNames (lvl pos : Nat) (forbidden : List String) : List (Nat × Expr) → Bool
+  | [] => true
+  | (_, e) :: rest => e.noColNames lvl pos forbidden && keyFiltersNoColNames lvl pos forbidden rest
+
 def Item.noColNames (lvl pos : Nat) (forbidden : List String) : Item → Bool
   | .table _ => true
   | .derived q | .lateral q => q.noColNames lvl pos forbidden
   | .unnest e => e.noColNames lvl pos forbidden
-  | .recTrail _ _ _ _ _ _ _ _ sk sc prior =>
+  | .recTrail _ _ _ _ _ _ _ _ sk sc prior kf =>
     exprsNoColNames lvl pos forbidden sk && namedExprsNoColNames lvl pos forbidden sc &&
-      exprListsNoColNames lvl pos forbidden prior
+      exprListsNoColNames lvl pos forbidden prior &&
+      keyFiltersNoColNames lvl pos forbidden kf
 
 def itemListNoColNames (lvl pos : Nat) (forbidden : List String) : List Item → Bool
   | [] => true
@@ -321,15 +326,20 @@ def itemsPullup (lvl : Nat) : List (Expr × String) → List (Expr × String)
   | [] => []
   | (e, n) :: rest => (e.pullup lvl, n) :: itemsPullup lvl rest
 
+def keyFiltersPullup (lvl : Nat) : List (Nat × Expr) → List (Nat × Expr)
+  | [] => []
+  | (idx, e) :: rest => (idx, e.pullup lvl) :: keyFiltersPullup lvl rest
+
 def Item.pullup (lvl : Nat) : Item → Item
   | .table n => .table n
   | .derived q => .derived (q.pullup lvl)
   | .lateral q => .lateral (q.pullup (lvl + 1))
   | .unnest e => .unnest (e.pullup (lvl + 1))
-  | .recTrail et near far eid tt tk tc md sk sc prior =>
+  | .recTrail et near far eid tt tk tc md sk sc prior kf =>
     .recTrail et near far eid tt tk tc md
       (exprsPullup (lvl + 1) sk) (namedExprsPullup (lvl + 1) sc)
       (exprListsPullup (lvl + 1) prior)
+      (keyFiltersPullup (lvl + 1) kf)
 
 def itemListPullup (lvl : Nat) : List Item → List Item
   | [] => []
@@ -676,12 +686,29 @@ private theorem agree_aux (db : Tables α) (lvl p : Nat) (forb : List String) :
         simp only [Item.noColNames] at hnc
         simp only [evalItem, ihE (by simp at hsz; omega) e _ _ [] [] (Nat.le_refl _) hnc
           (hsr.append_right cur) (Or.inr (Or.inr ⟨rfl, rfl⟩))]
-      | recTrail et near far eid tt tk tc md sk sc prior =>
+      | recTrail et near far eid tt tk tc md sk sc prior kf =>
         simp only [Item.noColNames, Bool.and_eq_true] at hnc
+        have hkf : ∀ (l : List (Nat × Expr)), sizeOf l ≤ sizeOf kf →
+            keyFiltersNoColNames lvl p forb l = true →
+            evalKeyFilters db (S2 ++ [cur]) [] l = evalKeyFilters db (S1 ++ [cur]) [] l := by
+          intro l
+          induction l with
+          | nil => intros; rfl
+          | cons q rest ihl =>
+            intro hszl hnol
+            cases q with | mk idx e =>
+            simp only [keyFiltersNoColNames, Bool.and_eq_true] at hnol
+            simp only [evalKeyFilters]
+            have hszp : sizeOf e < sizeOf (Item.recTrail et near far eid tt tk tc md sk sc prior kf) := by
+              have : sizeOf e < sizeOf ((idx, e) :: rest) := by simp; omega
+              simp; omega
+            have hszr : sizeOf rest ≤ sizeOf kf := by simp at hszl ⊢; omega
+            rw [ihE (by omega) e _ _ [] [] (Nat.le_refl _) hnol.1 (hsr.append_right cur) (Or.inr (Or.inr ⟨rfl, rfl⟩)), ihl hszr hnol.2]
         simp only [evalItem,
-          ihV (by simp at hsz; omega) sk _ _ [] [] (Nat.le_refl _) hnc.1.1 (hsr.append_right cur) (Or.inr (Or.inr ⟨rfl, rfl⟩)),
-          ihNE (by simp at hsz; omega) sc _ _ [] [] (Nat.le_refl _) hnc.1.2 (hsr.append_right cur) (Or.inr (Or.inr ⟨rfl, rfl⟩)),
-          ihVL (by simp at hsz; omega) prior _ _ [] [] (Nat.le_refl _) hnc.2 (hsr.append_right cur) (Or.inr (Or.inr ⟨rfl, rfl⟩))]
+          ihV (by simp at hsz; omega) sk _ _ [] [] (Nat.le_refl _) hnc.1.1.1 (hsr.append_right cur) (Or.inr (Or.inr ⟨rfl, rfl⟩)),
+          ihNE (by simp at hsz; omega) sc _ _ [] [] (Nat.le_refl _) hnc.1.1.2 (hsr.append_right cur) (Or.inr (Or.inr ⟨rfl, rfl⟩)),
+          ihVL (by simp at hsz; omega) prior _ _ [] [] (Nat.le_refl _) hnc.1.2 (hsr.append_right cur) (Or.inr (Or.inr ⟨rfl, rfl⟩)),
+          hkf kf (Nat.le_refl _) hnc.2]
     · intro is S1 S2 acc hsz hnc hsr
       cases is with
       | nil => rfl
@@ -793,12 +820,25 @@ private theorem evalItem_agree (db : Tables α) {S : Stack α} {p : Nat} {forb :
   | unnest e =>
     simp only [Item.noColNames] at hnc
     simp only [evalItem, (agree_aux db S.length p forb (sizeOf e)).1 e _ _ [] [] (Nat.le_refl _) hnc hsr (Or.inr (Or.inr ⟨rfl, rfl⟩))]
-  | recTrail et near far eid tt tk tc md sk sc prior =>
+  | recTrail et near far eid tt tk tc md sk sc prior kf =>
     simp only [Item.noColNames, Bool.and_eq_true] at hnc
+    have hkf : ∀ (l : List (Nat × Expr)), keyFiltersNoColNames S.length p forb l = true →
+        evalKeyFilters db (S ++ [a]) [] l = evalKeyFilters db (S ++ [b]) [] l := by
+      intro l
+      induction l with
+      | nil => intro _; rfl
+      | cons q rest ihl =>
+        intro hnol
+        cases q with | mk idx e =>
+        simp only [keyFiltersNoColNames, Bool.and_eq_true] at hnol
+        simp only [evalKeyFilters,
+          (agree_aux db S.length p forb (sizeOf e)).1 e _ _ [] [] (Nat.le_refl _) hnol.1 hsr (Or.inr (Or.inr ⟨rfl, rfl⟩)),
+          ihl hnol.2]
     simp only [evalItem,
-      (agree_aux db S.length p forb (sizeOf sk)).2.1 sk _ _ [] [] (Nat.le_refl _) hnc.1.1 hsr (Or.inr (Or.inr ⟨rfl, rfl⟩)),
-      (agree_aux db S.length p forb (sizeOf sc)).2.2.2.1 sc _ _ [] [] (Nat.le_refl _) hnc.1.2 hsr (Or.inr (Or.inr ⟨rfl, rfl⟩)),
-      (agree_aux db S.length p forb (sizeOf prior)).2.2.1 prior _ _ [] [] (Nat.le_refl _) hnc.2 hsr (Or.inr (Or.inr ⟨rfl, rfl⟩))]
+      (agree_aux db S.length p forb (sizeOf sk)).2.1 sk _ _ [] [] (Nat.le_refl _) hnc.1.1.1 hsr (Or.inr (Or.inr ⟨rfl, rfl⟩)),
+      (agree_aux db S.length p forb (sizeOf sc)).2.2.2.1 sc _ _ [] [] (Nat.le_refl _) hnc.1.1.2 hsr (Or.inr (Or.inr ⟨rfl, rfl⟩)),
+      (agree_aux db S.length p forb (sizeOf prior)).2.2.1 prior _ _ [] [] (Nat.le_refl _) hnc.1.2 hsr (Or.inr (Or.inr ⟨rfl, rfl⟩)),
+      hkf kf hnc.2]
 
 private theorem crossItems_agree (db : Tables α) (S : Stack α) {p : Nat} {forb : List String} :
     ∀ (is : List Item), itemListNoColNames S.length p forb is = true →
@@ -1966,13 +2006,29 @@ private theorem pullup_aux (db : Tables α) : ∀ n, PullP db n := fun n =>
         simp only [Item.pullup, evalItem]
         have hlen : (S ++ [cur]).length = S.length + 1 := by simp
         rw [← hlen, ihE (by simp at hsz; omega) e (S ++ [cur]) [] (Nat.le_refl _) (Or.inr rfl)]
-      | recTrail et near far eid tt tk tc md sk sc prior =>
+      | recTrail et near far eid tt tk tc md sk sc prior kf =>
         simp only [Item.pullup, evalItem]
         have hlen : (S ++ [cur]).length = S.length + 1 := by simp
+        have hkf : ∀ (l : List (Nat × Expr)), sizeOf l ≤ sizeOf kf →
+            evalKeyFilters db (S ++ [cur]) [] (keyFiltersPullup (S ++ [cur]).length l) =
+            evalKeyFilters db (S ++ [cur]) [] l := by
+          intro l
+          induction l with
+          | nil => intro _; rfl
+          | cons q rest ihl =>
+            intro hszl
+            cases q with | mk idx e =>
+            simp only [keyFiltersPullup, evalKeyFilters]
+            have hszp : sizeOf e < sizeOf (Item.recTrail et near far eid tt tk tc md sk sc prior kf) := by
+              have : sizeOf e < sizeOf ((idx, e) :: rest) := by simp; omega
+              simp; omega
+            have hszr : sizeOf rest ≤ sizeOf kf := by simp at hszl ⊢; omega
+            rw [ihE (by omega) e (S ++ [cur]) [] (Nat.le_refl _) (Or.inr rfl), ihl hszr]
         rw [← hlen,
           ihV (by simp at hsz; omega) sk (S ++ [cur]) [] (Nat.le_refl _) (Or.inr rfl),
           ihNE (by simp at hsz; omega) sc (S ++ [cur]) [] (Nat.le_refl _) (Or.inr rfl),
-          ihVL (by simp at hsz; omega) prior (S ++ [cur]) [] (Nat.le_refl _) (Or.inr rfl)]
+          ihVL (by simp at hsz; omega) prior (S ++ [cur]) [] (Nat.le_refl _) (Or.inr rfl),
+          hkf kf (Nat.le_refl _)]
     · intro is S acc hsz
       cases is with
       | nil => rfl

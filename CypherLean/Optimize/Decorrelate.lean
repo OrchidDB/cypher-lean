@@ -66,12 +66,17 @@ def itemsNoLevel (k : Nat) : List (Expr × String) → Bool
   | [] => true
   | (e, _) :: rest => e.noLevel k && itemsNoLevel k rest
 
+def keyFiltersNoLevel (k : Nat) : List (Nat × Expr) → Bool
+  | [] => true
+  | (_, e) :: rest => e.noLevel k && keyFiltersNoLevel k rest
+
 def Item.noLevel (k : Nat) : Item → Bool
   | .table _ => true
   | .derived q | .lateral q => q.noLevel k
   | .unnest e => e.noLevel k
-  | .recTrail _ _ _ _ _ _ _ _ sk sc prior =>
-    exprsNoLevel k sk && namedExprsNoLevel k sc && exprListsNoLevel k prior
+  | .recTrail _ _ _ _ _ _ _ _ sk sc prior kf =>
+    exprsNoLevel k sk && namedExprsNoLevel k sc && exprListsNoLevel k prior &&
+      keyFiltersNoLevel k kf
 
 def itemListNoLevel (k : Nat) : List Item → Bool
   | [] => true
@@ -134,14 +139,19 @@ def itemsShiftDown (k : Nat) : List (Expr × String) → List (Expr × String)
   | [] => []
   | (e, n) :: rest => (e.shiftDown k, n) :: itemsShiftDown k rest
 
+def keyFiltersShiftDown (k : Nat) : List (Nat × Expr) → List (Nat × Expr)
+  | [] => []
+  | (idx, e) :: rest => (idx, e.shiftDown k) :: keyFiltersShiftDown k rest
+
 def Item.shiftDown (k : Nat) : Item → Item
   | .table n => .table n
   | .derived q => .derived (q.shiftDown k)
   | .lateral q => .lateral (q.shiftDown k)
   | .unnest e => .unnest (e.shiftDown k)
-  | .recTrail et near far eid tt tk tc md sk sc prior =>
+  | .recTrail et near far eid tt tk tc md sk sc prior kf =>
     .recTrail et near far eid tt tk tc md
       (exprsShiftDown k sk) (namedExprsShiftDown k sc) (exprListsShiftDown k prior)
+      (keyFiltersShiftDown k kf)
 
 def itemListShiftDown (k : Nat) : List Item → List Item
   | [] => []
@@ -460,15 +470,34 @@ private theorem shiftDown_aux (db : Tables α) : ∀ n, ShiftP db n := fun n =>
         have h1 : (S₁ ++ lv :: S₂) ++ [cur] = S₁ ++ lv :: (S₂ ++ [cur]) := by simp [List.append_assoc]
         have h2 : (S₁ ++ S₂) ++ [cur] = S₁ ++ (S₂ ++ [cur]) := by simp [List.append_assoc]
         rw [h1, h2, ihExpr (by simp at hsz; omega) e S₁ (S₂ ++ [cur]) lv [] (Nat.le_refl _) hno (Or.inr rfl)]
-      | recTrail et near far eid tt tk tc md sk sc prior =>
+      | recTrail et near far eid tt tk tc md sk sc prior kf =>
         simp only [Item.noLevel, Bool.and_eq_true] at hno
         simp only [Item.shiftDown, evalItem]
         have h1 : (S₁ ++ lv :: S₂) ++ [cur] = S₁ ++ lv :: (S₂ ++ [cur]) := by simp [List.append_assoc]
         have h2 : (S₁ ++ S₂) ++ [cur] = S₁ ++ (S₂ ++ [cur]) := by simp [List.append_assoc]
+        have hkf : ∀ (l : List (Nat × Expr)), sizeOf l ≤ sizeOf kf →
+            keyFiltersNoLevel S₁.length l = true →
+            evalKeyFilters db (S₁ ++ lv :: (S₂ ++ [cur])) [] l =
+            evalKeyFilters db (S₁ ++ (S₂ ++ [cur])) [] (keyFiltersShiftDown S₁.length l) := by
+          intro l
+          induction l with
+          | nil => intros; rfl
+          | cons p rest ihl =>
+            intro hszl hnol
+            cases p with | mk idx e =>
+            simp only [keyFiltersNoLevel, Bool.and_eq_true] at hnol
+            simp only [keyFiltersShiftDown, evalKeyFilters]
+            have hszp : sizeOf e < sizeOf (Item.recTrail et near far eid tt tk tc md sk sc prior kf) := by
+              have : sizeOf e < sizeOf ((idx, e) :: rest) := by simp; omega
+              simp; omega
+            have hszr : sizeOf rest ≤ sizeOf kf := by simp at hszl ⊢; omega
+            rw [ihExpr (by omega) e S₁ (S₂ ++ [cur]) lv [] (Nat.le_refl _) hnol.1 (Or.inr rfl),
+              ihl hszr hnol.2]
         rw [h1, h2,
-          ihVals (by simp at hsz; omega) sk S₁ (S₂ ++ [cur]) lv [] (Nat.le_refl _) hno.1.1 (Or.inr rfl),
-          ihNamed (by simp at hsz; omega) sc S₁ (S₂ ++ [cur]) lv [] (Nat.le_refl _) hno.1.2 (Or.inr rfl),
-          ihValLists (by simp at hsz; omega) prior S₁ (S₂ ++ [cur]) lv [] (Nat.le_refl _) hno.2 (Or.inr rfl)]
+          ihVals (by simp at hsz; omega) sk S₁ (S₂ ++ [cur]) lv [] (Nat.le_refl _) hno.1.1.1 (Or.inr rfl),
+          ihNamed (by simp at hsz; omega) sc S₁ (S₂ ++ [cur]) lv [] (Nat.le_refl _) hno.1.1.2 (Or.inr rfl),
+          ihValLists (by simp at hsz; omega) prior S₁ (S₂ ++ [cur]) lv [] (Nat.le_refl _) hno.1.2 (Or.inr rfl),
+          hkf kf (Nat.le_refl _) hno.2]
     · -- List Item
       intro is S₁ S₂ lv acc hsz hno
       cases is with
@@ -717,6 +746,10 @@ def itemsDecorrelate (lvl : Nat) : List (Expr × String) → List (Expr × Strin
   | [] => []
   | (e, n) :: rest => (e.decorrelate lvl, n) :: itemsDecorrelate lvl rest
 
+def keyFiltersDecorrelate (lvl : Nat) : List (Nat × Expr) → List (Nat × Expr)
+  | [] => []
+  | (idx, e) :: rest => (idx, e.decorrelate lvl) :: keyFiltersDecorrelate lvl rest
+
 def Item.decorrelate (lvl : Nat) : Item → Item
   | .table n => .table n
   | .derived q => .derived (q.decorrelate lvl)
@@ -724,10 +757,11 @@ def Item.decorrelate (lvl : Nat) : Item → Item
     let q' := q.decorrelate (lvl + 1)
     if q'.noLevel lvl then .derived (q'.shiftDown lvl) else .lateral q'
   | .unnest e => .unnest (e.decorrelate (lvl + 1))
-  | .recTrail et near far eid tt tk tc md sk sc prior =>
+  | .recTrail et near far eid tt tk tc md sk sc prior kf =>
     .recTrail et near far eid tt tk tc md
       (exprsDecorrelate (lvl + 1) sk) (namedExprsDecorrelate (lvl + 1) sc)
       (exprListsDecorrelate (lvl + 1) prior)
+      (keyFiltersDecorrelate (lvl + 1) kf)
 
 def itemListDecorrelate (lvl : Nat) : List Item → List Item
   | [] => []
@@ -944,13 +978,29 @@ private theorem decorrelate_aux (db : Tables α) : ∀ n, DecP db n := fun n =>
         simp only [Item.decorrelate, evalItem]
         have hlen : S.length + 1 = (S ++ [cur]).length := by simp
         rw [hlen, ihExpr (by simp at hsz; omega) e (S ++ [cur]) [] (Nat.le_refl _) (Or.inr rfl)]
-      | recTrail et near far eid tt tk tc md sk sc prior =>
+      | recTrail et near far eid tt tk tc md sk sc prior kf =>
         simp only [Item.decorrelate, evalItem]
         have hlen : S.length + 1 = (S ++ [cur]).length := by simp
+        have hkf : ∀ (l : List (Nat × Expr)), sizeOf l ≤ sizeOf kf →
+            evalKeyFilters db (S ++ [cur]) [] (keyFiltersDecorrelate (S ++ [cur]).length l) =
+            evalKeyFilters db (S ++ [cur]) [] l := by
+          intro l
+          induction l with
+          | nil => intro _; rfl
+          | cons p rest ihl =>
+            intro hszl
+            cases p with | mk idx e =>
+            simp only [keyFiltersDecorrelate, evalKeyFilters]
+            have hszp : sizeOf e < sizeOf (Item.recTrail et near far eid tt tk tc md sk sc prior kf) := by
+              have : sizeOf e < sizeOf ((idx, e) :: rest) := by simp; omega
+              simp; omega
+            have hszr : sizeOf rest ≤ sizeOf kf := by simp at hszl ⊢; omega
+            rw [ihExpr (by omega) e (S ++ [cur]) [] (Nat.le_refl _) (Or.inr rfl), ihl hszr]
         rw [hlen,
           ihVals (by simp at hsz; omega) sk (S ++ [cur]) [] (Nat.le_refl _) (Or.inr rfl),
           ihNamed (by simp at hsz; omega) sc (S ++ [cur]) [] (Nat.le_refl _) (Or.inr rfl),
-          ihValLists (by simp at hsz; omega) prior (S ++ [cur]) [] (Nat.le_refl _) (Or.inr rfl)]
+          ihValLists (by simp at hsz; omega) prior (S ++ [cur]) [] (Nat.le_refl _) (Or.inr rfl),
+          hkf kf (Nat.le_refl _)]
     · -- List Item
       intro is S acc hsz
       cases is with

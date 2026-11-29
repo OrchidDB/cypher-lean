@@ -129,12 +129,17 @@ def itemsNoCol (lvl pos : Nat) : List (Expr × String) → Bool
   | [] => true
   | (e, _) :: rest => e.noCol lvl pos && itemsNoCol lvl pos rest
 
+def keyFiltersNoCol (lvl pos : Nat) : List (Nat × Expr) → Bool
+  | [] => true
+  | (_, e) :: rest => e.noCol lvl pos && keyFiltersNoCol lvl pos rest
+
 def Item.noCol (lvl pos : Nat) : Item → Bool
   | .table _ => true
   | .derived q | .lateral q => q.noCol lvl pos
   | .unnest e => e.noCol lvl pos
-  | .recTrail _ _ _ _ _ _ _ _ sk sc prior =>
-    exprsNoCol lvl pos sk && namedExprsNoCol lvl pos sc && exprListsNoCol lvl pos prior
+  | .recTrail _ _ _ _ _ _ _ _ sk sc prior kf =>
+    exprsNoCol lvl pos sk && namedExprsNoCol lvl pos sc && exprListsNoCol lvl pos prior &&
+      keyFiltersNoCol lvl pos kf
 
 def itemListNoCol (lvl pos : Nat) : List Item → Bool
   | [] => true
@@ -161,8 +166,9 @@ def Item.noColTop (p : Nat) : Item → Bool
   | .table _ | .derived _ => true
   | .lateral q => q.noCol 0 p
   | .unnest e => e.noCol 0 p
-  | .recTrail _ _ _ _ _ _ _ _ sk sc prior =>
-    exprsNoCol 0 p sk && namedExprsNoCol 0 p sc && exprListsNoCol 0 p prior
+  | .recTrail _ _ _ _ _ _ _ _ sk sc prior kf =>
+    exprsNoCol 0 p sk && namedExprsNoCol 0 p sc && exprListsNoCol 0 p prior &&
+      keyFiltersNoCol 0 p kf
 
 def itemListNoColTop (p : Nat) : List Item → Bool
   | [] => true
@@ -700,12 +706,29 @@ private theorem noCol_aux (db : Tables α) (p : Nat) (name : String) : ∀ n, No
       | unnest e =>
         simp only [Item.noCol] at hnc
         simp only [evalItem, ihE (by simp at hsz; omega) e _ _ [] (Nat.le_refl _) hnc (hsr.append_right cur) (Or.inr rfl)]
-      | recTrail et near far eid tt tk tc md sk sc prior =>
+      | recTrail et near far eid tt tk tc md sk sc prior kf =>
         simp only [Item.noCol, Bool.and_eq_true] at hnc
+        have hkf : ∀ (l : List (Nat × Expr)), sizeOf l ≤ sizeOf kf →
+            keyFiltersNoCol 0 p l = true →
+            evalKeyFilters db (S1 ++ [cur]) [] l = evalKeyFilters db (S2 ++ [cur]) [] l := by
+          intro l
+          induction l with
+          | nil => intros; rfl
+          | cons q rest ihl =>
+            intro hszl hnol
+            cases q with | mk idx e =>
+            simp only [keyFiltersNoCol, Bool.and_eq_true] at hnol
+            simp only [evalKeyFilters]
+            have hszp : sizeOf e < sizeOf (Item.recTrail et near far eid tt tk tc md sk sc prior kf) := by
+              have : sizeOf e < sizeOf ((idx, e) :: rest) := by simp; omega
+              simp; omega
+            have hszr : sizeOf rest ≤ sizeOf kf := by simp at hszl ⊢; omega
+            rw [ihE (by omega) e _ _ [] (Nat.le_refl _) hnol.1 (hsr.append_right cur) (Or.inr rfl), ihl hszr hnol.2]
         simp only [evalItem,
-          ihV (by simp at hsz; omega) sk _ _ [] (Nat.le_refl _) hnc.1.1 (hsr.append_right cur) (Or.inr rfl),
-          ihNE (by simp at hsz; omega) sc _ _ [] (Nat.le_refl _) hnc.1.2 (hsr.append_right cur) (Or.inr rfl),
-          ihVL (by simp at hsz; omega) prior _ _ [] (Nat.le_refl _) hnc.2 (hsr.append_right cur) (Or.inr rfl)]
+          ihV (by simp at hsz; omega) sk _ _ [] (Nat.le_refl _) hnc.1.1.1 (hsr.append_right cur) (Or.inr rfl),
+          ihNE (by simp at hsz; omega) sc _ _ [] (Nat.le_refl _) hnc.1.1.2 (hsr.append_right cur) (Or.inr rfl),
+          ihVL (by simp at hsz; omega) prior _ _ [] (Nat.le_refl _) hnc.1.2 (hsr.append_right cur) (Or.inr rfl),
+          hkf kf (Nat.le_refl _) hnc.2]
     · intro is S1 S2 acc hsz hnc hsr
       cases is with
       | nil => rfl
@@ -815,12 +838,25 @@ private theorem evalItem_top_noCol (db : Tables α) {p : Nat} {name : String} {i
   | unnest e =>
     simp only [Item.noColTop] at hnc
     simp only [evalItem, List.nil_append, (noCol_aux db p name (sizeOf e)).1 e [a] [b] [] (Nat.le_refl _) hnc hsr (Or.inr rfl)]
-  | recTrail et near far eid tt tk tc md sk sc prior =>
+  | recTrail et near far eid tt tk tc md sk sc prior kf =>
     simp only [Item.noColTop, Bool.and_eq_true] at hnc
+    have hkf : ∀ (l : List (Nat × Expr)), keyFiltersNoCol 0 p l = true →
+        evalKeyFilters db [a] [] l = evalKeyFilters db [b] [] l := by
+      intro l
+      induction l with
+      | nil => intro _; rfl
+      | cons q rest ihl =>
+        intro hnol
+        cases q with | mk idx e =>
+        simp only [keyFiltersNoCol, Bool.and_eq_true] at hnol
+        simp only [evalKeyFilters,
+          (noCol_aux db p name (sizeOf e)).1 e [a] [b] [] (Nat.le_refl _) hnol.1 hsr (Or.inr rfl),
+          ihl hnol.2]
     simp only [evalItem, List.nil_append,
-      (noCol_aux db p name (sizeOf sk)).2.1 sk [a] [b] [] (Nat.le_refl _) hnc.1.1 hsr (Or.inr rfl),
-      (noCol_aux db p name (sizeOf sc)).2.2.2.1 sc [a] [b] [] (Nat.le_refl _) hnc.1.2 hsr (Or.inr rfl),
-      (noCol_aux db p name (sizeOf prior)).2.2.1 prior [a] [b] [] (Nat.le_refl _) hnc.2 hsr (Or.inr rfl)]
+      (noCol_aux db p name (sizeOf sk)).2.1 sk [a] [b] [] (Nat.le_refl _) hnc.1.1.1 hsr (Or.inr rfl),
+      (noCol_aux db p name (sizeOf sc)).2.2.2.1 sc [a] [b] [] (Nat.le_refl _) hnc.1.1.2 hsr (Or.inr rfl),
+      (noCol_aux db p name (sizeOf prior)).2.2.1 prior [a] [b] [] (Nat.le_refl _) hnc.1.2 hsr (Or.inr rfl),
+      hkf kf hnc.2]
 
 private theorem Forall2_flatMap_rel {β γ : Type} {R1 : β → β → Prop} {R2 : γ → γ → Prop}
     {f g : β → List γ} :
@@ -1712,7 +1748,7 @@ private theorem countDecorrelate_aux (db : Tables α) : ∀ n, CountDecP db n :=
           | unnest _ =>
             simp only [countDecorrelateFroms, evalFroms]
             exact ihF (by simp at hsz; omega) rest _ (Nat.le_refl _)
-          | recTrail _ _ _ _ _ _ _ _ _ _ _ =>
+          | recTrail _ _ _ _ _ _ _ _ _ _ _ _ =>
             simp only [countDecorrelateFroms, evalFroms]
             exact ihF (by simp at hsz; omega) rest _ (Nat.le_refl _)
         | leftJoin is on =>
@@ -1743,7 +1779,7 @@ private theorem countDecorrelate_aux (db : Tables α) : ∀ n, CountDecP db n :=
         | unnest _ =>
           simp only [countDecorrelateItems, crossItems]
           exact ihI (by simp at hsz; omega) rest _ (Nat.le_refl _)
-        | recTrail _ _ _ _ _ _ _ _ _ _ _ =>
+        | recTrail _ _ _ _ _ _ _ _ _ _ _ _ =>
           simp only [countDecorrelateItems, crossItems]
           exact ihI (by simp at hsz; omega) rest _ (Nat.le_refl _)
 

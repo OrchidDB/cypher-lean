@@ -49,6 +49,7 @@ import CypherLean.Optimize.Decorrelate
 import CypherLean.Optimize.CountDecorrelate
 import CypherLean.Optimize.PullupDecorrelate
 import CypherLean.Optimize.UnionPullup
+import CypherLean.Optimize.RecPushdown
 import CypherLean.Optimize.Pipeline
 import CypherLean.Proof.EndToEnd
 

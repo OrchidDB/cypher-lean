@@ -742,11 +742,12 @@ theorem row_var_unbounded {s : ExpandSpec} {em : EdgeMapping} {near far : List S
       ((evalFroms db S [.item (.recTrail em.table near far em.id tnm.table tnm.key (nodeCols tnm)
           s.length.min (nodeKey sl sp snm spre)
           ((nodeCols tnm).map fun c => ("t." ++ c, Sql.Expr.col sl sp (spre ++ c)))
-          ((prior.filter fun p => p.1 == .table em).map (·.2)))] [lv]).filter fun lv' =>
+          ((prior.filter fun p => p.1 == .table em).map (·.2)) [])] [lv]).filter fun lv' =>
         holdsAll db (S ++ [lv']) []) := by
   have hh : ∀ lv' : Level α, holdsAll db (S ++ [lv']) [] = true := fun _ => rfl
   rw [List.filter_eq_self.mpr (fun x _ => hh x)]
-  simp only [evalFroms, evalItem, List.flatMap_cons, List.flatMap_nil, List.append_nil]
+  simp only [evalFroms, evalItem, evalKeyFilters, evalRecTrailKeyFiltered, List.isEmpty_nil, ↓reduceIte,
+    List.flatMap_cons, List.flatMap_nil, List.append_nil]
   have hok := okRel_of_filter hu
   obtain ⟨_, hk2, hk3⟩ := okRel_parts hok.2
   have htm : tnm ∈ m.nodes := by

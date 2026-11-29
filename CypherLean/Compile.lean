@@ -43,7 +43,7 @@ partial def Item.json : Item → Json
   | .derived q => Json.mkObj [("derived", q.json)]
   | .unnest e => Json.mkObj [("unnest", e.json)]
   | .lateral q => Json.mkObj [("lateral", q.json)]
-  | .recTrail et near far eid tt tk tc minD sk sc prior =>
+  | .recTrail et near far eid tt tk tc minD sk sc prior kf =>
     Json.mkObj [("recTrail", Json.mkObj [
       ("edgeTable", toJson et),
       ("near", toJson near),
@@ -55,7 +55,8 @@ partial def Item.json : Item → Json
       ("minDepth", toJson minD),
       ("srcKey", Json.arr (sk.map Expr.json).toArray),
       ("srcCols", Json.arr (sc.map fun p => Json.mkObj [("name", toJson p.1), ("expr", p.2.json)]).toArray),
-      ("priorIds", Json.arr (prior.map fun xs => Json.arr (xs.map Expr.json).toArray).toArray)
+      ("priorIds", Json.arr (prior.map fun xs => Json.arr (xs.map Expr.json).toArray).toArray),
+      ("keyFilters", Json.arr (kf.map fun p => Json.mkObj [("index", toJson p.1), ("expr", p.2.json)]).toArray)
     ])]
 
 partial def From.json : From → Json
