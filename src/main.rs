@@ -191,11 +191,26 @@ fn json_to_ir_value(v: &Value) -> orchiddb::ir::value::Value {
         }
         Value::String(s) => IrVal::String(s.clone()),
         Value::Array(xs) => IrVal::List(xs.iter().map(json_to_ir_value).collect()),
-        Value::Object(m) => IrVal::Map(
-            m.iter()
-                .map(|(k, val)| (k.clone(), json_to_ir_value(val)))
-                .collect(),
-        ),
+        Value::Object(m) => {
+            if m.len() == 1 {
+                if let Some(s) = m.get("$date").and_then(Value::as_str) {
+                    if let Ok(tv) = orchiddb::ir::temporal::parse("date", s) {
+                        return IrVal::Temporal(tv);
+                    }
+                }
+                if let Some(s) = m.get("$datetime").and_then(Value::as_str) {
+                    let kind = if s.ends_with('Z') || s.contains('[') { "datetime" } else { "localdatetime" };
+                    if let Ok(tv) = orchiddb::ir::temporal::parse(kind, s) {
+                        return IrVal::Temporal(tv);
+                    }
+                }
+            }
+            IrVal::Map(
+                m.iter()
+                    .map(|(k, val)| (k.clone(), json_to_ir_value(val)))
+                    .collect(),
+            )
+        }
     }
 }
 
@@ -261,11 +276,12 @@ fn run() -> Result<(), String> {
         let rendered = format!("{}\n{:#?}", orchiddb::ir::plan::explain(&plan), plan.root);
         return writeln!(io::stdout().lock(), "{rendered}").map_err(|e| e.to_string());
     }
-    let graph = graphir::plan(&plan)?;
+    let mut graph = graphir::plan(&plan)?;
     if emit == "graph" {
         let rendered = serde_json::to_string_pretty(&graph).map_err(|e| e.to_string())?;
         return writeln!(io::stdout().lock(), "{rendered}").map_err(|e| e.to_string());
     }
+    graphir::elide_disjoint_match_histories(&mut graph);
     let response: Response =
         serde_json::from_value(run_lean(&json!({ "plan": graph, "mapping": mapping }))?)
             .map_err(|e| e.to_string())?;

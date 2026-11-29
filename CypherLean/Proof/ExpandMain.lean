@@ -78,7 +78,7 @@ theorem sim_expand_one {m : Mapping} {db : Tables α} (hv : ValidDb m db) {lvl b
           obtain ⟨_, htk0, _, hreads, rfl⟩ := hF
           have hfr : (s.targetMode != .existing) = false := by simp [hex]
           simp only [hfr, Bool.false_eq_true, if_false]
-          rw [List.append_assoc F.conds]
+          rw [List.append_assoc F.conds, List.append_assoc F.conds]
           apply sim_of_rows _ ih hsc heval
           intro S lv g hS hlv hg hgc
           subst hS
@@ -90,7 +90,7 @@ theorem sim_expand_one {m : Mapping} {db : Tables α} (hv : ValidDb m db) {lvl b
           obtain ⟨_, htk0, _, hreads, rfl⟩ := hF
           have hfr : (s.targetMode != .existing) = true := by simpa using hfresh
           simp only [hfr, if_true]
-          rw [List.append_assoc F.conds]
+          rw [List.append_assoc F.conds, List.append_assoc F.conds]
           apply sim_of_rows _ ih hsc heval
           intro S lv g hS hlv hg hgc
           subst hS
@@ -101,7 +101,7 @@ theorem sim_expand_one {m : Mapping} {db : Tables α} (hv : ValidDb m db) {lvl b
             (by by_cases hi : s.dir = .inbound <;> simp [hi]) rfl hprior hg hgc
       · rw [if_neg hrank] at hF
         simp only [bind_ok, ensure_ok, pure_ok] at hF
-        obtain ⟨_, hfo, _, hreads, tnm, htnm, _, hnd, rfl⟩ := hF
+        obtain ⟨_, hfo, _, hreads, tnm, htnm, _, hsub, _, hnd, rfl⟩ := hF
         simp only [Bool.and_eq_true, beq_iff_eq] at hfo
         have hfresh : s.targetMode ≠ .existing := by simpa using hfo.1
         apply sim_of_rows _ ih hsc heval
@@ -109,7 +109,7 @@ theorem sim_expand_one {m : Mapping} {db : Tables α} (hv : ValidDb m db) {lvl b
         subst hS
         rw [← hlv]
         exact row_ranked hv hlab hfo.2 hu hsrc' (by have := slot_scoped hsrc' hsc2; rwa [hlv]) (by rwa [hlv])
-          hkey' hprops' hfresh (findUnique_filter htnm) hreads (by simpa using hnd) hprior hg hgc
+          hkey' hprops' hfresh (findUnique_filter htnm) (by simpa using hsub) hreads (by simpa using hnd) hprior hg hgc
   · rw [if_neg hsh] at hF
     simp only [lowerVarHop, bind_ok] at hF
     obtain ⟨r, hr, hF⟩ := hF
@@ -135,7 +135,6 @@ theorem sim_expand_one {m : Mapping} {db : Tables α} (hv : ValidDb m db) {lvl b
           rw [hmx] at hF
           simp only [bind_ok, ensure_ok, pure_ok] at hF
           obtain ⟨_, _, rfl⟩ := hF
-          rw [show F.conds = F.conds ++ [] from (List.append_nil _).symm]
           apply sim_of_rows _ ih hsc heval
           intro S lv g hS hlv hg hgc
           subst hS
@@ -151,7 +150,6 @@ theorem sim_expand_one {m : Mapping} {db : Tables α} (hv : ValidDb m db) {lvl b
           · rename_i c cs hq
             simp only [bind_ok, pure_ok] at hF
             obtain ⟨_, rfl, rfl⟩ := hF
-            rw [show F.conds = F.conds ++ [] from (List.append_nil _).symm]
             apply sim_of_rows _ ih hsc heval
             intro S lv g hS hlv hg hgc
             subst hS
@@ -164,13 +162,12 @@ theorem sim_expand_one {m : Mapping} {db : Tables α} (hv : ValidDb m db) {lvl b
           beq_eq_false_iff_ne.mpr hrep
         simp only [hr, Bool.false_eq_true, ↓reduceIte, bind_ok, ensure_ok, pure_ok] at hF
         obtain ⟨_, hz, rfl⟩ := hF
-        have hzero : s.length.min = 0 → labelMatch s.targetLabels snm.label = false := by
+        have hzero : s.length.min = 0 → snm.canMatch s.targetLabels = false := by
           intro h
           simpa [h] using hz
         by_cases hdepth : (decide (s.length.min ≤ 1) && s.length.max.all (1 ≤ ·)) = true
         · simp only [if_pos hdepth]
           simp only [Bool.and_eq_true, decide_eq_true_eq] at hdepth
-          rw [show F.conds = F.conds ++ [] from (List.append_nil _).symm]
           apply sim_of_rows _ ih hsc heval
           intro S lv g hS hlv hg hgc
           subst hS
@@ -180,7 +177,6 @@ theorem sim_expand_one {m : Mapping} {db : Tables α} (hv : ValidDb m db) {lvl b
             hsrc' (by simpa using hsl) (by rwa [hlv]) hprior (by simpa using hpb) hg hgc
         · simp only [if_neg hdepth]
           simp only [Bool.and_eq_true, decide_eq_true_eq] at hdepth
-          rw [show F.conds = F.conds ++ [] from (List.append_nil _).symm]
           apply sim_of_rows _ ih hsc heval
           intro S lv g hS hlv hg hgc
           subst hS

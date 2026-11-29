@@ -205,6 +205,7 @@ instance : Scalar CypherScalar where
   ofLit_null := rfl
   ofLit_bool _ := rfl
   ofLit_zero := rfl
+  nullableList_inj _ _ h := by cases h; rfl
 
 /-! ## Graph Embedding: `PGraph CypherScalar → Cypher.Graph` -/
 
@@ -215,7 +216,7 @@ def embedProps (ps : List (String × Option CypherScalar)) : List (String × Val
   ps.map fun (k, v) => (k, ofCypherScalarOpt v)
 
 def embedNode (i : Nat) (n : GNode CypherScalar) : NodeRec :=
-  ⟨i, [n.label], embedProps n.props⟩
+  ⟨i, n.label :: n.extraLabels, embedProps n.props⟩
 
 def embedEdge (nodes : List (GNode CypherScalar)) (j : Nat) (e : GEdge CypherScalar) : RelRec :=
   ⟨j, e.type, findNodeIdx nodes e.srcLabel e.src, findNodeIdx nodes e.dstLabel e.dst, embedProps e.props⟩

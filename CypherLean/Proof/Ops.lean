@@ -82,28 +82,49 @@ theorem sim_correlate (m : Mapping) (db : Tables α) (lvl base : Nat) (octx : Ct
   exact .cons hag .nil
 
 theorem sim_nodeScan (m : Mapping) (db : Tables α) (lvl base : Nat) (octx : Ctx) (g b : String) (ls : LabelExpr)
-    (nm : NodeMapping) (hnm : findUnique m.nodes (fun nm => labelMatch ls nm.label) s!"node mapping for {b}" = .ok nm) :
-    Sim m db lvl base octx (.graphNodeScan g b ls) ⟨[.item (.table nm.table)], [], [(b, .node lvl base nm "")]⟩ := by
+    (nm : NodeMapping) (hnm : findUnique m.nodes (fun nm => nm.canMatch ls) s!"node mapping for {b}" = .ok nm) :
+    Sim m db lvl base octx (.graphNodeScan g b ls)
+      ⟨[.item (.table nm.table)], labelConds nm lvl base "" ls, [(b, .node lvl base nm "")]⟩ := by
   intro S lv0 r hS h0 _ _
   have hu := findUnique_filter hnm
-  have hmem := (List.mem_filter.mp (by rw [hu]; simp : nm ∈ m.nodes.filter fun nm => labelMatch ls nm.label)).1
+  have hm : nm ∈ m.nodes.filter (fun nm => nm.canMatch ls) := by rw [hu]; simp
+  have ⟨hmem, hcan⟩ := List.mem_filter.mp hm
   refine ⟨_, rfl, ?_, ?_⟩
   rotate_left
   · intro g hg
     obtain ⟨n, _, rfl⟩ := List.mem_map.mp hg
     exact (closed_empty []).setB b _ _
-  rw [nodes_filter m db (labelMatch ls) nm hu]
-  have hf : fragRows db S lv0 ⟨[.item (.table nm.table)], [], [(b, .node lvl base nm "")]⟩ =
-      (db nm.table).map fun row => lv0 ++ [row] := by
-    simp only [fragRows, evalFroms, evalItem, List.flatMap_cons, List.flatMap_nil, List.append_nil, holdsAll]
-    exact List.filter_eq_self.mpr (fun _ _ => rfl)
+  have hnodes : (graphOf m db).nodes.filter (nodeLabelMatch ls) =
+      ((db nm.table).filter (fun row => nodeLabelMatch ls (nodeOf nm row))).map (nodeOf nm) := by
+    simp only [graphOf, List.filter_flatMap]
+    rw [flatMap_unique hu]
+    · rw [List.filter_map]; rfl
+    · intro other _ hother
+      rw [List.filter_map]
+      have hf : (db other.table).filter (fun row => nodeLabelMatch ls (nodeOf other row)) = [] :=
+        List.filter_eq_nil_iff.mpr fun row _ => by
+          simp [nodeLabelMatch_of_not_canMatch hother row]
+      change List.map (nodeOf other) ((db other.table).filter
+        (fun row => nodeLabelMatch ls (nodeOf other row))) = []
+      rw [hf]; rfl
+  rw [hnodes]
+  have hf : fragRows db S lv0
+      ⟨[.item (.table nm.table)], labelConds nm lvl base "" ls, [(b, .node lvl base nm "")]⟩ =
+      ((db nm.table).filter (fun row => nodeLabelMatch ls (nodeOf nm row))).map (fun row => lv0 ++ [row]) := by
+    simp only [fragRows, evalFroms, evalItem, List.flatMap_cons, List.flatMap_nil, List.append_nil, List.filter_map]
+    congr 2
+    funext row
+    apply holdsAll_labelConds (row := row) _ hcan
+    intro c _
+    rw [← hS, ← h0]
+    exact lookupCol_last S lv0 row c
   rw [hf, List.map_map]
   apply Forall2.of_map
   intro row hrow x s hs
   rw [ctxSlot_cons] at hs
   split at hs
   · rename_i hx; subst hx; cases hs
-    refine .inl ⟨hmem, row, hrow, by simp [Function.comp, setB], fun c _ => ?_⟩
+    refine .inl ⟨hmem, row, (List.mem_filter.mp hrow).1, by simp [Function.comp, setB], fun c _ => ?_⟩
     rw [← hS, ← h0]; exact lookupCol_last S lv0 row c
   · simp [ctxSlot] at hs
 

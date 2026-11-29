@@ -188,7 +188,7 @@ private theorem matchNode_target_filter (G : PGraph CypherScalar) (hu : G.Unique
     ∃ ns, matchNode E r1 (.mk (some b) ls2 none) = .ok ns ∧
       Forall2 (fun p gr => RowRel G p.1 gr)
         (ns.filter (·.2 == findNodeIdx G.nodes farLbl farKey))
-        ((G.nodes.filter fun t => t.label == farLbl && labelMatch (elabLabels ls2) t.label && keyEq farKey t.key).map
+        ((G.nodes.filter fun t => t.label == farLbl && nodeLabelMatch (elabLabels ls2) t && keyEq farKey t.key).map
           fun t => setB gr1 b (.node t)) := by
   have haux : ∀ (k : Nat) (ts : List (GNode CypherScalar)),
       (∀ j t, ts[j]? = some t → G.nodes[k + j]? = some t) →
@@ -196,7 +196,7 @@ private theorem matchNode_target_filter (G : PGraph CypherScalar) (hu : G.Unique
         (fun n => if !labelsMatch ls2 n.labels then pure false else propsMatch n.props .null) = .ok ns ∧
       Forall2 (fun nr gt => RowRel G (r1.bindV b (.node nr.id)) (setB gr1 b (.node gt)))
         (ns.filter (·.id == findNodeIdx G.nodes farLbl farKey))
-        (ts.filter fun t => t.label == farLbl && labelMatch (elabLabels ls2) t.label && keyEq farKey t.key) := by
+        (ts.filter fun t => t.label == farLbl && nodeLabelMatch (elabLabels ls2) t && keyEq farKey t.key) := by
     intro k ts
     induction ts generalizing k with
     | nil => intro _; exact ⟨[], rfl, .nil⟩
@@ -209,8 +209,8 @@ private theorem matchNode_target_filter (G : PGraph CypherScalar) (hu : G.Unique
         have hadd : k + (j + 1) = (k + 1) + j := by omega
         rwa [hadd] at h1
       obtain ⟨nsRest, hnsRest, hrelRest⟩ := ih (k + 1) hrest
-      have hlab : labelsMatch ls2 [t.label] = labelMatch (elabLabels ls2) t.label :=
-        labelsMatch_singleton ls2 t.label
+      have hlab : labelsMatch ls2 (t.label :: t.extraLabels) = nodeLabelMatch (elabLabels ls2) t :=
+        labelsMatch_node ls2 t
       have hfind_iff := findNodeIdx_eq_iff hu ht0 farLbl farKey
       have hkey_comm := keyEq_symm t.key farKey
       have heq_cond : (k == findNodeIdx G.nodes farLbl farKey) = (t.label == farLbl && keyEq farKey t.key) := by
@@ -229,7 +229,7 @@ private theorem matchNode_target_filter (G : PGraph CypherScalar) (hu : G.Unique
           have hk := hfind_iff.mpr h2
           simp [hk] at h1
       rw [mapIdxFrom, filterM_cons]
-      cases hlm : labelMatch (elabLabels ls2) t.label with
+      cases hlm : nodeLabelMatch (elabLabels ls2) t with
       | false =>
         refine ⟨nsRest, ?_, ?_⟩
         · simp only [embedNode, hlab, hlm, Bool.not_false, ↓reduceIte, bind, Except.bind, pure, Except.pure]
@@ -320,7 +320,7 @@ theorem matchHop_row (G : PGraph CypherScalar) (hu : G.UniqueNodeKeys)
         keyEq n.key (ends s.dir e).1.2 && !([] : List (GEdge CypherScalar)).contains e then
       let r1 := match s.relBinding with | some x => setB gr0 x (.edge e) | none => gr0
       let far := (ends s.dir e).2
-      (G.nodes.filter fun t => t.label == far.1 && labelMatch s.targetLabels t.label &&
+      (G.nodes.filter fun t => t.label == far.1 && nodeLabelMatch s.targetLabels t &&
         keyEq far.2 t.key).map fun t => setB r1 s.target (.node t)
     else []
   have hexp_eq : expandRow G (hopExpandSpec a b ls2 rv rtypes dir) gr0 = G.edges.flatMap stepFn := by
@@ -461,7 +461,7 @@ theorem matchHop_row (G : PGraph CypherScalar) (hu : G.UniqueNodeKeys)
               ((ns.filter (·.2 == findNodeIdx G.nodes (ends (elabDir dir) e).2.1 (ends (elabDir dir) e).2.2)).map
                 fun p => (p.1, [k], [(k, findNodeIdx G.nodes (ends (elabDir dir) e).2.1 (ends (elabDir dir) e).2.2)]))
               ((G.nodes.filter fun t => t.label == (ends (elabDir dir) e).2.1 &&
-                  labelMatch (elabLabels ls2) t.label && keyEq (ends (elabDir dir) e).2.2 t.key).map
+                  nodeLabelMatch (elabLabels ls2) t && keyEq (ends (elabDir dir) e).2.2 t.key).map
                 fun t => setB gr1 b (.node t)) := by
             simpa using hnsRel.map (f := fun (p : Cypher.Row × Nat) => (p.1, [k], [(k, findNodeIdx G.nodes (ends (elabDir dir) e).2.1 (ends (elabDir dir) e).2.2)]))
               (g := id) (R' := fun c gr => RowRel G c.1 gr) (fun _ _ h => h)
@@ -546,7 +546,7 @@ theorem evalClause_match_hop (G : PGraph CypherScalar) (hu : G.UniqueNodeKeys)
       [.mk none (.mk (.mk (some a) ls1 none) [(.mk rv rtypes none dir none, .mk (some b) ls2 none)])] pred) = .ok t1) :
     ∃ hopRows,
       Forall2 (RowRel G) hopRows
-        ((G.nodes.filter fun n => labelMatch (elabLabels ls1) n.label).flatMap
+        ((G.nodes.filter fun n => nodeLabelMatch (elabLabels ls1) n).flatMap
           fun n => expandRow G (hopExpandSpec a b ls2 rv rtypes dir) (setB emptyRow a (.node n))) ∧
       hopRows.filterM (fun row => match pred with
         | none => pure true
@@ -557,7 +557,7 @@ theorem evalClause_match_hop (G : PGraph CypherScalar) (hu : G.UniqueNodeKeys)
       ∃ rs, (mapIdxFrom embedNode k ns).filterM
         (fun n => if !labelsMatch ls1 n.labels then pure false else propsMatch n.props .null) = .ok rs ∧
       Forall2 (fun nr gn => G.nodes[nr.id]? = some gn) rs
-        (ns.filter fun n => labelMatch (elabLabels ls1) n.label) := by
+        (ns.filter fun n => nodeLabelMatch (elabLabels ls1) n) := by
     intro k ns
     induction ns generalizing k with
     | nil => intro _; exact ⟨[], rfl, .nil⟩
@@ -570,10 +570,10 @@ theorem evalClause_match_hop (G : PGraph CypherScalar) (hu : G.UniqueNodeKeys)
         have hadd : k + (j + 1) = (k + 1) + j := by omega
         rwa [hadd] at h1
       obtain ⟨rsRest, hrsRest, hrelRest⟩ := ih (k + 1) hrest
-      have hlab : labelsMatch ls1 [n.label] = labelMatch (elabLabels ls1) n.label :=
-        labelsMatch_singleton ls1 n.label
+      have hlab : labelsMatch ls1 (n.label :: n.extraLabels) = nodeLabelMatch (elabLabels ls1) n :=
+        labelsMatch_node ls1 n
       rw [mapIdxFrom, filterM_cons]
-      cases hlm : labelMatch (elabLabels ls1) n.label with
+      cases hlm : nodeLabelMatch (elabLabels ls1) n with
       | false =>
         refine ⟨rsRest, ?_, ?_⟩
         · simp only [embedNode, hlab, hlm, Bool.not_false, ↓reduceIte, bind, Except.bind, pure, Except.pure]
@@ -709,7 +709,7 @@ theorem elaboration_correct_match_hop_where_return
   have hsingle : singleHop (hopExpandSpec a b ls2 rv rtypes dir) = true := rfl
   have hhopEval : eval G (.graphExpand (hopExpandSpec a b ls2 rv rtypes dir)
       (.graphNodeScan "default" a (elabLabels ls1))) emptyRow =
-      some ((G.nodes.filter fun n => labelMatch (elabLabels ls1) n.label).flatMap
+      some ((G.nodes.filter fun n => nodeLabelMatch (elabLabels ls1) n).flatMap
         fun n => expandRow G (hopExpandSpec a b ls2 rv rtypes dir) (setB emptyRow a (.node n))) := by
     simp [eval, hsupp, hsingle, List.flatMap_map]
   have hmatchEval : ∃ grs1, eval G n2 emptyRow = some grs1 ∧ Forall2 (RowRel G) t1 grs1 := by

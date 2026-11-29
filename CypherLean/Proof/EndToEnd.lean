@@ -37,15 +37,16 @@ def compileOptimized (req : Request) : Except String Sql.Query := do
 theorem compileOptimized_verified {req : Request} {q' : Sql.Query}
     (h : compileOptimized req = .ok q') :
     ResultContract req.mapping q' ∧ req.plan.root.resultNames = some q'.outputNames ∧
-      ∀ {α} [Scalar α] [DecidableEq α] (db : Tables α), ValidDb req.mapping db →
+      ∀ {α} [Scalar α] [DecidableEq α] (db : Tables α),
+        ValidDb req.mapping db → RefIntegrity req.mapping db →
         run (graphOf req.mapping db) req.plan = some ((evalQuery db q').map outS) := by
   simp only [compileOptimized, bind_ok, pure_ok] at h
   obtain ⟨q, hq, rfl⟩ := h
   obtain ⟨hc, hn, heval⟩ := compile_verified hq
   refine ⟨ResultContract_optimizeFor hc, ?_, ?_⟩
   · rw [optimizeFor_outputNames]; exact hn
-  · intro α _ _ db hv
-    rw [optimizeFor_correct req.mapping db q]
+  · intro α _ _ db hv href
+    rw [optimizeFor_correct req.mapping db hv href q]
     exact heval db hv
 
 /-- Full end-to-end Cypher AST → Graph IR → SQL IR → Optimized SQL IR compiler. -/
@@ -62,7 +63,7 @@ against `q` on `graphOf m db`, the optimized SQL query `sql'` satisfies
 `ResultContract m sql'` and evaluates on `db` to rows in exact
 `Forall2 (OutRowRel (graphOf m db))` correspondence with `Cypher.run`. -/
 theorem end_to_end
-    (m : Mapping) (db : Tables CypherScalar) (hv : ValidDb m db)
+    (m : Mapping) (db : Tables CypherScalar) (hv : ValidDb m db) (href : RefIntegrity m db)
     (params : List (String × Cypher.Value)) (procs : Cypher.Procs)
     (q : Cypher.Query) {plan : GraphIR.Plan} {sql' : Sql.Query}
     (helab : Elaborate.elaborate q = .ok plan)
@@ -82,14 +83,14 @@ theorem end_to_end
   rw [hgrows] at hsql
   cases hsql
   refine ⟨ResultContract_optimizeFor (lowerPlan_resultContract hlower), ?_⟩
-  rw [optimizeFor_correct m db sql]
+  rw [optimizeFor_correct m db hv href sql]
   exact hrel
 
 /-- **Concrete End-to-End Theorem for `MATCH (v:L) [WHERE p] RETURN items [SKIP s] [LIMIT l]`:**
 Composes `elaboration_correct_match_where_return`, `lowerPlan_correct`, and
 `optimizeFor_correct` with zero unproved assumptions. -/
 theorem end_to_end_match_where_return
-    (m : Mapping) (db : Tables CypherScalar) (hv : ValidDb m db)
+    (m : Mapping) (db : Tables CypherScalar) (hv : ValidDb m db) (href : RefIntegrity m db)
     (params : List (String × Cypher.Value)) (procs : Cypher.Procs)
     (v : String) (ls : List String) (pred : Option Cypher.Expr)
     (items : List Cypher.Item) (skip limit : Option Cypher.Expr)
@@ -115,7 +116,7 @@ theorem end_to_end_match_where_return
     simp only [compileCypher, bind_ok, pure_ok] at hcomp
     obtain ⟨plan, hp, _, _, _⟩ := hcomp
     exact ⟨plan, hp⟩
-  exact end_to_end m db hv params procs _ helab hcomp
+  exact end_to_end m db hv href params procs _ helab hcomp
     (fun hr => elaboration_correct_match_where_return (graphOf m db) params procs
       v ls pred items skip limit hnoAgg hnd hcorePred hcoreItems helab hr)
     hrun
@@ -123,7 +124,7 @@ theorem end_to_end_match_where_return
 /-- **Concrete End-to-End Theorem for standalone `RETURN items [SKIP s] [LIMIT l]`:**
 Composes `elaboration_correct_return`, `lowerPlan_correct`, and `optimizeFor_correct`. -/
 theorem end_to_end_return
-    (m : Mapping) (db : Tables CypherScalar) (hv : ValidDb m db)
+    (m : Mapping) (db : Tables CypherScalar) (hv : ValidDb m db) (href : RefIntegrity m db)
     (params : List (String × Cypher.Value)) (procs : Cypher.Procs)
     (items : List Cypher.Item) (skip limit : Option Cypher.Expr)
     (hnoAgg : Cypher.itemsAgg items = false)
@@ -143,7 +144,7 @@ theorem end_to_end_return
     simp only [compileCypher, bind_ok, pure_ok] at hcomp
     obtain ⟨plan, hp, _, _, _⟩ := hcomp
     exact ⟨plan, hp⟩
-  exact end_to_end m db hv params procs _ helab hcomp
+  exact end_to_end m db hv href params procs _ helab hcomp
     (fun hr => elaboration_correct_return (graphOf m db) params procs
       items skip limit hnoAgg hnd hcoreItems helab hr)
     hrun
@@ -154,7 +155,7 @@ Composes `validateMapping` (`graphOf_uniqueNodeKeys`), `elaboration_correct_matc
 optimized PostgreSQL SQL, with zero unproved assumptions. Supports both `->` and `<-`,
 both named (`some r`) and anonymous (`none`) relationships. -/
 theorem end_to_end_match_hop_where_return
-    (m : Mapping) (db : Tables CypherScalar) (hv : ValidDb m db)
+    (m : Mapping) (db : Tables CypherScalar) (hv : ValidDb m db) (href : RefIntegrity m db)
     (hval : validateMapping m = .ok ())
     (params : List (String × Cypher.Value)) (procs : Cypher.Procs)
     (a b : String) (hba : b ≠ a) (rv : Option String) (hrv : rv ≠ some a ∧ rv ≠ some b)
@@ -180,7 +181,7 @@ theorem end_to_end_match_hop_where_return
     simp only [compileCypher, bind_ok, pure_ok] at hcomp
     obtain ⟨plan, hp, _, _, _⟩ := hcomp
     exact ⟨plan, hp⟩
-  exact end_to_end m db hv params procs _ helab hcomp
+  exact end_to_end m db hv href params procs _ helab hcomp
     (fun hr => elaboration_correct_match_hop_where_return (graphOf m db) hu params procs
       a b hba rv hrv ls1 ls2 rtypes dir hdir pred items skip limit
       hnoAgg hnd hcorePred hcoreItems helab hr)

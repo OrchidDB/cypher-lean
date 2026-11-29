@@ -4,6 +4,7 @@ import CypherLean.Optimize.CountDecorrelate
 import CypherLean.Optimize.PullupDecorrelate
 import CypherLean.Optimize.UnionPullup
 import CypherLean.Optimize.MagicSets
+import CypherLean.Optimize.JoinElim
 
 /-!
 # The certified SQL optimization pipeline
@@ -90,24 +91,53 @@ theorem ResultContract_decorrelateChecked {m : Mapping} {q : Query} (h : ResultC
   · rename_i hc; exact checkOutput_sound _ hc
   · exact h
 
+/-- Eliminate redundant PK-FK node joins, keeping the result only when it passes `checkOutput m`. -/
+def joinElimChecked (m : Mapping) (q : Query) : Query :=
+  match checkOutput m (joinElim m q) with
+  | .ok () => joinElim m q
+  | .error _ => q
+
+theorem joinElimChecked_correct {α : Type} [Scalar α] [DecidableEq α]
+    (m : Mapping) (db : Tables α) (hv : ValidDb m db) (href : RefIntegrity m db) (q : Query) :
+    evalQuery db (joinElimChecked m q) = evalQuery db q := by
+  unfold joinElimChecked
+  split
+  · exact joinElim_sound hv href q
+  · rfl
+
+theorem joinElimChecked_outputNames (m : Mapping) (q : Query) :
+    (joinElimChecked m q).outputNames = q.outputNames := by
+  unfold joinElimChecked
+  split
+  · exact joinElim_outputNames m q
+  · rfl
+
+theorem ResultContract_joinElimChecked {m : Mapping} {q : Query} (h : ResultContract m q) :
+    ResultContract m (joinElimChecked m q) := by
+  unfold joinElimChecked
+  split
+  · rename_i hc; exact checkOutput_sound _ hc
+  · exact h
+
 /-! ## The pipeline -/
 
-/-- Decorrelate `LATERAL` joins, then simplify filters. -/
-def optimizeFor (m : Mapping) (q : Query) : Query := optimizeSql (decorrelateChecked m q)
+/-- Decorrelate `LATERAL` joins, eliminate redundant PK-FK joins, then simplify filters. -/
+def optimizeFor (m : Mapping) (q : Query) : Query :=
+  optimizeSql (joinElimChecked m (decorrelateChecked m q))
 
 /-- **`optimizeFor_correct`**: the full SQL optimizer preserves rows, multiplicities
-and order on every database. -/
+and order on every valid database satisfying referential integrity. -/
 theorem optimizeFor_correct {α : Type} [Scalar α] [DecidableEq α]
-    (m : Mapping) (db : Tables α) (q : Query) :
+    (m : Mapping) (db : Tables α) (hv : ValidDb m db) (href : RefIntegrity m db) (q : Query) :
     evalQuery db (optimizeFor m q) = evalQuery db q := by
-  rw [optimizeFor, optimization_correct, decorrelateChecked_correct]
+  rw [optimizeFor, optimization_correct, joinElimChecked_correct m db hv href, decorrelateChecked_correct]
 
 theorem optimizeFor_outputNames (m : Mapping) (q : Query) :
     (optimizeFor m q).outputNames = q.outputNames := by
-  rw [optimizeFor, optimizeSql_outputNames, decorrelateChecked_outputNames]
+  rw [optimizeFor, optimizeSql_outputNames, joinElimChecked_outputNames, decorrelateChecked_outputNames]
 
 theorem ResultContract_optimizeFor {m : Mapping} {q : Query} (h : ResultContract m q) :
     ResultContract m (optimizeFor m q) :=
-  ResultContract_optimize (ResultContract_decorrelateChecked h)
+  ResultContract_optimize (ResultContract_joinElimChecked (ResultContract_decorrelateChecked h))
 
 end CypherLean.Sql

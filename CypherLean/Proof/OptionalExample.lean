@@ -19,7 +19,7 @@ namespace CypherLean.OptionalExample
 
 open GraphIR HopExample
 
-def db : Tables Int := fun t =>
+def db : Tables Val := fun t =>
   if t = "person" then [personRow 1 10, personRow 2 20, personRow 3 30]
   else if t = "knows" then [knowsRow 100 1 2, knowsRow 101 1 2, knowsRow 102 3 1]
   else []
@@ -30,18 +30,18 @@ def cond : Expr := propCmpLit "cypher_eq" "b" "name" (.int 20)
 def inner : Plan := optPlan policy left "g" "a" "b" .out (.allOf ["KNOWS"]) (.allOf ["Person"]) (some cond) "name" "name"
 def outer : Plan := optAfterPlan policy left "g" "a" "b" .out (.allOf ["KNOWS"]) (.allOf ["Person"]) cond "name" "name"
 
-def G : PGraph Int := graphOf mapping db
+def G : PGraph Val := graphOf mapping db
 
 /-- Inside: one row per parallel relationship for person 1, one NULL row each for 2 and 3. -/
 theorem inner_rows :
-    run G inner = some [[("name", .scalar 20)], [("name", .scalar 20)], [("name", .null)], [("name", .null)]] := by
+    run G inner = some [[("name", .scalar (.i 20))], [("name", .scalar (.i 20))], [("name", .null)], [("name", .null)]] := by
   rfl
 
 /-- After: the NULL rows are filtered away. -/
-theorem outer_rows : run G outer = some [[("name", .scalar 20)], [("name", .scalar 20)]] := by
+theorem outer_rows : run G outer = some [[("name", .scalar (.i 20))], [("name", .scalar (.i 20))]] := by
   rfl
 
-def f : Den Int := fun r => cmpG .eq (readProp (r "b") "name") (ofCell (Scalar.ofLit (.int 20)))
+def f : Den Val := fun r => cmpG .eq (readProp (r "b") "name") (ofCell (Scalar.ofLit (.int 20)))
 
 theorem two_unmatched :
     unmatched G .out (.allOf ["KNOWS"]) (.allOf ["Person"]) f "a" "b"

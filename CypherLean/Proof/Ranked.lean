@@ -185,7 +185,7 @@ theorem lateral_eval (db : Tables α) (T0 : Stack α) (ce : ComputedEdge) (tnm :
 /-- An outgoing ranked hop from row `nr` traverses its ranked targets in rank order. -/
 theorem ranked_near {m : Mapping} {db : Tables α} (hv : ValidDb m db) (hlab : (m.nodes.map (·.label)).Nodup)
     {s : ExpandSpec} {g : BRow α} {ce : ComputedEdge} {snm tnm : NodeMapping} {nr : Row α}
-    (hd : s.dir = .out) (hok : okRel s snm.label (.computed ce) = true)
+    (hd : s.dir = .out) (hok : okRel m s snm.label (.computed ce) = true)
     (hsnm : snm ∈ m.nodes) (hnr : nr ∈ db snm.table) (htnm : tnm ∈ m.nodes)
     (htl : tnm.label = (nearFarLabels s.dir (.computed ce)).2) :
     (relEdges m db (.computed ce)).flatMap (hopStep (graphOf m db) s g (nodeOf snm nr)) =
@@ -231,12 +231,13 @@ variable {m : Mapping} {db : Tables α} (hv : ValidDb m db) (hlab : (m.nodes.map
 
 include hv hlab in
 theorem row_ranked (hd : s.dir = .out)
-    (hu : (relList m).filter (okRel s snm.label) = [.computed ce])
+    (hu : (relList m).filter (okRel m s snm.label) = [.computed ce])
     (hsrc : ctxSlot F.ctx s.source = some (.node sl sp snm spre))
     (hsc : (sl != S.length || decide (sp < lv.length)) = true)
     (hFsc : F.ctx.all (fun p => p.2.scoped S.length lv.length) = true)
     (hkey : snm.key ≠ []) (hprops : (ce.properties.map (·.1)).Nodup) (hfresh : s.targetMode ≠ .existing)
     (htnm : m.nodes.filter (fun nm => nm.label == (nearFarLabels s.dir (.computed ce)).2) = [tnm])
+    (hsub : tnm.subtypes = none)
     (hr : readsWithin ce .source snm = true)
     (hnd : (((nodeCols tnm).map (fun c => (Sql.Expr.col (S.length + 1) 0 c, "t." ++ c)) ++
         ce.properties.map (fun p => (lowerP (fun c => Sql.Expr.col sl sp (spre ++ c))
@@ -318,7 +319,7 @@ theorem row_ranked (hd : s.dir = .out)
   rw [hitems] at hlat
   rw [hlat]
   -- the graph side
-  rw [expandRow_node hgs, hop_reduce (n := nodeOf snm nr) hu, ranked_near hv hlab hd hok.2 hsnm hnr htm htl]
+  rw [expandRow_node hgs, hop_reduce (n := nodeOf snm nr) hu (by intro h; exact absurd h hfresh), ranked_near hv hlab hd hok.2 hsnm hnr htm htl]
   have hnn : ∀ x ∈ snm.key.map nr, x.isSome := by
     intro x hx; obtain ⟨c, hc, rfl⟩ := List.mem_map.mp hx; exact (hv.1 snm hsnm).1 nr hnr c hc
   have hstep : ∀ fr ∈ rankTargets ce nr (db tnm.table),
@@ -332,7 +333,13 @@ theorem row_ranked (hd : s.dir = .out)
     rw [hopStep_eq (by rw [cEdge_type]; exact hk1) (by rw [hends]; rfl), hends]
     simp only [nodeOf, (keyEq_iff _ _).mpr ⟨rfl, hnn⟩, Bool.true_and, if_neg hfresh]
     rw [← htl] at htnm
-    rw [hop_targets htnm (by rw [htl]; exact hk3) (tnm.key.map fr)]
+    rw [hop_targets htnm (tnm.key.map fr)]
+    have hlabel : ∀ row, nodeLabelMatch s.targetLabels (nodeOf tnm row : GNode α) = true := by
+      intro row
+      rw [nodeLabelMatch_of_subtypes_none hsub row, ← canMatch_of_subtypes_none hsub]
+      apply nodeCanMatch_of_filter htnm
+      simpa [htl] using hk3
+    simp only [hlabel, Bool.true_and]
     have hnnf : ∀ x ∈ tnm.key.map fr, x.isSome := by
       intro x hx; obtain ⟨c, hc, rfl⟩ := List.mem_map.mp hx; exact (hv.1 tnm htm).1 fr hfr' c hc
     rw [filter_key_unique (key := fun r => tnm.key.map r) (hv.1 tnm htm).2 hfr' hnnf]

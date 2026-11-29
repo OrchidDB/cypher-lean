@@ -68,6 +68,8 @@ class Scalar (α : Type) where
   ofLit_bool : ∀ b, ofLit (.bool b) = some (ofBool b)
   /-- The SQL literal `0` is the count of an empty group. -/
   ofLit_zero : ofLit (.int 0) = some (ofNat 0)
+  /-- Constructing a SQL array preserves its elements. -/
+  nullableList_inj : ∀ xs ys, nullableList xs = nullableList ys → xs = ys
 
 def uniqueBy [DecidableEq β] (f : γ → β) : List γ → List γ
   | [] => []

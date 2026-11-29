@@ -919,12 +919,30 @@ fn render_property_fn(obj_e: &Expr, key_e: &Expr, _raw_obj: &Json, raw_key: &Jso
             _ => None,
         };
         if let Some(tsql) = temporal_sql {
+            // PostgreSQL checks every CASE arm against the input's static type.
+            // Normalize the object arm and cast temporal inputs through text so
+            // both arms also parse for typed columns and JSONB maps.
+            let timestamp = tsql.replace("_o", "(_o::TEXT)::TIMESTAMP");
+            let timestamptz = tsql.replace("_o", "(_o::TEXT)::TIMESTAMPTZ");
+            let extra = if k == "dayOfQuarter" {
+                String::new()
+            } else {
+                let time = tsql.replace("_o", "(_o::TEXT)::TIME");
+                let timetz = tsql.replace("_o", "(_o::TEXT)::TIMETZ");
+                let interval = tsql.replace("_o", "(_o::TEXT)::INTERVAL");
+                format!(
+                    "WHEN pg_typeof(_o) = 'time'::REGTYPE THEN to_jsonb({time}) \
+                     WHEN pg_typeof(_o) = 'timetz'::REGTYPE THEN to_jsonb({timetz}) \
+                     WHEN pg_typeof(_o) = 'interval'::REGTYPE THEN to_jsonb({interval})"
+                )
+            };
             return pg_expr(&format!(
                 "(SELECT CASE \
                  WHEN _o IS NULL THEN NULL \
-                 WHEN pg_typeof(_o)::TEXT = 'jsonb' THEN \
-                   CASE WHEN jsonb_typeof(_o -> {key_e}) = 'null' THEN NULL ELSE _o -> {key_e} END \
-                 ELSE to_jsonb({tsql}) END \
+                 WHEN pg_typeof(_o) IN ('date'::REGTYPE, 'timestamp'::REGTYPE) THEN to_jsonb({timestamp}) \
+                 WHEN pg_typeof(_o) = 'timestamptz'::REGTYPE THEN to_jsonb({timestamptz}) \
+                 {extra} \
+                 ELSE NULLIF(to_jsonb(_o) -> ({key_e})::TEXT, 'null'::JSONB) END \
                  FROM (SELECT ({obj_e}) AS _o OFFSET 0) AS _p)"
             ));
         }

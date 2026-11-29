@@ -24,6 +24,7 @@ import CypherLean.Proof.Computed
 import CypherLean.Proof.Ranked
 import CypherLean.Proof.VarHop
 import CypherLean.Proof.ExpandMain
+import CypherLean.Proof.Undirected
 import CypherLean.Proof.Main
 import CypherLean.Proof.Return
 import CypherLean.Proof.Plan
@@ -54,6 +55,7 @@ import CypherLean.Optimize.UnionPullup
 import CypherLean.Optimize.RecPushdown
 import CypherLean.Optimize.MagicSets
 import CypherLean.Optimize.InnerJoin
+import CypherLean.Optimize.JoinElim
 import CypherLean.Optimize.Pipeline
 import CypherLean.Proof.EndToEnd
 

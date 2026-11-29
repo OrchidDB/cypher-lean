@@ -224,7 +224,7 @@ theorem expandUnbounded_complete {α : Type} [Scalar α] [DecidableEq α]
       match r s.source with
       | .node n =>
         (List.range' s.length.min (G.edges.length + extra + 1 - s.length.min)).flatMap fun k =>
-          ((walksFrom G s k n []).filter fun w => labelMatch s.targetLabels w.2.label).map fun w =>
+          ((walksFrom G s k n []).filter fun w => nodeLabelMatch s.targetLabels w.2).map fun w =>
             setB r s.target (.node w.2)
       | _ => [] := by
   unfold expandUnbounded
@@ -236,7 +236,7 @@ theorem expandUnbounded_complete {α : Type} [Scalar α] [DecidableEq α]
           (G.edges.length + 1 - s.length.min) + extra := by omega
       rw [hsplit, ← List.range'_append, List.flatMap_append]
       have htail : (List.range' (s.length.min + 1 * (G.edges.length + 1 - s.length.min)) extra).flatMap
-          (fun k => ((walksFrom G s k n []).filter fun w => labelMatch s.targetLabels w.2.label).map fun w =>
+          (fun k => ((walksFrom G s k n []).filter fun w => nodeLabelMatch s.targetLabels w.2).map fun w =>
             setB r s.target (.node w.2)) = [] := by
         rw [List.flatMap_eq_nil_iff]
         intro k hk

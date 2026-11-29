@@ -230,8 +230,23 @@ private theorem lowerQuery_declaredNames {m : Mapping} : ∀ n fields q,
     simp only [lowerQuery, bind_ok, pure_ok, Prod.mk.injEq] at h
     obtain ⟨_, hq, rfl, rfl⟩ := h
     simp only [lowerReturn, bind_ok, pure_ok] at hq
-    obtain ⟨_, _, _, _, F, _, items, hi, _, _, rfl⟩ := hq
-    exact ⟨rfl, returnItemNames F.ctx fs items hi⟩
+    obtain ⟨_, _, _, _, F, _, items, hi, hq⟩ := hq
+    refine ⟨rfl, ?_⟩
+    cases hord : (peelSort (peelSlice input).2.2).1.mapM (ordinal fs) with
+    | ok ord =>
+      rw [hord] at hq; simp only [pure_ok] at hq; subst hq
+      exact returnItemNames F.ctx fs items hi
+    | error _ =>
+      rw [hord] at hq
+      cases hd : (peelDistinct (peelSort (peelSlice input).2.2).2).1 with
+      | none =>
+        rw [hd] at hq; simp only [bind_ok, pure_ok] at hq
+        obtain ⟨_, _, rfl⟩ := hq
+        simp [Sql.Select.outputNames, Function.comp_def]
+      | some _ =>
+        rw [hd] at hq; simp only [bind_ok, pure_ok] at hq
+        obtain ⟨_, _, rfl⟩ := hq
+        simp [Sql.Select.outputNames, Function.comp_def]
   | case3 n hu hr =>
     intro fields q h
     simp [lowerQuery.eq_3 m n hu hr] at h
@@ -251,6 +266,70 @@ theorem lowerPlan_schema {m : Mapping} {p : Plan} {q : Query} (h : lowerPlan m p
   have contract := lowerPlan_resultContract h
   exact ⟨he ▸ hn, contract.names.1, contract.names.2, fun db => contract.rowNames db []⟩
 
+private theorem lookupCell_append_left {α} (r extra : OutRow α) (f : String) (hf : f ∈ r.map Prod.fst) :
+    lookupCell (r ++ extra) f = lookupCell r f := by
+  induction r with
+  | nil => cases hf
+  | cons c cs ih =>
+    simp only [lookupCell, List.cons_append, List.find?_cons]
+    cases hb : (c.1 == f) with
+    | true => rfl
+    | false =>
+      have hf' : f ∈ cs.map Prod.fst := by
+        rcases List.mem_cons.mp hf with rfl | h'
+        · simp at hb
+        · exact h'
+      exact ih hf'
+
+private theorem wrap_row_eq {α} [Scalar α] [DecidableEq α] (db : Tables α)
+    (fs : List String) (hnd : fs.Nodup) (r : OutRow α) (hr : r.map Prod.fst = fs) (extra : OutRow α) :
+    evalItems db [[lookupCell (r ++ extra)]] [[lookupCell (r ++ extra)]] (fs.map fun f => (.col 0 0 f, f)) = r := by
+  have hgo : ∀ (gs : List String) (r0 : OutRow α), gs.Nodup → r0.map Prod.fst = gs →
+      (∀ f ∈ gs, lookupCell (r ++ extra) f = lookupCell r0 f) →
+      evalItems db [[lookupCell (r ++ extra)]] [[lookupCell (r ++ extra)]] (gs.map fun f => (.col 0 0 f, f)) = r0 := by
+    intro gs
+    induction gs with
+    | nil =>
+      intro r0 _ hr0 _; cases r0 with | nil => rfl | cons _ _ => simp at hr0
+    | cons g gs ih =>
+      intro r0 hnd0 hr0 hlook
+      rw [List.nodup_cons] at hnd0
+      cases r0 with
+      | nil => simp at hr0
+      | cons c cs =>
+        simp only [List.map_cons, List.cons.injEq] at hr0
+        obtain ⟨hc1, hcs⟩ := hr0
+        simp only [List.map_cons, evalItems, evalExpr, lookupCol, List.getElem?_cons_zero, List.cons.injEq]
+        refine ⟨?_, ih cs hnd0.2 hcs (fun f hf => ?_)⟩
+        · have h1 := hlook g (List.mem_cons_self ..)
+          simp only [lookupCell, List.find?_cons, hc1, beq_self_eq_true] at h1
+          exact Prod.ext hc1.symm h1
+        · have h1 := hlook f (List.mem_cons_of_mem _ hf)
+          have hne : (c.1 == f) = false := by
+            apply beq_false_of_ne; intro heq; rw [hc1] at heq; exact hnd0.1 (heq ▸ hf)
+          simpa [lookupCell, List.find?_cons, hne] using h1
+  exact hgo fs r hnd hr (fun f hf => lookupCell_append_left r extra f (by rw [hr]; exact hf))
+
+private theorem nodup_map_inj_on {f : β → γ} : ∀ {xs : List β}, xs.Nodup →
+    (∀ a ∈ xs, ∀ b ∈ xs, f a = f b → a = b) → (xs.map f).Nodup
+  | [], _, _ => .nil
+  | x :: xs, hnd, hinj => by
+    rw [List.nodup_cons] at hnd
+    rw [List.map_cons, List.nodup_cons]
+    refine ⟨?_, nodup_map_inj_on hnd.2 (fun a ha b hb => hinj a (List.mem_cons_of_mem _ ha) b (List.mem_cons_of_mem _ hb))⟩
+    intro hm
+    obtain ⟨y, hy, hyx⟩ := List.mem_map.mp hm
+    have := hinj y (List.mem_cons_of_mem _ hy) x (List.mem_cons_self ..) hyx
+    subst this; exact hnd.1 hy
+
+private theorem filter_const_true (xs : List β) : xs.filter (fun _ => true) = xs :=
+  List.filter_eq_self.mpr (fun _ _ => rfl)
+
+private theorem evalItems_fst {α} [Scalar α] [DecidableEq α] (db : Tables α) (T : Stack α) (grp : List (Level α)) :
+    ∀ items : List (Sql.Expr × String), (evalItems db T grp items).map Prod.fst = items.map Prod.snd
+  | [] => rfl
+  | _ :: xs => by simp [evalItems, evalItems_fst db T grp xs]
+
 /-- Bounds and uniqueness follow from the source RETURN modifiers, even for
 SQL databases that do not satisfy the mapped graph's key discipline. -/
 theorem lowerReturn_modifiers {m : Mapping} {fs : List String} {input : Node} {q : Query}
@@ -259,15 +338,86 @@ theorem lowerReturn_modifiers {m : Mapping} {fs : List String} {input : Node} {q
     ((peelDistinct (peelSort (peelSlice input).2.2).2).1.isSome = true →
       (evalQuery db q).Nodup) ∧
     (∀ n, (peelSlice input).2.1 = some n → (evalQuery db q).length ≤ n) := by
-  simp only [lowerReturn, bind_ok, pure_ok] at h
-  obtain ⟨_, _, _, _, _, _, _, _, _, _, rfl⟩ := h
-  constructor
-  · intro hd
-    rw [hd]
-    apply evalSelect_distinct
-  · intro n hn
-    rw [hn]
-    apply evalSelect_limit
+  simp only [lowerReturn, bind_ok, ensure_ok] at h
+  obtain ⟨_, _, _, hnd, F, _, items, hitems, h⟩ := h
+  have hnd' : fs.Nodup := of_decide_eq_true hnd
+  cases hord : (peelSort (peelSlice input).2.2).1.mapM (ordinal fs) with
+  | ok ord =>
+    rw [hord] at h; simp only [pure_ok] at h; subst h
+    constructor
+    · intro hd; rw [hd]; apply evalSelect_distinct
+    · intro n hn; rw [hn]; apply evalSelect_limit
+  | error _ =>
+    rw [hord] at h
+    cases hd0 : (peelDistinct (peelSort (peelSlice input).2.2).2).1 with
+    | none =>
+      rw [hd0] at h; simp only [bind_ok, pure_ok] at h
+      obtain ⟨⟨extra, ord⟩, _, rfl⟩ := h
+      constructor
+      · intro hd; simp at hd
+      · intro n hn
+        simp only [evalQuery, evalSelect, evalFroms, evalItem, holdsAll, orderRows_nil, window,
+          Bool.false_eq_true, if_false, List.drop_zero, List.flatMap_cons, List.flatMap_nil,
+          List.append_nil, List.nil_append, filter_const_true, List.length_map, hn]
+        exact List.length_take_le _ _
+    | some ks =>
+      rw [hd0] at h; simp only [bind_ok, pure_ok] at h
+      obtain ⟨⟨extra, ord⟩, _, rfl⟩ := h
+      constructor
+      · intro _
+        let qDist := Sql.Select.mk true items F.froms F.conds none [] 0 none
+        let baseItems := fs.map fun f => (Sql.Expr.col 0 0 f, f)
+        have hnodup0 : (evalSelect db [] qDist).Nodup := evalSelect_distinct db [] items F.froms F.conds none [] 0 none
+        have hnames0 : ∀ r ∈ evalSelect db [] qDist, r.map Prod.fst = fs := by
+          intro r hr
+          simp only [qDist, evalSelect, orderRows_nil, window, List.drop_zero, if_true] at hr
+          have hmem := mem_uniqueBy_id.mp hr
+          obtain ⟨p, _, rfl⟩ := List.mem_map.mp hmem
+          rw [evalItems_fst, returnItemNames F.ctx fs items hitems]
+        let fProj : OutRow α → OutRow α := fun o => evalItems db [[lookupCell o]] [[lookupCell o]] baseItems
+        let fLift : OutRow α → OutRow α := fun r => evalItems db [[lookupCell r]] [[lookupCell r]] (baseItems ++ extra)
+        have hinv : ∀ r ∈ evalSelect db [] qDist, fProj (fLift r) = r := by
+          intro r hr
+          have h1 : evalItems db [[lookupCell r]] [[lookupCell r]] baseItems = r := by
+            have := wrap_row_eq db fs hnd' r (hnames0 r hr) []
+            simpa [baseItems] using this
+          simp only [fProj, fLift, evalItems_append, h1]
+          exact wrap_row_eq db fs hnd' r (hnames0 r hr) _
+        have hnd1 : ((evalSelect db [] qDist).map fLift).Nodup := by
+          apply nodup_map_inj_on hnodup0
+          intro a ha b hb hab
+          have := congrArg fProj hab
+          rwa [hinv a ha, hinv b hb] at this
+        have hnd2 : (window (peelSlice input).1 (peelSlice input).2.1 (orderRows ord ((evalSelect db [] qDist).map fLift))).Nodup := by
+          have hs : (orderRows ord ((evalSelect db [] qDist).map fLift)).Nodup :=
+            (sortBy_perm _ _).nodup_iff.mpr hnd1
+          cases (peelSlice input).2.1 with
+          | none => exact hs.sublist (List.drop_sublist ..)
+          | some n => exact hs.sublist ((List.take_sublist ..).trans (List.drop_sublist ..))
+        have hsub : ∀ o ∈ window (peelSlice input).1 (peelSlice input).2.1 (orderRows ord ((evalSelect db [] qDist).map fLift)),
+            ∃ r ∈ evalSelect db [] qDist, o = fLift r := by
+          intro o ho
+          have hm1 : o ∈ orderRows ord ((evalSelect db [] qDist).map fLift) := by
+            cases hl : (peelSlice input).2.1 with
+            | none => simp [window, hl] at ho; exact List.mem_of_mem_drop ho
+            | some n => simp [window, hl] at ho; exact List.mem_of_mem_drop (List.mem_of_mem_take ho)
+          have hm2 : o ∈ (evalSelect db [] qDist).map fLift := (sortBy_perm _ _).mem_iff.mp hm1
+          obtain ⟨r, hr, rfl⟩ := List.mem_map.mp hm2
+          exact ⟨r, hr, rfl⟩
+        have hnd3 : ((window (peelSlice input).1 (peelSlice input).2.1 (orderRows ord ((evalSelect db [] qDist).map fLift))).map fProj).Nodup := by
+          apply nodup_map_inj_on hnd2
+          intro x hx y hy hxy
+          obtain ⟨rx, hrx, rfl⟩ := hsub x hx
+          obtain ⟨ry, hry, rfl⟩ := hsub y hy
+          rw [hinv rx hrx, hinv ry hry] at hxy
+          rw [hxy]
+        simpa [evalQuery, evalSelect, evalFroms, evalItem, holdsAll, orderRows_nil, window,
+          filter_const_true, Function.comp_def, qDist, baseItems, fProj, fLift] using hnd3
+      · intro n hn
+        simp only [evalQuery, evalSelect, evalFroms, evalItem, holdsAll, orderRows_nil, window,
+          Bool.false_eq_true, if_false, List.drop_zero, List.flatMap_cons, List.flatMap_nil,
+          List.append_nil, List.nil_append, filter_const_true, List.length_map, hn]
+        exact List.length_take_le _ _
 
 /-- Successful Graph IR lowering preserves the declared columns and results. -/
 theorem compile_verified {req : Request} {q : Query} (h : compile req = .ok q) :

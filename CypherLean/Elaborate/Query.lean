@@ -289,25 +289,25 @@ theorem filterM_cons {α : Type} (p : α → Result Bool) (x : α) (xs : List α
       simp only [Bool.cond_false]
       cases List.filterAuxM p xs [] <;> simp [pure, Except.pure]
 
-theorem labelsMatch_singleton (ls : List String) (lbl : String) :
-    labelsMatch ls [lbl] = labelMatch (elabLabels ls) lbl := by
-  cases ls with
-  | nil => rfl
-  | cons l rest =>
-    simp only [labelsMatch, elabLabels, labelMatch, List.all_cons, List.contains_cons,
-      List.contains_nil, Bool.or_false]
+theorem labelsMatch_node (ls : List String) (n : GNode CypherScalar) :
+    labelsMatch ls (n.label :: n.extraLabels) = nodeLabelMatch (elabLabels ls) n := by
+  have h : ∀ l, (n.label :: n.extraLabels).contains l = n.hasLabel l := by
+    intro l
+    simp only [List.contains_cons, GNode.hasLabel]
+    rw [BEq.comm]
+  cases ls <;> simp only [labelsMatch, elabLabels, nodeLabelMatch, h, List.all_nil]
 
 theorem matchNode_fresh_scan (G : PGraph CypherScalar) (E : Env) (hG : E.G = embedGraph G)
     (v : String) (ls : List String) :
     ∃ rs, matchNode E [] (.mk (some v) ls none) = .ok rs ∧
       Forall2 (fun p gr => RowRel G p.1 gr) rs
-        ((G.nodes.filter fun n => labelMatch (elabLabels ls) n.label).map fun n => setB emptyRow v (.node n)) := by
+        ((G.nodes.filter fun n => nodeLabelMatch (elabLabels ls) n).map fun n => setB emptyRow v (.node n)) := by
   have haux : ∀ (k : Nat) (ns : List (GNode CypherScalar)),
       (∀ j n, ns[j]? = some n → G.nodes[k + j]? = some n) →
       ∃ rs, (mapIdxFrom embedNode k ns).filterM
         (fun n => if !labelsMatch ls n.labels then pure false else propsMatch n.props .null) = .ok rs ∧
       Forall2 (fun nr gn => RowRel G [(v, .node nr.id)] (setB emptyRow v (.node gn))) rs
-        (ns.filter fun n => labelMatch (elabLabels ls) n.label) := by
+        (ns.filter fun n => nodeLabelMatch (elabLabels ls) n) := by
     intro k ns
     induction ns generalizing k with
     | nil =>
@@ -321,8 +321,8 @@ theorem matchNode_fresh_scan (G : PGraph CypherScalar) (E : Env) (hG : E.G = emb
         have := hidx (j + 1) m (by simpa using hm)
         simpa [Nat.add_assoc, Nat.add_comm 1 j] using this
       obtain ⟨rs, hrs, hrel⟩ := ih (k + 1) hrest
-      simp only [mapIdxFrom, filterM_cons, embedNode, labelsMatch_singleton, List.filter_cons]
-      cases hlbl : labelMatch (elabLabels ls) n.label with
+      simp only [mapIdxFrom, filterM_cons, embedNode, labelsMatch_node, List.filter_cons]
+      cases hlbl : nodeLabelMatch (elabLabels ls) n with
       | false =>
         refine ⟨rs, ?_, hrel⟩
         simp only [Bool.not_false, if_true]
@@ -665,7 +665,7 @@ theorem elaboration_correct_match_where_return
   have ht1_scan := evalClause_match_singleton ⟨embedGraph G, params, procs⟩ v ls pred scanRows t1 hscan ht1
   -- 2. Filter node evaluation
   have hscanRel' : Forall2 (RowRel G) (scanRows.map (·.1))
-      ((G.nodes.filter fun n => labelMatch (elabLabels ls) n.label).map fun n => setB emptyRow v (.node n)) := by
+      ((G.nodes.filter fun n => nodeLabelMatch (elabLabels ls) n).map fun n => setB emptyRow v (.node n)) := by
     have := hscanRel.map (f := Prod.fst) (g := id) (R' := RowRel G) (fun _ _ h => h)
     simpa using this
   have hmatchEval : ∃ grs1, eval G n2 emptyRow = some grs1 ∧ Forall2 (RowRel G) t1 grs1 := by

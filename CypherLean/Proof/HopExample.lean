@@ -13,44 +13,94 @@ namespace CypherLean.HopExample
 
 open GraphIR Sql
 
-/-- A small integer scalar domain, enough to run the example. -/
-instance : Scalar Int where
+/-- A small integer + array scalar domain, enough to run the example. -/
+inductive Val where
+  | i (n : Int)
+  | a (xs : List (Option Val))
+
+mutual
+def Val.decEq : (x y : Val) → Decidable (x = y)
+  | .i m, .i n => match Int.decEq m n with
+    | .isTrue h => .isTrue (by subst h; rfl)
+    | .isFalse h => .isFalse (by intro e; cases e; exact h rfl)
+  | .a xs, .a ys => match Val.decEqList xs ys with
+    | .isTrue h => .isTrue (by subst h; rfl)
+    | .isFalse h => .isFalse (by intro e; cases e; exact h rfl)
+  | .i _, .a _ => .isFalse (by intro e; cases e)
+  | .a _, .i _ => .isFalse (by intro e; cases e)
+
+def Val.decEqOpt : (x y : Option Val) → Decidable (x = y)
+  | none, none => .isTrue rfl
+  | some x, some y => match Val.decEq x y with
+    | .isTrue h => .isTrue (by subst h; rfl)
+    | .isFalse h => .isFalse (by intro e; cases e; exact h rfl)
+  | none, some _ => .isFalse (by intro e; cases e)
+  | some _, none => .isFalse (by intro e; cases e)
+
+def Val.decEqList : (xs ys : List (Option Val)) → Decidable (xs = ys)
+  | [], [] => .isTrue rfl
+  | x :: xs, y :: ys => match Val.decEqOpt x y, Val.decEqList xs ys with
+    | .isTrue h1, .isTrue h2 => .isTrue (by subst h1; subst h2; rfl)
+    | .isFalse h1, _ => .isFalse (by intro e; cases e; exact h1 rfl)
+    | _, .isFalse h2 => .isFalse (by intro e; cases e; exact h2 rfl)
+  | [], _ :: _ => .isFalse (by intro e; cases e)
+  | _ :: _, [] => .isFalse (by intro e; cases e)
+end
+
+instance : DecidableEq Val := Val.decEq
+
+instance : Scalar Val where
   ofLit
-    | .int i => some i
-    | .bool b => some (if b then 1 else 0)
+    | .int i => some (.i i)
+    | .bool b => some (.i (if b then 1 else 0))
     | _ => none
-  ofBool b := if b then 1 else 0
-  truth x := some (x != 0)
-  ofNat n := n
-  compare x y := some (Ord.compare x y)
-  order x y := Ord.compare x y
+  ofBool b := .i (if b then 1 else 0)
+  truth
+    | .i x => some (x != 0)
+    | .a _ => none
+  ofNat n := .i n
+  compare
+    | .i x, .i y => some (Ord.compare x y)
+    | _, _ => none
+  order
+    | .i x, .i y => Ord.compare x y
+    | .i _, .a _ => .lt
+    | .a _, .i _ => .gt
+    | .a _, .a _ => .eq
   arith
-    | .add, x, y => some (x + y)
-    | .sub, x, y => some (x - y)
-    | .mul, x, y => some (x * y)
-    | .div, x, y => if y = 0 then none else some (x / y)
-    | .mod, x, y => if y = 0 then none else some (x % y)
-    | .pow, _, _ => none
-  sum xs := xs.foldl (· + ·) 0
+    | .add, .i x, .i y => some (.i (x + y))
+    | .sub, .i x, .i y => some (.i (x - y))
+    | .mul, .i x, .i y => some (.i (x * y))
+    | .div, .i x, .i y => if y = 0 then none else some (.i (x / y))
+    | .mod, .i x, .i y => if y = 0 then none else some (.i (x % y))
+    | _, _, _ => none
+  sum xs := .i (xs.foldl (fun acc v => match v with | .i x => acc + x | .a _ => acc) 0)
   avg _ := none
   min _ := none
   max _ := none
-  mkList _ := 0
-  nullableList _ := 0
-  elements _ := []
+  mkList xs := .a (xs.map some)
+  nullableList xs := .a xs
+  elements
+    | .a xs => xs
+    | _ => []
   size _ := none
-  abs x := some x.natAbs
+  abs
+    | .i x => some (.i x.natAbs)
+    | .a _ => none
   cypherEq x y := some (decide (x = y))
   equiv x y := decide (x = y)
-  neg x := some (-x)
+  neg
+    | .i x => some (.i (-x))
+    | .a _ => none
   strPred _ _ _ := none
   evalFn _ _ := none
   truth_ofBool b := by cases b <;> rfl
   ofLit_null := rfl
   ofLit_bool b := by cases b <;> rfl
   ofLit_zero := rfl
+  nullableList_inj _ _ h := by cases h; rfl
 
-def person : NodeMapping := ⟨"Person", "person", ["id"], [("name", "name")]⟩
+def person : NodeMapping := ⟨"Person", "person", ["id"], [("name", "name")], none⟩
 def knows : EdgeMapping := ⟨"KNOWS", "knows", "Person", "Person", ["src"], ["dst"], ["kid"], []⟩
 
 def mapping : Mapping :=
@@ -59,14 +109,14 @@ def mapping : Mapping :=
      ⟨"knows", [⟨"kid", .int64, false⟩, ⟨"src", .int64, false⟩, ⟨"dst", .int64, false⟩]⟩],
     [], [], []⟩
 
-def personRow (id name : Int) : Row Int := fun c =>
-  if c = "id" then some id else if c = "name" then some name else none
+def personRow (id name : Int) : Row Val := fun c =>
+  if c = "id" then some (.i id) else if c = "name" then some (.i name) else none
 
-def knowsRow (kid src dst : Int) : Row Int := fun c =>
-  if c = "kid" then some kid else if c = "src" then some src else if c = "dst" then some dst else none
+def knowsRow (kid src dst : Int) : Row Val := fun c =>
+  if c = "kid" then some (.i kid) else if c = "src" then some (.i src) else if c = "dst" then some (.i dst) else none
 
 /-- Persons 1 and 2; two parallel `KNOWS` relationships from 1 to 2. -/
-def db : Tables Int := fun t =>
+def db : Tables Val := fun t =>
   if t = "person" then [personRow 1 10, personRow 2 20]
   else if t = "knows" then [knowsRow 100 1 2, knowsRow 101 1 2]
   else []
@@ -80,7 +130,7 @@ def plan : Plan :=
 def query : Sql.Query := hopQuery person person knows .out "name" "name"
 
 theorem emits_join : lowerQuery mapping plan.root = .ok (["name"], query) :=
-  hop_lowerQuery (.inl rfl) policy (by decide +kernel) (by decide +kernel) (by decide +kernel)
+  hop_lowerQuery (.inl rfl) policy (by decide +kernel) rfl rfl (by decide +kernel) (by decide +kernel)
     (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
 
 -- The PostgreSQL output check runs at build time; it is not proved. `checkOutput`
@@ -91,21 +141,21 @@ theorem emits_join : lowerQuery mapping plan.root = .ok (["name"], query) :=
 
 theorem compiles_with_duplicate (hc : Sql.checkOutput mapping query = .ok ()) :
     lowerPlan mapping plan = .ok query :=
-  hop_lowerPlan (.inl rfl) rfl (by decide +kernel) (by decide +kernel) (by decide +kernel)
+  hop_lowerPlan (.inl rfl) rfl (by decide +kernel) rfl rfl (by decide +kernel) (by decide +kernel)
     (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) hc
 
 /-- Both parallel relationships survive: person 2's name appears twice. -/
-theorem sql_keeps_duplicate : evalQuery db query = [[("name", some 20)], [("name", some 20)]] := by
+theorem sql_keeps_duplicate : evalQuery db query = [[("name", some (.i 20))], [("name", some (.i 20))]] := by
   decide +kernel
 
 theorem graph_semantics_agrees :
-    run (graphOf mapping db) plan = some [[("name", .scalar 20)], [("name", .scalar 20)]] := by
+    run (graphOf mapping db) plan = some [[("name", .scalar (.i 20))], [("name", .scalar (.i 20))]] := by
   rfl
 
 /-- The general witness count says the same: two witnesses carry the value 20. -/
 theorem two_witnesses :
     (hopWitnesses (graphOf mapping db) .out (.allOf ["Person"]) (.allOf ["KNOWS"]) (.allOf ["Person"])).countP
-      (fun w => hopValue "name" w == .scalar 20) = 2 := by
+      (fun w => hopValue "name" w == .scalar (.i 20)) = 2 := by
   decide +kernel
 
 end CypherLean.HopExample

@@ -1,10 +1,9 @@
 //! Field-for-field JSON encoding of OrchidDB Graph IR for the Lean mirror in
 //! `CypherLean/GraphIR.lean`.
 //!
-//! This module makes no planning decisions. It copies every field that the
-//! Lean mirror declares and rejects, by name, any variant the mirror does not
-//! declare. Whether a mirrored value is inside the supported fragment is
-//! decided by the Lean lowerer.
+//! Encoding copies every field declared in the Lean mirror and rejects unknown
+//! variants by name. Before lowering, the bridge can remove redundant hidden
+//! MATCH history fields from the encoded plan.
 
 use orchiddb::ir::expr::{AggCall, AggKind, BinaryOp, IrExpr, Lit, StringOp};
 use orchiddb::ir::plan::{
@@ -17,6 +16,7 @@ use orchiddb::ir::policy::{
     ResultForm,
 };
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -31,6 +31,124 @@ fn ctor(name: &str, fields: Value) -> Value {
 
 pub fn plan(plan: &GraphPlan) -> Result<Value> {
     Ok(json!({ "policy": policy(&plan.policy)?, "root": node(&plan.root)? }))
+}
+
+/// Drop a planner-generated MATCH history when each expansion uses a disjoint,
+/// explicit set of relationship types. Recursive hops still enforce their own
+/// trail internally. A history used anywhere else in the plan is kept.
+pub fn elide_disjoint_match_histories(plan: &mut Value) {
+    const PREFIX: &str = "__cypher_match_history_";
+    #[derive(Default)]
+    struct History<'a> {
+        references: usize,
+        expansions: usize,
+        types: HashSet<&'a str>,
+        unsafe_to_remove: bool,
+    }
+
+    fn forwards_history(operator: &str, argument: &str) -> bool {
+        matches!(
+            (operator, argument),
+            ("graphApply", "outputs" | "correlation") | ("graphCorrelate", "bindings")
+        )
+    }
+
+    fn inspect<'a>(value: &'a Value, histories: &mut HashMap<&'a str, History<'a>>) {
+        if let Some(spec) = value.pointer("/graphExpand/spec") {
+            if let Some(name) = spec["history"].as_str().filter(|s| s.starts_with(PREFIX)) {
+                let group = histories.entry(name).or_default();
+                group.expansions += 1;
+                let types = spec.pointer("/relTypes/anyOf/labels").and_then(Value::as_array);
+                match types {
+                    Some(types) if !types.is_empty() && spec["path"].is_null() => {
+                        for ty in types {
+                            match ty.as_str() {
+                                Some(ty) if group.types.insert(ty) => {}
+                                _ => group.unsafe_to_remove = true,
+                            }
+                        }
+                    }
+                    _ => group.unsafe_to_remove = true,
+                }
+            }
+        }
+        match value {
+            Value::String(name) if name.starts_with(PREFIX) => {
+                histories.entry(name).or_default().references += 1;
+            }
+            Value::Object(fields) => {
+                for (field, child) in fields {
+                    if matches!(field.as_str(), "graphApply" | "graphCorrelate") {
+                        if let Some(arguments) = child.as_object() {
+                            for (key, argument) in arguments {
+                                if !forwards_history(field, key) {
+                                    inspect(argument, histories);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    inspect(child, histories);
+                }
+            }
+            Value::Array(items) => {
+                for child in items {
+                    inspect(child, histories);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn remove(value: &mut Value, removable: &HashSet<String>) {
+        if let Some(history) = value.pointer_mut("/graphExpand/spec/history") {
+            if history.as_str().is_some_and(|name| removable.contains(name)) {
+                *history = Value::Null;
+            }
+        }
+        match value {
+            Value::Object(fields) => {
+                for (operator, child) in fields {
+                    if matches!(operator.as_str(), "graphApply" | "graphCorrelate") {
+                        if let Some(arguments) = child.as_object_mut() {
+                            for (key, argument) in arguments {
+                                if forwards_history(operator, key) {
+                                    if let Some(bindings) = argument.as_array_mut() {
+                                        bindings.retain(|binding| {
+                                            !binding.as_str().is_some_and(|name| removable.contains(name))
+                                        });
+                                    }
+                                } else {
+                                    remove(argument, removable);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    remove(child, removable);
+                }
+            }
+            Value::Array(items) => {
+                for child in items {
+                    remove(child, removable);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut histories = HashMap::new();
+    inspect(plan, &mut histories);
+    let removable = histories
+        .into_iter()
+        .filter(|(_, group)| {
+            group.expansions > 1 && group.expansions == group.references && !group.unsafe_to_remove
+        })
+        .map(|(name, _)| name.to_owned())
+        .collect::<HashSet<_>>();
+    if !removable.is_empty() {
+        remove(plan, &removable);
+    }
 }
 
 fn policy(p: &GraphPlanPolicy) -> Result<Value> {
@@ -428,4 +546,49 @@ fn variant_name(debug: &str) -> &str {
         .split(|c: char| !c.is_alphanumeric() && c != '_')
         .next()
         .unwrap_or(debug)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn two_expansions(second_type: &str, correlation: Value) -> Value {
+        let history = "__cypher_match_history_0";
+        let spec = |ty: &str| {
+            json!({"history": history, "relTypes": {"anyOf": {"labels": [ty]}}, "path": null})
+        };
+        json!({
+            "graphApply": {
+                "outputs": ["target", history],
+                "correlation": correlation,
+                "right": {"graphExpand": {
+                    "spec": spec(second_type),
+                    "input": {"graphExpand": {"spec": spec("FIRST"), "input": "graphOneRow"}}
+                }}
+            }
+        })
+    }
+
+    #[test]
+    fn disjoint_types_can_drop_shared_history() {
+        let mut plan = two_expansions("SECOND", json!(["__cypher_match_history_0"]));
+        elide_disjoint_match_histories(&mut plan);
+        let apply = &plan["graphApply"];
+        assert_eq!(apply["outputs"], json!(["target"]));
+        assert_eq!(apply["correlation"], json!([]));
+        let expand = &apply["right"]["graphExpand"];
+        assert_eq!(expand["spec"]["history"], Value::Null);
+        assert_eq!(expand["input"]["graphExpand"]["spec"]["history"], Value::Null);
+    }
+
+    #[test]
+    fn history_stays_for_overlapping_types_and_explicit_reads() {
+        let mut read = two_expansions("SECOND", json!([]));
+        read["graphApply"]["left"] = json!({"binding": "__cypher_match_history_0"});
+        for mut plan in [two_expansions("FIRST", json!([])), read] {
+            let original = plan.clone();
+            elide_disjoint_match_histories(&mut plan);
+            assert_eq!(plan, original);
+        }
+    }
 }

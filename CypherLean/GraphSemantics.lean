@@ -179,7 +179,8 @@ def callKind (name : String) (arity : Nat) : Option CallKind :=
   match cmpOfCall name with
   | some op => if arity = 2 then some (.cmp op) else none
   | none =>
-    if name = "cypher_order_key" ∧ arity = 1 then some .orderKey
+    if name = "cypher_has_label" then none
+    else if name = "cypher_order_key" ∧ arity = 1 then some .orderKey
     else if name = "size" ∧ arity = 1 then some .size
     else
     let lo := name.toLower
@@ -249,7 +250,13 @@ def denote : Expr → Option (Den α)
     | some .abs, [f] => pure fun r => ofCell ((cellOf (f r)).bind Scalar.abs)
     | some .mod, [f, g] => pure fun r => ofCell (arithCell .mod (cellOf (f r)) (cellOf (g r)))
     | some (.fn fnName), fs => pure fun r => ofCell (Scalar.evalFn fnName (fs.map fun f => cellOf (f r)))
-    | _, _ => none
+    | _, _ =>
+      match name, args, fs with
+      | "cypher_has_label", [_, .lit (.string lbl)], [f, _] =>
+        pure fun r => match f r with
+          | .node n => .scalar (Scalar.ofBool (n.hasLabel lbl))
+          | _ => .null
+      | _, _, _ => none
   | .binary op a b => do
     let f ← denote a; let g ← denote b
     match cmpOfBinary op, arithOfBinary op, op with
@@ -328,13 +335,65 @@ def expandRow (G : PGraph α) (s : ExpandSpec) (r : BRow α) : List (BRow α) :=
         if s.targetMode = .existing then
           match r s.target with
           | .node t =>
-            if t.label == far.1 && labelMatch s.targetLabels t.label && keyEq far.2 t.key then [r2] else []
+            if t.label == far.1 && nodeLabelMatch s.targetLabels t && keyEq far.2 t.key then [r2] else []
           | _ => []
         else
-          (G.nodes.filter fun t => t.label == far.1 && labelMatch s.targetLabels t.label &&
+          (G.nodes.filter fun t => t.label == far.1 && nodeLabelMatch s.targetLabels t &&
             keyEq far.2 t.key).map fun t => setB r2 s.target (.node t)
       else []
   | _ => []
+
+/-- `G` without self-loops (relationships whose two endpoints are one node). -/
+def dropLoops (G : PGraph α) : PGraph α :=
+  ⟨G.nodes, G.edges.filter fun e => !(e.srcLabel == e.dstLabel && keyEq e.src e.dst)⟩
+
+/-- An undirected hop `(a)-[r]-(b)`: every relationship in its outgoing
+orientation, then every relationship except self-loops in its incoming
+orientation, so a self-loop is traversed once. The bound relationship is the
+relationship itself in both orientations. -/
+def expandBoth (G : PGraph α) (s : ExpandSpec) (r : BRow α) : List (BRow α) :=
+  expandRow G { s with dir := .out } r ++ expandRow (dropLoops G) { s with dir := .inbound } r
+
+def expandBothSupported (s : ExpandSpec) : Bool :=
+  s.dir == .both && singleHop s && s.path.isNone && s.pathMaterialization == .none &&
+  s.pathUpdate == .none && (s.targetMode == .bindNew || s.targetMode == .existing)
+
+/-- Undirected walks of exactly `k` steps from node `n` through existing nodes,
+using distinct relationships not in `used`; self-loops are traversed once per step. -/
+def walksFromBoth (G : PGraph α) (s : ExpandSpec) : Nat → GNode α → List (GEdge α) →
+    List (List (GEdge α) × GNode α)
+  | 0, n, _ => [([], n)]
+  | k + 1, n, used =>
+      G.edges.flatMap (fun e =>
+        if labelMatch s.relTypes e.type && e.srcLabel == n.label &&
+            keyEq n.key e.src && !used.contains e then
+          (G.nodes.filter fun x => x.label == e.dstLabel && keyEq e.dst x.key).flatMap
+            fun x => (walksFromBoth G s k x (used ++ [e])).map fun w => (e :: w.1, w.2)
+        else []) ++
+      (dropLoops G).edges.flatMap (fun e =>
+        if labelMatch s.relTypes e.type && e.dstLabel == n.label &&
+            keyEq n.key e.dst && !used.contains e then
+          (G.nodes.filter fun x => x.label == e.srcLabel && keyEq e.src x.key).flatMap
+            fun x => (walksFromBoth G s k x (used ++ [e])).map fun w => (e :: w.1, w.2)
+        else [])
+
+/-- A bounded undirected variable-length hop `*min..max`. -/
+def expandBothVar (G : PGraph α) (s : ExpandSpec) (r : BRow α) : List (BRow α) :=
+  match r s.source, s.length.max with
+  | .node n, some mx =>
+    let hist := historyOf r s.history
+    (List.range' s.length.min (mx + 1 - s.length.min)).flatMap fun k =>
+      ((walksFromBoth G s k n hist).filter fun w => nodeLabelMatch s.targetLabels w.2).map fun w =>
+        let r1 := match s.history with
+          | some h => setB r h (.path (hist ++ w.1))
+          | none => r
+        setB r1 s.target (.node w.2)
+  | _, _ => []
+
+def expandBothVarSupported (s : ExpandSpec) : Bool :=
+  s.dir == .both && !singleHop s && s.relBinding.isNone && s.path.isNone &&
+  s.pathMaterialization == .none && s.pathUpdate == .none && s.targetMode == .bindNew &&
+  s.length.max.isSome
 
 /-- Walks of exactly `k` steps from node `n` through existing nodes, using
 distinct relationships that are not in `used`. -/
@@ -357,7 +416,7 @@ def expandUnbounded (G : PGraph α) (s : ExpandSpec) (r : BRow α) : List (BRow 
     let hist := historyOf r s.history
     let maxLen := G.edges.length
     (List.range' s.length.min (maxLen + 1 - s.length.min)).flatMap fun k =>
-      ((walksFrom G s k n hist).filter fun w => labelMatch s.targetLabels w.2.label).map fun w =>
+      ((walksFrom G s k n hist).filter fun w => nodeLabelMatch s.targetLabels w.2).map fun w =>
         let r1 := match s.history with
           | some h => setB r h (.path (hist ++ w.1))
           | none => r
@@ -370,7 +429,7 @@ def expandVar (G : PGraph α) (s : ExpandSpec) (r : BRow α) : List (BRow α) :=
   | .node n, some mx =>
     let hist := historyOf r s.history
     (List.range' s.length.min (mx + 1 - s.length.min)).flatMap fun k =>
-      ((walksFrom G s k n hist).filter fun w => labelMatch s.targetLabels w.2.label).map fun w =>
+      ((walksFrom G s k n hist).filter fun w => nodeLabelMatch s.targetLabels w.2).map fun w =>
         let r1 := match s.history with
           | some h => setB r h (.path (hist ++ w.1))
           | none => r
@@ -472,10 +531,12 @@ def eval (G : PGraph α) : Node → BRow α → Option (List (BRow α))
   | .graphOneRow, _ => some [emptyRow]
   | .graphCorrelate _, r => some [r]
   | .graphNodeScan _ b ls, _ =>
-      some ((G.nodes.filter fun n => labelMatch ls n.label).map fun n => setB emptyRow b (.node n))
+      some ((G.nodes.filter fun n => nodeLabelMatch ls n).map fun n => setB emptyRow b (.node n))
   | .graphExpand s input, r =>
       if expandSupported s then
         (eval G input r).map (·.flatMap (if singleHop s then expandRow G s else expandVar G s))
+      else if expandBothSupported s then (eval G input r).map (·.flatMap (expandBoth G s))
+      else if expandBothVarSupported s then (eval G input r).map (·.flatMap (expandBothVar G s))
       else none
   | .graphFilter c input, r => do
       let f ← denote c

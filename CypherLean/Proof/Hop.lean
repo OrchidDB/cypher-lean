@@ -142,20 +142,16 @@ theorem edgeFrom_id_some {m : Mapping} {db : Tables α} (hv : ValidDb m db) {r :
 
 /-! ## The mapping a hop traverses -/
 
-def okRel (s : ExpandSpec) (nl : String) (r : RelMapping) : Bool :=
-  labelMatch s.relTypes r.type && (nearFarLabels s.dir r).1 == nl && labelMatch s.targetLabels (nearFarLabels s.dir r).2
-
 theorem relMapping_filter {m : Mapping} {s : ExpandSpec} {nl : String} {r : RelMapping}
-    (h : relMapping m s nl = .ok r) : (relList m).filter (okRel s nl) = [r] := by
+    (h : relMapping m s nl = .ok r) : (relList m).filter (okRel m s nl) = [r] := by
   unfold relMapping at h
-  simp only at h
   split at h
   · rename_i hf; cases h; exact hf
   · cases h
   · cases h
 
-theorem okRel_congr (s : ExpandSpec) (nl : String) {r r' : RelMapping} (ht : r.type = r'.type) (he : r.ends = r'.ends) :
-    okRel s nl r = okRel s nl r' := by
+theorem okRel_congr (m : Mapping) (s : ExpandSpec) (nl : String) {r r' : RelMapping} (ht : r.type = r'.type) (he : r.ends = r'.ends) :
+    okRel m s nl r = okRel m s nl r' := by
   simp only [okRel, nearFarLabels, ht, he]
 
 theorem mem_of_label_nodup : ∀ {l : List NodeMapping}, (l.map (·.label)).Nodup → ∀ {a b : NodeMapping},
@@ -173,21 +169,21 @@ theorem mem_of_label_nodup : ∀ {l : List NodeMapping}, (l.map (·.label)).Nodu
 same mapping and have the same identity. -/
 theorem edge_eq_iff {m : Mapping} {db : Tables α} (hv : ValidDb m db) (hlab : (m.nodes.map (·.label)).Nodup)
     {s : ExpandSpec} {nl : String} {r r' : RelMapping} {e h : GEdge α}
-    (hu : (relList m).filter (okRel s nl) = [r]) (he : EdgeFrom m db r e) (hh : EdgeFrom m db r' h) :
+    (hu : (relList m).filter (okRel m s nl) = [r]) (he : EdgeFrom m db r e) (hh : EdgeFrom m db r' h) :
     h = e ↔ r' = r ∧ h.id = e.id := by
   constructor
   · rintro rfl
     refine ⟨?_, rfl⟩
     have h1 := relEdges_shape (edgeFrom_iff.mp he).2
     have h2 := relEdges_shape (edgeFrom_iff.mp hh).2
-    have hok : okRel s nl r = true := by
-      have : r ∈ (relList m).filter (okRel s nl) := by rw [hu]; simp
+    have hok : okRel m s nl r = true := by
+      have : r ∈ (relList m).filter (okRel m s nl) := by rw [hu]; simp
       exact (List.mem_filter.mp this).2
-    have hok' : okRel s nl r' = true := by
-      rw [okRel_congr s nl (r' := r) (by rw [← h1.1, h2.1]) (by
+    have hok' : okRel m s nl r' = true := by
+      rw [okRel_congr m s nl (r' := r) (by rw [← h1.1, h2.1]) (by
         cases r <;> cases r' <;> simp only [RelMapping.ends] at h1 h2 ⊢ <;> rw [← h1.2.1, ← h1.2.2, h2.2.1, h2.2.2])]
       exact hok
-    have : r' ∈ (relList m).filter (okRel s nl) := List.mem_filter.mpr ⟨(edgeFrom_iff.mp hh).1, hok'⟩
+    have : r' ∈ (relList m).filter (okRel m s nl) := List.mem_filter.mpr ⟨(edgeFrom_iff.mp hh).1, hok'⟩
     rw [hu] at this; simpa using this
   · rintro ⟨rfl, hid⟩
     cases r' with
@@ -223,10 +219,10 @@ def hopStep (G : PGraph α) (s : ExpandSpec) (r : BRow α) (n : GNode α) (e : G
     if s.targetMode = .existing then
       match r s.target with
       | .node t =>
-        if t.label == far.1 && labelMatch s.targetLabels t.label && keyEq far.2 t.key then [r2] else []
+        if t.label == far.1 && nodeLabelMatch s.targetLabels t && keyEq far.2 t.key then [r2] else []
       | _ => []
     else
-      (G.nodes.filter fun t => t.label == far.1 && labelMatch s.targetLabels t.label &&
+      (G.nodes.filter fun t => t.label == far.1 && nodeLabelMatch s.targetLabels t &&
         keyEq far.2 t.key).map fun t => setB r2 s.target (.node t)
   else []
 
@@ -243,9 +239,23 @@ theorem ends_labels (dir : Direction) {e : GEdge α} {r : RelMapping} (h1 : e.sr
     (ends dir e).1.1 = (nearFarLabels dir r).1 ∧ (ends dir e).2.1 = (nearFarLabels dir r).2 := by
   cases dir <;> simp [ends, nearFarLabels, h1, h2]
 
+theorem graphNode_canMatch {m : Mapping} {db : Tables α} {t : GNode α} {ls : LabelExpr}
+    (ht : t ∈ (graphOf m db).nodes) (hls : nodeLabelMatch ls t = true) :
+    m.nodes.any (fun nm => nm.label == t.label && nm.canMatch ls) = true := by
+  simp only [graphOf, List.mem_flatMap, List.mem_map] at ht
+  obtain ⟨nm, hnm, row, _, rfl⟩ := ht
+  apply List.any_eq_true.mpr
+  refine ⟨nm, hnm, ?_⟩
+  simp only [nodeOf, beq_self_eq_true, Bool.true_and]
+  cases hcan : nm.canMatch ls with
+  | true => rfl
+  | false => simp [nodeLabelMatch_of_not_canMatch hcan row] at hls
+
 theorem hopStep_ok {m : Mapping} {db : Tables α} {s : ExpandSpec} {g : BRow α} {n : GNode α} {r : RelMapping}
-    {e : GEdge α} (he : e ∈ relEdges m db r) (hne : hopStep (graphOf m db) s g n e ≠ []) :
-    okRel s n.label r = true := by
+    {e : GEdge α} (he : e ∈ relEdges m db r)
+    (hbound : s.targetMode = .existing → ∀ t, g s.target = .node t → t ∈ (graphOf m db).nodes)
+    (hne : hopStep (graphOf m db) s g n e ≠ []) :
+    okRel m s n.label r = true := by
   obtain ⟨ht, h1, h2⟩ := relEdges_shape he
   obtain ⟨l1, l2⟩ := ends_labels s.dir h1 h2
   unfold hopStep at hne
@@ -253,30 +263,33 @@ theorem hopStep_ok {m : Mapping} {db : Tables α} {s : ExpandSpec} {g : BRow α}
   split at hne
   · rename_i hc
     simp only [Bool.and_eq_true, beq_iff_eq] at hc
-    have hfar : labelMatch s.targetLabels (ends s.dir e).2.1 = true := by
+    have hfar : m.nodes.any (fun nm => nm.label == (ends s.dir e).2.1 &&
+        nm.canMatch s.targetLabels) = true := by
       split at hne
-      · split at hne
-        · rename_i t _
+      · rename_i hex
+        split at hne
+        · rename_i t hgt
           split at hne
           · rename_i hq
             simp only [Bool.and_eq_true, beq_iff_eq] at hq
-            rw [← hq.1.1]; exact hq.1.2
+            rw [← hq.1.1]; exact graphNode_canMatch (hbound hex t hgt) hq.1.2
           · exact absurd rfl hne
         · exact absurd rfl hne
       · obtain ⟨x, hx⟩ := List.exists_mem_of_ne_nil _ hne
         obtain ⟨t, ht', _⟩ := List.mem_map.mp hx
         simp only [List.mem_filter, Bool.and_eq_true, beq_iff_eq] at ht'
-        rw [← ht'.2.1.1]; exact ht'.2.1.2
+        rw [← ht'.2.1.1]; exact graphNode_canMatch ht'.1 ht'.2.1.2
     simp only [okRel, Bool.and_eq_true, beq_iff_eq]
     exact ⟨⟨by rw [← ht]; exact hc.1.1.1, by rw [← l1]; exact hc.1.1.2⟩, by rw [← l2]; exact hfar⟩
   · exact absurd rfl hne
 
 /-- Only the chosen mapping contributes to a hop. -/
 theorem hop_reduce {m : Mapping} {db : Tables α} {s : ExpandSpec} {g : BRow α} {n : GNode α} {r : RelMapping}
-    (hu : (relList m).filter (okRel s n.label) = [r]) :
+    (hu : (relList m).filter (okRel m s n.label) = [r])
+    (hbound : s.targetMode = .existing → ∀ t, g s.target = .node t → t ∈ (graphOf m db).nodes) :
     (graphOf m db).edges.flatMap (hopStep (graphOf m db) s g n) =
       (relEdges m db r).flatMap (hopStep (graphOf m db) s g n) := by
-  rw [graphOf_edges, List.flatMap_assoc, flatMap_filter_nil (p := okRel s n.label), hu]
+  rw [graphOf_edges, List.flatMap_assoc, flatMap_filter_nil (p := okRel m s n.label), hu]
   · simp
   · intro r' _ hok
     apply List.flatMap_eq_nil_iff.mpr
@@ -284,7 +297,7 @@ theorem hop_reduce {m : Mapping} {db : Tables α} {s : ExpandSpec} {g : BRow α}
     cases hc : hopStep (graphOf m db) s g n e with
     | nil => rfl
     | cons x xs =>
-      have := hopStep_ok he (by rw [hc]; simp)
+      have := hopStep_ok he hbound (by rw [hc]; simp)
       rw [this] at hok; cases hok
 
 /-! ## The SQL conditions of a hop -/
@@ -383,7 +396,7 @@ theorem edgeFrom_id_length {m : Mapping} {db : Tables α} (hlab : (m.nodes.map (
 exactly when the relationship is not in the history. -/
 theorem holdsAll_distinctFrom {m : Mapping} {db : Tables α} (hv : ValidDb m db)
     (hlab : (m.nodes.map (·.label)).Nodup) {s : ExpandSpec} {nl : String} {r : RelMapping}
-    (hu : (relList m).filter (okRel s nl) = [r]) {T : Stack α} {id : List Sql.Expr} {e : GEdge α}
+    (hu : (relList m).filter (okRel m s nl) = [r]) {T : Stack α} {id : List Sql.Expr} {e : GEdge α}
     (he : EdgeFrom m db r e) (hid : id.map (evalExpr db T []) = e.id) :
     ∀ {hist : List (GEdge α)} {prior : List (RelMapping × List Sql.Expr)},
       Forall2 (fun h p => EdgeFrom m db p.1 h ∧ p.2.map (evalExpr db T []) = h.id) hist prior →
@@ -434,26 +447,48 @@ theorem label_filter {m : Mapping} (hlab : (m.nodes.map (·.label)).Nodup) {nm :
         rw [List.filter_cons, this]; exact ih hn.2 hm'
   exact this m.nodes hlab hnm
 
-/-- The fresh endpoints of a hop: the rows of the far label's one mapping with the
-right key. -/
+theorem nodeCanMatch_of_filter {m : Mapping} {far : String} {ls : LabelExpr} {tnm : NodeMapping}
+    (hl : m.nodes.filter (fun nm => nm.label == far) = [tnm])
+    (hcan : m.nodes.any (fun nm => nm.label == far && nm.canMatch ls) = true) :
+    tnm.canMatch ls = true := by
+  obtain ⟨nm, hmem, htest⟩ := List.any_eq_true.mp hcan
+  simp only [Bool.and_eq_true] at htest
+  obtain ⟨hlab, hmatch⟩ := htest
+  have hf : nm ∈ m.nodes.filter (fun n => n.label == far) := List.mem_filter.mpr ⟨hmem, hlab⟩
+  rw [hl] at hf
+  have he := List.mem_singleton.mp hf
+  simpa [he] using hmatch
+
+theorem nodeCanMatch_of_nodup {m : Mapping} {far : String} {ls : LabelExpr} {tnm : NodeMapping}
+    (hd : (m.nodes.map (·.label)).Nodup) (ht : tnm ∈ m.nodes) (hl : tnm.label = far)
+    (hcan : m.nodes.any (fun nm => nm.label == far && nm.canMatch ls) = true) :
+    tnm.canMatch ls = true := by
+  obtain ⟨nm, hm, htest⟩ := List.any_eq_true.mp hcan
+  simp only [Bool.and_eq_true] at htest
+  obtain ⟨hlab, hmatch⟩ := htest
+  have he := mem_of_label_nodup hd hm ht ((beq_iff_eq.mp hlab).trans hl.symm)
+  simpa [he] using hmatch
+
+/-- The fresh endpoints are the rows with the right key and subtype labels. -/
 theorem hop_targets {m : Mapping} {db : Tables α} {far : String} {tl : LabelExpr} {tnm : NodeMapping}
-    (hl : m.nodes.filter (fun nm => nm.label == far) = [tnm]) (hm : labelMatch tl far = true)
-    (fk : List (Option α)) :
-    (graphOf m db).nodes.filter (fun t => t.label == far && labelMatch tl t.label && keyEq fk t.key) =
-      ((db tnm.table).filter fun row => keyEq fk (tnm.key.map row)).map (nodeOf tnm) := by
-  have hp : (graphOf m db).nodes.filter (fun t => (fun l => l == far && labelMatch tl l) t.label) =
-      (db tnm.table).map (nodeOf tnm) := by
-    refine nodes_filter m db (fun l => l == far && labelMatch tl l) tnm ?_
-    rw [← hl]; apply List.filter_congr
-    intro x _
-    by_cases h : x.label = far
-    · simp [h, hm]
-    · simp [h]
-  rw [show (fun t : GNode α => t.label == far && labelMatch tl t.label && keyEq fk t.key) =
-      fun t => keyEq fk t.key && (fun l => l == far && labelMatch tl l) t.label from by
-        funext t; rw [Bool.and_comm],
+    (hl : m.nodes.filter (fun nm => nm.label == far) = [tnm]) (fk : List (Option α)) :
+    (graphOf m db).nodes.filter (fun t => t.label == far && nodeLabelMatch tl t && keyEq fk t.key) =
+      ((db tnm.table).filter fun row => nodeLabelMatch tl (nodeOf tnm row) &&
+        keyEq fk (tnm.key.map row)).map (nodeOf tnm) := by
+  have hp := nodes_filter m db (· == far) tnm hl
+  rw [show (fun t : GNode α => t.label == far && nodeLabelMatch tl t && keyEq fk t.key) =
+      (fun t => (nodeLabelMatch tl t && keyEq fk t.key) && (t.label == far)) from by
+      funext t; simp only [Bool.and_assoc, Bool.and_left_comm, Bool.and_comm],
     ← List.filter_filter, hp, List.filter_map]
   rfl
+
+theorem SlotAgrees.node_mem {m : Mapping} {db : Tables α} {T : Stack α}
+    {t : GNode α} {l p : Nat} {nm : NodeMapping} {pre : String}
+    (h : SlotAgrees m db T (.node t) (.node l p nm pre)) : t ∈ (graphOf m db).nodes := by
+  rcases h with ⟨hnm, row, hr, he, _⟩ | ⟨he, _⟩
+  · cases he
+    exact List.mem_flatMap.mpr ⟨nm, hnm, List.mem_map_of_mem hr⟩
+  · cases he
 
 theorem Agrees.cons {m : Mapping} {db : Tables α} {ctx : Ctx} {g : BRow α} {T : Stack α}
     (h : Agrees m db ctx g T) (x : String) {v : GVal α} {sl : Slot} (hs : SlotAgrees m db T v sl) :

@@ -18,10 +18,10 @@ namespace CypherLean.FilterSwapExample
 
 open GraphIR HopExample
 
-def personRowN (id : Int) (name : Option Int) : Row Int := fun c =>
-  if c = "id" then some id else if c = "name" then name else none
+def personRowN (id : Int) (name : Option Int) : Row Val := fun c =>
+  if c = "id" then some (.i id) else if c = "name" then name.map .i else none
 
-def db : Tables Int := fun t =>
+def db : Tables Val := fun t =>
   if t = "person" then [personRowN 1 (some 10), personRowN 2 (some 20), personRowN 3 none]
   else if t = "knows" then [knowsRow 100 1 2, knowsRow 101 1 2, knowsRow 102 1 3, knowsRow 103 2 1]
   else []
@@ -38,7 +38,7 @@ def before : Plan := ctxPlan policy ["name"] C (.graphFilter c₁ (.graphFilter 
 def after : Plan := ctxPlan policy ["name"] C (.graphFilter c₂ (.graphFilter c₁ hop))
 
 /-- The Graph IR result, duplicates included. -/
-theorem before_rows : run (graphOf mapping db) before = some [[("name", .scalar 20)], [("name", .scalar 20)]] := by
+theorem before_rows : run (graphOf mapping db) before = some [[("name", .scalar (.i 20))], [("name", .scalar (.i 20))]] := by
   rfl
 
 theorem valid : ValidDb mapping db := by
@@ -58,7 +58,7 @@ theorem sql_same {q q' : Sql.Query} (hq : lowerPlan mapping before = .ok q) (hq'
   match lowerPlan mapping before, lowerPlan mapping after with
   | .ok q, .ok q' =>
     unless Sql.evalQuery db q == Sql.evalQuery db q' &&
-        Sql.evalQuery db q == [[("name", some 20)], [("name", some 20)]] do
+        Sql.evalQuery db q == [[("name", some (.i 20))], [("name", some (.i 20))]] do
       throw (IO.userError "filter orders disagree")
   | _, _ => throw (IO.userError "the lowerer rejected a filter order")
 

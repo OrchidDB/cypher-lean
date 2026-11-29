@@ -26,12 +26,31 @@ structure Table where
   columns : List Column
   deriving Lean.FromJson, Lean.ToJson, Repr
 
+structure SubtypeSpec where
+  column : String
+  values : List (String × String)
+  deriving Lean.FromJson, Repr, DecidableEq
+
 structure NodeMapping where
   label : String
   table : String
   key : List String
   properties : List (String × String)
-  deriving Lean.FromJson, Repr, DecidableEq
+  subtypes : Option SubtypeSpec := none
+  deriving Repr, DecidableEq
+
+instance : Lean.FromJson NodeMapping where
+  fromJson? j := do
+    let label ← j.getObjValAs? String "label"
+    let table ← j.getObjValAs? String "table"
+    let key ← j.getObjValAs? (List String) "key"
+    let properties ← j.getObjValAs? (List (String × String)) "properties"
+    let subtypes : Option SubtypeSpec ←
+      match j.getObjVal? "subtypes" with
+      | .ok .null => pure none
+      | .ok v => some <$> Lean.fromJson? v
+      | .error _ => pure none
+    pure { label, table, key, properties, subtypes }
 
 structure EdgeMapping where
   relationship : String
@@ -253,7 +272,32 @@ structure GNode (α : Type) where
   label : String
   key : List (Option α)
   props : List (String × Option α)
+  extraLabels : List String := []
   deriving DecidableEq
+
+def GNode.hasLabel (n : GNode α) (l : String) : Bool :=
+  n.label == l || n.extraLabels.contains l
+
+def nodeLabelMatch : GraphIR.LabelExpr → GNode α → Bool
+  | .any, _ => true
+  | .anyOf ls, n => ls.any (n.hasLabel ·)
+  | .allOf ls, n => ls.all (n.hasLabel ·)
+  | .not l, n => !nodeLabelMatch l n
+
+def NodeMapping.allLabels (nm : NodeMapping) : List String :=
+  nm.label :: match nm.subtypes with
+    | none => []
+    | some sub => sub.values.map Prod.fst
+
+/-- Whether a `LabelExpr` can possibly match some node produced by `nm`. -/
+def NodeMapping.canMatch (nm : NodeMapping) : GraphIR.LabelExpr → Bool
+  | .any => true
+  | .anyOf ls => ls.any (nm.allLabels.contains ·)
+  | .allOf ls => ls.all (nm.allLabels.contains ·)
+  | .not inner =>
+    match nm.subtypes with
+    | none => !nm.canMatch inner
+    | some _ => true
 
 structure GEdge (α : Type) where
   type : String
@@ -275,15 +319,22 @@ def lookupProp (props : List (String × Option α)) (name : String) : Option α 
   | some p => p.2
   | none => none
 
-def nodeOf (nm : NodeMapping) (row : Row α) : GNode α :=
-  ⟨nm.label, nm.key.map row, nm.properties.map fun p => (p.1, row p.2)⟩
-
 def edgeOf (em : EdgeMapping) (row : Row α) : GEdge α :=
   ⟨em.relationship, em.id.map row, em.sourceLabel, em.targetLabel, em.sourceKey.map row,
     em.targetKey.map row, em.properties.map fun p => (p.1, row p.2)⟩
 
 section
 variable [Scalar α] [DecidableEq α]
+
+def NodeMapping.extraLabelsOf (nm : NodeMapping) (row : Row α) : List String :=
+  match nm.subtypes with
+  | none => []
+  | some sub =>
+    sub.values.filterMap fun (lbl, val) =>
+      if isTrue (cmpCell .eq (row sub.column) (Scalar.ofLit (.string val))) then some lbl else none
+
+def nodeOf (nm : NodeMapping) (row : Row α) : GNode α :=
+  ⟨nm.label, nm.key.map row, nm.properties.map fun p => (p.1, row p.2), nm.extraLabelsOf row⟩
 
 mutual
 def evalP (s t : Row α) : PExpr → Option α

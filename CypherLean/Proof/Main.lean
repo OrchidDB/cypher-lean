@@ -89,13 +89,13 @@ theorem lower_sim {m : Mapping} {db : Tables α} (hv : ValidDb m db) :
     cases mode <;> try solve | simp [lower] at h
     simp only [lower, bind_ok] at h
     obtain ⟨F0, hi, hf⟩ := h
-    apply sim_stage (lower_sim hv input lvl base octx F0 hi) _ hf
+    apply sim_stage hv (lower_sim hv input lvl base octx F0 hi) _ hf
     intro r
     cases hr : eval (graphOf m db) input r <;> simp [eval, hr, denoteSortKeys, stageRows, sortKeys_nil, window]
   | .graphSort keys input, lvl, base, octx, F, h => by
     simp only [lower, bind_ok] at h
     obtain ⟨F0, hi, hf⟩ := h
-    apply sim_stage (lower_sim hv input lvl base octx F0 hi) _ hf
+    apply sim_stage hv (lower_sim hv input lvl base octx F0 hi) _ hf
     intro r
     simp [eval, stageRows, window]
   | .graphSlice off lim tail input, lvl, base, octx, F, h => by
@@ -107,14 +107,14 @@ theorem lower_sim {m : Mapping} {db : Tables α} (hv : ValidDb m db) :
         rw [lower.eq_14] at h
         simp only [bind_ok] at h
         obtain ⟨F0, hi, hf⟩ := h
-        apply sim_stage (lower_sim hv child lvl base octx F0 hi) _ hf
+        apply sim_stage hv (lower_sim hv child lvl base octx F0 hi) _ hf
         intro r
         cases hk : denoteSortKeys (α := α) keys <;> cases hr : eval (graphOf m db) child r <;>
           simp [eval, hk, hr, stageRows, window] <;> cases lim <;> rfl
       · rw [lower.eq_15 _ _ _ _ _ _ _ (fun k c e => hs ⟨k,c,e⟩)] at h
         simp only [bind_ok] at h
         obtain ⟨F0, hi, hf⟩ := h
-        apply sim_stage (lower_sim hv input lvl base octx F0 hi) _ hf
+        apply sim_stage hv (lower_sim hv input lvl base octx F0 hi) _ hf
         intro r
         cases hr : eval (graphOf m db) input r <;>
           simp [eval, hr, stageRows, sortKeys_nil, denoteSortKeys, window] <;> cases lim <;> rfl

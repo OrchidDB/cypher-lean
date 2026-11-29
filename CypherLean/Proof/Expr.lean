@@ -151,6 +151,251 @@ theorem evalValues_map (db : Tables α) (T : Stack α) (grp : List (Level α)) :
   | [] => rfl
   | _ :: xs => by simp [evalValues, evalValues_map db T grp xs]
 
+/-! ## Node comparisons -/
+
+theorem key_row_unique {key : Row α → List (Option α)} : ∀ {l : List (Row α)} {a b : Row α},
+    l.Pairwise (fun r s => key r ≠ key s) → a ∈ l → b ∈ l → key a = key b → a = b
+  | [], _, _, _, ha, _, _ => by simp at ha
+  | x :: l, a, b, hp, ha, hb, hk => by
+    rw [List.pairwise_cons] at hp
+    rcases List.mem_cons.mp ha with rfl | ha' <;> rcases List.mem_cons.mp hb with rfl | hb'
+    · rfl
+    · exact absurd hk (hp.1 b hb')
+    · exact absurd hk.symm (hp.1 a ha')
+    · exact key_row_unique hp.2 ha' hb' hk
+
+theorem and3_some (p q : Bool) : and3 (some p) (some q) = some (p && q) := by
+  cases p <;> cases q <;> rfl
+
+theorem truthOf_ofBool (b : Bool) : truthOf (some (Scalar.ofBool b : α)) = some b := by
+  simp [truthOf, Scalar.truth_ofBool]
+
+/-- Key equality over non-NULL columns is two-valued and decides equality. -/
+theorem conjE_eqExprs_some (db : Tables α) (T : Stack α) : ∀ (as bs : List Sql.Expr),
+    as.length = bs.length → as ≠ [] → (∀ a ∈ as, (evalExpr db T [] a).isSome) →
+    (∀ b ∈ bs, (evalExpr db T [] b).isSome) →
+    evalExpr db T [] (conjE (eqExprs as bs)) =
+      some (Scalar.ofBool (decide (as.map (evalExpr db T []) = bs.map (evalExpr db T []))))
+  | [], _, _, h, _, _ => absurd rfl h
+  | [a], [b], _, _, ha, hb => by
+    obtain ⟨x, hx⟩ := Option.isSome_iff_exists.mp (ha a (by simp))
+    obtain ⟨y, hy⟩ := Option.isSome_iff_exists.mp (hb b (by simp))
+    simp [eqExprs, conjE, evalExpr, hx, hy, cmpCell, cmpVal]
+  | a :: a' :: as, b :: b' :: bs, hl, _, ha, hb => by
+    have ih := conjE_eqExprs_some db T (a' :: as) (b' :: bs) (by simpa using hl) (by simp)
+      (fun x hx => ha x (by simp [hx])) (fun x hx => hb x (by simp [hx]))
+    obtain ⟨x, hx⟩ := Option.isSome_iff_exists.mp (ha a (by simp))
+    obtain ⟨y, hy⟩ := Option.isSome_iff_exists.mp (hb b (by simp))
+    have hc : conjE (eqExprs (a :: a' :: as) (b :: b' :: bs)) =
+        .and (.cmp .eq a b) (conjE (eqExprs (a' :: as) (b' :: bs))) := rfl
+    rw [hc, evalExpr, ih]
+    simp only [evalExpr, hx, hy, cmpCell, cmpVal, andCell, truthOf_ofBool, boolCell, and3_some, Option.map_some,
+      List.map_cons, List.cons.injEq, Option.some.injEq]
+    by_cases h1 : x = y <;> simp [h1]
+  | [_], [], hl, _, _, _ => by simp at hl
+  | [_], _ :: _ :: _, hl, _, _, _ => by simp at hl
+  | _ :: _ :: _, [], hl, _, _, _ => by simp at hl
+  | _ :: _ :: _, [_], hl, _, _, _ => by simp at hl
+
+/-- Key equality with one side entirely NULL is NULL. -/
+theorem conjE_eqExprs_none (db : Tables α) (T : Stack α) : ∀ (as bs : List Sql.Expr),
+    as.length = bs.length → as ≠ [] →
+    ((∀ a ∈ as, evalExpr db T [] a = none) ∨ (∀ b ∈ bs, evalExpr db T [] b = none)) →
+    evalExpr db T [] (conjE (eqExprs as bs)) = none
+  | [], _, _, h, _ => absurd rfl h
+  | [a], [b], _, _, h => by
+    rcases h with h | h
+    · simp [eqExprs, conjE, evalExpr, h a (by simp), cmpCell]
+    · simp only [eqExprs, conjE, List.zip_cons_cons, List.zip_nil_right, List.map_cons, List.map_nil, evalExpr,
+        h b (by simp)]
+      cases evalExpr db T [] a <;> rfl
+  | a :: a' :: as, b :: b' :: bs, hl, _, h => by
+    have ih := conjE_eqExprs_none db T (a' :: as) (b' :: bs) (by simpa using hl) (by simp)
+      (h.imp (fun h x hx => h x (by simp [hx])) (fun h x hx => h x (by simp [hx])))
+    have hc : conjE (eqExprs (a :: a' :: as) (b :: b' :: bs)) =
+        .and (.cmp .eq a b) (conjE (eqExprs (a' :: as) (b' :: bs))) := rfl
+    have h0 : evalExpr db T [] (.cmp .eq a b) = none := by
+      rcases h with h | h
+      · simp [evalExpr, h a (by simp), cmpCell]
+      · simp only [evalExpr, h b (by simp)]; cases evalExpr db T [] a <;> rfl
+    rw [hc, evalExpr, ih, h0]; rfl
+  | [_], [], hl, _, _ => by simp at hl
+  | [_], _ :: _ :: _, hl, _, _ => by simp at hl
+  | _ :: _ :: _, [], hl, _, _ => by simp at hl
+  | _ :: _ :: _, [_], hl, _, _ => by simp at hl
+
+theorem nodeOf_eq_iff_key {m : Mapping} {db : Tables α} (hv : ValidDb m db) {nm : NodeMapping} (hnm : nm ∈ m.nodes)
+    {r₁ r₂ : Row α} (h₁ : r₁ ∈ db nm.table) (h₂ : r₂ ∈ db nm.table) :
+    nodeOf nm r₁ = nodeOf nm r₂ ↔ nm.key.map r₁ = nm.key.map r₂ := by
+  constructor
+  · intro h; have := congrArg GNode.key h; simpa [nodeOf] using this
+  · intro h; rw [key_row_unique (hv.1 nm hnm).2 h₁ h₂ h]
+
+/-- Node key columns read from a present node slot. -/
+theorem nodeKey_cols_some {m : Mapping} {db : Tables α} (hv : ValidDb m db) {T : Stack α} {l p : Nat}
+    {nm : NodeMapping} {pre : String} (hnm : nm ∈ m.nodes) {row : Row α} (hrow : row ∈ db nm.table)
+    (hcols : ∀ c ∈ nodeCols nm, lookupCol T l p (pre ++ c) = row c) :
+    (nm.key.map fun c => Sql.Expr.col l p (pre ++ c)).map (evalExpr db T []) = nm.key.map row ∧
+      ∀ a ∈ nm.key.map (fun c => Sql.Expr.col l p (pre ++ c)), (evalExpr db T [] a).isSome := by
+  refine ⟨?_, ?_⟩
+  · simp only [List.map_map]
+    apply List.map_congr_left
+    intro c hc; simp [evalExpr, hcols c (mem_nodeCols_key hc)]
+  · intro a ha
+    obtain ⟨c, hc, rfl⟩ := List.mem_map.mp ha
+    simp only [evalExpr, hcols c (mem_nodeCols_key hc)]
+    exact (hv.1 nm hnm).1 row hrow c hc
+
+theorem nodeKey_cols_none {T : Stack α} {l p : Nat} {nm : NodeMapping} {pre : String}
+    (hcols : ∀ c ∈ nodeCols nm, lookupCol T l p (pre ++ c) = none) :
+    ∀ a ∈ nm.key.map (fun c => Sql.Expr.col l p (pre ++ c)), evalExpr (db := db) T [] a = none := by
+  intro a ha
+  obtain ⟨c, hc, rfl⟩ := List.mem_map.mp ha
+  simp [evalExpr, hcols c (mem_nodeCols_key hc)]
+
+theorem or3_true_r (u : Option Bool) : or3 u (some true) = some true := by
+  rcases u with _ | _ | _ <;> rfl
+
+theorem cmpG_null_r (op : CmpOp) (v : GVal α) : cmpG op v .null = .null := by cases v <;> rfl
+
+theorem cmpG_node (op : CmpOp) (a b : GNode α) (h : op = .eq ∨ op = .ne) :
+    cmpG op (.node a) (.node b) = .scalar (Scalar.ofBool (if op = .eq then decide (a = b) else !decide (a = b))) := by
+  rcases h with rfl | rfl <;> simp [cmpG]
+
+theorem nodeCmp_ok {m : Mapping} {db : Tables α} (hv : ValidDb m db) {ctx : Ctx} {name : String}
+    {args : List GraphIR.Expr} {r : Except String Sql.Expr} {y : Sql.Expr}
+    (hn : nodeCmp ctx name args = some r) (h : r = .ok y) :
+    ∃ f, denote (.call name args) = some f ∧ ExprOk m db ctx f y := by
+  unfold nodeCmp at hn
+  split at hn
+  rotate_left
+  · cases hn
+  rename_i op x z hop
+  split at hn
+  rotate_left
+  · cases hn
+  rename_i l₁ p₁ nm₁ pre₁ l₂ p₂ nm₂ pre₂ hx hz
+  simp only [Option.some.injEq] at hn
+  subst hn
+  have hden : denote (α := α) (.call name [.binding x, .binding z]) = some fun r => cmpG op (r x) (r z) := by
+    simp [denote, denoteAll, callKind, hop]
+  refine ⟨_, hden, fun g T hag => ?_⟩
+  have ha := hag x _ (ctxLookup_ok hx)
+  have hb := hag z _ (ctxLookup_ok hz)
+  unfold nodeCmpSql at h
+  by_cases hop' : op = .eq ∨ op = .ne
+  rotate_left
+  · simp [hop'] at h
+  rw [if_pos hop'] at h
+  by_cases hsame : nm₁ = nm₂
+  · subst hsame
+    rw [if_pos rfl] at h
+    simp only [ensure, bind_ok] at h
+    obtain ⟨_, hk, h⟩ := h
+    have hkne : nm₁.key ≠ [] := by
+      intro h0; simp [h0, ensure] at hk
+    have hlen : (nm₁.key.map fun c => Sql.Expr.col l₁ p₁ (pre₁ ++ c)).length =
+        (nm₁.key.map fun c => Sql.Expr.col l₂ p₂ (pre₂ ++ c)).length := by simp
+    have hne : (nm₁.key.map fun c => Sql.Expr.col l₁ p₁ (pre₁ ++ c)) ≠ [] := by simpa using hkne
+    simp only [pure_ok] at h; subst h
+    rcases ha with ⟨hnm, r₁, hr₁, hg₁, hc₁⟩ | ⟨hg₁, hc₁⟩ <;>
+      rcases hb with ⟨_, r₂, hr₂, hg₂, hc₂⟩ | ⟨hg₂, hc₂⟩
+    · obtain ⟨e₁, s₁⟩ := nodeKey_cols_some hv hnm hr₁ hc₁
+      obtain ⟨e₂, s₂⟩ := nodeKey_cols_some hv hnm hr₂ hc₂
+      have hc := conjE_eqExprs_some db T _ _ hlen hne s₁ s₂
+      rw [e₁, e₂] at hc
+      have hiff := nodeOf_eq_iff_key hv hnm hr₁ hr₂
+      rw [hg₁, hg₂, cmpG_node op _ _ hop']
+      rcases hop' with rfl | rfl
+      · simp only [if_true, hc, ofCell]
+        congr 2; exact decide_eq_decide.mpr hiff
+      · simp only [reduceCtorEq, if_false, evalExpr, hc, notCell, truthOf_ofBool, not3, boolCell,
+          Option.map_some, ofCell]
+        congr 2; rw [decide_eq_decide.mpr hiff]
+    · obtain ⟨e₁, s₁⟩ := nodeKey_cols_some hv hnm hr₁ hc₁
+      have hn0 := conjE_eqExprs_none db T _ _ hlen hne (.inr (nodeKey_cols_none (db := db) hc₂))
+      rw [hg₂, cmpG_null_r]
+      rcases hop' with rfl | rfl <;> simp [hn0, evalExpr, notCell, truthOf, boolCell, not3, ofCell]
+    all_goals
+      have hn0 := conjE_eqExprs_none db T _ _ hlen hne (.inl (nodeKey_cols_none (db := db) hc₁))
+      rw [hg₁]
+      rcases hop' with rfl | rfl <;> simp [hn0, evalExpr, notCell, truthOf, boolCell, not3, ofCell, cmpG]
+  · rw [if_neg hsame] at h
+    by_cases hlab : nm₁.label ≠ nm₂.label
+    rotate_left
+    · simp [hlab] at h
+    rw [if_pos hlab] at h
+    split at h
+    rotate_left
+    · cases h
+    rename_i a ta b tb hka hkb
+    simp only [pure_ok] at h; subst h
+    have ha0 : a ∈ nm₁.key.map (fun c => Sql.Expr.col l₁ p₁ (pre₁ ++ c)) := by rw [hka]; simp
+    have hb0 : b ∈ nm₂.key.map (fun c => Sql.Expr.col l₂ p₂ (pre₂ ++ c)) := by rw [hkb]; simp
+    rcases ha with ⟨hnm₁, r₁, hr₁, hg₁, hc₁⟩ | ⟨hg₁, hc₁⟩
+    · rcases hb with ⟨hnm₂, r₂, hr₂, hg₂, hc₂⟩ | ⟨hg₂, hc₂⟩
+      · have sa := (nodeKey_cols_some hv hnm₁ hr₁ hc₁).2 a ha0
+        have sb := (nodeKey_cols_some hv hnm₂ hr₂ hc₂).2 b hb0
+        have hneq : nodeOf nm₁ r₁ ≠ nodeOf nm₂ r₂ := fun h => hlab (by simpa [nodeOf] using congrArg GNode.label h)
+        rw [hg₁, hg₂, cmpG_node op _ _ hop']
+        simp only [evalExpr, evalArms, caseCell, orCell, sa, sb, Option.isNone_iff_eq_none,
+          truthOf_ofBool, or3, boolCell]
+        obtain ⟨va, hva⟩ := Option.isSome_iff_exists.mp sa
+        obtain ⟨vb, hvb⟩ := Option.isSome_iff_exists.mp sb
+        rcases hop' with rfl | rfl <;> simp [hva, hvb, hneq, isTrue, truthOf_ofBool, or3, boolCell, Scalar.ofLit_bool, ofCell]
+      · have nb := nodeKey_cols_none (db := db) hc₂ b hb0
+        rw [hg₂, cmpG_null_r]
+        simp [evalExpr, evalArms, caseCell, orCell, nb, truthOf_ofBool, or3_true_r, boolCell, isTrue, Scalar.ofLit_null, ofCell]
+    · have na := nodeKey_cols_none (db := db) hc₁ a ha0
+      rw [hg₁]
+      simp [cmpG, evalExpr, evalArms, caseCell, orCell, na, truthOf_ofBool, or3, boolCell, isTrue, Scalar.ofLit_null, ofCell]
+
+private theorem hasLabelExpr_ok {m : Mapping} {db : Tables α} (hv : ValidDb m db) {ctx : Ctx}
+    {name : String} {args : List GraphIR.Expr} {r : Except String Sql.Expr} {y : Sql.Expr}
+    (hl : hasLabelExpr ctx name args = some r) (h : r = .ok y) :
+    ∃ f, denote (.call name args) = some f ∧ ExprOk m db ctx f y := by
+  unfold hasLabelExpr at hl
+  split at hl
+  · rename_i b lbl
+    simp only [Option.some.injEq] at hl
+    subst hl
+    simp only [bind_ok] at h
+    obtain ⟨slot, hslot, h⟩ := h
+    cases slot with
+    | node l p nm pre =>
+      cases hk : nm.key with
+      | nil => simp [hk] at h
+      | cons c cs =>
+        simp only [hk, pure_ok, Except.ok.injEq] at h
+        subst h
+        refine ⟨fun g => match g b with | .node n => .scalar (Scalar.ofBool (n.hasLabel lbl)) | _ => .null, ?_, ?_⟩
+        · have hck : callKind "cypher_has_label" 2 = none := by simp [callKind, cmpOfCall]
+          simp [denote, denoteAll, hck]; funext g; cases g b <;> rfl
+        · intro g T hag
+          have hsa := hag b (.node l p nm pre) (ctxLookup_ok hslot)
+          simp only [SlotAgrees] at hsa
+          rcases hsa with ⟨hnm, row, hrow, hgb, hcols⟩ | ⟨hgb, hnull⟩
+          · have hc : lookupCol T l p (pre ++ c) = row c :=
+              hcols c (mem_nodeCols_key (by rw [hk]; simp))
+            have hsome : (row c).isSome = true :=
+              (hv.1 nm hnm).1 row hrow c (by rw [hk]; simp)
+            have hnone : (row c).isNone = false := by cases hrc : row c <;> simp_all
+            dsimp only
+            rw [hgb]
+            have hfalse : isTrue (some (Scalar.ofBool (α := α) false)) = false := by
+              simp [isTrue, truthOf, Scalar.truth_ofBool]
+            simp only [evalExpr, evalArms, caseCell, hc, hnone, hfalse, Bool.false_eq_true, ↓reduceIte]
+            rw [isTrue_singleLabelSql hcols lbl]
+            cases (nodeOf nm row).hasLabel lbl <;> simp [Scalar.ofLit_bool, ofCell]
+          · have hc : lookupCol T l p (pre ++ c) = none :=
+              hnull c (mem_nodeCols_key (by rw [hk]; simp))
+            dsimp only
+            rw [hgb]
+            simp [evalExpr, evalArms, caseCell, hc, isTrue, truthOf, Scalar.truth_ofBool,
+              Scalar.ofLit_null, ofCell]
+    | rel _ _ _ | val _ | path _ | untracked => simp at h
+  · cases hl
+
 mutual
 theorem lowerExpr_ok (m : Mapping) (db : Tables α) (hv : ValidDb m db) :
     ∀ (ctx : Ctx) (x : GraphIR.Expr) (y : Sql.Expr), lowerExpr ctx x = .ok y →
@@ -164,7 +409,16 @@ theorem lowerExpr_ok (m : Mapping) (db : Tables α) (hv : ValidDb m db) :
     | nullOnMissing => exact ⟨_, rfl, lowerExpr_property h⟩
     | _ => simp [lowerExpr] at h
   | ctx, .call name args, y, h => by
-    simp only [lowerExpr, bind_ok] at h
+    simp only [lowerExpr] at h
+    cases hl : hasLabelExpr ctx name args with
+    | some r => rw [hl] at h; exact hasLabelExpr_ok hv hl h
+    | none =>
+    rw [hl] at h
+    cases hn : nodeCmp ctx name args with
+    | some r => rw [hn] at h; exact nodeCmp_ok hv hn h
+    | none =>
+    rw [hn] at h
+    simp only [bind_ok] at h
     obtain ⟨xs, hxs, h⟩ := h
     obtain ⟨fs, hfs, hrel⟩ := lowerAll_ok m db hv ctx args xs hxs
     have hlen := hrel.length

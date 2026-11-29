@@ -45,12 +45,12 @@ def hopEdges (G : PGraph α) (dir : Direction) (rt : LabelExpr) (n : GNode α) :
 
 /-- The nodes at the far end of `e`. -/
 def hopTargets (G : PGraph α) (dir : Direction) (lb : LabelExpr) (e : GEdge α) : List (GNode α) :=
-  G.nodes.filter fun t => t.label == (ends dir e).2.1 && labelMatch lb t.label && keyEq (ends dir e).2.2 t.key
+  G.nodes.filter fun t => t.label == (ends dir e).2.1 && nodeLabelMatch lb t && keyEq (ends dir e).2.2 t.key
 
 /-- Source, relationship and target, in the order the hop visits them. -/
 def hopWitnesses (G : PGraph α) (dir : Direction) (la rt lb : LabelExpr) :
     List (GNode α × GEdge α × GNode α) :=
-  (G.nodes.filter fun n => labelMatch la n.label).flatMap fun n =>
+  (G.nodes.filter fun n => nodeLabelMatch la n).flatMap fun n =>
     (hopEdges G dir rt n).flatMap fun e => (hopTargets G dir lb e).map fun t => (n, e, t)
 
 /-- The returned value of a witness. -/
@@ -67,7 +67,7 @@ theorem setB_same (r : BRow α) (b : String) (v : GVal α) : setB r b v b = v :=
 
 /-- The hop over the rows of a scan, before projection. -/
 theorem hop_rows (G : PGraph α) (graph a b : String) (dir : Direction) (la rt lb : LabelExpr) :
-    ((G.nodes.filter fun n => labelMatch la n.label).map fun n => setB emptyRow a (.node n)).flatMap
+    ((G.nodes.filter fun n => nodeLabelMatch la n).map fun n => setB emptyRow a (.node n)).flatMap
         (expandRow G (hopSpec graph a b dir rt lb)) =
       (hopWitnesses G dir la rt lb).map fun w => setB (setB emptyRow a (.node w.1)) b (.node w.2.2) := by
   simp only [List.flatMap_map, hopWitnesses, List.map_flatMap]
@@ -118,9 +118,9 @@ and the node at its far end. -/
 theorem mem_hopWitnesses {G : PGraph α} {dir : Direction} {la rt lb : LabelExpr} {n t : GNode α}
     {e : GEdge α} :
     (n, e, t) ∈ hopWitnesses G dir la rt lb ↔
-      (n ∈ G.nodes ∧ labelMatch la n.label) ∧
+      (n ∈ G.nodes ∧ nodeLabelMatch la n) ∧
       (e ∈ G.edges ∧ labelMatch rt e.type ∧ (ends dir e).1.1 = n.label ∧ keyEq n.key (ends dir e).1.2) ∧
-      (t ∈ G.nodes ∧ t.label = (ends dir e).2.1 ∧ labelMatch lb t.label ∧ keyEq (ends dir e).2.2 t.key) := by
+      (t ∈ G.nodes ∧ t.label = (ends dir e).2.1 ∧ nodeLabelMatch lb t ∧ keyEq (ends dir e).2.2 t.key) := by
   simp only [hopWitnesses, hopEdges, hopTargets, List.mem_flatMap, List.mem_map, List.mem_filter,
     Prod.mk.injEq, Bool.and_eq_true, beq_iff_eq]
   constructor
@@ -236,10 +236,11 @@ def hopQuery (snm tnm : NodeMapping) (em : EdgeMapping) (dir : Direction) (colum
 theorem hop_lowerQuery {m : Mapping} {snm tnm : NodeMapping} {em : EdgeMapping} {graph a b : String}
     {dir : Direction} (hd : dir = .out ∨ dir = .inbound) {la rt lb : LabelExpr} {property column alias : String}
     (policy : Policy)
-    (hs : m.nodes.filter (fun nm => labelMatch la nm.label) = [snm])
+    (hs : m.nodes.filter (fun nm => nm.canMatch la) = [snm])
+    (hsrcSubtype : snm.subtypes = none) (htgtSubtype : tnm.subtypes = none)
     (hlab : (m.nodes.map (·.label)).Nodup)
     (hr : (relList m).filter (fun r => labelMatch rt r.type && (nearFarLabels dir r).1 == snm.label &&
-      labelMatch lb (nearFarLabels dir r).2) = [.table em])
+      m.nodes.any (fun nm => nm.label == (nearFarLabels dir r).2 && nm.canMatch lb)) = [.table em])
     (ht : m.nodes.filter (fun nm => nm.label == (nearFarLabels dir (.table em)).2) = [tnm])
     (hk₁ : snm.key ≠ [] ∧ snm.key.length = (nearFarKeys dir em).1.length)
     (hk₂ : (nearFarKeys dir em).2 ≠ [] ∧ (nearFarKeys dir em).2.length = tnm.key.length)
@@ -247,12 +248,14 @@ theorem hop_lowerQuery {m : Mapping} {snm tnm : NodeMapping} {em : EdgeMapping} 
     (hp : tnm.properties.filter (·.1 == property) = [(property, column)]) :
     lowerQuery m (hopPlan policy graph a b dir la rt lb property alias).root =
       .ok ([alias], hopQuery snm tnm em dir column alias) := by
+  have hre : (relList m).filter (okRel m (hopSpec graph a b dir rt lb) snm.label) = [.table em] := hr
+  simp only [hopSpec] at hre
   rcases hd with rfl | rfl <;>
   · simp only [nearFarKeys] at hk₁ hk₂
     simp only [nearFarLabels] at hr ht
     simp [Sql.From.width, lowerQuery, lowerReturn, hopPlan, peelSlice, peelSort, peelDistinct, ensure, lower,
-      findUnique, hs, lowerExpand, lowerExpandOne, expandSupported, hopSpec, singleHop, Frag.scoped, width,
-      Sql.exprsScoped, Slot.scoped, hlab, ctxLookup, lowerSingleHop, relMapping, hr, historyEdges,
+      findUnique, hs, labelConds, hsrcSubtype, htgtSubtype, lowerExpand, lowerExpandOne, expandSupported, expandBothSupported, expandBothVarSupported, hopSpec, singleHop, Frag.scoped, width,
+      Sql.exprsScoped, Slot.scoped, hlab, ctxLookup, lowerSingleHop, relMapping, hre, historyEdges,
       farNode, ht, checkKeys, hk₁, hk₂, hep, bindHop, distinctFrom, projSlot, lowerExpr, propCol, hp,
       returnItem, Sql.Expr.noAgg, hopQuery, nearFarKeys, nearFarLabels, bind, Except.bind, pure,
       Except.pure]
@@ -261,10 +264,11 @@ theorem hop_lowerQuery {m : Mapping} {snm tnm : NodeMapping} {em : EdgeMapping} 
 theorem hop_lowerPlan {m : Mapping} {snm tnm : NodeMapping} {em : EdgeMapping} {graph a b : String}
     {dir : Direction} (hd : dir = .out ∨ dir = .inbound) {la rt lb : LabelExpr} {property column alias : String}
     {policy : Policy} (hpol : policySupported policy)
-    (hs : m.nodes.filter (fun nm => labelMatch la nm.label) = [snm])
+    (hs : m.nodes.filter (fun nm => nm.canMatch la) = [snm])
+    (hsrcSubtype : snm.subtypes = none) (htgtSubtype : tnm.subtypes = none)
     (hlab : (m.nodes.map (·.label)).Nodup)
     (hr : (relList m).filter (fun r => labelMatch rt r.type && (nearFarLabels dir r).1 == snm.label &&
-      labelMatch lb (nearFarLabels dir r).2) = [.table em])
+      m.nodes.any (fun nm => nm.label == (nearFarLabels dir r).2 && nm.canMatch lb)) = [.table em])
     (ht : m.nodes.filter (fun nm => nm.label == (nearFarLabels dir (.table em)).2) = [tnm])
     (hk₁ : snm.key ≠ [] ∧ snm.key.length = (nearFarKeys dir em).1.length)
     (hk₂ : (nearFarKeys dir em).2 ≠ [] ∧ (nearFarKeys dir em).2.length = tnm.key.length)
@@ -273,7 +277,7 @@ theorem hop_lowerPlan {m : Mapping} {snm tnm : NodeMapping} {em : EdgeMapping} {
     (hc : Sql.checkOutput m (hopQuery snm tnm em dir column alias) = .ok ()) :
     lowerPlan m (hopPlan policy graph a b dir la rt lb property alias) =
       .ok (hopQuery snm tnm em dir column alias) := by
-  have hq := hop_lowerQuery (graph := graph) (a := a) (b := b) (alias := alias) hd policy hs hlab hr ht hk₁ hk₂ hep hp
+  have hq := hop_lowerQuery (graph := graph) (a := a) (b := b) (alias := alias) hd policy hs hsrcSubtype htgtSubtype hlab hr ht hk₁ hk₂ hep hp
   have hpol' : policySupported (hopPlan policy graph a b dir la rt lb property alias).policy := hpol
   simp only [lowerPlan, ensure, hpol', if_true, hq, hc, bind, Except.bind, pure, Except.pure]
 

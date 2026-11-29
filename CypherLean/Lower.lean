@@ -94,6 +94,75 @@ def propCol (props : List (String × String)) (name : String) (what : String) : 
   let p ← findUnique props (·.1 == name) s!"property {what}.{name}"
   pure p.2
 
+def eqExprs (a b : List Sql.Expr) : List Sql.Expr := (a.zip b).map fun p => .cmp .eq p.1 p.2
+
+/-- `a = b` / `a <> b` on two node bindings. Nodes of one mapping are equal
+exactly when their keys are (keys are unique and non-NULL in a valid
+database); nodes of different labels are never equal. A NULL binding (all key
+columns NULL) gives NULL. -/
+def nodeCmpSql (op : CmpOp) (nm₁ nm₂ : NodeMapping) (k₁ k₂ : List Sql.Expr) : Except String Sql.Expr :=
+  if op = .eq ∨ op = .ne then
+    if nm₁ = nm₂ then do
+      ensure (!nm₁.key.isEmpty) "node mapping without key"
+      let e := conjE (eqExprs k₁ k₂)
+      pure (if op = .eq then e else .not e)
+    else if nm₁.label ≠ nm₂.label then
+      match k₁, k₂ with
+      | a :: _, b :: _ => pure (.caseWhen [(.or (.isNull a) (.isNull b), .lit .null)] (.lit (.bool (op = .ne))))
+      | _, _ => throw "node mapping without key"
+    else throw "two node mappings share a label"
+  else throw "only = and <> compare nodes"
+
+/-- Comparison calls whose two arguments are node bindings. -/
+def nodeCmp (ctx : Ctx) (name : String) (args : List Expr) : Option (Except String Sql.Expr) :=
+  match cmpOfCall name, args with
+  | some op, [.binding x, .binding y] =>
+    match ctxLookup ctx x, ctxLookup ctx y with
+    | .ok (.node l₁ p₁ nm₁ pre₁), .ok (.node l₂ p₂ nm₂ pre₂) =>
+      some (nodeCmpSql op nm₁ nm₂ (nm₁.key.map fun c => .col l₁ p₁ (pre₁ ++ c))
+        (nm₂.key.map fun c => .col l₂ p₂ (pre₂ ++ c)))
+    | _, _ => none
+  | _, _ => none
+
+/-- SQL predicate testing whether a node row of `nm` has label `lbl`. -/
+def singleLabelSql (nm : NodeMapping) (lvl pos : Nat) (pre : String) (lbl : String) : Sql.Expr :=
+  if lbl == nm.label then .lit (.bool true)
+  else match nm.subtypes with
+    | none => .lit (.bool false)
+    | some sub =>
+      disjE ((sub.values.filter (·.1 == lbl)).map fun (_, val) =>
+        .cmp .eq (.col lvl pos (pre ++ sub.column)) (.lit (.string val)))
+
+/-- SQL predicate testing whether a node row of `nm` satisfies `LabelExpr`. -/
+def labelExprSql (nm : NodeMapping) (lvl pos : Nat) (pre : String) : LabelExpr → Sql.Expr
+  | .any => .lit (.bool true)
+  | .anyOf ls => disjE (ls.map (singleLabelSql nm lvl pos pre))
+  | .allOf ls => conjE (ls.map (singleLabelSql nm lvl pos pre))
+  | .not l => .caseWhen [(labelExprSql nm lvl pos pre l, .lit (.bool false))] (.lit (.bool true))
+
+/-- Extra SQL filter conditions needed to enforce `ls` on a node of `nm`.
+Returns `[]` whenever `nm` has no subtypes (so mappings without subtypes emit identical SQL). -/
+def labelConds (nm : NodeMapping) (lvl pos : Nat) (pre : String) (ls : LabelExpr) : List Sql.Expr :=
+  if nm.subtypes.isNone then []
+  else match labelExprSql nm lvl pos pre ls with
+    | .lit (.bool true) => []
+    | e => [e]
+
+/-- `cypher_has_label(v, 'L')` on a node binding. Returns NULL when the node is NULL. -/
+def hasLabelExpr (ctx : Ctx) (name : String) (args : List Expr) : Option (Except String Sql.Expr) :=
+  match name, args with
+  | "cypher_has_label", [.binding b, .lit (.string lbl)] =>
+    some do
+      match ← ctxLookup ctx b with
+      | .node l p nm pre =>
+        match nm.key with
+        | c :: _ =>
+          pure (.caseWhen [(.isNull (.col l p (pre ++ c)), .lit .null),
+            (singleLabelSql nm l p pre lbl, .lit (.bool true))] (.lit (.bool false)))
+        | [] => throw "node mapping without key"
+      | _ => throw s!"{b} is not a node"
+  | _, _ => none
+
 mutual
 /-- A scalar-valued expression. -/
 def lowerExpr (ctx : Ctx) : Expr → Except String Sql.Expr
@@ -108,16 +177,20 @@ def lowerExpr (ctx : Ctx) : Expr → Except String Sql.Expr
     | .rel _ props _ => do let p ← findUnique props (·.1 == name) s!"relationship property {name}"; pure p.2
     | _ => throw s!"{b} has no properties"
   | .property _ _ _ => .error "only NullOnMissing property reads are supported"
-  | .call name args => do
-    let xs ← lowerAll ctx args
-    match callKind name xs.length, xs with
-    | some (.cmp op), [a, b] => pure (.cmp op a b)
-    | some .orderKey, [a] => pure a
-    | some .size, [a] => pure (.size a)
-    | some .abs, [a] => pure (.abs a)
-    | some .mod, [a, b] => pure (.arith .mod a b)
-    | some (.fn fnName), xs => pure (.fn fnName xs)
-    | _, _ => throw s!"unsupported function {name}"
+  | .call name args => match hasLabelExpr ctx name args with
+    | some r => r
+    | none => match nodeCmp ctx name args with
+      | some r => r
+      | none => do
+        let xs ← lowerAll ctx args
+        match callKind name xs.length, xs with
+        | some (.cmp op), [a, b] => pure (.cmp op a b)
+        | some .orderKey, [a] => pure a
+        | some .size, [a] => pure (.size a)
+        | some .abs, [a] => pure (.abs a)
+        | some .mod, [a, b] => pure (.arith .mod a b)
+        | some (.fn fnName), xs => pure (.fn fnName xs)
+        | _, _ => throw s!"unsupported function {name}"
   | .binary op a b => do
     let x ← lowerExpr ctx a; let y ← lowerExpr ctx b
     match cmpOfBinary op, arithOfBinary op, op with
@@ -170,7 +243,13 @@ end
 
 /-! ## Hops -/
 
-def nodeCols (nm : NodeMapping) : List String := uniqueBy id (nm.key ++ nm.properties.map (·.2))
+def subtypeCols (nm : NodeMapping) : List String :=
+  match nm.subtypes with
+  | none => []
+  | some sub => [sub.column]
+
+def nodeCols (nm : NodeMapping) : List String :=
+  uniqueBy id (nm.key ++ nm.properties.map (·.2) ++ subtypeCols nm)
 
 def nearFar (dir : Direction) (em : EdgeMapping) : (String × List String) × (String × List String) :=
   match dir with
@@ -186,8 +265,6 @@ def historyEdges (ctx : Ctx) : Option String → Except String (List (RelMapping
     | some (_, .path es) => .ok es
     | some _ => .error s!"{h} is not a relationship history"
     | none => .ok []
-
-def eqExprs (a b : List Sql.Expr) : List Sql.Expr := (a.zip b).map fun p => .cmp .eq p.1 p.2
 
 /-- `NOT (e₁.id = e₂.id)` for each earlier relationship of the same mapping;
 relationships of different mappings are always distinct. -/
@@ -257,11 +334,13 @@ def nearFarLabels (dir : Direction) (r : RelMapping) : String × String :=
 /-- Every relationship mapping, table-backed then computed. -/
 def relList (m : Mapping) : List RelMapping := m.edges.map .table ++ m.computed.map .computed
 
+def okRel (m : Mapping) (s : ExpandSpec) (nearLabel : String) (r : RelMapping) : Bool :=
+  labelMatch s.relTypes r.type && (nearFarLabels s.dir r).1 == nearLabel &&
+    m.nodes.any (fun nm => nm.label == (nearFarLabels s.dir r).2 && nm.canMatch s.targetLabels)
+
 /-- The one mapping (table-backed or computed) a hop can traverse. -/
 def relMapping (m : Mapping) (s : ExpandSpec) (nearLabel : String) : Except String RelMapping :=
-  let ok (r : RelMapping) := labelMatch s.relTypes r.type && (nearFarLabels s.dir r).1 == nearLabel &&
-    labelMatch s.targetLabels (nearFarLabels s.dir r).2
-  match (relList m).filter ok with
+  match (relList m).filter (okRel m s nearLabel) with
   | [r] => .ok r
   | [] => .error s!"missing relationship mapping from {nearLabel}"
   | _ => .error s!"ambiguous relationship mapping from {nearLabel}"
@@ -307,7 +386,7 @@ def lowerSingleHop (m : Mapping) (lvl base : Nat) (F : Frag) (s : ExpandSpec)
     ensure (em.properties.map (·.1)).Nodup "duplicate relationship property"
     let id := cols lvl e "" em.id
     let conds := eqExprs srcKey (cols lvl e "" near) ++ distinctFrom r id prior ++
-      eqExprs (cols lvl e "" far) (nodeKey tl tp tnm tpre)
+      eqExprs (cols lvl e "" far) (nodeKey tl tp tnm tpre) ++ labelConds tnm tl tp tpre s.targetLabels
     let ctx := bindHop s F.ctx prior r (em.properties.map fun p => (p.1, .col lvl e p.2)) id
     pure ⟨F.froms ++ [.item (.table em.table)] ++ (if fresh then [.item (.table tnm.table)] else []),
       F.conds ++ conds, if fresh then (s.target, .node tl tp tnm tpre) :: ctx else ctx⟩
@@ -330,12 +409,14 @@ def lowerSingleHop (m : Mapping) (lvl base : Nat) (F : Frag) (s : ExpandSpec)
         (ce.properties.map fun p => (p.1, .caseWhen [(present, lowerP a b p.2)] (.lit .null))) id
       -- both endpoints exist (a NULL endpoint has no relationships)
       pure ⟨F.froms ++ (if fresh then [.item (.table tnm.table)] else []),
-        F.conds ++ (id.map Sql.Expr.isNotNull ++ [lowerP a b ce.predicate]) ++ distinctFrom r id prior,
+        F.conds ++ (id.map Sql.Expr.isNotNull ++ [lowerP a b ce.predicate]) ++ distinctFrom r id prior ++
+          labelConds tnm tl tp tpre s.targetLabels,
         if fresh then (s.target, .node tl tp tnm tpre) :: ctx else ctx⟩
     else do
       ensure (fresh && s.dir == .out) "ranked relationships are only supported outgoing to a fresh target"
       ensure (readsWithin ce .source snm) "computed relationship reads a column outside its source mapping"
       let tnm ← findUnique m.nodes (fun nm => nm.label == farLabel) s!"node mapping for {farLabel}"
+      ensure tnm.subtypes.isNone "ranked relationships do not support subtype target labels"
       let f := base + width F.froms
       let tcol (c : String) : Sql.Expr := .col (lvl + 1) 0 c
       let scol (c : String) : Sql.Expr := .col sl sp (spre ++ c)
@@ -439,7 +520,8 @@ def lowerVarHop (m : Mapping) (lvl base : Nat) (F : Frag) (s : ExpandSpec)
       let q ← match lengths.map (fun k => walkLength em near far tnm k (lvl + 1) sl sp snm spre prior) with
         | [] => throw "empty length range"
         | c :: cs => pure (cs.foldl (fun acc x => Sql.Select.unionAll names acc x) c)
-      pure ⟨F.froms ++ [.item (.lateral q)], F.conds, (s.target, .node lvl f tnm "t.") :: ctx⟩
+      pure ⟨F.froms ++ [.item (.lateral q)], F.conds ++ labelConds tnm lvl f "t." s.targetLabels,
+        (s.target, .node lvl f tnm "t.") :: ctx⟩
     | none => do
       ensure (!em.id.isEmpty) "unbounded variable-length hops require a relationship id"
       let srcKey := nodeKey sl sp snm spre
@@ -447,14 +529,16 @@ def lowerVarHop (m : Mapping) (lvl base : Nat) (F : Frag) (s : ExpandSpec)
       let priorIds := (prior.filter fun p => p.1 == .table em).map (·.2)
       let item := Sql.Item.recTrail em.table near far em.id tnm.table tnm.key (nodeCols tnm)
         s.length.min srcKey srcCols priorIds []
-      pure ⟨F.froms ++ [.item item], F.conds, (s.target, .node lvl f tnm "t.") :: ctx⟩
+      pure ⟨F.froms ++ [.item item], F.conds ++ labelConds tnm lvl f "t." s.targetLabels,
+        (s.target, .node lvl f tnm "t.") :: ctx⟩
   else
-    ensure (s.length.min != 0 || !labelMatch s.targetLabels snm.label)
+    ensure (s.length.min != 0 || !snm.canMatch s.targetLabels)
       "a zero-length branch needs the source and target node mapping to agree"
     let item := if s.length.min ≤ 1 && s.length.max.all (1 ≤ ·) then
       .lateral (walkLength em near far tnm 1 (lvl + 1) sl sp snm spre prior)
     else .derived (emptyWalk tnm lvl)
-    pure ⟨F.froms ++ [.item item], F.conds, (s.target, .node lvl f tnm "t.") :: ctx⟩
+    pure ⟨F.froms ++ [.item item], F.conds ++ labelConds tnm lvl f "t." s.targetLabels,
+      (s.target, .node lvl f tnm "t.") :: ctx⟩
 
 def lowerExpandOne (m : Mapping) (lvl base : Nat) (F : Frag) (s : ExpandSpec) : Except String Frag := do
   ensure (expandSupported s) "unsupported expansion (direction, path value, or length)"
@@ -464,6 +548,61 @@ def lowerExpandOne (m : Mapping) (lvl base : Nat) (F : Frag) (s : ExpandSpec) : 
   | .node sl sp snm spre =>
     if singleHop s then lowerSingleHop m lvl base F s sl sp snm spre
     else lowerVarHop m lvl base F s sl sp snm spre
+  | _ => throw s!"{s.source} is not a node"
+
+/-! ## Undirected hops -/
+
+/-- Identity and property columns an undirected edge row carries, as `i.<c>`. -/
+def bothCarried (em : EdgeMapping) : List String := uniqueBy id (em.id ++ em.properties.map (·.2))
+
+def bothNames (em : EdgeMapping) : List String :=
+  em.sourceKey ++ em.targetKey ++ (bothCarried em).map ("i." ++ ·)
+
+/-- One orientation of a relationship table: `near` columns under the source
+key names, `far` columns under the target key names. -/
+def bothBranch (em : EdgeMapping) (lvl : Nat) (near far : List String) (filter : List Sql.Expr) : Sql.Select :=
+  .mk false ((near.zip em.sourceKey).map (fun p => (.col lvl 0 p.1, p.2)) ++
+      (far.zip em.targetKey).map (fun p => (.col lvl 0 p.1, p.2)) ++
+      (bothCarried em).map fun c => (.col lvl 0 c, "i." ++ c))
+    [.item (.table em.table)] filter none [] 0 none
+
+/-- `TRUE` unless the relationship is a self-loop (`source key = target key`). -/
+def notLoop (em : EdgeMapping) (lvl : Nat) : Sql.Expr :=
+  .caseWhen [(conjE (eqExprs (cols lvl 0 "" em.sourceKey) (cols lvl 0 "" em.targetKey)), .lit (.bool false))]
+    (.lit (.bool true))
+
+/-- Both orientations of a relationship table; self-loops appear once. -/
+def bothEdges (em : EdgeMapping) (lvl : Nat) : Sql.Select :=
+  .unionAll (bothNames em) (bothBranch em lvl em.sourceKey em.targetKey [])
+    (bothBranch em lvl em.targetKey em.sourceKey [notLoop em lvl])
+
+/-- `(a)-[r:R]-(b)` over a table relationship between nodes of one label: an
+outgoing hop over `bothEdges`, whose rows carry the relationship's identity. -/
+def lowerBothHop (m : Mapping) (lvl base : Nat) (F : Frag) (s : ExpandSpec) : Except String Frag := do
+  ensure (F.scoped lvl (base + width F.froms)) "internal: fragment refers past its FROM items"
+  ensure (m.nodes.map (·.label)).Nodup "two node mappings share a label"
+  match ← ctxLookup F.ctx s.source with
+  | .node sl sp snm spre => do
+    let .table em ← relMapping m { s with dir := .out } snm.label
+      | throw "undirected hops need a table relationship"
+    let r₂ ← relMapping m { s with dir := .inbound } snm.label
+    ensure (decide (r₂ = .table em)) "an undirected hop must name one relationship mapping"
+    ensure (em.sourceLabel == em.targetLabel) "undirected hops need a relationship between nodes of one label"
+    ensure (bothNames em).Nodup "undirected hop: relationship columns collide"
+    ensure (em.sourceKey.length == em.targetKey.length) "key arity mismatch at undirected relationship"
+    let prior ← historyEdges F.ctx s.history
+    let e := base + width F.froms
+    let some (tl, tp, tnm, tpre) ← farNode m F s em.targetLabel lvl (e + 1) | throw "no target"
+    checkKeys snm.key em.sourceKey "relationship source"
+    checkKeys em.targetKey tnm.key "relationship target"
+    ensure (em.properties.map (·.1)).Nodup "duplicate relationship property"
+    let id := cols lvl e "i." em.id
+    let conds := eqExprs (nodeKey sl sp snm spre) (cols lvl e "" em.sourceKey) ++ distinctFrom (.table em) id prior ++
+      eqExprs (cols lvl e "" em.targetKey) (nodeKey tl tp tnm tpre) ++ labelConds tnm tl tp tpre s.targetLabels
+    let ctx := bindHop s F.ctx prior (.table em) (em.properties.map fun p => (p.1, .col lvl e ("i." ++ p.2))) id
+    let fresh := s.targetMode != .existing
+    pure ⟨F.froms ++ [.item (.derived (bothEdges em lvl))] ++ (if fresh then [.item (.table tnm.table)] else []),
+      F.conds ++ conds, if fresh then (s.target, .node tl tp tnm tpre) :: ctx else ctx⟩
   | _ => throw s!"{s.source} is not a node"
 
 /-- A functional first hop from the scanned node row, followed by a
@@ -493,15 +632,85 @@ def splitTrail (m : Mapping) (s : ExpandSpec) (nm : NodeMapping) :
     Option (ExpandSpec × ExpandSpec) := do
   let .anyOf (_ :: _ :: _) := s.relTypes | none
   if expandSupported s && s.length.max.isNone && s.length.min ≤ 1 &&
-      s.history.all (· != s.target) then
+      s.history.all (· != s.target) && nm.subtypes.isNone then
     let (first, tail) ← splitTrailMappings m s nm
-    let [_] := m.nodes.filter (fun n => n.label == (nearFarLabels s.dir (.table first)).2) | none
-    pure (splitTrailSpecs s first tail)
+    let [tnm] := m.nodes.filter (fun n => n.label == (nearFarLabels s.dir (.table first)).2) | none
+    if tnm.subtypes.isNone then pure (splitTrailSpecs s first tail) else none
   else none
+
+/-- Conditions of one undirected walk step at query level `l`. -/
+def bothWalkConds (em : EdgeMapping) (tnm : NodeMapping) (l sl sp : Nat) (nm : NodeMapping)
+    (pre : String) (prior : List (RelMapping × List Sql.Expr)) : List Sql.Expr :=
+  eqExprs (nodeKey sl sp nm pre) (cols l 0 "" em.sourceKey) ++
+    eqExprs (cols l 0 "" em.targetKey) (nodeKey l 1 tnm "") ++
+    distinctFrom (.table em) (cols l 0 "i." em.id) prior
+
+/-- Undirected walks of `k + 1` steps over `bothEdges` at query level `l`. -/
+def bothWalkQ (em : EdgeMapping) (tnm : NodeMapping) :
+    Nat → Nat → Nat → Nat → NodeMapping → String → List (RelMapping × List Sql.Expr) → Sql.Select
+  | 0, l, sl, sp, nm, pre, prior =>
+    .mk false ((nodeCols tnm).map fun c => (.col l 1 c, "t." ++ c))
+      [.item (.derived (bothEdges em l)), .item (.table tnm.table)]
+      (bothWalkConds em tnm l sl sp nm pre prior) none [] 0 none
+  | k + 1, l, sl, sp, nm, pre, prior =>
+    .mk false ((nodeCols tnm).map fun c => (.col l 2 ("t." ++ c), "t." ++ c))
+      [.item (.derived (bothEdges em l)), .item (.table tnm.table),
+        .item (.lateral (bothWalkQ em tnm k (l + 1) l 1 tnm "" (prior ++ [(.table em, cols l 0 "i." em.id)])))]
+      (bothWalkConds em tnm l sl sp nm pre prior) none [] 0 none
+
+def bothWalkLength (em : EdgeMapping) (tnm : NodeMapping) (k l sl sp : Nat)
+    (nm : NodeMapping) (pre : String) (prior : List (RelMapping × List Sql.Expr)) : Sql.Select :=
+  match k with
+  | 0 => .mk false ((nodeCols tnm).map fun c => (.col sl sp (pre ++ c), "t." ++ c))
+      [] [.isNotNull (.col sl sp (pre ++ nm.key.headD ""))] none [] 0 none
+  | k + 1 => bothWalkQ em tnm k l sl sp nm pre prior
+
+/-- Lower a bounded undirected variable-length hop `(a)-[:R*min..max]-(b)`
+over a self-label table relationship. -/
+def lowerBothVarHop (m : Mapping) (lvl base : Nat) (F : Frag) (s : ExpandSpec) : Except String Frag := do
+  ensure (F.scoped lvl (base + width F.froms)) "internal: fragment refers past its FROM items"
+  ensure (m.nodes.map (·.label)).Nodup "two node mappings share a label"
+  match ← ctxLookup F.ctx s.source with
+  | .node sl sp snm spre => do
+    let .table em ← relMapping m { s with dir := .out } snm.label
+      | throw "undirected variable-length hops need a table relationship"
+    let r₂ ← relMapping m { s with dir := .inbound } snm.label
+    ensure (decide (r₂ = .table em)) "an undirected hop must name one relationship mapping"
+    ensure (decide ((relList m).filter (fun r => labelMatch s.relTypes r.type) = [.table em]))
+      "a variable-length hop's relationship type must name exactly one mapping"
+    ensure (em.sourceLabel == em.targetLabel) "undirected hops need a relationship between nodes of one label"
+    ensure (bothNames em).Nodup "undirected hop: relationship columns collide"
+    ensure (em.sourceKey.length == em.targetKey.length) "key arity mismatch at undirected relationship"
+    let tnm ← findUnique m.nodes (fun nm => nm.label == em.targetLabel) s!"node mapping for {em.targetLabel}"
+    checkKeys em.targetKey tnm.key "relationship target"
+    checkKeys snm.key em.sourceKey "relationship source"
+    checkKeys em.sourceKey tnm.key "relationship source"
+    ensure (s.length.min != 0 || snm == tnm) "a zero-length branch needs the source and target node mapping to agree"
+    let prior ← historyEdges F.ctx s.history
+    ensure (prior.all fun p => p.2.all (·.levelsBelow (lvl + 1)))
+      "relationship history must come from enclosing rows"
+    ensure (sl ≤ lvl) "internal: hop source below its query level"
+    let f := base + width F.froms
+    let ctx := match s.history with
+      | some h => (h, Slot.untracked) :: F.ctx
+      | none => F.ctx
+    match s.length.max with
+    | some mx => do
+      let lengths := List.range' s.length.min (mx + 1 - s.length.min)
+      let names := (nodeCols tnm).map ("t." ++ ·)
+      let q ← match lengths.map (fun k => bothWalkLength em tnm k (lvl + 1) sl sp snm spre prior) with
+        | [] => throw "empty length range"
+        | c :: cs => pure (cs.foldl (Sql.Select.unionAll names) c)
+      pure ⟨F.froms ++ [.item (.lateral q)], F.conds ++ labelConds tnm lvl f "t." s.targetLabels,
+        (s.target, .node lvl f tnm "t.") :: ctx⟩
+    | none => throw "unbounded undirected variable-length hops are not supported"
+  | _ => throw s!"{s.source} is not a node"
 
 /-- Split a schema-forced functional prefix from an unbounded recursive tail. -/
 def lowerExpand (m : Mapping) (lvl base : Nat) (F : Frag) (s : ExpandSpec) : Except String Frag :=
-  if singleHop s then lowerExpandOne m lvl base F s
+  if expandBothSupported s then lowerBothHop m lvl base F s
+  else if expandBothVarSupported s then lowerBothVarHop m lvl base F s
+  else if singleHop s then lowerExpandOne m lvl base F s
   else
     match ctxLookup F.ctx s.source with
     | .ok (.node _ _ nm _) =>
@@ -518,10 +727,14 @@ def keyCol (slot : Slot) : Except String Sql.Expr :=
   match slot with
   | .node l p nm pre => match nm.key with
     | [c] => .ok (.col l p (pre ++ c))
-    | _ => .error "counting nodes requires a single-column key"
+    | c :: c2 :: cs =>
+      let cols := (c :: c2 :: cs).map fun k => Sql.Expr.col l p (pre ++ k)
+      .ok (.caseWhen [(.isNotNull (.col l p (pre ++ c)), .array cols)] (.lit .null))
+    | [] => .error "counting nodes requires a key"
   | .rel (.table _) _ id => match id with
     | [c] => .ok c
-    | _ => .error "counting relationships requires a single-column id"
+    | c :: c2 :: cs => .ok (.caseWhen [(.isNotNull c, .array (c :: c2 :: cs))] (.lit .null))
+    | [] => .error "counting relationships requires an id"
   | .rel (.computed _) _ _ => .error "counting computed relationships is not supported"
   | .val e => .ok e
   | _ => .error "this binding cannot be aggregated"
@@ -673,6 +886,32 @@ def ordinal (fields : List String) (k : SortKey) : Except String (Nat × SortDir
       pure (i, k.dir, k.nulls)
     | none => .error s!"ORDER BY {b} is not a returned column"
 
+def lowerSortKeysLoop (ctx : Ctx) (fields : List String) (base : Nat) :
+    List SortKey → Except String (List (Sql.Expr × String) × List (Nat × SortDir × NullsOrder))
+  | [] => pure ([], [])
+  | k :: ks => do
+    ensure (k.nulls != .providerDefined) "ORDER BY needs an explicit NULL placement"
+    match sortBinding k.expr with
+    | some b =>
+      match indexOf b fields with
+      | some i =>
+        let (extra, rest) ← lowerSortKeysLoop ctx fields base ks
+        pure (extra, (i, k.dir, k.nulls) :: rest)
+      | none =>
+        let e ← lowerExpr ctx k.expr
+        ensure e.noAgg "ORDER BY expression must not aggregate"
+        let nm := "__ord_" ++ toString base
+        ensure (nm ∉ fields) "ORDER BY internal column collision"
+        let (extra, rest) ← lowerSortKeysLoop ctx fields (base + 1) ks
+        pure ((e, nm) :: extra, (base, k.dir, k.nulls) :: rest)
+    | none =>
+      let e ← lowerExpr ctx k.expr
+      ensure e.noAgg "ORDER BY expression must not aggregate"
+      let nm := "__ord_" ++ toString base
+      ensure (nm ∉ fields) "ORDER BY internal column collision"
+      let (extra, rest) ← lowerSortKeysLoop ctx fields (base + 1) ks
+      pure ((e, nm) :: extra, (base, k.dir, k.nulls) :: rest)
+
 def returnItem (ctx : Ctx) (f : String) : Except String (Sql.Expr × String) := do
   match ← ctxLookup ctx f with
   | .val e => do
@@ -689,15 +928,65 @@ def stageFrag (lvl : Nat) (F : Frag) (fields : List String) (items : List (Sql.E
   let q := Sql.Select.mk distinct items F.froms F.conds none ord off lim
   ⟨[.item (.derived q)], [], stageCtx lvl fields⟩
 
+def stageSlot (ctx : Ctx) (f : String) :
+    Except String (List (Sql.Expr × String) × (Nat → Nat → Slot)) := do
+  match ← ctxLookup ctx f with
+  | .val e => do
+    ensure e.noAgg "returned value must not aggregate"
+    pure ([(e, f)], fun lvl pos => .val (.col lvl pos f))
+  | .node l p nm pre => do
+    ensure (!nm.key.isEmpty) "staging a node needs its key"
+    let cs := nodeCols nm
+    pure (cs.map fun c => (.col l p (pre ++ c), f ++ "." ++ c),
+      fun lvl pos => .node lvl pos nm (f ++ "."))
+  | _ => throw s!"returning graph element {f} is not supported"
+
 def lowerStage (lvl base : Nat) (F : Frag) (distinct : Option (List String))
     (keys : List SortKey) (off : Nat) (lim : Option Nat) : Except String Frag := do
   ensure (base == 0) "WITH modifiers need a separate query level"
   let fields := F.ctx.map Prod.fst
   ensure fields.Nodup "duplicate WITH column"
   ensure (distinct.all (· == fields)) "WITH DISTINCT must cover the projected bindings"
-  let items ← fields.mapM (returnItem F.ctx)
-  let ord ← keys.mapM (ordinal fields)
-  pure (stageFrag lvl F fields items distinct.isSome ord off lim)
+  match fields.mapM (returnItem F.ctx) with
+  | .ok items =>
+    match distinct with
+    | none =>
+      let (extra, ord) ← lowerSortKeysLoop F.ctx fields fields.length keys
+      pure (stageFrag lvl F fields (items ++ extra) false ord off lim)
+    | some _ =>
+      match keys.mapM (ordinal fields) with
+      | .ok ord => pure (stageFrag lvl F fields items true ord off lim)
+      | .error _ =>
+        let qDist := Sql.Select.mk true items F.froms F.conds none [] 0 none
+        let ctx' := stageCtx lvl fields
+        let (extra, ord) ← lowerSortKeysLoop ctx' fields fields.length keys
+        let baseItems := fields.map fun f => (.col lvl 0 f, f)
+        let q := Sql.Select.mk false (baseItems ++ extra) [.item (.derived qDist)] [] none ord off lim
+        pure ⟨[.item (.derived q)], [], stageCtx lvl fields⟩
+  | .error _ =>
+    let staged ← fields.mapM (stageSlot F.ctx)
+    let items := staged.flatMap Prod.fst
+    let names := items.map Prod.snd
+    ensure names.Nodup "duplicate staged column"
+    let outCtx : Ctx := (fields.zip (staged.map Prod.snd)).map fun p => (p.1, p.2 lvl 0)
+    match distinct with
+    | none =>
+      let (extra, ord) ← lowerSortKeysLoop F.ctx [] items.length keys
+      ensure (extra.all fun p => p.2 ∉ names) "ORDER BY internal column collision"
+      let q := Sql.Select.mk false (items ++ extra) F.froms F.conds none ord off lim
+      pure ⟨[.item (.derived q)], [], outCtx⟩
+    | some _ =>
+      match keys with
+      | [] =>
+        let q := Sql.Select.mk true items F.froms F.conds none [] off lim
+        pure ⟨[.item (.derived q)], [], outCtx⟩
+      | _ =>
+        let qDist := Sql.Select.mk true items F.froms F.conds none [] 0 none
+        let (extra, ord) ← lowerSortKeysLoop outCtx [] items.length keys
+        ensure (extra.all fun p => p.2 ∉ names) "ORDER BY internal column collision"
+        let baseItems := names.map fun n => (.col lvl 0 n, n)
+        let q := Sql.Select.mk false (baseItems ++ extra) [.item (.derived qDist)] [] none ord off lim
+        pure ⟨[.item (.derived q)], [], outCtx⟩
 
 /-- Operators whose successful evaluation always returns exactly one row. -/
 def GraphIR.Node.singleRow : Node → Bool
@@ -738,8 +1027,8 @@ def lower (m : Mapping) (lvl base : Nat) (octx : Ctx) : Node → Except String F
   | .graphOneRow => .ok ⟨[], [], []⟩
   | .graphCorrelate _ => .ok ⟨[], [], octx⟩
   | .graphNodeScan _ b ls => do
-    let nm ← findUnique m.nodes (fun nm => labelMatch ls nm.label) s!"node mapping for {b}"
-    pure ⟨[.item (.table nm.table)], [], [(b, .node lvl base nm "")]⟩
+    let nm ← findUnique m.nodes (fun nm => nm.canMatch ls) s!"node mapping for {b}"
+    pure ⟨[.item (.table nm.table)], labelConds nm lvl base "" ls, [(b, .node lvl base nm "")]⟩
   | .graphExpand s input => do
     let F ← lower m lvl base octx input
     lowerExpand m lvl base F s
@@ -872,8 +1161,21 @@ def lowerReturn (m : Mapping) : Node → Except String Sql.Select
     ensure fields.Nodup "duplicate returned column"
     let F ← lower m 0 0 [] n3
     let items ← fields.mapM (returnItem F.ctx)
-    let ord ← keys.mapM (ordinal fields)
-    pure (.mk distinct.isSome items F.froms F.conds none ord off lim)
+    match keys.mapM (ordinal fields) with
+    | .ok ord => pure (.mk distinct.isSome items F.froms F.conds none ord off lim)
+    | .error _ =>
+      let wrap (q : Sql.Select) : Sql.Select :=
+        .mk false (fields.map fun f => (.col 0 0 f, f)) [.item (.derived q)] [] none [] 0 none
+      match distinct with
+      | none =>
+        let (extra, ord) ← lowerSortKeysLoop F.ctx fields fields.length keys
+        pure (wrap (.mk false (items ++ extra) F.froms F.conds none ord off lim))
+      | some _ =>
+        let qDist := Sql.Select.mk true items F.froms F.conds none [] 0 none
+        let ctx' := stageCtx 0 fields
+        let (extra, ord) ← lowerSortKeysLoop ctx' fields fields.length keys
+        let baseItems := fields.map fun f => (.col 0 0 f, f)
+        pure (wrap (.mk false (baseItems ++ extra) [.item (.derived qDist)] [] none ord off lim))
   | _ => .error "expected a RowSet GraphReturn"
 
 /-- Expose the positional union through its left branch's column names. -/

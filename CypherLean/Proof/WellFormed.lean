@@ -128,7 +128,7 @@ def RefIntegrity {α : Type} [DecidableEq α] (m : Mapping) (db : Tables α) : P
 
 /-! ## `ValidDb` + unique node labels ⇒ `(graphOf m db).UniqueNodeKeys` -/
 
-private theorem pairwise_flatMap_nodes {α : Type} (db : Tables α) :
+private theorem pairwise_flatMap_nodes {α : Type} [Scalar α] [DecidableEq α] (db : Tables α) :
     ∀ (nms : List NodeMapping),
       (nms.map (·.label)).Nodup →
       (∀ nm ∈ nms, (db nm.table).Pairwise fun r s => nm.key.map r ≠ nm.key.map s) →

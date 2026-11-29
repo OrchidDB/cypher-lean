@@ -17,7 +17,8 @@ def columnScanQuery (table column alias : String) (off : Nat) (lim : Option Nat)
 theorem columnScan_complete {m : Mapping} {nm : NodeMapping} {table : Table} {column : Column}
     {policy : Policy} {graph binding property alias : String} {labels : LabelExpr}
     (hp : policySupported policy)
-    (hn : m.nodes.filter (fun n => labelMatch labels n.label) = [nm])
+    (hn : m.nodes.filter (fun n => n.canMatch labels) = [nm])
+    (hsub : nm.subtypes = none)
     (hm : nm.properties.filter (·.1 == property) = [(property, column.name)])
     (ht : m.tables.filter (·.name == nm.table) = [table])
     (hc : table.columns.filter (·.name == column.name) = [column])
@@ -28,7 +29,7 @@ theorem columnScan_complete {m : Mapping} {nm : NodeMapping} {table : Table} {co
       .ok (columnScanQuery nm.table column.name alias off lim) := by
   have hs := columnScan_schema ht hc nt nc na off lim
   simp [lowerPlan, columnScanPlan, columnScanQuery, hp, ensure, lowerQuery, lowerReturn,
-    peelSlice, peelSort, peelDistinct, lower, findUnique, hn, projSlot, lowerExpr, propCol,
+    peelSlice, peelSort, peelDistinct, lower, findUnique, hn, labelConds, hsub, projSlot, lowerExpr, propCol,
     hm, ctxLookup, returnItem, Sql.Expr.noAgg, checkOutput, checkTableFnFroms, checkTableFnItem,
     hntf, hs, na, bind, Except.bind, pure, Except.pure]
 

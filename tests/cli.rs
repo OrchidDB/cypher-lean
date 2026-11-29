@@ -79,7 +79,7 @@ fn return_projection_reads_the_scanned_table() {
 
 #[test]
 fn unsupported_plans_and_invalid_mappings_fail_explicitly() {
-    assert!(err("MATCH (p:Person) RETURN count(p) AS c").contains("single-column key"));
+    assert!(ok("MATCH (p:Person) RETURN count(p) AS c", "sql").contains("COUNT("));
     assert!(err("MATCH (p:Unknown) RETURN p.name AS n").contains("missing node mapping"));
     assert!(err("MATCH (p:Person) RETURN p.missing AS n").contains("missing property Person.missing"));
     assert!(err("MATCH (p:Person)<-[:KNOWS]-(e:Employee) RETURN p.name AS n").contains("missing relationship mapping"));
@@ -335,7 +335,8 @@ fn schema_forced_mixed_trail_uses_one_join_and_one_recursive_mapping() {
         ));
         assert_eq!(sql.matches("WITH RECURSIVE").count(), 1, "{sql}");
         let (prefix, recursive) = sql.split_once("WITH RECURSIVE").unwrap();
-        assert!(prefix.contains("INNER JOIN \"categories\""), "{sql}");
+        assert!(prefix.contains("INNER JOIN \"entries\""), "{sql}");
+        assert!(!prefix.contains("INNER JOIN \"categories\""), "{sql}");
         assert!(!recursive.contains("\"entries\" AS \"_e\""), "{sql}");
         assert!(recursive.contains("\"categories\" AS \"_e\""), "{sql}");
     }

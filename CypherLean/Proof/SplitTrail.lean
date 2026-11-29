@@ -1,4 +1,4 @@
-import CypherLean.Proof.ExpandMain
+import CypherLean.Proof.Undirected
 import CypherLean.Proof.Recursive
 
 /-! A functional cross-label hop followed by a self-label recursive trail. -/
@@ -39,6 +39,7 @@ private theorem splitTrail_info {m : Mapping} {s first tail : ExpandSpec} {nm : 
       ∃ a b mid, splitTrailShape s nm a b = true ∧
         (selectedMappings m s = [.table a, .table b] ∨ selectedMappings m s = [.table b, .table a]) ∧
         m.nodes.filter (fun n => n.label == (nearFarLabels s.dir (.table a)).2) = [mid] ∧
+        nm.subtypes = none ∧ mid.subtypes = none ∧
         splitTrailSpecs s a b = (first,tail) := by
   unfold splitTrail at h
   split at h
@@ -52,11 +53,15 @@ private theorem splitTrail_info {m : Mapping} {s first tail : ExpandSpec} {nm : 
         simp only [hm, Option.some_bind] at h
         split at h
         · rename_i mid hmid
-          simp only [Bool.and_eq_true, Option.isNone_iff_eq_none, decide_eq_true_eq] at hguard
-          refine ⟨hguard.1.1.1, hguard.1.1.2, hguard.1.2, ?_, a, b, mid,
-            (splitTrailMappings_info hm).1, (splitTrailMappings_info hm).2, hmid, Option.some.inj h⟩
-          intro name hn
-          simpa [hn] using hguard.2
+          split at h
+          · rename_i hMid
+            simp only [Bool.and_eq_true, Option.isNone_iff_eq_none, decide_eq_true_eq] at hguard
+            refine ⟨hguard.1.1.1.1, hguard.1.1.1.2, hguard.1.1.2, ?_, a, b, mid,
+              (splitTrailMappings_info hm).1, (splitTrailMappings_info hm).2, hmid,
+              hguard.2, by simpa using hMid, Option.some.inj h⟩
+            intro name hn
+            simpa [hn] using hguard.1.2
+          · cases h
         · cases h
     · cases h
   · cases h
@@ -115,6 +120,16 @@ private theorem nextSteps_mem {G : PGraph α} {s : ExpandSpec} {n : GNode α}
     exact ⟨hedge, hcond.1.1.1, hcond.1.1.2, hcond.2, beq_iff_eq.mp (Bool.and_eq_true _ _ |>.mp hl).1⟩
   · cases hx
 
+private theorem nextSteps_node_mem {G : PGraph α} {s : ExpandSpec} {n : GNode α}
+    {used : List (GEdge α)} {p : GEdge α × GNode α} (h : p ∈ nextSteps G s n used) :
+    p.2 ∈ G.nodes := by
+  rw [nextSteps, List.mem_flatMap] at h
+  obtain ⟨edge, _, h⟩ := h
+  split at h
+  · obtain ⟨node, hn, rfl⟩ := List.mem_map.mp h
+    exact (List.mem_filter.mp hn).1
+  · cases h
+
 private theorem selectedCases {m : Mapping} {s : ExpandSpec} {a b : EdgeMapping}
     (hp : selectedMappings m s = [.table a, .table b] ∨
           selectedMappings m s = [.table b, .table a]) :
@@ -163,7 +178,7 @@ private theorem narrowMappings {m : Mapping} {s : ExpandSpec} {a b : EdgeMapping
 
 private theorem expandRow_next {G : PGraph α} {s : ExpandSpec} {g : BRow α} {n : GNode α}
     (hs : g s.source = .node n) (hf : s.targetMode ≠ .existing) (hr : s.relBinding = none)
-    (ht : ∀ p ∈ nextSteps G s n (historyOf g s.history), labelMatch s.targetLabels p.2.label = true) :
+    (ht : ∀ p ∈ nextSteps G s n (historyOf g s.history), nodeLabelMatch s.targetLabels p.2 = true) :
     expandRow G s g = (nextSteps G s n (historyOf g s.history)).map fun (e,x) =>
       setB (match s.history with
         | some h => setB g h (.path (historyOf g s.history ++ [e]))
@@ -176,7 +191,7 @@ private theorem expandRow_next {G : PGraph α} {s : ExpandSpec} {g : BRow α} {n
   · rename_i h
     simp only [List.map_map, Function.comp_def]
     have hl : ∀ x ∈ G.nodes.filter (fun x => x.label == (ends s.dir e).2.1 &&
-        keyEq (ends s.dir e).2.2 x.key), labelMatch s.targetLabels x.label = true := by
+        keyEq (ends s.dir e).2.2 x.key), nodeLabelMatch s.targetLabels x = true := by
       intro x hx
       apply ht (e,x)
       apply List.mem_flatMap.mpr
@@ -353,7 +368,7 @@ private def trailBind (s : ExpandSpec) (g : BRow α) (u es : List (GEdge α)) (n
 private def depthRows (G : PGraph α) (s : ExpandSpec) (g : BRow α) (n : GNode α) (k : Nat) :
     List (BRow α) :=
   let u := historyOf g s.history
-  ((walksFrom G s k n u).filter fun w => labelMatch s.targetLabels w.2.label).map
+  ((walksFrom G s k n u).filter fun w => nodeLabelMatch s.targetLabels w.2).map
     fun w => trailBind s g u w.1 w.2
 
 private theorem expandVar_depthRows {G : PGraph α} {s : ExpandSpec} {g : BRow α} {n : GNode α}
@@ -376,7 +391,7 @@ private theorem splitTrail_rows {m : Mapping} {db : Tables α} (hv : ValidDb m d
       g s.source = .null) :
     expandVar (graphOf m db) s g =
       (expandRow (graphOf m db) first g).flatMap (expandVar (graphOf m db) tail) := by
-  obtain ⟨hsupp, hmax, hmin, hname, a, b, mid, hshape, hp, hmid, hspec⟩ := splitTrail_info h
+  obtain ⟨hsupp, hmax, hmin, hname, a, b, mid, hshape, hp, hmid, hnsub, hmsub, hspec⟩ := splitTrail_info h
   cases hspec
   have hsingle : ¬ singleHop s := by
     intro h
@@ -411,9 +426,16 @@ private theorem splitTrail_rows {m : Mapping} {db : Tables α} (hv : ValidDb m d
         (fun (e,x) => trailBind s g u [e] x) := by
       apply (expandRow_next (s := first) (G := G) (n := n) hn hfresh hrel)
       intro p hp
-      change labelMatch s.targetLabels p.2.label = true
-      rw [hstepsLabel p hp]
-      exact htarget
+      change nodeLabelMatch s.targetLabels p.2 = true
+      have hmem := nextSteps_node_mem hp
+      have hfiltered : p.2 ∈ (graphOf m db).nodes.filter (fun x => x.label == label) :=
+        List.mem_filter.mpr ⟨hmem, by simp [hstepsLabel p hp]⟩
+      rw [nodes_filter m db (· == label) mid hmid] at hfiltered
+      obtain ⟨row, _, hrow⟩ := List.mem_map.mp hfiltered
+      rw [← hrow, nodeLabelMatch_of_subtypes_none hmsub row]
+      have hm : mid ∈ m.nodes.filter (fun x => x.label == label) := by rw [hmid]; simp
+      have hmidLabel : mid.label = label := beq_iff_eq.mp (List.mem_filter.mp hm).2
+      simpa [hmidLabel] using htarget
     have htailEq : ∀ k x us, x.label = label →
         walksFrom G s k x us = walksFrom G tail k x us := by
       apply walksFrom_closed_label
@@ -424,7 +446,7 @@ private theorem splitTrail_rows {m : Mapping} {db : Tables α} (hv : ValidDb m d
       · intro node us _ p h
         exact (narrow_step_ends (s := tail) (m := m) (db := db) htailType h).trans hbfar
     have headZero : depthRows G s g n 0 = [] := by
-      simp [depthRows, walksFrom, n, nodeOf, hreject]
+      simp [depthRows, walksFrom, n, nodeLabelMatch_of_subtypes_none hnsub nr, hreject]
     have headRange :
         (List.range' s.length.min (G.edges.length + 1 - s.length.min)).flatMap (depthRows G s g n) =
         (List.range' 1 G.edges.length).flatMap (depthRows G s g n) := by
@@ -527,49 +549,55 @@ theorem sim_expand {m : Mapping} {db : Tables α} (hv : ValidDb m db) {lvl base 
     Sim m db lvl base octx (.graphExpand s input) F' := by
   unfold lowerExpand at h
   split at h
-  · exact sim_expand_one hv ih h
-  · split at h
-    · rename_i sl sp nm spre hsrc
+  · exact sim_both hv ‹_› ih h
+  · rename_i hnb
+    split at h
+    · exact sim_both_var hv ‹_› ih h
+    · rename_i hnbv
       split at h
-      · rename_i first tail hsplit
-        obtain ⟨next, hfirst, htail⟩ := bind_ok.mp h
-        have hs1 := sim_expand_one hv ih hfirst
-        have hs2 := sim_expand_one hv hs1 htail
-        intro S lv0 r hS h0 hag hcl
-        obtain ⟨rows, hr, hrel, _⟩ := ih S lv0 r hS h0 hag hcl
-        obtain ⟨out, hout, hrows, hclosed⟩ := hs2 S lv0 r hS h0 hag hcl
-        have hsup := (splitTrail_info hsplit).1
-        have hmax := (splitTrail_info hsplit).2.1
-        have hsingle : singleHop s = false := by
-          apply Bool.eq_false_iff.mpr
-          intro hh
-          have hl : s.length = ⟨1, some 1⟩ := beq_iff_eq.mp hh
-          rw [hl] at hmax
-          cases hmax
-        have hspecs := (splitTrail_info hsplit).2.2.2.2
-        obtain ⟨a, b, mid, _, _, _, hspecs⟩ := hspecs
-        have ht : (splitTrailSpecs s a b).2 = tail := congrArg Prod.snd hspecs
-        have hf : (splitTrailSpecs s a b).1 = first := congrArg Prod.fst hspecs
-        have hTail : singleHop tail = false := by rw [← ht]; rfl
-        have hFirst : singleHop first = true := by rw [← hf]; rfl
-        have hrows_eq : rows.flatMap (expandVar (graphOf m db) s) =
-            (rows.flatMap (expandRow (graphOf m db) first)).flatMap (expandVar (graphOf m db) tail) := by
-          rw [List.flatMap_assoc]
-          apply flatMap_congr'
-          intro g hg
-          obtain ⟨lv, ha⟩ := hrel.exists_right g hg
-          apply splitTrail_rows hv hsplit
-          rcases ha s.source _ (ctxLookup_ok hsrc) with ⟨hm, nr, hnr, hgn, _⟩ | ⟨hgn, _⟩
-          · exact Or.inl ⟨nr,hnr,hm,hgn⟩
-          · exact Or.inr hgn
-        have heval : eval (graphOf m db) (.graphExpand s input) r = some out := by
-          simp only [eval, hsup, hsingle, Bool.true_eq, Bool.false_eq_true, ↓reduceIte, hr]
-          change some (rows.flatMap (expandVar (graphOf m db) s)) = some out
-          rw [hrows_eq]
-          simpa only [eval, (lowerExpandOne_inv hfirst).1, (lowerExpandOne_inv htail).1, hr,
-            hFirst, hTail, Bool.true_eq, Bool.false_eq_true, ↓reduceIte] using hout
-        exact ⟨out,heval,hrows,hclosed⟩
       · exact sim_expand_one hv ih h
-    · exact sim_expand_one hv ih h
+      · split at h
+        · rename_i sl sp nm spre hsrc
+          split at h
+          · rename_i first tail hsplit
+            obtain ⟨next, hfirst, htail⟩ := bind_ok.mp h
+            have hs1 := sim_expand_one hv ih hfirst
+            have hs2 := sim_expand_one hv hs1 htail
+            intro S lv0 r hS h0 hag hcl
+            obtain ⟨rows, hr, hrel, _⟩ := ih S lv0 r hS h0 hag hcl
+            obtain ⟨out, hout, hrows, hclosed⟩ := hs2 S lv0 r hS h0 hag hcl
+            have hsup := (splitTrail_info hsplit).1
+            have hmax := (splitTrail_info hsplit).2.1
+            have hsingle : singleHop s = false := by
+              apply Bool.eq_false_iff.mpr
+              intro hh
+              have hl : s.length = ⟨1, some 1⟩ := beq_iff_eq.mp hh
+              rw [hl] at hmax
+              cases hmax
+            have hspecs := (splitTrail_info hsplit).2.2.2.2
+            obtain ⟨a, b, mid, _, _, _, _, _, hspecs⟩ := hspecs
+            have ht : (splitTrailSpecs s a b).2 = tail := congrArg Prod.snd hspecs
+            have hf : (splitTrailSpecs s a b).1 = first := congrArg Prod.fst hspecs
+            have hTail : singleHop tail = false := by rw [← ht]; rfl
+            have hFirst : singleHop first = true := by rw [← hf]; rfl
+            have hrows_eq : rows.flatMap (expandVar (graphOf m db) s) =
+                (rows.flatMap (expandRow (graphOf m db) first)).flatMap (expandVar (graphOf m db) tail) := by
+              rw [List.flatMap_assoc]
+              apply flatMap_congr'
+              intro g hg
+              obtain ⟨lv, ha⟩ := hrel.exists_right g hg
+              apply splitTrail_rows hv hsplit
+              rcases ha s.source _ (ctxLookup_ok hsrc) with ⟨hm, nr, hnr, hgn, _⟩ | ⟨hgn, _⟩
+              · exact Or.inl ⟨nr,hnr,hm,hgn⟩
+              · exact Or.inr hgn
+            have heval : eval (graphOf m db) (.graphExpand s input) r = some out := by
+              simp only [eval, hsup, hsingle, Bool.true_eq, Bool.false_eq_true, ↓reduceIte, hr]
+              change some (rows.flatMap (expandVar (graphOf m db) s)) = some out
+              rw [hrows_eq]
+              simpa only [eval, (lowerExpandOne_inv hfirst).1, (lowerExpandOne_inv htail).1, hr,
+                hFirst, hTail, Bool.true_eq, Bool.false_eq_true, ↓reduceIte] using hout
+            exact ⟨out,heval,hrows,hclosed⟩
+          · exact sim_expand_one hv ih h
+        · exact sim_expand_one hv ih h
 
 end CypherLean

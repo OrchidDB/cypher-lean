@@ -64,26 +64,6 @@ theorem edge_id_unique {m : Mapping} {db : Tables α} (hv : ValidDb m db) {em : 
     {r s : Row α} (hr : r ∈ db em.table) (hs : s ∈ db em.table) (h : em.id.map r = em.id.map s) : r = s :=
   pairwise_unique (hv.2 em hem).2 hr hs (fun h' => h' h) (fun h' => h' h.symm)
 
-theorem nodeOf_eq_iff (nm : NodeMapping) (r s : Row α) :
-    nodeOf nm r = nodeOf nm s ↔ (nodeCols nm).map r = (nodeCols nm).map s := by
-  constructor
-  · intro h
-    simp only [nodeOf, GNode.mk.injEq, true_and] at h
-    apply List.map_congr_left
-    intro c hc
-    rw [nodeCols, mem_uniqueBy_id, List.mem_append] at hc
-    rcases hc with hc | hc
-    · exact List.map_inj_left.mp h.1 c hc
-    · obtain ⟨p, hp, rfl⟩ := List.mem_map.mp hc
-      have := List.map_inj_left.mp h.2 p hp
-      simpa using this
-  · intro h
-    have hm := List.map_inj_left.mp h
-    simp only [nodeOf, GNode.mk.injEq, true_and]
-    constructor
-    · apply List.map_congr_left; intro c hc; exact hm c (mem_nodeCols_key hc)
-    · apply List.map_congr_left; intro p hp; simp [hm p.2 (mem_nodeCols_prop hp)]
-
 theorem evalKeys_map (db : Tables α) (T : Stack α) :
     ∀ ks : List Sql.Expr, evalKeys db T ks = ks.map (evalExpr db T [])
   | [] => rfl
@@ -131,10 +111,20 @@ theorem groupItem_ok {m : Mapping} {db : Tables α} (hv : ValidDb m db) {ctx : C
         have hc0m : c0 ∈ nodeCols nm := mem_nodeCols_key (by rw [hc0]; simp)
         simp only [List.map_map, Function.comp_def, evalExpr]
         rcases ax with ⟨hnm, r1, hr1, hv1, hc1⟩ | ⟨hv1, hc1⟩ <;> rcases ay with ⟨_, r2, hr2, hv2, hc2⟩ | ⟨hv2, hc2⟩
-        · rw [hv1, hv2, GVal.node.injEq, nodeOf_eq_iff]
+        · rw [hv1, hv2, GVal.node.injEq, nodeOf_eq_iff_key hv hnm hr1 hr2]
           constructor
-          · intro h; apply List.map_congr_left; intro c hc; rw [hc1 c hc, hc2 c hc]; exact List.map_inj_left.mp h c hc
-          · intro h; apply List.map_congr_left; intro c hc; rw [← hc1 c hc, ← hc2 c hc]; exact List.map_inj_left.mp h c hc
+          · intro h
+            have heq := key_row_unique (hv.1 nm hnm).2 hr1 hr2 h
+            subst r2
+            apply List.map_congr_left
+            intro c hc
+            rw [hc1 c hc, hc2 c hc]
+          · intro h
+            apply List.map_congr_left
+            intro c hc
+            have hcol := mem_nodeCols_key (nm := nm) hc
+            rw [← hc1 c hcol, ← hc2 c hcol]
+            exact List.map_inj_left.mp h c hcol
         · rw [hv1, hv2]; simp only [reduceCtorEq, false_iff]
           intro h
           have := List.map_inj_left.mp h c0 hc0m
@@ -244,32 +234,75 @@ theorem aggArg_some {m : Mapping} {db : Tables α} (hv : ValidDb m db) {ctx : Ct
       dsimp only at h
       by_cases hk : countable kind = true
       · rw [if_pos hk] at h
-        simp only [keyCol] at h
-        split at h
-        · rename_i c0 hc0
-          simp only [Except.map, Option.some.injEq, Except.ok.injEq] at h; subst h
-          refine ⟨⟨fun v c => (nm ∈ m.nodes ∧ ∃ r ∈ db nm.table, v = .node (nodeOf nm r) ∧ c = r c0) ∨
-              (v = .null ∧ c = none), ?_, ?_, ?_⟩, fun hc => by simp [hk] at hc⟩
-          · rintro v c (⟨hnm, r, hr, rfl, rfl⟩ | ⟨rfl, rfl⟩)
-            · have := (hv.1 nm hnm).1 r hr c0 (by rw [hc0]; simp)
-              simp only [GVal.isNull, Bool.false_eq_true, false_iff]; intro h0; simp [h0] at this
-            · simp [GVal.isNull]
-          · rintro v1 c1 v2 c2 (⟨hnm, r1, hr1, rfl, rfl⟩ | ⟨rfl, rfl⟩) (⟨_, r2, hr2, rfl, rfl⟩ | ⟨rfl, rfl⟩)
-            · constructor
-              · intro h; simp only [GVal.node.injEq, nodeOf, GNode.mk.injEq, hc0] at h; simpa using h.2.1
-              · intro h; rw [node_key_unique hv hnm hr1 hr2 (by simp [hc0, h])]
-            · simp only [reduceCtorEq, false_iff]; intro h0
-              have := (hv.1 nm hnm).1 r1 hr1 c0 (by rw [hc0]; simp); simp [h0] at this
-            · simp only [reduceCtorEq, false_iff]; intro h0
-              rename_i hnm2
-              have := (hv.1 nm hnm2).1 r2 hr2 c0 (by rw [hc0]; simp); simp [← h0] at this
-            · simp
-          · intro y T hy
-            have hc0m : c0 ∈ nodeCols nm := mem_nodeCols_key (by rw [hc0]; simp)
-            rcases hy b _ (ctxLookup_ok hs) with ⟨hnm, r, hr, hv', hc⟩ | ⟨hv', hc⟩
-            · exact .inl ⟨hnm, r, hr, hv', by simp [evalExpr, hc c0 hc0m]⟩
-            · exact .inr ⟨hv', by simp [evalExpr, hc c0 hc0m]⟩
-        · cases h
+        cases hc0 : nm.key with
+        | nil => simp [hc0, keyCol, Except.map] at h
+        | cons c0 cs0 =>
+          cases cs0 with
+          | nil =>
+            simp only [hc0, keyCol, Except.map, Option.some.injEq, Except.ok.injEq] at h; subst h
+            refine ⟨⟨fun v c => (nm ∈ m.nodes ∧ ∃ r ∈ db nm.table, v = .node (nodeOf nm r) ∧ c = r c0) ∨
+                (v = .null ∧ c = none), ?_, ?_, ?_⟩, fun hc => by simp [hk] at hc⟩
+            · rintro v c (⟨hnm, r, hr, rfl, rfl⟩ | ⟨rfl, rfl⟩)
+              · have := (hv.1 nm hnm).1 r hr c0 (by rw [hc0]; simp)
+                simp only [GVal.isNull, Bool.false_eq_true, false_iff]; intro h0; simp [h0] at this
+              · simp [GVal.isNull]
+            · rintro v1 c1 v2 c2 (⟨hnm, r1, hr1, rfl, rfl⟩ | ⟨rfl, rfl⟩) (⟨_, r2, hr2, rfl, rfl⟩ | ⟨rfl, rfl⟩)
+              · constructor
+                · intro h; simp only [GVal.node.injEq, nodeOf, GNode.mk.injEq, hc0] at h; simpa using h.2.1
+                · intro h; rw [node_key_unique hv hnm hr1 hr2 (by simp [hc0, h])]
+              · simp only [reduceCtorEq, false_iff]; intro h0
+                have := (hv.1 nm hnm).1 r1 hr1 c0 (by rw [hc0]; simp); simp [h0] at this
+              · simp only [reduceCtorEq, false_iff]; intro h0
+                rename_i hnm2
+                have := (hv.1 nm hnm2).1 r2 hr2 c0 (by rw [hc0]; simp); simp [← h0] at this
+              · simp
+            · intro y T hy
+              have hc0m : c0 ∈ nodeCols nm := mem_nodeCols_key (by rw [hc0]; simp)
+              rcases hy b _ (ctxLookup_ok hs) with ⟨hnm, r, hr, hv', hc⟩ | ⟨hv', hc⟩
+              · exact .inl ⟨hnm, r, hr, hv', by simp [evalExpr, hc c0 hc0m]⟩
+              · exact .inr ⟨hv', by simp [evalExpr, hc c0 hc0m]⟩
+          | cons c1 cs1 =>
+            simp only [hc0, keyCol, Except.map, Option.some.injEq, Except.ok.injEq] at h; subst h
+            refine ⟨⟨fun v c => (nm ∈ m.nodes ∧ ∃ r ∈ db nm.table, v = .node (nodeOf nm r) ∧
+                c = some (Scalar.nullableList (nm.key.map r))) ∨ (v = .null ∧ c = none), ?_, ?_, ?_⟩,
+              fun hc => by simp [hk] at hc⟩
+            · rintro v c (⟨_, _, _, rfl, rfl⟩ | ⟨rfl, rfl⟩) <;> simp [GVal.isNull]
+            · rintro v1 c1 v2 c2 (⟨hnm, r1, hr1, rfl, rfl⟩ | ⟨rfl, rfl⟩) (⟨_, r2, hr2, rfl, rfl⟩ | ⟨rfl, rfl⟩)
+              · constructor
+                · intro h; simp only [GVal.node.injEq, nodeOf, GNode.mk.injEq] at h; rw [h.2.1]
+                · intro h; simp only [Option.some.injEq] at h
+                  rw [node_key_unique hv hnm hr1 hr2 (Scalar.nullableList_inj _ _ h)]
+              · simp
+              · simp
+              · simp
+            · intro y T hy
+              have hev : ∀ (r : Row α), (∀ c ∈ nodeCols nm, lookupCol T l p (pre ++ c) = r c) →
+                  evalValues db T [] ((c0 :: c1 :: cs1).map fun k => Sql.Expr.col l p (pre ++ k)) = nm.key.map r := by
+                intro r hrc
+                rw [hc0]
+                have hgo : ∀ ks : List String, (∀ k ∈ ks, k ∈ nm.key) →
+                    evalValues db T [] (ks.map fun k => Sql.Expr.col l p (pre ++ k)) = ks.map r := by
+                  intro ks; induction ks with
+                  | nil => intro _; rfl
+                  | cons k ks ih =>
+                    intro hks
+                    simp only [List.map_cons, evalValues, evalExpr]
+                    rw [hrc k (mem_nodeCols_key (hks k (List.mem_cons_self ..))),
+                      ih (fun k' hk' => hks k' (List.mem_cons_of_mem _ hk'))]
+                exact hgo (c0 :: c1 :: cs1) (fun k hk => by rw [hc0]; exact hk)
+              rcases hy b _ (ctxLookup_ok hs) with ⟨hnm, r, hr, hv', hc⟩ | ⟨hv', hc⟩
+              · refine .inl ⟨hnm, r, hr, hv', ?_⟩
+                have hne : (r c0).isSome = true := (hv.1 nm hnm).1 r hr c0 (by rw [hc0]; simp)
+                have hc0e : lookupCol T l p (pre ++ c0) = r c0 := hc c0 (mem_nodeCols_key (by rw [hc0]; simp))
+                cases hr0 : r c0 with
+                | none => simp [hr0] at hne
+                | some a =>
+                  have hv1 := hev r hc
+                  simp only [List.map_cons] at hv1
+                  simp [evalExpr, evalArms, caseCell, hc0e, hr0, isTrue, truthOf, Scalar.truth_ofBool, hv1]
+              · refine .inr ⟨hv', ?_⟩
+                have hc0e : lookupCol T l p (pre ++ c0) = none := hc c0 (mem_nodeCols_key (by rw [hc0]; simp))
+                simp [evalExpr, evalArms, caseCell, hc0e, isTrue, truthOf, Scalar.truth_ofBool, Scalar.ofLit_null]
       · rw [if_neg hk] at h; cases h
     | rel r props id =>
       dsimp only at h
@@ -282,7 +315,41 @@ theorem aggArg_some {m : Mapping} {db : Tables α} (hv : ValidDb m db) {ctx : Ct
           | nil => simp [hidl, keyCol, Except.map] at h
           | cons c rest =>
           cases rest with
-          | cons _ _ => simp [hidl, keyCol, Except.map] at h
+          | cons c2 cs =>
+            simp only [hidl, keyCol, Except.map, Option.some.injEq, Except.ok.injEq] at h; subst h
+            refine ⟨⟨fun v c' => (em ∈ m.edges ∧ ∃ r ∈ db em.table, v = .edge (edgeOf em r) ∧
+                c' = some (Scalar.nullableList (em.id.map r))) ∨ (v = .null ∧ c' = none), ?_, ?_, ?_⟩,
+              fun hc => by simp [hk] at hc⟩
+            · rintro v c' (⟨_, _, _, rfl, rfl⟩ | ⟨rfl, rfl⟩) <;> simp [GVal.isNull]
+            · rintro v1 c1 v2 c2 (⟨hem, r1, hr1, rfl, rfl⟩ | ⟨rfl, rfl⟩) (⟨_, r2, hr2, rfl, rfl⟩ | ⟨rfl, rfl⟩)
+              · constructor
+                · intro h; simp only [GVal.edge.injEq, edgeOf, GEdge.mk.injEq] at h; rw [h.2.1]
+                · intro h; simp only [Option.some.injEq] at h
+                  rw [edge_id_unique hv hem hr1 hr2 (Scalar.nullableList_inj _ _ h)]
+              · simp
+              · simp
+              · simp
+            · intro y T hy
+              have hev : ∀ (es : List Sql.Expr), evalValues db T [] es = es.map (evalExpr db T []) := by
+                intro es; induction es with | nil => rfl | cons e es ih => simp [evalValues, ih]
+              rcases hy b _ (ctxLookup_ok hs) with ⟨e, hv', hfrom, _, hids⟩ | ⟨hv', _, hnone⟩
+              · obtain ⟨hem, row, hrow, rfl⟩ := hfrom
+                refine .inl ⟨hem, row, hrow, hv', ?_⟩
+                rw [hidl] at hids
+                have hce : (evalExpr db T [] c).isSome = true := by
+                  cases hid' : em.id with
+                  | nil => simp [edgeOf, hid'] at hids
+                  | cons i0 is =>
+                    simp only [List.map_cons, edgeOf, hid', List.cons.injEq] at hids
+                    rw [hids.1]
+                    exact (hv.2 em hem).1 row hrow i0 (by rw [hid']; simp)
+                cases hc0 : evalExpr db T [] c with
+                | none => simp [hc0] at hce
+                | some a =>
+                  simp [evalExpr, evalArms, caseCell, hc0, isTrue, truthOf, Scalar.truth_ofBool, hev, hids, edgeOf]
+              · refine .inr ⟨hv', ?_⟩
+                have hc0 : evalExpr db T [] c = none := hnone c (by rw [hidl]; simp)
+                simp [evalExpr, evalArms, caseCell, hc0, isTrue, truthOf, Scalar.truth_ofBool, Scalar.ofLit_null]
           | nil =>
             have hid : id = [c] := hidl
             simp only [hidl, keyCol, Except.map, Option.some.injEq, Except.ok.injEq] at h; subst h

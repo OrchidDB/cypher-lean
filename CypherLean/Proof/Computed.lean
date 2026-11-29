@@ -104,7 +104,7 @@ far row satisfying the predicate, in table order. -/
 theorem computed_near {m : Mapping} {db : Tables α} (hv : ValidDb m db) (hlab : (m.nodes.map (·.label)).Nodup)
     {s : ExpandSpec} {g : BRow α} {ce : ComputedEdge} {snm tnm : NodeMapping} {nr : Row α}
     (hd : s.dir = .out ∨ s.dir = .inbound) (h1 : ce.orderBy = []) (h2 : ce.limit = none)
-    (hok : okRel s snm.label (.computed ce) = true)
+    (hok : okRel m s snm.label (.computed ce) = true)
     (hsnm : snm ∈ m.nodes) (hnr : nr ∈ db snm.table) (htnm : tnm ∈ m.nodes)
     (htl : tnm.label = (nearFarLabels s.dir (.computed ce)).2) :
     (relEdges m db (.computed ce)).flatMap (hopStep (graphOf m db) s g (nodeOf snm nr)) =
@@ -264,7 +264,7 @@ variable {m : Mapping} {db : Tables α} (hv : ValidDb m db) (hlab : (m.nodes.map
 include hv hlab in
 /-- The conditions of a computed hop for one far row. -/
 theorem computed_cond (hd : s.dir = .out ∨ s.dir = .inbound) (h1 : ce.orderBy = []) (h2 : ce.limit = none)
-    (hu : (relList m).filter (okRel s snm.label) = [.computed ce])
+    (hu : (relList m).filter (okRel m s snm.label) = [.computed ce])
     (hsnm : snm ∈ m.nodes) (htnm : tnm ∈ m.nodes) (htl : tnm.label = (nearFarLabels s.dir (.computed ce)).2)
     (hnr : nr ∈ db snm.table) (hfr : fr ∈ db tnm.table)
     (hn : ∀ c ∈ nodeCols snm, evalExpr db T [] (sc c) = nr c) (hf : ∀ c ∈ nodeCols tnm, evalExpr db T [] (tc c) = fr c)
@@ -362,7 +362,7 @@ variable {m : Mapping} {db : Tables α} (hv : ValidDb m db) (hlab : (m.nodes.map
 
 include hv hlab in
 theorem row_computed_fresh (hd : s.dir = .out ∨ s.dir = .inbound) (h1 : ce.orderBy = []) (h2 : ce.limit = none)
-    (hu : (relList m).filter (okRel s snm.label) = [.computed ce])
+    (hu : (relList m).filter (okRel m s snm.label) = [.computed ce])
     (hsrc : ctxSlot F.ctx s.source = some (.node sl sp snm spre))
     (hsc : (sl != S.length || decide (sp < lv.length)) = true)
     (hFsc : F.ctx.all (fun p => p.2.scoped S.length lv.length) = true)
@@ -387,7 +387,7 @@ theorem row_computed_fresh (hd : s.dir = .out ∨ s.dir = .inbound) (h1 : ce.ord
       (expandRow (graphOf m db) s g)
       ((evalFroms db S [.item (.table tnm.table)] [lv]).filter fun lv' =>
         holdsAll db (S ++ [lv']) ((id.map Sql.Expr.isNotNull ++ [lowerP a b ce.predicate]) ++
-          distinctFrom (.computed ce) id prior)) := by
+          distinctFrom (.computed ce) id prior ++ labelConds tnm S.length lv.length "" s.targetLabels)) := by
   have hevF : evalFroms db S [.item (.table tnm.table)] [lv] = (db tnm.table).map fun fr => lv ++ [fr] := by
     simp [evalFroms, evalItem]
   have htm : tnm ∈ m.nodes := by
@@ -403,7 +403,7 @@ theorem row_computed_fresh (hd : s.dir = .out ∨ s.dir = .inbound) (h1 : ce.ord
   rotate_left
   · rw [expandRow_null hnull]
     have : (db tnm.table).filter ((fun lv' => holdsAll db (S ++ [lv']) ((id.map Sql.Expr.isNotNull ++
-        [lowerP a b ce.predicate]) ++ distinctFrom (.computed ce) id prior)) ∘ fun fr => lv ++ [fr]) = [] := by
+        [lowerP a b ce.predicate]) ++ distinctFrom (.computed ce) id prior ++ labelConds tnm S.length lv.length "" s.targetLabels)) ∘ fun fr => lv ++ [fr]) = [] := by
       apply List.filter_eq_nil_iff.mpr
       intro fr _
       simp only [Function.comp, List.append_assoc]
@@ -434,21 +434,25 @@ theorem row_computed_fresh (hd : s.dir = .out ∨ s.dir = .inbound) (h1 : ce.ord
   have hidsplit : id = if s.dir = .inbound then nodeKey S.length lv.length tnm "" ++ nodeKey sl sp snm spre
       else nodeKey sl sp snm spre ++ nodeKey S.length lv.length tnm "" := hid
   have hcond : ∀ fr ∈ db tnm.table, holdsAll db (S ++ [lv ++ [fr]])
-      ((id.map Sql.Expr.isNotNull ++ [lowerP a b ce.predicate]) ++ distinctFrom (.computed ce) id prior) =
-      (isTrue (evalP (cSrc (decide (s.dir = .inbound)) nr fr) (cTgt (decide (s.dir = .inbound)) nr fr) ce.predicate) &&
-        !(historyOf g s.history).contains (cEdge (decide (s.dir = .inbound)) ce snm tnm nr fr)) := by
+      ((id.map Sql.Expr.isNotNull ++ [lowerP a b ce.predicate]) ++ distinctFrom (.computed ce) id prior ++ labelConds tnm S.length lv.length "" s.targetLabels) =
+      ((isTrue (evalP (cSrc (decide (s.dir = .inbound)) nr fr) (cTgt (decide (s.dir = .inbound)) nr fr) ce.predicate) &&
+        !(historyOf g s.history).contains (cEdge (decide (s.dir = .inbound)) ce snm tnm nr fr)) &&
+        nodeLabelMatch s.targetLabels (nodeOf tnm fr)) := by
     intro fr hfr
-    exact computed_cond hv hlab hd h1 h2 hu hsnm htm htl hnr hfr (hn fr) (hf fr) hab hr (hsk fr) (htk fr) hidsplit
-      (hist_agrees (hagT fr) hcl hprior)
+    rw [holdsAll_append db _ _ (labelConds tnm S.length lv.length "" s.targetLabels), computed_cond hv hlab hd h1 h2 hu hsnm htm htl hnr hfr (hn fr) (hf fr) hab hr (hsk fr) (htk fr) hidsplit
+      (hist_agrees (hagT fr) hcl hprior)]
+    rw [holdsAll_labelConds (row := fr) (ls := s.targetLabels) (fun c hc => hf fr c hc)
+      (nodeCanMatch_of_filter htnm hk3)]
   -- the graph side
-  rw [expandRow_node hgs, hop_reduce (n := nodeOf snm nr) hu,
+  rw [expandRow_node hgs, hop_reduce (n := nodeOf snm nr) hu (by intro h; exact absurd h hfresh),
     computed_near hv hlab hd h1 h2 hok.2 hsnm hnr htm htl]
   have hnn : ∀ x ∈ snm.key.map nr, x.isSome := by
     intro x hx; obtain ⟨c, hc, rfl⟩ := List.mem_map.mp hx; exact (hv.1 snm hsnm).1 nr hnr c hc
   have hstep : ∀ fr ∈ (db tnm.table).filter (fun fr => isTrue (evalP (cSrc (decide (s.dir = .inbound)) nr fr)
       (cTgt (decide (s.dir = .inbound)) nr fr) ce.predicate)),
       hopStep (graphOf m db) s g (nodeOf snm nr) (cEdge (decide (s.dir = .inbound)) ce snm tnm nr fr) =
-        if !(historyOf g s.history).contains (cEdge (decide (s.dir = .inbound)) ce snm tnm nr fr) then
+        if !(historyOf g s.history).contains (cEdge (decide (s.dir = .inbound)) ce snm tnm nr fr) &&
+          nodeLabelMatch s.targetLabels (nodeOf tnm fr) then
           [setB (hopRow s g (historyOf g s.history) (cEdge (decide (s.dir = .inbound)) ce snm tnm nr fr)) s.target
             (.node (nodeOf tnm fr))] else [] := by
     intro fr hfr
@@ -457,21 +461,24 @@ theorem row_computed_fresh (hd : s.dir = .out ∨ s.dir = .inbound) (h1 : ce.ord
     rw [hopStep_eq (by rw [cEdge_type]; exact hk1) (by rw [hends]; rfl), hends]
     simp only [nodeOf, (keyEq_iff _ _).mpr ⟨rfl, hnn⟩, Bool.true_and, if_neg hfresh]
     rw [← htl] at htnm
-    rw [hop_targets htnm (by rw [htl]; exact hk3) (tnm.key.map fr)]
+    rw [hop_targets htnm (tnm.key.map fr)]
     have hnnf : ∀ x ∈ tnm.key.map fr, x.isSome := by
       intro x hx; obtain ⟨c, hc, rfl⟩ := List.mem_map.mp hx; exact (hv.1 tnm htm).1 fr hfr' c hc
-    rw [filter_key_unique (key := fun r => tnm.key.map r) (hv.1 tnm htm).2 hfr' hnnf]
-    rfl
+    rw [← List.filter_filter, filter_key_unique (key := fun r => tnm.key.map r) (hv.1 tnm htm).2 hfr' hnnf]
+    by_cases ha : nodeLabelMatch s.targetLabels (nodeOf tnm fr) <;>
+      by_cases hb : (historyOf g s.history).contains (cEdge (decide (s.dir = .inbound)) ce snm tnm nr fr) <;>
+      (simp only [nodeOf] at ha; simp [nodeOf, ha, hb])
   rw [flatMap_congr' hstep, flatMap_single_filter, List.filter_filter]
   have hfil : ((db tnm.table).filter ((fun lv' => holdsAll db (S ++ [lv']) ((id.map Sql.Expr.isNotNull ++
-      [lowerP a b ce.predicate]) ++ distinctFrom (.computed ce) id prior)) ∘ fun fr => lv ++ [fr])) =
+      [lowerP a b ce.predicate]) ++ distinctFrom (.computed ce) id prior ++ labelConds tnm S.length lv.length "" s.targetLabels)) ∘ fun fr => lv ++ [fr])) =
       (db tnm.table).filter (fun fr => !(historyOf g s.history).contains (cEdge (decide (s.dir = .inbound)) ce snm tnm nr fr)
-        && isTrue (evalP (cSrc (decide (s.dir = .inbound)) nr fr) (cTgt (decide (s.dir = .inbound)) nr fr)
+        && nodeLabelMatch s.targetLabels (nodeOf tnm fr) && isTrue (evalP (cSrc (decide (s.dir = .inbound)) nr fr) (cTgt (decide (s.dir = .inbound)) nr fr)
           ce.predicate)) := by
     apply List.filter_congr
     intro fr hfr
     simp only [Function.comp]
-    rw [hcond fr hfr, Bool.and_comm]
+    rw [hcond fr hfr]
+    simp only [Bool.and_assoc, Bool.and_left_comm, Bool.and_comm]
   rw [hfil]
   apply Forall2.map_same
   intro fr hfr
@@ -514,7 +521,7 @@ variable {m : Mapping} {db : Tables α} (hv : ValidDb m db) (hlab : (m.nodes.map
 
 include hv hlab in
 theorem row_computed_existing (hd : s.dir = .out ∨ s.dir = .inbound) (h1 : ce.orderBy = []) (h2 : ce.limit = none)
-    (hu : (relList m).filter (okRel s snm.label) = [.computed ce])
+    (hu : (relList m).filter (okRel m s snm.label) = [.computed ce])
     (hsrc : ctxSlot F.ctx s.source = some (.node sl sp snm spre))
     (hsc : (sl != S.length || decide (sp < lv.length)) = true)
     (htgt : ctxSlot F.ctx s.target = some (.node tl tp tnm tpre))
@@ -539,7 +546,7 @@ theorem row_computed_existing (hd : s.dir = .out ∨ s.dir = .inbound) (h1 : ce.
       (expandRow (graphOf m db) s g)
       ((evalFroms db S [] [lv]).filter fun lv' =>
         holdsAll db (S ++ [lv']) ((id.map Sql.Expr.isNotNull ++ [lowerP a b ce.predicate]) ++
-          distinctFrom (.computed ce) id prior)) := by
+          distinctFrom (.computed ce) id prior ++ labelConds tnm tl tp tpre s.targetLabels)) := by
   simp only [evalFroms, List.filter_cons, List.filter_nil]
   have hok := okRel_of_filter hu
   obtain ⟨hk1, hk2, hk3⟩ := okRel_parts hok.2
@@ -548,7 +555,7 @@ theorem row_computed_existing (hd : s.dir = .out ∨ s.dir = .inbound) (h1 : ce.
   rotate_left
   · rw [expandRow_null hnull]
     have := holdsAll_notNull_false (db := db) (T := S ++ [lv ++ []]) (s.dir = .inbound) hid
-      (nodeKey_none hsc [] hcols hkey) ([lowerP a b ce.predicate] ++ distinctFrom (.computed ce) id prior)
+      (nodeKey_none hsc [] hcols hkey) ([lowerP a b ce.predicate] ++ distinctFrom (.computed ce) id prior ++ labelConds tnm tl tp tpre s.targetLabels)
     simp only [List.append_nil, List.append_assoc] at this
     simp only [List.append_assoc, this, Bool.false_eq_true, if_false]; exact .nil
   -- the target
@@ -564,7 +571,7 @@ theorem row_computed_existing (hd : s.dir = .out ∨ s.dir = .inbound) (h1 : ce.
           · exact List.mem_append_left _ hm
           · exact List.mem_append_right _ hm
         · simpa [evalExpr] using htcols c (mem_nodeCols_key hcm))
-      ([lowerP a b ce.predicate] ++ distinctFrom (.computed ce) id prior)
+      ([lowerP a b ce.predicate] ++ distinctFrom (.computed ce) id prior ++ labelConds tnm tl tp tpre s.targetLabels)
     simp only [List.append_nil, List.append_assoc] at this
     simp only [List.append_assoc, this, Bool.false_eq_true, if_false]; exact .nil
   -- both ends bound
@@ -578,8 +585,13 @@ theorem row_computed_existing (hd : s.dir = .out ∨ s.dir = .inbound) (h1 : ce.
   have htk : (nodeKey tl tp tnm tpre).map (evalExpr db (S ++ [lv]) []) = tnm.key.map trow := by
     simp only [nodeKey, List.map_map, Function.comp_def]
     exact List.map_congr_left fun c hc => htcols c (mem_nodeCols_key hc)
-  rw [computed_cond hv hlab hd h1 h2 hu hsnm htm htl hnr htrow hn hf hab hr hsk htk hid (hist_agrees hag hcl hprior)]
-  rw [expandRow_node hgs, hop_reduce (n := nodeOf snm nr) hu, computed_near hv hlab hd h1 h2 hok.2 hsnm hnr htm htl]
+  have hLabel := holdsAll_labelConds (db := db) (T := S ++ [lv]) (l := tl) (p := tp)
+    (pre := tpre) (row := trow) (ls := s.targetLabels) htcols
+    (nodeCanMatch_of_nodup hlab htm htl hk3)
+  rw [holdsAll_append, hLabel, computed_cond hv hlab hd h1 h2 hu hsnm htm htl hnr htrow hn hf hab hr hsk htk hid (hist_agrees hag hcl hprior)]
+  rw [expandRow_node hgs, hop_reduce (n := nodeOf snm nr) hu (by
+    intro _ t ht
+    exact SlotAgrees.node_mem (ht ▸ hag s.target _ htgt)), computed_near hv hlab hd h1 h2 hok.2 hsnm hnr htm htl]
   have hnn : ∀ x ∈ snm.key.map nr, x.isSome := by
     intro x hx; obtain ⟨c, hc, rfl⟩ := List.mem_map.mp hx; exact (hv.1 snm hsnm).1 nr hnr c hc
   have hnnt : ∀ x ∈ tnm.key.map trow, x.isSome := by
@@ -587,36 +599,38 @@ theorem row_computed_existing (hd : s.dir = .out ∨ s.dir = .inbound) (h1 : ce.
   have hstep : ∀ fr ∈ (db tnm.table).filter (fun fr => isTrue (evalP (cSrc (decide (s.dir = .inbound)) nr fr)
       (cTgt (decide (s.dir = .inbound)) nr fr) ce.predicate)),
       hopStep (graphOf m db) s g (nodeOf snm nr) (cEdge (decide (s.dir = .inbound)) ce snm tnm nr fr) =
-        if keyEq (tnm.key.map trow) (tnm.key.map fr) &&
+        if (keyEq (tnm.key.map trow) (tnm.key.map fr) && nodeLabelMatch s.targetLabels (nodeOf tnm trow)) &&
             !(historyOf g s.history).contains (cEdge (decide (s.dir = .inbound)) ce snm tnm nr fr) then
           [hopRow s g (historyOf g s.history) (cEdge (decide (s.dir = .inbound)) ce snm tnm nr fr)] else [] := by
     intro fr _
     have hends := ends_cEdge hd ce snm tnm nr fr hk2.symm htl
     rw [hopStep_eq (by rw [cEdge_type]; exact hk1) (by rw [hends]; rfl), hends]
     simp only [nodeOf, (keyEq_iff _ _).mpr ⟨rfl, hnn⟩, Bool.true_and, if_pos hex, hgt]
-    have hlm : labelMatch s.targetLabels tnm.label = true := by rw [htl]; exact hk3
-    simp only [beq_self_eq_true, hlm, Bool.true_and]
+    simp only [beq_self_eq_true, Bool.true_and]
     rw [keyEq_comm (tnm.key.map fr)]
     by_cases hk : keyEq (tnm.key.map trow) (tnm.key.map fr) <;>
       by_cases hc : (historyOf g s.history).contains (cEdge (decide (s.dir = .inbound)) ce snm tnm nr fr) <;>
-      simp [hk, hc]
+      by_cases hm : nodeLabelMatch s.targetLabels (nodeOf tnm trow) = true <;>
+      (simp only [nodeOf] at hm; simp [hk, hc, hm])
   rw [flatMap_congr' hstep, flatMap_single_filter, List.filter_filter]
   -- only the bound target row passes
-  have hsel : (db tnm.table).filter (fun fr => (keyEq (tnm.key.map trow) (tnm.key.map fr) &&
+  have hsel : (db tnm.table).filter (fun fr => ((keyEq (tnm.key.map trow) (tnm.key.map fr) && nodeLabelMatch s.targetLabels (nodeOf tnm trow)) &&
       !(historyOf g s.history).contains (cEdge (decide (s.dir = .inbound)) ce snm tnm nr fr)) &&
       isTrue (evalP (cSrc (decide (s.dir = .inbound)) nr fr) (cTgt (decide (s.dir = .inbound)) nr fr) ce.predicate)) =
       if (isTrue (evalP (cSrc (decide (s.dir = .inbound)) nr trow) (cTgt (decide (s.dir = .inbound)) nr trow)
-          ce.predicate) && !(historyOf g s.history).contains (cEdge (decide (s.dir = .inbound)) ce snm tnm nr trow))
+          ce.predicate) && !(historyOf g s.history).contains (cEdge (decide (s.dir = .inbound)) ce snm tnm nr trow)) &&
+          nodeLabelMatch s.targetLabels (nodeOf tnm trow)
       then [trow] else [] := by
     have huniq : (db tnm.table).filter (fun t => keyEq (tnm.key.map trow) (tnm.key.map t)) = [trow] :=
       filter_key_unique (key := fun r => tnm.key.map r) (hv.1 tnm htm).2 htrow hnnt
-    rw [show (fun fr => (keyEq (tnm.key.map trow) (tnm.key.map fr) &&
+    rw [show (fun fr => ((keyEq (tnm.key.map trow) (tnm.key.map fr) && nodeLabelMatch s.targetLabels (nodeOf tnm trow)) &&
         !(historyOf g s.history).contains (cEdge (decide (s.dir = .inbound)) ce snm tnm nr fr)) &&
         isTrue (evalP (cSrc (decide (s.dir = .inbound)) nr fr) (cTgt (decide (s.dir = .inbound)) nr fr) ce.predicate)) =
       fun fr => (isTrue (evalP (cSrc (decide (s.dir = .inbound)) nr fr) (cTgt (decide (s.dir = .inbound)) nr fr)
-          ce.predicate) && !(historyOf g s.history).contains (cEdge (decide (s.dir = .inbound)) ce snm tnm nr fr)) &&
+          ce.predicate) && !(historyOf g s.history).contains (cEdge (decide (s.dir = .inbound)) ce snm tnm nr fr) &&
+          nodeLabelMatch s.targetLabels (nodeOf tnm trow)) &&
         keyEq (tnm.key.map trow) (tnm.key.map fr) from by
-          funext fr; cases keyEq (tnm.key.map trow) (tnm.key.map fr) <;> simp [Bool.and_comm],
+          funext fr; cases keyEq (tnm.key.map trow) (tnm.key.map fr) <;> simp [Bool.and_comm, Bool.and_left_comm, Bool.and_assoc],
       ← List.filter_filter, huniq]
     split <;> simp_all [List.filter_cons]
   rw [hsel]
@@ -626,7 +640,7 @@ theorem row_computed_existing (hd : s.dir = .out ∨ s.dir = .inbound) (h1 : ce.
     simp only [List.map_cons, List.map_nil]
     have hidv : id.map (evalExpr db (S ++ [lv]) []) = (cEdge (decide (s.dir = .inbound)) ce snm tnm nr trow).id := by
       rw [hid]; exact cId_eval _ _ _ hsk htk
-    have hfrom := cEdge_from hd h1 h2 (by simpa [relList] using hok.1) hsnm htm hk2.symm htl hnr htrow hq.1
+    have hfrom := cEdge_from hd h1 h2 (by simpa [relList] using hok.1) hsnm htm hk2.symm htl hnr htrow hq.1.1
     obtain ⟨hA, hCl⟩ := bindHop_agrees hag hcl hprior hfrom
       (computed_props hprops hn hf hab hr (fun x hx => by
         have := edgeFrom_id_some hv hfrom
@@ -635,7 +649,7 @@ theorem row_computed_existing (hd : s.dir = .out ∨ s.dir = .inbound) (h1 : ce.
       hidv
     have : (isTrue (evalP (cSrc (decide (s.dir = .inbound)) nr trow) (cTgt (decide (s.dir = .inbound)) nr trow)
         ce.predicate) && !(historyOf g s.history).contains (cEdge (decide (s.dir = .inbound)) ce snm tnm nr trow)) =
-        true := by simp only [hq.1, hq.2, Bool.not_false, Bool.and_self]
+        true := by simp only [hq.1.1, hq.1.2, Bool.not_false, Bool.and_self]
     exact .cons ⟨hA, hCl⟩ .nil
   · exact .nil
 

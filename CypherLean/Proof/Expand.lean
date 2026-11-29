@@ -131,25 +131,25 @@ theorem hopStep_eq {G : PGraph α} {s : ExpandSpec} {g : BRow α} {n : GNode α}
       (if s.targetMode = .existing then
         match g s.target with
         | .node t =>
-          if t.label == (ends s.dir e).2.1 && labelMatch s.targetLabels t.label && keyEq (ends s.dir e).2.2 t.key
+          if t.label == (ends s.dir e).2.1 && nodeLabelMatch s.targetLabels t && keyEq (ends s.dir e).2.2 t.key
           then [hopRow s g (historyOf g s.history) e] else []
         | _ => []
       else
-        (G.nodes.filter fun t => t.label == (ends s.dir e).2.1 && labelMatch s.targetLabels t.label &&
+        (G.nodes.filter fun t => t.label == (ends s.dir e).2.1 && nodeLabelMatch s.targetLabels t &&
           keyEq (ends s.dir e).2.2 t.key).map fun t => setB (hopRow s g (historyOf g s.history) e) s.target (.node t))
     else [] := by
   simp only [hopStep, h1, h2, beq_self_eq_true, Bool.true_and]
   rfl
 
-theorem okRel_parts {s : ExpandSpec} {nl : String} {r : RelMapping} (h : okRel s nl r = true) :
+theorem okRel_parts {m : Mapping} {s : ExpandSpec} {nl : String} {r : RelMapping} (h : okRel m s nl r = true) :
     labelMatch s.relTypes r.type = true ∧ (nearFarLabels s.dir r).1 = nl ∧
-      labelMatch s.targetLabels (nearFarLabels s.dir r).2 = true := by
+      m.nodes.any (fun nm => nm.label == (nearFarLabels s.dir r).2 && nm.canMatch s.targetLabels) = true := by
   simp only [okRel, Bool.and_eq_true, beq_iff_eq] at h
   exact ⟨h.1.1, h.1.2, h.2⟩
 
 theorem okRel_of_filter {m : Mapping} {s : ExpandSpec} {nl : String} {r : RelMapping}
-    (hu : (relList m).filter (okRel s nl) = [r]) : r ∈ relList m ∧ okRel s nl r = true := by
-  have : r ∈ (relList m).filter (okRel s nl) := by rw [hu]; simp
+    (hu : (relList m).filter (okRel m s nl) = [r]) : r ∈ relList m ∧ okRel m s nl r = true := by
+  have : r ∈ (relList m).filter (okRel m s nl) := by rw [hu]; simp
   exact List.mem_filter.mp this
 
 theorem keyEq_none_right {a b : List (Option α)} (h : ∃ x ∈ b, x = none) : keyEq a b = false := by
@@ -224,7 +224,7 @@ variable {m : Mapping} {db : Tables α} (hv : ValidDb m db) (hlab : (m.nodes.map
 
 include hv hlab in
 /-- Source and relationship conditions of a table hop, for one relationship row. -/
-theorem table_cond (hu : (relList m).filter (okRel s snm.label) = [.table em])
+theorem table_cond (hu : (relList m).filter (okRel m s snm.label) = [.table em])
     (hsc : (sl != S.length || decide (sp < lv.length)) = true)
     (hkey : snm.key.length = (nearFarKeys s.dir em).1.length)
     (srow : Row α) (hcols : ∀ c ∈ nodeCols snm, lookupCol (S ++ [lv]) sl sp (spre ++ c) = srow c)
@@ -245,7 +245,7 @@ theorem table_cond (hu : (relList m).filter (okRel s snm.label) = [.table em])
 
 include hv hlab in
 theorem row_table_fresh {tnm : NodeMapping}
-    (hu : (relList m).filter (okRel s snm.label) = [.table em])
+    (hu : (relList m).filter (okRel m s snm.label) = [.table em])
     (hsrc : ctxSlot F.ctx s.source = some (.node sl sp snm spre))
     (hsc : (sl != S.length || decide (sp < lv.length)) = true)
     (hFsc : F.ctx.all (fun p => p.2.scoped S.length lv.length) = true)
@@ -264,7 +264,7 @@ theorem row_table_fresh {tnm : NodeMapping}
       ((evalFroms db S [.item (.table em.table), .item (.table tnm.table)] [lv]).filter fun lv' =>
         holdsAll db (S ++ [lv']) (eqExprs (nodeKey sl sp snm spre) (cols S.length lv.length "" (nearFarKeys s.dir em).1) ++
           distinctFrom (.table em) (cols S.length lv.length "" em.id) prior ++
-          eqExprs (cols S.length lv.length "" (nearFarKeys s.dir em).2) (nodeKey S.length (lv.length + 1) tnm ""))) := by
+          eqExprs (cols S.length lv.length "" (nearFarKeys s.dir em).2) (nodeKey S.length (lv.length + 1) tnm "") ++ labelConds tnm S.length (lv.length + 1) "" s.targetLabels)) := by
   have hevF : evalFroms db S [.item (.table em.table), .item (.table tnm.table)] [lv] =
       (db em.table).flatMap fun er => (db tnm.table).map fun tr => lv ++ [er, tr] := by
     simp [evalFroms, evalItem, List.flatMap_map]
@@ -281,16 +281,17 @@ theorem row_table_fresh {tnm : NodeMapping}
     have : ((db em.table).flatMap fun er => ((db tnm.table).map fun tr => lv ++ [er, tr]).filter fun lv' =>
         holdsAll db (S ++ [lv']) (eqExprs (nodeKey sl sp snm spre) (cols S.length lv.length "" (nearFarKeys s.dir em).1) ++
           distinctFrom (.table em) (cols S.length lv.length "" em.id) prior ++
-          eqExprs (cols S.length lv.length "" (nearFarKeys s.dir em).2) (nodeKey S.length (lv.length + 1) tnm ""))) = [] := by
+          eqExprs (cols S.length lv.length "" (nearFarKeys s.dir em).2) (nodeKey S.length (lv.length + 1) tnm "") ++ labelConds tnm S.length (lv.length + 1) "" s.targetLabels)) = [] := by
       apply List.flatMap_eq_nil_iff.mpr
       intro er _
       apply List.filter_eq_nil_iff.mpr
       intro lv' hlv'
       obtain ⟨tr, _, rfl⟩ := List.mem_map.mp hlv'
-      rw [List.append_assoc, holdsAll_srcNull hsc hcols hkey.1 _ (by simp [cols, hkey.2]) _ [er, tr]]
+      simp only [List.append_assoc]
+      rw [holdsAll_srcNull hsc hcols hkey.1 _ (by simp [cols, hkey.2]) _ [er, tr]]
       simp
     rw [this]; exact .nil
-  rw [expandRow_node hgs, hop_reduce (n := nodeOf snm srow) hu]
+  rw [expandRow_node hgs, hop_reduce (n := nodeOf snm srow) hu (by intro h; exact absurd h hfresh)]
   simp only [relEdges, List.flatMap_map]
   apply Forall2.flatMap_same
   intro er her
@@ -298,21 +299,26 @@ theorem row_table_fresh {tnm : NodeMapping}
   have hends := ends_edgeOf s.dir em er
   rw [hopStep_eq (by exact hok.1) (by rw [hends]; exact hok.2.1), if_neg hfresh, hends]
   dsimp only
-  rw [hop_targets htnm hok.2.2 ((nearFarKeys s.dir em).2.map er)]
+  rw [hop_targets htnm ((nearFarKeys s.dir em).2.map er)]
   have hagT : ∀ tr, Agrees m db F.ctx g (S ++ [lv ++ [er, tr]]) := fun tr =>
     Agrees.grow S lv [er, tr] lv.length (Nat.le_refl _) hFsc hag
   have hcond : ∀ tr, holdsAll db (S ++ [lv ++ [er, tr]])
       (eqExprs (nodeKey sl sp snm spre) (cols S.length lv.length "" (nearFarKeys s.dir em).1) ++
         distinctFrom (.table em) (cols S.length lv.length "" em.id) prior ++
-        eqExprs (cols S.length lv.length "" (nearFarKeys s.dir em).2) (nodeKey S.length (lv.length + 1) tnm "")) =
+        eqExprs (cols S.length lv.length "" (nearFarKeys s.dir em).2) (nodeKey S.length (lv.length + 1) tnm "") ++ labelConds tnm S.length (lv.length + 1) "" s.targetLabels) =
       ((keyEq (snm.key.map srow) ((nearFarKeys s.dir em).1.map er) &&
           !(historyOf g s.history).contains (edgeOf em er)) &&
-        keyEq ((nearFarKeys s.dir em).2.map er) (tnm.key.map tr)) := by
+        (nodeLabelMatch s.targetLabels (nodeOf tnm tr) && keyEq ((nearFarKeys s.dir em).2.map er) (tnm.key.map tr))) := by
     intro tr
     have h0 := cols_eval db S lv [er, tr] 0 er rfl
     simp only [Nat.add_zero] at h0
-    rw [holdsAll_append, table_cond hv hlab hu hsc hkey.2 srow hcols her [tr] (hist_agrees (hagT tr) hcl hprior),
-      holdsAll_eqExprs _ _ _ _ (by simp [cols, nodeKey, hfar]), h0, nodeKey_at db S lv [er, tr] 1 tr rfl]
+    have hLabel := holdsAll_labelConds (db := db) (nm := tnm) (ls := s.targetLabels)
+      (T := S ++ [lv ++ [er, tr]]) (l := S.length) (p := lv.length + 1) (pre := "") (row := tr)
+      (fun c _ => by simpa using lookupCol_at S lv [er, tr] 1 tr rfl c)
+      (nodeCanMatch_of_filter htnm hok.2.2)
+    rw [holdsAll_append, holdsAll_append, table_cond hv hlab hu hsc hkey.2 srow hcols her [tr] (hist_agrees (hagT tr) hcl hprior),
+      holdsAll_eqExprs _ _ _ _ (by simp [cols, nodeKey, hfar]), h0, nodeKey_at db S lv [er, tr] 1 tr rfl, hLabel]
+    simp only [Bool.and_assoc, Bool.and_left_comm, Bool.and_comm]
   by_cases hC : (keyEq (snm.key.map srow) ((nearFarKeys s.dir em).1.map er) &&
       !(historyOf g s.history).contains (edgeOf em er)) = true
   · have hk : (nodeOf snm srow).key = snm.key.map srow := rfl
@@ -320,8 +326,8 @@ theorem row_table_fresh {tnm : NodeMapping}
     have hpred : ((fun lv' => holdsAll db (S ++ [lv'])
         (eqExprs (nodeKey sl sp snm spre) (cols S.length lv.length "" (nearFarKeys s.dir em).1) ++
           distinctFrom (.table em) (cols S.length lv.length "" em.id) prior ++
-          eqExprs (cols S.length lv.length "" (nearFarKeys s.dir em).2) (nodeKey S.length (lv.length + 1) tnm ""))) ∘
-        fun tr => lv ++ [er, tr]) = fun tr => keyEq ((nearFarKeys s.dir em).2.map er) (tnm.key.map tr) := by
+          eqExprs (cols S.length lv.length "" (nearFarKeys s.dir em).2) (nodeKey S.length (lv.length + 1) tnm "") ++ labelConds tnm S.length (lv.length + 1) "" s.targetLabels)) ∘
+        fun tr => lv ++ [er, tr]) = fun tr => nodeLabelMatch s.targetLabels (nodeOf tnm tr) && keyEq ((nearFarKeys s.dir em).2.map er) (tnm.key.map tr) := by
       funext tr; simp only [Function.comp, hcond, hC, Bool.true_and]
     rw [hpred]
     apply Forall2.map_same
@@ -346,7 +352,7 @@ theorem row_table_fresh {tnm : NodeMapping}
     have : (((db tnm.table).map fun tr => lv ++ [er, tr]).filter fun lv' => holdsAll db (S ++ [lv'])
         (eqExprs (nodeKey sl sp snm spre) (cols S.length lv.length "" (nearFarKeys s.dir em).1) ++
           distinctFrom (.table em) (cols S.length lv.length "" em.id) prior ++
-          eqExprs (cols S.length lv.length "" (nearFarKeys s.dir em).2) (nodeKey S.length (lv.length + 1) tnm ""))) = [] := by
+          eqExprs (cols S.length lv.length "" (nearFarKeys s.dir em).2) (nodeKey S.length (lv.length + 1) tnm "") ++ labelConds tnm S.length (lv.length + 1) "" s.targetLabels)) = [] := by
       apply List.filter_eq_nil_iff.mpr
       intro lv' hlv'
       obtain ⟨tr, _, rfl⟩ := List.mem_map.mp hlv'
@@ -355,7 +361,7 @@ theorem row_table_fresh {tnm : NodeMapping}
 
 include hv hlab in
 theorem row_table_existing {tl tp : Nat} {tnm : NodeMapping} {tpre : String}
-    (hu : (relList m).filter (okRel s snm.label) = [.table em])
+    (hu : (relList m).filter (okRel m s snm.label) = [.table em])
     (hsrc : ctxSlot F.ctx s.source = some (.node sl sp snm spre))
     (hsc : (sl != S.length || decide (sp < lv.length)) = true)
     (htgt : ctxSlot F.ctx s.target = some (.node tl tp tnm tpre))
@@ -376,7 +382,7 @@ theorem row_table_existing {tl tp : Nat} {tnm : NodeMapping} {tpre : String}
       ((evalFroms db S [.item (.table em.table)] [lv]).filter fun lv' =>
         holdsAll db (S ++ [lv']) (eqExprs (nodeKey sl sp snm spre) (cols S.length lv.length "" (nearFarKeys s.dir em).1) ++
           distinctFrom (.table em) (cols S.length lv.length "" em.id) prior ++
-          eqExprs (cols S.length lv.length "" (nearFarKeys s.dir em).2) (nodeKey tl tp tnm tpre))) := by
+          eqExprs (cols S.length lv.length "" (nearFarKeys s.dir em).2) (nodeKey tl tp tnm tpre) ++ labelConds tnm tl tp tpre s.targetLabels)) := by
   have hevF : evalFroms db S [.item (.table em.table)] [lv] = (db em.table).flatMap fun er => [lv ++ [er]] := by
     simp [evalFroms, evalItem, List.flatMap_singleton', List.map_eq_flatMap]
   have hem : em ∈ m.edges := by
@@ -389,16 +395,19 @@ theorem row_table_existing {tl tp : Nat} {tnm : NodeMapping} {tpre : String}
     have : ((db em.table).flatMap fun er => [lv ++ [er]].filter fun lv' =>
         holdsAll db (S ++ [lv']) (eqExprs (nodeKey sl sp snm spre) (cols S.length lv.length "" (nearFarKeys s.dir em).1) ++
           distinctFrom (.table em) (cols S.length lv.length "" em.id) prior ++
-          eqExprs (cols S.length lv.length "" (nearFarKeys s.dir em).2) (nodeKey tl tp tnm tpre))) = [] := by
+          eqExprs (cols S.length lv.length "" (nearFarKeys s.dir em).2) (nodeKey tl tp tnm tpre) ++ labelConds tnm tl tp tpre s.targetLabels)) = [] := by
       apply List.flatMap_eq_nil_iff.mpr
       intro er _
       apply List.filter_eq_nil_iff.mpr
       intro lv' hlv'
       simp only [List.mem_singleton] at hlv'; subst hlv'
-      rw [List.append_assoc, holdsAll_srcNull hsc hcols hkey.1 _ (by simp [cols, hkey.2]) _ [er]]
+      simp only [List.append_assoc]
+      rw [holdsAll_srcNull hsc hcols hkey.1 _ (by simp [cols, hkey.2]) _ [er]]
       simp
     rw [this]; exact .nil
-  rw [expandRow_node hgs, hop_reduce (n := nodeOf snm srow) hu]
+  rw [expandRow_node hgs, hop_reduce (n := nodeOf snm srow) hu (by
+    intro _ t ht
+    exact SlotAgrees.node_mem (ht ▸ hag s.target _ htgt))]
   simp only [relEdges, List.flatMap_map]
   apply Forall2.flatMap_same
   intro er her
@@ -410,40 +419,48 @@ theorem row_table_existing {tl tp : Nat} {tnm : NodeMapping} {tpre : String}
   have h0 := cols_eval db S lv [er] 0 er rfl
   simp only [Nat.add_zero] at h0
   -- the target's key as SQL reads it
-  have htk : ∃ tk : List (Option α), (nodeKey tl tp tnm tpre).map (evalExpr db (S ++ [lv ++ [er]]) []) = tk ∧
+  have htk : ∃ (tk : List (Option α)) (labelOK : Bool),
+      holdsAll db (S ++ [lv ++ [er]]) (labelConds tnm tl tp tpre s.targetLabels) = labelOK ∧ (nodeKey tl tp tnm tpre).map (evalExpr db (S ++ [lv ++ [er]]) []) = tk ∧
       (match g s.target with
-        | .node t => if t.label == (nearFarLabels s.dir (.table em)).2 && labelMatch s.targetLabels t.label &&
+        | .node t => if t.label == (nearFarLabels s.dir (.table em)).2 && nodeLabelMatch s.targetLabels t &&
             keyEq ((nearFarKeys s.dir em).2.map er) t.key then [hopRow s g (historyOf g s.history) (edgeOf em er)] else []
-        | _ => []) = if keyEq ((nearFarKeys s.dir em).2.map er) tk then [hopRow s g (historyOf g s.history) (edgeOf em er)]
+        | _ => []) = if keyEq ((nearFarKeys s.dir em).2.map er) tk && labelOK then [hopRow s g (historyOf g s.history) (edgeOf em er)]
           else [] := by
-    rcases hag s.target _ htgt with ⟨_, trow, _, hgt, htc⟩ | ⟨hgt, htc⟩
-    · refine ⟨tnm.key.map trow, nodeKey_eval htsc [er] trow htc, ?_⟩
-      rw [hgt]
-      simp only [nodeOf, htl, beq_self_eq_true, hok.2.2, Bool.true_and]
-    · refine ⟨tnm.key.map fun _ => none, nodeKey_eval_null htsc [er] htc, ?_⟩
+    rcases hag s.target _ htgt with ⟨htmem, trow, _, hgt, htc⟩ | ⟨hgt, htc⟩
+    · refine ⟨tnm.key.map trow, nodeLabelMatch s.targetLabels (nodeOf tnm trow), ?_,
+        nodeKey_eval htsc [er] trow htc, ?_⟩
+      · have ht := nodeCanMatch_of_nodup hlab htmem htl hok.2.2
+        apply holdsAll_labelConds _ ht
+        intro c hc
+        rw [lookupCol_grow S lv [er] lv.length (Nat.le_refl _) tl tp _ htsc]
+        simpa using htc c hc
+      · rw [hgt]
+        simp only [nodeOf, htl, beq_self_eq_true, Bool.true_and, Bool.and_comm]
+    · refine ⟨tnm.key.map fun _ => none, _, rfl, nodeKey_eval_null htsc [er] htc, ?_⟩
       rw [hgt]
       have hn : tnm.key ≠ [] := by
         intro h; rw [h] at hfar; exact hfar.1 (List.eq_nil_of_length_eq_zero hfar.2)
       obtain ⟨c, hc⟩ := List.exists_mem_of_ne_nil _ hn
       rw [keyEq_none_right ⟨none, List.mem_map.mpr ⟨c, hc, rfl⟩, rfl⟩]
       rfl
-  obtain ⟨tk, htk1, htk2⟩ := htk
+  obtain ⟨tk, labelOK, hmatches, htk1, htk2⟩ := htk
   rw [htk2]
   have hcond : holdsAll db (S ++ [lv ++ [er]])
       (eqExprs (nodeKey sl sp snm spre) (cols S.length lv.length "" (nearFarKeys s.dir em).1) ++
         distinctFrom (.table em) (cols S.length lv.length "" em.id) prior ++
-        eqExprs (cols S.length lv.length "" (nearFarKeys s.dir em).2) (nodeKey tl tp tnm tpre)) =
+        eqExprs (cols S.length lv.length "" (nearFarKeys s.dir em).2) (nodeKey tl tp tnm tpre) ++ labelConds tnm tl tp tpre s.targetLabels) =
       ((keyEq (snm.key.map srow) ((nearFarKeys s.dir em).1.map er) &&
           !(historyOf g s.history).contains (edgeOf em er)) &&
-        keyEq ((nearFarKeys s.dir em).2.map er) tk) := by
-    rw [holdsAll_append, table_cond hv hlab hu hsc hkey.2 srow hcols her [] (hist_agrees hagT hcl hprior),
-      holdsAll_eqExprs _ _ _ _ (by simp [cols, nodeKey, hfar.2]), h0, htk1]
+        (keyEq ((nearFarKeys s.dir em).2.map er) tk && labelOK)) := by
+    rw [holdsAll_append, holdsAll_append, table_cond hv hlab hu hsc hkey.2 srow hcols her [] (hist_agrees hagT hcl hprior),
+      holdsAll_eqExprs _ _ _ _ (by simp [cols, nodeKey, hfar.2]), h0, htk1, hmatches]
+    simp only [Bool.and_assoc]
   have hk : (nodeOf snm srow).key = snm.key.map srow := rfl
-  rw [hk, List.filter_cons, hcond, List.filter_nil]
+  simp only [hk, List.filter_cons, List.filter_nil, hcond]
   by_cases hC : (keyEq (snm.key.map srow) ((nearFarKeys s.dir em).1.map er) &&
       !(historyOf g s.history).contains (edgeOf em er)) = true
   · rw [if_pos hC]
-    by_cases hK : keyEq ((nearFarKeys s.dir em).2.map er) tk = true
+    by_cases hK : (keyEq ((nearFarKeys s.dir em).2.map er) tk && labelOK) = true
     · simp only [hC, hK, Bool.and_self, if_true]
       obtain ⟨hA, hCl⟩ := bindHop_agrees hagT hcl hprior (r := .table em) (e := edgeOf em er)
         (props := em.properties.map fun p => (p.1, .col S.length lv.length p.2)) (id := cols S.length lv.length "" em.id)
