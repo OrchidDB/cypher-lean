@@ -194,11 +194,11 @@ theorem walk_sim (hu : (relList m).filter (okRel s nl) = [.table em])
     (hT : (relList m).filter (fun r => labelMatch s.relTypes r.type) = [.table em])
     (hnf : nearFarKeys s.dir em = (near, far))
     (htnm : m.nodes.filter (fun x => x.label == (nearFarLabels s.dir (.table em)).2) = [tnm])
-    (hnk' : tnm.key.length = near.length) (hfk : far.length = tnm.key.length) :
+    (hfk : far.length = tnm.key.length) :
     ∀ (k : Nat) (T : Stack α) (sl sp : Nat) (nm : NodeMapping) (pre : String) (nr : Row α)
       (used : List (GEdge α)) (prior : List (RelMapping × List Sql.Expr)),
       sl < T.length → nm.key.length = near.length → nm.label = (nearFarLabels s.dir (.table em)).1 →
-      (0 < k → tnm.label = (nearFarLabels s.dir (.table em)).1) →
+      (0 < k → tnm.label = (nearFarLabels s.dir (.table em)).1 ∧ tnm.key.length = near.length) →
       (∀ c ∈ nodeCols nm, lookupCol T sl sp (pre ++ c) = nr c) →
       Forall2 (fun h p => EdgeFrom m db p.1 h ∧ p.2.map (evalExpr db T []) = h.id) used prior →
       (prior.all fun p => p.2.all (·.levelsBelow T.length)) = true →
@@ -275,7 +275,7 @@ theorem walk_sim (hu : (relList m).filter (okRel s nl) = [.table em])
         ((keyEq (nm.key.map nr) (near.map er) && keyEq (far.map er) (tnm.key.map tr)) &&
           !used.contains (edgeOf em er)) := fun tr row =>
       walkConds_eval hv hlab hu hsl hnk hfk hcols hprior hpb her [lookupCell row]
-    have hrepl : tnm.label = (nearFarLabels s.dir (.table em)).1 := hrep (Nat.succ_pos _)
+    obtain ⟨hrepl, hnk'⟩ := hrep (Nat.succ_pos _)
     -- the graph side, one far row at a time
     split
     · rename_i hC
@@ -296,7 +296,7 @@ theorem walk_sim (hu : (relList m).filter (okRel s nl) = [.table em])
         -- the rest of the walk
         have hT' : (T ++ [[er, tr]]).length = T.length + 1 := by simp
         have hrest := ih (T ++ [[er, tr]]) T.length 1 tnm "" tr (used ++ [edgeOf em er])
-          (prior ++ [(.table em, cols T.length 0 "" em.id)]) (by simp) hnk' hrepl (fun _ => hrepl)
+          (prior ++ [(.table em, cols T.length 0 "" em.id)]) (by simp) hnk' hrepl (fun _ => ⟨hrepl, hnk'⟩)
           (fun c _ => by simp [lookupCol])
           (by
             refine Forall2.append (hprior.imp_mem fun h p hp ⟨hf, hid⟩ => ⟨hf, ?_⟩) (.cons ⟨⟨hem, er, her, rfl⟩, ?_⟩ .nil)
@@ -417,10 +417,11 @@ theorem row_var (hu : (relList m).filter (okRel s snm.label) = [.table em])
     (hT : (relList m).filter (fun r => labelMatch s.relTypes r.type) = [.table em])
     (hnf : nearFarKeys s.dir em = (near, far))
     (htnm : m.nodes.filter (fun x => x.label == (nearFarLabels s.dir (.table em)).2) = [tnm])
-    (hnk' : near.length = tnm.key.length) (hfk : far.length = tnm.key.length)
+    (hfk : far.length = tnm.key.length)
     (hsk : snm.key ≠ [] ∧ snm.key.length = near.length)
     (hmx : s.length.max = some mx) (hzero : s.length.min = 0 → snm = tnm)
-    (hrep : (nearFarLabels s.dir (.table em)).1 = (nearFarLabels s.dir (.table em)).2 ∨ mx ≤ 1)
+    (hrep : ((nearFarLabels s.dir (.table em)).1 = (nearFarLabels s.dir (.table em)).2 ∧
+      near.length = tnm.key.length) ∨ mx ≤ 1)
     (hsrc : ctxSlot F.ctx s.source = some (.node sl sp snm spre)) (hsl : sl ≤ S.length)
     (hFsc : F.ctx.all (fun p => p.2.scoped S.length lv.length) = true)
     (hprior : historyEdges F.ctx s.history = .ok prior)
@@ -505,11 +506,11 @@ theorem row_var (hu : (relList m).filter (okRel s snm.label) = [.table em])
     | succ k =>
       simp only [walkLength, ← hT0]
       have hkmx : k+1 ≤ mx := by simp [List.mem_range'] at hk; omega
-      apply walk_sim hv hlab hu hT hnf htnm hnk'.symm hfk k (S ++ [lv]) sl sp snm spre nr
+      apply walk_sim hv hlab hu hT hnf htnm hfk k (S ++ [lv]) sl sp snm spre nr
         (historyOf g s.history) prior hsl' hsk.2 hk2.symm
         (fun hpos => by
           rcases hrep with h | h
-          · rw [htl, ← h]
+          · exact ⟨htl.trans h.1.symm, h.2.symm⟩
           · omega)
         hcols (hist_agrees hag hcl hprior) (by rw [hT0]; exact hpb)
   have hf := hw.filter (p := fun w => labelMatch s.targetLabels w.2.label) (q := fun _ => true)
@@ -952,6 +953,197 @@ theorem row_var_unbounded {s : ExpandSpec} {em : EdgeMapping} {near far : List S
     have := lookupCol_at S lv [row] 0 _ rfl ("t." ++ col)
     simp only [Nat.add_zero] at this
     rw [this]; exact hcl' col hc
+
+include hv hlab in
+/-- When `nearL ≠ farL`, no walk of length `k ≥ 2` exists on `graphOf m db`. -/
+theorem walksFrom_disjoint_ge2 {s : ExpandSpec} {nl : String} {em : EdgeMapping} {near far : List String} {tnm : NodeMapping}
+    (hu : (relList m).filter (okRel s nl) = [.table em])
+    (hT : (relList m).filter (fun r => labelMatch s.relTypes r.type) = [.table em])
+    (hnf : nearFarKeys s.dir em = (near, far))
+    (htnm : m.nodes.filter (fun x => x.label == (nearFarLabels s.dir (.table em)).2) = [tnm])
+    (hdisj : (nearFarLabels s.dir (.table em)).1 ≠ (nearFarLabels s.dir (.table em)).2)
+    (snm : NodeMapping) (nr : Row α) (used : List (GEdge α))
+    (hnl : snm.label = (nearFarLabels s.dir (.table em)).1) :
+    ∀ k, 2 ≤ k → walksFrom (graphOf m db) s k (nodeOf snm nr) used = [] := by
+  intro k hk
+  obtain ⟨k', rfl⟩ : ∃ k', k = k' + 2 := ⟨k - 2, by omega⟩
+  rw [walk_step hv hlab hu hT hnf htnm (k' + 1) snm nr used hnl]
+  apply List.flatMap_eq_nil_iff.mpr; intro er _
+  split
+  · apply List.flatMap_eq_nil_iff.mpr; intro tr _
+    have htl : tnm.label = (nearFarLabels s.dir (.table em)).2 := by
+      have : tnm ∈ m.nodes.filter (fun x => x.label == (nearFarLabels s.dir (.table em)).2) := by rw [htnm]; simp
+      simpa using (List.mem_filter.mp this).2
+    have hstep2 : walksFrom (graphOf m db) s (k' + 1) (nodeOf tnm tr) (used ++ [edgeOf em er]) = [] := by
+      unfold walksFrom
+      rw [walk_edges hT (fun e hf => by simp [hf])]
+      apply List.flatMap_eq_nil_iff.mpr; intro er2 _
+      have hne : ((ends s.dir (edgeOf em er2)).1.1 == (nodeOf tnm tr).label) = false := by
+        rw [beq_eq_false_iff_ne]
+        have h1 : (ends s.dir (edgeOf em er2)).1.1 = (nearFarLabels s.dir (.table em)).1 := by
+          cases s.dir <;> rfl
+        rw [h1, nodeOf, htl]; exact hdisj
+      simp [hne]
+    simp [hstep2]
+  · rfl
+
+include hv hlab in
+private theorem disjointWalks {s : ExpandSpec} {em : EdgeMapping}
+    {near far : List String} {tnm snm : NodeMapping}
+    (hu : (relList m).filter (okRel s snm.label) = [.table em])
+    (hT : (relList m).filter (fun r => labelMatch s.relTypes r.type) = [.table em])
+    (hnf : nearFarKeys s.dir em = (near, far))
+    (htnm : m.nodes.filter (fun x => x.label == (nearFarLabels s.dir (.table em)).2) = [tnm])
+    (hdisj : (nearFarLabels s.dir (.table em)).1 ≠ (nearFarLabels s.dir (.table em)).2)
+    (nr : Row α) (g : BRow α) (k : Nat) (hk : k ≠ 1)
+    (hzero : s.length.min = 0 → labelMatch s.targetLabels snm.label = false)
+    (hmin : s.length.min ≤ k) :
+    (walksFrom (graphOf m db) s k (nodeOf snm nr) (historyOf g s.history)).filter
+      (fun w => labelMatch s.targetLabels w.2.label) = [] := by
+  obtain ⟨_, hnl, _⟩ := okRel_parts (okRel_of_filter hu).2
+  cases k with
+  | zero =>
+    have hz := hzero (by omega)
+    simp [walksFrom, nodeOf, hz]
+  | succ k =>
+    rw [walksFrom_disjoint_ge2 hv hlab hu hT hnf htnm hdisj snm nr _ hnl.symm _ (by omega)]
+    rfl
+
+include hv hlab in
+/-- A disjoint-label range containing depth one reduces to a single hop. -/
+theorem row_var_disjoint_one {F : Frag} (hu : (relList m).filter (okRel s snm.label) = [.table em])
+    (hT : (relList m).filter (fun r => labelMatch s.relTypes r.type) = [.table em])
+    (hnf : nearFarKeys s.dir em = (near, far))
+    (htnm : m.nodes.filter (fun x => x.label == (nearFarLabels s.dir (.table em)).2) = [tnm])
+    (hfk : far.length = tnm.key.length)
+    (hsk : snm.key ≠ [] ∧ snm.key.length = near.length)
+    (hmin : s.length.min ≤ 1) (hmax : s.length.max.all (1 ≤ ·) = true)
+    (hzero : s.length.min = 0 → labelMatch s.targetLabels snm.label = false)
+    (hdisj : (nearFarLabels s.dir (.table em)).1 ≠ (nearFarLabels s.dir (.table em)).2)
+    (hsrc : ctxSlot F.ctx s.source = some (.node sl sp snm spre)) (hsl : sl ≤ S.length)
+    (hFsc : F.ctx.all (fun p => p.2.scoped S.length lv.length) = true)
+    (hprior : historyEdges F.ctx s.history = .ok prior)
+    (hpb : (prior.all fun p => p.2.all (·.levelsBelow (S.length + 1))) = true)
+    (hag : Agrees m db F.ctx g (S ++ [lv])) (hcl : Closed F.ctx g) :
+    Forall2 (fun g' lv' =>
+        Agrees m db ((s.target, .node S.length lv.length tnm "t.") :: match s.history with
+          | some h => (h, Slot.untracked) :: F.ctx
+          | none => F.ctx) g' (S ++ [lv']) ∧
+        Closed ((s.target, .node S.length lv.length tnm "t.") :: match s.history with
+          | some h => (h, Slot.untracked) :: F.ctx
+          | none => F.ctx) g')
+      (expandVar (graphOf m db) s g)
+      ((evalFroms db S [.item (.lateral (walkLength em near far tnm 1 (S.length + 1) sl sp snm spre prior))] [lv]).filter fun lv' =>
+        holdsAll db (S ++ [lv']) []) := by
+  let s1 : ExpandSpec := { s with length := ⟨1, some 1⟩ }
+  have hexp_eq : expandVar (graphOf m db) s g = expandVar (graphOf m db) s1 g := by
+    rcases hag s.source _ hsrc with ⟨_, nr, _, hgs, _⟩ | ⟨hnull, _⟩
+    · let G := graphOf m db
+      let rows (k : Nat) := ((walksFrom G s k (nodeOf snm nr) (historyOf g s.history)).filter
+        fun w => labelMatch s.targetLabels w.2.label).map fun w =>
+          setB (match s.history with
+            | some h => setB g h (.path (historyOf g s.history ++ w.1))
+            | none => g) s.target (.node w.2)
+      have hrows (k : Nat) (hk : k ≠ 1) (hlo : s.length.min ≤ k) : rows k = [] := by
+        simp only [rows, G, disjointWalks hv hlab hu hT hnf htnm hdisj nr g k hk hzero hlo, List.map_nil]
+      have htail (n : Nat) : (List.range' 2 n).flatMap rows = [] := by
+        apply List.flatMap_eq_nil_iff.mpr
+        intro k hk
+        simp only [List.mem_range', Nat.one_mul] at hk
+        obtain ⟨i, _, rfl⟩ := hk
+        exact hrows _ (by omega) (by omega)
+      have hbound (mx : Nat) (hm : 1 ≤ mx) :
+          (List.range' s.length.min (mx + 1 - s.length.min)).flatMap rows = rows 1 := by
+        have hsplit : mx + 1 - s.length.min = (1 - s.length.min) + (1 + (mx - 1)) := by omega
+        rw [hsplit, ← List.range'_append, List.flatMap_append,
+          show s.length.min + 1 * (1 - s.length.min) = 1 by omega]
+        have hhead : (List.range' s.length.min (1 - s.length.min)).flatMap rows = [] := by
+          apply List.flatMap_eq_nil_iff.mpr
+          intro k hk
+          simp only [List.mem_range', Nat.one_mul] at hk
+          obtain ⟨i, hi, rfl⟩ := hk
+          exact hrows _ (by omega) (by omega)
+        rw [show 1 + (mx - 1) = (mx - 1) + 1 by omega]
+        simp [hhead, List.range'_succ, htail]
+      have hone : expandVar G s1 g = rows 1 := by
+        simp only [expandVar, s1, hgs, Nat.reduceAdd, Nat.reduceSub, List.range'_succ,
+          List.range'_zero, List.flatMap_cons, List.flatMap_nil, List.append_nil, rows]
+        rfl
+      rw [hone]
+      cases hmx : s.length.max with
+      | some mx =>
+        simpa only [expandVar, hgs, hmx, rows, G] using hbound mx (by simpa [hmx] using hmax)
+      | none =>
+        simp only [expandVar, hgs, hmx, expandUnbounded]
+        change (List.range' s.length.min (G.edges.length + 1 - s.length.min)).flatMap rows = rows 1
+        by_cases hlen : 1 ≤ G.edges.length
+        · exact hbound _ hlen
+        · have hlen0 : G.edges.length = 0 := by omega
+          have hnil : G.edges = [] := List.eq_nil_of_length_eq_zero hlen0
+          have hrows1 : rows 1 = [] := by simp [rows, walksFrom, hnil]
+          rw [hrows1, hlen0]
+          apply List.flatMap_eq_nil_iff.mpr; intro k hk
+          simp only [List.mem_range', Nat.one_mul] at hk
+          obtain ⟨i, hi, rfl⟩ := hk
+          exact hrows _ (by omega) (by omega)
+    · simp [expandVar, hnull, s1]
+  rw [hexp_eq]
+  have hrv := row_var (s := s1) (mx := 1) (c := walkLength em near far tnm 1 (S.length + 1) sl sp snm spre prior) (cs := [])
+    hv hlab hu hT hnf htnm hfk hsk rfl (fun h => by simp [s1] at h) (Or.inr (Nat.le_refl 1))
+    hsrc hsl hFsc hprior hpb (by simp [s1]) hag hcl
+  simpa [s1] using hrv
+
+include hv hlab in
+/-- A disjoint-label range without depth one produces a typed empty relation. -/
+theorem row_var_disjoint_empty {F : Frag} (hu : (relList m).filter (okRel s snm.label) = [.table em])
+    (hT : (relList m).filter (fun r => labelMatch s.relTypes r.type) = [.table em])
+    (hnf : nearFarKeys s.dir em = (near, far))
+    (htnm : m.nodes.filter (fun x => x.label == (nearFarLabels s.dir (.table em)).2) = [tnm])
+    (hminmax : ¬ (s.length.min ≤ 1 ∧ s.length.max.all (1 ≤ ·) = true))
+    (hzero : s.length.min = 0 → labelMatch s.targetLabels snm.label = false)
+    (hdisj : (nearFarLabels s.dir (.table em)).1 ≠ (nearFarLabels s.dir (.table em)).2)
+    (hsrc : ctxSlot F.ctx s.source = some (.node sl sp snm spre))
+    (hag : Agrees m db F.ctx g (S ++ [lv])) :
+    Forall2 (fun g' lv' =>
+        Agrees m db ((s.target, .node S.length lv.length tnm "t.") :: match s.history with
+          | some h => (h, Slot.untracked) :: F.ctx
+          | none => F.ctx) g' (S ++ [lv']) ∧
+        Closed ((s.target, .node S.length lv.length tnm "t.") :: match s.history with
+          | some h => (h, Slot.untracked) :: F.ctx
+          | none => F.ctx) g')
+      (expandVar (graphOf m db) s g)
+      ((evalFroms db S [.item (.derived (emptyWalk tnm S.length))] [lv]).filter fun lv' =>
+        holdsAll db (S ++ [lv']) []) := by
+  have hrhs : (evalFroms db S [.item (.derived (emptyWalk tnm S.length))] [lv]).filter
+      (fun lv' => holdsAll db (S ++ [lv']) []) = [] := by
+    have hfalse : ((db tnm.table).map (fun row => [row])).filter (fun _ => false) = [] :=
+      List.filter_eq_nil_iff.mpr (by simp)
+    simp [emptyWalk, evalFroms, evalItem, evalSelect, holdsAll, evalExpr, isTrue, truthOf, Scalar.ofLit_bool,
+      Scalar.truth_ofBool, orderRows_nil, window, hfalse]
+  rw [hrhs]
+  have hlhs : expandVar (graphOf m db) s g = [] := by
+    rcases hag s.source _ hsrc with ⟨_, nr, _, hgs, _⟩ | ⟨hnull, _⟩
+    · have hempty (mx : Nat) (hm : 1 ≤ mx → s.length.max.all (1 ≤ ·) = true) :
+          (List.range' s.length.min (mx + 1 - s.length.min)).flatMap (fun k =>
+            ((walksFrom (graphOf m db) s k (nodeOf snm nr) (historyOf g s.history)).filter
+              fun w => labelMatch s.targetLabels w.2.label).map fun w =>
+                setB (match s.history with
+                  | some h => setB g h (.path (historyOf g s.history ++ w.1))
+                  | none => g) s.target (.node w.2)) = [] := by
+        apply List.flatMap_eq_nil_iff.mpr; intro k hk
+        simp only [List.mem_range', Nat.one_mul] at hk
+        obtain ⟨i, hi, rfl⟩ := hk
+        have hk : s.length.min + i ≠ 1 := fun h => hminmax ⟨by omega, hm (by omega)⟩
+        rw [disjointWalks hv hlab hu hT hnf htnm hdisj nr g _ hk hzero (by omega)]
+        rfl
+      cases hmx : s.length.max with
+      | none =>
+        simpa only [expandVar, hgs, hmx, expandUnbounded] using
+          hempty (graphOf m db).edges.length (fun _ => by simp [hmx])
+      | some mx =>
+        simpa only [expandVar, hgs, hmx] using hempty mx (fun hm => by simpa [hmx] using hm)
+    · simp [expandVar, hnull]
+  rw [hlhs]; exact .nil
 
 end VarUnbounded
 

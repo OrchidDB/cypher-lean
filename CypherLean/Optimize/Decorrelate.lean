@@ -77,6 +77,8 @@ def Item.noLevel (k : Nat) : Item → Bool
   | .recTrail _ _ _ _ _ _ _ _ sk sc prior kf =>
     exprsNoLevel k sk && namedExprsNoLevel k sc && exprListsNoLevel k prior &&
       keyFiltersNoLevel k kf
+  | .magicRecTrail seed _ _ _ _ _ _ _ _ kf =>
+    seed.noLevel k && keyFiltersNoLevel k kf
 
 def itemListNoLevel (k : Nat) : List Item → Bool
   | [] => true
@@ -152,6 +154,8 @@ def Item.shiftDown (k : Nat) : Item → Item
     .recTrail et near far eid tt tk tc md
       (exprsShiftDown k sk) (namedExprsShiftDown k sc) (exprListsShiftDown k prior)
       (keyFiltersShiftDown k kf)
+  | .magicRecTrail seed et near far eid tt tk tc md kf =>
+    .magicRecTrail (seed.shiftDown k) et near far eid tt tk tc md (keyFiltersShiftDown k kf)
 
 def itemListShiftDown (k : Nat) : List Item → List Item
   | [] => []
@@ -498,6 +502,28 @@ private theorem shiftDown_aux (db : Tables α) : ∀ n, ShiftP db n := fun n =>
           ihNamed (by simp at hsz; omega) sc S₁ (S₂ ++ [cur]) lv [] (Nat.le_refl _) hno.1.1.2 (Or.inr rfl),
           ihValLists (by simp at hsz; omega) prior S₁ (S₂ ++ [cur]) lv [] (Nat.le_refl _) hno.1.2 (Or.inr rfl),
           hkf kf (Nat.le_refl _) hno.2]
+      | magicRecTrail seed et near far eid tt tk tc md kf =>
+        simp only [Item.noLevel, Bool.and_eq_true] at hno
+        simp only [Item.shiftDown, evalItem]
+        have hkf : ∀ (l : List (Nat × Expr)), sizeOf l ≤ sizeOf kf →
+            keyFiltersNoLevel S₁.length l = true →
+            evalKeyFilters db (S₁ ++ lv :: S₂) [] l =
+            evalKeyFilters db (S₁ ++ S₂) [] (keyFiltersShiftDown S₁.length l) := by
+          intro l
+          induction l with
+          | nil => intros; rfl
+          | cons p rest ihl =>
+            intro hszl hnol
+            cases p with | mk idx e =>
+            simp only [keyFiltersNoLevel, Bool.and_eq_true] at hnol
+            simp only [keyFiltersShiftDown, evalKeyFilters]
+            have hszp : sizeOf e < sizeOf (Item.magicRecTrail seed et near far eid tt tk tc md kf) := by
+              have : sizeOf e < sizeOf ((idx, e) :: rest) := by simp; omega
+              simp; omega
+            have hszr : sizeOf rest ≤ sizeOf kf := by simp at hszl ⊢; omega
+            rw [ihExpr (by omega) e S₁ S₂ lv [] (Nat.le_refl _) hnol.1 (Or.inr rfl), ihl hszr hnol.2]
+        rw [ihSelect (by simp at hsz; omega) seed S₁ S₂ lv (Nat.le_refl _) hno.1,
+          hkf kf (Nat.le_refl _) hno.2]
     · -- List Item
       intro is S₁ S₂ lv acc hsz hno
       cases is with
@@ -762,6 +788,8 @@ def Item.decorrelate (lvl : Nat) : Item → Item
       (exprsDecorrelate (lvl + 1) sk) (namedExprsDecorrelate (lvl + 1) sc)
       (exprListsDecorrelate (lvl + 1) prior)
       (keyFiltersDecorrelate (lvl + 1) kf)
+  | .magicRecTrail seed et near far eid tt tk tc md kf =>
+    .magicRecTrail (seed.decorrelate lvl) et near far eid tt tk tc md (keyFiltersDecorrelate lvl kf)
 
 def itemListDecorrelate (lvl : Nat) : List Item → List Item
   | [] => []
@@ -1001,6 +1029,24 @@ private theorem decorrelate_aux (db : Tables α) : ∀ n, DecP db n := fun n =>
           ihNamed (by simp at hsz; omega) sc (S ++ [cur]) [] (Nat.le_refl _) (Or.inr rfl),
           ihValLists (by simp at hsz; omega) prior (S ++ [cur]) [] (Nat.le_refl _) (Or.inr rfl),
           hkf kf (Nat.le_refl _)]
+      | magicRecTrail seed et near far eid tt tk tc md kf =>
+        simp only [Item.decorrelate, evalItem]
+        have hkf : ∀ (l : List (Nat × Expr)), sizeOf l ≤ sizeOf kf →
+            evalKeyFilters db S [] (keyFiltersDecorrelate S.length l) =
+            evalKeyFilters db S [] l := by
+          intro l
+          induction l with
+          | nil => intro _; rfl
+          | cons p rest ihl =>
+            intro hszl
+            cases p with | mk idx e =>
+            simp only [keyFiltersDecorrelate, evalKeyFilters]
+            have hszp : sizeOf e < sizeOf (Item.magicRecTrail seed et near far eid tt tk tc md kf) := by
+              have : sizeOf e < sizeOf ((idx, e) :: rest) := by simp; omega
+              simp; omega
+            have hszr : sizeOf rest ≤ sizeOf kf := by simp at hszl ⊢; omega
+            rw [ihExpr (by omega) e S [] (Nat.le_refl _) (Or.inr rfl), ihl hszr]
+        rw [ihSelect (by simp at hsz; omega) seed S (Nat.le_refl _), hkf kf (Nat.le_refl _)]
     · -- List Item
       intro is S acc hsz
       cases is with

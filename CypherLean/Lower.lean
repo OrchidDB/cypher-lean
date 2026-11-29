@@ -403,7 +403,12 @@ def walkLength (em : EdgeMapping) (near far : List String) (tnm : NodeMapping) (
       [] [.isNotNull (.col sl sp (pre ++ nm.key.headD ""))] none [] 0 none
   | k+1 => walkQ em near far tnm k l sl sp nm pre prior
 
-/-- `*min..max` (LATERAL union) or `*min..` (LATERAL `WITH RECURSIVE` trail). -/
+/-- Empty walk with the target table's column names and types. -/
+def emptyWalk (tnm : NodeMapping) (lvl : Nat) : Sql.Select :=
+  .mk false ((nodeCols tnm).map fun c => (.col lvl 0 c, "t." ++ c))
+    [.item (.table tnm.table)] [.lit (.bool false)] none [] 0 none
+
+/-- Lower variable-length trails, clipping disjoint-label trails to depth one. -/
 def lowerVarHop (m : Mapping) (lvl base : Nat) (F : Frag) (s : ExpandSpec)
     (sl sp : Nat) (snm : NodeMapping) (spre : String) : Except String Frag := do
   let .table em ← relMapping m s snm.label | throw "variable-length hops need a table relationship"
@@ -414,8 +419,6 @@ def lowerVarHop (m : Mapping) (lvl base : Nat) (F : Frag) (s : ExpandSpec)
     | .inbound => (em.targetKey, em.sourceKey)
     | _ => (em.sourceKey, em.targetKey)
   let tnm ← findUnique m.nodes (fun nm => nm.label == farL) s!"node mapping for {farL}"
-  ensure (s.length.min != 0 || snm == tnm) "a zero-length branch needs the source and target node mapping to agree"
-  checkKeys near tnm.key "relationship source"
   checkKeys far tnm.key "relationship target"
   checkKeys snm.key near "relationship source"
   let prior ← historyEdges F.ctx s.history
@@ -426,26 +429,34 @@ def lowerVarHop (m : Mapping) (lvl base : Nat) (F : Frag) (s : ExpandSpec)
   let ctx := match s.history with
     | some h => (h, Slot.untracked) :: F.ctx
     | none => F.ctx
-  match s.length.max with
-  | some mx => do
-    ensure (nearL == farL || mx ≤ 1) "a repeated hop must return to its own label"
-    let lengths := List.range' s.length.min (mx + 1 - s.length.min)
-    let names := (nodeCols tnm).map ("t." ++ ·)
-    let q ← match lengths.map (fun k => walkLength em near far tnm k (lvl + 1) sl sp snm spre prior) with
-      | [] => throw "empty length range"
-      | c :: cs => pure (cs.foldl (fun acc x => Sql.Select.unionAll names acc x) c)
-    pure ⟨F.froms ++ [.item (.lateral q)], F.conds, (s.target, .node lvl f tnm "t.") :: ctx⟩
-  | none => do
-    ensure (nearL == farL) "an unbounded variable-length hop must return to its own label"
-    ensure (!em.id.isEmpty) "unbounded variable-length hops require a relationship id"
-    let srcKey := nodeKey sl sp snm spre
-    let srcCols := (nodeCols tnm).map fun c => ("t." ++ c, Sql.Expr.col sl sp (spre ++ c))
-    let priorIds := (prior.filter fun p => p.1 == .table em).map (·.2)
-    let item := Sql.Item.recTrail em.table near far em.id tnm.table tnm.key (nodeCols tnm)
-      s.length.min srcKey srcCols priorIds []
+  if nearL == farL then
+    ensure (s.length.min != 0 || snm == tnm) "a zero-length branch needs the source and target node mapping to agree"
+    checkKeys near tnm.key "relationship source"
+    match s.length.max with
+    | some mx => do
+      let lengths := List.range' s.length.min (mx + 1 - s.length.min)
+      let names := (nodeCols tnm).map ("t." ++ ·)
+      let q ← match lengths.map (fun k => walkLength em near far tnm k (lvl + 1) sl sp snm spre prior) with
+        | [] => throw "empty length range"
+        | c :: cs => pure (cs.foldl (fun acc x => Sql.Select.unionAll names acc x) c)
+      pure ⟨F.froms ++ [.item (.lateral q)], F.conds, (s.target, .node lvl f tnm "t.") :: ctx⟩
+    | none => do
+      ensure (!em.id.isEmpty) "unbounded variable-length hops require a relationship id"
+      let srcKey := nodeKey sl sp snm spre
+      let srcCols := (nodeCols tnm).map fun c => ("t." ++ c, Sql.Expr.col sl sp (spre ++ c))
+      let priorIds := (prior.filter fun p => p.1 == .table em).map (·.2)
+      let item := Sql.Item.recTrail em.table near far em.id tnm.table tnm.key (nodeCols tnm)
+        s.length.min srcKey srcCols priorIds []
+      pure ⟨F.froms ++ [.item item], F.conds, (s.target, .node lvl f tnm "t.") :: ctx⟩
+  else
+    ensure (s.length.min != 0 || !labelMatch s.targetLabels snm.label)
+      "a zero-length branch needs the source and target node mapping to agree"
+    let item := if s.length.min ≤ 1 && s.length.max.all (1 ≤ ·) then
+      .lateral (walkLength em near far tnm 1 (lvl + 1) sl sp snm spre prior)
+    else .derived (emptyWalk tnm lvl)
     pure ⟨F.froms ++ [.item item], F.conds, (s.target, .node lvl f tnm "t.") :: ctx⟩
 
-def lowerExpand (m : Mapping) (lvl base : Nat) (F : Frag) (s : ExpandSpec) : Except String Frag := do
+def lowerExpandOne (m : Mapping) (lvl base : Nat) (F : Frag) (s : ExpandSpec) : Except String Frag := do
   ensure (expandSupported s) "unsupported expansion (direction, path value, or length)"
   ensure (F.scoped lvl (base + width F.froms)) "internal: fragment refers past its FROM items"
   ensure (m.nodes.map (·.label)).Nodup "two node mappings share a label"
@@ -454,6 +465,52 @@ def lowerExpand (m : Mapping) (lvl base : Nat) (F : Frag) (s : ExpandSpec) : Exc
     if singleHop s then lowerSingleHop m lvl base F s sl sp snm spre
     else lowerVarHop m lvl base F s sl sp snm spre
   | _ => throw s!"{s.source} is not a node"
+
+/-- A functional first hop from the scanned node row, followed by a
+self-label recursive mapping. The first edge's key is the source primary key. -/
+def splitTrailShape (s : ExpandSpec) (nm : NodeMapping) (first tail : EdgeMapping) : Bool :=
+  let a := nearFarLabels s.dir (.table first)
+  let b := nearFarLabels s.dir (.table tail)
+  let near := if s.dir = .inbound then first.targetKey else first.sourceKey
+  a.1 == nm.label && a.2 != nm.label && b.1 == a.2 && b.2 == a.2 &&
+    first.table == nm.table && near == nm.key && first.relationship != tail.relationship &&
+    labelMatch s.targetLabels a.2 && !labelMatch s.targetLabels nm.label
+
+def splitTrailMappings (m : Mapping) (s : ExpandSpec) (nm : NodeMapping) :
+    Option (EdgeMapping × EdgeMapping) :=
+  match (relList m).filter (fun r => labelMatch s.relTypes r.type) with
+  | [.table a, .table b] =>
+    if splitTrailShape s nm a b then some (a, b)
+    else if splitTrailShape s nm b a then some (b, a)
+    else none
+  | _ => none
+
+def splitTrailSpecs (s : ExpandSpec) (first tail : EdgeMapping) : ExpandSpec × ExpandSpec :=
+  ({ s with relTypes := .anyOf [first.relationship], length := ⟨1, some 1⟩ },
+   { s with source := s.target, relTypes := .anyOf [tail.relationship], length := ⟨0, none⟩ })
+
+def splitTrail (m : Mapping) (s : ExpandSpec) (nm : NodeMapping) :
+    Option (ExpandSpec × ExpandSpec) := do
+  let .anyOf (_ :: _ :: _) := s.relTypes | none
+  if expandSupported s && s.length.max.isNone && s.length.min ≤ 1 &&
+      s.history.all (· != s.target) then
+    let (first, tail) ← splitTrailMappings m s nm
+    let [_] := m.nodes.filter (fun n => n.label == (nearFarLabels s.dir (.table first)).2) | none
+    pure (splitTrailSpecs s first tail)
+  else none
+
+/-- Split a schema-forced functional prefix from an unbounded recursive tail. -/
+def lowerExpand (m : Mapping) (lvl base : Nat) (F : Frag) (s : ExpandSpec) : Except String Frag :=
+  if singleHop s then lowerExpandOne m lvl base F s
+  else
+    match ctxLookup F.ctx s.source with
+    | .ok (.node _ _ nm _) =>
+      match splitTrail m s nm with
+      | some (first, tail) => do
+        let next ← lowerExpandOne m lvl base F first
+        lowerExpandOne m lvl base next tail
+      | none => lowerExpandOne m lvl base F s
+    | _ => lowerExpandOne m lvl base F s
 
 /-! ## Aggregation -/
 

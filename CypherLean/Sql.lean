@@ -59,6 +59,13 @@ inductive Item where
       (minDepth : Nat) (srcKey : List Expr) (srcCols : List (String × Expr))
       (priorIds : List (List Expr))
       (keyFilters : List (Nat × Expr))
+  /-- Uncorrelated set-at-a-time magic-seeded recursive trail (`WITH RECURSIVE`, no `LATERAL`).
+  Evaluates `seed` at the enclosing stack `S` to obtain distinct origin keys `(__mk0, ...)`,
+  runs `evalRecTrailKeyFiltered` for each seed key, and tags each output row with `"__mk0"`, ...
+  so the enclosing `WHERE` joins back to the outer row. -/
+  | magicRecTrail (seed : Select) (edgeTable : String) (near far edgeId : List String)
+      (targetTable : String) (targetKey targetCols : List String)
+      (minDepth : Nat) (keyFilters : List (Nat × Expr))
 
 inductive From where
   | item (i : Item)
@@ -243,6 +250,17 @@ def evalItem (db : Tables α) (S : Stack α) (lv : Level α) : Item → List (Ro
       (evalNamedExprs db (S ++ [lv]) [] sc)
       (evalValueLists db (S ++ [lv]) [] prior)
       (evalKeyFilters db (S ++ [lv]) [] kf)
+  | .magicRecTrail seed et near far eid tt tk _ minD kf =>
+    let seedKeys : List (List (Option α)) :=
+      (evalSelect db S seed).map fun row =>
+        (List.range tk.length).map fun i => lookupCell row ("__mk" ++ toString i)
+    let kvs := evalKeyFilters db S [] kf
+    seedKeys.flatMap fun sk =>
+      (evalRecTrailKeyFiltered (db et) (db tt) near far eid tk minD sk [] [] kvs).map fun row =>
+        fun c =>
+          match (List.range tk.length).find? (fun i => c == "__mk" ++ toString i) with
+          | some i => sk[i]?.join
+          | none => row c
 
 def crossItems (db : Tables α) (S : Stack α) : List Item → List (Level α) → List (Level α)
   | [], acc => acc
@@ -331,6 +349,8 @@ def Item.scoped (k w d : Nat) : Item → Bool
   | .recTrail _ _ _ _ _ _ _ _ sk sc prior kf =>
     exprsScoped k w d sk && namedExprsScoped k w d sc && exprListsScoped k w d prior &&
       keyFiltersScoped k w d kf
+  | .magicRecTrail seed _ _ _ _ _ _ _ _ kf =>
+    d == k || (seed.scoped k w d && keyFiltersScoped k w (d - 1) kf)
 
 def itemListScoped (k w d : Nat) : List Item → Bool
   | [] => true

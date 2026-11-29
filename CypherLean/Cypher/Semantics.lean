@@ -306,10 +306,7 @@ def evalE (E : Env) (grp : Option (List Row)) (r : Row) : Expr → Result Value
     let x ← evalE E grp r a
     match ← evalE E grp r b with
     | .null => return .null
-    | .list ys =>
-      let ts := ys.map (eq3 x)
-      return if ts.contains (some true) then .bool true
-        else if ts.contains none then .null else .bool false
+    | .list ys => return ofTruth (listMembership x ys)
     | v => throw s!"IN expects a list, got {v.typeName}"
   | .strPred op a b => do
     let x ← evalE E grp r a

@@ -788,6 +788,7 @@ private theorem unionPullupItems_map_nullRow :
   | .lateral _ :: rest => by simp [unionPullupItems, unionPullupItems_map_nullRow rest]
   | .unnest _ :: rest => by simp [unionPullupItems, unionPullupItems_map_nullRow rest]
   | .recTrail .. :: rest => by simp [unionPullupItems, unionPullupItems_map_nullRow rest]
+  | .magicRecTrail .. :: rest => by simp [unionPullupItems, unionPullupItems_map_nullRow rest]
 
 private def UnionPullP (db : Tables α) (n : Nat) : Prop :=
   (∀ q : Select, sizeOf q ≤ n → evalSelect db [] (unionPullup q) = evalSelect db [] q) ∧
@@ -845,6 +846,9 @@ private theorem unionPullup_aux (db : Tables α) : ∀ n, UnionPullP db n := fun
           | recTrail _ _ _ _ _ _ _ _ _ _ _ _ =>
             simp only [unionPullupFroms, evalFroms]
             exact ihF (by simp at hsz; omega) rest _ (Nat.le_refl _)
+          | magicRecTrail _ _ _ _ _ _ _ _ _ _ =>
+            simp only [unionPullupFroms, evalFroms]
+            exact ihF (by simp at hsz; omega) rest _ (Nat.le_refl _)
         | leftJoin is on =>
           simp only [unionPullupFroms, evalFroms]
           rw [ihF (by simp at hsz; omega) rest _ (Nat.le_refl _)]
@@ -874,6 +878,9 @@ private theorem unionPullup_aux (db : Tables α) : ∀ n, UnionPullP db n := fun
           simp only [unionPullupItems, crossItems]
           exact ihI (by simp at hsz; omega) rest _ (Nat.le_refl _)
         | recTrail _ _ _ _ _ _ _ _ _ _ _ _ =>
+          simp only [unionPullupItems, crossItems]
+          exact ihI (by simp at hsz; omega) rest _ (Nat.le_refl _)
+        | magicRecTrail _ _ _ _ _ _ _ _ _ _ =>
           simp only [unionPullupItems, crossItems]
           exact ihI (by simp at hsz; omega) rest _ (Nat.le_refl _)
 

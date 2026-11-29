@@ -1207,6 +1207,13 @@ private theorem pushRecFroms_sound (db : Tables α) (S : Stack α) :
     simp only [List.mem_flatMap, List.mem_map] at hlv1
     obtain ⟨lv0, hlv0, _, _, rfl⟩ := hlv1
     simp [hacc lv0 hlv0]
+  | .item (.magicRecTrail ..) :: rest, pos, acc, filter, hacc => by
+    simp only [pushRecFroms, evalFroms, From.width]
+    apply pushRecFroms_sound db S rest (pos + 1) _ filter
+    intro lv1 hlv1
+    simp only [List.mem_flatMap, List.mem_map] at hlv1
+    obtain ⟨lv0, hlv0, _, _, rfl⟩ := hlv1
+    simp [hacc lv0 hlv0]
   | .leftJoin is on :: rest, pos, acc, filter, hacc => by
     simp only [pushRecFroms, evalFroms, From.width]
     apply pushRecFroms_sound db S rest (pos + is.length) _ filter
@@ -1282,7 +1289,7 @@ private theorem recPushdown_aux (db : Tables α) :
         simp only [Item.recPushdown, evalItem]
         have hlen : S.length + 1 = (S ++ [cur]).length := by simp
         rw [hlen, ihQ q (by simp at hsz; omega) (S ++ [cur])]
-      | table _ | unnest _ | recTrail _ _ _ _ _ _ _ _ _ _ _ _ => rfl
+      | table _ | unnest _ | recTrail _ _ _ _ _ _ _ _ _ _ _ _ | magicRecTrail _ _ _ _ _ _ _ _ _ _ => rfl
     · intro is hsz S acc
       cases is with
       | nil => rfl

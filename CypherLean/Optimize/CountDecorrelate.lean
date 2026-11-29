@@ -140,6 +140,8 @@ def Item.noCol (lvl pos : Nat) : Item → Bool
   | .recTrail _ _ _ _ _ _ _ _ sk sc prior kf =>
     exprsNoCol lvl pos sk && namedExprsNoCol lvl pos sc && exprListsNoCol lvl pos prior &&
       keyFiltersNoCol lvl pos kf
+  | .magicRecTrail seed _ _ _ _ _ _ _ _ kf =>
+    seed.noCol lvl pos && keyFiltersNoCol lvl pos kf
 
 def itemListNoCol (lvl pos : Nat) : List Item → Bool
   | [] => true
@@ -163,7 +165,7 @@ end
 /-- At the top level (`S = []`), `.derived q` evaluates with stack `[]` and never reads
 the enclosing row at position `p`. -/
 def Item.noColTop (p : Nat) : Item → Bool
-  | .table _ | .derived _ => true
+  | .table _ | .derived _ | .magicRecTrail .. => true
   | .lateral q => q.noCol 0 p
   | .unnest e => e.noCol 0 p
   | .recTrail _ _ _ _ _ _ _ _ sk sc prior kf =>
@@ -729,6 +731,26 @@ private theorem noCol_aux (db : Tables α) (p : Nat) (name : String) : ∀ n, No
           ihNE (by simp at hsz; omega) sc _ _ [] (Nat.le_refl _) hnc.1.1.2 (hsr.append_right cur) (Or.inr rfl),
           ihVL (by simp at hsz; omega) prior _ _ [] (Nat.le_refl _) hnc.1.2 (hsr.append_right cur) (Or.inr rfl),
           hkf kf (Nat.le_refl _) hnc.2]
+      | magicRecTrail seed et near far eid tt tk tc md kf =>
+        simp only [Item.noCol, Bool.and_eq_true] at hnc
+        have hkf : ∀ (l : List (Nat × Expr)), sizeOf l ≤ sizeOf kf →
+            keyFiltersNoCol 0 p l = true →
+            evalKeyFilters db S1 [] l = evalKeyFilters db S2 [] l := by
+          intro l
+          induction l with
+          | nil => intros; rfl
+          | cons q rest ihl =>
+            intro hszl hnol
+            cases q with | mk idx e =>
+            simp only [keyFiltersNoCol, Bool.and_eq_true] at hnol
+            simp only [evalKeyFilters]
+            have hszp : sizeOf e < sizeOf (Item.magicRecTrail seed et near far eid tt tk tc md kf) := by
+              have : sizeOf e < sizeOf ((idx, e) :: rest) := by simp; omega
+              simp; omega
+            have hszr : sizeOf rest ≤ sizeOf kf := by simp at hszl ⊢; omega
+            rw [ihE (by omega) e _ _ [] (Nat.le_refl _) hnol.1 hsr (Or.inr rfl), ihl hszr hnol.2]
+        simp only [evalItem, ihSel (by simp at hsz; omega) seed _ _ (Nat.le_refl _) hnc.1 hsr,
+          hkf kf (Nat.le_refl _) hnc.2]
     · intro is S1 S2 acc hsz hnc hsr
       cases is with
       | nil => rfl
@@ -857,6 +879,7 @@ private theorem evalItem_top_noCol (db : Tables α) {p : Nat} {name : String} {i
       (noCol_aux db p name (sizeOf sc)).2.2.2.1 sc [a] [b] [] (Nat.le_refl _) hnc.1.1.2 hsr (Or.inr rfl),
       (noCol_aux db p name (sizeOf prior)).2.2.1 prior [a] [b] [] (Nat.le_refl _) hnc.1.2 hsr (Or.inr rfl),
       hkf kf hnc.2]
+  | magicRecTrail _ _ _ _ _ _ _ _ _ _ => rfl
 
 private theorem Forall2_flatMap_rel {β γ : Type} {R1 : β → β → Prop} {R2 : γ → γ → Prop}
     {f g : β → List γ} :
@@ -1697,6 +1720,7 @@ private theorem countDecorrelateItems_map_nullRow :
   | .lateral _ :: rest => by simp [countDecorrelateItems, countDecorrelateItems_map_nullRow rest]
   | .unnest _ :: rest => by simp [countDecorrelateItems, countDecorrelateItems_map_nullRow rest]
   | .recTrail .. :: rest => by simp [countDecorrelateItems, countDecorrelateItems_map_nullRow rest]
+  | .magicRecTrail .. :: rest => by simp [countDecorrelateItems, countDecorrelateItems_map_nullRow rest]
 
 private def CountDecP (db : Tables α) (n : Nat) : Prop :=
   (∀ q : Select, sizeOf q ≤ n → evalSelect db [] (countDecorrelate q) = evalSelect db [] q) ∧
@@ -1751,6 +1775,9 @@ private theorem countDecorrelate_aux (db : Tables α) : ∀ n, CountDecP db n :=
           | recTrail _ _ _ _ _ _ _ _ _ _ _ _ =>
             simp only [countDecorrelateFroms, evalFroms]
             exact ihF (by simp at hsz; omega) rest _ (Nat.le_refl _)
+          | magicRecTrail _ _ _ _ _ _ _ _ _ _ =>
+            simp only [countDecorrelateFroms, evalFroms]
+            exact ihF (by simp at hsz; omega) rest _ (Nat.le_refl _)
         | leftJoin is on =>
           simp only [countDecorrelateFroms, evalFroms]
           rw [ihF (by simp at hsz; omega) rest _ (Nat.le_refl _)]
@@ -1780,6 +1807,9 @@ private theorem countDecorrelate_aux (db : Tables α) : ∀ n, CountDecP db n :=
           simp only [countDecorrelateItems, crossItems]
           exact ihI (by simp at hsz; omega) rest _ (Nat.le_refl _)
         | recTrail _ _ _ _ _ _ _ _ _ _ _ _ =>
+          simp only [countDecorrelateItems, crossItems]
+          exact ihI (by simp at hsz; omega) rest _ (Nat.le_refl _)
+        | magicRecTrail _ _ _ _ _ _ _ _ _ _ =>
           simp only [countDecorrelateItems, crossItems]
           exact ihI (by simp at hsz; omega) rest _ (Nat.le_refl _)
 

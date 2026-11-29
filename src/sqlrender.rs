@@ -148,6 +148,31 @@ fn render_expr(v: &Json, lvl: usize, mapping: &Json) -> Result<Expr, String> {
     if let Some(lit) = obj.get("lit") {
         return render_lit(lit);
     }
+    if let Some(member) = obj.get("arrayContains") {
+        let ty = member["elementType"].as_str().ok_or("arrayContains.elementType")?;
+        let ty = match ty {
+            "bigint" | "numeric" | "boolean" | "text" | "date" | "timestamp" => ty,
+            _ => return Err(format!("unsupported array membership element type: {ty}")),
+        };
+        let value = render_expr(&member["value"], lvl, mapping)?;
+        let array = render_expr(&member["array"], lvl, mapping)?;
+        let value = pg_expr(&format!("({value})::{ty}"))?;
+        let array = pg_expr(&format!("({array})::{ty}[]"))?;
+        let value = if ty == "text" {
+            Expr::Collate {
+                expr: Box::new(value),
+                collation: ObjectName(vec![ObjectNamePart::Identifier(qident("C"))]),
+            }
+        } else {
+            value
+        };
+        return Ok(Expr::Nested(Box::new(Expr::AnyOp {
+            left: Box::new(value),
+            compare_op: BinaryOperator::Eq,
+            right: Box::new(array),
+            is_some: false,
+        })));
+    }
     if let Some(c) = obj.get("cmp") {
         let op_str = c["op"].as_str().ok_or("cmp.op")?;
         let lhs = render_expr(&c["a"], lvl, mapping)?;
@@ -542,31 +567,7 @@ fn render_expr(v: &Json, lvl: usize, mapping: &Json) -> Result<Expr, String> {
             ("property", [obj_e, key_e]) => render_property_fn(obj_e, key_e, &raw_args[0], &raw_args[1])?,
             ("cypher_subscript", [xs_e, idx_e]) => render_subscript_fn(xs_e, idx_e, &raw_args[0])?,
             ("cypher_slice", [xs_e, s_e, e_e]) => render_slice_fn(xs_e, s_e, e_e, &raw_args[0])?,
-            ("cypher_in", [x_e, xs_e]) => {
-                let x_sql = match x_e {
-                    Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(_) | Value::Null, .. }) => format!("({x_e})::TEXT"),
-                    _ => format!("({x_e})"),
-                };
-                let xs_sql = match xs_e {
-                    Expr::Value(ValueWithSpan { value: Value::Null, .. }) => "NULL::JSONB".to_string(),
-                    _ => format!("({xs_e})"),
-                };
-                pg_expr(&format!(
-                    "(SELECT CASE \
-                     WHEN _xs IS NULL THEN NULL \
-                     WHEN jsonb_array_length(to_jsonb(_xs)) = 0 THEN FALSE \
-                     WHEN _x IS NOT NULL AND EXISTS ( \
-                       SELECT 1 FROM jsonb_array_elements(to_jsonb(_xs)) AS _e(v) \
-                       WHERE jsonb_typeof(_e.v) <> 'null' AND _e.v = to_jsonb(_x) \
-                     ) THEN TRUE \
-                     WHEN _x IS NULL OR EXISTS ( \
-                       SELECT 1 FROM jsonb_array_elements(to_jsonb(_xs)) AS _e(v) \
-                       WHERE jsonb_typeof(_e.v) = 'null' \
-                     ) THEN NULL \
-                     ELSE FALSE END \
-                     FROM (SELECT {x_sql} AS _x, {xs_sql} AS _xs OFFSET 0) AS _in)"
-                ))?
-            }
+            ("cypher_in", _) => return Err("IN requires a compatible, native scalar array".into()),
             (n, _) if n.starts_with("cypher_temporal.") => {
                 render_temporal_fn(n, &args, raw_args, lvl, mapping)?
             }
@@ -1525,6 +1526,91 @@ fn render_table_function(
     b.build().map_err(|e| e.to_string())
 }
 
+/// Move a target-only predicate from the trail output to the mapped target table.
+fn rewrite_target_seed_expr(
+    expr: &mut Json,
+    lvl: usize,
+    pos: usize,
+    target_cols: &[&str],
+    reads_target: &mut bool,
+) -> Option<()> {
+    let (kind, body) = expr.as_object_mut()?.iter_mut().next()?;
+    match kind.as_str() {
+        "col" => {
+            if body["lvl"].as_u64()? != lvl as u64 || body["pos"].as_u64()? != pos as u64 {
+                return None;
+            }
+            let col = body["column"].as_str()?.strip_prefix("t.")?;
+            if !target_cols.contains(&col) {
+                return None;
+            }
+            body["column"] = Json::String(col.to_owned());
+            *reads_target = true;
+        }
+        "lit" => {}
+        "cmp" | "and" | "or" | "strPred" => {
+            rewrite_target_seed_expr(body.get_mut("a")?, lvl, pos, target_cols, reads_target)?;
+            rewrite_target_seed_expr(body.get_mut("b")?, lvl, pos, target_cols, reads_target)?;
+        }
+        "not" | "isNull" | "isNotNull" => {
+            rewrite_target_seed_expr(body, lvl, pos, target_cols, reads_target)?;
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+fn target_seed_predicates(
+    conds: &[Json],
+    lvl: usize,
+    pos: usize,
+    target_cols: &[&str],
+    mapping: &Json,
+) -> Result<Vec<String>, String> {
+    let mut predicates = Vec::new();
+    let mut pending: Vec<_> = conds.iter().rev().collect();
+    while let Some(cond) = pending.pop() {
+        if let Some(and) = cond.get("and") {
+            pending.push(&and["b"]);
+            pending.push(&and["a"]);
+            continue;
+        }
+        let mut predicate = cond.clone();
+        let mut reads_target = false;
+        if rewrite_target_seed_expr(&mut predicate, lvl, pos, target_cols, &mut reads_target)
+            .is_some()
+            && reads_target
+        {
+            predicates.push(render_expr(&predicate, lvl, mapping)?.to_string());
+        }
+    }
+    Ok(predicates)
+}
+
+/// A full scan of the recursive node table makes every non-null source key eligible.
+fn is_unbound_magic_source(seed: &Json, target_table: &str, target_key: &[&str]) -> bool {
+    let (Some([from]), Some(items), Some(filters)) = (
+        seed["from"].as_array().map(Vec::as_slice),
+        seed["items"].as_array(),
+        seed["filter"].as_array(),
+    ) else {
+        return false;
+    };
+    from["item"]["table"].as_str() == Some(target_table)
+        && items.len() == target_key.len()
+        && filters.len() == target_key.len()
+        && items
+            .iter()
+            .zip(filters)
+            .zip(target_key)
+            .all(|((item, filter), key)| {
+                let expr = &item["expr"];
+                expr["col"]["pos"].as_u64() == Some(0)
+                    && expr["col"]["column"].as_str() == Some(*key)
+                    && filter.get("isNotNull") == Some(expr)
+            })
+}
+
 fn render_item(
     v: &Json,
     lvl: usize,
@@ -1784,6 +1870,231 @@ fn render_item(
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "empty recTrail relation".to_string());
     }
+    if let Some(mt) = obj.get("magicRecTrail") {
+        let edge_table = mt["edgeTable"].as_str().ok_or("magicRecTrail.edgeTable")?;
+        let target_table = mt["targetTable"]
+            .as_str()
+            .ok_or("magicRecTrail.targetTable")?;
+        let near: Vec<&str> = mt["near"]
+            .as_array()
+            .ok_or("magicRecTrail.near")?
+            .iter()
+            .map(|x| x.as_str().ok_or("magicRecTrail.near elem"))
+            .collect::<Result<_, _>>()?;
+        let far: Vec<&str> = mt["far"]
+            .as_array()
+            .ok_or("magicRecTrail.far")?
+            .iter()
+            .map(|x| x.as_str().ok_or("magicRecTrail.far elem"))
+            .collect::<Result<_, _>>()?;
+        let edge_id: Vec<&str> = mt["edgeId"]
+            .as_array()
+            .ok_or("magicRecTrail.edgeId")?
+            .iter()
+            .map(|x| x.as_str().ok_or("magicRecTrail.edgeId elem"))
+            .collect::<Result<_, _>>()?;
+        let target_key: Vec<&str> = mt["targetKey"]
+            .as_array()
+            .ok_or("magicRecTrail.targetKey")?
+            .iter()
+            .map(|x| x.as_str().ok_or("magicRecTrail.targetKey elem"))
+            .collect::<Result<_, _>>()?;
+        let target_cols: Vec<&str> = mt["targetCols"]
+            .as_array()
+            .ok_or("magicRecTrail.targetCols")?
+            .iter()
+            .map(|x| x.as_str().ok_or("magicRecTrail.targetCols elem"))
+            .collect::<Result<_, _>>()?;
+        let min_depth = mt["minDepth"].as_u64().ok_or("magicRecTrail.minDepth")?;
+        let key_filters: Vec<(usize, Expr)> = match mt.get("keyFilters").and_then(|v| v.as_array())
+        {
+            Some(arr) => arr
+                .iter()
+                .map(|p| {
+                    let idx = p["index"]
+                        .as_u64()
+                        .ok_or("magicRecTrail.keyFilters.index")?
+                        as usize;
+                    let expr = render_expr(&p["expr"], lvl, mapping)?;
+                    Ok((idx, expr))
+                })
+                .collect::<Result<Vec<_>, String>>()?,
+            None => Vec::new(),
+        };
+
+        let qi = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+        let mk_names: Vec<String> = (0..target_key.len()).map(|i| format!("__mk{i}")).collect();
+        let mk_col_list = mk_names
+            .iter()
+            .map(|n| qi(n))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let t_col_list = target_cols
+            .iter()
+            .map(|c| qi(&format!("t.{c}")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let full_col_list = format!("{mk_col_list}, {t_col_list}");
+        let mk_base_proj = mk_names
+            .iter()
+            .map(|n| format!("\"_m\".{} AS {}", qi(n), qi(n)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mk_step_proj = mk_names
+            .iter()
+            .map(|n| format!("\"_r\".{} AS {}", qi(n), qi(n)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let t_proj = target_cols
+            .iter()
+            .map(|c| format!("\"_t\".{} AS {}", qi(c), qi(&format!("t.{c}"))))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let edge_id_expr = format!(
+            "to_jsonb(ARRAY[{}])::TEXT",
+            edge_id
+                .iter()
+                .map(|c| format!("(\"_e\".{})::TEXT", qi(c)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let on_seed_near = mk_names
+            .iter()
+            .zip(near.iter())
+            .map(|(mk, nc)| format!("\"_m\".{} = \"_e\".{}", qi(mk), qi(nc)))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let on_near = target_key
+            .iter()
+            .zip(near.iter())
+            .map(|(tk, nc)| format!("\"_r\".{} = \"_e\".{}", qi(&format!("t.{tk}")), qi(nc)))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let on_far = far
+            .iter()
+            .zip(target_key.iter())
+            .map(|(fc, tk)| format!("\"_e\".{} = \"_t\".{}", qi(fc), qi(tk)))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let mut kf_conds: Vec<String> = Vec::new();
+        for (idx, rhs) in &key_filters {
+            if let Some(nc) = near.get(*idx) {
+                kf_conds.push(format!("\"_e\".{} = ({rhs})", qi(nc)));
+            }
+            if let Some(tc) = target_key.get(*idx) {
+                kf_conds.push(format!("\"_t\".{} = ({rhs})", qi(tc)));
+            }
+        }
+        let base_where_clause = if kf_conds.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", kf_conds.join(" AND "))
+        };
+        let mut step_where = vec![format!("NOT (({edge_id_expr}) = ANY(\"_r\".\"_visited\"))")];
+        step_where.extend(kf_conds);
+        let target_filters = if is_unbound_magic_source(&mt["seed"], target_table, &target_key) {
+            target_seed_predicates(conds, lvl, pos, &target_cols, mapping)?
+        } else {
+            Vec::new()
+        };
+        let rec_sql = if target_filters.is_empty() {
+            let seed_q = render_query(&mt["seed"], lvl, mapping)?;
+            format!(
+                "WITH RECURSIVE \"__rec\" (\"_depth\", \"_visited\", {full_col_list}) AS (\
+             SELECT 1 AS \"_depth\", ARRAY[{edge_id_expr}] AS \"_visited\", {mk_base_proj}, {t_proj} \
+             FROM ({seed_q}) AS \"_m\" \
+             INNER JOIN {} AS \"_e\" ON {on_seed_near} \
+             INNER JOIN {} AS \"_t\" ON {on_far}{base_where_clause} \
+             UNION ALL \
+             SELECT \"_r\".\"_depth\" + 1, \"_r\".\"_visited\" || ({edge_id_expr}), {mk_step_proj}, {t_proj} \
+             FROM \"__rec\" AS \"_r\" \
+             INNER JOIN {} AS \"_e\" ON {on_near} \
+             INNER JOIN {} AS \"_t\" ON {on_far} \
+             WHERE {}\
+             ) SELECT {full_col_list} FROM \"__rec\" WHERE \"_depth\" >= {min_depth}",
+                qi(edge_table),
+                qi(target_table),
+                qi(edge_table),
+                qi(target_table),
+                step_where.join(" AND "),
+            )
+        } else {
+            // Reversing a trail preserves its length and edge uniqueness. Keep the terminal
+            // row through every step and expose the current key as the origin at the end.
+            let seed_alias = qi(&a);
+            let seed_keys = target_key
+                .iter()
+                .map(|c| format!("{seed_alias}.{}", qi(c)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let seed_cols = target_cols
+                .iter()
+                .map(|c| format!("{seed_alias}.{}", qi(c)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let current_keys = target_key
+                .iter()
+                .map(|c| format!("\"_t\".{}", qi(c)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let terminal_cols = target_cols
+                .iter()
+                .map(|c| format!("\"_r\".{}", qi(&format!("t.{c}"))))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let on_current = far
+                .iter()
+                .zip(&mk_names)
+                .map(|(fc, mk)| format!("\"_e\".{} = \"_r\".{}", qi(fc), qi(mk)))
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            let on_previous = near
+                .iter()
+                .zip(&target_key)
+                .map(|(nc, tk)| format!("\"_e\".{} = \"_t\".{}", qi(nc), qi(tk)))
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            let mut anchor_where = target_filters;
+            for (idx, rhs) in &key_filters {
+                if let Some(col) = target_key.get(*idx) {
+                    anchor_where.push(format!("{seed_alias}.{} = ({rhs})", qi(col)));
+                }
+            }
+            format!(
+                "WITH RECURSIVE \"__rec\" (\"_depth\", \"_visited\", {full_col_list}) AS (\
+                 SELECT 0, ARRAY[]::TEXT[], {seed_keys}, {seed_cols} \
+                 FROM {} AS {seed_alias} WHERE {} \
+                 UNION ALL \
+                 SELECT \"_r\".\"_depth\" + 1, \"_r\".\"_visited\" || ({edge_id_expr}), {current_keys}, {terminal_cols} \
+                 FROM \"__rec\" AS \"_r\" \
+                 INNER JOIN {} AS \"_e\" ON {on_current} \
+                 INNER JOIN {} AS \"_t\" ON {on_previous} \
+                 WHERE {}\
+                 ) SELECT {full_col_list} FROM \"__rec\" WHERE \"_depth\" >= {min_depth}",
+                qi(target_table),
+                anchor_where.join(" AND "),
+                qi(edge_table),
+                qi(target_table),
+                step_where.join(" AND "),
+            )
+        };
+        use datafusion::sql::sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
+        let mut stmts = Parser::parse_sql(&PostgreSqlDialect {}, &rec_sql)
+            .map_err(|e| format!("magicRecTrail SQL parse error: {e} in {rec_sql}"))?;
+        let Some(ast::Statement::Query(q)) = stmts.pop() else {
+            return Err("magicRecTrail did not parse as Query".into());
+        };
+        let mut b = DerivedRelationBuilder::default();
+        b.lateral(false)
+            .subquery(q)
+            .alias(Some(table_alias(&a, &[])));
+        let mut rel = RelationBuilder::default();
+        rel.derived(b);
+        return rel
+            .build()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "empty magicRecTrail relation".to_string());
+    }
     Err(format!("unsupported FROM item: {v}"))
 }
 
@@ -1801,23 +2112,40 @@ fn render_froms(
 
     for f in froms {
         let obj = f.as_object().ok_or_else(|| format!("invalid FROM entry: {f}"))?;
-        if let Some(item) = obj.get("item") {
+        let inner = obj.get("innerJoin");
+        let item = obj.get("item").or_else(|| inner.and_then(|join| join.get("item")));
+        if let Some(item) = item {
             let tf = render_item(item, lvl, pos, conds, mapping)?;
             pos += 1;
-            match &mut base {
-                None => {
-                    base = Some(TableWithJoins {
-                        relation: tf,
-                        joins: vec![],
-                    });
+            if let Some(twj) = &mut base {
+                let join_operator = match inner {
+                    Some(join) => {
+                        let mut predicates = join["on"].as_array().ok_or("innerJoin.on")?.iter();
+                        let first = predicates.next().ok_or("empty innerJoin.on")?;
+                        let on = predicates.try_fold(render_expr(first, lvl, mapping)?, |and, expr| {
+                            Ok::<_, String>(Expr::BinaryOp {
+                                left: Box::new(and),
+                                op: BinaryOperator::And,
+                                right: Box::new(render_expr(expr, lvl, mapping)?),
+                            })
+                        })?;
+                        JoinOperator::Inner(JoinConstraint::On(on))
+                    }
+                    None => JoinOperator::CrossJoin(JoinConstraint::None),
+                };
+                twj.joins.push(Join {
+                    relation: tf,
+                    global: false,
+                    join_operator,
+                });
+            } else {
+                if inner.is_some() {
+                    return Err("an INNER JOIN needs a left relation".into());
                 }
-                Some(twj) => {
-                    twj.joins.push(Join {
-                        relation: tf,
-                        global: false,
-                        join_operator: JoinOperator::CrossJoin(JoinConstraint::None),
-                    });
-                }
+                base = Some(TableWithJoins {
+                    relation: tf,
+                    joins: vec![],
+                });
             }
         } else if let Some(lj) = obj.get("leftJoin") {
             let items = lj["items"].as_array().ok_or("leftJoin.items")?;

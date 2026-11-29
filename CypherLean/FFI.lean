@@ -1,4 +1,5 @@
 import CypherLean.Compile
+import CypherLean.Optimize.InnerJoin
 import CypherLean.Cypher.Run
 import CypherLean.Proof.EndToEnd
 open Lean CypherLean
@@ -7,14 +8,14 @@ namespace CypherLean
 
 def compileResponse (req : Request) : Except String Json := do
   let q ← compileOptimized req
-  pure (Json.mkObj [("query", q.json)])
+  pure (Json.mkObj [("query", q.jsonWithJoins ⟨Sql.planJoinPredicates, some req.mapping⟩ [])])
 
 def compileCypherResponse (json : Json) : Except String Json := do
   let q ← Cypher.Wire.query (← Cypher.Wire.field json "query")
   let m : Mapping ← fromJson? (← Cypher.Wire.field json "mapping")
   let _ ← Cypher.check (fun _ => none) q
   let sql ← compileCypher m q
-  pure (Json.mkObj [("query", sql.json)])
+  pure (Json.mkObj [("query", sql.jsonWithJoins ⟨Sql.planJoinPredicates, some m⟩ [])])
 
 end CypherLean
 

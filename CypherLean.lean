@@ -43,6 +43,8 @@ import CypherLean.Elaborate.Clauses
 import CypherLean.Proof.WellFormed
 import CypherLean.Elaborate.Hop
 import CypherLean.Proof.Recursive
+import CypherLean.Proof.ArrayMembership
+import CypherLean.Proof.SplitTrail
 import CypherLean.Optimize.Rewrite
 import CypherLean.Optimize.RecTrailReduce
 import CypherLean.Optimize.Decorrelate
@@ -50,6 +52,8 @@ import CypherLean.Optimize.CountDecorrelate
 import CypherLean.Optimize.PullupDecorrelate
 import CypherLean.Optimize.UnionPullup
 import CypherLean.Optimize.RecPushdown
+import CypherLean.Optimize.MagicSets
+import CypherLean.Optimize.InnerJoin
 import CypherLean.Optimize.Pipeline
 import CypherLean.Proof.EndToEnd
 

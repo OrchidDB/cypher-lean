@@ -42,6 +42,17 @@ def isTemporal : OutputType → Bool
   | .date | .time | .timetz | .timestamp | .timestamptz | .duration => true
   | _ => false
 
+/-- PostgreSQL equality on these native scalar domains implements Cypher equality.
+Text membership uses the C collation in the renderer. -/
+def membershipSqlType : OutputType → Option String
+  | .int64 => some "bigint"
+  | .decimal => some "numeric"
+  | .boolean => some "boolean"
+  | .text => some "text"
+  | .date => some "date"
+  | .timestamp => some "timestamp"
+  | _ => none
+
 def isPredicate (t : OutputType) : Bool := t == .boolean || t == .nullLit || t == .jsonb
 
 private def commonOperand (a b : OutputType) : Option OutputType :=
@@ -59,8 +70,8 @@ private def arithOperand (a b : OutputType) : Option OutputType :=
 end OutputType
 
 abbrev OutputSchema := List (String × OutputType)
-private abbrev TypeLevel := List OutputSchema
-private abbrev TypeStack := List TypeLevel
+abbrev TypeLevel := List OutputSchema
+abbrev TypeStack := List TypeLevel
 
 def mergeOutputs : List OutputType → List OutputType → Option (List OutputType)
   | [], [] => some []
@@ -184,9 +195,7 @@ private def fnReturnType (m : Mapping) (name : String) (ts : List OutputType) : 
     | .jsonb => some .jsonb
     | .nullLit => some .nullLit
     | _ => none
-  | "cypher_in", [_, tb] => match tb with
-    | .array _ | .jsonb | .nullLit => some .boolean
-    | _ => none
+  | "cypher_in", _ => none
   | "cypher_temporal.date", _ | "cypher_temporal.date.truncate", _
   | "cypher_temporal.date.transaction", _ | "cypher_temporal.date.statement", _
   | "cypher_temporal.date.realtime", _ => some .date
@@ -210,6 +219,19 @@ private def fnReturnType (m : Mapping) (name : String) (ts : List OutputType) : 
     let f ← lookupUnique m.functions (fun d => d.name.toLower == name && d.argTypes.length == ts.length)
     guard (validSqlFnName f.sqlName && matchDeclaredArgs ts f.argTypes)
     return OutputType.ofTy f.returnType
+
+private def isUntypedArray : Expr → Bool
+  | .array es => es.all fun
+    | .lit .null => true
+    | _ => false
+  | _ => false
+
+private def membershipTypeOf (tx ts : OutputType) (xs : Expr) : Option String := do
+  let t ← match ts with
+    | .array elem => tx.merge (if isUntypedArray xs then .nullLit else elem)
+    | .nullLit => some tx
+    | _ => none
+  t.resolved.membershipSqlType
 
 mutual
 def Expr.outputType (m : Mapping) (s : TypeStack) : Expr → Option OutputType
@@ -279,7 +301,13 @@ def Expr.outputType (m : Mapping) (s : TypeStack) : Expr → Option OutputType
     let tb ← b.outputType m s
     guard ((ta == .text || ta == .nullLit || ta == .jsonb) && (tb == .text || tb == .nullLit || tb == .jsonb))
     return .boolean
-  | .fn name xs => do fnReturnType m name (← exprTypes m s xs)
+  | .fn name xs => do
+    let ts ← exprTypes m s xs
+    match name, xs, ts with
+    | "cypher_in", [_, array], [tx, ta] => do
+      let _ ← membershipTypeOf tx ta array
+      return .boolean
+    | _, _, _ => fnReturnType m name ts
   | .array xs => do
     match arrayType m s xs .nullLit with
     | some t => return .array t.resolved
@@ -357,12 +385,29 @@ private def itemColumns (m : Mapping) (outer : TypeStack) (level : TypeLevel) : 
       guard (validOutputName ("t." ++ c))
       let col ← lookupUnique ttab.columns (·.name == c)
       return ("t." ++ c, OutputType.ofTy col.type)
+  | .magicRecTrail seed et near far eid tt tk tc _ kf => do
+    guard (validOutputName et && validOutputName tt)
+    let etab ← lookupUnique m.tables (·.name == et)
+    let ttab ← lookupUnique m.tables (·.name == tt)
+    guard (near.all fun c => etab.columns.any (·.name == c))
+    guard (far.all fun c => etab.columns.any (·.name == c))
+    guard (eid.all fun c => etab.columns.any (·.name == c))
+    guard (tk.all fun c => ttab.columns.any (·.name == c))
+    guard (kf.all fun p => p.1 < tk.length && p.1 < near.length)
+    let seedCols ← seed.outputSchema m outer
+    guard (seedCols.map Prod.fst == (List.range tk.length).map (fun i => "__mk" ++ toString i))
+    checkKeyFilters m outer kf
+    let tcols ← tc.mapM fun c => do
+      guard (validOutputName ("t." ++ c))
+      let col ← lookupUnique ttab.columns (·.name == c)
+      return ("t." ++ c, OutputType.ofTy col.type)
+    return (seedCols.map fun (n, t) => (n, t.resolved)) ++ tcols
 
 private def extendItems (m : Mapping) (outer : TypeStack) (level : TypeLevel) : List Item → Option TypeLevel
   | [] => some level
   | i :: rest => do extendItems m outer (level ++ [← itemColumns m outer level i]) rest
 
-private def fromColumns (m : Mapping) (outer : TypeStack) (level : TypeLevel) : List From → Option TypeLevel
+def fromColumns (m : Mapping) (outer : TypeStack) (level : TypeLevel) : List From → Option TypeLevel
   | [] => some level
   | .item i :: rest => do fromColumns m outer (level ++ [← itemColumns m outer level i]) rest
   | .leftJoin items on :: rest => do
@@ -458,6 +503,10 @@ def checkTableFnFroms (m : Mapping) (lvl : Nat) (conds : List Expr) : Nat → Li
       checkTableFnItem m lvl p (on :: conds) i
       p := p + 1
     checkTableFnFroms m lvl conds p rest
+
+/-- Element type used by the typed membership encoder. -/
+def membershipType (m : Mapping) (s : TypeStack) (x xs : Expr) : Option String := do
+  membershipTypeOf (← x.outputType m s) (← xs.outputType m s) xs
 
 /-- Check each SELECT and set operation in the outer result tree. -/
 def checkOutput (m : Mapping) : Select → Except String Unit

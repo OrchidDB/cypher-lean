@@ -44,7 +44,7 @@ The lowering proofs (`lower_sim` in `CypherLean/Proof/Main.lean`) cover:
 - static PostgreSQL output contracts (valid identifier names, 63-byte UTF-8 limit, column type inference, `UNION` type compatibility)
 - rewrite and completeness witnesses (`ColumnScan`, `HopWitness`, `OptionalWitness`, `FilterSwap`)
 
-Unbounded variable-length trails (`*`, `*min..`) lower to `Sql.Item.recTrail` (`LATERAL (WITH RECURSIVE ...)` with injective edge-ID trail uniqueness), proved in `CypherLean/Proof/VarHop.lean` (`row_var_unbounded`) and `CypherLean/Proof/Recursive.lean` (`evalRecQuery_fixpoint`, `walksFrom_nil_of_gt_edges`, `expandUnbounded_complete`).
+Unbounded variable-length trails (`*`, `*min..`) that can chain lower to `Sql.Item.recTrail` (`LATERAL (WITH RECURSIVE ...)` with injective edge-ID trail uniqueness), proved in `CypherLean/Proof/VarHop.lean` (`row_var_unbounded`) and `CypherLean/Proof/Recursive.lean` (`evalRecQuery_fixpoint`, `walksFrom_nil_of_gt_edges`, `expandUnbounded_complete`).
 
 ### 2. Certified SQL optimization, decorrelation & fixed-point reductions (`CypherLean/Optimize/`)
 
@@ -64,33 +64,48 @@ theorem ResultContract_optimizeFor {m : Mapping} {q : Query} (h : ResultContract
 `CypherLean/Optimize/RecTrailReduce.lean` proves exact conditions under which an unbounded fixed-point trail (`WITH RECURSIVE`) reduces identically to a **non-recursive** normal SQL query:
 
 1. **Trail Finiteness & Cardinality Bound (`recTrailStep_gt_avail`, `evalRecTrail_eq_bounded`)**: Because trails forbid reusing any edge ID (`!usedIds.contains eid`), any trail has length `≤ availEdges ≤ edges.length`. For any known bound `B ≥ edges.length`, `evalRecTrail` is provably identical to the finite non-recursive union of depths `minDepth..B`.
-2. **Disjoint-Endpoint / Non-Chainable Elimination (`recTrailStep_nonchainable_ge2`, `evalRecTrail_nonchainable_one`, `evalRecTrail_nonchainable_ge2`)**: Whenever no target row's key can match any edge's source key (e.g., bipartite or disjoint-label relationships), no trail of length `≥ 2` exists — so `minDepth = 1` reduces identically to a **single non-recursive 1-hop join**, and `minDepth ≥ 2` reduces identically to the **empty relation `[]`**.
+2. **Disjoint-Endpoint / Non-Chainable Elimination (`recTrailStep_nonchainable_ge2`, `evalRecTrail_nonchainable_one`, `evalRecTrail_nonchainable_ge2`)**: Whenever no target row's key can match any edge's source key, no trail of length `≥ 2` exists — so `minDepth = 1` reduces identically to a **single non-recursive 1-hop join**, and `minDepth ≥ 2` reduces identically to the **empty relation `[]`**.
 3. **Bounded-Depth Acyclic DAG Reduction (`recTrailStep_dag_rank_nil`)**: Whenever a rank function strictly increases across every edge and is bounded above by `B`, no trail exceeds length `B - rank curKey`, reducing `WITH RECURSIVE` identically to a non-recursive union up to depth `B`.
 
-#### Example: Disjoint-Endpoint Fixed-Point Elimination (`Person -[:WORKS_AT*1..]-> Company`)
+#### Inner join predicate placement
 
-Consider an unbounded trail over a bipartite relationship where `WORKS_AT` edges go from `people(id)` to `companies(id)` (disjoint endpoint domains, so no `Company` key ever matches a `WORKS_AT` source key):
+At SQL serialization, the compiler turns a cross join into `INNER JOIN ... ON` when a WHERE conjunct reads the new relation and an earlier relation and all referenced columns are in scope. Predicates that only filter one relation stay in WHERE. Existing `LEFT JOIN` conditions retain their null-extension semantics. The Lean theorem `planJoinPredicates_sound` proves equality of the filtered FROM rows, including their multiplicities and modeled order.
 
-```cypher
-MATCH (p:Person {id: 1})-[:WORKS_AT*1..]->(c:Company)
-RETURN c.id AS cid, c.name AS name
-```
+#### Schema-driven disjoint endpoint elimination
 
-In general, `*1..` lowers to a `LATERAL (WITH RECURSIVE ...)` fixed-point CTE. Because `evalRecTrail_nonchainable_one` proves that all depths `k ≥ 2` evaluate to `[]`, the recursive query is **provably identical** to a single plain 1-hop join:
+For a single mapped relationship whose source and target labels differ, the target node cannot start the next hop through that relationship. Graph node identities include their label, so the rewrite also applies when endpoint tables share key values or use different key arities. The compiler applies the same rule to incoming traversals.
 
-```sql
-SELECT "c"."id" AS "cid", "c"."name" AS "name"
-FROM "people" AS "p"
-INNER JOIN "works_at" AS "e" ON "p"."id" = "e"."person_id"
-INNER JOIN "companies" AS "c" ON "e"."company_id" = "c"."id"
-WHERE "p"."id" = 1
-```
+For `(p:Person)-[:WORKS_AT*1..]->(c:Company)`, lowering emits a regular one-hop join. This also covers bounded ranges like `*1..4`. A range with no permitted one-hop result, such as `*2..` or `*2..4`, emits an empty relation with the target table's column types. When the target label excludes the source, depth zero contributes no rows either. The lowering proofs are `walksFrom_disjoint_ge2`, `row_var_disjoint_one`, and `row_var_disjoint_empty` in `CypherLean/Proof/VarHop.lean`.
 
-Similarly, for `MATCH (p:Person)-[:WORKS_AT*2..]->(c:Company)`, `evalRecTrail_nonchainable_ge2` proves the result is identically empty (`[]`), and for an org-chart hierarchy with maximum depth `B = 3` (`rank(manager) < rank(report) ≤ 3`), `recTrailStep_dag_rank_nil` proves `[:MANAGES*1..]` reduces identically to a 3-branch non-recursive `UNION ALL` (depths 1, 2, 3) with zero recursion.
+#### Functional cross-label prefix followed by recursion
+
+For an unbounded pattern over two table mappings, the compiler can split a
+cross-label first hop from a recursive tail on the destination label. The first
+mapping uses the source table and its primary key, so each source contributes at
+most one first hop. That condition preserves depth order when evaluating the
+tail. The SQL joins the first mapping once and recurses over the second table.
+The rule accepts lower bounds zero and one when the target label excludes the
+zero-hop source. `Proof/SplitTrail.lean` checks the decomposition against the graph
+evaluator, including relationship history and the finite trail bound.
+
+#### Native scalar list membership
+
+SQL `IN` uses PostgreSQL `= ANY` on compatible native arrays of integers, decimals,
+booleans, text, dates, or timestamps. Text membership uses the C collation.
+The type checker assigns an element type to empty and NULL-only literal arrays
+from the valid operand types. Mixed or dynamic JSONB membership fails the
+SQL type check. `Proof/ArrayMembership.lean` proves the three-valued
+membership rule for scalar domains with matching equality.
+
+#### Set-at-a-time magic seeding
+
+For eligible positive-depth recursive trails, `magicSets` collects distinct, non-null source keys in a seed query and runs one recursive CTE for those keys. The final join on the full origin key preserves the multiplicity of outer rows. The seed includes eligible source-side filters, and `magicSets_sound` proves the SQL IR rewrite preserves evaluator results.
+
+When the source is an unfiltered scan of the recursive node table and a target-only predicate can seed the traversal, PostgreSQL lowering starts from the filtered target rows. The recursive step follows the relationship backwards, carrying the target row and visited edge IDs. The outer query joins the discovered origins and applies the original filters. The renderer's choice of traversal direction is covered by SQL execution checks outside the Lean IR proof.
 
 #### Formally Verified LATERAL Join Decorrelation (`CypherLean/Optimize/Decorrelate.lean`, `CypherLean/Optimize/CountDecorrelate.lean`, `CypherLean/Optimize/PullupDecorrelate.lean`, `CypherLean/Optimize/UnionPullup.lean`)
 
-Decorrelation is a common source of optimizer bugs under SQL bag semantics. The classic examples are the COUNT bug (a missing group reads `NULL` or loses the row instead of `0`), NULL padding on `LEFT JOIN`, per-row top-K on `LIMIT`, and broken multiplicities or row order. The compiler runs four decorrelation passes (`countDecorrelate`, `pullupDecorrelate`, `unionPullup`, and `decorrelateSql`), each proved exact (same rows, multiplicities, NULLs and order on every database). The pipeline keeps a decorrelated query only when it passes the proved output checker (`checkOutput`), so the static `ResultContract` is re-established by `checkOutput_sound`, not assumed.
+Decorrelation is a common source of optimizer bugs under SQL bag semantics. The classic examples are the COUNT bug (a missing group reads `NULL` or loses the row instead of `0`), NULL padding on `LEFT JOIN`, per-row top-K on `LIMIT`, and broken multiplicities or row order. The compiler runs four nonrecursive decorrelation passes (`countDecorrelate`, `pullupDecorrelate`, `unionPullup`, and `decorrelateSql`), each proved exact (same rows, multiplicities, NULLs and order on every database). The pipeline keeps a decorrelated query only when it passes the proved output checker (`checkOutput`), so the static `ResultContract` is re-established by `checkOutput_sound`, not assumed.
 
 **Rule 1: uncorrelated `LATERAL` → plain derived table (`decorrelateSql_sound`).** A `LATERAL` subquery at depth `k` that never reads level `k` (`q.noLevel k`) becomes `.derived (q.shiftDown k)`. The pass works bottom-up through nested `LATERAL`s, `LEFT JOIN`s, subqueries, `GROUP BY`, `DISTINCT`, `ORDER BY`, `LIMIT` and `UNION ALL`:
 
@@ -127,7 +142,7 @@ CROSS JOIN LATERAL (
 ) AS "t0_1"
 ```
 
-After (what `cypher-lean --emit sql` prints):
+After decorrelation, before inner join predicate placement:
 ```sql
 SELECT "t0_0"."display_name" AS "n",
        CASE WHEN ("t0_1"."__cypher_count_subquery_0" IS NULL) THEN 0

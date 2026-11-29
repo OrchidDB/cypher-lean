@@ -98,6 +98,15 @@ theorem evalFroms_prefix (db : Tables α) (S : Stack α) :
     refine ⟨e1 ++ ext, by simp, ?_⟩
     simp [width, From.width, hl, h1]; try omega
 
+/-- FROM evaluation preserves prefix width and appends one slot per item. -/
+theorem evalFroms_width_eq (db : Tables α) (S : Stack α) (fs : List From) (pos : Nat)
+    (acc : List (Level α)) (hacc : ∀ lv ∈ acc, lv.length = pos)
+    (lv : Level α) (h : lv ∈ evalFroms db S fs acc) : lv.length = pos + width fs := by
+  rw [evalFroms_flatMap] at h
+  obtain ⟨pre, hpre, hresult⟩ := List.mem_flatMap.mp h
+  obtain ⟨ext, rfl, hlen⟩ := evalFroms_prefix db S fs pre lv hresult
+  rw [List.length_append, hacc pre hpre, hlen]
+
 theorem Ext.last (S : Stack α) (lv ext : Level α) : Ext S.length ext (S ++ [lv]) (S ++ [lv ++ ext]) := by
   refine ⟨by simp, fun i => ?_⟩
   by_cases hi : i < S.length

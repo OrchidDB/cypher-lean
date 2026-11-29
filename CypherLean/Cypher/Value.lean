@@ -298,6 +298,12 @@ def orderEntries : List (String × Value) → List (String × Value) → Orderin
   | (_, x) :: xs, (_, y) :: ys => (order x y).then (orderEntries xs ys)
 end
 
+/-- Cypher membership gives a match precedence over an unknown comparison. -/
+def listMembership (x : Value) (xs : List Value) : Truth :=
+  let comparisons := xs.map (eq3 x)
+  if comparisons.contains (some true) then some true
+  else if comparisons.contains none then none else some false
+
 /-! ## Equivalence (DISTINCT, grouping) -/
 
 mutual

@@ -38,13 +38,13 @@ theorem sim_of_rows {m : Mapping} {db : Tables α} {lvl base : Nat} {octx : Ctx}
   obtain ⟨h1, h2⟩ := Forall2.split this
   exact ⟨_, by rw [heval, hrows]; rfl, by rw [hfr]; exact h1, h2⟩
 
-theorem lowerExpand_inv {m : Mapping} {lvl base : Nat} {F F' : Frag} {s : ExpandSpec}
-    (h : lowerExpand m lvl base F s = .ok F') :
+theorem lowerExpandOne_inv {m : Mapping} {lvl base : Nat} {F F' : Frag} {s : ExpandSpec}
+    (h : lowerExpandOne m lvl base F s = .ok F') :
     expandSupported s = true ∧ F.scoped lvl (base + width F.froms) = true ∧ (m.nodes.map (·.label)).Nodup ∧
       ∃ sl sp snm spre, ctxLookup F.ctx s.source = .ok (.node sl sp snm spre) ∧
         (if singleHop s then lowerSingleHop m lvl base F s sl sp snm spre
          else lowerVarHop m lvl base F s sl sp snm spre) = .ok F' := by
-  simp only [lowerExpand, bind_ok, ensure_ok] at h
+  simp only [lowerExpandOne, bind_ok, ensure_ok] at h
   obtain ⟨_, h1, _, h2, _, h3, a, hsl, h⟩ := h
   refine ⟨h1, h2, by simpa using h3, ?_⟩
   split at h

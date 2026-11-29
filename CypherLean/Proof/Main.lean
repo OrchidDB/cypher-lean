@@ -1,3 +1,4 @@
+import CypherLean.Proof.SplitTrail
 import CypherLean.Proof.ScalarApply
 import CypherLean.Proof.ArrayQuant
 

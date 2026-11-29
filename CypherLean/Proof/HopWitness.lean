@@ -251,7 +251,7 @@ theorem hop_lowerQuery {m : Mapping} {snm tnm : NodeMapping} {em : EdgeMapping} 
   · simp only [nearFarKeys] at hk₁ hk₂
     simp only [nearFarLabels] at hr ht
     simp [Sql.From.width, lowerQuery, lowerReturn, hopPlan, peelSlice, peelSort, peelDistinct, ensure, lower,
-      findUnique, hs, lowerExpand, expandSupported, hopSpec, singleHop, Frag.scoped, width,
+      findUnique, hs, lowerExpand, lowerExpandOne, expandSupported, hopSpec, singleHop, Frag.scoped, width,
       Sql.exprsScoped, Slot.scoped, hlab, ctxLookup, lowerSingleHop, relMapping, hr, historyEdges,
       farNode, ht, checkKeys, hk₁, hk₂, hep, bindHop, distinctFrom, projSlot, lowerExpr, propCol, hp,
       returnItem, Sql.Expr.noAgg, hopQuery, nearFarKeys, nearFarLabels, bind, Except.bind, pure,

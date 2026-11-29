@@ -61,7 +61,7 @@ theorem Wide.snoc {k w : Nat} {T : Stack α} (h : Wide k w T) (hl : k < T.length
   rw [List.getElem?_append_left hl] at hx
   exact h x hx
 
-theorem Wide.dropLast {k w : Nat} {T : Stack α} (h : Wide k w T) (hl : k + 1 < T.length) :
+theorem Wide.dropLast {k w : Nat} {T : Stack α} (h : Wide k w T) (_hl : k + 1 < T.length) :
     Wide k w T.dropLast := by
   intro x hx
   rw [List.getElem?_dropLast] at hx
@@ -319,6 +319,13 @@ theorem evalItem_ext (db : Tables α) (k w : Nat) (ext : Level α) :
     have hkf := evalKeyFilters_ext db k w ext kf (S ++ [lv]) (S' ++ [lv]) [] []
       (h.snoc hk lv) (hw.snoc hk lv) (by simp [GrpExt]) (by simp [GrpWide]) (by simp; omega) (by simpa using hs.2)
     simp only [evalItem, hsk, hsc, hp, hkf]
+  | .magicRecTrail seed _ _ _ _ _ _ _ _ kf, S, S', lv, h, hw, hk, hs => by
+    simp only [Item.scoped, Bool.or_eq_true, beq_iff_eq, Bool.and_eq_true] at hs
+    rcases hs with hs | ⟨hs1, hs2⟩
+    · omega
+    · have hseed := evalSelect_ext db k w ext seed S S' h hw hs1
+      have hkf := evalKeyFilters_ext db k w ext kf S S' [] [] h hw (by simp [GrpExt]) (by simp [GrpWide]) hk hs2
+      simp only [evalItem, hseed, hkf]
 
 theorem crossItems_ext (db : Tables α) (k w : Nat) (ext : Level α) :
     ∀ (is : List Item) (S S' : Stack α) (acc : List (Level α)), Ext k ext S S' → Wide k w S → k < S.length →
