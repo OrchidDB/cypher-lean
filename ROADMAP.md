@@ -52,6 +52,12 @@ Each candidate pairs a cheaper relational plan with the condition that makes it 
 | Prune columns through a subquery | If an outer query reads only an employee name, carry just that value and the columns still needed by inner operators. | Track dependencies through join keys, filters, grouping, and sorting. In particular, dropping an ID before `DISTINCT` can merge two employees with the same name even when the outer query never displays the ID. |
 | Push a row limit into ordered union branches | For two branches combined with `UNION ALL`, take the first `k` rows of each under the final ordering, then merge and take the first `k` overall. | Under a common total ordering with a unique tie-breaker, every discarded row already has at least `k` predecessors in its own branch. For `SKIP s LIMIT k`, retain `s + k` rows per branch and apply the offset only after the merge. |
 
+## Possible graph optimizations
+
+- **Start with reachability for recursive `EXISTS`.** For two bound nodes, consider `EXISTS { MATCH (a)-[:R*1..]->(b) }` with no path-dependent predicates. Prove that a recursive SQL query seeded with the one-hop neighbors of `a`, deduplicating reached node keys with `UNION`, gives the same Boolean answer as enumerating edge-distinct trails. For distinct endpoints, a shortest witness never repeats a node. When `a = b`, a positive-length witness requires a cycle back to the origin, which is why the seed starts one hop out. This would let SQL explore a shared destination once even when many routes reach it.
+- **Omit visited-edge history on directed acyclic traversals.** If a rank strictly increases on every traversed edge, a directed walk cannot revisit a node or reuse an edge. Prove that removing the visited-edge array and membership check from the recursive SQL preserves every emitted trail. Keep `UNION ALL` so parallel edges and distinct routes to the same node retain their multiplicities.
+- **Infer graph cardinality bounds from relational keys.** Prove that a uniqueness constraint on a relationship table’s full source key, together with a unique target lookup, gives each source at most one outgoing match for that relationship type. Such a theorem would let the compiler apply the optional-branch elimination above directly from schema evidence. A unique source–target pair alone still permits one source to reach several targets.
+
 ## Phases (each ends sorry-free and building)
 1. **Spec**: `Cypher/Syntax` (faithful AST, JSON), `Cypher/Value` (null, bool,
    Int64 with overflow errors, float, string, list, map, node, relationship,
