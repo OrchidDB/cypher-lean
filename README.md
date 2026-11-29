@@ -1,16 +1,32 @@
 # cypher-lean
 
-A graph pattern and a relational query can ask the same question about the same data. **cypher-lean aims to prove that equivalence for read-only Cypher queries.** A mapping tells us how to read tables as a property graph: which rows are nodes, which columns are properties, and which keys connect the endpoints of a relationship. We can then follow a pattern on that graph or evaluate the compiled query on the original tables. The proof compares the two results for every database satisfying the mapping’s key constraints.
+**When a Graph IR plan compiles successfully, Lean proves that the plan and its optimized SQL IR return the same rows on every database satisfying the mapping’s key and referential-integrity assumptions.** The comparison includes duplicate counts, nulls, and row order in the model. The compiler also checks the SQL output contract and preserves the plan’s declared column names. These are the conclusions of `compileOptimized_verified`. [Compiler theorem](CypherLean/Proof/EndToEnd.lean)
 
-## What successful compilation guarantees
+A mapping describes how to read relational tables as a property graph. For example, an edge can refer to a person by a composite key. The theorem assumes the database satisfies `ValidDb` and `RefIntegrity` for that mapping. The latter matters when the optimizer removes an endpoint join and reads the person’s key directly from the edge. [Database assumptions](CypherLean/Proof/WellFormed.lean) · [Join elimination](CypherLean/Optimize/JoinElim.lean)
 
-**If a Graph IR plan compiles, its optimized SQL IR produces the same rows as the graph plan on every valid database.** Lean proves that the output column names agree and that the two evaluators agree row for row, including duplicate counts, null values, and order in the model. The theorem applies to every successful compilation, so a new schema or query needs no separate lowering proof. [Compiler correctness theorem](CypherLean/Proof/EndToEnd.lean)
+## How far the proof reaches
 
-The proof works in three stages:
+For supported forms of standalone `RETURN`, node matches, and directed single-hop matches, concrete theorems connect the Cypher evaluator to the optimized SQL IR evaluator. The general `end_to_end` theorem takes elaboration correctness (`helabCorrect`) as a hypothesis. An open goal is to prove that hypothesis for every query in a specified read-only fragment. A separate completeness goal is to characterize which queries always compile. [End-to-end theorems](CypherLean/Proof/EndToEnd.lean) · [Roadmap](ROADMAP.md)
 
-1. **Give Cypher an executable meaning.** Evaluate the Cypher syntax tree on the mapped graph and show that elaboration preserves its results in Graph IR. The end-to-end theorems compose this step for supported forms of `RETURN`, node matches, and directed single-hop matches when Cypher evaluation succeeds.
-2. **Prove each graph operation by its effect on rows.** A node scan enumerates mapped rows. A hop joins on endpoint keys. An optional match preserves an input row even when the hop finds nothing. The lowering proof combines these local arguments over the structure of the plan. [Lowering proof](CypherLean/Proof/Main.lean)
-3. **Prove each optimization preserves evaluation.** For example, replacing a per-person count with a grouped join must still return zero for a person with no matches. Composing the rewrite proofs with lowering gives the guarantee for the optimized query. The CLI renders the SQL IR as PostgreSQL text, which the project also checks by executing queries against PostgreSQL. [Optimization pipeline](CypherLean/Optimize/Pipeline.lean)
+The production path also includes OrchidDB’s Rust frontend, the native bridge, the SQL text renderer, and PostgreSQL itself. The project tests emitted SQL against PostgreSQL and compares the returned rows with expected results. The recorded results include execution errors and mismatches as well as passes. [PostgreSQL execution results](#2-full-opencypher-9-tck-corpus-through-postgresql)
+
+## Verify the proofs
+
+From the repository root, build the proof library with the pinned Lean toolchain, then ask Lean which axioms the main theorems depend on.
+
+```bash
+make proofs
+lake env lean --stdin <<'LEAN'
+import CypherLean
+#print axioms CypherLean.compile_verified
+#print axioms CypherLean.Sql.optimizeFor_correct
+#print axioms CypherLean.compileOptimized_verified
+#print axioms CypherLean.end_to_end
+#print axioms CypherLean.end_to_end_match_hop_where_return
+LEAN
+```
+
+Each of these five theorems reports `[propext, Classical.choice, Quot.sound]`. Lean includes dependencies from the lemmas used in each proof. An admitted step anywhere in that chain would add `sorryAx` to the report. [Pinned toolchain](lean-toolchain)
 
 ## Two translations using the same mapping
 
@@ -91,7 +107,7 @@ Every query the compiler emits goes through `optimizeFor m` (`CypherLean/Optimiz
 
 ```lean
 theorem optimizeFor_correct {α : Type} [Scalar α] [DecidableEq α]
-    (m : Mapping) (db : Tables α) (q : Query) :
+    (m : Mapping) (db : Tables α) (hv : ValidDb m db) (href : RefIntegrity m db) (q : Query) :
     evalQuery db (optimizeFor m q) = evalQuery db q
 
 theorem ResultContract_optimizeFor {m : Mapping} {q : Query} (h : ResultContract m q) :
@@ -296,7 +312,7 @@ WHERE ("t0_1"."t.id" = 7)
 
 ```lean
 theorem end_to_end
-    (m : Mapping) (db : Tables CypherScalar) (hv : ValidDb m db)
+    (m : Mapping) (db : Tables CypherScalar) (hv : ValidDb m db) (href : RefIntegrity m db)
     (params : List (String × Cypher.Value)) (procs : Cypher.Procs)
     (q : Cypher.Query) {plan : GraphIR.Plan} {sql' : Sql.Query}
     (helab : Elaborate.elaborate q = .ok plan)
@@ -311,7 +327,7 @@ theorem end_to_end
     Forall2 (OutRowRel (graphOf m db)) rows ((evalQuery db sql').map outS)
 ```
 
-Concrete instantiations (`end_to_end_match_where_return`, `end_to_end_match_hop_where_return`, `end_to_end_return`) discharge `helabCorrect` directly with zero unproved assumptions. Full clause-by-clause coverage of `elaboration_correct` and `elaboration_complete` is ongoing (see [ROADMAP.md](ROADMAP.md)).
+Concrete instantiations (`end_to_end_match_where_return`, `end_to_end_match_hop_where_return`, `end_to_end_return`) prove `helabCorrect` under the hypotheses stated for each query form. Full clause-by-clause coverage of `elaboration_correct` and `elaboration_complete` is ongoing (see [ROADMAP.md](ROADMAP.md)).
 
 ### 4. Validated mapping ⇒ well-formed property graph (`CypherLean/Proof/WellFormed.lean`)
 
