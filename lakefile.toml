@@ -1,6 +1,7 @@
 name = "cypher-lean"
 version = "0.1.0"
-defaultTargets = ["cypher-lower"]
+buildType = "release"
+defaultTargets = ["cypher-lean", "cypher-lower"]
 
 [[lean_lib]]
 name = "CypherLean"
@@ -8,3 +9,11 @@ name = "CypherLean"
 [[lean_exe]]
 name = "cypher-lower"
 root = "Main"
+
+[[lean_exe]]
+name = "cypher-lean"
+root = "Main"
+
+[[lean_exe]]
+name = "cypher-tests"
+root = "Tests"

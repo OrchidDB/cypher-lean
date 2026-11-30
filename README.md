@@ -8,7 +8,7 @@ A mapping describes how to read relational tables as a property graph. For examp
 
 For supported forms of standalone `RETURN`, node matches, and directed single-hop matches, concrete theorems connect the Cypher evaluator to the optimized SQL IR evaluator. The general `end_to_end` theorem takes elaboration correctness (`helabCorrect`) as a hypothesis. An open goal is to prove that hypothesis for every query in a specified read-only fragment. A separate completeness goal is to characterize which queries always compile. [End-to-end theorems](CypherLean/Proof/EndToEnd.lean) · [Roadmap](ROADMAP.md)
 
-The production path also includes OrchidDB’s Rust frontend, the native bridge, the SQL text renderer, and PostgreSQL itself. The project tests emitted SQL against PostgreSQL and compares the returned rows with expected results. The recorded results include execution errors and mismatches as well as passes. [PostgreSQL execution results](#2-full-opencypher-9-tck-corpus-through-postgresql)
+The CLI uses Lean for parsing, elaboration, lowering, optimization, and SQL rendering. The PostgreSQL execution results are recorded separately from the model theorems. [PostgreSQL execution results](#2-full-opencypher-9-tck-corpus-through-postgresql)
 
 ## Verify the proofs
 
@@ -32,7 +32,7 @@ Each of these five theorems reports `[propext, Classical.choice, Quot.sound]`. L
 
 ### A node scan with a filter
 
-In the [example mapping](examples/mapping.json), a `Person` is a row of `people`, and its `name` property comes from `display_name`. To prove this translation, pair each node with its source row. Both evaluators read the same tenant value, retain the row when the predicate is true, and project the same name. Two matching people with the same name contribute two rows.
+In the [example mapping](examples/mapping.sexp), a `Person` is a row of `people`, and its `name` property comes from `display_name`. To prove this translation, pair each node with its source row. Both evaluators read the same tenant value, retain the row when the predicate is true, and project the same name. Two matching people with the same name contribute two rows.
 
 ```cypher
 MATCH (p:Person)
@@ -66,10 +66,10 @@ LEFT OUTER JOIN ("links" AS "t0_1" CROSS JOIN "employees" AS "t0_2")
 
 Fix one person and consider two cases. If the hop succeeds, each matching link and employee contributes one row on both sides. Comparing both tenant and ID at each endpoint keeps people in different tenants distinct even when their IDs coincide. If the hop finds no employee, Cypher keeps the person and binds `e` to null. The left join pads the right side with nulls exactly once, yielding the same row.
 
-To reproduce the second translation with the Rust CLI:
+Run the example with the Lean CLI.
 
 ```bash
-./target/debug/cypher-lean examples/mapping.json --emit sql < examples/optional.cypher
+./.lake/build/bin/cypher-lean examples/mapping.sexp --emit sql < examples/optional.cypher
 ```
 
 The CLI links the Lean compiler as a static library (`libCypherLean`), also used by [OrchidDB](https://github.com/OrchidDB). The proof suite uses Lean 4.19.0 with zero external Lean dependencies, no `sorry`, and no custom `axiom`.
@@ -414,7 +414,7 @@ Tested against local PostgreSQL over a multi-tenant composite-key relational sch
 
 ### 2. Full openCypher 9 TCK Corpus Through PostgreSQL
 
-Running the 3,897-scenario openCypher 9 TCK corpus through `cypher-lean --emit sql` (strictly typed relational `CREATE TEMP TABLE` mappings per label/relationship — no schemaless graph layout) against local PostgreSQL:
+These historical measurements used the previous CLI. Running the 3,897-scenario openCypher 9 TCK corpus through `cypher-lean --emit sql` (strictly typed relational `CREATE TEMP TABLE` mappings per label/relationship — no schemaless graph layout) against local PostgreSQL:
 
 | Category | Count | Notes |
 |---|---:|---|
@@ -544,27 +544,46 @@ ORDER BY 1 ASC NULLS LAST, 2 ASC NULLS LAST, 3 ASC NULLS LAST
 
 ## Building
 
-Verify all Lean proofs standalone (requires Lean `v4.19.0` via `elan`):
+Use the pinned Lean `v4.19.0` toolchain via `elan`. Lake builds optimized
+executables at `.lake/build/bin/cypher-lean` and `.lake/build/bin/cypher-lower`.
 
 ```bash
+make release
 make proofs
-```
-
-Build `libCypherLean` and run the Rust CLI + integration tests (requires the sibling `../orchiddb` checkout):
-
-```bash
 make test
 ```
 
-Run the TCK harness (requires Python 3 with `lark` and `json5`):
+The CLI takes an S-expression mapping file and reads Cypher from standard input.
+Use `--emit ast|graph|explain|ir|sql` to select the output. AST, Graph IR, and
+SQL IR are S-expressions. `--emit sql` still emits PostgreSQL text.
 
 ```bash
-python3 tools/tck_spec.py
+./.lake/build/bin/cypher-lean examples/mapping.sexp --emit sql < examples/optional.cypher
+printf 'RETURN $n AS n\n' | ./.lake/build/bin/cypher-lean examples/mapping.sexp --params '(map (n 7))' --emit sql
+```
+
+Maps use `(map (key value) ...)` and lists use `(list value ...)`.
+Strings use double quotes and backslash escapes. Numbers, `true`, `false`,
+and `null` are bare atoms. Quote map keys containing spaces or punctuation.
+For example, `(map (name "Ada") (scores (list 12 19)))` is a map with a string
+and a list. Convert existing JSON with `python3 tools/sexp.py < old.json > mapping.sexp`.
+
+The no-argument `cypher-lower` executable accepts a map containing `plan`
+and `mapping` and emits `(map (query ...))`. The spec server reads one
+S-expression per line and replies in the same format.
+
+To run the openCypher specification against a TCK catalog, use Python 3
+with `lark` and `json5`.
+
+```bash
+python3 tools/tck_spec.py --catalog /path/to/catalog.json
 ```
 
 ## Trust boundary
 
-Not proved in Lean:
-- OrchidDB's ANTLR parser and parse-tree-to-AST frontend (`src/cypherast.rs`, `src/graphir.rs`)
-- C FFI marshaling (`native/bridge.c`) and SQL text rendering
-- PostgreSQL's runtime agreement with the `Scalar` typeclass operations and `ValidDb` key constraints
+The SQL IR lowering and optimization theorems start from Graph IR. The
+Cypher elaboration theorems apply to the core fragment described above.
+The Lean text parser, runtime elaboration extensions, and SQL text
+renderer are checked by tests. Agreement with PostgreSQL also depends on
+its implementation of the modeled SQL operations and on the database
+satisfying the mapping constraints.

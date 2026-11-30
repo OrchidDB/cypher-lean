@@ -5,7 +5,10 @@ import CypherLean.GraphSemantics
 import CypherLean.Sql
 import CypherLean.Lower
 import CypherLean.Compile
-import CypherLean.FFI
+import CypherLean.Frontend
+import CypherLean.SExpr
+import CypherLean.Render
+import CypherLean.Cypher.Parser
 import CypherLean.Proof.Scope
 import CypherLean.Proof.Frag
 import CypherLean.Proof.Agrees
@@ -67,12 +70,12 @@ import CypherLean.Proof.Completeness
 /-!
 # What is proved
 
-OrchidDB parses Cypher and produces Graph IR in Rust. Lean decodes the plan
-and lowers it to SQL IR. For every accepted plan and database satisfying the
-mapping's key discipline, `compile_verified` proves that the two evaluators
-agree on the result rows, their multiplicities and their modeled order. The
-query also has the declared output names and a static result contract.
+The Lean CLI parses Cypher, elaborates it to Graph IR, lowers and optimizes
+the plan, and generates PostgreSQL text. For accepted Graph IR plans and
+databases satisfying the mapping's key discipline, `compile_verified`
+proves that the modeled evaluators agree on result names and rows, including
+their multiplicities and modeled order.
 
-The Graph IR mirror, frontend semantics and native bridge are outside the
-lowering proof.
+The lowering proof starts at Graph IR. The Cypher elaboration theorems cover
+the core fragment described in `CypherLean.Proof.EndToEnd`.
 -/

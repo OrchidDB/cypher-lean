@@ -1,4 +1,4 @@
-import CypherLean.Cypher.Json
+import CypherLean.Cypher.Wire
 import CypherLean.Cypher.Check
 
 /-!
@@ -129,14 +129,14 @@ def returnColumns : Query → Option (List String)
 
 namespace Wire
 
-def params (j : Json) : Except String (List (String × Value)) :=
+def params (j : WireValue) : Except String (List (String × Value)) :=
   match j with
-  | .obj kvs => (kvs.fold (fun acc k v => acc ++ [(k, v)]) ([] : List (String × Json))).mapM
+  | .obj kvs => ((WireValue.foldFields kvs) (fun acc k v => acc ++ [(k, v)]) ([] : List (String × WireValue))).mapM
       fun (k, v) => do pure (k, ← value v)
   | .null => pure []
   | _ => throw "parameters must be an object"
 
-def tableProc (j : Json) : Except String TableProc := do
+def tableProc (j : WireValue) : Except String TableProc := do
   let inTypes ← match Wire.opt j "input_types" with
     | some a => (← a.getArr?).toList.mapM (·.getStr?)
     | none => pure []
@@ -146,7 +146,7 @@ def tableProc (j : Json) : Except String TableProc := do
 end Wire
 
 /-- One TCK scenario: setup queries, then the query, all as AST JSON. -/
-def specRun (j : Json) : Except String Json := do
+def specRun (j : WireValue) : Except String WireValue := do
   let ps ← (match Wire.opt j "procedures" with
     | some a => do (← a.getArr?).toList.mapM Wire.tableProc
     | none => pure [])
@@ -159,24 +159,16 @@ def specRun (j : Json) : Except String Json := do
   let q ← Wire.query (← Wire.field j "query")
   let sigs : ProcSigs := fun n => (ps.find? (·.name.toLower == n)).map fun p => (p.inputs, p.inputTypes, p.outputs)
   match checkWithParams sigs (params.map (·.1)) q with
-  | .error code => pure (Json.mkObj [("compile_error", code)])
+  | .error code => pure (WireValue.mkObj [("compile_error", code)])
   | .ok cols =>
   match exec params procs G q with
-  | .error msg => pure (Json.mkObj [("runtime_error", msg)])
+  | .error msg => pure (WireValue.mkObj [("runtime_error", msg)])
   | .ok (G', rows) =>
     -- A query without RETURN (a standalone void CALL) has no result rows.
     let rows := if cols.isEmpty then [] else rows
-    pure (Json.mkObj [
-      ("columns", toJson cols),
+    pure (WireValue.mkObj [
+      ("columns", toWire cols),
       ("rows", .arr (rows.map fun r =>
-        Json.arr (cols.map fun c => Wire.render G' ((r.lookup c).getD .null)).toArray).toArray)])
+        WireValue.arr (cols.map fun c => Wire.render G' ((r.lookup c).getD .null)).toArray).toArray)])
 
 end CypherLean.Cypher
-
-open Lean in
-/-- C ABI: a scenario in, `{"columns", "rows"}`, `{"runtime_error"}` or `{"error"}` out. -/
-@[export orchid_lean_spec]
-def specJson (input : String) : String :=
-  match (do CypherLean.Cypher.specRun (← Json.parse input)) with
-  | .ok v => v.compress
-  | .error msg => (Json.mkObj [("error", toJson msg)]).compress

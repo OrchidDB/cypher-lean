@@ -7,7 +7,7 @@ Expected values are parsed with the TCK value grammar of
 orchiddb/conformance/upstream/cypher.py (copied: that module imports the Neo4j
 driver at load time).
 
-usage: tck_spec.py [--filter TEXT] [--limit N] [--show-failures N] [--out FILE]
+usage: tck_spec.py [--filter TEXT] [--limit N] [--show-failures N] [--out FILE] [--catalog FILE]
 Needs `lark` and `json5`.
 """
 import argparse, json, math, re, struct, subprocess, sys
@@ -15,11 +15,12 @@ from collections import Counter
 from pathlib import Path
 from lark import Lark, Transformer
 import json5
+import sexp
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 CATALOG = REPO / 'orchiddb/conformance/upstream/catalog.json'
-BINARY = HERE.parent / 'target/debug/cypher-lean'
+BINARY = HERE.parent / '.lake/build/bin/cypher-lean'
 
 GRAMMAR = r'''
 ?start: value
@@ -238,8 +239,9 @@ def main():
     p.add_argument('--limit', type=int)
     p.add_argument('--show-failures', type=int, default=0)
     p.add_argument('--out', type=Path)
+    p.add_argument('--catalog', type=Path, default=CATALOG)
     a = p.parse_args()
-    cases = [c for c in json.loads(CATALOG.read_text())['cases'] if c['suite'] == 'opencypher' and a.filter in c['id']]
+    cases = [c for c in json.loads(a.catalog.read_text())['cases'] if c['suite'] == 'opencypher' and a.filter in c['id']]
     if a.limit: cases = cases[:a.limit]
     start = lambda: subprocess.Popen([str(BINARY), '--spec-server'], stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
@@ -251,9 +253,9 @@ def main():
             counts['skip: ' + skip] += 1; continue
         msg, expect = built
         try:
-            server.stdin.write(json.dumps(msg) + '\n'); server.stdin.flush()
-            reply = json.loads(server.stdout.readline())
-        except (BrokenPipeError, json.JSONDecodeError):
+            server.stdin.write(sexp.dumps(msg) + '\n'); server.stdin.flush()
+            reply = sexp.loads(server.stdout.readline())
+        except (BrokenPipeError, ValueError):
             server.kill(); server = start()
             reply = {'error': 'spec server crashed'}
         status, detail = judge(reply, expect)

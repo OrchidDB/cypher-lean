@@ -94,12 +94,15 @@ def pathNodes : Nat → List (Nat × Nat) → List Value
 
 def pathRels (steps : List (Nat × Nat)) : List Value := steps.map (fun p => .rel p.1)
 
-def range (a b step : Int) (fuel : Nat) : List Value :=
+private def rangeLoop (a b step : Int) (fuel : Nat) (acc : List Value) : List Value :=
   match fuel with
-  | 0 => []
+  | 0 => acc.reverse
   | fuel + 1 =>
-    if (step > 0 && a > b) || (step < 0 && a < b) then []
-    else .int a :: range (a + step) b step fuel
+    if (step > 0 && a > b) || (step < 0 && a < b) then acc.reverse
+    else rangeLoop (a + step) b step fuel (.int a :: acc)
+
+def range (a b step : Int) (fuel : Nat) : List Value :=
+  rangeLoop a b step fuel []
 
 def numArg (name : String) : Value → Result Float
   | .int i => .ok (Float.ofInt i)

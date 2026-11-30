@@ -142,8 +142,7 @@ def elabAggCall (it : Cypher.Item) : Except String AggCall :=
       if dist then .error "MAX(DISTINCT ...) is not supported; use MAX(...)"
       else .ok ⟨.maxOrNull, alias, some (← elabExpr a), false⟩
     | "collect", [a] => do
-      if dist then .error "COLLECT(DISTINCT ...) is not supported; use WITH DISTINCT first"
-      else .ok ⟨.collectNonNull, alias, some (← elabExpr a), false⟩
+      .ok ⟨.collectNonNull, alias, some (← elabExpr a), dist⟩
     | n, _ => .error s!"aggregate {n} is not supported in GraphIR"
   | _ => .error "complex expression around aggregate: project the aggregate in a WITH clause first"
 

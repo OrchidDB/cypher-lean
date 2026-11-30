@@ -11,7 +11,11 @@ open Lean
 structure Request where
   plan : GraphIR.Plan
   mapping : Mapping
-  deriving FromJson
+
+
+instance : FromWire Request where
+  fromWire? value := do
+    pure ⟨← value.getObjValAs? _ "plan", ← value.getObjValAs? _ "mapping"⟩
 
 namespace Sql
 
@@ -23,123 +27,123 @@ structure WireOptions where
   mapping : Option Mapping
 
 mutual
-partial def Expr.jsonWithJoins (opts : WireOptions) (stack : TypeStack) : Expr → Json
-  | .col l p c => Json.mkObj [("col", Json.mkObj [("lvl", l), ("pos", p), ("column", c)])]
-  | .lit v => Json.mkObj [("lit", toJson v)]
-  | .cmp op a b => Json.mkObj [("cmp", Json.mkObj [("op", toJson op), ("a", a.jsonWithJoins opts stack), ("b", b.jsonWithJoins opts stack)])]
-  | .arith op a b => Json.mkObj [("arith", Json.mkObj [("op", toJson op), ("a", a.jsonWithJoins opts stack), ("b", b.jsonWithJoins opts stack)])]
-  | .and a b => Json.mkObj [("and", Json.mkObj [("a", a.jsonWithJoins opts stack), ("b", b.jsonWithJoins opts stack)])]
-  | .or a b => Json.mkObj [("or", Json.mkObj [("a", a.jsonWithJoins opts stack), ("b", b.jsonWithJoins opts stack)])]
-  | .not a => Json.mkObj [("not", a.jsonWithJoins opts stack)]
-  | .isNull a => Json.mkObj [("isNull", a.jsonWithJoins opts stack)]
-  | .isNotNull a => Json.mkObj [("isNotNull", a.jsonWithJoins opts stack)]
-  | .caseWhen arms d => Json.mkObj [("case", Json.mkObj [
-      ("arms", Json.arr (arms.map fun p => Json.arr #[p.1.jsonWithJoins opts stack, p.2.jsonWithJoins opts stack]).toArray), ("else", d.jsonWithJoins opts stack)])]
-  | .array xs => Json.mkObj [("array", Json.arr (xs.map (Expr.jsonWithJoins opts stack)).toArray)]
-  | .size a => Json.mkObj [("size", a.jsonWithJoins opts stack)]
-  | .abs a => Json.mkObj [("abs", a.jsonWithJoins opts stack)]
-  | .strPred op a b => Json.mkObj [("strPred", Json.mkObj [("op", toJson op), ("a", a.jsonWithJoins opts stack), ("b", b.jsonWithJoins opts stack)])]
+partial def Expr.wireWithJoins (opts : WireOptions) (stack : TypeStack) : Expr → WireValue
+  | .col l p c => WireValue.mkObj [("col", WireValue.mkObj [("lvl", l), ("pos", p), ("column", c)])]
+  | .lit v => WireValue.mkObj [("lit", toWire v)]
+  | .cmp op a b => WireValue.mkObj [("cmp", WireValue.mkObj [("op", toWire op), ("a", a.wireWithJoins opts stack), ("b", b.wireWithJoins opts stack)])]
+  | .arith op a b => WireValue.mkObj [("arith", WireValue.mkObj [("op", toWire op), ("a", a.wireWithJoins opts stack), ("b", b.wireWithJoins opts stack)])]
+  | .and a b => WireValue.mkObj [("and", WireValue.mkObj [("a", a.wireWithJoins opts stack), ("b", b.wireWithJoins opts stack)])]
+  | .or a b => WireValue.mkObj [("or", WireValue.mkObj [("a", a.wireWithJoins opts stack), ("b", b.wireWithJoins opts stack)])]
+  | .not a => WireValue.mkObj [("not", a.wireWithJoins opts stack)]
+  | .isNull a => WireValue.mkObj [("isNull", a.wireWithJoins opts stack)]
+  | .isNotNull a => WireValue.mkObj [("isNotNull", a.wireWithJoins opts stack)]
+  | .caseWhen arms d => WireValue.mkObj [("case", WireValue.mkObj [
+      ("arms", WireValue.arr (arms.map fun p => WireValue.arr #[p.1.wireWithJoins opts stack, p.2.wireWithJoins opts stack]).toArray), ("else", d.wireWithJoins opts stack)])]
+  | .array xs => WireValue.mkObj [("array", WireValue.arr (xs.map (Expr.wireWithJoins opts stack)).toArray)]
+  | .size a => WireValue.mkObj [("size", a.wireWithJoins opts stack)]
+  | .abs a => WireValue.mkObj [("abs", a.wireWithJoins opts stack)]
+  | .strPred op a b => WireValue.mkObj [("strPred", WireValue.mkObj [("op", toWire op), ("a", a.wireWithJoins opts stack), ("b", b.wireWithJoins opts stack)])]
   | .fn "cypher_in" [x, xs] =>
     match opts.mapping.bind (fun m => membershipType m stack x xs) with
-    | some ty => Json.mkObj [("arrayContains", Json.mkObj [
-        ("elementType", toJson ty), ("value", x.jsonWithJoins opts stack),
-        ("array", xs.jsonWithJoins opts stack)])]
-    | none => Json.mkObj [("fn", Json.mkObj [("name", "cypher_in"),
-        ("args", Json.arr #[(x.jsonWithJoins opts stack), (xs.jsonWithJoins opts stack)])])]
-  | .fn name xs => Json.mkObj [("fn", Json.mkObj [("name", toJson name), ("args", Json.arr (xs.map (Expr.jsonWithJoins opts stack)).toArray)])]
+    | some ty => WireValue.mkObj [("arrayContains", WireValue.mkObj [
+        ("elementType", toWire ty), ("value", x.wireWithJoins opts stack),
+        ("array", xs.wireWithJoins opts stack)])]
+    | none => WireValue.mkObj [("fn", WireValue.mkObj [("name", "cypher_in"),
+        ("args", WireValue.arr #[(x.wireWithJoins opts stack), (xs.wireWithJoins opts stack)])])]
+  | .fn name xs => WireValue.mkObj [("fn", WireValue.mkObj [("name", toWire name), ("args", WireValue.arr (xs.map (Expr.wireWithJoins opts stack)).toArray)])]
   | .countStar => "countStar"
-  | .agg fn a => Json.mkObj [("agg", Json.mkObj [("fn", toJson fn), ("arg", a.jsonWithJoins opts stack)])]
-  | .exists q => Json.mkObj [("exists", q.jsonWithJoins opts stack)]
-  | .sub q => Json.mkObj [("sub", q.jsonWithJoins opts stack)]
+  | .agg fn a => WireValue.mkObj [("agg", WireValue.mkObj [("fn", toWire fn), ("arg", a.wireWithJoins opts stack)])]
+  | .exists q => WireValue.mkObj [("exists", q.wireWithJoins opts stack)]
+  | .sub q => WireValue.mkObj [("sub", q.wireWithJoins opts stack)]
 
-partial def Item.jsonWithJoins (opts : WireOptions) (stack : TypeStack) : Item → Json
-  | .table n => Json.mkObj [("table", n)]
-  | .derived q => Json.mkObj [("derived", q.jsonWithJoins opts stack.dropLast)]
+partial def Item.wireWithJoins (opts : WireOptions) (stack : TypeStack) : Item → WireValue
+  | .table n => WireValue.mkObj [("table", n)]
+  | .derived q => WireValue.mkObj [("derived", q.wireWithJoins opts stack.dropLast)]
   | .unnest e =>
-    let input := ("unnest", e.jsonWithJoins opts stack)
+    let input := ("unnest", e.wireWithJoins opts stack)
     match opts.mapping.bind (fun m => e.outputType m stack) with
-    | some .jsonb => Json.mkObj [input, ("jsonbInput", toJson true)]
-    | _ => Json.mkObj [input]
-  | .lateral q => Json.mkObj [("lateral", q.jsonWithJoins opts stack)]
+    | some .jsonb => WireValue.mkObj [input, ("jsonbInput", toWire true)]
+    | _ => WireValue.mkObj [input]
+  | .lateral q => WireValue.mkObj [("lateral", q.wireWithJoins opts stack)]
   | .recTrail et near far eid tt tk tc minD sk sc prior kf =>
-    Json.mkObj [("recTrail", Json.mkObj [
-      ("edgeTable", toJson et),
-      ("near", toJson near),
-      ("far", toJson far),
-      ("edgeId", toJson eid),
-      ("targetTable", toJson tt),
-      ("targetKey", toJson tk),
-      ("targetCols", toJson tc),
-      ("minDepth", toJson minD),
-      ("srcKey", Json.arr (sk.map (Expr.jsonWithJoins opts stack)).toArray),
-      ("srcCols", Json.arr (sc.map fun p => Json.mkObj [("name", toJson p.1), ("expr", p.2.jsonWithJoins opts stack)]).toArray),
-      ("priorIds", Json.arr (prior.map fun xs => Json.arr (xs.map (Expr.jsonWithJoins opts stack)).toArray).toArray),
-      ("keyFilters", Json.arr (kf.map fun p => Json.mkObj [("index", toJson p.1), ("expr", p.2.jsonWithJoins opts stack)]).toArray)
+    WireValue.mkObj [("recTrail", WireValue.mkObj [
+      ("edgeTable", toWire et),
+      ("near", toWire near),
+      ("far", toWire far),
+      ("edgeId", toWire eid),
+      ("targetTable", toWire tt),
+      ("targetKey", toWire tk),
+      ("targetCols", toWire tc),
+      ("minDepth", toWire minD),
+      ("srcKey", WireValue.arr (sk.map (Expr.wireWithJoins opts stack)).toArray),
+      ("srcCols", WireValue.arr (sc.map fun p => WireValue.mkObj [("name", toWire p.1), ("expr", p.2.wireWithJoins opts stack)]).toArray),
+      ("priorIds", WireValue.arr (prior.map fun xs => WireValue.arr (xs.map (Expr.wireWithJoins opts stack)).toArray).toArray),
+      ("keyFilters", WireValue.arr (kf.map fun p => WireValue.mkObj [("index", toWire p.1), ("expr", p.2.wireWithJoins opts stack)]).toArray)
     ])]
   | .magicRecTrail seed et near far eid tt tk tc minD kf =>
-    Json.mkObj [("magicRecTrail", Json.mkObj [
-      ("seed", seed.jsonWithJoins opts stack.dropLast),
-      ("edgeTable", toJson et),
-      ("near", toJson near),
-      ("far", toJson far),
-      ("edgeId", toJson eid),
-      ("targetTable", toJson tt),
-      ("targetKey", toJson tk),
-      ("targetCols", toJson tc),
-      ("minDepth", toJson minD),
-      ("keyFilters", Json.arr (kf.map fun p => Json.mkObj [("index", toJson p.1), ("expr", p.2.jsonWithJoins opts stack)]).toArray)
+    WireValue.mkObj [("magicRecTrail", WireValue.mkObj [
+      ("seed", seed.wireWithJoins opts stack.dropLast),
+      ("edgeTable", toWire et),
+      ("near", toWire near),
+      ("far", toWire far),
+      ("edgeId", toWire eid),
+      ("targetTable", toWire tt),
+      ("targetKey", toWire tk),
+      ("targetCols", toWire tc),
+      ("minDepth", toWire minD),
+      ("keyFilters", WireValue.arr (kf.map fun p => WireValue.mkObj [("index", toWire p.1), ("expr", p.2.wireWithJoins opts stack)]).toArray)
     ])]
 
-partial def From.jsonWithJoins (opts : WireOptions) (stack : TypeStack) : From → Json
-  | .item i => Json.mkObj [("item", i.jsonWithJoins opts stack)]
-  | .leftJoin is on => Json.mkObj [("leftJoin", Json.mkObj [
-      ("items", Json.arr (is.map (Item.jsonWithJoins opts stack)).toArray), ("on", on.jsonWithJoins opts stack)])]
+partial def From.wireWithJoins (opts : WireOptions) (stack : TypeStack) : From → WireValue
+  | .item i => WireValue.mkObj [("item", i.wireWithJoins opts stack)]
+  | .leftJoin is on => WireValue.mkObj [("leftJoin", WireValue.mkObj [
+      ("items", WireValue.arr (is.map (Item.wireWithJoins opts stack)).toArray), ("on", on.wireWithJoins opts stack)])]
 
-partial def Select.jsonWithJoins (opts : WireOptions) (outer : TypeStack) : Select → Json
+partial def Select.wireWithJoins (opts : WireOptions) (outer : TypeStack) : Select → WireValue
   | .mk d items froms filter grp ord off lim =>
     let level := (opts.mapping.bind (fun m => fromColumns m outer [] froms)).getD []
     let stack := outer ++ [level]
     let (joins, where_) := opts.joins outer.length froms filter
     let renderedFrom := joins.map fun
-      | (.item i, on@(_ :: _)) => Json.mkObj [("innerJoin", Json.mkObj [
-          ("item", i.jsonWithJoins opts stack),
-          ("on", Json.arr (on.map (Expr.jsonWithJoins opts stack)).toArray)])]
-      | (f, _) => f.jsonWithJoins opts stack
-    Json.mkObj [
+      | (.item i, on@(_ :: _)) => WireValue.mkObj [("innerJoin", WireValue.mkObj [
+          ("item", i.wireWithJoins opts stack),
+          ("on", WireValue.arr (on.map (Expr.wireWithJoins opts stack)).toArray)])]
+      | (f, _) => f.wireWithJoins opts stack
+    WireValue.mkObj [
       ("distinct", d),
-      ("items", Json.arr (items.map fun p => Json.mkObj [("expr", p.1.jsonWithJoins opts stack), ("name", p.2)]).toArray),
-      ("from", Json.arr renderedFrom.toArray),
-      ("filter", Json.arr (where_.map (Expr.jsonWithJoins opts stack)).toArray),
+      ("items", WireValue.arr (items.map fun p => WireValue.mkObj [("expr", p.1.wireWithJoins opts stack), ("name", p.2)]).toArray),
+      ("from", WireValue.arr renderedFrom.toArray),
+      ("filter", WireValue.arr (where_.map (Expr.wireWithJoins opts stack)).toArray),
       ("groupBy", match grp with
-        | some ks => Json.arr (ks.map (Expr.jsonWithJoins opts stack)).toArray
-        | none => Json.null),
-      ("orderBy", Json.arr (ord.map fun k => Json.mkObj [("ordinal", k.1), ("dir", toJson k.2.1),
-        ("nulls", toJson k.2.2)]).toArray),
-      ("offset", off), ("limit", toJson lim)]
-  | .unionAll names a b => Json.mkObj [("unionAll", Json.mkObj [("names", toJson names),
-      ("left", a.jsonWithJoins opts outer), ("right", b.jsonWithJoins opts outer)])]
+        | some ks => WireValue.arr (ks.map (Expr.wireWithJoins opts stack)).toArray
+        | none => WireValue.null),
+      ("orderBy", WireValue.arr (ord.map fun k => WireValue.mkObj [("ordinal", k.1), ("dir", toWire k.2.1),
+        ("nulls", toWire k.2.2)]).toArray),
+      ("offset", off), ("limit", toWire lim)]
+  | .unionAll names a b => WireValue.mkObj [("unionAll", WireValue.mkObj [("names", toWire names),
+      ("left", a.wireWithJoins opts outer), ("right", b.wireWithJoins opts outer)])]
 end
 
 private def logicalWire : WireOptions :=
   ⟨fun _ froms filter => (froms.map (·, []), filter), none⟩
 
 /-- Serialize the logical SQL IR without physical join annotations. -/
-def Select.json : Select → Json := Select.jsonWithJoins logicalWire []
+def Select.wire : Select → WireValue := Select.wireWithJoins logicalWire []
 
-def Expr.json : Expr → Json := Expr.jsonWithJoins logicalWire []
+def Expr.wire : Expr → WireValue := Expr.wireWithJoins logicalWire []
 
-def Item.json : Item → Json := Item.jsonWithJoins logicalWire []
+def Item.wire : Item → WireValue := Item.wireWithJoins logicalWire []
 
-def From.json : From → Json := From.jsonWithJoins logicalWire []
+def From.wire : From → WireValue := From.wireWithJoins logicalWire []
 
 end Sql
 
 /-- Decode a request, refusing a plan whose JSON carries anything the mirror
 does not read: the decoded plan must re-encode to exactly the JSON received. -/
-def decode (json : Json) : Except String Request := do
-  let req : Request ← fromJson? json
-  let sent ← json.getObjVal? "plan"
-  unless toJson req.plan == sent do
+def decode (value : WireValue) : Except String Request := do
+  let req : Request ← fromWire? value
+  let sent ← value.getObjVal? "plan"
+  unless toWire req.plan == sent do
     throw "internal: the Graph IR has fields or values that the Lean mirror does not read"
   pure req
 

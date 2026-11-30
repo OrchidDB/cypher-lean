@@ -1,4 +1,3 @@
-import Lean.Data.Json
 
 /-!
 # openCypher 9 temporal types

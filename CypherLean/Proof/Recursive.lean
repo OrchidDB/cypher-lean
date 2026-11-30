@@ -56,13 +56,13 @@ def evalRecQuery {α : Type} [Scalar α] [DecidableEq α]
   evalSelect (bindCte db rq.cte all) [] rq.body
 
 /-- Wire JSON for a `RecQuery`. -/
-def RecQuery.json (rq : RecQuery) : Lean.Json :=
-  Lean.Json.mkObj [("withRecursive", Lean.Json.mkObj [
-    ("cte", Lean.toJson rq.cte),
-    ("names", Lean.toJson rq.names),
-    ("base", rq.base.json),
-    ("step", rq.step.json),
-    ("body", rq.body.json)
+def RecQuery.wire (rq : RecQuery) : WireValue :=
+  WireValue.mkObj [("withRecursive", WireValue.mkObj [
+    ("cte", toWire rq.cte),
+    ("names", toWire rq.names),
+    ("base", rq.base.wire),
+    ("step", rq.step.wire),
+    ("body", rq.body.wire)
   ])]
 
 /-! ## Fixpoint and Termination Theorems -/

@@ -22,15 +22,86 @@ open GraphIR
 
 inductive CmpOp where
   | eq | ne | lt | le | gt | ge
-  deriving Lean.ToJson, Lean.FromJson, Repr, DecidableEq
+  deriving Repr, DecidableEq
+
+instance : ToWire CmpOp where
+  toWire
+    | .eq => .str "eq"
+    | .ne => .str "ne"
+    | .lt => .str "lt"
+    | .le => .str "le"
+    | .gt => .str "gt"
+    | .ge => .str "ge"
+
+instance : FromWire CmpOp where
+  fromWire? value := do
+    let tag ← value.getStr?
+    match tag with
+    | "eq" => pure .eq
+    | "ne" => pure .ne
+    | "lt" => pure .lt
+    | "le" => pure .le
+    | "gt" => pure .gt
+    | "ge" => pure .ge
+    | other => throw s!"unknown CmpOp constructor {other}"
 
 inductive ArithOp where
   | add | sub | mul | div | mod | pow
-  deriving Lean.ToJson, Lean.FromJson, Repr, DecidableEq
+  deriving Repr, DecidableEq
+
+instance : ToWire ArithOp where
+  toWire
+    | .add => .str "add"
+    | .sub => .str "sub"
+    | .mul => .str "mul"
+    | .div => .str "div"
+    | .mod => .str "mod"
+    | .pow => .str "pow"
+
+instance : FromWire ArithOp where
+  fromWire? value := do
+    let tag ← value.getStr?
+    match tag with
+    | "add" => pure .add
+    | "sub" => pure .sub
+    | "mul" => pure .mul
+    | "div" => pure .div
+    | "mod" => pure .mod
+    | "pow" => pure .pow
+    | other => throw s!"unknown ArithOp constructor {other}"
 
 inductive AggFn where
   | countStar | count | countDistinct | sum | avg | min | max | collect | collectDistinct | collectList
-  deriving Lean.ToJson, Lean.FromJson, Repr, DecidableEq
+  deriving Repr, DecidableEq
+
+instance : ToWire AggFn where
+  toWire
+    | .countStar => .str "countStar"
+    | .count => .str "count"
+    | .countDistinct => .str "countDistinct"
+    | .sum => .str "sum"
+    | .avg => .str "avg"
+    | .min => .str "min"
+    | .max => .str "max"
+    | .collect => .str "collect"
+    | .collectDistinct => .str "collectDistinct"
+    | .collectList => .str "collectList"
+
+instance : FromWire AggFn where
+  fromWire? value := do
+    let tag ← value.getStr?
+    match tag with
+    | "countStar" => pure .countStar
+    | "count" => pure .count
+    | "countDistinct" => pure .countDistinct
+    | "sum" => pure .sum
+    | "avg" => pure .avg
+    | "min" => pure .min
+    | "max" => pure .max
+    | "collect" => pure .collect
+    | "collectDistinct" => pure .collectDistinct
+    | "collectList" => pure .collectList
+    | other => throw s!"unknown AggFn constructor {other}"
 
 class Scalar (α : Type) where
   ofLit : Lit → Option α
@@ -326,6 +397,34 @@ theorem flatMap_unique {l : List α} {p : α → Bool} {x : α} {f : α → List
 inductive Ty where
   | int64 | text | boolean | double | date | timestamp | decimal12_2
   | list (elem : Ty)
-  deriving Lean.ToJson, Lean.FromJson, Repr, DecidableEq
+  deriving Repr, DecidableEq
+
+private partial def encodeTy : Ty → WireValue
+  | .int64 => .str "int64"
+  | .text => .str "text"
+  | .boolean => .str "boolean"
+  | .double => .str "double"
+  | .date => .str "date"
+  | .timestamp => .str "timestamp"
+  | .decimal12_2 => .str "decimal12_2"
+  | .list field0 =>
+      WireValue.tag "list" [("elem", encodeTy field0)]
+
+instance : ToWire Ty := ⟨encodeTy⟩
+
+private partial def decodeTy (value : WireValue) : Except String Ty := do
+  let (tag, fields) ← value.tagged?
+  match tag with
+  | "int64" => pure .int64
+  | "text" => pure .text
+  | "boolean" => pure .boolean
+  | "double" => pure .double
+  | "date" => pure .date
+  | "timestamp" => pure .timestamp
+  | "decimal12_2" => pure .decimal12_2
+  | "list" => pure (.list (← decodeTy (← fields.getObjVal? "elem")))
+  | other => throw s!"unknown Ty constructor {other}"
+
+instance : FromWire Ty := ⟨decodeTy⟩
 
 end CypherLean

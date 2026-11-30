@@ -21,7 +21,7 @@ fragment can violate, and computes the output schema:
 * identifiers are non-empty and at most 63 bytes, so PostgreSQL never
   truncates two names to the same identifier.
 
-What this does not cover: the renderer (`src/render.rs`) that prints the IR
+What this does not cover: the renderer (`CypherLean/Render.lean`) that prints the IR
 as text, and engine settings such as nondeterministic collations.
 -/
 

@@ -13,11 +13,10 @@ on the mapped-SQL path.
 Decisions (2026-11-27):
 - Relational IR is cypher-lean's `Sql` IR. ProvSQL is not a dependency (the
   `../cypher-provsql` experiment stays a side project).
-- Lean elaborates in production: Rust parses to an AST, Lean runs
-  elaborate → lower → optimize → render.
-- Source language: openCypher 9, read-only, faithful to the grammar. Desugaring
-  that Rust's parser does today (IN, XOR, %, ^, indexing, slicing, chained
-  comparisons, …) moves into the Lean elaborator so it is covered by the proof.
+- The production CLI parses, elaborates, lowers, optimizes, and renders in Lean.
+- The source language is openCypher 9. The parser retains expression structure
+  such as chained comparisons and omitted slice bounds. Fixture setup queries
+  use CREATE and DELETE through the specification runner.
 - Stays on Lean 4.19 with no dependencies.
 
 ## What "in full" means per theorem
@@ -67,14 +66,14 @@ Decisions (2026-11-27):
 - **Proved rewrites not yet wired into `optimizeFor`:**
   - `OptionalElim.lean`: `cardAtMostOne_of_uniqueKeys` (unique relationship source key + unique target key ⇒ at most one optional match) and `evalSelect_drop_unused_leftJoin` (drop an unread `LEFT JOIN` under that bound)
   - `RecTrailReduce.lean`: `evalRecTrail_eq_noHist_of_dag` (omit visited-edge history when a rank strictly increases along edges) and `exists_trail_iff_reachable` (trail existence = `UNION`-deduplicated reachability)
-  - `HistoryElide.lean`: `expandRow_elideHistory` / `expandRow_twoHop_elideHistory`, the soundness argument for `graphir::elide_disjoint_match_histories`
-- **Lean frontend in the CLI:** `orchid_lean_compile_cypher` is exposed through
-  `native/bridge.c` and selectable with `cypher-lean --lean-frontend`.
+  - `HistoryElide.lean`: `expandRow_elideHistory` / `expandRow_twoHop_elideHistory` justify omitting redundant history for disjoint explicit relationship types.
+- **Lean frontend in the CLI:** `CypherLean/Cypher/Parser.lean` parses query
+  text and `CypherLean/Elaborate/Frontend.lean` builds the Graph IR plan.
 - **Compile-success guarantee:** `Proof/Completeness.lean` (`optionalHop_lowers`,
   `compileCypher_complete_hop`).
 - **Elaboration & end-to-end composition (`CypherLean/Elaborate/`, `CypherLean/Proof/EndToEnd.lean`):**
   `elaborate : Cypher.Query → Except String GraphIR.Plan` and `compileCypher`
-  (exported as `orchid_lean_compile_cypher`), with kernel-checked end-to-end
+  with kernel-checked end-to-end
   theorems:
   - `end_to_end` (general composition schema)
   - `end_to_end_return`
@@ -82,30 +81,18 @@ Decisions (2026-11-27):
   - `end_to_end_match_hop_where_return` (directed `->` and `<-`, named & anonymous relationships)
   - `end_to_end_unwind_return` and `end_to_end_unionAll`
 - **PostgreSQL lowering & differential testing:**
-  `src/sqlrender.rs` lowers optimized SQL IR to PostgreSQL (JSONB boxing, list
-  ops, maps, `collectDistinct`, temporal lowering, UDFs, table functions,
-  dependent window tables). 34/34 differential tests match `specRun` row-for-row;
-  1,412 TCK scenarios pass end-to-end on local PostgreSQL.
+  `CypherLean/Render.lean` emits PostgreSQL from optimized SQL IR. The CLI
+  regression suite uses the captured parser and compilation fixtures.
 
 ---
 
 ## Next priorities
 
-### 1. Close the production frontend trust gap
-By default `src/main.rs` still compiles through OrchidDB's Rust frontend
-(`prepare` → `src/graphir.rs` → `orchid_lean_compile`); the verified path is
-opt-in via `--lean-frontend`.
-- **Make `--lean-frontend` the default** once it is differentially tested
-  against the Rust frontend and PostgreSQL on real workloads.
-- **Move unverified Rust Graph IR rewrites into Lean:**
-  `graphir::elide_disjoint_match_histories` (soundness proved in
-  `HistoryElide.lean`, but still executed in Rust) and `src/comprehension.rs`
-  transform Graph IR outside Lean. Run them inside the verified pipeline (or
-  handle them in `Elaborate`).
-- **Extend `CypherLean/Elaborate/` to production feature parity:**
-  anonymous pattern nodes, path variable bindings, `EXISTS { ... }` subqueries,
-  list comprehensions, `WITH` chaining, and mapping-declared UDFs / table
-  functions / dependent window tables.
+### 1. Extend proof coverage for the CLI
+
+Prove correspondence between the runtime elaboration extensions and the
+Cypher specification. Expand PostgreSQL execution coverage for temporal values,
+list operations, and mappings with dependent tables and table functions.
 
 ### 2. Widen `elaboration_correct`, `end_to_end`, and completeness
 - **Carry correctness through `OPTIONAL MATCH` and aggregation:** start with

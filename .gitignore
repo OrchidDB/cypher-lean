@@ -4,10 +4,6 @@
 *.ilean
 *.trace
 
-# Rust / Cargo
-target/
-**/*.rs.bk
-
 # Python
 __pycache__/
 *.py[cod]
@@ -28,3 +24,4 @@ venv/
 
 # Local scratch / archived prototypes
 archive/
+target/

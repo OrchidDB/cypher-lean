@@ -1,4 +1,3 @@
-import Lean.Data.Json
 
 /-!
 # openCypher 9 syntax (read-only)
@@ -25,40 +24,40 @@ inductive Literal where
   | int (i : Int)
   | float (f : Float)
   | string (s : String)
-  deriving Repr, Inhabited, ToJson, FromJson
+  deriving Repr, Inhabited
 
 /-- Relationship direction as drawn: `<-[]-`, `-[]->`, or `-[]-` / `<-[]->`. -/
 inductive Direction where
   | left | right | both
-  deriving Repr, DecidableEq, Inhabited, ToJson, FromJson
+  deriving Repr, DecidableEq, Inhabited
 
 /-- `*`, `*n`, `*n..`, `*..m`, `*n..m`. `*` alone has neither bound. -/
 structure Range where
   min : Option Nat
   max : Option Nat
-  deriving Repr, DecidableEq, Inhabited, ToJson, FromJson
+  deriving Repr, DecidableEq, Inhabited
 
 inductive CmpOp where
   | eq | ne | lt | le | gt | ge
-  deriving Repr, DecidableEq, Inhabited, ToJson, FromJson
+  deriving Repr, DecidableEq, Inhabited
 
 inductive ArithOp where
   | add | sub | mul | div | mod | pow
-  deriving Repr, DecidableEq, Inhabited, ToJson, FromJson
+  deriving Repr, DecidableEq, Inhabited
 
 inductive StrOp where
   | startsWith | endsWith | contains
   /-- `=~`, an OrchidDB extension (not in openCypher 9). -/
   | regex
-  deriving Repr, DecidableEq, Inhabited, ToJson, FromJson
+  deriving Repr, DecidableEq, Inhabited
 
 inductive Quantifier where
   | all | any | none | single
-  deriving Repr, DecidableEq, Inhabited, ToJson, FromJson
+  deriving Repr, DecidableEq, Inhabited
 
 inductive SortDir where
   | asc | desc
-  deriving Repr, DecidableEq, Inhabited, ToJson, FromJson
+  deriving Repr, DecidableEq, Inhabited
 
 mutual
 

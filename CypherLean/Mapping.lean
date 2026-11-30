@@ -19,17 +19,39 @@ structure Column where
   name : String
   type : Ty
   nullable : Bool
-  deriving Lean.FromJson, Lean.ToJson, Repr
+  deriving Repr
+
+instance : ToWire Column where
+  toWire value := WireValue.mkObj
+    [("name", toWire value.name), ("type", toWire value.type), ("nullable", toWire value.nullable)]
+
+instance : FromWire Column where
+  fromWire? value := do
+    pure ⟨← value.getObjValAs? _ "name",
+      ← value.getObjValAs? _ "type",
+      ← value.getObjValAs? _ "nullable"⟩
 
 structure Table where
   name : String
   columns : List Column
-  deriving Lean.FromJson, Lean.ToJson, Repr
+  deriving Repr
+
+instance : ToWire Table where
+  toWire value := WireValue.mkObj
+    [("name", toWire value.name), ("columns", toWire value.columns)]
+
+instance : FromWire Table where
+  fromWire? value := do
+    pure ⟨← value.getObjValAs? _ "name", ← value.getObjValAs? _ "columns"⟩
 
 structure SubtypeSpec where
   column : String
   values : List (String × String)
-  deriving Lean.FromJson, Repr, DecidableEq
+  deriving Repr, DecidableEq
+
+instance : FromWire SubtypeSpec where
+  fromWire? value := do
+    pure ⟨← value.getObjValAs? _ "column", ← value.getObjValAs? _ "values"⟩
 
 structure NodeMapping where
   label : String
@@ -39,8 +61,8 @@ structure NodeMapping where
   subtypes : Option SubtypeSpec := none
   deriving Repr, DecidableEq
 
-instance : Lean.FromJson NodeMapping where
-  fromJson? j := do
+instance : FromWire NodeMapping where
+  fromWire? j := do
     let label ← j.getObjValAs? String "label"
     let table ← j.getObjValAs? String "table"
     let key ← j.getObjValAs? (List String) "key"
@@ -48,7 +70,7 @@ instance : Lean.FromJson NodeMapping where
     let subtypes : Option SubtypeSpec ←
       match j.getObjVal? "subtypes" with
       | .ok .null => pure none
-      | .ok v => some <$> Lean.fromJson? v
+      | .ok v => some <$> fromWire? v
       | .error _ => pure none
     pure { label, table, key, properties, subtypes }
 
@@ -61,11 +83,30 @@ structure EdgeMapping where
   targetKey : List String
   id : List String
   properties : List (String × String)
-  deriving Lean.FromJson, Repr, DecidableEq
+  deriving Repr, DecidableEq
+
+instance : FromWire EdgeMapping where
+  fromWire? value := do
+    pure ⟨← value.getObjValAs? _ "relationship",
+      ← value.getObjValAs? _ "table",
+      ← value.getObjValAs? _ "sourceLabel",
+      ← value.getObjValAs? _ "targetLabel",
+      ← value.getObjValAs? _ "sourceKey",
+      ← value.getObjValAs? _ "targetKey",
+      ← value.getObjValAs? _ "id",
+      ← value.getObjValAs? _ "properties"⟩
 
 inductive Side where
   | source | target
-  deriving Lean.FromJson, Repr, DecidableEq
+  deriving Repr, DecidableEq
+
+instance : FromWire Side where
+  fromWire? value := do
+    let tag ← value.getStr?
+    match tag with
+    | "source" => pure .source
+    | "target" => pure .target
+    | other => throw s!"unknown Side constructor {other}"
 
 /-- Expressions of computed relationships, over the two endpoint rows. -/
 inductive PExpr where
@@ -79,7 +120,35 @@ inductive PExpr where
   | not (a : PExpr)
   /-- Built-in PostgreSQL function or user-defined scalar UDF declared in `Mapping.functions`. -/
   | fn (name : String) (args : List PExpr)
-  deriving Lean.FromJson, Repr
+  deriving Repr
+
+private partial def decodePExpr (value : WireValue) : Except String PExpr := do
+  let (tag, fields) ← value.tagged?
+  match tag with
+  | "col" => pure (.col (← fields.getObjValAs? _ "side") (← fields.getObjValAs? _ "column"))
+  | "lit" => pure (.lit (← fields.getObjValAs? _ "value"))
+  | "cmp" => pure (.cmp
+      (← fields.getObjValAs? _ "op")
+      (← decodePExpr (← fields.getObjVal? "a"))
+      (← decodePExpr (← fields.getObjVal? "b")))
+  | "arith" => pure (.arith
+      (← fields.getObjValAs? _ "op")
+      (← decodePExpr (← fields.getObjVal? "a"))
+      (← decodePExpr (← fields.getObjVal? "b")))
+  | "abs" => pure (.abs (← decodePExpr (← fields.getObjVal? "a")))
+  | "and" => pure (.and
+      (← decodePExpr (← fields.getObjVal? "a"))
+      (← decodePExpr (← fields.getObjVal? "b")))
+  | "or" => pure (.or
+      (← decodePExpr (← fields.getObjVal? "a"))
+      (← decodePExpr (← fields.getObjVal? "b")))
+  | "not" => pure (.not (← decodePExpr (← fields.getObjVal? "a")))
+  | "fn" => pure (.fn
+      (← fields.getObjValAs? _ "name")
+      (← (WireValue.decodeList decodePExpr) (← fields.getObjVal? "args")))
+  | other => throw s!"unknown PExpr constructor {other}"
+
+instance : FromWire PExpr := ⟨decodePExpr⟩
 
 mutual
 def PExpr.beq : PExpr → PExpr → Bool
@@ -176,7 +245,21 @@ structure FunctionDecl where
   sqlName : String
   argTypes : List Ty
   returnType : Ty
-  deriving Lean.FromJson, Lean.ToJson, Repr, DecidableEq
+  deriving Repr, DecidableEq
+
+instance : ToWire FunctionDecl where
+  toWire value := WireValue.mkObj
+    [("name", toWire value.name),
+      ("sqlName", toWire value.sqlName),
+      ("argTypes", toWire value.argTypes),
+      ("returnType", toWire value.returnType)]
+
+instance : FromWire FunctionDecl where
+  fromWire? value := do
+    pure ⟨← value.getObjValAs? _ "name",
+      ← value.getObjValAs? _ "sqlName",
+      ← value.getObjValAs? _ "argTypes",
+      ← value.getObjValAs? _ "returnType"⟩
 
 /-- An argument of a PostgreSQL set-returning table function. -/
 structure TableFnArg where
@@ -184,10 +267,17 @@ structure TableFnArg where
   paramName : Option String := none
   defaultValue : Option GraphIR.Lit := none
   optional : Bool := false
-  deriving Lean.ToJson, Repr, DecidableEq
+  deriving Repr, DecidableEq
 
-instance : Lean.FromJson TableFnArg where
-  fromJson? j := do
+instance : ToWire TableFnArg where
+  toWire value := WireValue.mkObj
+    [("column", toWire value.column),
+      ("paramName", toWire value.paramName),
+      ("defaultValue", toWire value.defaultValue),
+      ("optional", toWire value.optional)]
+
+instance : FromWire TableFnArg where
+  fromWire? j := do
     let column ← j.getObjValAs? String "column"
     let paramName := (j.getObjValAs? (Option String) "paramName").toOption.join
     let defaultValue := (j.getObjValAs? (Option GraphIR.Lit) "defaultValue").toOption.join
@@ -199,7 +289,19 @@ structure TableFunctionDecl where
   table : String
   sqlFunction : String
   arguments : List TableFnArg
-  deriving Lean.FromJson, Lean.ToJson, Repr, DecidableEq
+  deriving Repr, DecidableEq
+
+instance : ToWire TableFunctionDecl where
+  toWire value := WireValue.mkObj
+    [("table", toWire value.table),
+      ("sqlFunction", toWire value.sqlFunction),
+      ("arguments", toWire value.arguments)]
+
+instance : FromWire TableFunctionDecl where
+  fromWire? value := do
+    pure ⟨← value.getObjValAs? _ "table",
+      ← value.getObjValAs? _ "sqlFunction",
+      ← value.getObjValAs? _ "arguments"⟩
 
 /-- Window functions for dependent tables mapped to PostgreSQL `OVER (...)`. -/
 inductive WindowFn where
@@ -213,14 +315,64 @@ inductive WindowFn where
   | min (column : String)
   | max (column : String)
   | count (column : Option String)
-  deriving Lean.FromJson, Lean.ToJson, Repr, DecidableEq
+  deriving Repr, DecidableEq
+
+instance : ToWire WindowFn where
+  toWire
+    | .rowNumber => .str "rowNumber"
+    | .rank => .str "rank"
+    | .denseRank => .str "denseRank"
+    | .lag field0 field1 =>
+      WireValue.tag "lag" [("column", toWire field0), ("offset", toWire field1)]
+    | .lead field0 field1 =>
+      WireValue.tag "lead" [("column", toWire field0), ("offset", toWire field1)]
+    | .sum field0 =>
+      WireValue.tag "sum" [("column", toWire field0)]
+    | .avg field0 =>
+      WireValue.tag "avg" [("column", toWire field0)]
+    | .min field0 =>
+      WireValue.tag "min" [("column", toWire field0)]
+    | .max field0 =>
+      WireValue.tag "max" [("column", toWire field0)]
+    | .count field0 =>
+      WireValue.tag "count" [("column", toWire field0)]
+
+instance : FromWire WindowFn where
+  fromWire? value := do
+    let (tag, fields) ← value.tagged?
+    match tag with
+    | "rowNumber" => pure .rowNumber
+    | "rank" => pure .rank
+    | "denseRank" => pure .denseRank
+    | "lag" => pure (.lag (← fields.getObjValAs? _ "column") (← fields.getObjValAs? _ "offset"))
+    | "lead" => pure (.lead (← fields.getObjValAs? _ "column") (← fields.getObjValAs? _ "offset"))
+    | "sum" => pure (.sum (← fields.getObjValAs? _ "column"))
+    | "avg" => pure (.avg (← fields.getObjValAs? _ "column"))
+    | "min" => pure (.min (← fields.getObjValAs? _ "column"))
+    | "max" => pure (.max (← fields.getObjValAs? _ "column"))
+    | "count" => pure (.count (← fields.getObjValAs? _ "column"))
+    | other => throw s!"unknown WindowFn constructor {other}"
 
 structure WindowCol where
   alias : String
   fn : WindowFn
   partitionBy : List String
   orderBy : List (String × GraphIR.SortDir)
-  deriving Lean.FromJson, Lean.ToJson, Repr, DecidableEq
+  deriving Repr, DecidableEq
+
+instance : ToWire WindowCol where
+  toWire value := WireValue.mkObj
+    [("alias", toWire value.alias),
+      ("fn", toWire value.fn),
+      ("partitionBy", toWire value.partitionBy),
+      ("orderBy", toWire value.orderBy)]
+
+instance : FromWire WindowCol where
+  fromWire? value := do
+    pure ⟨← value.getObjValAs? _ "alias",
+      ← value.getObjValAs? _ "fn",
+      ← value.getObjValAs? _ "partitionBy",
+      ← value.getObjValAs? _ "orderBy"⟩
 
 /-- A dependent table computed from a base table via PostgreSQL window functions. -/
 structure DependentTable where
@@ -228,7 +380,21 @@ structure DependentTable where
   sourceTable : String
   passThrough : List String
   windows : List WindowCol
-  deriving Lean.FromJson, Lean.ToJson, Repr, DecidableEq
+  deriving Repr, DecidableEq
+
+instance : ToWire DependentTable where
+  toWire value := WireValue.mkObj
+    [("name", toWire value.name),
+      ("sourceTable", toWire value.sourceTable),
+      ("passThrough", toWire value.passThrough),
+      ("windows", toWire value.windows)]
+
+instance : FromWire DependentTable where
+  fromWire? value := do
+    pure ⟨← value.getObjValAs? _ "name",
+      ← value.getObjValAs? _ "sourceTable",
+      ← value.getObjValAs? _ "passThrough",
+      ← value.getObjValAs? _ "windows"⟩
 
 /-- A relationship defined by a predicate between its endpoints rather than
 by a table. With `orderBy`/`limit`, each source keeps only its first
@@ -241,7 +407,17 @@ structure ComputedEdge where
   properties : List (String × PExpr)
   orderBy : List (PExpr × GraphIR.SortDir)
   limit : Option Nat
-  deriving Lean.FromJson, Repr, DecidableEq
+  deriving Repr, DecidableEq
+
+instance : FromWire ComputedEdge where
+  fromWire? value := do
+    pure ⟨← value.getObjValAs? _ "relationship",
+      ← value.getObjValAs? _ "sourceLabel",
+      ← value.getObjValAs? _ "targetLabel",
+      ← value.getObjValAs? _ "predicate",
+      ← value.getObjValAs? _ "properties",
+      ← value.getObjValAs? _ "orderBy",
+      ← value.getObjValAs? _ "limit"⟩
 
 structure Mapping where
   nodes : List NodeMapping
@@ -253,8 +429,8 @@ structure Mapping where
   dependentTables : List DependentTable := []
   deriving Repr
 
-instance : Lean.FromJson Mapping where
-  fromJson? j := do
+instance : FromWire Mapping where
+  fromWire? j := do
     let nodes ← j.getObjValAs? (List NodeMapping) "nodes"
     let edges ← j.getObjValAs? (List EdgeMapping) "edges"
     let computed := (j.getObjValAs? (List ComputedEdge) "computed").toOption.getD []
