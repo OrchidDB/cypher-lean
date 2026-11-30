@@ -26,17 +26,9 @@ theorem flatMap_filter_nil {l : List β} {p : β → Bool} {f : β → List γ}
     · simp [List.filter_cons, hp, ih']
     · simp [List.filter_cons, hp, ih', h x (by simp) (by simpa using hp)]
 
-theorem Forall2.flatMap_same {R : β → γ → Prop} {f : δ → List β} {g : δ → List γ} :
-    ∀ {l : List δ}, (∀ x ∈ l, Forall2 R (f x) (g x)) → Forall2 R (l.flatMap f) (l.flatMap g)
-  | [], _ => .nil
-  | x :: xs, h => by
-    simp only [List.flatMap_cons]
-    exact Forall2.append (h x (by simp)) (Forall2.flatMap_same fun y hy => h y (by simp [hy]))
-
 theorem Forall2.map_same {R : β → γ → Prop} {f : δ → β} {g : δ → γ} :
-    ∀ {l : List δ}, (∀ x ∈ l, R (f x) (g x)) → Forall2 R (l.map f) (l.map g)
-  | [], _ => .nil
-  | x :: xs, h => .cons (h x (by simp)) (Forall2.map_same fun y hy => h y (by simp [hy]))
+    ∀ {l : List δ}, (∀ x ∈ l, R (f x) (g x)) → Forall2 R (l.map f) (l.map g) :=
+  fun h => Forall2.of_map h
 
 theorem keyEq_nil_left (b : List (Option α)) : keyEq [] b = b.isEmpty := by
   cases b <;> simp [keyEq]
@@ -301,9 +293,6 @@ theorem hop_reduce {m : Mapping} {db : Tables α} {s : ExpandSpec} {g : BRow α}
       rw [this] at hok; cases hok
 
 /-! ## The SQL conditions of a hop -/
-
-theorem isTrue_ofBool (b : Bool) : isTrue (some (Scalar.ofBool b : α)) = b := by
-  cases b <;> simp [isTrue, truthOf, Scalar.truth_ofBool]
 
 theorem isTrue_cmpEq (x y : Option α) :
     isTrue (cmpCell .eq x y) = (match x, y with

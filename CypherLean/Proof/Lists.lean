@@ -58,9 +58,7 @@ theorem Forall2.take {R : β → γ → Prop} : ∀ (n : Nat) {xs ys}, Forall2 R
   | n + 1, _, _, .cons h hs => .cons h (Forall2.take n hs)
 
 theorem Forall2.map_eq' {R : β → γ → Prop} {f : β → δ} {g : γ → δ} (hr : ∀ x y, R x y → f x = g y)
-    {xs ys} (h : Forall2 R xs ys) : xs.map f = ys.map g := by
-  induction h with
-  | nil => rfl
-  | cons hxy _ ih => simp [hr _ _ hxy, ih]
+    {xs ys} (h : Forall2 R xs ys) : xs.map f = ys.map g :=
+  Forall2.map_eq hr h
 
 end CypherLean

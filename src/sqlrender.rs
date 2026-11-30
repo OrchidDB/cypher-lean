@@ -627,6 +627,18 @@ fn render_expr(v: &Json, lvl: usize, mapping: &Json) -> Result<Expr, String> {
             "avg" => fn_call("AVG", vec![arg], false, None),
             "min" => fn_call("MIN", vec![arg], false, None),
             "max" => fn_call("MAX", vec![arg], false, None),
+            "collectList" => {
+                // PostgreSQL cannot choose an ARRAY_AGG overload for an untyped literal.
+                let arg = match &arg {
+                    Expr::Value(ValueWithSpan { value: Value::Null | Value::SingleQuotedString(_), .. }) =>
+                        pg_expr(&format!("({arg})::TEXT"))?,
+                    _ => arg,
+                };
+                let ordinal = qident(&alias_name(lvl, 0));
+                return pg_expr(&format!(
+                    "COALESCE(ARRAY_AGG({arg} ORDER BY {ordinal}.ordinality), '{{}}')"
+                ));
+            }
             "collect" => {
                 let agg = fn_call(
                     "ARRAY_AGG",
@@ -820,7 +832,7 @@ fn is_array_expr(v: &Json) -> bool {
     if let Some(a) = obj.get("agg") {
         return matches!(
             a.get("fn").and_then(Json::as_str),
-            Some("collect") | Some("collectDistinct")
+            Some("collect") | Some("collectDistinct") | Some("collectList")
         );
     }
     false
@@ -1690,7 +1702,7 @@ fn render_item(
             return b.build().map_err(|e| e.to_string());
         }
         let expr = render_expr(e, lvl, mapping)?;
-        if is_jsonb_expr(e) {
+        if obj.get("jsonbInput").and_then(Json::as_bool) == Some(true) || is_jsonb_expr(e) {
             let sql = format!(
                 "SELECT CASE WHEN jsonb_typeof(_v) = 'null' THEN NULL ELSE _v END AS \"value\" \
                  FROM jsonb_array_elements(to_jsonb({expr})) AS _je(_v)"
@@ -2305,7 +2317,13 @@ fn render_query(v: &Json, lvl: usize, mapping: &Json) -> Result<Query, String> {
         .get("from")
         .and_then(Json::as_array)
         .ok_or("select.from")?;
-    let from = render_froms(froms, lvl, filters, mapping)?;
+    let mut from = render_froms(froms, lvl, filters, mapping)?;
+    if items.iter().any(|it| it.pointer("/expr/agg/fn").and_then(Json::as_str) == Some("collectList")) {
+        let Some(TableFactor::UNNEST { with_ordinality, .. }) = from.first_mut().map(|f| &mut f.relation) else {
+            return Err("ordered list collection requires a native array input".into());
+        };
+        *with_ordinality = true;
+    }
 
     let mut sb = SelectBuilder::default();
     if distinct {
@@ -2376,5 +2394,11 @@ fn render_query(v: &Json, lvl: usize, mapping: &Json) -> Result<Query, String> {
 /// Render Lean's SQL IR JSON into PostgreSQL SQL text via DataFusion's `sqlparser` AST.
 pub fn render(query: &Json, mapping: &Json) -> Result<String, String> {
     let ast = render_query(query, 0, mapping)?;
-    Ok(ast.to_string())
+    let compact = ast.to_string();
+    // sqlparser can indent a newline inside a quoted value or identifier.
+    // Compact rendering only contains newlines supplied by the query itself.
+    if compact.contains('\n') {
+        return Ok(compact);
+    }
+    Ok(format!("{ast:#}"))
 }

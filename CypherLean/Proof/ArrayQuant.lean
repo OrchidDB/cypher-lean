@@ -44,8 +44,6 @@ private theorem quant_result (db : Tables α) (T : Stack α) (a p : Sql.Expr) (k
     | none => simp [not3, truthOf, Scalar.truth_ofBool]
     | some b => cases b <;> simp [not3, truthOf, Scalar.truth_ofBool]
   have htrue (c : Option α) : isTrue (evalExpr db (T ++ [[elemRow c]]) [] p) = (truth c == some true) := rfl
-  have test (b : Bool) : isTrue (some (Scalar.ofBool (α := α) b)) = b := by
-    cases b <;> simp [isTrue, truthOf, Scalar.truth_ofBool]
   have choose (b : Bool) (x y : Option Bool) :
       boolCell (α := α) (if b then x else y) = (if b then boolCell x else boolCell y) := by cases b <;> rfl
   dsimp only [f,t] at hnull
@@ -53,8 +51,8 @@ private theorem quant_result (db : Tables α) (T : Stack α) (a p : Sql.Expr) (k
       isTrue (if v = some true then some (Scalar.ofBool (α := α) false)
         else if v = some false then some (Scalar.ofBool false) else some (Scalar.ofBool true)) =
         (v == none) := by cases v with
-      | none => simp [test]
-      | some b => cases b <;> simp [test]
+      | none => simp [isTrue_ofBool]
+      | some b => cases b <;> simp [isTrue_ofBool]
   have tailEmpty (f : Option α → Option Bool) (xs : List (Option α)) : (xs.map f).tail = [] ↔ xs.tail = [] := by
     cases xs <;> simp
   have distribute (c : Prop) [Decidable c] (x y : Option Bool) :
@@ -65,9 +63,9 @@ private theorem quant_result (db : Tables α) (T : Stack α) (a p : Sql.Expr) (k
       caseCell, witness_eval db T a _ _ ha, Scalar.ofLit_bool, Scalar.ofLit_null]
   all_goals
     cases h : evalExpr db T [] a with
-    | none => simp [test, boolCell]
+    | none => simp [isTrue_ofBool, boolCell]
     | some v =>
-      simp [test, arrayTruth, List.filter_map, ← List.map_drop, empty_map, hfalse, hnull, htrue,
+      simp [isTrue_ofBool, arrayTruth, List.filter_map, ← List.map_drop, empty_map, hfalse, hnull, htrue,
         ← show (fun c => truthOf (evalExpr db (T ++ [[elemRow c]]) [] p)) = truth from rfl,
         List.contains_eq_any_beq, List.any_map, Function.comp_def, choose, boolCell, isEmpty_filter, unknown, distribute]
       all_goals split <;> simp_all [truth, unknown, distribute, tailEmpty]

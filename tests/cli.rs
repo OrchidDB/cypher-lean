@@ -122,9 +122,16 @@ fn rejects_unsafe_numeric_coercions_and_ill_typed_expressions() {
 #[test]
 fn emits_postgresql_sql_from_verified_ir() {
     let sql = ok(OPTIONAL_FILTER, "sql");
-    assert!(sql.contains("LEFT OUTER JOIN"), "{sql}");
+    assert!(sql.starts_with("SELECT\n  \"t0_0\".\"display_name\" AS \"person\",\n"), "{sql}");
+    assert!(sql.contains("\n  LEFT OUTER JOIN"), "{sql}");
     assert!(sql.contains("\"people\" AS \"t0_0\""), "{sql}");
     assert!(sql.contains("\"t0_2\".\"display_name\" = 'Mary'"), "{sql}");
+}
+
+#[test]
+fn sql_formatting_preserves_literal_newlines() {
+    let sql = ok(r"RETURN '\n' AS s", "sql");
+    assert!(sql.contains("'\n' AS \"s\""), "{sql}");
 }
 
 fn trail_sql(query: &str) -> String {
@@ -255,7 +262,7 @@ fn join_predicates_move_to_the_first_inner_join_that_can_read_both_sides() {
     }
     let sql = ok(query, "sql");
     assert_eq!(sql.matches("INNER JOIN").count(), 2, "{sql}");
-    assert!(sql.contains("WHERE (\"t0_0\".\"display_name\" = 'Alice')"), "{sql}");
+    assert!(sql.contains("\nWHERE\n  (\"t0_0\".\"display_name\" = 'Alice')"), "{sql}");
 }
 
 #[test]
@@ -263,10 +270,18 @@ fn inner_join_placement_preserves_cartesian_products_and_optional_filters() {
     let cartesian = ok("MATCH (p:Person) UNWIND [1, 2] AS x RETURN p.name AS n, x", "sql");
     assert!(cartesian.contains("CROSS JOIN"), "{cartesian}");
 
-    let optional = ok("MATCH (p:Person) OPTIONAL MATCH (p)-[:KNOWS]->(e:Employee) \
+    // A downstream filter that rejects null-padded rows turns the optional
+    // match into an inner join (verified by `outerToInner_sound`).
+    let null_rejecting = ok("MATCH (p:Person) OPTIONAL MATCH (p)-[:KNOWS]->(e:Employee) \
         WITH p, e WHERE p.id <> e.id RETURN p.name AS p, e.name AS e", "sql");
+    assert!(!null_rejecting.contains("LEFT OUTER JOIN"), "{null_rejecting}");
+    assert!(null_rejecting.contains("(\"t0_0\".\"id\" <> \"t0_2\".\"id\")"), "{null_rejecting}");
+
+    // A filter that keeps null-padded rows must stay outside the LEFT JOIN.
+    let optional = ok("MATCH (p:Person) OPTIONAL MATCH (p)-[:KNOWS]->(e:Employee) \
+        WITH p, e WHERE p.id <> e.id OR e.id IS NULL RETURN p.name AS p, e.name AS e", "sql");
     assert!(optional.contains("LEFT OUTER JOIN"), "{optional}");
-    assert!(optional.contains("WHERE (\"t0_0\".\"id\" <> \"t0_2\".\"id\")"), "{optional}");
+    assert!(optional.contains("\nWHERE\n  ((\"t0_0\".\"id\" <> \"t0_2\".\"id\") OR"), "{optional}");
 }
 
 #[test]
@@ -340,4 +355,61 @@ fn schema_forced_mixed_trail_uses_one_join_and_one_recursive_mapping() {
         assert!(!recursive.contains("\"entries\" AS \"_e\""), "{sql}");
         assert!(recursive.contains("\"categories\" AS \"_e\""), "{sql}");
     }
+}
+
+#[test]
+fn list_comprehensions_filter_then_project_in_source_order() {
+    let sql = ok("MATCH (p:Person) RETURN [x IN [3,1,3,null] WHERE x > p.id | x * 2] AS xs", "sql");
+    assert_eq!(sql.matches("WITH ORDINALITY").count(), 1, "{sql}");
+    assert!(sql.contains("ARRAY_AGG(") && sql.contains(".ordinality)"), "{sql}");
+    assert!(sql.contains("WHERE") && sql.contains(" * 2"), "{sql}");
+
+    let sql = ok("RETURN [x IN [1,2] | null] AS xs", "sql");
+    assert!(sql.contains("::TEXT ORDER BY"), "{sql}");
+    assert!(!sql.contains("FILTER (WHERE"), "{sql}");
+
+    for query in [
+        "RETURN [x IN null | x] AS xs",
+        "RETURN [x IN [] | x + 1] AS xs",
+        "RETURN [x IN [1,2] | size([y IN [1,2,3] WHERE y > x])] AS xs",
+        "MATCH (p:Person) WITH collect(p.id) AS ids RETURN [x IN ids WHERE x > 1] AS xs",
+    ] {
+        ok(query, "sql");
+    }
+}
+
+#[test]
+fn lean_frontend_compiles_cypher_ast_end_to_end() {
+    let run_lean_fe = |query: &str, emit: &str| -> String {
+        let mapping = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/mapping.json");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_cypher-lean"))
+            .arg(mapping)
+            .args(["--lean-frontend", "--emit", emit])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(query.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let sql = run_lean_fe(
+        "MATCH (p:Person)-[:KNOWS]->(e:Employee) WHERE p.tenant = 1 RETURN p.name AS person, e.id AS eid",
+        "sql",
+    );
+    assert!(sql.contains("FROM") && sql.contains("\"people\"") && sql.contains("\"links\""), "{sql}");
+    assert!(!sql.contains("\"employees\""), "PK-FK join elimination should drop employees table:\n{sql}");
+
+    let sql_opt = run_lean_fe(OPTIONAL_FILTER, "sql");
+    assert!(sql_opt.contains("LEFT OUTER JOIN"), "{sql_opt}");
+
+    let sql_ret = run_lean_fe("RETURN 1 + 2 AS three", "sql");
+    assert!(sql_ret.contains("\"three\""), "{sql_ret}");
+
+    let ast = ok("RETURN 1 AS x", "ast");
+    let parsed: Value = serde_json::from_str(&ast).unwrap();
+    assert!(parsed.is_object(), "{ast}");
 }

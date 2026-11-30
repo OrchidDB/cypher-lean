@@ -6,10 +6,8 @@ import CypherLean.Proof.Lists
 
 namespace CypherLean
 
-theorem Forall2.length' {R : β → γ → Prop} {xs ys} (h : Forall2 R xs ys) : xs.length = ys.length := by
-  induction h with
-  | nil => rfl
-  | cons _ _ ih => simp [ih]
+theorem Forall2.length' {R : β → γ → Prop} {xs ys} (h : Forall2 R xs ys) : xs.length = ys.length :=
+  h.length
 
 theorem groupBy_cons [DecidableEq δ] (k : β → δ) (x : β) (xs : List β) :
     groupBy k (x :: xs) = (x :: xs.filter (fun y => decide (k y = k x))) ::

@@ -375,35 +375,6 @@ def pullupDecorrelate (q : Query) : Query := q.pullup 0
 section Sound
 variable {α : Type} [Scalar α] [DecidableEq α]
 
-private theorem flatMap_congr_p {β γ : Type} {xs : List β} {f g : β → List γ}
-    (h : ∀ x ∈ xs, f x = g x) : xs.flatMap f = xs.flatMap g := by
-  induction xs with
-  | nil => rfl
-  | cons a tl ih =>
-    simp only [List.flatMap_cons, h a (List.mem_cons_self ..),
-      ih (fun x hx => h x (List.mem_cons_of_mem _ hx))]
-
-private theorem Forall2_flatMap_same_p {β γ : Type} {R : γ → γ → Prop} {f g : β → List γ} :
-    ∀ {xs : List β}, (∀ x ∈ xs, Forall2 R (f x) (g x)) → Forall2 R (xs.flatMap f) (xs.flatMap g)
-  | [], _ => .nil
-  | x :: xs, h => by
-    simp only [List.flatMap_cons]
-    exact Forall2.append (h x (List.mem_cons_self ..)) (Forall2_flatMap_same_p fun y hy => h y (List.mem_cons_of_mem _ hy))
-
-private theorem Forall2_flatMap_rel_p {β γ : Type} {R1 : β → β → Prop} {R2 : γ → γ → Prop}
-    {f g : β → List γ} :
-    ∀ {xs ys : List β}, Forall2 R1 xs ys → (∀ a b, R1 a b → Forall2 R2 (f a) (g b)) →
-      Forall2 R2 (xs.flatMap f) (ys.flatMap g)
-  | [], [], .nil, _ => .nil
-  | _ :: _, _ :: _, .cons h hrest, hfg => by
-    simp only [List.flatMap_cons]
-    exact Forall2.append (hfg _ _ h) (Forall2_flatMap_rel_p hrest hfg)
-
-private theorem Forall2_map_same_p {β γ : Type} {R : γ → γ → Prop} {f g : β → γ}
-    (h : ∀ x, R (f x) (g x)) : ∀ xs : List β, Forall2 R (xs.map f) (xs.map g)
-  | [] => .nil
-  | x :: xs => .cons (h x) (Forall2_map_same_p h xs)
-
 private theorem findSome?_some_p {β γ : Type} {f : β → Option γ} {y : γ} :
     ∀ {xs : List β}, xs.findSome? f = some y → ∃ x ∈ xs, f x = some y
   | [], h => by simp at h
@@ -741,7 +712,7 @@ private theorem agree_aux (db : Tables α) (lvl p : Nat) (forb : List String) :
         simp only [crossItems]
         rw [ihCr (by simp at hsz; omega) rest S1 S2 _ (Nat.le_refl _) hnc.2 hsr]
         congr 1
-        apply flatMap_congr_p
+        apply flatMap_congr'
         intro lv _
         rw [ihIt (by simp at hsz; omega) i S1 S2 lv (Nat.le_refl _) hnc.1 hsr]
     · intro fs S1 S2 acc hsz hnc hsr
@@ -754,7 +725,7 @@ private theorem agree_aux (db : Tables α) (lvl p : Nat) (forb : List String) :
           simp only [evalFroms]
           rw [ihFr (by simp at hsz; omega) rest S1 S2 _ (Nat.le_refl _) hnc.2 hsr]
           congr 1
-          apply flatMap_congr_p
+          apply flatMap_congr'
           intro lv _
           rw [ihIt (by simp at hsz; omega) i S1 S2 lv (Nat.le_refl _) hnc.1 hsr]
         | leftJoin is on =>
@@ -762,7 +733,7 @@ private theorem agree_aux (db : Tables α) (lvl p : Nat) (forb : List String) :
           simp only [evalFroms]
           rw [ihFr (by simp at hsz; omega) rest S1 S2 _ (Nat.le_refl _) hnc.2 hsr]
           congr 1
-          apply flatMap_congr_p
+          apply flatMap_congr'
           intro lv _
           have hc := ihCr (by simp at hsz; omega) is S1 S2 [lv] (Nat.le_refl _) hnc.1.1 hsr
           have hf : ∀ lv', isTrue (evalExpr db (S2 ++ [lv']) [] on) = isTrue (evalExpr db (S1 ++ [lv']) [] on) :=
@@ -874,10 +845,10 @@ private theorem crossItems_agree (db : Tables α) (S : Stack α) {p : Nat} {forb
     simp only [itemListNoColNames, Bool.and_eq_true] at hnc
     simp only [crossItems]
     apply crossItems_agree db S rest hnc.2
-    apply Forall2_flatMap_rel_p h
+    refine Forall2.flatMap ?_ h
     intro a b hab
     rw [evalItem_agree db hnc.1 hab]
-    exact Forall2_map_same_p (fun r => hab.append_right [r]) _
+    exact Forall2.of_map (fun r _ => hab.append_right [r])
 
 theorem evalFroms_agree (db : Tables α) (S : Stack α) {p : Nat} {forb : List String} :
     ∀ (fs : List From), fromsNoColNames S.length p forb fs = true →
@@ -888,15 +859,15 @@ theorem evalFroms_agree (db : Tables α) (S : Stack α) {p : Nat} {forb : List S
     simp only [fromsNoColNames, Bool.and_eq_true] at hnc
     simp only [evalFroms]
     apply evalFroms_agree db S rest hnc.2
-    apply Forall2_flatMap_rel_p h
+    refine Forall2.flatMap ?_ h
     intro a b hab
     rw [evalItem_agree db hnc.1 hab]
-    exact Forall2_map_same_p (fun r => hab.append_right [r]) _
+    exact Forall2.of_map (fun r _ => hab.append_right [r])
   | .leftJoin is on :: rest, hnc, xs, ys, h => by
     simp only [fromsNoColNames, Bool.and_eq_true] at hnc
     simp only [evalFroms]
     apply evalFroms_agree db S rest hnc.2
-    apply Forall2_flatMap_rel_p h
+    refine Forall2.flatMap ?_ h
     intro a b hab
     have hcr := crossItems_agree db S is hnc.1.1 (.cons hab .nil)
     have hfilt := Forall2.filter (p := fun lv' => isTrue (evalExpr db (S ++ [lv']) [] on))
@@ -1023,11 +994,6 @@ private theorem lookupCell_nodup_mem {α : Type} :
       have hbeq : (k == nm) = false := by simp [hne]
       rw [hbeq]
       exact lookupCell_nodup_mem hnd.2 h
-
-private theorem evalItems_append_p (db : Tables α) (T : Stack α) (g : List (Level α)) :
-    ∀ xs ys : List (Expr × String), evalItems db T g (xs ++ ys) = evalItems db T g xs ++ evalItems db T g ys
-  | [], _ => rfl
-  | (_, _) :: rest, ys => by simp [evalItems, evalItems_append_p db T g rest ys]
 
 private theorem evalItems_liftItems (db : Tables α) (T : Stack α) (g : List (Level α)) (lvl : Nat) :
     ∀ pairs : List ((Nat × String) × String),
@@ -1560,7 +1526,7 @@ theorem evalSelect_pullupStep (db : Tables α) (S : Stack α)
         holdsAll db (S ++ [cur]) lifted) := by
     rw [evalFroms_append, evalFroms_append]
     simp only [evalFroms, List.filter_flatMap]
-    apply Forall2_flatMap_same_p
+    apply Forall2.flatMap_same
     intro lv hlv
     obtain ⟨ext0, hext0, hlen0⟩ := evalFroms_prefix db S L [] lv hlv
     have hl : lv.length = width L := by rw [hext0, List.nil_append, hlen0]
@@ -1577,7 +1543,7 @@ theorem evalSelect_pullupStep (db : Tables α) (S : Stack α)
         Bool.false_eq_true, if_false, List.map_map, Function.comp_def, hss]
       apply List.map_congr_left
       intro c _
-      rw [evalItems_append_p, evalItems_liftItems]
+      rw [evalItems_append, evalItems_liftItems]
     have hevLat : evalItem db S lv (.lateral (.mk false qItems qFroms qConds none [] 0 none)) =
         ((evalFroms db (S ++ [lv]) qFroms [[]]).filter fun c => holdsAll db (S ++ [lv, c]) qConds).map fun c =>
           lookupCell (evalItems db (S ++ [lv, c]) [c] qItems) := by
@@ -1636,8 +1602,8 @@ theorem evalSelect_pullupStep (db : Tables α) (S : Stack α)
       simpa using hli
     simp only [Function.comp_def]
     rw [hfilt_eq]
-    apply Forall2_map_same_p
-    intro c
+    apply Forall2.of_map
+    intro c _
     refine ⟨lv, [], _, _, hl, (List.append_nil _).symm, (List.append_nil _).symm, ?_⟩
     intro col hnot
     -- `col ∉ aliases`, so `lookupCell` on `qItems ++ extra` equals `lookupCell` on `qItems`.
@@ -2180,7 +2146,7 @@ private theorem pullup_aux (db : Tables α) : ∀ n, PullP db n := fun n =>
         simp only [itemListPullup, crossItems]
         rw [ihCr (by simp at hsz; omega) rest S _ (Nat.le_refl _)]
         congr 1
-        apply flatMap_congr_p
+        apply flatMap_congr'
         intro lv _
         rw [ihIt (by simp at hsz; omega) i S lv (Nat.le_refl _)]
     · intro fs S acc hsz
@@ -2192,14 +2158,14 @@ private theorem pullup_aux (db : Tables α) : ∀ n, PullP db n := fun n =>
           simp only [fromsPullup, evalFroms]
           rw [ihFr (by simp at hsz; omega) rest S _ (Nat.le_refl _)]
           congr 1
-          apply flatMap_congr_p
+          apply flatMap_congr'
           intro lv _
           rw [ihIt (by simp at hsz; omega) i S lv (Nat.le_refl _)]
         | leftJoin is on =>
           simp only [fromsPullup, evalFroms]
           rw [ihFr (by simp at hsz; omega) rest S _ (Nat.le_refl _)]
           congr 1
-          apply flatMap_congr_p
+          apply flatMap_congr'
           intro lv _
           have hc := ihCr (by simp at hsz; omega) is S [lv] (Nat.le_refl _)
           have hf : ∀ lv', isTrue (evalExpr db (S ++ [lv']) [] (on.pullup (S.length + 1))) =

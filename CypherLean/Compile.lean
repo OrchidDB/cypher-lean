@@ -55,7 +55,11 @@ partial def Expr.jsonWithJoins (opts : WireOptions) (stack : TypeStack) : Expr â
 partial def Item.jsonWithJoins (opts : WireOptions) (stack : TypeStack) : Item â†’ Json
   | .table n => Json.mkObj [("table", n)]
   | .derived q => Json.mkObj [("derived", q.jsonWithJoins opts stack.dropLast)]
-  | .unnest e => Json.mkObj [("unnest", e.jsonWithJoins opts stack)]
+  | .unnest e =>
+    let input := ("unnest", e.jsonWithJoins opts stack)
+    match opts.mapping.bind (fun m => e.outputType m stack) with
+    | some .jsonb => Json.mkObj [input, ("jsonbInput", toJson true)]
+    | _ => Json.mkObj [input]
   | .lateral q => Json.mkObj [("lateral", q.jsonWithJoins opts stack)]
   | .recTrail et near far eid tt tk tc minD sk sc prior kf =>
     Json.mkObj [("recTrail", Json.mkObj [

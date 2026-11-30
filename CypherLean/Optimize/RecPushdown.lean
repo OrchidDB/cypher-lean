@@ -44,33 +44,10 @@ set_option linter.unusedSectionVars false
 section CoreProof
 variable {α : Type} [Scalar α] [DecidableEq α]
 
-private theorem isTrue_cmpCell_eq_iff (a b : Option α) :
-    isTrue (cmpCell .eq a b) = true ↔ ∃ x, a = some x ∧ b = some x := by
-  cases a with
-  | none => simp [cmpCell, isTrue, truthOf]
-  | some x =>
-    cases b with
-    | none => simp [cmpCell, isTrue, truthOf]
-    | some y =>
-      simp only [cmpCell, cmpVal, isTrue, truthOf, Option.bind, Scalar.truth_ofBool,
-        beq_iff_eq, Option.some.injEq, decide_eq_true_eq]
-      constructor
-      · intro h; subst h; exact ⟨x, rfl, rfl⟩
-      · rintro ⟨z, h1, h2⟩; cases h1; cases h2; rfl
-
 private theorem isTrue_cmpCell_eq_comm (a b : Option α) :
     isTrue (cmpCell .eq a b) = isTrue (cmpCell .eq b a) := by
-  cases h1 : isTrue (cmpCell .eq a b) with
-  | true =>
-    obtain ⟨x, ha, hb⟩ := (isTrue_cmpCell_eq_iff a b).mp h1
-    symm; exact (isTrue_cmpCell_eq_iff b a).mpr ⟨x, hb, ha⟩
-  | false =>
-    cases h2 : isTrue (cmpCell .eq b a) with
-    | false => rfl
-    | true =>
-      obtain ⟨x, hb, ha⟩ := (isTrue_cmpCell_eq_iff b a).mp h2
-      have := (isTrue_cmpCell_eq_iff a b).mpr ⟨x, ha, hb⟩
-      rw [h1] at this; cases this
+  apply Bool.eq_iff_iff.mpr
+  simp only [isTrue_cmpCell_eq_iff, and_comm]
 
 private theorem keyEq_getElem?_eq {xs ys : List (Option α)} {idx : Nat} {a b : Option α}
     (h : keyEq xs ys = true) (hx : xs[idx]? = some a) (hy : ys[idx]? = some b) :
@@ -204,7 +181,7 @@ theorem recTrailStep_filter_eq_of_match (edges targets : List (Row α))
   | 1, curKey, usedIds, hmatch => by
     simp only [recTrailStep]
     rw [flatMap_filter_eq]
-    · apply List.flatMap_congr_mem; intro er _
+    · apply flatMap_congr'; intro er _
       split
       · rename_i hcond
         simp only [Bool.and_eq_true] at hcond
@@ -228,7 +205,7 @@ theorem recTrailStep_filter_eq_of_match (edges targets : List (Row α))
   | k + 2, curKey, usedIds, hmatch => by
     simp only [recTrailStep]
     rw [flatMap_filter_eq]
-    · apply List.flatMap_congr_mem; intro er _
+    · apply flatMap_congr'; intro er _
       split
       · rename_i hcond
         simp only [Bool.and_eq_true] at hcond
@@ -244,7 +221,7 @@ theorem recTrailStep_filter_eq_of_match (edges targets : List (Row α))
           have ⟨hft, _⟩ := keyEq_getElem?_eq hfarEq h2 h3
           rw [← hft, her_eq]; exact hmatch
         rw [htfilt]
-        apply List.flatMap_congr_mem; intro tr htr
+        apply flatMap_congr'; intro tr htr
         simp only [List.mem_filter] at htr
         have h3 : (targetKey.map tr)[idx]? = some (tr tCol) := by simp [htk]
         have ⟨hft, _⟩ := keyEq_getElem?_eq htr.2 h2 h3
@@ -260,14 +237,6 @@ theorem recTrailStep_filter_eq_of_match (edges targets : List (Row α))
         have h1 : (near.map er)[idx]? = some (er eCol) := by simp [hnear]
         rw [← keyEq_join_eq hcond.1 h1]; exact hmatch
       · exact absurd rfl hne
-where
-  List.flatMap_congr_mem {β γ : Type} {xs : List β} {f g : β → List γ}
-      (h : ∀ x ∈ xs, f x = g x) : xs.flatMap f = xs.flatMap g := by
-    induction xs with
-    | nil => rfl
-    | cons x rest ih =>
-      simp only [List.flatMap_cons, h x (List.mem_cons_self ..),
-        ih (fun y hy => h y (List.mem_cons_of_mem x hy))]
 
 private theorem filter_flatMap_eq {β γ : Type} (p : γ → Bool) (f : β → List γ) (xs : List β) :
     (xs.flatMap f).filter p = xs.flatMap (fun x => (f x).filter p) := by
@@ -1234,14 +1203,6 @@ private theorem itemListRecPushdown_map_nullRow (lvl : Nat) :
   | [] => rfl
   | _ :: rest => by simp [itemListRecPushdown, itemListRecPushdown_map_nullRow lvl rest]
 
-private theorem flatMap_congr_rp {β γ : Type} {xs : List β} {f g : β → List γ}
-    (h : ∀ x ∈ xs, f x = g x) : xs.flatMap f = xs.flatMap g := by
-  induction xs with
-  | nil => rfl
-  | cons x rest ih =>
-    simp only [List.flatMap_cons, h x (List.mem_cons_self ..),
-      ih (fun y hy => h y (List.mem_cons_of_mem x hy))]
-
 private theorem evalSelect_mk_congr (db : Tables α) (S : Stack α)
     (d : Bool) (items : List (Expr × String)) (f1 f2 : List From) (fl1 fl2 : List Expr)
     (grp : Option (List Expr)) (ord : List (Nat × GraphIR.SortDir × GraphIR.NullsOrder))
@@ -1297,7 +1258,7 @@ private theorem recPushdown_aux (db : Tables α) :
         simp only [itemListRecPushdown, crossItems]
         rw [ihIL rest (by simp at hsz; omega) S]
         congr 1
-        apply flatMap_congr_rp; intro cur _
+        apply flatMap_congr'; intro cur _
         rw [ihI i (by simp at hsz; omega) S cur]
     · intro fs hsz S acc
       cases fs with
@@ -1308,13 +1269,13 @@ private theorem recPushdown_aux (db : Tables α) :
           simp only [fromsRecPushdown, evalFroms]
           rw [ihF rest (by simp at hsz; omega) S]
           congr 1
-          apply flatMap_congr_rp; intro cur _
+          apply flatMap_congr'; intro cur _
           rw [ihI i (by simp at hsz; omega) S cur]
         | leftJoin is on =>
           simp only [fromsRecPushdown, evalFroms]
           rw [ihF rest (by simp at hsz; omega) S]
           congr 1
-          apply flatMap_congr_rp; intro cur _
+          apply flatMap_congr'; intro cur _
           rw [ihIL is (by simp at hsz; omega) S [cur], itemListRecPushdown_map_nullRow]
 
 /-- **`recPushdown_sound`**: recursive predicate pushdown across the `WITH RECURSIVE`

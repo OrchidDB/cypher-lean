@@ -438,16 +438,6 @@ private theorem crossItems_append {db : Tables α} {S : Stack α} :
     obtain ⟨row, _, rfl⟩ := ha
     exact ⟨[row], rfl⟩
 
-private theorem holdsAll_eq_evalValues (db : Tables α) (S : Stack α) :
-    ∀ es : List Expr, holdsAll db S es = (evalValues db S [] es).all isTrue
-  | [] => rfl
-  | e :: rest => by simp [holdsAll, evalValues, holdsAll_eq_evalValues db S rest]
-
-private theorem evalKeys_eq_evalValues (db : Tables α) (S : Stack α) :
-    ∀ es : List Expr, evalKeys db S es = evalValues db S [] es
-  | [] => rfl
-  | e :: rest => by simp [evalKeys, evalValues, evalKeys_eq_evalValues db S rest]
-
 /-! ## Mutual evaluation preservation under `remap` -/
 
 mutual

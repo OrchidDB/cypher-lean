@@ -467,6 +467,8 @@ def aggG (kind : AggKind) (distinct : Bool) (arg : Option (Den α)) (rows : List
   | .avgOrNull, some f => if distinct then none else some (ofCell (aggCells .avg (rows.map (cellOf ∘ f))))
   | .minOrNull, some f => if distinct then none else some (ofCell (aggCells .min (rows.map (cellOf ∘ f))))
   | .maxOrNull, some f => if distinct then none else some (ofCell (aggCells .max (rows.map (cellOf ∘ f))))
+  | .collectList, some f =>
+    if distinct then none else some (ofCell (aggCells .collectList (rows.map (cellOf ∘ f))))
   | .collectNonNull, some f =>
     some (ofCell (aggCells (if distinct then .collectDistinct else .collect) (rows.map (cellOf ∘ f))))
   | _, _ => none

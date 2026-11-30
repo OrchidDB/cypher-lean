@@ -764,6 +764,7 @@ def lowerAgg (ctx : Ctx) (a : AggCall) : Except String Sql.Expr := do
   | .avgOrNull, false, some x => pure (.agg .avg x)
   | .minOrNull, false, some x => pure (.agg .min x)
   | .maxOrNull, false, some x => pure (.agg .max x)
+  | .collectList, false, some x => pure (.agg .collectList x)
   | .collectNonNull, false, some x => pure (.agg .collect x)
   | .collectNonNull, true, some x => pure (.agg .collectDistinct x)
   | _, _, _ => throw s!"unsupported aggregate for {a.alias}"

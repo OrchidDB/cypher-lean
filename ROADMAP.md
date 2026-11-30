@@ -6,8 +6,8 @@ on the mapped-SQL path.
 | Theorem | Statement |
 |---|---|
 | `elaboration_correct` | Cypher AST → Graph IR preserves the meaning given by an independent Cypher semantics |
-| `lowering_correct` | Graph IR → `Sql.Select` preserves meaning (today: `compile_verified`) |
-| `optimization_correct` | `Sql.Select` → optimized `Sql.Select` preserves meaning |
+| `lowering_correct` | Graph IR → `Sql.Select` preserves meaning (`compile_verified` / `lowerPlan_correct`) |
+| `optimization_correct` | `Sql.Select` → optimized `Sql.Select` preserves meaning (`optimizeFor_correct`) |
 | `end_to_end` | composition: Cypher query on the mapped graph = SQL on the tables |
 
 Decisions (2026-11-27):
@@ -28,105 +28,141 @@ Decisions (2026-11-27):
 - `lowering_correct`: proved for every Graph IR plan the lowerer accepts. SQL
   without recursion cannot express unbounded variable-length paths, so lowering
   stays partial; coverage is tracked by completeness theorems per fragment.
-- `optimization_correct`: soundness of a `RewritesTo` relation on `Sql.Select`;
-  the optimizer emits derivations, so any rule set it uses is covered.
+- `optimization_correct`: soundness of the SQL optimization pipeline
+  (`RewritesTo` derivations + verified pass composition in `optimizeFor`);
+  every rule in the pipeline is covered.
 
-## Candidate future proofs
+---
 
-- **Carry correctness through an optional match and an aggregate.** Start with `MATCH (p:Person) OPTIONAL MATCH (p)-[:KNOWS]->(e:Employee) RETURN p.id AS id, count(e.name) AS n`. Prove that Cypher and optimized SQL IR form the same groups and count the same non-null names. A person with no match contributes a null-padded row, two matching edges to the same named employee contribute twice, and people with the same projected ID belong to the same group. Compose the clause proofs so the end-to-end theorem follows directly from successful compilation and the mapping assumptions.
-- **Characterize a fragment that always compiles.** Start with a labeled node scan, one directed edge, and a projection of mapped scalar properties. State sufficient conditions on endpoint labels, key columns, property types, and output aliases. Then prove that *every* query satisfying those conditions compiles. Paired with correctness, this tells a caller both when translation will succeed and what the result means.
-- **Prove which result orders a client can observe.** For an unordered query, compare bags so every duplicate counts. For `ORDER BY`, characterize the permitted permutations within ties. Prove that when the sort keys determine a unique order, applying `SKIP` and `LIMIT` on either side selects the same sequence. This connects the evaluator’s list semantics to a contract a SQL client can rely on.
-- **Connect mapped keys to database constraints.** For a mapping backed by ordinary node and edge tables, prove that specified primary keys, non-null endpoint columns, and composite foreign keys imply the key and referential-integrity hypotheses used by the graph proofs. For a multi-tenant schema, the argument must match the whole `(tenant, id)` key at each endpoint.
-- **Extend equivalence through PostgreSQL rendering.** Begin with scans, projections, equality filters, and joins over a stated set of scalar types. Give the emitted SQL constructs a PostgreSQL semantics and prove that decoding their result yields the rows of the SQL IR evaluator under the ordering contract above. A first case is an optional hop whose target predicate belongs in `LEFT JOIN … ON`: the rendered statement must retain the source row when every target fails the predicate.
+## Completed (zero `sorry`)
 
-## Candidate optimization proofs
+- **OpenCypher 9 executable spec & TCK conformance:**
+  `CypherLean/Cypher/{Syntax,Temporal,Value,Graph,Functions,Semantics,Check,Json,Run}.lean`
+  including full ISO-8601 temporal types (`Date`, `LocalTime`, `Time`,
+  `LocalDateTime`, `DateTime`, `Duration`). Passes **3,515 / 3,515 (100.0%)**
+  deterministic read-only openCypher 9 TCK scenarios (`tools/tck_spec.py`).
+- **Validated mappings ⇒ well-formed graphs:**
+  `CypherLean/Proof/WellFormed.lean` defines `validateMapping`, `RefIntegrity`,
+  `PGraph.WellFormed`, and `Cypher.Graph.WellFormed`, proving
+  `graphOf_uniqueNodeKeys`, `graphOf_wellFormed`, and
+  `validatedMapping_embedGraph_wellFormed`.
+- **Graph IR widening & lowering (`lowering_correct`):**
+  Widened `Scalar`, `ArithOp`, `GVal` (paths, lists, maps), and recursive SQL
+  (`Sql.RecQuery` / `Sql.Item.recTrail`, `evalRecLoop_fixpoint`,
+  `expandUnbounded_complete`). `compile_verified` and `lowerPlan_correct` cover
+  the full lowered fragment, plus `Completeness.lean` (`optionalHop_lowers`).
+- **Certified SQL optimization pipeline (`CypherLean/Optimize/Pipeline.lean`):**
+  `optimizeFor_correct` and `ResultContract_optimizeFor` compose:
+  - `CountDecorrelate.lean` (`countDecorrelate_sound`): correlated `COUNT` → grouped `LEFT JOIN`
+  - `PullupDecorrelate.lean` (`pullupDecorrelate_sound`): correlated `LATERAL` filter pull-up
+  - `UnionPullup.lean` (`unionPullup_sound`): `UNION ALL LATERAL` decorrelation & ancestor filter lifting
+  - `RecPushdown.lean` (`recPushdown_sound`): invariant predicate pushdown across `WITH RECURSIVE`
+  - `Decorrelate.lean` (`decorrelateSql_sound`): uncorrelated `LATERAL` → derived tables
+  - `MagicSets.lean` (`magicSets_sound`): set-at-a-time magic seeding for `WITH RECURSIVE`
+  - `JoinElim.lean` (`joinElim_sound`): redundant PK–FK endpoint join elimination under `ValidDb` + `RefIntegrity`
+  - `OuterToInner.lean` (`outerToInner_sound`): `LEFT JOIN` → inner join when a downstream `WHERE` predicate rejects null-padded rows
+  - `ExistsSemijoin.lean` (`existsSemijoin_sound`): first-witness `EXISTS` evaluation (`LIMIT 1`, drops redundant `DISTINCT` / `ORDER BY`)
+  - `Rewrite.lean` (`optimization_correct`): derivation-emitting filter simplifier
+  - Plus `InnerJoin.lean` (inner join predicate placement during JSON serialization) and `RecTrailReduce.lean` (fixed-point reduction theorems: trail finiteness, disjoint-endpoint elimination, bounded-depth DAG reduction).
+- **Proved rewrites not yet wired into `optimizeFor`:**
+  - `OptionalElim.lean`: `cardAtMostOne_of_uniqueKeys` (unique relationship source key + unique target key ⇒ at most one optional match) and `evalSelect_drop_unused_leftJoin` (drop an unread `LEFT JOIN` under that bound)
+  - `RecTrailReduce.lean`: `evalRecTrail_eq_noHist_of_dag` (omit visited-edge history when a rank strictly increases along edges) and `exists_trail_iff_reachable` (trail existence = `UNION`-deduplicated reachability)
+  - `HistoryElide.lean`: `expandRow_elideHistory` / `expandRow_twoHop_elideHistory`, the soundness argument for `graphir::elide_disjoint_match_histories`
+- **Lean frontend in the CLI:** `orchid_lean_compile_cypher` is exposed through
+  `native/bridge.c` and selectable with `cypher-lean --lean-frontend`.
+- **Compile-success guarantee:** `Proof/Completeness.lean` (`optionalHop_lowers`,
+  `compileCypher_complete_hop`).
+- **Elaboration & end-to-end composition (`CypherLean/Elaborate/`, `CypherLean/Proof/EndToEnd.lean`):**
+  `elaborate : Cypher.Query → Except String GraphIR.Plan` and `compileCypher`
+  (exported as `orchid_lean_compile_cypher`), with kernel-checked end-to-end
+  theorems:
+  - `end_to_end` (general composition schema)
+  - `end_to_end_return`
+  - `end_to_end_match_where_return`
+  - `end_to_end_match_hop_where_return` (directed `->` and `<-`, named & anonymous relationships)
+  - `end_to_end_unwind_return` and `end_to_end_unionAll`
+- **PostgreSQL lowering & differential testing:**
+  `src/sqlrender.rs` lowers optimized SQL IR to PostgreSQL (JSONB boxing, list
+  ops, maps, `collectDistinct`, temporal lowering, UDFs, table functions,
+  dependent window tables). 34/34 differential tests match `specRun` row-for-row;
+  1,412 TCK scenarios pass end-to-end on local PostgreSQL.
 
-Each candidate pairs a cheaper relational plan with the condition that makes it equivalent. A rule can join the verified optimizer once its proof preserves the result rows, their multiplicities, the required order, and the output contract.
+---
+
+## Next priorities
+
+### 1. Close the production frontend trust gap
+By default `src/main.rs` still compiles through OrchidDB's Rust frontend
+(`prepare` → `src/graphir.rs` → `orchid_lean_compile`); the verified path is
+opt-in via `--lean-frontend`.
+- **Make `--lean-frontend` the default** once it is differentially tested
+  against the Rust frontend and PostgreSQL on real workloads.
+- **Move unverified Rust Graph IR rewrites into Lean:**
+  `graphir::elide_disjoint_match_histories` (soundness proved in
+  `HistoryElide.lean`, but still executed in Rust) and `src/comprehension.rs`
+  transform Graph IR outside Lean. Run them inside the verified pipeline (or
+  handle them in `Elaborate`).
+- **Extend `CypherLean/Elaborate/` to production feature parity:**
+  anonymous pattern nodes, path variable bindings, `EXISTS { ... }` subqueries,
+  list comprehensions, `WITH` chaining, and mapping-declared UDFs / table
+  functions / dependent window tables.
+
+### 2. Widen `elaboration_correct`, `end_to_end`, and completeness
+- **Carry correctness through `OPTIONAL MATCH` and aggregation:** start with
+  `MATCH (p:Person) OPTIONAL MATCH (p)-[:KNOWS]->(e:Employee) RETURN p.id AS id, count(e.name) AS n`.
+  Prove that Cypher and optimized SQL IR form the same groups and count the
+  same non-null names (null-padded rows for unmatched sources, duplicate
+  contributions for parallel edges, grouping by projected keys), and compose
+  into `end_to_end`.
+- **Cover the remaining core clauses:** multi-hop chains, undirected hops,
+  variable-length trails (`*1..`), `WITH`, `DISTINCT`, `ORDER BY`, and
+  `EXISTS { ... }`, working toward a general `elaboration_correct` over all
+  queries `elaborate` accepts (including error preservation on `Except.error`).
+- **Widen the compile-success guarantee** beyond `compileCypher_complete_hop`
+  to the same clauses as they gain `end_to_end` theorems.
+
+### 3. Next verified SQL & graph optimizations
+Each rule joins `optimizeFor` once its proof preserves result rows,
+multiplicities, required order, and `ResultContract`.
+- **Wire the proved rewrites into `optimizeFor`:** optional-branch elimination
+  (`OptionalElim.lean`, with schema evidence for the cardinality bound),
+  history-free DAG trails, and `UNION`-deduplicated reachability for recursive
+  `EXISTS` (`RecTrailReduce.lean`). Each needs a syntactic pass plus a
+  checker that establishes its side conditions.
 
 | Candidate | Example rewrite | What to prove |
 |---|---|---|
-| Eliminate a redundant endpoint join | For `MATCH (p:Person)-[:KNOWS]->(e:Employee) RETURN e.id AS id`, read the employee ID from the edge’s foreign key and omit the join to employees. | Every surviving edge refers to exactly one employee on the full composite key. The projected value equals the referenced key component, and the query uses no other employee properties or filters. Parallel edges still produce separate rows. |
-| Remove an unused optional branch | For `MATCH (p:Person) OPTIONAL MATCH (p)-[:HAS_PROFILE]->(x:Profile) RETURN p.name AS name`, scan only people if each person can match at most one profile. | With zero matches, null padding contributes one row. With one match, projection contributes that same row. The cardinality bound must cover matching edges as well as target nodes, since two edges would duplicate the name. |
-| Convert a filtered outer join to an inner join | After an optional employee match, `WITH p, e WHERE e.name IS NOT NULL` lets SQL use an inner join. | The downstream predicate rejects every null-padded row under three-valued logic. A predicate inside the optional pattern has different scope and must still preserve an unmatched person. |
-| Evaluate existence as a semijoin | For `WHERE EXISTS { MATCH (p)-[:KNOWS]->(:Employee) }`, stop searching for each person after the first witness. | A source row survives exactly when the correlated pattern has a match. Multiple witnesses contribute one decision, and repeated source rows each retain their own decision and position. |
-| Prune columns through a subquery | If an outer query reads only an employee name, carry just that value and the columns still needed by inner operators. | Track dependencies through join keys, filters, grouping, and sorting. In particular, dropping an ID before `DISTINCT` can merge two employees with the same name even when the outer query never displays the ID. |
+| Prune columns through a subquery | If an outer query reads only an employee name, carry just that value and the columns still needed by inner operators. | Track dependencies through join keys, filters, grouping, and sorting. Dropping an ID before `DISTINCT` can merge two employees with the same name even when the outer query never displays the ID. |
 | Push a row limit into ordered union branches | For two branches combined with `UNION ALL`, take the first `k` rows of each under the final ordering, then merge and take the first `k` overall. | Under a common total ordering with a unique tie-breaker, every discarded row already has at least `k` predecessors in its own branch. For `SKIP s LIMIT k`, retain `s + k` rows per branch and apply the offset only after the merge. |
 
-### Proving endpoint join elimination from a foreign key
+### 4. Ordering contract, database constraints, & PostgreSQL parity
+- **Close remaining PostgreSQL TCK gaps:** fix the remaining non-temporal
+  PostgreSQL TCK failures (currently 1 `pg_err` and 20 `pg_diff`), then
+  address temporal precision/timezone alignment where PostgreSQL's microsecond
+  timestamps differ from openCypher's nanosecond spec.
+- **Prove which result orders a client can observe:** for an unordered query,
+  compare bags (`List.Perm`) so every duplicate counts. For `ORDER BY`,
+  characterize permitted permutations within ties and prove that when sort keys
+  determine a unique order, `SKIP` and `LIMIT` select the same sequence on both
+  sides.
+- **Connect mapped keys to SQL DDL constraints:** model primary keys, `NOT NULL`
+  endpoint columns, unique indexes, and composite foreign keys so they directly
+  imply the `ValidDb`, `RefIntegrity`, and cardinality hypotheses (including
+  multi-tenant composite keys `(tenant, id)`).
+- **Extend equivalence through PostgreSQL rendering:** begin with scans,
+  projections, equality filters, and joins (including `LEFT JOIN … ON`
+  predicate placement for optional hops) over a stated scalar fragment. Give
+  emitted SQL constructs a PostgreSQL semantics—or move rendering for the core
+  fragment into Lean—and prove that decoding results matches `Sql.evalQuery`
+  under the ordering contract.
 
-In the `KNOWS` example above, the mapping pairs `links.(tenant, employee_id)` with `employees.(tenant, id)`. Prove a lemma for one link row first. Referential integrity supplies an employee matching both key components, and node-key uniqueness makes that employee unique. Projecting `employees.id` therefore yields exactly one copy of `links.employee_id` for that link. Applying the lemma to each link preserves duplicate results when several links reach the same employee. [Example mapping](examples/mapping.json)
-
-The compiler theorem assumes `ValidDb`, which supplies uniqueness. A candidate optimizer rule would also carry evidence of the target-existence condition for the specific foreign key it uses. Lean’s `RefIntegrity` already implies that condition. It matters even when the query reads only the ID: a dangling link would contribute an extra row if the join were removed. [Key discipline](CypherLean/Mapping.lean) · [Referential integrity](CypherLean/Proof/WellFormed.lean) · [Compiler theorem](CypherLean/Proof/EndToEnd.lean)
-
-## Possible graph optimizations
-
-- **Start with reachability for recursive `EXISTS`.** For two bound nodes, consider `EXISTS { MATCH (a)-[:R*1..]->(b) }` with no path-dependent predicates. Prove that a recursive SQL query seeded with the one-hop neighbors of `a`, deduplicating reached node keys with `UNION`, gives the same Boolean answer as enumerating edge-distinct trails. For distinct endpoints, a shortest witness never repeats a node. When `a = b`, a positive-length witness requires a cycle back to the origin, which is why the seed starts one hop out. This would let SQL explore a shared destination once even when many routes reach it.
-- **Omit visited-edge history on directed acyclic traversals.** If a rank strictly increases on every traversed edge, a directed walk cannot revisit a node or reuse an edge. Prove that removing the visited-edge array and membership check from the recursive SQL preserves every emitted trail. Keep `UNION ALL` so parallel edges and distinct routes to the same node retain their multiplicities.
-- **Infer graph cardinality bounds from relational keys.** Prove that a uniqueness constraint on a relationship table’s full source key, together with a unique target lookup, gives each source at most one outgoing match for that relationship type. Such a theorem would let the compiler apply the optional-branch elimination above directly from schema evidence. A unique source–target pair alone still permits one source to reach several targets.
-
-## Phases (each ends sorry-free and building)
-1. **Spec**: `Cypher/Syntax` (faithful AST, JSON), `Cypher/Value` (null, bool,
-   Int64 with overflow errors, float, string, list, map, node, relationship,
-   path), `Cypher/Graph` (multi-label property graph), `Cypher/Semantics`
-   (Francis et al. 2018 + openCypher 9 functions). Executable.
-2. **Rust bridge + TCK**: Rust emits the Lean AST straight from the parse tree
-   (no normalization); run the TCK against the Lean semantics and log
-   disagreements. Temporal types come after the core passes.
-3. **Graph IR widening**: `GVal` gets lists and maps of graph values; Graph IR
-   gets constructors elaboration needs; repair the lowering proofs.
-4. **Elaborator**: Lean `elaborate : Query → Except String Plan`, with
-   `elaboration_correct` over mapped-shape graphs (`embed (graphOf m db)`) and
-   `elaboration_complete`.
-5. **Optimizer**: `RewritesTo`, rules (projection elimination, filter
-   merge/swap, …), `optimization_correct`.
-6. **Pipeline**: FFI entry point from AST JSON, `end_to_end`, switch the
-   cypher-lean CLI, then OrchidDB's mapped engine.
-
-## Status
-
-**Phase 1–6 (2026-11-27): end-to-end verified pipeline built with zero `sorry`.**
-- **Temporal types (Phase A):** `CypherLean/Cypher/Temporal.lean` models `Date`,
-  `LocalTime`, `Time`, `LocalDateTime`, `DateTime`, and `Duration` with ISO-8601
-  parsing/formatting, comparison/ordering, temporal property accessors, and
-  arithmetic, wired into `Value`, `Graph`, `Functions`, and `Json`.
-- **Graph IR & `Scalar` widening:** `ArithOp` (`mod`, `pow`), `Scalar` (`cypherEq`,
-  `equiv`, `neg`, `strPred`, `evalFn`), and `GVal` (`gpath`, `list`, `map`)
-  widened while keeping all existing lowering proofs green.
-- **Elaborator & `elaboration_correct`:**
-  - `CypherLean/Elaborate/Embed.lean`: `CypherScalar`, `embedGraph`, `ValRel`
-    (exact float-bit correspondence, lists, maps, nodes, relationships).
-  - `CypherLean/Elaborate/Expr.lean`: `elabExpr` + `elabExpr_correct`.
-  - `CypherLean/Elaborate/Query.lean` & `CypherLean/Elaborate/Clauses.lean`:
-    `elaborate : Cypher.Query → Except String GraphIR.Plan` (rejecting unsafe or
-    unsupported queries with actionable diagnostics) and kernel-checked
-    `elaboration_correct_match_where_return`, `elaboration_correct_return`, and
-    `elaboration_correct_unionAll`.
-- **Recursive SQL (`WITH RECURSIVE`) & unbounded trails:**
-  - `CypherLean/Proof/Recursive.lean`: `Sql.RecQuery`, semi-naive `evalRecLoop` /
-    `evalRecQuery`, `evalRecLoop_fixpoint`, `evalRecQuery_fixpoint`,
-    `walksFrom_nil_of_gt_edges`, and `expandUnbounded_complete`.
-- **Certified SQL Optimizer (`optimization_correct`):**
-  - `CypherLean/Optimize/Rewrite.lean`: `RewritesTo`, `rewritesTo_sound`,
-    derivation-emitting `optimize` / `optimizeSql`, `optimization_correct`, and
-    `ResultContract_optimize`.
-  - `CypherLean/Optimize/Decorrelate.lean` (`decorrelateSql_sound`) and
-    `CypherLean/Optimize/CountDecorrelate.lean` (`countDecorrelate_sound`): LATERAL
-    decorrelation, composed with the filter simplifier as `optimizeFor m` in
-    `CypherLean/Optimize/Pipeline.lean` (`optimizeFor_correct`, `ResultContract_optimizeFor`).
-- **End-to-End Composition & FFI (`end_to_end`):**
-  - `CypherLean/Proof/EndToEnd.lean`: `compileOptimized_verified`, `compileCypher`,
-    `end_to_end`, `end_to_end_match_where_return`, `end_to_end_return`.
-  - `CypherLean/FFI.lean`: `orchid_lean_compile` runs `compileOptimized`;
-    `orchid_lean_compile_cypher` runs `check → elaborate → lowerPlan → optimizeFor`.
-- **Spec + TCK harness:**
-  - `CypherLean/Cypher/{Syntax,Temporal,Value,Graph,Functions,Semantics,Check,Json,Run}.lean`.
-  - Trust boundary: OrchidDB's ANTLR parser + parse-tree lowering
-    (`orchiddb/src/language/cypher/parser`), then `src/cypherast.rs`.
-  - Run: `make test` (proofs + native static lib + `cargo test --locked`), and
-    `python3 tools/tck_spec.py` (needs `lark`, `json5`).
+---
 
 ## Open questions
-- Result order: the spec fixes graph iteration order and a stable ORDER BY, and
-  theorems state list equality. If an elaboration step must reorder, relax to
-  `List.Perm` outside ORDER BY.
-- Procedures (`CALL`): semantics are parameterized by a procedure environment.
+- **Result order:** the spec fixes graph iteration order and a stable `ORDER BY`,
+  and current theorems state exact list equality. If an elaboration or
+  optimization step must reorder outside `ORDER BY`, relax those theorems to
+  `List.Perm`.
+- **Procedures (`CALL`):** semantics are parameterized by a procedure
+  environment; decide which read-only procedures (if any) should lower to SQL
+  table functions.

@@ -140,6 +140,8 @@ inductive AggKind where
   | engineFunction | countRows | countBulk | countDistinct | countIf | sum | avg | min | max
   | sumOrZero | avgOrZero | avgOrNull | minOrNull | maxOrNull | stDev | stDevP
   | percentileCont | percentileDisc | collectRows | collectNonNull | collectTraversers
+  /-- Internal reduction of a list lambda, including NULL projections. -/
+  | collectList
   deriving ToJson, FromJson, Repr, DecidableEq
 
 structure AggCall where

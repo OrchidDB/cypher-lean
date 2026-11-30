@@ -211,4 +211,218 @@ theorem elaboration_correct_unionAll
           (ih (fun r hr => hns r (List.mem_cons_of_mem _ hr)))
     exact aux r₂ g₂ hrel2 hnames2
 
+/-! ## 3. `UNWIND [e₁, …, eₙ] AS v RETURN items [SKIP s] [LIMIT l]` -/
+
+private theorem rowRel_bindV' {G : PGraph CypherScalar} {r : Cypher.Row} {gr : BRow CypherScalar}
+    (hrel : RowRel G r gr) (x : String) {v : Value} {gv : GVal CypherScalar}
+    (hv : ValRel G v gv) :
+    RowRel G (r.bindV x v) (setB gr x gv) := by
+  intro k w hlk
+  unfold Row.bindV at hlk
+  by_cases hkx : k = x
+  · subst hkx
+    have : ((r.filter fun p => p.1 != k) ++ [(k, v)]).lookup k = some v := by
+      clear hrel hlk
+      induction r with
+      | nil => simp [List.lookup]
+      | cons p rest ih =>
+        simp only [List.filter_cons]
+        by_cases hp : p.1 = k
+        · simp [hp, ih]
+        · have hne : (p.1 != k) = true := by simp [hp]
+          have hbeq : (k == p.1) = false := by simp [Ne.symm hp]
+          simp [hne, List.lookup, hbeq, ih]
+    rw [this] at hlk; cases hlk
+    simp [setB, hv]
+  · have hne : ((r.filter fun p => p.1 != x) ++ [(x, v)]).lookup k = r.lookup k := by
+      clear hrel hlk
+      induction r with
+      | nil =>
+        have hbeq : (k == x) = false := by simp [hkx]
+        simp [List.lookup, hbeq]
+      | cons p rest ih =>
+        simp only [List.filter_cons]
+        by_cases hpx : p.1 = x
+        · subst hpx
+          have hbeq : (k == p.1) = false := by simp [hkx]
+          simp [List.lookup, hbeq, ih]
+        · have hne' : (p.1 != x) = true := by simp [hpx]
+          simp only [hne', ↓reduceIte, List.cons_append, List.lookup]
+          by_cases hpk : k = p.1
+          · subst hpk; simp
+          · have hbeq : (k == p.1) = false := by simp [hpk]
+            simp [hbeq, ih]
+    rw [hne] at hlk
+    simpa [setB, hkx] using hrel k w hlk
+
+private theorem elabExprList_denote (G : PGraph CypherScalar)
+    (params : List (String × Value)) (procs : Procs)
+    (es : List Cypher.Expr) {ges : List GraphIR.Expr}
+    (helab : elabExprList es = .ok ges)
+    {vs : List Value}
+    (heval : evalEs ⟨embedGraph G, params, procs⟩ none [] es = .ok vs)
+    (hcore : ∀ e ∈ es, CoreExpr G ⟨embedGraph G, params, procs⟩ [] emptyRow e) :
+    ∃ fs, denoteAll (α := CypherScalar) ges = some fs ∧
+      Forall2 (fun v f => ValRel G v (f emptyRow)) vs fs := by
+  induction es generalizing ges vs with
+  | nil =>
+    simp only [elabExprList, pure_ok, Except.ok.injEq] at helab; subst helab
+    simp only [evalEs, pure_ok, Except.ok.injEq] at heval; subst heval
+    exact ⟨[], rfl, .nil⟩
+  | cons e rest ih =>
+    simp only [elabExprList, bind_ok, pure_ok, Except.ok.injEq] at helab
+    obtain ⟨ge, hge, grest, hgrest, rfl⟩ := helab
+    simp only [evalEs, bind_ok, pure_ok, Except.ok.injEq] at heval
+    obtain ⟨v0, hv0, vrest, hvrest, rfl⟩ := heval
+    have hempty : RowRel G [] emptyRow := fun _ _ h => by cases h
+    obtain ⟨f0, hf0, hvr0⟩ := elabExpr_correct hempty
+      (hcore e (List.mem_cons_self ..)) hge hv0
+    obtain ⟨frest, hfrest, hvrest'⟩ := ih hgrest hvrest (fun x hx => hcore x (List.mem_cons_of_mem _ hx))
+    refine ⟨f0 :: frest, ?_, .cons hvr0 hvrest'⟩
+    simp [denoteAll, hf0, hfrest]
+
+private theorem elaborate_unwind_return_eq (es : List Cypher.Expr) (v : String)
+    (items : List Cypher.Item) (skip limit : Option Cypher.Expr)
+    (hnoAgg : itemsAgg items = false)
+    {plan : GraphIR.Plan}
+    (helab : elaborate (.mk [.unwind (.list es) v, .return (.mk false false items [] skip limit)] []) = .ok plan) :
+    ∃ ges gitems sk lim,
+      elabExprList es = .ok ges ∧
+      items.mapM (fun | .mk e name _ => do pure (⟨name, ← elabExpr e⟩ : ProjectionItem)) = .ok gitems ∧
+      elabConstNat "SKIP" skip = .ok sk ∧
+      elabConstNat "LIMIT" limit = .ok lim ∧
+      plan = ⟨cypherPolicy, .graphReturn (gitems.map ProjectionItem.alias) .rowSet
+        (match sk, lim with
+          | none, none => .graphProject .replaceScope gitems .propagateError
+              (.graphUnwind (.list ges) v false .graphOneRow)
+          | s, l => .graphSlice (s.getD 0) l none (.graphProject .replaceScope gitems .propagateError
+              (.graphUnwind (.list ges) v false .graphOneRow)))⟩ := by
+  simp only [elaborate, elabClauses, elabUnions, elabClause, elabExpr, elabProjection, hnoAgg,
+    Bool.false_eq_true, if_false, List.nil_append, List.isEmpty_nil, if_true,
+    bind_ok, pure_ok, Except.ok.injEq] at helab
+  obtain ⟨root0, ⟨⟨uNode, uScope, uIsRet⟩, ⟨ge, ⟨ges, hges, rfl⟩, huNode⟩, hrest⟩, root1, hr1, rfl⟩ := helab
+  cases huNode; cases hr1
+  simp only [Bool.false_eq_true, if_false, bind_ok, pure_ok, Except.ok.injEq] at hrest
+  obtain ⟨⟨retNode, retFields, retIsRet⟩,
+    ⟨⟨sliceNode, sliceFields⟩,
+      ⟨gitems, hgitems, ⟨pNode, pFields⟩, hpNode, y1, hy1, sk, hsk, lim, hlim, hslice⟩,
+      hretNode⟩, hfinal⟩ := hrest
+  cases hpNode; cases hy1; cases hslice; cases hretNode
+  simp only [if_true, Except.ok.injEq] at hfinal
+  subst hfinal
+  exact ⟨ges, gitems, sk, lim, hges, hgitems, hsk, hlim, rfl⟩
+
+/-- **Elaboration correctness for `UNWIND [e₁, …, eₙ] AS v RETURN items [SKIP s] [LIMIT l]`:**
+If an `UNWIND` list literal followed by a plain `RETURN` elaborates to `plan` and
+evaluates on `embedGraph G` to `.ok rows`, then `CypherLean.run G plan` returns
+`some grows` in exact `Forall2 (OutRowRel G)` correspondence with `rows`. -/
+theorem elaboration_correct_unwind_return
+    (G : PGraph CypherScalar) (params : List (String × Value)) (procs : Procs)
+    (es : List Cypher.Expr) (v : String)
+    (items : List Cypher.Item) (skip limit : Option Cypher.Expr)
+    (hnoAgg : itemsAgg items = false)
+    (hnd : (items.map fun | .mk _ n _ => n).Nodup)
+    (hcoreEs : ∀ e ∈ es, CoreExpr G ⟨embedGraph G, params, procs⟩ [] emptyRow e)
+    (hcoreItems : ∀ it ∈ items, ∀ r gr, RowRel G r gr → CoreExpr G ⟨embedGraph G, params, procs⟩ r gr it.expr)
+    {plan : GraphIR.Plan}
+    (helab : elaborate (.mk [.unwind (.list es) v, .return (.mk false false items [] skip limit)] []) = .ok plan)
+    {rows : List Cypher.Row}
+    (hrun : Cypher.run ⟨embedGraph G, params, procs⟩
+      (.mk [.unwind (.list es) v, .return (.mk false false items [] skip limit)] []) = .ok rows) :
+    ∃ grows, CypherLean.run G plan = some grows ∧ Forall2 (OutRowRel G) rows grows := by
+  obtain ⟨ges, gitems, sk, lim, hges, hgitems, hsk, hlim, rfl⟩ :=
+    elaborate_unwind_return_eq es v items skip limit hnoAgg helab
+  unfold Cypher.run at hrun
+  change ((evalClause ⟨embedGraph G, params, procs⟩ [[]] (.unwind (.list es) v) >>=
+    fun t1 => evalClause ⟨embedGraph G, params, procs⟩ t1 (.return (.mk false false items [] skip limit)) >>=
+    fun t2 => Except.ok t2) >>= fun r0 => Except.ok r0) = .ok rows at hrun
+  simp only [bind_ok, Except.ok.injEq] at hrun
+  obtain ⟨r0, ⟨t1, hunw, ⟨t2, hret, ht2⟩⟩, hr1⟩ := hrun
+  subst ht2; subst hr1
+  change ((do
+    let u0 ← (do
+      match ← (do return Value.list (← evalEs ⟨embedGraph G, params, procs⟩ none [] es)) with
+      | .null => pure []
+      | .list xs => pure (xs.map (Row.bindV [] v))
+      | x => pure [Row.bindV [] v x])
+    pure [u0]) >>= fun out => pure out.flatten) = .ok t1 at hunw
+  simp only [bind_ok, pure_ok, Except.ok.injEq, List.flatten_cons, List.flatten_nil,
+    List.append_nil] at hunw
+  obtain ⟨out, ⟨u0, ⟨val, ⟨vs, hvs, rfl⟩, hu0⟩, rfl⟩, rfl⟩ := hunw
+  simp only [pure_ok, Except.ok.injEq] at hu0
+  subst hu0
+  simp only [List.flatten_cons, List.flatten_nil, List.append_nil] at hret
+  obtain ⟨ufs, hufs, huvs⟩ := elabExprList_denote G params procs es hges hvs hcoreEs
+  have hempty : RowRel G [] emptyRow := fun _ _ h => by cases h
+  have huRowRel : Forall2 (RowRel G) (vs.map (Row.bindV [] v))
+      (ufs.map fun (f : Den CypherScalar) => setB emptyRow v (f emptyRow)) :=
+    huvs.map (fun _ _ hv => rowRel_bindV' hempty v hv)
+  obtain ⟨fs, hfs⟩ := projItems_denote items hgitems
+  have hnamesEq := projItems_aliases items hgitems
+  have hgnd : (gitems.map (·.alias)).Nodup := hnamesEq ▸ hnd
+  change (evalProjection ⟨embedGraph G, params, procs⟩ (vs.map (Row.bindV [] v))
+    (.mk false false items [] skip limit) >>= fun ps => pure (ps.map Prod.fst)) = .ok t2 at hret
+  simp only [bind_ok, pure_ok] at hret
+  obtain ⟨ps, hps, rfl⟩ := hret
+  rw [evalProjection_plain _ _ _ _ _ hnoAgg] at hps
+  simp only [bind_ok, pure_ok, applyWindow] at hps
+  obtain ⟨projected, hproj, skv, hskv, limv, hlimv, rfl⟩ := hps
+  have hsk_eq := elabConstNat_skip ⟨embedGraph G, params, procs⟩ skip sk skv hsk hskv
+  have hlim_eq := elabConstNat_limit ⟨embedGraph G, params, procs⟩ limit lim limv hlim hlimv
+  have hprojRel : Forall2 (fun (p : Cypher.Row × Cypher.Row × Option (List Cypher.Row)) gr =>
+      OutRowRel G p.1 (gitems.map fun it => (it.alias, gr it.alias)))
+      projected ((ufs.map fun f => setB emptyRow v (f emptyRow)).map (projectRow fs)) := by
+    have aux : ∀ (rs : List Cypher.Row) (grs : List (BRow CypherScalar))
+        (ps' : List (Cypher.Row × Cypher.Row × Option (List Cypher.Row))),
+        Forall2 (RowRel G) rs grs →
+        rs.mapM (fun r => do return (← evalItems ⟨embedGraph G, params, procs⟩ none r items, r, none)) = .ok ps' →
+        Forall2 (fun (p : Cypher.Row × Cypher.Row × Option (List Cypher.Row)) gr =>
+          OutRowRel G p.1 (gitems.map fun it => (it.alias, gr it.alias)))
+          ps' (grs.map (projectRow fs)) := by
+      intro rs grs ps' hrel hm
+      induction hrel generalizing ps' with
+      | nil =>
+        simp only [List.mapM_nil, pure_ok] at hm; subst hm; exact .nil
+      | @cons r gr rs' grs' hr htail ih =>
+        simp only [List.mapM_cons, bind_ok, pure_ok] at hm
+        obtain ⟨p0, ⟨out0, hout0, rfl⟩, prest, hprest, rfl⟩ := hm
+        exact .cons
+          (evalItems_rowRel hr items gitems fs out0 hgitems hfs
+            (fun it hit => hcoreItems it hit r gr hr) hout0 hgnd)
+          (ih prest hprest)
+    exact aux _ _ projected huRowRel hproj
+  have hwinRel : Forall2 (OutRowRel G)
+      (((match limv with | some n => (projected.drop skv).take n | none => projected.drop skv).map
+          fun (p : Cypher.Row × Cypher.Row × Option (List Cypher.Row)) => (p.1, p.2.1)).map Prod.fst)
+      ((match lim with
+        | some n => (((ufs.map fun (f : Den CypherScalar) => setB emptyRow v (f emptyRow)).map (projectRow fs)).drop (sk.getD 0)).take n
+        | none => ((ufs.map fun (f : Den CypherScalar) => setB emptyRow v (f emptyRow)).map (projectRow fs)).drop (sk.getD 0)).map
+        fun (x : BRow CypherScalar) => (gitems.map ProjectionItem.alias).map fun f => (f, x f)) := by
+    rw [hsk_eq, hlim_eq]
+    have hdrop := Forall2.drop skv hprojRel
+    cases limv with
+    | none =>
+      rw [List.map_map]
+      exact hdrop.map (f := fun (p : Cypher.Row × Cypher.Row × Option (List Cypher.Row)) => p.1)
+        (g := fun (x : BRow CypherScalar) => (gitems.map ProjectionItem.alias).map fun f => (f, x f))
+        (fun p gr h => by simpa [List.map_map, Function.comp_def] using h)
+    | some n =>
+      rw [List.map_map]
+      exact (Forall2.take n hdrop).map (f := fun (p : Cypher.Row × Cypher.Row × Option (List Cypher.Row)) => p.1)
+        (g := fun (x : BRow CypherScalar) => (gitems.map ProjectionItem.alias).map fun f => (f, x f))
+        (fun p gr h => by simpa [List.map_map, Function.comp_def] using h)
+  cases sk with
+  | none =>
+    cases lim with
+    | none =>
+      simp only [Option.getD_none, List.drop_zero] at hwinRel
+      refine ⟨_, ?_, hwinRel⟩
+      simp [CypherLean.run, policySupported, cypherPolicy, runQuery, runReturn, eval, hufs, hfs]
+    | some l =>
+      refine ⟨_, ?_, hwinRel⟩
+      simp [CypherLean.run, policySupported, cypherPolicy, runQuery, runReturn, eval, hufs, hfs]
+  | some s =>
+    refine ⟨_, ?_, hwinRel⟩
+    simp [CypherLean.run, policySupported, cypherPolicy, runQuery, runReturn, eval, hufs, hfs]; rfl
+
 end CypherLean.Elaborate

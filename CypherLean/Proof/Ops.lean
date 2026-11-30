@@ -58,11 +58,6 @@ theorem nodes_filter (m : Mapping) (db : Tables α) (p : String → Bool) (nm : 
     exact List.filter_eq_nil_iff.mpr fun n hn => by
       obtain ⟨r, _, rfl⟩ := List.mem_map.mp hn; simp [nodeOf, hy]
 
-theorem Forall2.of_map {R : β → γ → Prop} {f : δ → β} {g : δ → γ} :
-    ∀ {l : List δ}, (∀ x ∈ l, R (f x) (g x)) → Forall2 R (l.map f) (l.map g)
-  | [], _ => .nil
-  | x :: xs, h => .cons (h x (by simp)) (Forall2.of_map fun y hy => h y (by simp [hy]))
-
 theorem lookupCol_last (S : Stack α) (lv : Level α) (row : Row α) (c : String) :
     lookupCol (S ++ [lv ++ [row]]) S.length lv.length c = row c := by
   simp [lookupCol]

@@ -193,18 +193,6 @@ def stageRows (d : Option (List String)) (keys : List (Den α × SortDir × Null
     | some fs => uniqueBy (fun x => fs.map x) rs
     | none => rs))
 
-theorem evalItems_append (db : Tables α) (T : Stack α) (grp : List (Level α)) (a b : List (Sql.Expr × String)) :
-    evalItems db T grp (a ++ b) = evalItems db T grp a ++ evalItems db T grp b := by
-  induction a with
-  | nil => rfl
-  | cons x xs ih => simp [evalItems, ih]
-
-theorem evalItems_length (db : Tables α) (T : Stack α) (grp : List (Level α)) (items : List (Sql.Expr × String)) :
-    (evalItems db T grp items).length = items.length := by
-  induction items with
-  | nil => rfl
-  | cons x xs ih => simp [evalItems, ih]
-
 theorem lowerSortKeysLoop_ok {m : Mapping} {db : Tables α} (hv : ValidDb m db) (ctx : Ctx) (fields : List String) :
     ∀ (base : Nat) (keys : List SortKey) (extra : List (Sql.Expr × String)) (ord : List (Nat × SortDir × NullsOrder)),
       fields.length ≤ base →

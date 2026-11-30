@@ -221,24 +221,6 @@ private theorem itemListShiftDown_map_nullRow (k : Nat) :
   | [] => rfl
   | _ :: tl => by simp [itemListShiftDown, itemListShiftDown_map_nullRow k tl]
 
-private theorem evalKeys_eq_evalValues (db : Tables α) (S : Stack α) :
-    ∀ ks : List Expr, evalKeys db S ks = evalValues db S [] ks
-  | [] => rfl
-  | _ :: rest => congrArg (_ :: ·) (evalKeys_eq_evalValues db S rest)
-
-private theorem holdsAll_eq_evalValues (db : Tables α) (S : Stack α) :
-    ∀ fs : List Expr, holdsAll db S fs = (evalValues db S [] fs).all isTrue
-  | [] => rfl
-  | _ :: rest => by simp [holdsAll, evalValues, holdsAll_eq_evalValues db S rest]
-
-private theorem flatMap_congr {β γ : Type} {xs : List β} {f g : β → List γ}
-    (h : ∀ x ∈ xs, f x = g x) : xs.flatMap f = xs.flatMap g := by
-  induction xs with
-  | nil => rfl
-  | cons a tl ih =>
-    simp only [List.flatMap_cons, h a (List.mem_cons_self ..),
-      ih (fun x hx => h x (List.mem_cons_of_mem _ hx))]
-
 theorem evalSelect_mk_congr (db : Tables α)
     (S S' : Stack α) (d : Bool) (items items' : List (Expr × String))
     (froms froms' : List From) (filter filter' : List Expr)
@@ -533,7 +515,7 @@ private theorem shiftDown_aux (db : Tables α) : ∀ n, ShiftP db n := fun n =>
         simp only [itemListShiftDown, crossItems]
         have hstep : (acc.flatMap fun cur => (evalItem db (S₁ ++ lv :: S₂) cur i).map fun row => cur ++ [row]) =
             (acc.flatMap fun cur => (evalItem db (S₁ ++ S₂) cur (i.shiftDown S₁.length)).map fun row => cur ++ [row]) := by
-          apply flatMap_congr
+          apply flatMap_congr'
           intro cur _
           rw [ihItem (by simp at hsz; omega) i S₁ S₂ lv cur (Nat.le_refl _) hno.1]
         rw [hstep]
@@ -549,7 +531,7 @@ private theorem shiftDown_aux (db : Tables α) : ∀ n, ShiftP db n := fun n =>
           simp only [fromsShiftDown, evalFroms]
           have hstep : (acc.flatMap fun cur => (evalItem db (S₁ ++ lv :: S₂) cur i).map fun row => cur ++ [row]) =
               (acc.flatMap fun cur => (evalItem db (S₁ ++ S₂) cur (i.shiftDown S₁.length)).map fun row => cur ++ [row]) := by
-            apply flatMap_congr
+            apply flatMap_congr'
             intro cur _
             rw [ihItem (by simp at hsz; omega) i S₁ S₂ lv cur (Nat.le_refl _) hno.1]
           rw [hstep]
@@ -566,7 +548,7 @@ private theorem shiftDown_aux (db : Tables α) : ∀ n, ShiftP db n := fun n =>
                 let ms := (crossItems db (S₁ ++ S₂) (itemListShiftDown S₁.length is) [cur]).filter fun lv' =>
                   isTrue (evalExpr db ((S₁ ++ S₂) ++ [lv']) [] (on.shiftDown S₁.length))
                 if ms.isEmpty then [cur ++ (itemListShiftDown S₁.length is).map fun _ => nullRow] else ms) := by
-            apply flatMap_congr
+            apply flatMap_congr'
             intro cur _
             have hlen := itemListShiftDown_map_nullRow (α := α) S₁.length is
             have hms :
@@ -708,7 +690,7 @@ theorem evalFroms_lateral_filter_pullup (db : Tables α) (S : Stack α)
   intro qLat qDer
   rw [evalFroms_append, evalFroms_append]
   simp only [evalFroms, List.filter_flatMap]
-  apply flatMap_congr
+  apply flatMap_congr'
   intro lv _
   have hbase : evalSelect db (S ++ [lv]) (Select.mk false items R_froms R_local none [] 0 none) =
       evalSelect db S qDer := by
@@ -1056,7 +1038,7 @@ private theorem decorrelate_aux (db : Tables α) : ∀ n, DecP db n := fun n =>
         have hstep :
             (acc.flatMap fun cur => (evalItem db S cur (i.decorrelate S.length)).map fun row => cur ++ [row]) =
             (acc.flatMap fun cur => (evalItem db S cur i).map fun row => cur ++ [row]) := by
-          apply flatMap_congr
+          apply flatMap_congr'
           intro cur _
           rw [ihItem (by simp at hsz; omega) i S cur (Nat.le_refl _)]
         rw [hstep]
@@ -1072,7 +1054,7 @@ private theorem decorrelate_aux (db : Tables α) : ∀ n, DecP db n := fun n =>
           have hstep :
               (acc.flatMap fun cur => (evalItem db S cur (i.decorrelate S.length)).map fun row => cur ++ [row]) =
               (acc.flatMap fun cur => (evalItem db S cur i).map fun row => cur ++ [row]) := by
-            apply flatMap_congr
+            apply flatMap_congr'
             intro cur _
             rw [ihItem (by simp at hsz; omega) i S cur (Nat.le_refl _)]
           rw [hstep]
@@ -1088,7 +1070,7 @@ private theorem decorrelate_aux (db : Tables α) : ∀ n, DecP db n := fun n =>
                 let ms := (crossItems db S is [cur]).filter fun lv' =>
                   isTrue (evalExpr db (S ++ [lv']) [] on)
                 if ms.isEmpty then [cur ++ is.map fun _ => nullRow] else ms) := by
-            apply flatMap_congr
+            apply flatMap_congr'
             intro cur _
             have hlen := itemListDecorrelate_map_nullRow (α := α) S.length is
             have hms :

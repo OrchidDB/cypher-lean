@@ -308,20 +308,6 @@ private theorem holdsAll_filter_of_holdsAll (db : Tables α) (S : Stack α) (p :
       exact holdsAll_filter_of_holdsAll db S p rest h.2
     · exact holdsAll_filter_of_holdsAll db S p rest h.2
 
-private theorem isTrue_cmpCell_eq_iff_m (a b : Option α) :
-    isTrue (cmpCell .eq a b) = true ↔ ∃ x, a = some x ∧ b = some x := by
-  cases a with
-  | none => simp [cmpCell, isTrue, truthOf]
-  | some x =>
-    cases b with
-    | none => simp [cmpCell, isTrue, truthOf]
-    | some y =>
-      simp only [cmpCell, cmpVal, isTrue, truthOf, Option.bind, Scalar.truth_ofBool,
-        beq_iff_eq, Option.some.injEq, decide_eq_true_eq]
-      constructor
-      · intro h; subst h; exact ⟨x, rfl, rfl⟩
-      · rintro ⟨z, h1, h2⟩; cases h1; cases h2; rfl
-
 private theorem holdsAll_isNotNull_iff (db : Tables α) (S : Stack α) (sk : List Expr) :
     holdsAll db S (sk.map Expr.isNotNull) = true ↔
     (evalValues db S [] sk).any Option.isNone = false := by
@@ -566,7 +552,7 @@ private theorem holdsAll_mkJoinConds_iff (db : Tables α) (lv : Level α) (row :
       have hm := h i (List.mem_range.mpr hi')
       rw [List.getElem?_eq_getElem h1, List.getElem?_eq_getElem h2] at hm
       simp only [Option.join, Option.bind, id] at hm
-      obtain ⟨x, hx1, hx2⟩ := (isTrue_cmpCell_eq_iff_m _ _).mp hm
+      obtain ⟨x, hx1, hx2⟩ := (isTrue_cmpCell_eq_iff _ _).mp hm
       rw [hx1, hx2]
   · rintro ⟨hnone, rfl⟩ i hi
     have hi' : i < (evalValues db [lv] [] sk).length := by rw [hlenv]; exact List.mem_range.mp hi
@@ -578,7 +564,7 @@ private theorem holdsAll_mkJoinConds_iff (db : Tables α) (lv : Level α) (row :
         List.any_eq_true.mpr ⟨none, hval ▸ List.getElem_mem hi', rfl⟩
       rw [hnone] at this; cases this
     | some x =>
-      exact (isTrue_cmpCell_eq_iff_m (some x) (some x)).mpr ⟨x, rfl, rfl⟩
+      exact (isTrue_cmpCell_eq_iff (some x) (some x)).mpr ⟨x, rfl, rfl⟩
 
 private theorem flatMap_filter_unique_mem {β γ : Type} [DecidableEq β]
     (xs : List β) (x : β) (f : β → List γ) (p : β → γ → Bool)
@@ -1026,14 +1012,6 @@ private theorem magicSetsItems_map_nullRow :
   | .recTrail .. :: rest => by simp [magicSetsItems, magicSetsItems_map_nullRow rest]
   | .magicRecTrail .. :: rest => by simp [magicSetsItems, magicSetsItems_map_nullRow rest]
 
-private theorem flatMap_congr_m {β γ : Type} {xs : List β} {f g : β → List γ}
-    (h : ∀ x ∈ xs, f x = g x) : xs.flatMap f = xs.flatMap g := by
-  induction xs with
-  | nil => rfl
-  | cons x rest ih =>
-    simp only [List.flatMap_cons, h x (List.mem_cons_self ..),
-      ih (fun y hy => h y (List.mem_cons_of_mem x hy))]
-
 private theorem magicSets_aux (db : Tables α) :
     ∀ n,
     (∀ q : Query, sizeOf q ≤ n → evalSelect db [] (magicSets q) = evalSelect db [] q) ∧
@@ -1068,7 +1046,7 @@ private theorem magicSets_aux (db : Tables α) :
           | derived q =>
             simp only [magicSetsFroms, evalFroms]
             rw [ihF rest (by simp at hsz; omega)]
-            congr 1; apply flatMap_congr_m; intro lv _
+            congr 1; apply flatMap_congr'; intro lv _
             simp only [evalItem, ihQ q (by simp at hsz; omega)]
           | table _ | lateral _ | unnest _ | recTrail _ _ _ _ _ _ _ _ _ _ _ _ | magicRecTrail _ _ _ _ _ _ _ _ _ _ =>
             simp only [magicSetsFroms, evalFroms]
@@ -1076,7 +1054,7 @@ private theorem magicSets_aux (db : Tables α) :
         | leftJoin is on =>
           simp only [magicSetsFroms, evalFroms]
           rw [ihF rest (by simp at hsz; omega)]
-          congr 1; apply flatMap_congr_m; intro lv _
+          congr 1; apply flatMap_congr'; intro lv _
           rw [ihI is (by simp at hsz; omega) [lv], magicSetsItems_map_nullRow]
     · intro is hsz acc
       cases is with
@@ -1086,7 +1064,7 @@ private theorem magicSets_aux (db : Tables α) :
         | derived q =>
           simp only [magicSetsItems, crossItems]
           rw [ihI rest (by simp at hsz; omega)]
-          congr 1; apply flatMap_congr_m; intro lv _
+          congr 1; apply flatMap_congr'; intro lv _
           simp only [evalItem, ihQ q (by simp at hsz; omega)]
         | table _ | lateral _ | unnest _ | recTrail _ _ _ _ _ _ _ _ _ _ _ _ | magicRecTrail _ _ _ _ _ _ _ _ _ _ =>
           simp only [magicSetsItems, crossItems]

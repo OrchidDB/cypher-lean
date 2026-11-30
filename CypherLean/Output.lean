@@ -327,6 +327,10 @@ def Expr.outputType (m : Mapping) (s : TypeStack) : Expr → Option OutputType
     | .min | .max =>
       guard (t.isNumeric || t == .text || t == .boolean || t.isTemporal || t == .jsonb || t == .nullLit)
       return t
+    | .collectList =>
+      match t with
+      | .array _ | .jsonb => none
+      | _ => return .array t.resolved
     | .collect | .collectDistinct =>
       return if t == .jsonb then .jsonb else .array t.resolved
   | .sub q => do
@@ -440,7 +444,7 @@ private def checkExprLists (m : Mapping) (s : TypeStack) : List (List Expr) → 
     checkExprs m s false xs
     checkExprLists m s rest
 
-private def projectionTypes (m : Mapping) (s : TypeStack) : List (Expr × String) → Option OutputSchema
+def projectionTypes (m : Mapping) (s : TypeStack) : List (Expr × String) → Option OutputSchema
   | [] => some []
   | (e, n) :: rest => do return (n, ← e.outputType m s) :: (← projectionTypes m s rest)
 

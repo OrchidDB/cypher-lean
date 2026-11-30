@@ -262,9 +262,6 @@ private theorem lookupCol_rel {p : Nat} {name : String} {a b : Level α} (h : Le
     rw [getElem?_mid_ne pre suf rn ro q hq]
   | succ l => simp
 
-private theorem isTrue_ofBool (b : Bool) : isTrue (some (Scalar.ofBool b) : Option α) = b := by
-  simp [isTrue, truthOf, Scalar.truth_ofBool]
-
 private theorem eval_zeroCol {p : Nat} {name : String} {a b : Level α} (h : LevRel p name a b)
     (db : Tables α) (gb : List (Level α)) :
     evalExpr db [b] gb (zeroCol p name) = lookupCol [a] 0 p name := by
@@ -569,14 +566,6 @@ private theorem StackRel.dropLast_append {p : Nat} {name : String} {S1 S2 : Stac
   | cons t ts =>
     exact ⟨a, b, (t :: ts).dropLast ++ [lv], by simp [List.dropLast], by simp [List.dropLast], hab⟩
 
-private theorem flatMap_congr_mem {β γ : Type} {xs : List β} {f g : β → List γ}
-    (h : ∀ x ∈ xs, f x = g x) : xs.flatMap f = xs.flatMap g := by
-  induction xs with
-  | nil => rfl
-  | cons a tl ih =>
-    simp only [List.flatMap_cons, h a (List.mem_cons_self ..),
-      ih (fun x hx => h x (List.mem_cons_of_mem _ hx))]
-
 private theorem noCol_aux (db : Tables α) (p : Nat) (name : String) : ∀ n, NoColP db p name n := fun n =>
   Nat.strongRecOn (motive := NoColP db p name) n fun n ih => by
     have ihE := fun {m} (hm : m < n) => (ih m hm).1
@@ -759,7 +748,7 @@ private theorem noCol_aux (db : Tables α) (p : Nat) (name : String) : ∀ n, No
         simp only [crossItems]
         rw [ihCr (by simp at hsz; omega) rest S1 S2 _ (Nat.le_refl _) hnc.2 hsr]
         congr 1
-        apply flatMap_congr_mem
+        apply flatMap_congr'
         intro lv _
         rw [ihIt (by simp at hsz; omega) i S1 S2 lv (Nat.le_refl _) hnc.1 hsr]
     · intro fs S1 S2 acc hsz hnc hsr
@@ -772,7 +761,7 @@ private theorem noCol_aux (db : Tables α) (p : Nat) (name : String) : ∀ n, No
           simp only [evalFroms]
           rw [ihFr (by simp at hsz; omega) rest S1 S2 _ (Nat.le_refl _) hnc.2 hsr]
           congr 1
-          apply flatMap_congr_mem
+          apply flatMap_congr'
           intro lv _
           rw [ihIt (by simp at hsz; omega) i S1 S2 lv (Nat.le_refl _) hnc.1 hsr]
         | leftJoin is on =>
@@ -780,7 +769,7 @@ private theorem noCol_aux (db : Tables α) (p : Nat) (name : String) : ∀ n, No
           simp only [evalFroms]
           rw [ihFr (by simp at hsz; omega) rest S1 S2 _ (Nat.le_refl _) hnc.2 hsr]
           congr 1
-          apply flatMap_congr_mem
+          apply flatMap_congr'
           intro lv _
           have hc := ihCr (by simp at hsz; omega) is S1 S2 [lv] (Nat.le_refl _) hnc.1.1 hsr
           have hf : ∀ lv', isTrue (evalExpr db (S2 ++ [lv']) [] on) = isTrue (evalExpr db (S1 ++ [lv']) [] on) :=
@@ -881,20 +870,6 @@ private theorem evalItem_top_noCol (db : Tables α) {p : Nat} {name : String} {i
       hkf kf hnc.2]
   | magicRecTrail _ _ _ _ _ _ _ _ _ _ => rfl
 
-private theorem Forall2_flatMap_rel {β γ : Type} {R1 : β → β → Prop} {R2 : γ → γ → Prop}
-    {f g : β → List γ} :
-    ∀ {xs ys : List β}, Forall2 R1 xs ys → (∀ a b, R1 a b → Forall2 R2 (f a) (g b)) →
-      Forall2 R2 (xs.flatMap f) (ys.flatMap g)
-  | [], [], .nil, _ => .nil
-  | _ :: _, _ :: _, .cons h hrest, hfg => by
-    simp only [List.flatMap_cons]
-    exact Forall2.append (hfg _ _ h) (Forall2_flatMap_rel hrest hfg)
-
-private theorem Forall2_map_same {β γ : Type} {R : γ → γ → Prop} {f g : β → γ}
-    (h : ∀ x, R (f x) (g x)) : ∀ xs : List β, Forall2 R (xs.map f) (xs.map g)
-  | [] => .nil
-  | x :: xs => .cons (h x) (Forall2_map_same h xs)
-
 private theorem crossItems_top_noCol (db : Tables α) {p : Nat} {name : String} :
     ∀ (is : List Item), itemListNoColTop p is = true →
       ∀ {xs ys : List (Level α)}, Forall2 (LevRel p name) xs ys →
@@ -904,10 +879,10 @@ private theorem crossItems_top_noCol (db : Tables α) {p : Nat} {name : String} 
     simp only [itemListNoColTop, Bool.and_eq_true] at hnc
     simp only [crossItems]
     apply crossItems_top_noCol db rest hnc.2
-    apply Forall2_flatMap_rel h
+    refine Forall2.flatMap ?_ h
     intro a b hab
     rw [evalItem_top_noCol db hnc.1 hab]
-    exact Forall2_map_same (fun r => hab.append_right [r]) _
+    exact Forall2.of_map (fun r _ => hab.append_right [r])
 
 private theorem evalFroms_top_noCol (db : Tables α) {p : Nat} {name : String} :
     ∀ (fs : List From), fromsNoColTop p fs = true →
@@ -918,15 +893,15 @@ private theorem evalFroms_top_noCol (db : Tables α) {p : Nat} {name : String} :
     simp only [fromsNoColTop, Bool.and_eq_true] at hnc
     simp only [evalFroms]
     apply evalFroms_top_noCol db rest hnc.2
-    apply Forall2_flatMap_rel h
+    refine Forall2.flatMap ?_ h
     intro a b hab
     rw [evalItem_top_noCol db hnc.1 hab]
-    exact Forall2_map_same (fun r => hab.append_right [r]) _
+    exact Forall2.of_map (fun r _ => hab.append_right [r])
   | .leftJoin is on :: rest, hnc, xs, ys, h => by
     simp only [fromsNoColTop, Bool.and_eq_true] at hnc
     simp only [evalFroms]
     apply evalFroms_top_noCol db rest hnc.2
-    apply Forall2_flatMap_rel h
+    refine Forall2.flatMap ?_ h
     intro a b hab
     have hcr := crossItems_top_noCol db is hnc.1.1 (.cons hab .nil)
     have hfilt := Forall2.filter (p := fun lv' => isTrue (evalExpr db ([] ++ [lv']) [] on))
@@ -1276,11 +1251,6 @@ private theorem evalItem_countLateral (db : Tables α) (lv : Level α) (name v :
   simp [countLateral, evalItem, evalSelect, evalFroms, evalItems, evalExpr, holdsAll, window,
     orderRows_nil₀, lookupCol, lookupCell]
 
-private theorem evalItems_append (db : Tables α) (T : Stack α) (g : List (Level α)) :
-    ∀ xs ys : List (Expr × String), evalItems db T g (xs ++ ys) = evalItems db T g xs ++ evalItems db T g ys
-  | [], _ => rfl
-  | (_, _) :: rest, ys => by simp [evalItems, evalItems_append db T g rest ys]
-
 private theorem evalItems_keyItems (db : Tables α) (T : Stack α) (g : List (Level α)) :
     ∀ (corr : List Corr) (kns : List String),
       evalItems db T g ((corr.zip kns).map fun pr => (pr.1.innerE, pr.2)) =
@@ -1536,13 +1506,6 @@ private theorem groupBy_ne_nil {β δ : Type} [DecidableEq δ] (k : β → δ) :
     · simp
     · exact groupBy_ne_nil k n _ (by simp at hl; exact Nat.le_trans (List.length_filter_le _ _) (by omega)) g hg
 
-private theorem Forall2_flatMap_same {β γ : Type} {R : γ → γ → Prop} {f g : β → List γ} :
-    ∀ {xs : List β}, (∀ x ∈ xs, Forall2 R (f x) (g x)) → Forall2 R (xs.flatMap f) (xs.flatMap g)
-  | [], _ => .nil
-  | x :: xs, h => by
-    simp only [List.flatMap_cons]
-    exact Forall2.append (h x (List.mem_cons_self ..)) (Forall2_flatMap_same fun y hy => h y (List.mem_cons_of_mem _ hy))
-
 /-- **The COUNT decorrelation is exact** at any `FROM` position `L ++ [.item (countLateral ...)] ++ R`. -/
 theorem evalSelect_countRewrite (db : Tables α) (d : Bool) (items : List (Expr × String))
     (L R : List From) (name v : String) (F : List From) (conds locals : List Expr) (corr : List Corr)
@@ -1564,7 +1527,7 @@ theorem evalSelect_countRewrite (db : Tables α) (d : Bool) (items : List (Expr 
         (joinOn (width L) corr)]) [[]]) := by
     rw [evalFroms_append, evalFroms_append]
     simp only [evalFroms]
-    apply Forall2_flatMap_same
+    apply Forall2.flatMap_same
     intro lv hlv
     obtain ⟨ext, hext, hlen⟩ := evalFroms_prefix db [] L [] lv hlv
     have hl : lv.length = width L := by rw [hext, List.nil_append, hlen]
@@ -1760,7 +1723,7 @@ private theorem countDecorrelate_aux (db : Tables α) : ∀ n, CountDecP db n :=
             simp only [countDecorrelateFroms, evalFroms]
             rw [ihF (by simp at hsz; omega) rest _ (Nat.le_refl _)]
             congr 1
-            apply flatMap_congr_mem
+            apply flatMap_congr'
             intro lv _
             simp only [evalItem, ihQ (by simp at hsz; omega) q (Nat.le_refl _)]
           | table _ =>
@@ -1782,7 +1745,7 @@ private theorem countDecorrelate_aux (db : Tables α) : ∀ n, CountDecP db n :=
           simp only [countDecorrelateFroms, evalFroms]
           rw [ihF (by simp at hsz; omega) rest _ (Nat.le_refl _)]
           congr 1
-          apply flatMap_congr_mem
+          apply flatMap_congr'
           intro lv _
           rw [ihI (by simp at hsz; omega) is [lv] (Nat.le_refl _), countDecorrelateItems_map_nullRow]
     · intro is acc hsz
@@ -1794,7 +1757,7 @@ private theorem countDecorrelate_aux (db : Tables α) : ∀ n, CountDecP db n :=
           simp only [countDecorrelateItems, crossItems]
           rw [ihI (by simp at hsz; omega) rest _ (Nat.le_refl _)]
           congr 1
-          apply flatMap_congr_mem
+          apply flatMap_congr'
           intro lv _
           simp only [evalItem, ihQ (by simp at hsz; omega) q (Nat.le_refl _)]
         | table _ =>

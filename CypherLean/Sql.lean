@@ -292,6 +292,16 @@ def evalSelect (db : Tables α) (S : Stack α) : Select → List (OutRow α)
       (evalSelect db S b).map fun row => names.zip (row.map (·.2))
 end
 
+theorem evalKeys_eq_evalValues (db : Tables α) (S : Stack α) :
+    ∀ ks : List Expr, evalKeys db S ks = evalValues db S [] ks
+  | [] => rfl
+  | _ :: rest => congrArg (_ :: ·) (evalKeys_eq_evalValues db S rest)
+
+theorem holdsAll_eq_evalValues (db : Tables α) (S : Stack α) :
+    ∀ fs : List Expr, holdsAll db S fs = (evalValues db S [] fs).all isTrue
+  | [] => rfl
+  | _ :: rest => by simp [holdsAll, evalValues, holdsAll_eq_evalValues db S rest]
+
 def evalQuery (db : Tables α) (q : Query) : List (OutRow α) := evalSelect db [] q
 
 end

@@ -29,7 +29,7 @@ inductive ArithOp where
   deriving Lean.ToJson, Lean.FromJson, Repr, DecidableEq
 
 inductive AggFn where
-  | countStar | count | countDistinct | sum | avg | min | max | collect | collectDistinct
+  | countStar | count | countDistinct | sum | avg | min | max | collect | collectDistinct | collectList
   deriving Lean.ToJson, Lean.FromJson, Repr, DecidableEq
 
 class Scalar (α : Type) where
@@ -108,6 +108,10 @@ def boolCell (b : Option Bool) : Option α := b.map Scalar.ofBool
 
 def isTrue (c : Option α) : Bool := truthOf c == some true
 
+omit [DecidableEq α] in
+theorem isTrue_ofBool (b : Bool) : isTrue (some (Scalar.ofBool b : α)) = b := by
+  simp [isTrue, truthOf, Scalar.truth_ofBool]
+
 def not3 : Option Bool → Option Bool
   | some b => some (!b)
   | none => none
@@ -136,6 +140,10 @@ def cmpVal (op : CmpOp) (x y : α) : Option α :=
 def cmpCell (op : CmpOp) : Option α → Option α → Option α
   | some x, some y => cmpVal op x y
   | _, _ => none
+
+theorem isTrue_cmpCell_eq_iff (a b : Option α) :
+    isTrue (cmpCell .eq a b) = true ↔ ∃ x, a = some x ∧ b = some x := by
+  cases a <;> cases b <;> simp [cmpCell, cmpVal, isTrue, truthOf, Scalar.truth_ofBool, eq_comm]
 
 def cypherEqCell : Option α → Option α → Option α
   | some x, some y => (Scalar.cypherEq x y).map Scalar.ofBool
@@ -189,6 +197,7 @@ def aggCells (fn : AggFn) (cells : List (Option α)) : Option α :=
   | .avg => Scalar.avg vals
   | .min => Scalar.min vals
   | .max => Scalar.max vals
+  | .collectList => some (Scalar.nullableList cells)
   | .collect => some (Scalar.mkList vals)
   | .collectDistinct => some (Scalar.mkList (uniqueBy id vals))
 

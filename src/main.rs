@@ -1,3 +1,4 @@
+mod comprehension;
 mod cypherast;
 mod graphir;
 mod sqlrender;
@@ -97,6 +98,7 @@ struct Response {
 unsafe extern "C" {
     fn orchid_runtime_init() -> c_int;
     fn orchid_compile_text(input: *const c_char) -> *mut c_char;
+    fn orchid_compile_cypher_text(input: *const c_char) -> *mut c_char;
     fn orchid_release_text(output: *mut c_char);
     fn orchid_spec_text(input: *const c_char) -> *mut c_char;
 }
@@ -158,23 +160,20 @@ fn spec_server() -> Result<(), String> {
     Ok(())
 }
 
-fn run_lean(request: &Value) -> Result<Value, String> {
-    static READY: OnceLock<bool> = OnceLock::new();
-    if !READY.get_or_init(|| unsafe { orchid_runtime_init() != 0 }) {
-        return Err("Lean runtime initialization failed".into());
-    }
-    let text = CString::new(request.to_string()).map_err(|e| e.to_string())?;
-    let ptr = unsafe { orchid_compile_text(text.as_ptr()) };
-    if ptr.is_null() {
-        return Err("Lean response allocation failed".into());
-    }
-    let result = serde_json::from_slice::<Value>(unsafe { CStr::from_ptr(ptr) }.to_bytes());
-    unsafe { orchid_release_text(ptr) };
-    let value = result.map_err(|e| e.to_string())?;
+fn run_lean_call(f: unsafe extern "C" fn(*const c_char) -> *mut c_char, request: &Value) -> Result<Value, String> {
+    let value = lean_call(f, request)?;
     if let Some(error) = value["error"].as_str() {
         return Err(error.to_owned());
     }
     Ok(value)
+}
+
+fn run_lean(request: &Value) -> Result<Value, String> {
+    run_lean_call(orchid_compile_text, request)
+}
+
+fn run_lean_cypher(request: &Value) -> Result<Value, String> {
+    run_lean_call(orchid_compile_cypher_text, request)
 }
 
 fn json_to_ir_value(v: &Value) -> orchiddb::ir::value::Value {
@@ -227,17 +226,21 @@ fn run() -> Result<(), String> {
     }
     if args.is_empty() {
         return Err(
-            "usage: cypher-lean MAPPING.json [--emit explain|graph|ir|sql] [--params JSON] < query.cypher"
+            "usage: cypher-lean MAPPING.json [--lean-frontend] [--emit ast|explain|graph|ir|sql] [--params JSON] < query.cypher"
                 .into(),
         );
     }
     let mapping_file = &args[0];
     let mut emit = "ir";
+    let mut lean_frontend = false;
     let mut params_map: std::collections::BTreeMap<String, orchiddb::ir::value::Value> =
         Default::default();
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
+            "--lean-frontend" => {
+                lean_frontend = true;
+            }
             "--emit" => {
                 i += 1;
                 emit = args.get(i).map(String::as_str).ok_or("missing value for --emit")?;
@@ -255,7 +258,7 @@ fn run() -> Result<(), String> {
         }
         i += 1;
     }
-    if !matches!(emit, "explain" | "graph" | "ir" | "sql") {
+    if !matches!(emit, "ast" | "explain" | "graph" | "ir" | "sql") {
         return Err(format!("unknown output format {emit}"));
     }
     let mapping: Value =
@@ -265,6 +268,26 @@ fn run() -> Result<(), String> {
     io::stdin()
         .read_to_string(&mut text)
         .map_err(|e| e.to_string())?;
+    if emit == "ast" {
+        let ast = cypherast::parse(&text)?;
+        let rendered = serde_json::to_string_pretty(&ast).map_err(|e| e.to_string())?;
+        return writeln!(io::stdout().lock(), "{rendered}").map_err(|e| e.to_string());
+    }
+    if lean_frontend {
+        if !matches!(emit, "ir" | "sql") {
+            return Err(format!("--lean-frontend only supports --emit ir|sql (got {emit})"));
+        }
+        let ast = cypherast::parse(&text)?;
+        let response: Response =
+            serde_json::from_value(run_lean_cypher(&json!({ "query": ast, "mapping": mapping }))?)
+                .map_err(|e| e.to_string())?;
+        let rendered = if emit == "sql" {
+            sqlrender::render(&response.query, &mapping)?
+        } else {
+            serde_json::to_string_pretty(&response.query).map_err(|e| e.to_string())?
+        };
+        return writeln!(io::stdout().lock(), "{rendered}").map_err(|e| e.to_string());
+    }
     // OrchidDB's own frontend: parse, bind, analyze, and plan into Graph IR,
     // with any mapping-declared PostgreSQL functions registered in the operator table.
     let op_table = Arc::new(MappingOperatorTable::from_mapping(&mapping));

@@ -558,15 +558,10 @@ end VarRow
 section VarUnbounded
 variable {m : Mapping} {db : Tables α} (hv : ValidDb m db) (hlab : (m.nodes.map (·.label)).Nodup)
 
-private theorem evalValues_eq_map (db : Tables α) (T : Stack α) :
-    ∀ xs : List Sql.Expr, evalValues db T [] xs = xs.map (evalExpr db T [])
-  | [] => rfl
-  | _ :: xs => by simp [evalValues, evalValues_eq_map db T xs]
-
 private theorem evalValueLists_eq_map (db : Tables α) (T : Stack α) :
     ∀ xss : List (List Sql.Expr), evalValueLists db T [] xss = xss.map (fun xs => xs.map (evalExpr db T []))
   | [] => rfl
-  | xs :: rest => by simp [evalValueLists, evalValues_eq_map, evalValueLists_eq_map db T rest]
+  | xs :: rest => by simp [evalValueLists, evalValues_map, evalValueLists_eq_map db T rest]
 
 private theorem evalNamedExprs_eq_map (db : Tables α) (T : Stack α) :
     ∀ xs : List (String × Sql.Expr), evalNamedExprs db T [] xs = xs.map (fun p => (p.1, evalExpr db T [] p.2))
@@ -776,7 +771,7 @@ theorem row_var_unbounded {s : ExpandSpec} {em : EdgeMapping} {near far : List S
   rotate_left
   · simp only [expandVar, hnull]
     have hsk_eval : evalValues db (S ++ [lv]) [] (nodeKey sl sp snm spre) = snm.key.map (fun _ => (none : Option α)) := by
-      rw [evalValues_eq_map]; simp only [nodeKey, List.map_map, Function.comp_def, evalExpr]
+      rw [evalValues_map]; simp only [nodeKey, List.map_map, Function.comp_def, evalExpr]
       exact List.map_congr_left fun c hc => hcols c (mem_nodeCols_key hc)
     have hany : (evalValues db (S ++ [lv]) [] (nodeKey sl sp snm spre)).any Option.isNone = true := by
       rw [hsk_eval]
@@ -785,7 +780,7 @@ theorem row_var_unbounded {s : ExpandSpec} {em : EdgeMapping} {near far : List S
     simp [evalRecTrail, hany]; exact .nil
   · simp only [expandVar, hgs, hmx, expandUnbounded]
     have hsk_eval : evalValues db (S ++ [lv]) [] (nodeKey sl sp snm spre) = snm.key.map nr := by
-      rw [evalValues_eq_map]; simp only [nodeKey, List.map_map, Function.comp_def, evalExpr]
+      rw [evalValues_map]; simp only [nodeKey, List.map_map, Function.comp_def, evalExpr]
       exact List.map_congr_left fun c hc => hcols c (mem_nodeCols_key hc)
     have hnone_false : ((snm.key.map nr).any Option.isNone || (snm.key.map nr).isEmpty) = false := by
       have hne : (snm.key.map nr).isEmpty = false := by

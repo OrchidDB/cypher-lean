@@ -179,26 +179,6 @@ private theorem all_congr_u {β : Type} {l : List β} {f g : β → Bool} (h : �
   | cons a t ih =>
     simp only [List.all_cons, h a (List.mem_cons_self ..), ih (fun x hx => h x (List.mem_cons_of_mem _ hx))]
 
-private theorem flatMap_congr_u {β γ : Type} {xs : List β} {f g : β → List γ}
-    (h : ∀ x ∈ xs, f x = g x) : xs.flatMap f = xs.flatMap g := by
-  induction xs with
-  | nil => rfl
-  | cons a tl ih =>
-    simp only [List.flatMap_cons, h a (List.mem_cons_self ..),
-      ih (fun x hx => h x (List.mem_cons_of_mem _ hx))]
-
-private theorem Forall2_flatMap_same_u {β γ : Type} {R : γ → γ → Prop} {f g : β → List γ} :
-    ∀ {xs : List β}, (∀ x ∈ xs, Forall2 R (f x) (g x)) → Forall2 R (xs.flatMap f) (xs.flatMap g)
-  | [], _ => .nil
-  | x :: xs, h => by
-    simp only [List.flatMap_cons]
-    exact Forall2.append (h x (List.mem_cons_self ..)) (Forall2_flatMap_same_u fun y hy => h y (List.mem_cons_of_mem _ hy))
-
-private theorem Forall2_map_same_u {β γ : Type} {R : γ → γ → Prop} {f g : β → γ}
-    (h : ∀ x, R (f x) (g x)) : ∀ xs : List β, Forall2 R (xs.map f) (xs.map g)
-  | [] => .nil
-  | x :: xs => .cons (h x) (Forall2_map_same_u h xs)
-
 private theorem findSome?_some_u {β γ : Type} {f : β → Option γ} {y : γ} :
     ∀ {xs : List β}, xs.findSome? f = some y → ∃ x ∈ xs, f x = some y
   | [], h => by simp at h
@@ -294,16 +274,6 @@ private theorem itemsNoLevel_append_u {lvl : Nat} :
   | (_, _) :: rest, ys, hx, hy => by
     simp only [itemsNoLevel, Bool.and_eq_true] at hx
     simp only [List.cons_append, itemsNoLevel, hx.1, itemsNoLevel_append_u rest ys hx.2 hy, Bool.and_self]
-
-private theorem evalItems_append_u (db : Tables α) (T : Stack α) (g : List (Level α)) :
-    ∀ xs ys : List (Expr × String), evalItems db T g (xs ++ ys) = evalItems db T g xs ++ evalItems db T g ys
-  | [], _ => rfl
-  | (_, _) :: rest, ys => by simp [evalItems, evalItems_append_u db T g rest ys]
-
-private theorem evalItems_length_u (db : Tables α) (T : Stack α) (g : List (Level α)) :
-    ∀ xs : List (Expr × String), (evalItems db T g xs).length = xs.length
-  | [] => rfl
-  | (_, _) :: rest => by simp [evalItems, evalItems_length_u db T g rest]
 
 private theorem evalItems_map_fst_u (db : Tables α) (T : Stack α) (g : List (Level α)) :
     ∀ xs : List (Expr × String), (evalItems db T g xs).map Prod.fst = xs.map Prod.snd
@@ -480,9 +450,9 @@ private theorem rewriteUnionTree_spec (db : Tables α) (S : Stack α) (lv : Leve
             simp only [evalSelect, window, orderRows_nil_u, List.drop_zero, Bool.false_eq_true, if_false,
               List.map_map, Function.comp_def, hss, List.mem_map] at hrow
             obtain ⟨c, _, rfl⟩ := hrow
-            rw [evalItems_append_u, evalItems_unionKeyItems]
+            rw [evalItems_append, evalItems_unionKeyItems]
             have hlen1 : (evalItems db (S ++ [lv, c]) [c] qItems).length = qItems.length :=
-              evalItems_length_u ..
+              evalItems_length ..
             have hlen2 : (((eqs.map Prod.snd).zip aliases).map fun pr =>
                 (pr.2, lookupCol (S ++ [lv, c]) (S.length + 1) pr.1.1 pr.1.2)).length = aliases.length := by
               simp [heqs_len]
@@ -519,7 +489,7 @@ private theorem rewriteUnionTree_spec (db : Tables α) (S : Stack α) (lv : Leve
                 (lookupCell (evalItems db (S ++ [lv, c]) [c] (qItems ++ unionKeyItems S.length (eqs.map Prod.snd) aliases)))
                 [] outerKeys aliases hlt_keys
               simp only [List.append_nil] at hha
-              rw [hha, evalItems_append_u, evalItems_unionKeyItems, ← heqs_keys]
+              rw [hha, evalItems_append, evalItems_unionKeyItems, ← heqs_keys]
               apply zip_all_lookup_u db S lv c _ eqs aliases heqs_len hal_nd
               intro x hx
               have : x.1 ∈ qItems.map Prod.snd := by
@@ -527,11 +497,11 @@ private theorem rewriteUnionTree_spec (db : Tables α) (S : Stack α) (lv : Leve
                 exact List.mem_map.mpr ⟨x, hx, rfl⟩
               exact hdisj_names x.1 this
             rw [hlat_f, hder_f]
-            apply Forall2_map_same_u
-            intro c
-            rw [evalItems_append_u]
+            apply Forall2.of_map
+            intro c _
+            rw [evalItems_append]
             have hlen1 : (evalItems db (S ++ [lv, c]) [c] qItems).length = qItems.length :=
-              evalItems_length_u ..
+              evalItems_length ..
             rw [← hlen1, List.take_append_of_le_length (Nat.le_refl _), List.take_length]
         · cases h
     · cases h
@@ -674,7 +644,7 @@ theorem tryUnionPullupSplit_sound (db : Tables α) (S : Stack α)
         · -- `hmid`
           rw [evalFroms_append, evalFroms_append]
           simp only [evalFroms, List.filter_flatMap]
-          apply Forall2_flatMap_same_u
+          apply Forall2.flatMap_same
           intro lv hlv
           obtain ⟨ext0, hext0, hlen0⟩ := evalFroms_prefix db S L [] lv hlv
           have hl : lv.length = width L := by rw [hext0, List.nil_append, hlen0]
@@ -831,7 +801,7 @@ private theorem unionPullup_aux (db : Tables α) : ∀ n, UnionPullP db n := fun
             simp only [unionPullupFroms, evalFroms]
             rw [ihF (by simp at hsz; omega) rest _ (Nat.le_refl _)]
             congr 1
-            apply flatMap_congr_u
+            apply flatMap_congr'
             intro lv _
             simp only [evalItem, ihQ (by simp at hsz; omega) q (Nat.le_refl _)]
           | table _ =>
@@ -853,7 +823,7 @@ private theorem unionPullup_aux (db : Tables α) : ∀ n, UnionPullP db n := fun
           simp only [unionPullupFroms, evalFroms]
           rw [ihF (by simp at hsz; omega) rest _ (Nat.le_refl _)]
           congr 1
-          apply flatMap_congr_u
+          apply flatMap_congr'
           intro lv _
           rw [ihI (by simp at hsz; omega) is [lv] (Nat.le_refl _), unionPullupItems_map_nullRow]
     · intro is acc hsz
@@ -865,7 +835,7 @@ private theorem unionPullup_aux (db : Tables α) : ∀ n, UnionPullP db n := fun
           simp only [unionPullupItems, crossItems]
           rw [ihI (by simp at hsz; omega) rest _ (Nat.le_refl _)]
           congr 1
-          apply flatMap_congr_u
+          apply flatMap_congr'
           intro lv _
           simp only [evalItem, ihQ (by simp at hsz; omega) q (Nat.le_refl _)]
         | table _ =>

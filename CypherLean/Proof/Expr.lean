@@ -140,6 +140,18 @@ theorem lowerPresence_binding {m : Mapping} {db : Tables α} (hv : ValidDb m db)
 theorem lowerPresence_eq {ctx : Ctx} {a : GraphIR.Expr} (h : ∀ b, a ≠ .binding b) : lowerPresence ctx a = lowerExpr ctx a := by
   cases a <;> simp_all [lowerPresence]
 
+theorem evalItems_append (db : Tables α) (T : Stack α) (grp : List (Level α)) (a b : List (Sql.Expr × String)) :
+    evalItems db T grp (a ++ b) = evalItems db T grp a ++ evalItems db T grp b := by
+  induction a with
+  | nil => rfl
+  | cons x xs ih => simp [evalItems, ih]
+
+theorem evalItems_length (db : Tables α) (T : Stack α) (grp : List (Level α)) (items : List (Sql.Expr × String)) :
+    (evalItems db T grp items).length = items.length := by
+  induction items with
+  | nil => rfl
+  | cons x xs ih => simp [evalItems, ih]
+
 theorem evalArms_map (db : Tables α) (T : Stack α) (grp : List (Level α)) :
     ∀ arms : List (Sql.Expr × Sql.Expr), evalArms db T grp arms =
       arms.map fun q => (evalExpr db T grp q.1, evalExpr db T grp q.2)

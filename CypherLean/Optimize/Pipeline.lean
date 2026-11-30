@@ -5,6 +5,8 @@ import CypherLean.Optimize.PullupDecorrelate
 import CypherLean.Optimize.UnionPullup
 import CypherLean.Optimize.MagicSets
 import CypherLean.Optimize.JoinElim
+import CypherLean.Optimize.OuterToInner
+import CypherLean.Optimize.ExistsSemijoin
 
 /-!
 # The certified SQL optimization pipeline
@@ -50,74 +52,72 @@ theorem decorrelateSql_outputNames (q : Query) : (decorrelateSql q).outputNames 
 
 /-! ## Decorrelation with a re-checked output contract -/
 
-/-- All verified LATERAL decorrelation and recursive predicate pushdown passes. -/
+/-- All verified LATERAL decorrelation, filtered outer-to-inner join conversion,
+and recursive predicate pushdown passes. -/
 def decorrelateAll (q : Query) : Query :=
-  magicSets (decorrelateSql (recPushdown (unionPullup (pullupDecorrelate (countDecorrelate q)))))
+  existsSemijoin (outerToInner (magicSets (decorrelateSql (recPushdown (unionPullup (pullupDecorrelate (countDecorrelate q)))))))
 
 theorem decorrelateAll_sound {α : Type} [Scalar α] [DecidableEq α] (db : Tables α) (q : Query) :
     evalQuery db (decorrelateAll q) = evalQuery db q := by
-  rw [decorrelateAll, magicSets_sound, decorrelateSql_sound, recPushdown_sound, unionPullup_sound,
+  rw [decorrelateAll, existsSemijoin_sound, outerToInner_sound, magicSets_sound, decorrelateSql_sound, recPushdown_sound, unionPullup_sound,
     pullupDecorrelate_sound, countDecorrelate_sound]
 
 theorem decorrelateAll_outputNames (q : Query) : (decorrelateAll q).outputNames = q.outputNames := by
-  rw [decorrelateAll, magicSets_outputNames, decorrelateSql_outputNames, recPushdown_outputNames, unionPullup_outputNames,
+  rw [decorrelateAll, existsSemijoin_outputNames, outerToInner_outputNames, magicSets_outputNames, decorrelateSql_outputNames, recPushdown_outputNames, unionPullup_outputNames,
     pullupDecorrelate_outputNames, countDecorrelate_outputNames]
+
+private def checkedQuery (m : Mapping) (original candidate : Query) : Query :=
+  match checkOutput m candidate with
+  | .ok () => candidate
+  | .error _ => original
+
+private theorem checkedQuery_preserves {m : Mapping} {q candidate : Query} (f : Query → β)
+    (h : f candidate = f q) : f (checkedQuery m q candidate) = f q := by
+  unfold checkedQuery
+  split
+  · exact h
+  · rfl
+
+private theorem ResultContract_checkedQuery {m : Mapping} {q candidate : Query}
+    (h : ResultContract m q) : ResultContract m (checkedQuery m q candidate) := by
+  unfold checkedQuery
+  split
+  · exact checkOutput_sound _ (by assumption)
+  · exact h
 
 /-- Decorrelate, keeping the result only when it passes the output checker. -/
 def decorrelateChecked (m : Mapping) (q : Query) : Query :=
-  match checkOutput m (decorrelateAll q) with
-  | .ok () => decorrelateAll q
-  | .error _ => q
+  checkedQuery m q (decorrelateAll q)
 
 theorem decorrelateChecked_correct {α : Type} [Scalar α] [DecidableEq α]
     (m : Mapping) (db : Tables α) (q : Query) :
-    evalQuery db (decorrelateChecked m q) = evalQuery db q := by
-  unfold decorrelateChecked
-  split
-  · exact decorrelateAll_sound db q
-  · rfl
+    evalQuery db (decorrelateChecked m q) = evalQuery db q :=
+  checkedQuery_preserves (evalQuery db) (decorrelateAll_sound db q)
 
 theorem decorrelateChecked_outputNames (m : Mapping) (q : Query) :
-    (decorrelateChecked m q).outputNames = q.outputNames := by
-  unfold decorrelateChecked
-  split
-  · exact decorrelateAll_outputNames q
-  · rfl
+    (decorrelateChecked m q).outputNames = q.outputNames :=
+  checkedQuery_preserves Select.outputNames (decorrelateAll_outputNames q)
 
 theorem ResultContract_decorrelateChecked {m : Mapping} {q : Query} (h : ResultContract m q) :
-    ResultContract m (decorrelateChecked m q) := by
-  unfold decorrelateChecked
-  split
-  · rename_i hc; exact checkOutput_sound _ hc
-  · exact h
+    ResultContract m (decorrelateChecked m q) :=
+  ResultContract_checkedQuery h
 
 /-- Eliminate redundant PK-FK node joins, keeping the result only when it passes `checkOutput m`. -/
 def joinElimChecked (m : Mapping) (q : Query) : Query :=
-  match checkOutput m (joinElim m q) with
-  | .ok () => joinElim m q
-  | .error _ => q
+  checkedQuery m q (joinElim m q)
 
 theorem joinElimChecked_correct {α : Type} [Scalar α] [DecidableEq α]
     (m : Mapping) (db : Tables α) (hv : ValidDb m db) (href : RefIntegrity m db) (q : Query) :
-    evalQuery db (joinElimChecked m q) = evalQuery db q := by
-  unfold joinElimChecked
-  split
-  · exact joinElim_sound hv href q
-  · rfl
+    evalQuery db (joinElimChecked m q) = evalQuery db q :=
+  checkedQuery_preserves (evalQuery db) (joinElim_sound hv href q)
 
 theorem joinElimChecked_outputNames (m : Mapping) (q : Query) :
-    (joinElimChecked m q).outputNames = q.outputNames := by
-  unfold joinElimChecked
-  split
-  · exact joinElim_outputNames m q
-  · rfl
+    (joinElimChecked m q).outputNames = q.outputNames :=
+  checkedQuery_preserves Select.outputNames (joinElim_outputNames m q)
 
 theorem ResultContract_joinElimChecked {m : Mapping} {q : Query} (h : ResultContract m q) :
-    ResultContract m (joinElimChecked m q) := by
-  unfold joinElimChecked
-  split
-  · rename_i hc; exact checkOutput_sound _ hc
-  · exact h
+    ResultContract m (joinElimChecked m q) :=
+  ResultContract_checkedQuery h
 
 /-! ## The pipeline -/
 

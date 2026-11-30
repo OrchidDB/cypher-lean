@@ -30,7 +30,9 @@ fn ctor(name: &str, fields: Value) -> Value {
 }
 
 pub fn plan(plan: &GraphPlan) -> Result<Value> {
-    Ok(json!({ "policy": policy(&plan.policy)?, "root": node(&plan.root)? }))
+    let mut root = node(&plan.root)?;
+    crate::comprehension::lower(&mut root)?;
+    Ok(json!({ "policy": policy(&plan.policy)?, "root": root }))
 }
 
 /// Drop a planner-generated MATCH history when each expansion uses a disjoint,
@@ -521,6 +523,12 @@ fn expr(e: &IrExpr) -> Result<Value> {
         IrExpr::Call { name, args } => ctor(
             "call",
             json!({ "name": name, "args": args.iter().map(expr).collect::<Result<Vec<_>>>()? }),
+        ),
+        IrExpr::ListTransform { list, item, map } => ctor(
+            "listTransform", json!({"list": expr(list)?, "item": item, "map": expr(map)?}),
+        ),
+        IrExpr::ListFilter { list, item, predicate } => ctor(
+            "listFilter", json!({"list": expr(list)?, "item": item, "predicate": expr(predicate)?}),
         ),
         IrExpr::List(items) => ctor(
             "list",

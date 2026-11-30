@@ -40,6 +40,18 @@ theorem Forall2.flatMap {R : β → γ → Prop} {R' : δ → ε → Prop} {f : 
   | _, _, .nil => .nil
   | _, _, .cons h hs => by simp only [List.flatMap_cons]; exact Forall2.append (hfg _ _ h) (Forall2.flatMap hfg hs)
 
+theorem Forall2.of_map {R : β → γ → Prop} {f : δ → β} {g : δ → γ} :
+    ∀ {l : List δ}, (∀ x ∈ l, R (f x) (g x)) → Forall2 R (l.map f) (l.map g)
+  | [], _ => .nil
+  | x :: xs, h => .cons (h x (by simp)) (Forall2.of_map fun y hy => h y (by simp [hy]))
+
+theorem Forall2.flatMap_same {R : β → γ → Prop} {f : δ → List β} {g : δ → List γ} :
+    ∀ {l : List δ}, (∀ x ∈ l, Forall2 R (f x) (g x)) → Forall2 R (l.flatMap f) (l.flatMap g)
+  | [], _ => .nil
+  | x :: xs, h => by
+    simp only [List.flatMap_cons]
+    exact Forall2.append (h x (by simp)) (Forall2.flatMap_same fun y hy => h y (by simp [hy]))
+
 theorem Forall2.map {R : β → γ → Prop} {R' : δ → ε → Prop} {f : β → δ} {g : γ → ε}
     (hfg : ∀ x y, R x y → R' (f x) (g y)) : ∀ {xs ys}, Forall2 R xs ys → Forall2 R' (xs.map f) (ys.map g)
   | _, _, .nil => .nil
