@@ -1,4 +1,5 @@
 import CypherLean.Proof.Ops
+import CypherLean.Proof.Kleene
 
 /-!
 # OPTIONAL MATCH and LEFT JOIN
@@ -16,7 +17,8 @@ theorem isTrue_boolCell (b : Option Bool) : isTrue (boolCell (α := α) b) = (b 
   cases b <;> simp [isTrue, boolCell, truthOf, Scalar.truth_ofBool]
 
 theorem and3_eq_true (a b : Option Bool) : (and3 a b == some true) = ((a == some true) && (b == some true)) := by
-  rcases a with _ | _ | _ <;> rcases b with _ | _ | _ <;> rfl
+  rw [← Kleene.isTrue_ofOption (and3 a b), Kleene.ofOption_and,
+    Kleene.isTrue_and, Kleene.isTrue_ofOption, Kleene.isTrue_ofOption]
 
 theorem isTrue_andCell (a b : Option α) : isTrue (andCell a b) = (isTrue a && isTrue b) := by
   have := isTrue_boolCell (α := α) (and3 (truthOf a) (truthOf b))
