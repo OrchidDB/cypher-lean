@@ -353,6 +353,31 @@ private def temporalLiteral (name text : String) : Option String := do
     | _ => none
   return cast (literal normalized) ty
 
+private def runtimeFailure (code : String) (ty : OutputType) : String :=
+  let message := literal ("CypherError:" ++ code)
+  let fail := s!"({message} || SUBSTR(CLOCK_TIMESTAMP()::TEXT, 1, 0))::BIGINT"
+  s!"(CASE WHEN ({fail}) IS NULL THEN NULL::{typeName ty} END)"
+
+private def boxedInteger (value : String) : String :=
+  "(jsonb_typeof(" ++ value ++ ") = 'number' AND (" ++ value ++ " #>> '{}') ~ '^-?[0-9]+$')"
+
+private def canBeInteger (ty : OutputType) : Bool :=
+  ty == .int64 || ty == .jsonb || ty == .nullLit
+
+private def windowBound (value : String) (ty : OutputType) : String :=
+  let valid := if canBeInteger ty then boxedInteger "v" else "FALSE"
+  let integer := "(v #>> '{}')::BIGINT"
+  s!"(SELECT CASE WHEN {valid} THEN CASE WHEN {integer} >= 0 THEN {integer} " ++
+    s!"ELSE {runtimeFailure "NegativeIntegerArgument" .int64} END ELSE {runtimeFailure "InvalidArgumentType" .int64} END " ++
+    s!"FROM (SELECT {jsonBox value ty} AS v OFFSET 0) AS _window)"
+
+private def checkedConversion (value : String) (ty resultType : OutputType)
+    (kinds : List String) (converted : String) (allowTemporal : Bool := false) : String :=
+  let allowed := s!"jsonb_typeof(_v) IN ({comma (kinds.map literal)})"
+  let allowed := if allowTemporal then s!"({allowed} OR {exactRank "_v"} IS NOT NULL)" else allowed
+  s!"(SELECT CASE WHEN _v IS NULL OR _v = 'null'::JSONB THEN NULL WHEN {allowed} THEN {converted} " ++
+    s!"ELSE {runtimeFailure "InvalidArgumentValue" resultType} END FROM (SELECT {jsonBox value ty} AS _v OFFSET 0) AS _converted)"
+
 private def renderFunction (m : Mapping) (name : String) (args : List String)
     (types : List OutputType) : Except String String := do
   let ty := types.headD .nullLit
@@ -362,8 +387,6 @@ private def renderFunction (m : Mapping) (name : String) (args : List String)
   let bigint := fun s => cast s "BIGINT"
   let int := fun s => cast s "INT"
   let asText := fun s => cast s "TEXT"
-  let scalarText := fun s =>
-    if ty == .jsonb then paren (paren s ++ " #>> '{}'") else asText s
   if let some f := simpleFunction name then return call f args
   if numFns.contains name then return call name.toUpper (args.map double)
   match name, args with
@@ -386,18 +409,45 @@ private def renderFunction (m : Mapping) (name : String) (args : List String)
   | "substring", [a,b] => pure (call "SUBSTRING" [a, int s!"GREATEST(0, {b}) + 1"])
   | "substring", [a,b,c] =>
     pure (call "SUBSTRING" [a, int s!"GREATEST(0, {b}) + 1", int s!"GREATEST(0, {c})"])
-  | "cypher_convert.tostring", [a] => pure (scalarText a)
+  | "cypher_convert.tostring", [a] =>
+    let text := "COALESCE(_v ->> '$date', _v ->> '$time', _v ->> '$localtime', " ++
+      "_v ->> '$datetime', _v ->> '$localdatetime', _v ->> '$duration', _v #>> '{}')"
+    pure (checkedConversion a ty .text ["string", "number", "boolean"] text true)
   | "cypher_convert.toboolean", [a] =>
-    pure s!"(SELECT CASE WHEN v IN ('true', 'false') THEN v::BOOLEAN END FROM (SELECT LOWER(BTRIM({scalarText a})) AS v OFFSET 0) AS _conv)"
+    let result := "(SELECT CASE WHEN v IN ('true', 'false') THEN v::BOOLEAN END FROM (SELECT LOWER(BTRIM(_v #>> '{}')) AS v OFFSET 0) AS _conv)"
+    pure (checkedConversion a ty .boolean ["boolean", "string"] result)
   | "cypher_convert.tofloat", [a] =>
-    pure s!"(SELECT CASE WHEN v ~ '^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$' THEN v::DOUBLE PRECISION END FROM (SELECT BTRIM({scalarText a}) AS v OFFSET 0) AS _conv)"
+    let result := "(SELECT CASE WHEN v ~ '^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$' THEN v::DOUBLE PRECISION END FROM (SELECT BTRIM(_v #>> '{}') AS v OFFSET 0) AS _conv)"
+    pure (checkedConversion a ty .double ["number", "string"] result)
   | "cypher_convert.tointeger", [a] =>
-    pure s!"(SELECT CASE WHEN n BETWEEN -9223372036854775808 AND 9223372036854775807 THEN n::BIGINT END FROM (SELECT CASE WHEN v ~ '^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$' THEN TRUNC(v::NUMERIC) END AS n FROM (SELECT BTRIM({scalarText a}) AS v OFFSET 0) AS _text OFFSET 0) AS _conv)"
+    let result := "(SELECT CASE WHEN n BETWEEN -9223372036854775808 AND 9223372036854775807 THEN n::BIGINT END FROM (SELECT CASE WHEN v ~ '^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$' THEN TRUNC(v::NUMERIC) END AS n FROM (SELECT BTRIM(_v #>> '{}') AS v OFFSET 0) AS _text OFFSET 0) AS _conv)"
+    pure (checkedConversion a ty .int64 ["number", "string"] result)
   | "cypher_range", [_, _] | "cypher_range", [_, _, _] =>
-    pure s!"ARRAY(SELECT v FROM {call "generate_series" (args.map bigint)} AS _g(v))"
+    let aliases := args.zipIdx |>.map fun (_, i) => s!"a{i}"
+    let inputs := (args.zipWith jsonBox types).zipWith (fun sql alias => s!"{sql} AS {alias}") aliases
+    let integer := fun x => "(" ++ x ++ " #>> '{}')::BIGINT"
+    let ints := aliases.map integer
+    let nonzero := if args.length == 3 then
+        s!"WHEN {integer "a2"} = 0 THEN {runtimeFailure "NumberOutOfRange" (.array .int64)} "
+      else ""
+    let valid := if types.all canBeInteger then String.intercalate " AND " (aliases.map boxedInteger)
+      else "FALSE"
+    let nulls := String.intercalate " OR " (aliases.map (· ++ " IS NULL"))
+    pure (s!"(SELECT CASE WHEN {nulls} THEN NULL WHEN {valid} THEN CASE {nonzero}" ++
+      s!"WHEN TRUE THEN ARRAY(SELECT v FROM {call "generate_series" ints} AS _g(v)) END " ++
+      s!"ELSE {runtimeFailure "InvalidArgumentType" (.array .int64)} END FROM (SELECT {comma inputs} OFFSET 0) AS _range)")
+  | "__percentile_disc", [values, p] | "__percentile_cont", [values, p] =>
+    let fn := if name == "__percentile_disc" then "PERCENTILE_DISC" else "PERCENTILE_CONT"
+    pure s!"(SELECT {fn}({double p}) WITHIN GROUP (ORDER BY v) FROM UNNEST({values}) AS _values(v))"
   | "reverse", [a] =>
     if arrayInput ty then
       pure s!"(SELECT CASE WHEN _a IS NULL THEN NULL ELSE ARRAY(SELECT v FROM UNNEST(_a) WITH ORDINALITY AS _u(v, i) ORDER BY i DESC) END FROM (SELECT {a} AS _a OFFSET 0) AS _r)"
+    else if ty == .jsonb then
+      pure (s!"(SELECT CASE jsonb_typeof(v) WHEN 'array' THEN " ++
+        "(SELECT COALESCE(jsonb_agg(x ORDER BY i DESC), '[]'::JSONB) " ++
+        "FROM jsonb_array_elements(v) WITH ORDINALITY AS _items(x,i)) " ++
+        "WHEN 'string' THEN to_jsonb(REVERSE(v #>> '{}')) END " ++
+        s!"FROM (SELECT {a} AS v OFFSET 0) AS _reverse)")
     else pure (call "REVERSE" [a])
   | "head", [a] =>
     if ty == .jsonb then pure s!"NULLIF(({a}) -> 0, 'null'::JSONB)"
@@ -425,10 +475,21 @@ private def renderFunction (m : Mapping) (name : String) (args : List String)
       if t == .text then asText a else a))
   | "jsonb_strip_nulls", [a] => pure (call "jsonb_strip_nulls" [a])
   | "cypher_subscript", [a,b] =>
-    if arrayInput ty then
-      pure s!"(SELECT CASE WHEN _i < 0 THEN _a[CARDINALITY(_a) + _i + 1] ELSE _a[_i + 1] END FROM (SELECT {a} AS _a, {bigint b} AS _i OFFSET 0) AS _sub)"
+    let index := "(_i #>> '{}')::INT"
+    let inputType := types[1]?.getD .nullLit
+    let valid := if canBeInteger inputType then boxedInteger "_i" else "FALSE"
+    if let .array item := ty then
+      pure (s!"(SELECT CASE WHEN _i IS NULL THEN NULL WHEN {valid} THEN " ++
+        s!"CASE WHEN {index} < 0 THEN _a[CARDINALITY(_a) + {index} + 1] ELSE _a[{index} + 1] END " ++
+        s!"ELSE {runtimeFailure "InvalidArgumentType" item} END FROM (SELECT {a} AS _a, {jsonBox b inputType} AS _i OFFSET 0) AS _sub)")
     else
-      pure s!"(SELECT CASE jsonb_typeof(_a) WHEN 'array' THEN NULLIF(_a -> _i::INT, 'null'::JSONB) WHEN 'object' THEN NULLIF({graphProperties "_a"} -> _i, 'null'::JSONB) END FROM (SELECT {jsonBox a ty} AS _a, {asText b} AS _i OFFSET 0) AS _sub)"
+      let badIndex := runtimeFailure "InvalidArgumentType" .jsonb
+      let badMapKey := runtimeFailure "MapElementAccessByNonString" .jsonb
+      pure (s!"(SELECT CASE WHEN _a IS NULL OR _i IS NULL THEN NULL ELSE CASE jsonb_typeof(_a) " ++
+        s!"WHEN 'array' THEN CASE WHEN {valid} THEN NULLIF(_a -> {index}, 'null'::JSONB) ELSE {badIndex} END " ++
+        s!"WHEN 'object' THEN CASE WHEN jsonb_typeof(_i) = 'string' THEN NULLIF({graphProperties "_a"} -> (_i #>> '\{}'), 'null'::JSONB) " ++
+        s!"ELSE {badMapKey} END ELSE {badIndex} END END FROM " ++
+        s!"(SELECT {jsonBox a ty} AS _a, {jsonBox b inputType} AS _i OFFSET 0) AS _sub)")
   | "cypher_slice", [a,b,c] =>
     if arrayInput ty then
       pure s!"(SELECT CASE WHEN _s IS NULL OR _e IS NULL THEN NULL ELSE _a[GREATEST(1, CASE WHEN _s < 0 THEN CARDINALITY(_a) + _s + 1 ELSE _s + 1 END):LEAST(CARDINALITY(_a), CASE WHEN _e < 0 THEN CARDINALITY(_a) + _e ELSE _e END)] END FROM (SELECT {a} AS _a, {bigint b} AS _s, {bigint c} AS _e OFFSET 0) AS _sl)"
@@ -589,10 +650,46 @@ private def fnUsesNumeric : AggFn → Bool
   | _ => false
 
 mutual
+private partial def exprUsesRandom : Expr → Bool
+  | .fn name args => name == "rand" || args.any exprUsesRandom
+  | .cmp _ a b | .arith _ a b | .and a b | .or a b | .strPred _ a b =>
+    exprUsesRandom a || exprUsesRandom b
+  | .not a | .isNull a | .isNotNull a | .size a | .abs a | .agg _ a => exprUsesRandom a
+  | .caseWhen arms fallback =>
+    arms.any (fun (test, value) => exprUsesRandom test || exprUsesRandom value) ||
+      exprUsesRandom fallback
+  | .exists query | .sub query => queryUsesRandom query
+  | .array items => items.any exprUsesRandom
+  | _ => false
+
+private partial def itemUsesRandom : Item → Bool
+  | .derived query | .lateral query => queryUsesRandom query
+  | .unnest array => exprUsesRandom array
+  | .recTrail _ _ _ _ _ _ _ _ keys columns prior filters =>
+    keys.any exprUsesRandom || columns.any (exprUsesRandom ∘ Prod.snd) ||
+      prior.any (·.any exprUsesRandom) || filters.any (exprUsesRandom ∘ Prod.snd)
+  | .magicRecTrail seed _ _ _ _ _ _ _ _ filters =>
+    queryUsesRandom seed || filters.any (exprUsesRandom ∘ Prod.snd)
+  | .table _ => false
+
+private partial def queryUsesRandom : Select → Bool
+  | .unionAll _ a b => queryUsesRandom a || queryUsesRandom b
+  | .mk _ items froms filters groups _ _ _ =>
+    items.any (exprUsesRandom ∘ Prod.fst) || filters.any exprUsesRandom ||
+      (groups.any (·.any exprUsesRandom)) ||
+      froms.any fun
+        | .item item => itemUsesRandom item
+        | .leftJoin items on => items.any itemUsesRandom || exprUsesRandom on
+end
+
+mutual
 private partial def renderExpr (m : Mapping) (s : TypeStack) (ordinality : Bool)
     (e : Expr) : Except String String := do
   let render := renderExpr m s ordinality
   let ty := fun x => (Expr.outputType (OutputContext.forPostgres m) s x).getD .nullLit
+  let boolean := fun x => do
+    let value ← render x
+    pure (if ty x == .jsonb then cast (paren (value ++ " #>> '{}'")) "BOOLEAN" else value)
   match e with
   | .col l p c => pure (column (alias l p) c)
   | .lit v => renderLit v
@@ -641,19 +738,21 @@ private partial def renderExpr (m : Mapping) (s : TypeStack) (ordinality : Bool)
       return exactArithmetic op (asExact ra ta) (asExact rb tb) arrayFallback
     if op == .add && (boxed || arrayInput ta || arrayInput tb) then
       return s!"(SELECT CASE WHEN _a IS NULL OR _b IS NULL THEN NULL {addArrays}ELSE {numeric} END FROM (SELECT {jsonBox ra ta} AS _a, {jsonBox rb tb} AS _b OFFSET 0) AS _ja)"
+    if boxed then
+      return s!"(SELECT {numeric} FROM (SELECT {jsonBox ra ta} AS _a, {jsonBox rb tb} AS _b OFFSET 0) AS _numeric)"
     if op == .mod && (ta == .double || tb == .double) then
       return cast (call "MOD" [cast ra "NUMERIC", cast rb "NUMERIC"]) "DOUBLE PRECISION"
     pure (binary (arithToken op) ra rb)
-  | .and a b => pure (binary "AND" (← render a) (← render b))
-  | .or a b => pure (binary "OR" (← render a) (← render b))
-  | .not a => pure s!"(NOT {← render a})"
+  | .and a b => pure (binary "AND" (← boolean a) (← boolean b))
+  | .or a b => pure (binary "OR" (← boolean a) (← boolean b))
+  | .not a => pure s!"(NOT {← boolean a})"
   | .isNull a => pure s!"({← render a} IS NULL)"
   | .isNotNull a => pure s!"({← render a} IS NOT NULL)"
   | .caseWhen arms otherwise =>
     let arms ← arms.mapM fun (c, v) => do
       let val ← render v
       let val := if ty e == .jsonb then jsonBox val (ty v) else val
-      pure s!" WHEN {← render c} THEN {val}"
+      pure s!" WHEN {← boolean c} THEN {val}"
     let fallback ← render otherwise
     let fallback := if ty e == .jsonb then jsonBox fallback (ty otherwise) else fallback
     pure ("CASE" ++ String.join arms ++ s!" ELSE {fallback} END")
@@ -677,7 +776,7 @@ private partial def renderExpr (m : Mapping) (s : TypeStack) (ordinality : Bool)
       if valueType == .jsonb then
         "(SELECT CASE WHEN jsonb_typeof(_v) = 'string' THEN _v #>> '{}' END FROM (SELECT " ++
           value ++ " AS _v OFFSET 0) AS _s)"
-      else cast value "TEXT"
+      else if valueType == .text || valueType == .nullLit then cast value "TEXT" else "NULL::TEXT"
     let a := asString (← render a) (ty a)
     let b := asString (← render b) (ty b)
     pure (match op with
@@ -692,6 +791,12 @@ private partial def renderExpr (m : Mapping) (s : TypeStack) (ordinality : Bool)
       let a := if elem == "text" then a ++ " COLLATE \"C\"" else a
       return s!"({a} = ANY({cast xsSql (elem ++ "[]")}))"
     pure (jsonMembership (jsonBox xSql (ty x)) (jsonBox xsSql (ty xs)))
+  | .fn "__proc_equal" [a, b] =>
+    pure (binary "IS NOT DISTINCT FROM" (jsonBox (← render a) (ty a)) (jsonBox (← render b) (ty b)))
+  | .fn "__graph_all_rel_property" [rels, key, value] =>
+    let property := s!"(_rel.v -> '$relationship' -> 'properties' -> {cast (← render key) "TEXT"})"
+    let equality := jsonEquality property (jsonBox (← render value) (ty value))
+    pure s!"NOT EXISTS (SELECT 1 FROM jsonb_array_elements({← render rels}) AS _rel(v) WHERE ({equality}) IS NOT TRUE)"
   | .fn "__graph_field" [value, key] =>
     pure s!"NULLIF({jsonBox (← render value) (ty value)} -> {cast (← render key) "TEXT"}, 'null'::JSONB)"
   | .fn "__graph_box" [value] => pure (jsonBox (← render value) (ty value))
@@ -710,8 +815,12 @@ private partial def renderExpr (m : Mapping) (s : TypeStack) (ordinality : Bool)
       | .fn "nodes" _ => s!"jsonb_build_array(_v -> '$path' -> 'start') || {pathItems segments "node"}"
       | _ => pathItems segments "relationship"
     pure s!"(SELECT CASE WHEN {segments} IS NOT NULL THEN {result} END FROM (SELECT {value} AS _v OFFSET 0) AS _path)"
-  | .fn "labels" [value] => pure s!"({jsonBox (← render value) (ty value)} -> '$node' -> 'labels')"
-  | .fn "type" [value] => pure s!"({jsonBox (← render value) (ty value)} -> '$relationship' ->> 'type')"
+  | .fn "labels" [value] =>
+    let value := jsonBox (← render value) (ty value)
+    pure s!"(SELECT CASE WHEN v IS NULL THEN NULL WHEN v ? '$node' THEN v -> '$node' -> 'labels' ELSE {runtimeFailure "InvalidArgumentValue" .jsonb} END FROM (SELECT {value} AS v OFFSET 0) AS _labels)"
+  | .fn "type" [value] =>
+    let value := jsonBox (← render value) (ty value)
+    pure s!"(SELECT CASE WHEN v IS NULL THEN NULL WHEN v ? '$relationship' THEN v -> '$relationship' ->> 'type' ELSE {runtimeFailure "InvalidArgumentValue" .text} END FROM (SELECT {value} AS v OFFSET 0) AS _type)"
   | .fn "__graph_has_label" [value, label] =>
     let value := jsonBox (← render value) (ty value)
     let label := cast (← render label) "TEXT"
@@ -785,7 +894,17 @@ private partial def renderItem (m : Mapping) (s : TypeStack) (pos : Nat)
       else if let some t := m.tableFunctions.find? (·.table == n) then tableFn t lvl pos conds
       else pure (ident n)
     | .derived q => pure (paren (← renderSelect m s.dropLast q))
-    | .lateral q => pure ("LATERAL " ++ paren (← renderSelect m s q))
+    | .lateral q =>
+      let query ← renderSelect m s q
+      -- PostgreSQL can evaluate an uncorrelated lateral subquery only once.
+      -- Give volatile draws a physical dependency on the current input row.
+      let query := if pos > 0 && queryUsesRandom q then
+          let dependencies := (List.range pos).map fun i =>
+            s!"COALESCE(PG_COLUMN_SIZE({alias lvl i}), 0)"
+          let zero := String.intercalate " + " dependencies
+          s!"SELECT * FROM ({query}) AS _volatile OFFSET (({zero}) * 0)"
+        else query
+      pure ("LATERAL " ++ paren query)
     | .unnest (.fn "__graph_trail" [.sub adjacency, start, prior, min, max]) =>
       let edges ← renderSelect m s adjacency
       let start ← render start
@@ -841,6 +960,15 @@ private partial def renderSelect (m : Mapping) (outer : TypeStack) (q : Select) 
   | .mk distinct items froms filters group order offset limit =>
     let lvl := outer.length
     let stack := outer ++ [(fromColumns (OutputContext.forPostgres m) outer [] froms).getD []]
+    let skips := filters.filterMap fun
+      | .fn "__window_skip" [e] => some e
+      | _ => none
+    let limits := filters.filterMap fun
+      | .fn "__window_limit" [e] => some e
+      | _ => none
+    let filters := filters.filter fun
+      | .fn "__window_skip" [_] | .fn "__window_limit" [_] => false
+      | _ => true
     let (joins, where_) := planJoinPredicates lvl froms filters
     let ordinality := match froms with
       | .item (.unnest _) :: _ => items.any fun (e, _) => match e with
@@ -868,7 +996,11 @@ private partial def renderSelect (m : Mapping) (outer : TypeStack) (q : Select) 
         let relation := if rs.length > 1 then paren relation else relation
         fromSql := fromSql ++ s!"\n  LEFT OUTER JOIN {relation} ON {← render on}"
       pos := pos + entry.width
-    let whereSql := renderSection "\nWHERE " (← where_.mapM render) conjunction
+    let asPredicate := fun e => do
+      let sql ← render e
+      let t := e.outputType (OutputContext.forPostgres m) stack
+      pure (if t == some .jsonb then cast (paren (sql ++ " #>> '{}'")) "BOOLEAN" else sql)
+    let whereSql := renderSection "\nWHERE " (← where_.mapM asPredicate) conjunction
     let groupSql ← match group with
       | some (keys@(_ :: _)) =>
         let groups ← keys.mapM fun key => do
@@ -897,8 +1029,18 @@ private partial def renderSelect (m : Mapping) (outer : TypeStack) (q : Select) 
         else orderTerms
       | _ => orderTerms
     let orderSql := renderSection "\nORDER BY " orderTerms comma
-    let limitSql := limit.map (fun n => s!"\nLIMIT {n}") |>.getD ""
-    let offsetSql := if offset == 0 then "" else s!"\nOFFSET {offset}"
+    let bound := fun e => do
+      let value ← render e
+      let ty := (e.outputType (OutputContext.forPostgres m) stack).getD .nullLit
+      pure (windowBound value ty)
+    let limitSql ← match limits with
+      | [] => pure (limit.map (fun n => s!"\nLIMIT {n}") |>.getD "")
+      | [e] => pure s!"\nLIMIT ({← bound e})"
+      | _ => throw "multiple dynamic LIMIT expressions in one SELECT"
+    let offsetSql ← match skips with
+      | [] => pure (if offset == 0 then "" else s!"\nOFFSET {offset}")
+      | [e] => pure s!"\nOFFSET ({← bound e})"
+      | _ => throw "multiple dynamic SKIP expressions in one SELECT"
     let distinctSql := if distinct then " DISTINCT" else ""
     let projection := if projection.isEmpty then "" else "\n  " ++ String.intercalate ",\n  " projection
     let query := s!"SELECT{distinctSql}{projection}" ++ fromSql ++ whereSql ++ groupSql

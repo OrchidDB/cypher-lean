@@ -315,7 +315,7 @@ def Expr.outputType (m : OutputContext) (s : TypeStack) : Expr → Option Output
   | .strPred _ a b => do
     let ta ← a.outputType m s
     let tb ← b.outputType m s
-    guard ((ta == .text || ta == .nullLit || ta == .jsonb) && (tb == .text || tb == .nullLit || tb == .jsonb))
+    guard (m.postgres || ((ta == .text || ta == .nullLit || ta == .jsonb) && (tb == .text || tb == .nullLit || tb == .jsonb)))
     return .boolean
   | .fn name xs => do
     let ts ← exprTypes m s xs
@@ -324,6 +324,22 @@ def Expr.outputType (m : OutputContext) (s : TypeStack) : Expr → Option Output
       guard ((membershipTypeOf tx ta array).isSome ||
         (m.postgres && match ta with | .array _ | .jsonb | .nullLit => true | _ => false))
       return .boolean
+    | "__proc_equal", [_, _], [_, _] => if m.postgres then some .boolean else none
+    | "__window_skip", [_], [_] | "__window_limit", [_], [_] =>
+      if m.postgres then some .boolean else none
+    | "cypher_range", _, ts =>
+      if m.postgres && (ts.length == 2 || ts.length == 3) then some (.array .int64)
+      else fnReturnType m.mapping name ts
+    | "cypher_subscript", [_, _], [ta, ti] =>
+      if m.postgres then
+        match ta with | .array t => some t | _ => some .jsonb
+      else fnReturnType m.mapping name [ta, ti]
+    | "__percentile_disc", [_, _], [.array t, p] =>
+      if m.postgres && p.isNumeric then some t else none
+    | "__percentile_cont", [_, _], [.array t, p] =>
+      if m.postgres && t.isNumeric && p.isNumeric then some .double else none
+    | "__graph_all_rel_property", [_, _, _], [.jsonb, .text, _] =>
+      if m.postgres then some .boolean else none
     | "__graph_field", [_, _], [t, .text] =>
       if m.postgres && (t == .jsonb || t == .nullLit) then some .jsonb else none
     | "__graph_trail", [_, _, _, _, _], [_, .jsonb, _, .int64, max] =>
@@ -389,7 +405,9 @@ private def armType (m : OutputContext) (s : TypeStack) : List (Expr × Expr) �
   | [], t => some t
   | (c, v) :: vs, t => do
     guard (← c.outputType m s).isPredicate
-    armType m s vs (← t.merge (← v.outputType m s))
+    let value ← v.outputType m s
+    let merged ← (t.merge value).orElse (fun _ => if m.postgres then some .jsonb else none)
+    armType m s vs merged
 
 private def itemColumns (m : OutputContext) (outer : TypeStack) (level : TypeLevel) : Item → Option OutputSchema
   | .table n => do

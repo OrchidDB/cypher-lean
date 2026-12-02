@@ -60,15 +60,33 @@ def run_cases(command, cases):
                                  for value, sql_type in zip(row, reply["types"], strict=True)]
                                  for row in reply["rows"]]
                 status, detail = judge(reply, expected)
-                if status != "pass":
+                if status != "pass" and expected["kind"] != "error":
                     status = "result-mismatch"
+            elif expected["kind"] == "error" and any(key in reply for key in ("parse_error", "compile_error", "runtime_error")):
+                status, detail = judge(reply, expected)
+                if status == "pass" and "parse_error" in reply and expected["phase"] == "runtime":
+                    status, detail = "error-phase", "parse error, expected a runtime error"
+                if status == "pass" and expected["detail"] != "*" and (
+                    "runtime_error" in reply or "parse_error" in reply
+                ):
+                    code = (reply.get("runtime_error_code") if "runtime_error" in reply
+                            else reply.get("parse_error_code"))
+                    if code != expected["detail"]:
+                        status, detail = "wrong-error", f"{code!r} != {expected['detail']!r}"
             else:
                 status = stage
                 detail = reply.get("error", reply.get("panic"))
-            results.append({
+            result = {
                 "id": case_id, "query": request["query"], "status": status,
                 "stage": stage, "detail": detail, "sql": reply.get("sql"),
-            })
+            }
+            if expected["kind"] == "error":
+                result["expected_error"] = {
+                    "phase": expected["phase"], "code": expected["detail"],
+                }
+                result["error_code"] = reply.get("compile_error", reply.get(
+                    "parse_error_code", reply.get("runtime_error_code")))
+            results.append(result)
         probe.stdin.close()
         if probe.wait():
             raise RuntimeError("OrchidDB probe exited with an error")
@@ -83,6 +101,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument("--filter", default="")
+    parser.add_argument("--row-results-only", action="store_true", help="Use the historical benchmark scope")
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be positive")
@@ -98,15 +117,16 @@ def main():
             skipped.append({"id": case_id, "status": f"skip: {skip}"})
             continue
         message, expected = built
-        if expected["kind"] == "error":
+        if args.row_results_only and expected["kind"] == "error":
             skipped.append({"id": case_id, "status": "skip: expected error"})
             continue
-        if message["procedures"]:
+        if args.row_results_only and message["procedures"]:
             skipped.append({"id": case_id, "status": "procedures unsupported"})
             continue
         request = {
             "query": message["query"], "setup": message["setup"],
             "parameters": parameter(message["params"]),
+            "lean_procedures": parameter(message["procedures"]),
         }
         if case_id in schemas:
             request["schema"] = schemas[case_id]

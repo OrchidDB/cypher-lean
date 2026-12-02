@@ -191,6 +191,10 @@ private def regressions : IO Unit := do
       "exact temporal transport evaluated a statement clock at compile time"
     let q ← compileText mapping "RETURN [x IN [3, 1, 3] WHERE x > 1 | x * 2] AS xs"
     require ((q.splitOn "WITH ORDINALITY").length == 2) "expected an ordered list comprehension"
+    let volatile ← compileText mapping
+      "UNWIND range(1, 32) AS i WITH [x IN [1] | rand()] AS xs RETURN count(DISTINCT head(xs)) AS draws"
+    require ((volatile.splitOn "PG_COLUMN_SIZE").length > 1)
+      "an uncorrelated comprehension reused a volatile draw across input rows"
     let q ← compileText mapping "RETURN 0.0000000000000000141592653589793 AS x"
     require (!((q.splitOn "0.000000::").length > 1)) "floating-point literal lost precision"
     let q ← compileText mapping "RETURN 'a\nb' AS s"

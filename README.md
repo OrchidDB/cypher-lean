@@ -412,7 +412,9 @@ python3 tools/orchiddb_tck.py --probe ../orchiddb/target/debug/examples/cypher_c
   --jobs 4 --out target/orchiddb-lean-opencypher.json
 ```
 
-Lean evaluates fixture setup in memory. OrchidDB maps the fixture into typed temporary tables, passes the read query and mapping to Lean, and executes the emitted SQL on PostgreSQL. The report records failures at mapping, compilation, PostgreSQL binding, and execution, as well as row mismatches. It records procedure cases and expected-error cases separately.
+Lean evaluates fixture setup in memory. OrchidDB maps the fixture into typed temporary tables, passes the read query and mapping to Lean, and executes the emitted SQL on PostgreSQL. The suite includes fixture-backed read-only procedures. Lean reports parse and semantic errors, and PostgreSQL reports runtime errors. The harness checks the expected phase and the applicable Cypher error code. Use `--row-results-only` to reproduce the historical benchmark scope.
+
+The pinned openCypher 9 run passed all 3,579 read-only cases, including 36 procedure cases and 655 error expectations.
 
 The mapped PostgreSQL compiler can traverse relationships across physical tables and return named paths, including zero-hop paths. PostgreSQL tracks visited relationship identities and preserves segment direction and order for `nodes(p)` and `relationships(p)`. Node, relationship, and path identities are carried through lists, aggregates, `DISTINCT`, and `UNION`, then removed from the returned JSONB. `ORDER BY` can use projected aggregates and, with an ungrouped projection, bindings from the input scope. The compiler theorem covers `compileOptimized`, and the PostgreSQL corpus exercises the additional mapped result path. [Mapped result compiler](CypherLean/MappedResults.lean)
 

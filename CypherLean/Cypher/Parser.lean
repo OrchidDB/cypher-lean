@@ -26,10 +26,13 @@ private def hex (c : Char) : Option Nat :=
   else if 'a' ≤ c.toLower && c.toLower ≤ 'f' then some (c.toLower.toNat - 'a'.toNat + 10)
   else none
 
+private def codedSyntax (code message : String) : String :=
+  code ++ "\n" ++ message
+
 private def unicodeCode (cs : Array Char) (start count : Nat) : Except String Nat := do
   let mut code := 0
   for j in [start:start+count] do
-    let some h := cs[j]?.bind hex | throw s!"invalid Unicode escape at character {start}"
+    let some h := cs[j]?.bind hex | throw (codedSyntax "InvalidUnicodeLiteral" s!"invalid Unicode escape at character {start}")
     code := 16*code + h
   pure code
 
@@ -48,10 +51,10 @@ private partial def quoted (cs : Array Char) (q : Char) (i : Nat)
       if n ≥ 0xd800 && n ≤ 0xdbff && esc == 'u' &&
           cs[stop]? == some '\\' && cs[stop+1]? == some 'u' then
         let low ← unicodeCode cs (stop+2) 4
-        unless low ≥ 0xdc00 && low ≤ 0xdfff do throw "invalid Unicode surrogate pair"
+        unless low ≥ 0xdc00 && low ≤ 0xdfff do throw (codedSyntax "InvalidUnicodeLiteral" "invalid Unicode surrogate pair")
         let scalar := 0x10000 + (n - 0xd800) * 1024 + low - 0xdc00
         return ← quoted cs q (stop+6) (acc.push (Char.ofNat scalar))
-      if n > 0x10ffff || (n ≥ 0xd800 && n ≤ 0xdfff) then throw "invalid Unicode scalar"
+      if n > 0x10ffff || (n ≥ 0xd800 && n ≤ 0xdfff) then throw (codedSyntax "InvalidUnicodeLiteral" "invalid Unicode scalar")
       quoted cs q stop (acc.push (Char.ofNat n))
     else
       let decoded ← match esc with
@@ -102,6 +105,8 @@ private partial def lex (cs : Array Char) (i : Nat := 0)
         j := stop
         kind := .real
     lex cs j (acc.push ⟨kind, chars cs i j, i, j⟩)
+  else if c == '—' then
+    throw (codedSyntax "InvalidUnicodeCharacter" s!"invalid Unicode character at character {i + 1}")
   else if identStart c then
     let j := scan cs (i+1) identContinue
     lex cs j (acc.push ⟨.word, chars cs i j, i, j⟩)
@@ -126,9 +131,9 @@ private def atToken (t : Token) (s : String) : Bool :=
 private def sees (s : String) (ahead : Nat := 0) : P Bool := do
   return atToken (← peek ahead) s
 
-private def fail (msg : String) : P α := do
+private def fail (msg : String) (code : String := "UnexpectedSyntax") : P α := do
   let t ← peek
-  throw s!"{msg} at character {t.start + 1} (found {if t.kind == .eof then "end of input" else t.text})"
+  throw (codedSyntax code s!"{msg} at character {t.start + 1} (found {if t.kind == .eof then "end of input" else t.text})")
 
 private def advance : P Unit := modify (· + 1)
 
@@ -190,9 +195,9 @@ private def integer (s : String) : Option Nat := do
 
 private def number (t : Token) : P WireValue := do
   if t.kind == .integer then
-    let some n := integer t.text | fail "invalid integer"
+    let some n := integer t.text | fail "invalid integer" "InvalidNumberLiteral"
     return lit "int" (toWire (toString n))
-  let some n := SExpr.number t.text | fail "invalid decimal"
+  let some n := SExpr.number t.text | fail "invalid decimal" "InvalidNumberLiteral"
   let f := n.toFloat
   pure (tag "lit" [("v", tag "float" [("bits", toWire (toString f.toBits.toNat))])])
 
@@ -278,6 +283,9 @@ private partial def unary : P WireValue := do
 private partial def atom : P WireValue := do
   let t ← peek
   if t.kind == .integer || t.kind == .real then
+    let next ← peek 1
+    if next.kind == .word && t.stop == next.start then
+      fail "identifier adjacent to a numeric literal" "InvalidNumberLiteral"
     let value ← number t
     advance
     return value
@@ -451,9 +459,15 @@ private partial def patternElem (requiresHop : Bool := false) : P WireValue := d
   let start ← node
   let mut chain := []
   while (← sees "-") || ((← sees "<") && (← sees "-" 1)) do
-    if let some step ← attempt (do
+    let step : P WireValue := do
       let r ← relationship
-      pure (pair r (← node))) then chain := step :: chain
+      pure (pair r (← node))
+    let bracketed ← if ← sees "<" then sees "[" 2 else sees "[" 1
+    if bracketed then
+      match ← attempt step with
+      | some edge => chain := edge :: chain
+      | none => fail "invalid bracketed relationship pattern" "InvalidRelationshipPattern"
+    else if let some edge ← attempt step then chain := edge :: chain
     else break
   if requiresHop && chain.isEmpty then fail "expected a relationship pattern"
   pure (obj [("start", start), ("chain", arr chain.reverse)])
@@ -532,6 +546,7 @@ private partial def clause : P WireValue := do
     let ending := (← peek).kind == .eof || (← sees ";") || (← sees "}")
     unless ending || (args != .null && !starYield) do
       fail "implicit procedure arguments and YIELD * require a standalone CALL"
+        (if args == .null then "InvalidArgumentPassingMode" else "UnexpectedSyntax")
     return tag "call" [("proc", toWire (String.intercalate "." names.reverse)), ("args", args),
       ("yields", yields), ("pred", pred)]
   fail "expected a supported Cypher clause"
@@ -552,7 +567,7 @@ private partial def query : P WireValue := do
 end
 
 /-- Parse query text to the stable AST wire format used by the CLI and spec harness. -/
-def parseWire (source : String) : Except String WireValue := do
+private def parseSource (source : String) : Except String WireValue := do
   let cs := source.toList.toArray
   let tokens ← lex cs
   let parse : P WireValue := do
@@ -561,6 +576,19 @@ def parseWire (source : String) : Except String WireValue := do
     unless (← peek).kind == .eof do fail "expected end of query"
     pure ast
   return (← parse ⟨cs, tokens⟩ 0).1
+
+structure SyntaxFailure where
+  code : String
+  message : String
+
+def parseWireDiagnostic (source : String) : Except SyntaxFailure WireValue :=
+  (parseSource source).mapError fun error =>
+    match error.splitOn "\n" with
+    | code :: first :: rest => ⟨code, String.intercalate "\n" (first :: rest)⟩
+    | _ => ⟨"UnexpectedSyntax", error⟩
+
+def parseWire (source : String) : Except String WireValue :=
+  (parseWireDiagnostic source).mapError (·.message)
 
 def parse (source : String) : Except String Query :=
   parseWire source >>= Wire.query

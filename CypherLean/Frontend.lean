@@ -25,10 +25,14 @@ private partial def checkFunctions (m : Mapping) (ast : WireValue) : WireValue :
   | _ => ast
 
 /-- Validate and elaborate the same AST wire format used by the CLI and spec runner. -/
-def elaborateCypher (m : Mapping) (ast : WireValue) : Except String GraphIR.Plan := do
-  let q ← Cypher.Wire.query (checkFunctions m ast)
-  let _ ← Cypher.check (fun _ => none) q
-  Elaborate.elaborateFrontend ast
+def elaborateCypher (m : Mapping) (ast : WireValue) (procedures : List Cypher.TableProc := [])
+    (params : List (String × Cypher.Value) := []) (checkAst : Option WireValue := none) :
+    Except String GraphIR.Plan := do
+  let q ← Cypher.Wire.query (checkFunctions m (checkAst.getD ast))
+  let signatures : Cypher.ProcSigs := fun name =>
+    (procedures.find? (·.name.toLower == name)).map fun p => (p.inputs, p.inputTypes, p.outputs)
+  let _ ← Cypher.checkWithParams signatures (params.map Prod.fst) q
+  Elaborate.elaborateFrontend ast procedures params
 
 def compileCypherResponse (value : WireValue) : Except String WireValue := do
   let ast ← Cypher.Wire.field value "query"

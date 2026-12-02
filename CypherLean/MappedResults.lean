@@ -385,12 +385,12 @@ private def aggregateBranches (lvl : Nat) (group : List ProjectionItem) (aggs : 
 private partial def lowerBranches (m : Mapping) (lvl base : Nat) (outer : Ctx)
     (node : Node) : Except String (List Frag) :=
   match node with
-  | .graphNodeScan graph binding labels => do
+  | .graphNodeScan _ binding labels => do
     if let .ok frag := lower m lvl base outer node then return [frag]
-    ensure (m.nodes.all (·.subtypes.isNone) && decide (m.nodes.map (·.label)).Nodup)
-      "partitioned scans require disjoint physical labels"
-    (m.nodes.filter (·.canMatch labels)).mapM fun nm =>
-      lower m lvl base outer (.graphNodeScan graph binding (.allOf [nm.label]))
+    ensure (decide (m.nodes.map (·.label)).Nodup) "partitioned scans require disjoint physical labels"
+    pure ((m.nodes.filter (·.canMatch labels)).map fun nm =>
+      ⟨[.item (.table nm.table)], labelConds nm lvl base "" labels,
+        [(binding, .node lvl base nm "")]⟩)
   | .graphFilter condition input => do
     (← lowerBranches m lvl base outer input).mapM fun F => do
       let (condition, ctx) := (bindMetadata condition).run F.ctx

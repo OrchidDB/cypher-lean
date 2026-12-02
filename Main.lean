@@ -67,6 +67,7 @@ private structure CliOptions where
   params : WireValue := WireValue.mkObj []
   reportStage : Bool := false
   exactTemporalResults : Bool := false
+  procedures : List Cypher.TableProc := []
 
 private def options : List String → CliOptions → Except String CliOptions
   | [], opts => pure opts
@@ -126,7 +127,8 @@ private def compileAst (opts : CliOptions) (m : Mapping) (ast : WireValue) : Exc
   let context (stage message : String) := if opts.reportStage then s!"{stage}: {message}" else message
   let bound ← (bindParams opts.params ast).mapError (context "parameters")
   let loweredAst := if opts.exactTemporalResults then packExactTemporal m bound else bound
-  let plan ← (elaborateCypher m loweredAst).mapError (context "elaboration")
+  let params ← Wire.params opts.params
+  let plan ← (elaborateCypher m loweredAst opts.procedures params (if opts.reportStage then some ast else none)).mapError (context "elaboration")
   if opts.emit == .graph then return SExpr.encode (toWire plan)
   if opts.emit == .explain then return reprStr plan.root
   let request : Request := ⟨plan, m⟩
@@ -154,6 +156,30 @@ private def compileText (opts : CliOptions) (mapping source : String) : Except S
   let m : Mapping ← SExpr.decode mapping >>= fromWire?
   compileAst opts m ast
 
+private def requestProcedures (request : WireValue) : Except String (List Cypher.TableProc) :=
+  match Wire.opt request "procedures" with
+  | none => pure []
+  | some values => do (← values.getArr?).toList.mapM Wire.tableProc
+
+private def validateRequest (input : String) : Except String String := do
+  let request ← SExpr.decode input
+  let source ← Wire.str request "query"
+  let result ← match Cypher.parseWireDiagnostic source with
+    | .error e => pure (WireValue.mkObj [("parse_error", toWire e.message),
+        ("parse_error_code", toWire e.code)])
+    | .ok ast => do
+      let q ← Wire.query ast
+      let procedures ← requestProcedures request
+      let params ← Wire.params ((Wire.opt request "params").getD .null)
+      let signatures : Cypher.ProcSigs := fun name =>
+        (procedures.find? (·.name.toLower == name)).map fun p => (p.inputs, p.inputTypes, p.outputs)
+      match Cypher.checkWithParams signatures (params.map Prod.fst) q with
+      | .error code => pure (errorWire "compile_error" code)
+      | .ok _ => pure (WireValue.mkObj [])
+  let fields := ["parse_error", "parse_error_code", "compile_error"].filterMap fun key =>
+    (Wire.str result key).toOption.map fun message => (key, Json.str message)
+  pure (Json.mkObj fields).compress
+
 private def compileRequest (input : String) : Except String String := do
   let request ← SExpr.decode input
   let source ← Wire.str request "query"
@@ -164,7 +190,8 @@ private def compileRequest (input : String) : Except String String := do
   let exactTemporalResults ← match Wire.opt request "exact_temporal_results" with
     | some value => value.getBool?
     | none => pure false
-  compileAst { emit := .sql, params, reportStage := true, exactTemporalResults } mapping ast
+  let procedures ← requestProcedures request
+  compileAst { emit := .sql, params, reportStage := true, exactTemporalResults, procedures } mapping ast
 
 private partial def fixtureJson (value : WireValue) : Json :=
   match value with
@@ -201,6 +228,7 @@ def main (args : List String) : IO UInt32 := do
     match args with
     | ["--help"] => report (.ok usage)
     | ["--spec-server"] => specServer; pure 0
+    | ["--validate-request"] => report (validateRequest (← readInput))
     | ["--compile-request"] => report (compileRequest (← readInput))
     | ["--fixture-request"] => report (fixtureRequest (← readInput))
     | [] =>

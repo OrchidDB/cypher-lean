@@ -2,6 +2,7 @@ import Std.Data.HashMap
 import Std.Data.HashSet
 import CypherLean.Elaborate.Query
 import CypherLean.Cypher.Wire
+import CypherLean.Cypher.Run
 
 /-!
 Runtime elaboration for expressions which need relational operators or SQL-specific
@@ -19,6 +20,8 @@ private structure Names where
   expressions : Std.HashMap String WireValue := {}
   hidden : Std.HashSet String := {}
   next : Nat := 0
+  procedures : List Cypher.TableProc := []
+  params : List (String × Cypher.Value) := []
 
 private abbrev ElabM := StateT Names (Except String)
 
@@ -71,6 +74,9 @@ private partial def includes (p : WireValue → Bool) (j : WireValue) : Bool :=
     | .arr xs => xs.any (includes p)
     | .obj xs => (WireValue.foldFields xs) (fun found _ v => found || includes p v) false
     | _ => false
+
+private def usesRandom (j : WireValue) : Bool :=
+  includes (fun e => kind e == "fn" && fnName e == "rand") j
 
 /-- Leave property maps at the pattern boundary as maps, so the core
 elaborator can lower each property predicate separately. -/
@@ -134,12 +140,18 @@ private def matchHistory (parts : List Cypher.PatternPart) : ElabM (Option Strin
   if types.all (!·.isEmpty) && names.eraseDups.length == names.length then return none
   return some (← fresh)
 
-private def materializeHops (path : Option String) : List Bool → Node → Node
+private def materializeHops (path : Option String) : List (Option String) → Node → Node
   | [], node => node
-  | flags@(_ :: _), .graphFilter condition input =>
+  | flags@(binding :: _), .graphFilter condition input =>
+    let condition := match condition with
+      | .call "cypher_eq" [.property name prop .nullOnMissing, value] =>
+        if binding == some name then
+          .call "__graph_all_rel_property" [.binding name, .lit (.string prop), value]
+        else condition
+      | _ => condition
     .graphFilter condition (materializeHops path flags input)
   | ranged :: rest, .graphExpand spec input =>
-    let materialization := if ranged then PathMaterialization.visitedEdgesAndVertices
+    let materialization := if ranged.isSome then PathMaterialization.visitedEdgesAndVertices
       else if path.isSome then .nodesAndRelationships else .none
     let update := if path.isSome then PathUpdate.appendEdgeAndTargetVertex else .none
     .graphExpand { spec with
@@ -163,7 +175,7 @@ private def runtimeMatch (scope : List String) (input : Node) (parts : List Cyph
     let .mk start chain := element
     let (node, sc) ← liftM (elabPatternPart history sc node (.mk none element))
     let ranged := chain.reverse.map fun (rel, _) =>
-      match rel with | .mk binding _ range _ _ => binding.isSome && range.isSome
+      match rel with | .mk binding _ range _ _ => if range.isSome then binding else none
     match path, chain with
     | some binding, [] =>
       let .mk (some source) _ _ := start | throw "path start needs a node binding"
@@ -179,7 +191,85 @@ private def runtimeSortNulls : Node → Node
     .graphSort (keys.map fun k => { k with nulls := if k.dir == .desc then .first else .last }) input
   | node => node
 
-private def runtimeClause (scope : List String) (input : Node) (clause : Cypher.Clause) :
+private def runtimeWindow (name : String) (skip : Option Cypher.Expr) :
+    Except String (Option Cypher.Expr × Option GraphIR.Expr) := do
+  if (elabConstNat name skip).isOk then return (skip, none)
+  return (none, ← skip.mapM elabExpr)
+
+private def installWindow (skip limit : Option GraphIR.Expr) (node : Node) : Node :=
+  let filtered := fun child =>
+    let child := (skip.map fun e => Node.graphFilter (.call "__window_skip" [e]) child).getD child
+    let child := (limit.map fun e => Node.graphFilter (.call "__window_limit" [e]) child).getD child
+    Node.graphSort [] child
+  if skip.isNone && limit.isNone then node else
+    match node with
+    | .graphReturn fields mode input => .graphReturn fields mode (filtered input)
+    | .graphFilter pred input => .graphFilter pred (filtered input)
+    | _ => filtered node
+
+private partial def procedureValue : Cypher.Value → Except String GraphIR.Expr
+  | .null => pure (.lit .null)
+  | .bool b => pure (.lit (.bool b))
+  | .int n => pure (.lit (.int n))
+  | .float f => pure (.lit (.float f.toBits.toNat))
+  | .string s => pure (.lit (.string s))
+  | .list values => .list <$> values.mapM procedureValue
+  | .map entries => do
+    let args ← entries.mapM fun (key, value) => do pure [.lit (.string key), ← procedureValue value]
+    pure (.call "map" args.flatten)
+  | _ => throw "fixture procedures only support scalar values, lists and maps"
+
+private def runtimeCall (scope : List String) (input : Node) (last : Bool)
+    (proc : String) (args : Option (List Cypher.Expr)) (yields : Option (List (String × String)))
+    (pred : Option Cypher.Expr) : ElabM (Node × List String × Bool) := do
+  let state ← get
+  let some p := state.procedures.find? (·.name.toLower == proc.toLower) | throw "ProcedureNotFound"
+  let args ← liftM (match args with
+    | some args => args.mapM elabExpr
+    | none => p.inputs.mapM fun name => do
+      let some value := state.params.lookup name | throw "MissingParameter"
+      procedureValue value)
+  ensure (args.length == p.inputs.length) "InvalidNumberOfArguments"
+  let yields := yields.getD (if last then p.outputs.map fun name => (name, name) else [])
+  let names := yields.map Prod.snd
+  let mut row := input
+  if !p.outputs.isEmpty then
+    let temp ← fresh
+    let fields := p.inputs.mapIdx (fun i _ => s!"input_{i}") ++
+      p.outputs.map (fun name => "output_" ++ name)
+    let rows ← liftM (p.rows.mapM fun values => do
+      ensure (values.length == fields.length) "invalid fixture procedure row width"
+      let cells ← (fields.zip values).mapM fun (key, value) =>
+        return [GraphIR.Expr.lit (.string key), ← procedureValue value]
+      pure (GraphIR.Expr.call "map" cells.flatten))
+    row := .graphUnwind (.list rows) temp false row
+    for (arg, i) in args.zipIdx do
+      let value := GraphIR.Expr.property temp s!"input_{i}" .nullOnMissing
+      row := .graphFilter (.call "__proc_equal" [value, arg]) row
+    let carried := scope.map fun name => ProjectionItem.mk name (.binding name)
+    let aliases := yields.map fun (field, alias) =>
+      ProjectionItem.mk alias (.property temp ("output_" ++ field) .nullOnMissing)
+    row := .graphProject .replaceScope (carried ++ aliases) .propagateError row
+  if let some pred := pred then
+    row := .graphFilter (← liftM (elabExpr pred)) row
+  if last then
+    if p.outputs.isEmpty then return (.graphReturn [] .rowSet (.graphFilter (.lit (.bool false)) row), [], true)
+    return (.graphReturn names .rowSet row, names, true)
+  return (row, scope ++ names, false)
+
+private def volatileProjection (clause : Cypher.Clause) : ElabM Bool := do
+  let .with (.mk _ _ items _ _ _) _ := clause | return false
+  let expressions := (← get).expressions
+  let bound := items.flatMap fun
+    | .mk expression _ _ => (elabExpr expression).toOption.map exprBindings |>.getD []
+  pure (bound.any fun name => (expressions.get? name).any usesRandom)
+
+private def stageVolatileProjection : Node → Node
+  | .graphFilter pred input => .graphFilter pred (.graphSort [] input)
+  | node@(.graphSlice ..) | node@(.graphSort ..) => node
+  | node => .graphSort [] node
+
+private def runtimeClause (scope : List String) (input : Node) (last : Bool) (clause : Cypher.Clause) :
     ElabM (Node × List String × Bool) := do
   match clause with
   | .match optional parts pred =>
@@ -192,9 +282,22 @@ private def runtimeClause (scope : List String) (input : Node) (clause : Cypher.
       Node.graphApply .optional scope (sc.filter (!scope.contains ·)) .null input right
       else right
     pure (node, sc, false)
+  | .call proc args yields pred => runtimeCall scope input last proc args yields pred
   | .with .. | .return .. =>
+    let (clause, dynamicSkip, dynamicLimit) ← liftM (match clause with
+      | .with (.mk distinct star items order skip limit) pred => do
+        let (skip, skipExpr) ← runtimeWindow "SKIP" skip
+        let (limit, limitExpr) ← runtimeWindow "LIMIT" limit
+        pure (Cypher.Clause.with (.mk distinct star items order skip limit) pred, skipExpr, limitExpr)
+      | .return (.mk distinct star items order skip limit) => do
+        let (skip, skipExpr) ← runtimeWindow "SKIP" skip
+        let (limit, limitExpr) ← runtimeWindow "LIMIT" limit
+        pure (Cypher.Clause.return (.mk distinct star items order skip limit), skipExpr, limitExpr)
+      | _ => pure (clause, none, none))
+    let volatile ← volatileProjection clause
     let hidden := (← get).hidden
     let (node, fields, returned) ← liftM (elabClause (scope.filter (!hidden.contains ·)) input clause)
+    let node := installWindow dynamicSkip dynamicLimit node
     let node := match node with
       | .graphFilter pred (.graphProject .replaceScope items .propagateError child) =>
         if (exprBindings pred).any (fun name => scope.contains name && !fields.contains name) then
@@ -203,7 +306,7 @@ private def runtimeClause (scope : List String) (input : Node) (clause : Cypher.
           .graphProject .replaceScope visible .propagateError (.graphFilter pred carried)
         else node
       | _ => runtimeSortNulls node
-    pure (node, fields, returned)
+    pure (if volatile then stageVolatileProjection node else node, fields, returned)
   | _ => liftM (elabClause scope input clause)
 
 private def runtimeClauses (clauses : List Cypher.Clause) (seed : Node)
@@ -211,9 +314,9 @@ private def runtimeClauses (clauses : List Cypher.Clause) (seed : Node)
   let mut input := seed
   let mut sc := scope
   let mut returned := false
-  for clause in clauses do
+  for (clause, index) in clauses.zipIdx do
     if returned then throw "RETURN must be the final clause"
-    let (node, nextScope, isReturn) ← runtimeClause sc input clause
+    let (node, nextScope, isReturn) ← runtimeClause sc input (index + 1 == clauses.length) clause
     input := node
     sc := nextScope
     returned := isReturn
@@ -295,8 +398,6 @@ private partial def runtimeExpr (scope : List String) (input : Node) (j : WireVa
   let k := kind j
   match k with
   | "listComp" =>
-    if includes (fun e => kind e == "fn" && fnName e == "rand") j then
-      throw "rand() in a list comprehension requires per-row evaluation"
     let item ← str "v"
     let coll ← field "coll"
     let (source, input) ← wireExpr scope input coll
@@ -334,9 +435,8 @@ private partial def runtimeExpr (scope : List String) (input : Node) (j : WireVa
       | "all" => pure QuantifierKind.all | "any" => pure QuantifierKind.any
       | "none" => pure QuantifierKind.none | "single" => pure QuantifierKind.single
       | _ => throw s!"unknown quantifier {q}"
-    if includes requiresRelational predicate then
-      if includes (fun e => kind e == "fn" && fnName e == "rand") predicate then
-        throw "rand() in a relational quantifier predicate requires per-item evaluation"
+    let volatile := usesRandom predicate
+    if includes requiresRelational predicate || volatile then
       let sourceName ← fresh
       let sourceCaptures := (exprBindings source).eraseDups
       let left := withScalar input sourceCaptures sourceName
@@ -344,6 +444,11 @@ private partial def runtimeExpr (scope : List String) (input : Node) (j : WireVa
       let captures := sourceName :: (scopeUsed scope predicate).filter (· != item)
       let rows := Node.graphUnwind (.binding sourceName) item false (.graphCorrelate captures)
       let (pred, rows) ← wireExpr (item :: captures) rows predicate
+      let (pred, rows) ← if volatile then do
+          let name ← fresh
+          let deps := (exprBindings pred).eraseDups
+          pure (.binding name, withScalar rows deps name (projectOne name pred (.graphCorrelate deps)))
+        else pure (pred, rows)
       let hit ← fresh
       let miss ← fresh
       let unknown ← fresh
@@ -413,6 +518,11 @@ private partial def runtimeExpr (scope : List String) (input : Node) (j : WireVa
       | "regex" => .call "regex_match" [a,b]
       | _ => .call op [a,b]
     pure (e, input)
+  | "exists" | "patternPred" =>
+    let (right, captures) ← existsPlan scope j
+    let output ← fresh
+    let count := Node.graphAggregate [] [⟨.countRows, output, none, false⟩] [output] right
+    pure (.binary .gt (.binding output) (.lit (.int 0)), withScalar input captures output count)
   | "patternComp" =>
     let part := WireValue.mkObj [("pathVar", (Wire.opt j "pathVar").getD .null), ("elem", ← field "pattern")]
     let captures := scopeUsed scope j
@@ -597,9 +707,40 @@ private partial def liftProjectionAggregates (aliases : ProjectionAliases) (j : 
     pure (WireValue.mkObj (parts.map Prod.fst), parts.flatMap Prod.snd)
   | _ => pure (j, [])
 
+private def foldWindow (proj : WireValue) (key : String) : WireValue := Id.run do
+  let some expr := Wire.opt proj key | return proj
+  if includes (fun j => kind j == "fn" &&
+    !["abs", "ceil", "floor", "round", "tointeger", "tofloat"].contains (fnName j)) expr then
+    return proj
+  let .ok expression := Wire.expr expr | return proj
+  let env : Cypher.Env := ⟨⟨[], []⟩, [], fun _ _ => none⟩
+  let .ok (.int n) := Cypher.evalE (m := Cypher.Result) env none [] expression | return proj
+  if n < 0 then return proj
+  let literal := WireValue.mkObj [("k", "lit"), ("v", WireValue.mkObj [("k", "int"), ("v", toWire (toString n))])]
+  return proj.setObjVal! key literal
+
+private def functionWire (name : String) (args : List WireValue) (distinct : Bool := false) : WireValue :=
+  WireValue.mkObj [("k", "fn"), ("name", toWire name), ("distinct", toWire distinct), ("args", toWire args)]
+
+private partial def desugarPercentile (j : WireValue) : WireValue :=
+  if kind j == "fn" && ["percentilecont", "percentiledisc"].contains (fnName j) then
+    match (Wire.arr j "args").toOption.map Array.toList with
+    | some [value, p] =>
+      let collect := functionWire "collect" [value] ((Wire.bool j "distinct").toOption.getD false)
+      functionWire (if fnName j == "percentilecont" then "__percentile_cont" else "__percentile_disc")
+        [collect, p]
+    | _ => j
+  else match j with
+    | .arr values => .arr (values.map desugarPercentile)
+    | .obj fields =>
+      WireValue.mkObj (WireValue.foldFields fields
+        (fun acc key value => (key, desugarPercentile value) :: acc) [])
+    | _ => j
+
 private def normalizeProjection (clause : WireValue) : ElabM (List WireValue) := do
   if !["with", "return"].contains (kind clause) then return [clause]
   let proj ← liftM (Wire.field clause "proj")
+  let proj := foldWindow (foldWindow proj "skip") "limit"
   let items ← (← liftM (Wire.arr proj "items")).toList.mapM fun item => do
     let expr ← liftM (Wire.field item "e")
     let alias ← liftM (Wire.str item "name")
@@ -645,9 +786,10 @@ private def normalizeProjections (ast : WireValue) : ElabM WireValue := do
   pure ((ast.setObjVal! "first" first).setObjVal! "rest" (.arr rest))
 
 /-- Elaborate Cypher AST JSON using the checked core and the runtime clause extensions. -/
-def elaborateFrontend (ast : WireValue) : Except String Plan := do
+def elaborateFrontend (ast : WireValue) (procedures : List Cypher.TableProc := [])
+    (params : List (String × Cypher.Value) := []) : Except String Plan := do
   let action : ElabM Plan := do
-    let prepared ← prepare (← normalizeProjections ast)
+    let prepared ← prepare (← normalizeProjections (desugarPercentile ast))
     let .mk first rest ← liftM (Wire.query prepared)
     let mut root ← runtimeClauses first .graphOneRow [] true
     for (all, clauses) in rest do
@@ -657,6 +799,6 @@ def elaborateFrontend (ast : WireValue) : Except String Plan := do
       let (rewritten, _) ← rewriteNode [] root
       root := rewritten
     pure ⟨cypherPolicy, root⟩
-  return (← action { used := strings ast }).1
+  return (← action { used := strings ast, procedures, params }).1
 
 end CypherLean.Elaborate
