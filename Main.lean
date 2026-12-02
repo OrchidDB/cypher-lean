@@ -125,18 +125,23 @@ private partial def bindParams (params : WireValue) (j : WireValue) : Except Str
 private def compileAst (opts : CliOptions) (m : Mapping) (ast : WireValue) : Except String String := do
   let context (stage message : String) := if opts.reportStage then s!"{stage}: {message}" else message
   let bound ← (bindParams opts.params ast).mapError (context "parameters")
-  let plan ← (elaborateCypher m bound).mapError (context "elaboration")
+  let loweredAst := if opts.exactTemporalResults then packExactTemporal m bound else bound
+  let plan ← (elaborateCypher m loweredAst).mapError (context "elaboration")
   if opts.emit == .graph then return SExpr.encode (toWire plan)
   if opts.emit == .explain then return reprStr plan.root
   let request : Request := ⟨plan, m⟩
-  let lowered : Except String Sql.Query := match compileOptimized request with
-    | .ok sql => .ok sql
-    | .error error =>
-      if opts.emit == .sql then
-        match compileMappedResults request with
-        | .ok sql => .ok sql
-        | .error mapped => .error s!"{error} (mapped PostgreSQL: {mapped})"
-      else .error error
+  let useExactCarrier := opts.exactTemporalResults && (loweredAst != bound ||
+    m.hasJsonColumns)
+  let lowered := if opts.emit == .sql && useExactCarrier then
+      compileMappedResults request <|> compileOptimized request
+    else match compileOptimized request with
+      | .ok sql => .ok sql
+      | .error error =>
+        if opts.emit == .sql then
+          match compileMappedResults request with
+          | .ok sql => .ok sql
+          | .error mapped => .error s!"{error} (mapped PostgreSQL: {mapped})"
+        else .error error
   let sql ← lowered.mapError (context "lowering")
   if opts.emit == .sql then
     let sql := if opts.exactTemporalResults then exactTemporalProjection m bound sql else sql

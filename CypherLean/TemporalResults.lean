@@ -1,5 +1,6 @@
 import CypherLean.Cypher.Run
 import CypherLean.Output
+import CypherLean.ExactTemporalSql
 
 /-! Exact PostgreSQL transport for closed temporal result expressions. -/
 namespace CypherLean
@@ -87,6 +88,61 @@ private def evalConstant (known : Constants) (expression : Cypher.Expr) : Option
   let row := known.map fun (name, value, _) => (name, value)
   let value ← (Cypher.evalE (m := Cypher.Result) env none row expression).toOption
   pure (value, temporal)
+
+private def astTag (kind : String) (fields : List (String × WireValue)) : WireValue :=
+  WireValue.mkObj (("k", toWire kind) :: fields)
+
+private def astLit (kind : String) (value : String) : WireValue :=
+  astTag "lit" [("v", astTag kind [("v", toWire value)])]
+
+private def temporalAtom (value : Value) : Option WireValue := do
+  let clock := fun (t : CypherLocalTime) => Temporal.localTimeToNanos t / 1000000000
+  let expanded := fun rank seconds (fraction : Nat) offset zone =>
+    ([rank, seconds, Int.ofNat fraction, offset].map (fun n => astLit "int" (toString n))) ++
+      [astLit "string" zone]
+  let (tag, text, parts) ← match value with
+    | .date d => some ("$date", Temporal.formatDate d, expanded 9 (Temporal.dateToEpochDays d * 86400) 0 0 "")
+    | .localTime t => some ("$localtime", Temporal.formatLocalTime t, expanded 10 (clock t) t.nanosecond 0 "")
+    | .time t => some ("$time", Temporal.formatTime t, expanded 11 (clock t.localTime - t.offsetSeconds)
+        t.localTime.nanosecond t.offsetSeconds "")
+    | .localDateTime t => some ("$localdatetime", Temporal.formatLocalDateTime t, expanded 12
+        (Temporal.dateToEpochDays t.date * 86400 + clock t.time) t.time.nanosecond 0 "")
+    | .dateTime t => some ("$datetime", Temporal.formatDateTime t, expanded 13
+        (Temporal.dateTimeToEpochSeconds t) t.time.nanosecond t.offsetSeconds (t.zone.getD ""))
+    | .duration d => some ("$duration", Temporal.formatDuration d,
+        [8, d.months, d.days, d.seconds, d.nanoseconds].map (fun n => astLit "int" (toString n)))
+    | _ => none
+  let key := astTag "list" [("items", toWire parts)]
+  pure (astTag "map" [("entries", toWire
+    [[toWire tag, astLit "string" text], [toWire "$temporal", key]])])
+
+private partial def hasOrder (ast : WireValue) : Bool :=
+  match ast with
+  | .arr values => values.any hasOrder
+  | .obj fields =>
+    (WireValue.foldFields fields) (fun seen key value =>
+      seen || (key == "order" && match value with | .arr xs => !xs.isEmpty | _ => false) ||
+      hasOrder value) false
+  | _ => false
+
+private partial def packTemporalAtoms (ast : WireValue) : WireValue :=
+  let atom := do
+    let expression ← (Cypher.Wire.expr ast).toOption
+    let (value, true) ← evalConstant [] expression | none
+    temporalAtom value
+  match atom with
+  | some packed => packed
+  | none => match ast with
+    | .arr values => .arr (values.map packTemporalAtoms)
+    | .obj fields =>
+      WireValue.mkObj ((WireValue.foldFields fields)
+        (fun acc key value => (key, packTemporalAtoms value) :: acc) [])
+    | _ => ast
+
+/-- Keep exact temporal atoms as JSONB when SQL must order or compare their intermediate values. -/
+def packExactTemporal (mapping : Mapping) (ast : WireValue) : WireValue :=
+  if hasOrder ast || mapping.hasJsonColumns
+    then packTemporalAtoms ast else ast
 
 private def exactItem (known : Constants) (item : Cypher.Item) : Option (String × Sql.Expr) := do
   let .mk expression name _ := item

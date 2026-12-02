@@ -395,7 +395,7 @@ theorem flatMap_unique {l : List α} {p : α → Bool} {x : α} {f : α → List
 
 /-- Physical column types supported by the PostgreSQL fragment. -/
 inductive Ty where
-  | int64 | text | boolean | double | date | timestamp | decimal12_2
+  | int64 | text | boolean | double | date | timestamp | decimal12_2 | jsonb
   | list (elem : Ty)
   deriving Repr, DecidableEq
 
@@ -407,6 +407,7 @@ private partial def encodeTy : Ty → WireValue
   | .date => .str "date"
   | .timestamp => .str "timestamp"
   | .decimal12_2 => .str "decimal12_2"
+  | .jsonb => .str "jsonb"
   | .list field0 =>
       WireValue.tag "list" [("elem", encodeTy field0)]
 
@@ -422,6 +423,7 @@ private partial def decodeTy (value : WireValue) : Except String Ty := do
   | "date" => pure .date
   | "timestamp" => pure .timestamp
   | "decimal12_2" => pure .decimal12_2
+  | "jsonb" => pure .jsonb
   | "list" => pure (.list (← decodeTy (← fields.getObjVal? "elem")))
   | other => throw s!"unknown Ty constructor {other}"
 

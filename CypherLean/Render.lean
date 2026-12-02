@@ -1,3 +1,4 @@
+import CypherLean.ExactTemporalSql
 import CypherLean.Optimize.InnerJoin
 import CypherLean.Cypher.Temporal
 
@@ -312,16 +313,23 @@ private def graphPublic (value : String) : String :=
   "SELECT child.v, a.p || child.k FROM _parts a CROSS JOIN LATERAL (" ++
   "SELECT key, value FROM jsonb_each(CASE WHEN jsonb_typeof(a.v) = 'object' THEN a.v ELSE '{}'::JSONB END) " ++
   "UNION ALL SELECT (ordinality - 1)::TEXT, value FROM jsonb_array_elements(CASE WHEN jsonb_typeof(a.v) = 'array' THEN a.v ELSE '[]'::JSONB END) WITH ORDINALITY" ++
-  ") child(k,v)), _identities AS (SELECT p || '$identity'::TEXT AS p, row_number() OVER () AS n FROM _parts " ++
-  s!"WHERE {graphKind "v"} IS NOT NULL), " ++
+  ") child(k,v)), _internal AS (SELECT p || key AS p, row_number() OVER () AS n FROM _parts " ++
+  "CROSS JOIN (VALUES ('$identity'), ('$temporal'), ('$components')) AS fields(key) " ++
+  s!"WHERE (key = '$identity' AND {graphKind "v"} IS NOT NULL) OR (key <> '$identity' AND {exactRank "v"} IS NOT NULL)), " ++
   "_clean(n,v) AS (SELECT 0::BIGINT, v FROM _parts WHERE cardinality(p) = 0 UNION ALL " ++
-  "SELECT c.n + 1, c.v #- i.p FROM _clean c JOIN _identities i ON i.n = c.n + 1) " ++
+  "SELECT c.n + 1, c.v #- i.p FROM _clean c JOIN _internal i ON i.n = c.n + 1) " ++
   "SELECT v FROM _clean ORDER BY n DESC LIMIT 1)"
 
 private def propertySql (obj key : String) (ty : OutputType) (keyName : Option String) : String :=
   let plain := s!"NULLIF({jsonBox obj ty} -> {cast key "TEXT"}, 'null'::JSONB)"
   if ty == .jsonb then
-    s!"(SELECT NULLIF({graphProperties "_v"} -> {cast key "TEXT"}, 'null'::JSONB) FROM (SELECT {obj} AS _v OFFSET 0) AS _property)"
+    let jsonKey := cast key "TEXT"
+    let stored := s!"(_v -> '$components' -> {jsonKey})"
+    let component := match keyName.bind exactComponent with
+      | some sql => s!"COALESCE({stored}, to_jsonb({sql}))"
+      | none => stored
+    s!"(SELECT NULLIF(CASE WHEN {exactRank "_v"} IS NOT NULL THEN {component} ELSE " ++
+      s!"{graphProperties "_v"} -> {jsonKey} END, 'null'::JSONB) FROM (SELECT {obj} AS _v OFFSET 0) AS _property)"
   else if !ty.isTemporal then plain else
     match keyName with
     | some k =>
@@ -453,12 +461,14 @@ private def jsonEquality (a b : String) : String :=
   ") x JOIN LATERAL (" ++
     "SELECT key, value AS v FROM jsonb_each(CASE WHEN jsonb_typeof(p.r) = 'object' THEN p.r ELSE '{}'::JSONB END) " ++
     "UNION ALL SELECT ordinality::TEXT, value FROM jsonb_array_elements(CASE WHEN jsonb_typeof(p.r) = 'array' THEN p.r ELSE '[]'::JSONB END) WITH ORDINALITY" ++
-  s!") y ON y.key = x.key WHERE jsonb_typeof(p.l) = jsonb_typeof(p.r) AND {graphKind "p.l"} IS NULL AND {graphKind "p.r"} IS NULL) " ++
+  s!") y ON y.key = x.key WHERE jsonb_typeof(p.l) = jsonb_typeof(p.r) AND {graphKind "p.l"} IS NULL AND {graphKind "p.r"} IS NULL AND NOT (p.l ? '$temporal' OR p.r ? '$temporal')) " ++
   "SELECT CASE WHEN BOOL_OR(CASE " ++
     "WHEN l IS NULL OR r IS NULL OR l = 'null'::JSONB OR r = 'null'::JSONB THEN FALSE " ++
     s!"WHEN {jsonNaN "l"} OR {jsonNaN "r"} THEN TRUE " ++
     "WHEN jsonb_typeof(l) <> jsonb_typeof(r) THEN TRUE " ++
     s!"WHEN {graphKind "l"} IS NOT NULL OR {graphKind "r"} IS NOT NULL THEN {graphKind "l"} IS DISTINCT FROM {graphKind "r"} OR (l -> '$identity') IS DISTINCT FROM (r -> '$identity') " ++
+    s!"WHEN l ? '$temporal' OR r ? '$temporal' THEN CASE WHEN {exactRank "l"} IS DISTINCT FROM {exactRank "r"} THEN TRUE " ++
+    s!"WHEN {exactRank "l"} = 13 THEN {exactInstant "l"} <> {exactInstant "r"} ELSE (l -> '$temporal') <> (r -> '$temporal') END " ++
     "WHEN jsonb_typeof(l) = 'array' THEN jsonb_array_length(l) <> jsonb_array_length(r) " ++
     "WHEN jsonb_typeof(l) = 'object' THEN ARRAY(SELECT key FROM jsonb_object_keys(l) AS k(key) ORDER BY key) <> ARRAY(SELECT key FROM jsonb_object_keys(r) AS k(key) ORDER BY key) " ++
     "ELSE l <> r END) THEN FALSE " ++
@@ -481,6 +491,8 @@ private def jsonComparison (op : CypherLean.CmpOp) (a b : String) : String :=
   "ELSE (CASE WHEN d.path IS NULL THEN 0 ELSE d.cmp END) " ++ cmpToken op ++ " 0 END " ++
   "FROM _pairs root LEFT JOIN LATERAL (" ++
     "SELECT path, CASE WHEN shorter IS NOT NULL THEN shorter " ++
+    s!"WHEN {exactRank "l"} = {exactRank "r"} AND {exactRank "l"} BETWEEN 9 AND 13 THEN " ++
+    s!"CASE WHEN {exactInstant "l"} < {exactInstant "r"} THEN -1 WHEN {exactInstant "l"} > {exactInstant "r"} THEN 1 ELSE 0 END " ++
     "WHEN jsonb_typeof(l) <> jsonb_typeof(r) OR jsonb_typeof(l) NOT IN ('string', 'number', 'boolean') " ++
       "OR l IS NULL OR r IS NULL THEN NULL " ++
     "WHEN jsonb_typeof(l) = 'string' THEN CASE WHEN (l #>> '{}') COLLATE \"C\" < (r #>> '{}') THEN -1 ELSE 1 END " ++
@@ -509,19 +521,22 @@ private def jsonOrderKey (input : String) : String :=
     "UNION ALL SELECT CASE WHEN part = 0 THEN to_jsonb(key) ELSE value END, " ++
       "ARRAY[part, row_number::INT], FALSE FROM (" ++
         "SELECT key, value, ROW_NUMBER() OVER (ORDER BY key COLLATE \"C\") " ++
-        s!"FROM jsonb_each(CASE WHEN jsonb_typeof(parent.v) = 'object' AND {graphKind "parent.v"} IS NULL THEN parent.v ELSE '\{}'::JSONB END)" ++
+        s!"FROM jsonb_each(CASE WHEN jsonb_typeof(parent.v) = 'object' AND {graphKind "parent.v"} IS NULL AND NOT (parent.v ? '$temporal') THEN parent.v ELSE '\{}'::JSONB END)" ++
       ") AS _entries CROSS JOIN (VALUES (0), (1)) AS _parts(part) " ++
     "UNION ALL SELECT NULL::JSONB, ARRAY[0, 2147483647], TRUE " ++
       "WHERE jsonb_typeof(parent.v) IN ('array', 'object')" ++
   ") AS child(v, path, ends)) " ++
   "SELECT CASE WHEN BOOL_OR(CARDINALITY(path) = 0 AND (v IS NULL OR v = 'null'::JSONB)) THEN NULL " ++
   "ELSE ARRAY_AGG(ROW(" ++
-    s!"CASE WHEN ends THEN -1 ELSE COALESCE({graphKind "v"}, CASE WHEN v ->> '$float' = 'NaN' THEN 7 END, CASE jsonb_typeof(v) WHEN 'object' THEN 0 WHEN 'array' THEN 3 " ++
+    s!"CASE WHEN ends THEN -1 ELSE COALESCE({graphKind "v"}, {exactRank "v"}, CASE WHEN v ->> '$float' = 'NaN' THEN 7 END, CASE jsonb_typeof(v) WHEN 'object' THEN 0 WHEN 'array' THEN 3 " ++
       "WHEN 'string' THEN 5 WHEN 'boolean' THEN 6 WHEN 'number' THEN 7 ELSE 14 END) END, " ++
-    "CASE WHEN v ->> '$float' = 'NaN' THEN 'NaN'::NUMERIC " ++
-      "WHEN jsonb_typeof(v) = 'number' THEN (v #>> '{}')::NUMERIC " ++
-      "WHEN jsonb_typeof(v) = 'boolean' THEN (v = 'true'::JSONB)::INT::NUMERIC END, " ++
+    s!"CASE WHEN v ? '$temporal' THEN {exactInstant "v"} || ARRAY[(v -> '$temporal' ->> 3)::NUMERIC] " ++
+    s!"|| CASE WHEN {exactRank "v"} = 8 THEN ARRAY[(v -> '$temporal' ->> 4)::NUMERIC] ELSE ARRAY[]::NUMERIC[] END " ++
+      "WHEN v ->> '$float' = 'NaN' THEN ARRAY['NaN'::NUMERIC] " ++
+      "WHEN jsonb_typeof(v) = 'number' THEN ARRAY[(v #>> '{}')::NUMERIC] " ++
+      "WHEN jsonb_typeof(v) = 'boolean' THEN ARRAY[(v = 'true'::JSONB)::INT::NUMERIC] END, " ++
     s!"CASE WHEN {graphKind "v"} IS NOT NULL THEN convert_to((v -> '$identity')::TEXT, 'UTF8') " ++
+    "WHEN v ? '$temporal' THEN convert_to(v -> '$temporal' ->> 4, 'UTF8') " ++
     "WHEN jsonb_typeof(v) = 'string' THEN convert_to(v #>> '{}', 'UTF8') END) ORDER BY path) END FROM _tree)"
 
 private structure Trail where
@@ -613,8 +628,19 @@ private partial def renderExpr (m : Mapping) (s : TypeStack) (ordinality : Bool)
         let toArray := fun value valueType =>
           if arrayInput valueType then value else s!"ARRAY[{value}]::{typeName t}[]"
         return s!"(SELECT CASE WHEN _a IS NULL OR _b IS NULL THEN NULL ELSE {toArray "_a" ta} || {toArray "_b" tb} END FROM (SELECT {ra} AS _a, {rb} AS _b OFFSET 0) AS _la)"
-    if op == .add && (ta == .jsonb || tb == .jsonb || arrayInput ta || arrayInput tb) then
-      return s!"(SELECT CASE WHEN _a IS NULL OR _b IS NULL THEN NULL WHEN jsonb_typeof(_a) = 'array' AND jsonb_typeof(_b) = 'array' THEN _a || _b WHEN jsonb_typeof(_a) = 'array' THEN _a || jsonb_build_array(_b) WHEN jsonb_typeof(_b) = 'array' THEN jsonb_build_array(_a) || _b ELSE to_jsonb(_a::TEXT::NUMERIC + _b::TEXT::NUMERIC) END FROM (SELECT {jsonBox ra ta} AS _a, {jsonBox rb tb} AS _b OFFSET 0) AS _ja)"
+    let boxed := ta == .jsonb || tb == .jsonb
+    let scalar := fun s => "(" ++ s ++ " #>> '{}')::NUMERIC"
+    let addArrays := "WHEN jsonb_typeof(_a) = 'array' AND jsonb_typeof(_b) = 'array' THEN _a || _b " ++
+      "WHEN jsonb_typeof(_a) = 'array' THEN _a || jsonb_build_array(_b) " ++
+      "WHEN jsonb_typeof(_b) = 'array' THEN jsonb_build_array(_a) || _b "
+    let numeric := s!"to_jsonb({scalar "_a"} {arithToken op} {scalar "_b"})"
+    let arrayFallback := if op == .add then "(CASE " ++ addArrays ++ "ELSE " ++ numeric ++ " END)" else numeric
+    if boxed && (ta == .date || tb == .date ||
+        m.hasJsonColumns) then
+      let asExact := fun value t => if t == .date then exactDate value else jsonBox value t
+      return exactArithmetic op (asExact ra ta) (asExact rb tb) arrayFallback
+    if op == .add && (boxed || arrayInput ta || arrayInput tb) then
+      return s!"(SELECT CASE WHEN _a IS NULL OR _b IS NULL THEN NULL {addArrays}ELSE {numeric} END FROM (SELECT {jsonBox ra ta} AS _a, {jsonBox rb tb} AS _b OFFSET 0) AS _ja)"
     if op == .mod && (ta == .double || tb == .double) then
       return cast (call "MOD" [cast ra "NUMERIC", cast rb "NUMERIC"]) "DOUBLE PRECISION"
     pure (binary (arithToken op) ra rb)

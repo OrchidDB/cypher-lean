@@ -175,6 +175,14 @@ private def regressions : IO Unit := do
     let exact ← Sql.renderPostgres mapping (exactTemporalProjection mapping ast native)
     require ((exact.splitOn "12:00:00.000000001").length == 2 && (exact.splitOn "1 AS \"ns\"").length == 2)
       "exact temporal transport lost nanoseconds through WITH"
+    let ast ← parseWire
+      "UNWIND [time('12:00:00.000000002+01:00'), time('12:00:00.000000001Z')] AS t RETURN t ORDER BY t"
+    let plan ← elaborateCypher mapping (packExactTemporal mapping ast)
+    let packed ← compileMappedResults ⟨plan, mapping⟩
+    let sql ← Sql.renderPostgres mapping packed
+    require ((sql.splitOn "12:00:00.000000002+01:00").length == 2 &&
+      (sql.splitOn "ARRAY_AGG(ROW").length > 1)
+      "exact temporal sort lost the offset or nanosecond ordering key"
     let clock ← parseWire "RETURN datetime({date: date(), nanosecond: 1}) AS t"
     let clockPlan ← elaborateCypher mapping clock
     let clockSql ← compileOptimized ⟨clockPlan, mapping⟩

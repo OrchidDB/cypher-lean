@@ -17,6 +17,7 @@ def ofTy : Ty → OutputType
   | .int64 => .int64
   | .double => .double
   | .decimal12_2 => .decimal
+  | .jsonb => .jsonb
   | .text => .text
   | .boolean => .boolean
   | .date => .date
