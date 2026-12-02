@@ -49,14 +49,34 @@ theorem lowerExpr_property {m : Mapping} {db : Tables α} {ctx : Ctx} {b name : 
   have ha := hag b s (ctxLookup_ok hs)
   cases s with
   | node l p nm pre =>
-    simp only [propCol, bind_ok, pure_ok] at h
-    obtain ⟨c, ⟨q, hq, rfl⟩, rfl⟩ := h
-    have hmem : q ∈ nm.properties := (List.mem_filter.mp (by rw [findUnique_filter hq]; simp)).1
-    rcases ha with ⟨_, row, _, hv, hcols⟩ | ⟨hv, hcols⟩
-    · rw [hv]
-      simp only [readProp, nodeOf, evalExpr, hcols _ (mem_nodeCols_prop hmem)]
-      rw [lookupProp_unique hq row]
-    · rw [hv]; simp [readProp, evalExpr, hcols _ (mem_nodeCols_prop hmem), ofCell]
+    dsimp only at h
+    by_cases hhas : (nm.properties.filter (·.1 == name)).isEmpty = true
+    · rw [if_pos hhas] at h
+      simp only [pure_ok] at h
+      subst h
+      have hnone : nm.properties.filter (·.1 == name) = [] := by simpa using hhas
+      rcases ha with ⟨_, row, _, hv, _⟩ | ⟨hv, _⟩
+      · have hfind : ((nodeOf nm row).props.find? (·.1 == name)) = none := by
+          apply List.find?_eq_none.mpr
+          intro p hp
+          simp only [nodeOf, List.mem_map] at hp
+          obtain ⟨q, hq, rfl⟩ := hp
+          by_cases hqName : (q.1 == name) = true
+          · have hm : q ∈ nm.properties.filter (·.1 == name) := List.mem_filter.mpr ⟨hq, hqName⟩
+            rw [hnone] at hm
+            simp at hm
+          · simp [hqName]
+        simp [hv, readProp, lookupProp, hfind, evalExpr, Scalar.ofLit_null, ofCell]
+      · simp [hv, readProp, evalExpr, Scalar.ofLit_null, ofCell]
+    · rw [if_neg hhas] at h
+      simp only [propCol, bind_ok, pure_ok] at h
+      obtain ⟨c, ⟨q, hq, rfl⟩, rfl⟩ := h
+      have hmem : q ∈ nm.properties := (List.mem_filter.mp (by rw [findUnique_filter hq]; simp)).1
+      rcases ha with ⟨_, row, _, hv, hcols⟩ | ⟨hv, hcols⟩
+      · rw [hv]
+        simp only [readProp, nodeOf, evalExpr, hcols _ (mem_nodeCols_prop hmem)]
+        rw [lookupProp_unique hq row]
+      · rw [hv]; simp [readProp, evalExpr, hcols _ (mem_nodeCols_prop hmem), ofCell]
   | rel r props id =>
     simp only [bind_ok, pure_ok] at h
     obtain ⟨q, hq, rfl⟩ := h
@@ -67,7 +87,14 @@ theorem lowerExpr_property {m : Mapping} {db : Tables α} {ctx : Ctx} {b name : 
     rcases ha with ⟨e, hv, _, hprops, _⟩ | ⟨hv, hprops, _⟩
     · rw [hv, hprops q hmem, hname]; rfl
     · rw [hv, hprops q hmem]; rfl
-  | val e => cases h
+  | val e =>
+    simp only [pure_ok] at h
+    subst h
+    change g b = ofCell (evalExpr db T [] e) at ha
+    rw [ha]
+    cases hv : evalExpr db T [] e <;>
+      simp [readProp, ofCell, evalExpr, evalArms, evalValues, caseCell, isTrue, truthOf,
+        Scalar.truth_ofBool, Scalar.ofLit_null, hv]
   | path es => cases h
   | untracked => cases h
 

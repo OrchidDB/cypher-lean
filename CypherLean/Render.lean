@@ -1,4 +1,5 @@
 import CypherLean.Optimize.InnerJoin
+import CypherLean.Cypher.Temporal
 
 namespace CypherLean.Sql
 
@@ -218,7 +219,10 @@ private def temporalMap (name : String) (fields : Fields) : Except String String
       pure s!"TO_TIMESTAMP({cast s "DOUBLE PRECISION"} + {ns} / 1000000000.0)"
     else if let some ms := fields.lookup "epochMillis" then
       pure s!"TO_TIMESTAMP({cast ms "DOUBLE PRECISION"} / 1000.0)"
-    else pure s!"(({mapDate fields} + {mapTime fields}) AT TIME ZONE {tz "'UTC'"})"
+    else
+      let stamp := s!"({mapDate fields} + {mapTime fields})"
+      let zone := tz "'UTC'"
+      pure s!"(SELECT CASE WHEN _tz ~ '^[+-][0-9]' THEN _stamp AT TIME ZONE _tz::INTERVAL ELSE _stamp AT TIME ZONE _tz END FROM (SELECT {stamp} AS _stamp, {zone} AS _tz OFFSET 0) AS _z)"
   | "duration" =>
     let get := fun k => fieldOr fields k "INT" "0"
     let months := s!"{get "months"} + {get "quarters"} * 3"
@@ -235,10 +239,18 @@ private def temporalText (name a ty : String) : String :=
     | _ => ""
   s!"(SELECT CASE WHEN _v IS NULL THEN NULL {dateCases}ELSE (_v::TEXT)::{ty} END FROM (SELECT {a} AS _v OFFSET 0) AS _t)"
 
-private def temporalTruncate (unit a ty : String) : String :=
-  let block := fun size => s!"MAKE_DATE((EXTRACT(YEAR FROM _v::TIMESTAMP)::INT / {size}) * {size}, 1, 1)::{ty}"
-  let week := "MAKE_DATE(EXTRACT(ISOYEAR FROM _v::TIMESTAMP)::INT, 1, 4)"
-  s!"(SELECT CASE LOWER(_u::TEXT) WHEN 'millennium' THEN {block "1000"} WHEN 'century' THEN {block "100"} WHEN 'decade' THEN {block "10"} WHEN 'weekyear' THEN ({week} - (EXTRACT(ISODOW FROM {week})::INT - 1))::{ty} ELSE DATE_TRUNC(_u::TEXT, _v::TIMESTAMP)::{ty} END FROM (SELECT {unit} AS _u, {a} AS _v OFFSET 0) AS _tr)"
+private def temporalTruncate (unit a ty : String) (source : OutputType) : String :=
+  let stamp := if source == .time || source == .timetz then "(DATE '2000-01-01' + _v::TIME)"
+    else "_v::TIMESTAMP"
+  let block := fun size =>
+    s!"MAKE_DATE((EXTRACT(YEAR FROM {stamp})::INT / {size}) * {size}, 1, 1)::TIMESTAMP"
+  let week := s!"MAKE_DATE(EXTRACT(ISOYEAR FROM {stamp})::INT, 1, 4)"
+  let truncated := s!"CASE LOWER(_u::TEXT) WHEN 'millennium' THEN {block "1000"} WHEN 'century' THEN {block "100"} WHEN 'decade' THEN {block "10"} WHEN 'weekyear' THEN ({week} - (EXTRACT(ISODOW FROM {week})::INT - 1))::TIMESTAMP ELSE DATE_TRUNC(_u::TEXT, {stamp}) END"
+  let result := if ty == "TIMETZ" then
+      let zone := if source == .timetz then "SUBSTRING(_v::TEXT FROM '[+-].*$')" else "'+00:00'"
+      s!"(({truncated})::TIME::TEXT || {zone})::TIMETZ"
+    else cast truncated ty
+  s!"(SELECT {result} FROM (SELECT {unit} AS _u, {a} AS _v OFFSET 0) AS _tr)"
 
 private def durationBetween (op a b : String) : Except String String := do
   let time := fun v => s!"CASE WHEN pg_typeof({v})::TEXT = 'date' THEN TIME '00:00:00' ELSE {v}::TEXT::TIME END"
@@ -255,7 +267,8 @@ private def durationBetween (op a b : String) : Except String String := do
   let times := "('time without time zone', 'time with time zone')"
   pure s!"(SELECT CASE WHEN _a IS NULL OR _b IS NULL THEN NULL WHEN pg_typeof(_a)::TEXT IN {times} OR pg_typeof(_b)::TEXT IN {times} THEN {temporal} ELSE {full} END FROM (SELECT {a} AS _a, {b} AS _b OFFSET 0) AS _d)"
 
-private def renderTemporal (name : String) (args : List String) (fields : Option Fields) :
+private def renderTemporal (name : String) (args : List String) (types : List OutputType)
+    (fields : Option Fields) :
     Except String String := do
   let parts := name.splitOn "."
   let family := parts[1]?.getD ""
@@ -273,7 +286,8 @@ private def renderTemporal (name : String) (args : List String) (fields : Option
     pure s!"TO_TIMESTAMP({double s} + {double ns} / 1000000000.0)"
   | "datetime", "fromepochmillis", [ms] => pure s!"TO_TIMESTAMP({double ms} / 1000.0)"
   | "duration", op, [a, b] => durationBetween op a b
-  | _, "truncate", [u, a] | _, "truncate", [u, a, _] => pure (temporalTruncate u a ty)
+  | _, "truncate", [u, a] | _, "truncate", [u, a, _] =>
+    pure (temporalTruncate u a ty (types[1]?.getD .nullLit))
   | _, "transaction", _ | _, "statement", _ | _, "realtime", _ =>
     let now := if method == "statement" then "STATEMENT_TIMESTAMP()"
       else if method == "realtime" then "CLOCK_TIMESTAMP()" else "CURRENT_TIMESTAMP"
@@ -283,15 +297,53 @@ private def renderTemporal (name : String) (args : List String) (fields : Option
     | _ => throw s!"unsupported arity for {name}"
   | _, _, _ => throw s!"unsupported temporal function or arity: {name}"
 
+private def graphKind (value : String) : String :=
+  s!"(CASE WHEN jsonb_typeof({value}) = 'object' AND {value} ? '$identity' THEN CASE " ++
+  s!"WHEN {value} ? '$node' THEN 1 WHEN {value} ? '$relationship' THEN 2 WHEN {value} ? '$path' THEN 4 END END)"
+
+private def graphProperties (value : String) : String :=
+  s!"(CASE WHEN {graphKind value} IS NOT NULL THEN COALESCE({value} -> '$node' -> 'properties', {value} -> '$relationship' -> 'properties', {value}) ELSE {value} END)"
+
+private def pathItems (segments key : String) : String :=
+  s!"(SELECT COALESCE(jsonb_agg(v -> {literal key} ORDER BY n), '[]'::JSONB) FROM jsonb_array_elements({segments}) WITH ORDINALITY AS _items(v,n))"
+
+private def graphPublic (value : String) : String :=
+  s!"(WITH RECURSIVE _parts(v,p) AS (SELECT {value}, ARRAY[]::TEXT[] UNION ALL " ++
+  "SELECT child.v, a.p || child.k FROM _parts a CROSS JOIN LATERAL (" ++
+  "SELECT key, value FROM jsonb_each(CASE WHEN jsonb_typeof(a.v) = 'object' THEN a.v ELSE '{}'::JSONB END) " ++
+  "UNION ALL SELECT (ordinality - 1)::TEXT, value FROM jsonb_array_elements(CASE WHEN jsonb_typeof(a.v) = 'array' THEN a.v ELSE '[]'::JSONB END) WITH ORDINALITY" ++
+  ") child(k,v)), _identities AS (SELECT p || '$identity'::TEXT AS p, row_number() OVER () AS n FROM _parts " ++
+  s!"WHERE {graphKind "v"} IS NOT NULL), " ++
+  "_clean(n,v) AS (SELECT 0::BIGINT, v FROM _parts WHERE cardinality(p) = 0 UNION ALL " ++
+  "SELECT c.n + 1, c.v #- i.p FROM _clean c JOIN _identities i ON i.n = c.n + 1) " ++
+  "SELECT v FROM _clean ORDER BY n DESC LIMIT 1)"
+
 private def propertySql (obj key : String) (ty : OutputType) (keyName : Option String) : String :=
   let plain := s!"NULLIF({jsonBox obj ty} -> {cast key "TEXT"}, 'null'::JSONB)"
-  if !ty.isTemporal then plain else
+  if ty == .jsonb then
+    s!"(SELECT NULLIF({graphProperties "_v"} -> {cast key "TEXT"}, 'null'::JSONB) FROM (SELECT {obj} AS _v OFFSET 0) AS _property)"
+  else if !ty.isTemporal then plain else
     match keyName with
     | some k =>
       match temporalProperty k with
       | some sql => s!"(SELECT to_jsonb({sql}) FROM (SELECT {obj} AS _o OFFSET 0) AS _p)"
       | none => "NULL::JSONB"
     | none => "NULL::JSONB"
+
+open CypherLean.Cypher.Temporal in
+/-- Normalize Cypher's compact and ISO-week literals before PostgreSQL parses them. -/
+private def temporalLiteral (name text : String) : Option String := do
+  let family := (name.splitOn ".")[1]?.getD ""
+  let (ty, _) ← temporalType family
+  let normalized ← match name with
+    | "cypher_temporal.date" => (parseDateStr text).map formatDate
+    | "cypher_temporal.localtime" => (parseLocalTimeStr text).map formatLocalTime
+    | "cypher_temporal.time" => (parseTimeStr text).map formatTime
+    | "cypher_temporal.localdatetime" => (parseLocalDateTimeStr text).map formatLocalDateTime
+    | "cypher_temporal.datetime" =>
+      (parseDateTimeStr text).map (fun dt => formatDateTime { dt with zone := none })
+    | _ => none
+  return cast (literal normalized) ty
 
 private def renderFunction (m : Mapping) (name : String) (args : List String)
     (types : List OutputType) : Except String String := do
@@ -302,6 +354,8 @@ private def renderFunction (m : Mapping) (name : String) (args : List String)
   let bigint := fun s => cast s "BIGINT"
   let int := fun s => cast s "INT"
   let asText := fun s => cast s "TEXT"
+  let scalarText := fun s =>
+    if ty == .jsonb then paren (paren s ++ " #>> '{}'") else asText s
   if let some f := simpleFunction name then return call f args
   if numFns.contains name then return call name.toUpper (args.map double)
   match name, args with
@@ -324,13 +378,13 @@ private def renderFunction (m : Mapping) (name : String) (args : List String)
   | "substring", [a,b] => pure (call "SUBSTRING" [a, int s!"GREATEST(0, {b}) + 1"])
   | "substring", [a,b,c] =>
     pure (call "SUBSTRING" [a, int s!"GREATEST(0, {b}) + 1", int s!"GREATEST(0, {c})"])
-  | "cypher_convert.tostring", [a] => pure (asText a)
+  | "cypher_convert.tostring", [a] => pure (scalarText a)
   | "cypher_convert.toboolean", [a] =>
-    pure s!"(SELECT CASE WHEN LOWER(BTRIM(v::TEXT)) IN ('true', 'false') THEN LOWER(BTRIM(v::TEXT))::BOOLEAN END FROM (SELECT {a} AS v OFFSET 0) AS _conv)"
+    pure s!"(SELECT CASE WHEN v IN ('true', 'false') THEN v::BOOLEAN END FROM (SELECT LOWER(BTRIM({scalarText a})) AS v OFFSET 0) AS _conv)"
   | "cypher_convert.tofloat", [a] =>
-    pure s!"(SELECT CASE WHEN BTRIM(v::TEXT) ~ '^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$' THEN BTRIM(v::TEXT)::DOUBLE PRECISION END FROM (SELECT {a} AS v OFFSET 0) AS _conv)"
+    pure s!"(SELECT CASE WHEN v ~ '^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$' THEN v::DOUBLE PRECISION END FROM (SELECT BTRIM({scalarText a}) AS v OFFSET 0) AS _conv)"
   | "cypher_convert.tointeger", [a] =>
-    pure s!"(SELECT CASE WHEN pg_typeof(v)::TEXT IN ('double precision', 'real', 'numeric') THEN TRUNC(v::TEXT::NUMERIC)::BIGINT WHEN BTRIM(v::TEXT) ~ '^[+-]?[0-9]+$' THEN CASE WHEN BTRIM(v::TEXT)::NUMERIC BETWEEN -9223372036854775808 AND 9223372036854775807 THEN BTRIM(v::TEXT)::BIGINT END END FROM (SELECT {a} AS v OFFSET 0) AS _conv)"
+    pure s!"(SELECT CASE WHEN n BETWEEN -9223372036854775808 AND 9223372036854775807 THEN n::BIGINT END FROM (SELECT CASE WHEN v ~ '^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$' THEN TRUNC(v::NUMERIC) END AS n FROM (SELECT BTRIM({scalarText a}) AS v OFFSET 0) AS _text OFFSET 0) AS _conv)"
   | "cypher_range", [_, _] | "cypher_range", [_, _, _] =>
     pure s!"ARRAY(SELECT v FROM {call "generate_series" (args.map bigint)} AS _g(v))"
   | "reverse", [a] =>
@@ -361,11 +415,12 @@ private def renderFunction (m : Mapping) (name : String) (args : List String)
   | "map", _ =>
     pure (call "jsonb_build_object" (args.zip types |>.map fun (a, t) =>
       if t == .text then asText a else a))
+  | "jsonb_strip_nulls", [a] => pure (call "jsonb_strip_nulls" [a])
   | "cypher_subscript", [a,b] =>
     if arrayInput ty then
       pure s!"(SELECT CASE WHEN _i < 0 THEN _a[CARDINALITY(_a) + _i + 1] ELSE _a[_i + 1] END FROM (SELECT {a} AS _a, {bigint b} AS _i OFFSET 0) AS _sub)"
     else
-      pure s!"(SELECT CASE jsonb_typeof(_a) WHEN 'array' THEN NULLIF(_a -> _i::INT, 'null'::JSONB) WHEN 'object' THEN NULLIF(_a -> _i, 'null'::JSONB) END FROM (SELECT {jsonBox a ty} AS _a, {asText b} AS _i OFFSET 0) AS _sub)"
+      pure s!"(SELECT CASE jsonb_typeof(_a) WHEN 'array' THEN NULLIF(_a -> _i::INT, 'null'::JSONB) WHEN 'object' THEN NULLIF({graphProperties "_a"} -> _i, 'null'::JSONB) END FROM (SELECT {jsonBox a ty} AS _a, {asText b} AS _i OFFSET 0) AS _sub)"
   | "cypher_slice", [a,b,c] =>
     if arrayInput ty then
       pure s!"(SELECT CASE WHEN _s IS NULL OR _e IS NULL THEN NULL ELSE _a[GREATEST(1, CASE WHEN _s < 0 THEN CARDINALITY(_a) + _s + 1 ELSE _s + 1 END):LEAST(CARDINALITY(_a), CASE WHEN _e < 0 THEN CARDINALITY(_a) + _e ELSE _e END)] END FROM (SELECT {a} AS _a, {bigint b} AS _s, {bigint c} AS _e OFFSET 0) AS _sl)"
@@ -386,6 +441,88 @@ private def compareArrays (op : CypherLean.CmpOp) (a b : String) : String :=
   else
     let sym := cmpToken op
     s!"(SELECT CASE WHEN _a IS NULL OR _b IS NULL THEN NULL WHEN _diff.i IS NOT NULL THEN _a[_diff.i] {sym} _b[_diff.i] ELSE CARDINALITY(_a) {sym} CARDINALITY(_b) END {source} LEFT JOIN LATERAL (SELECT i FROM {indices} WHERE {missing} OR _a[i] <> _b[i] ORDER BY i LIMIT 1) AS _diff ON TRUE)"
+
+private def jsonNaN (value : String) : String :=
+  s!"({value} = jsonb_build_object('$float', 'NaN'))"
+
+private def jsonEquality (a b : String) : String :=
+  s!"(WITH RECURSIVE _pairs(l,r) AS (SELECT {a}, {b} UNION ALL " ++
+  "SELECT x.v, y.v FROM _pairs p CROSS JOIN LATERAL (" ++
+    "SELECT key, value AS v FROM jsonb_each(CASE WHEN jsonb_typeof(p.l) = 'object' THEN p.l ELSE '{}'::JSONB END) " ++
+    "UNION ALL SELECT ordinality::TEXT, value FROM jsonb_array_elements(CASE WHEN jsonb_typeof(p.l) = 'array' THEN p.l ELSE '[]'::JSONB END) WITH ORDINALITY" ++
+  ") x JOIN LATERAL (" ++
+    "SELECT key, value AS v FROM jsonb_each(CASE WHEN jsonb_typeof(p.r) = 'object' THEN p.r ELSE '{}'::JSONB END) " ++
+    "UNION ALL SELECT ordinality::TEXT, value FROM jsonb_array_elements(CASE WHEN jsonb_typeof(p.r) = 'array' THEN p.r ELSE '[]'::JSONB END) WITH ORDINALITY" ++
+  s!") y ON y.key = x.key WHERE jsonb_typeof(p.l) = jsonb_typeof(p.r) AND {graphKind "p.l"} IS NULL AND {graphKind "p.r"} IS NULL) " ++
+  "SELECT CASE WHEN BOOL_OR(CASE " ++
+    "WHEN l IS NULL OR r IS NULL OR l = 'null'::JSONB OR r = 'null'::JSONB THEN FALSE " ++
+    s!"WHEN {jsonNaN "l"} OR {jsonNaN "r"} THEN TRUE " ++
+    "WHEN jsonb_typeof(l) <> jsonb_typeof(r) THEN TRUE " ++
+    s!"WHEN {graphKind "l"} IS NOT NULL OR {graphKind "r"} IS NOT NULL THEN {graphKind "l"} IS DISTINCT FROM {graphKind "r"} OR (l -> '$identity') IS DISTINCT FROM (r -> '$identity') " ++
+    "WHEN jsonb_typeof(l) = 'array' THEN jsonb_array_length(l) <> jsonb_array_length(r) " ++
+    "WHEN jsonb_typeof(l) = 'object' THEN ARRAY(SELECT key FROM jsonb_object_keys(l) AS k(key) ORDER BY key) <> ARRAY(SELECT key FROM jsonb_object_keys(r) AS k(key) ORDER BY key) " ++
+    "ELSE l <> r END) THEN FALSE " ++
+    "WHEN BOOL_OR(l IS NULL OR r IS NULL OR l = 'null'::JSONB OR r = 'null'::JSONB) THEN NULL ELSE TRUE END FROM _pairs)"
+
+private def jsonComparison (op : CypherLean.CmpOp) (a b : String) : String :=
+  let bothArrays := "jsonb_typeof(p.l) = 'array' AND jsonb_typeof(p.r) = 'array'"
+  let leftLength := "jsonb_array_length(p.l)"
+  let rightLength := "jsonb_array_length(p.r)"
+  let common := s!"LEAST({leftLength}, {rightLength})"
+  -- Array indices form the lexicographic path. A differing length is a
+  -- decision after the common prefix, even when one side ends immediately.
+  s!"(WITH RECURSIVE _pairs(l,r,path,shorter) AS (SELECT {a}, {b}, ARRAY[]::INT[], NULL::INT UNION ALL " ++
+  s!"SELECT p.l -> i, p.r -> i, p.path || i, CASE WHEN i = {common} THEN SIGN({leftLength} - {rightLength})::INT END " ++
+  s!"FROM _pairs p CROSS JOIN LATERAL generate_series(0, CASE WHEN {bothArrays} THEN " ++
+  s!"{common} - CASE WHEN {leftLength} = {rightLength} THEN 1 ELSE 0 END ELSE -1 END) AS _g(i)) " ++
+  s!"SELECT CASE WHEN {jsonNaN "root.l"} OR {jsonNaN "root.r"} THEN " ++
+  s!"CASE WHEN ({jsonNaN "root.l"} OR jsonb_typeof(root.l) = 'number') AND " ++
+  s!"({jsonNaN "root.r"} OR jsonb_typeof(root.r) = 'number') THEN FALSE END " ++
+  "ELSE (CASE WHEN d.path IS NULL THEN 0 ELSE d.cmp END) " ++ cmpToken op ++ " 0 END " ++
+  "FROM _pairs root LEFT JOIN LATERAL (" ++
+    "SELECT path, CASE WHEN shorter IS NOT NULL THEN shorter " ++
+    "WHEN jsonb_typeof(l) <> jsonb_typeof(r) OR jsonb_typeof(l) NOT IN ('string', 'number', 'boolean') " ++
+      "OR l IS NULL OR r IS NULL THEN NULL " ++
+    "WHEN jsonb_typeof(l) = 'string' THEN CASE WHEN (l #>> '{}') COLLATE \"C\" < (r #>> '{}') THEN -1 ELSE 1 END " ++
+    "WHEN l < r THEN -1 ELSE 1 END AS cmp FROM _pairs " ++
+    "WHERE shorter IS NOT NULL OR (NOT (jsonb_typeof(l) = 'array' AND jsonb_typeof(r) = 'array') " ++
+      "AND (l IS DISTINCT FROM r OR jsonb_typeof(l) NOT IN ('string', 'number', 'boolean') OR l IS NULL)) " ++
+      "OR l IS NULL OR r IS NULL ORDER BY path LIMIT 1) d ON TRUE WHERE CARDINALITY(root.path) = 0)"
+
+private def jsonMembership (value values : String) : String :=
+  let equal := jsonEquality "_input.x" "_element.v"
+  "(SELECT CASE WHEN _input.xs IS NULL OR _input.xs = 'null'::JSONB THEN NULL " ++
+    "ELSE (SELECT CASE WHEN BOOL_OR(_eq.match) THEN TRUE " ++
+      "WHEN BOOL_OR(_eq.match IS NULL) THEN NULL ELSE FALSE END " ++
+      "FROM jsonb_array_elements(_input.xs) AS _element(v) " ++
+      s!"CROSS JOIN LATERAL (SELECT {equal} AS match OFFSET 0) AS _eq) END " ++
+    s!"FROM (SELECT {value} AS x, {values} AS xs OFFSET 0) AS _input)"
+
+/-- Turn a JSON value into lexicographic sort tokens. Each compound value has
+an end token so that a prefix sorts before a longer value with that prefix.
+Maps compare their sorted keys before comparing any values. -/
+private def jsonOrderKey (input : String) : String :=
+  s!"(WITH RECURSIVE _tree(v, path, ends) AS (SELECT {input}, ARRAY[]::INT[], FALSE UNION ALL " ++
+  "SELECT child.v, parent.path || child.path, child.ends FROM _tree parent CROSS JOIN LATERAL (" ++
+    "SELECT value, ARRAY[0, ordinality::INT], FALSE " ++
+      "FROM jsonb_array_elements(CASE WHEN jsonb_typeof(parent.v) = 'array' THEN parent.v ELSE '[]'::JSONB END) WITH ORDINALITY " ++
+    "UNION ALL SELECT CASE WHEN part = 0 THEN to_jsonb(key) ELSE value END, " ++
+      "ARRAY[part, row_number::INT], FALSE FROM (" ++
+        "SELECT key, value, ROW_NUMBER() OVER (ORDER BY key COLLATE \"C\") " ++
+        s!"FROM jsonb_each(CASE WHEN jsonb_typeof(parent.v) = 'object' AND {graphKind "parent.v"} IS NULL THEN parent.v ELSE '\{}'::JSONB END)" ++
+      ") AS _entries CROSS JOIN (VALUES (0), (1)) AS _parts(part) " ++
+    "UNION ALL SELECT NULL::JSONB, ARRAY[0, 2147483647], TRUE " ++
+      "WHERE jsonb_typeof(parent.v) IN ('array', 'object')" ++
+  ") AS child(v, path, ends)) " ++
+  "SELECT CASE WHEN BOOL_OR(CARDINALITY(path) = 0 AND (v IS NULL OR v = 'null'::JSONB)) THEN NULL " ++
+  "ELSE ARRAY_AGG(ROW(" ++
+    s!"CASE WHEN ends THEN -1 ELSE COALESCE({graphKind "v"}, CASE WHEN v ->> '$float' = 'NaN' THEN 7 END, CASE jsonb_typeof(v) WHEN 'object' THEN 0 WHEN 'array' THEN 3 " ++
+      "WHEN 'string' THEN 5 WHEN 'boolean' THEN 6 WHEN 'number' THEN 7 ELSE 14 END) END, " ++
+    "CASE WHEN v ->> '$float' = 'NaN' THEN 'NaN'::NUMERIC " ++
+      "WHEN jsonb_typeof(v) = 'number' THEN (v #>> '{}')::NUMERIC " ++
+      "WHEN jsonb_typeof(v) = 'boolean' THEN (v = 'true'::JSONB)::INT::NUMERIC END, " ++
+    s!"CASE WHEN {graphKind "v"} IS NOT NULL THEN convert_to((v -> '$identity')::TEXT, 'UTF8') " ++
+    "WHEN jsonb_typeof(v) = 'string' THEN convert_to(v #>> '{}', 'UTF8') END) ORDER BY path) END FROM _tree)"
 
 private structure Trail where
   edgeTable : String
@@ -432,22 +569,38 @@ private def recTrail (t : Trail) (anchor : String) (magicKeys : List String)
     s!"  WHERE {conjunction conditions}\n)\n" ++
     s!"SELECT {comma (cols.map ident)} FROM \"__rec\" WHERE \"_depth\" >= {t.minDepth}"
 
+private def fnUsesNumeric : AggFn → Bool
+  | .sum | .avg => true
+  | _ => false
+
 mutual
-private partial def renderExpr (m : Mapping) (s : TypeStack) (e : Expr) : Except String String := do
-  let render := renderExpr m s
-  let ty := fun x => (Expr.outputType m s x).getD .nullLit
+private partial def renderExpr (m : Mapping) (s : TypeStack) (ordinality : Bool)
+    (e : Expr) : Except String String := do
+  let render := renderExpr m s ordinality
+  let ty := fun x => (Expr.outputType (OutputContext.forPostgres m) s x).getD .nullLit
   match e with
   | .col l p c => pure (column (alias l p) c)
   | .lit v => renderLit v
   | .cmp op a b =>
     let ra ← render a
     let rb ← render b
-    if arrayInput (ty a) && arrayInput (ty b) then return compareArrays op ra rb
-    let text := ty a == .text || ty b == .text
-    let box := ty a == .jsonb || ty b == .jsonb
-    let operand := fun r t =>
-      if box then jsonBox r t else if text then cast r "TEXT" ++ " COLLATE \"C\"" else r
-    pure (binary (cmpToken op) (operand ra (ty a)) (operand rb (ty b)))
+    let ta := ty a
+    let tb := ty b
+    let box := ta == .jsonb || tb == .jsonb
+    let arrays := arrayInput ta && arrayInput tb
+    let equality := op == .eq || op == .ne
+    if equality && (box || arrays) then
+      let equal := jsonEquality (jsonBox ra ta) (jsonBox rb tb)
+      return if op == .ne then s!"(NOT {equal})" else equal
+    if arrays && ta == tb then return compareArrays op ra rb
+    if box || arrays then return jsonComparison op (jsonBox ra ta) (jsonBox rb tb)
+    if ta != tb && ta != .nullLit && tb != .nullLit && !(ta.isNumeric && tb.isNumeric) then
+      let result := if equality then (if op == .eq then "FALSE" else "TRUE") else "NULL::BOOLEAN"
+      let nullTest := fun expr t => binary "IS" (cast expr (typeName t)) "NULL"
+      return s!"(CASE WHEN {nullTest ra ta} OR {nullTest rb tb} THEN NULL ELSE {result} END)"
+    let text := ta == .text || tb == .text
+    let operand := fun r => if text then cast r "TEXT" ++ " COLLATE \"C\"" else r
+    pure (binary (cmpToken op) (operand ra) (operand rb))
   | .arith op a b =>
     let ra ← render a
     let rb ← render b
@@ -486,27 +639,76 @@ private partial def renderExpr (m : Mapping) (s : TypeStack) (e : Expr) : Except
     | _ => throw "cannot determine the PostgreSQL array element type"
   | .size a =>
     let r ← render a
-    if ty a == .nullLit then pure "NULL::BIGINT"
-    else pure (call (if arrayInput (ty a) then "CARDINALITY" else "jsonb_array_length") [r])
+    match ty a with
+    | .array _ => pure (call "CARDINALITY" [r])
+    | .text => pure (call "CHAR_LENGTH" [r])
+    | .jsonb => pure ("(SELECT CASE jsonb_typeof(_v) WHEN 'string' THEN CHAR_LENGTH(_v #>> '{}') " ++
+      s!"ELSE jsonb_array_length(_v) END FROM (SELECT {r} AS _v OFFSET 0) AS _size)")
+    | _ => pure "NULL::BIGINT"
   | .abs a => pure (call "ABS" [← render a])
   | .strPred op a b =>
-    let a := cast (← render a) "TEXT"
-    let b := cast (← render b) "TEXT"
+    let asString := fun value valueType =>
+      if valueType == .jsonb then
+        "(SELECT CASE WHEN jsonb_typeof(_v) = 'string' THEN _v #>> '{}' END FROM (SELECT " ++
+          value ++ " AS _v OFFSET 0) AS _s)"
+      else cast value "TEXT"
+    let a := asString (← render a) (ty a)
+    let b := asString (← render b) (ty b)
     pure (match op with
       | .startsWith => call "STARTS_WITH" [a, b]
       | .endsWith => binary "=" (call "RIGHT" [a, call "CHAR_LENGTH" [b]]) b
       | .contains => binary ">" (call "STRPOS" [a, b]) "0")
   | .fn "cypher_in" [x,xs] =>
-    let some elem := membershipType m s x xs | throw "IN requires a compatible, native scalar array"
-    let a := cast (← render x) elem
-    let a := if elem == "text" then a ++ " COLLATE \"C\"" else a
-    pure s!"({a} = ANY({cast (← render xs) (elem ++ "[]")}))"
+    let xSql ← render x
+    let xsSql ← render xs
+    if let some elem := membershipType (OutputContext.forPostgres m) s x xs then
+      let a := cast xSql elem
+      let a := if elem == "text" then a ++ " COLLATE \"C\"" else a
+      return s!"({a} = ANY({cast xsSql (elem ++ "[]")}))"
+    pure (jsonMembership (jsonBox xSql (ty x)) (jsonBox xsSql (ty xs)))
+  | .fn "__graph_field" [value, key] =>
+    pure s!"NULLIF({jsonBox (← render value) (ty value)} -> {cast (← render key) "TEXT"}, 'null'::JSONB)"
+  | .fn "__graph_box" [value] => pure (jsonBox (← render value) (ty value))
+  | .fn "__graph_public" [value] =>
+    let sql ← render value
+    pure (if ty value == .jsonb || ty value == .array .jsonb then
+      graphPublic (jsonBox sql (ty value)) else sql)
+  | .fn "__graph_id_equal" [a, b] => pure (binary "=" (← render a) (← render b))
+  | .fn "__graph_trail_relationships" [segments] =>
+    pure (pathItems (← render segments) "relationship")
+  | .fn "nodes" [value] | .fn "relationships" [value] | .fn "length" [value] =>
+    let value := jsonBox (← render value) (ty value)
+    let segments := "(_v -> '$path' -> 'segments')"
+    let result := match e with
+      | .fn "length" _ => s!"jsonb_array_length({segments})"
+      | .fn "nodes" _ => s!"jsonb_build_array(_v -> '$path' -> 'start') || {pathItems segments "node"}"
+      | _ => pathItems segments "relationship"
+    pure s!"(SELECT CASE WHEN {segments} IS NOT NULL THEN {result} END FROM (SELECT {value} AS _v OFFSET 0) AS _path)"
+  | .fn "labels" [value] => pure s!"({jsonBox (← render value) (ty value)} -> '$node' -> 'labels')"
+  | .fn "type" [value] => pure s!"({jsonBox (← render value) (ty value)} -> '$relationship' ->> 'type')"
+  | .fn "__graph_has_label" [value, label] =>
+    let value := jsonBox (← render value) (ty value)
+    let label := cast (← render label) "TEXT"
+    pure (s!"(SELECT CASE WHEN _v ? '$relationship' THEN (_v -> '$relationship' ->> 'type') = {label} " ++
+      s!"ELSE (_v -> '$node' -> 'labels') ? {label} END FROM (SELECT {value} AS _v OFFSET 0) AS _label)")
+  | .fn "keys" [value] =>
+    if ty value == .jsonb || ty value == .nullLit then
+      let v := jsonBox (← render value) (ty value)
+      return s!"(SELECT CASE WHEN jsonb_typeof(_v) = 'object' THEN ARRAY(SELECT k FROM jsonb_object_keys({graphProperties "_v"}) AS _k(k) ORDER BY k COLLATE \"C\") END FROM (SELECT {v} AS _v OFFSET 0) AS _keys)"
+    renderFunction m "keys" [← render value] [ty value]
+  | .fn "properties" [value] =>
+    if ty value == .jsonb || ty value == .nullLit then
+      let v := jsonBox (← render value) (ty value)
+      return s!"(SELECT CASE WHEN jsonb_typeof(_v) = 'object' THEN {graphProperties "_v"} END FROM (SELECT {v} AS _v OFFSET 0) AS _properties)"
+    renderFunction m "properties" [← render value] [ty value]
   | .fn "property" [obj, key] =>
     let keyName := match key with | .lit (.string k) => some k | _ => none
     pure (propertySql (← render obj) (← render key) (ty obj) keyName)
   | .fn name args =>
     let lower := name.toLower
     if lower.startsWith "cypher_temporal." then
+      if let [.lit (.string text)] := args then
+        if let some sql := temporalLiteral lower text then return sql
       let fields ← match args with
         | [.fn "map" entries] =>
           let rec pairs : List Expr → Except String Fields
@@ -515,12 +717,19 @@ private partial def renderExpr (m : Mapping) (s : TypeStack) (e : Expr) : Except
             | _ => throw "malformed temporal property map"
           some <$> pairs entries
         | _ => pure none
-      renderTemporal lower (← args.mapM render) fields
+      renderTemporal lower (← args.mapM render) (args.map ty) fields
     else renderFunction m lower (← args.mapM render) (args.map ty)
   | .countStar => pure "COUNT(*)"
   | .agg f e =>
     let a ← render e
-    let a := if ty e == .nullLit then cast a "TEXT" else a
+    let t := ty e
+    let a := if fnUsesNumeric f && t == .nullLit then cast a "DOUBLE PRECISION"
+      else if fnUsesNumeric f && t == .jsonb then cast (paren (a ++ " #>> '{}'")) "NUMERIC"
+      else if t == .nullLit then cast a "TEXT"
+      else a
+    if (f == .min || f == .max) && t == .jsonb then
+      let dir := if f == .min then "ASC" else "DESC"
+      return s!"(ARRAY_AGG({a} ORDER BY {jsonOrderKey a} {dir}) FILTER (WHERE {a} IS NOT NULL))[1]"
     let collect := fun d =>
       if ty e == .jsonb then s!"COALESCE(jsonb_agg({d}{a}) FILTER (WHERE {a} IS NOT NULL), '[]'::JSONB)"
       else s!"COALESCE(ARRAY_AGG({d}{a}) FILTER (WHERE {a} IS NOT NULL), {literal "{}"})"
@@ -531,7 +740,11 @@ private partial def renderExpr (m : Mapping) (s : TypeStack) (e : Expr) : Except
       | .avg => call "AVG" [a] | .min => call "MIN" [a] | .max => call "MAX" [a]
       | .collect => collect ""
       | .collectDistinct => collect "DISTINCT "
-      | .collectList => s!"COALESCE(ARRAY_AGG({a} ORDER BY {alias (s.length-1) 0}.ordinality), {literal "{}"})")
+      | .collectList =>
+        let order := if ordinality then s!" ORDER BY {alias (s.length-1) 0}.ordinality" else ""
+        if ty e == .jsonb || arrayInput (ty e) then
+          s!"COALESCE(jsonb_agg({a}{order}), '[]'::JSONB)"
+        else s!"COALESCE(ARRAY_AGG({a}{order}), {literal "{}"})")
   | .exists q => pure s!"EXISTS ({← renderSelect m s q})"
   | .sub q => pure (paren (← renderSelect m s q))
 
@@ -539,7 +752,7 @@ private partial def renderItem (m : Mapping) (s : TypeStack) (pos : Nat)
     (conds : List Expr) (ordinality : Bool) (item : Item) : Except String String := do
   let lvl := s.length - 1
   let a := alias lvl pos
-  let render := renderExpr m s
+  let render := renderExpr m s false
   let relation ← match item with
     | .table n =>
       if let some d := m.dependentTables.find? (·.name == n) then pure (dependent d)
@@ -547,12 +760,27 @@ private partial def renderItem (m : Mapping) (s : TypeStack) (pos : Nat)
       else pure (ident n)
     | .derived q => pure (paren (← renderSelect m s.dropLast q))
     | .lateral q => pure ("LATERAL " ++ paren (← renderSelect m s q))
+    | .unnest (.fn "__graph_trail" [.sub adjacency, start, prior, min, max]) =>
+      let edges ← renderSelect m s adjacency
+      let start ← render start
+      let priorType := (prior.outputType (OutputContext.forPostgres m) s).getD .nullLit
+      let prior := jsonBox (← render prior) priorType
+      let min := cast (← render min) "BIGINT"
+      let max := cast (← render max) "BIGINT"
+      pure (s!"LATERAL (WITH RECURSIVE _steps AS (SELECT _q.step::JSONB AS step FROM ({edges}) AS _q), " ++
+        s!"_trails(depth, node_id, ids, segments) AS (SELECT 0::BIGINT, {start}, '[]'::JSONB, '[]'::JSONB WHERE {start} IS NOT NULL " ++
+        "UNION ALL SELECT t.depth + 1, e.step -> 'to', t.ids || jsonb_build_array(e.step -> 'id'), " ++
+        "t.segments || jsonb_build_array(e.step -> 'segment') FROM _trails t JOIN _steps e ON e.step -> 'from' = t.node_id " ++
+        s!"WHERE ({max} IS NULL OR t.depth < {max}) AND NOT EXISTS " ++
+        s!"(SELECT 1 FROM jsonb_array_elements(t.ids || {prior}) AS _id(v) WHERE _id.v = e.step -> 'id')) " ++
+        s!"SELECT jsonb_build_object('end', node_id, 'ids', ids, 'segments', segments) AS \"value\" FROM _trails WHERE depth >= {min})")
     | .unnest e =>
       let value ← render e
-      let ty := (e.outputType m s).getD .nullLit
+      let ty := (e.outputType (OutputContext.forPostgres m) s).getD .nullLit
       if ty == .jsonb then
-        if ordinality then throw "ordered list collection requires a native array input"
-        pure s!"LATERAL (SELECT NULLIF(_v, 'null'::JSONB) AS \"value\" FROM jsonb_array_elements({value}) AS _je(_v))"
+        let ord := if ordinality then " WITH ORDINALITY" else ""
+        let column := if ordinality then ", ordinality" else ""
+        pure s!"LATERAL (SELECT NULLIF(_v, 'null'::JSONB) AS \"value\"{column} FROM jsonb_array_elements({value}){ord} AS _je(_v))"
       else
         let value := if ty == .nullLit then "ARRAY[]::TEXT[]" else value
         let ord := if ordinality then " WITH ORDINALITY" else ""
@@ -586,12 +814,14 @@ private partial def renderSelect (m : Mapping) (outer : TypeStack) (q : Select) 
     pure s!"({← renderSelect m outer a})\nUNION ALL\n({← renderSelect m outer b})"
   | .mk distinct items froms filters group order offset limit =>
     let lvl := outer.length
-    let stack := outer ++ [(fromColumns m outer [] froms).getD []]
-    let render := renderExpr m stack
+    let stack := outer ++ [(fromColumns (OutputContext.forPostgres m) outer [] froms).getD []]
     let (joins, where_) := planJoinPredicates lvl froms filters
-    let ordinality := items.any fun (e, _) => match e with
-      | .agg .collectList _ => true
+    let ordinality := match froms with
+      | .item (.unnest _) :: _ => items.any fun (e, _) => match e with
+        | .agg .collectList _ => true
+        | _ => false
       | _ => false
+    let render := renderExpr m stack ordinality
     let projection ← items.mapM fun (e, n) => do pure s!"{← render e} AS {ident n}"
     let mut fromSql := ""
     let mut pos := 0
@@ -614,15 +844,40 @@ private partial def renderSelect (m : Mapping) (outer : TypeStack) (q : Select) 
       pos := pos + entry.width
     let whereSql := renderSection "\nWHERE " (← where_.mapM render) conjunction
     let groupSql ← match group with
-      | some (keys@(_ :: _)) => pure (renderSection "\nGROUP BY " (← keys.mapM render) comma)
+      | some (keys@(_ :: _)) =>
+        let groups ← keys.mapM fun key => do
+          let expression ← render key
+          -- PostgreSQL treats bare integer constants as output ordinals.
+          pure (match key with | .lit _ => call "COALESCE" [expression, "NULL"] | _ => expression)
+        pure (renderSection "\nGROUP BY " groups comma)
       | _ => pure ""
-    let orderSql := renderSection "\nORDER BY " (order.map fun (i, dir, nulls) =>
-      toString (i+1) ++ direction dir ++ nullOrder nulls) comma
+    let types := items.map fun (e, _) => e.outputType (OutputContext.forPostgres m) stack
+    let jsonSort := order.any fun (i, _, _) => types[i]? == some (some .jsonb)
+    let orderTerms := order.map fun (i, dir, nulls) =>
+      let key := if types[i]? == some (some .jsonb) then
+          jsonOrderKey (column (ident "_sortable") (items[i]?.map Prod.snd |>.getD ""))
+        else toString (i+1)
+      key ++ direction dir ++ nullOrder nulls
+    -- Reapply the order when this outer projection hides the sort columns.
+    -- The inner order still determines which rows survive OFFSET/LIMIT.
+    let orderTerms := match froms with
+      | [.item (.derived (.mk _ innerItems _ _ _ innerOrder _ _))] =>
+        if !distinct && order.isEmpty && filters.isEmpty && group.isNone &&
+            items.all (fun (e, _) => match e with | .col l 0 _ | .fn "__graph_public" [.col l 0 _] => l == lvl | _ => false) then
+          innerOrder.filterMap fun (i, dir, nulls) => innerItems[i]?.map fun (_, name) =>
+            let col := column (alias lvl 0) name
+            let ty := (Expr.col lvl 0 name).outputType (OutputContext.forPostgres m) stack
+            (if ty == some .jsonb then jsonOrderKey col else col) ++ direction dir ++ nullOrder nulls
+        else orderTerms
+      | _ => orderTerms
+    let orderSql := renderSection "\nORDER BY " orderTerms comma
     let limitSql := limit.map (fun n => s!"\nLIMIT {n}") |>.getD ""
     let offsetSql := if offset == 0 then "" else s!"\nOFFSET {offset}"
     let distinctSql := if distinct then " DISTINCT" else ""
     let projection := if projection.isEmpty then "" else "\n  " ++ String.intercalate ",\n  " projection
-    pure (s!"SELECT{distinctSql}{projection}" ++ fromSql ++ whereSql ++ groupSql ++ orderSql ++ limitSql ++ offsetSql)
+    let query := s!"SELECT{distinctSql}{projection}" ++ fromSql ++ whereSql ++ groupSql
+    let query := if jsonSort then s!"SELECT * FROM ({query}) AS {ident "_sortable"}" else query
+    pure (query ++ orderSql ++ limitSql ++ offsetSql)
 end
 
 /-- Render checked SQL IR into PostgreSQL text. -/

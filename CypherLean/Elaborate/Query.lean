@@ -356,7 +356,7 @@ theorem matchNode_fresh_scan (G : PGraph CypherScalar) (E : Env) (hG : E.G = emb
     simp only [matchNode, evalOpt, hG, embedGraph, Row.bindV, List.filter_nil, List.nil_append,
       Option.bind, List.lookup_nil, Option.getD_none, bind, Except.bind, pure, Except.pure]
     simp only [pure, Except.pure] at hrs
-    rw [hrs]
+    erw [hrs]
   · exact hrel.map (f := fun (n : NodeRec) => ([(v, Value.node n.id)], n.id))
       (g := fun (n : GNode CypherScalar) => setB emptyRow v (.node n)) (fun _ _ h => h)
 

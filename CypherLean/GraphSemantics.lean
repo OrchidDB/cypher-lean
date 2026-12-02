@@ -230,6 +230,7 @@ def readProp (v : GVal α) (name : String) : GVal α :=
   match v with
   | .node n => ofCell (lookupProp n.props name)
   | .edge e => ofCell (lookupProp e.props name)
+  | .scalar a => ofCell (Scalar.evalFn "property" [some a, Scalar.ofLit (.string name)])
   | _ => .null
 
 abbrev Den (α : Type) := BRow α → GVal α
@@ -581,7 +582,7 @@ def eval (G : PGraph α) : Node → BRow α → Option (List (BRow α))
         let rows ← eval G input r
         let cells := rows.map (cellOf ∘ f)
         let cells := if distinct then uniqueBy id cells else cells
-        pure [setB r alias (ofCell (aggCells .collect cells))]
+        pure [setB r alias (ofCell (aggCells .collectList cells))]
       else none
   | .graphUnwind (.list xs) b outer input, r => do
     let fs ← denoteAll xs

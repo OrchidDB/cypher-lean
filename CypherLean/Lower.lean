@@ -173,8 +173,14 @@ def lowerExpr (ctx : Ctx) : Expr → Except String Sql.Expr
     | _ => throw s!"{b} is not a scalar value"
   | .property b name .nullOnMissing => do
     match ← ctxLookup ctx b with
-    | .node l p nm pre => do let c ← propCol nm.properties name nm.label; pure (.col l p (pre ++ c))
+    | .node l p nm pre =>
+      if (nm.properties.filter (·.1 == name)).isEmpty then pure (.lit .null)
+      else do
+        let c ← propCol nm.properties name nm.label
+        pure (.col l p (pre ++ c))
     | .rel _ props _ => do let p ← findUnique props (·.1 == name) s!"relationship property {name}"; pure p.2
+    | .val e =>
+      pure (.caseWhen [(.isNull e, .lit .null)] (.fn "property" [e, .lit (.string name)]))
     | _ => throw s!"{b} has no properties"
   | .property _ _ _ => .error "only NullOnMissing property reads are supported"
   | .call name args => match hasLabelExpr ctx name args with
@@ -1071,7 +1077,7 @@ def lower (m : Mapping) (lvl base : Nat) (octx : Ctx) : Node → Except String F
         ensure (rctx.all (·.2.levelsBelow (lvl + 1))) "correlated subquery inputs must be plain values"
         let R ← lower m (lvl + 1) 0 rctx inner
         let v ← lowerExpr R.ctx value
-        let q := Sql.Select.mk false [(.agg .collect v, alias)] R.froms R.conds (some []) [] 0 none
+        let q := Sql.Select.mk false [(.agg .collectList v, alias)] R.froms R.conds (some []) [] 0 none
         pure ⟨L.froms, L.conds, (alias, .val (.sub q)) :: L.ctx⟩
       | _ => do
         ensure right.singleRow "scalar subquery must produce exactly one row"

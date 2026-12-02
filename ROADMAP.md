@@ -38,8 +38,8 @@ Decisions (2026-11-27):
 - **OpenCypher 9 executable spec & TCK conformance:**
   `CypherLean/Cypher/{Syntax,Temporal,Value,Graph,Functions,Semantics,Check,Json,Run}.lean`
   including full ISO-8601 temporal types (`Date`, `LocalTime`, `Time`,
-  `LocalDateTime`, `DateTime`, `Duration`). Passes **3,515 / 3,515 (100.0%)**
-  deterministic read-only openCypher 9 TCK scenarios (`tools/tck_spec.py`).
+  `LocalDateTime`, `DateTime`, `Duration`). Passes **3,579 / 3,579 (100.0%)**
+  read-only openCypher 9 TCK scenarios, including seeded `rand()` (`tools/tck_spec.py`).
 - **Validated mappings ⇒ well-formed graphs:**
   `CypherLean/Proof/WellFormed.lean` defines `validateMapping`, `RefIntegrity`,
   `PGraph.WellFormed`, and `Cypher.Graph.WellFormed`, proving

@@ -1,6 +1,6 @@
 # cypher-lean
 
-**When a Graph IR plan compiles successfully, Lean proves that the plan and its optimized SQL IR return the same rows on every database satisfying the mapping’s key and referential-integrity assumptions.** The comparison includes duplicate counts, nulls, and row order in the model. The compiler also checks the SQL output contract and preserves the plan’s declared column names. These are the conclusions of `compileOptimized_verified`. [Compiler theorem](CypherLean/Proof/EndToEnd.lean)
+**When `compileOptimized` accepts a Graph IR plan, Lean proves that the plan and its optimized SQL IR return the same rows on every database satisfying the mapping’s key and referential-integrity assumptions.** The comparison includes duplicate counts, nulls, and row order in the model. The compiler also checks the SQL output contract and preserves the plan’s declared column names. These are the conclusions of `compileOptimized_verified`. [Compiler theorem](CypherLean/Proof/EndToEnd.lean)
 
 A mapping describes how to read relational tables as a property graph. For example, an edge can refer to a person by a composite key. The theorem assumes the database satisfies `ValidDb` and `RefIntegrity` for that mapping. The latter matters when the optimizer removes an endpoint join and reads the person’s key directly from the edge. [Database assumptions](CypherLean/Proof/WellFormed.lean) · [Join elimination](CypherLean/Optimize/JoinElim.lean)
 
@@ -72,7 +72,7 @@ Run the example with the Lean CLI.
 ./.lake/build/bin/cypher-lean examples/mapping.sexp --emit sql < examples/optional.cypher
 ```
 
-The CLI links the Lean compiler as a static library (`libCypherLean`), also used by [OrchidDB](https://github.com/OrchidDB). The proof suite uses Lean 4.19.0 with zero external Lean dependencies, no `sorry`, and no custom `axiom`.
+The CLI is a Lean executable. The proof suite uses Lean 4.19.0 with zero external Lean dependencies, no `sorry`, and no custom `axiom`.
 
 ## What is proved
 
@@ -350,13 +350,13 @@ Specifically: every node has a unique non-NULL `(label, key)`, every edge has no
 
 ## openCypher TCK Conformance
 
-Running `tools/tck_spec.py` against `cypher-lean --spec-server` on the pinned openCypher 9 TCK (**3,515** deterministic read-only scenarios executed; 318 updating scenarios and 64 nondeterministic `rand()` scenarios skipped):
+`tools/tck_spec.py` runs the pinned openCypher 9 TCK against the Lean executable specification via `cypher-lean --spec-server`. All 3,579 read-only scenarios pass, including 64 that evaluate `rand()`. The runner defaults to seed 0 for reproducibility and accepts `--seed N` to vary the random stream.
 
 | Scope | Pass | Total | Rate |
 |---|---:|---:|---:|
-| **All deterministic read-only TCK scenarios** | **3,515** | **3,515** | **100.0%** |
-| `clauses/*` | 962 | 962 | 100.0% |
-| `expressions/*` | 2,523 | 2,523 | 100.0% |
+| **All read-only TCK scenarios** | **3,579** | **3,579** | **100.0%** |
+| `clauses/*` | 963 | 963 | 100.0% |
+| `expressions/*` | 2,586 | 2,586 | 100.0% |
 | `useCases/*` | 30 | 30 | 100.0% |
 
 <details>
@@ -369,7 +369,7 @@ Running `tools/tck_spec.py` against `cypher-lean --spec-server` on the pinned op
 | `clauses/match-where` | 34 | 34 | 100.0% |
 | `clauses/return` | 59 | 59 | 100.0% |
 | `clauses/return-orderby` | 35 | 35 | 100.0% |
-| `clauses/return-skip-limit` | 30 | 30 | 100.0% |
+| `clauses/return-skip-limit` | 31 | 31 | 100.0% |
 | `clauses/union` | 12 | 12 | 100.0% |
 | `clauses/unwind` | 12 | 12 | 100.0% |
 | `clauses/with` | 28 | 28 | 100.0% |
@@ -390,7 +390,7 @@ Running `tools/tck_spec.py` against `cypher-lean --spec-server` on the pinned op
 | `expressions/path` | 7 | 7 | 100.0% |
 | `expressions/pattern` | 49 | 49 | 100.0% |
 | `expressions/precedence` | 121 | 121 | 100.0% |
-| `expressions/quantifier` | 541 | 541 | 100.0% |
+| `expressions/quantifier` | 604 | 604 | 100.0% |
 | `expressions/string` | 32 | 32 | 100.0% |
 | `expressions/temporal` | 986 | 986 | 100.0% |
 | `expressions/typeConversion` | 47 | 47 | 100.0% |
@@ -399,9 +399,24 @@ Running `tools/tck_spec.py` against `cypher-lean --spec-server` on the pinned op
 
 </details>
 
-Skipped scenarios (382 of 3,897 total):
-- 318 updating queries (`CREATE`/`MERGE`/`SET`/`DELETE`/`REMOVE`) — outside the read-only specification
-- 64 `rand()` queries — nondeterministic, not modeled in a pure deterministic semantics (compile-time error checks on `rand()`, such as `RETURN count(rand())`, are still executed and pass)
+The runner skips 318 scenarios with updating queries. Fixture setup can still create the input graph.
+
+### OrchidDB integration probe
+
+From this checkout, set `PGHOST`, `PGPORT`, and `PGDATABASE` for a PostgreSQL instance and run the mapped corpus probe.
+
+```bash
+make build
+cargo build --manifest-path ../orchiddb/Cargo.toml --example cypher_corpus_probe
+python3 tools/orchiddb_tck.py --probe ../orchiddb/target/debug/examples/cypher_corpus_probe \
+  --jobs 4 --out target/orchiddb-lean-opencypher.json
+```
+
+Lean evaluates fixture setup in memory. OrchidDB maps the fixture into typed temporary tables, passes the read query and mapping to Lean, and executes the emitted SQL on PostgreSQL. The report records failures at mapping, compilation, PostgreSQL binding, and execution, as well as row mismatches. It records procedure cases and expected-error cases separately.
+
+The mapped PostgreSQL compiler can traverse relationships across physical tables and return named paths, including zero-hop paths. PostgreSQL tracks visited relationship identities and preserves segment direction and order for `nodes(p)` and `relationships(p)`. Node, relationship, and path identities are carried through lists, aggregates, `DISTINCT`, and `UNION`, then removed from the returned JSONB. `ORDER BY` can use projected aggregates and, with an ungrouped projection, bindings from the input scope. The compiler theorem covers `compileOptimized`, and the PostgreSQL corpus exercises the additional mapped result path. [Mapped result compiler](CypherLean/MappedResults.lean)
+
+The probe requests exact temporal result transport. Lean folds deterministic temporal expressions in terminal projections, including constants propagated through `WITH`. Tagged JSONB results carry Cypher's nanosecond precision, wide date ranges, and zone names. Data-dependent expressions and clock calls continue through PostgreSQL. [Temporal result transport](CypherLean/TemporalResults.lean)
 
 ## Live PostgreSQL Execution & Visual SQL Inspection (`--emit sql`)
 

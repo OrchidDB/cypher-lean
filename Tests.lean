@@ -1,5 +1,7 @@
 import Lean.Data.Json.Parser
 import CypherLean
+import CypherLean.MappedResults
+import CypherLean.TemporalResults
 
 open Lean CypherLean
 open CypherLean.Cypher (parseWire)
@@ -133,6 +135,52 @@ private def regressions : IO Unit := do
       "standalone OPTIONAL MATCH requires a one-row left input"
     let q ← compileText mapping "RETURN date({year: 2024, month: 2, day: 29}) AS d"
     require ((q.splitOn "MAKE_DATE").length == 2) "expected a date constructor"
+    let plan ← elaborateCypher mapping (← parseWire "MATCH (n) RETURN DISTINCT n ORDER BY n.name")
+    let mapped ← compileMappedResults ⟨plan, mapping⟩
+    let sql ← Sql.renderPostgres mapping mapped
+    require (mapped.outputNames == ["n"]) "mapped DISTINCT leaked a hidden key or sort column"
+    require ((sql.splitOn "SELECT DISTINCT").length == 2 &&
+      (sql.splitOn "'$identity'").length > 1)
+      "mapped DISTINCT did not preserve identity across node mappings"
+    let plan ← elaborateCypher mapping (← parseWire
+      "MATCH path = (p:Person)-[:KNOWS*0..2]->(e) RETURN nodes(path) AS vertices")
+    let mapped ← compileMappedResults ⟨plan, mapping⟩
+    let sql ← Sql.renderPostgres mapping mapped
+    require (mapped.outputNames == ["vertices"] && (sql.splitOn "_trails(depth").length > 1 &&
+      (sql.splitOn "WITH ORDINALITY AS _items").length > 1)
+      "named trails must preserve the start vertex and segment order across mappings"
+    let plan ← elaborateCypher mapping (← parseWire
+      "MATCH (n) WITH n, n.name AS name ORDER BY name SKIP 1 LIMIT 2 RETURN n AS element")
+    let mapped ← compileMappedResults ⟨plan, mapping⟩
+    let sql ← Sql.renderPostgres mapping mapped
+    require (mapped.outputNames == ["element"] && (sql.splitOn "UNION ALL\n(").length == 2 &&
+      (sql.splitOn "LIMIT 2").length == 2 && (sql.splitOn "OFFSET 1").length == 2)
+      "ordered WITH did not slice the union across node mappings"
+    let plan ← elaborateCypher mapping (← parseWire "RETURN [1] IN [null, [1]] AS found")
+    require (!(compileOptimized ⟨plan, mapping⟩).isOk)
+      "nested JSONB membership changed the portable IR contract"
+    let mapped ← compileMappedResults ⟨plan, mapping⟩
+    let sql ← Sql.renderPostgres mapping mapped
+    require ((sql.splitOn "jsonb_array_elements").length > 1 && (sql.splitOn "BOOL_OR").length > 1)
+      "nested JSONB membership did not preserve three-valued equality"
+    let plan ← elaborateCypher mapping (← parseWire
+      "UNWIND [[2, 0], [], [1, 9], [1]] AS xs RETURN xs ORDER BY xs")
+    let mapped ← compileMappedResults ⟨plan, mapping⟩
+    let sql ← Sql.renderPostgres mapping mapped
+    require ((sql.splitOn "ARRAY_AGG(ROW").length > 1)
+      "nested lists need a lexicographic sort key in PostgreSQL"
+    let ast ← parseWire "WITH localtime({hour: 12, nanosecond: 1}) AS t RETURN t, t.nanosecond AS ns"
+    let plan ← elaborateCypher mapping ast
+    let native ← compileOptimized ⟨plan, mapping⟩
+    let exact ← Sql.renderPostgres mapping (exactTemporalProjection mapping ast native)
+    require ((exact.splitOn "12:00:00.000000001").length == 2 && (exact.splitOn "1 AS \"ns\"").length == 2)
+      "exact temporal transport lost nanoseconds through WITH"
+    let clock ← parseWire "RETURN datetime({date: date(), nanosecond: 1}) AS t"
+    let clockPlan ← elaborateCypher mapping clock
+    let clockSql ← compileOptimized ⟨clockPlan, mapping⟩
+    let runtime ← Sql.renderPostgres mapping (exactTemporalProjection mapping clock clockSql)
+    require ((runtime.splitOn "CURRENT_DATE").length > 1 && (runtime.splitOn "$datetime").length == 1)
+      "exact temporal transport evaluated a statement clock at compile time"
     let q ← compileText mapping "RETURN [x IN [3, 1, 3] WHERE x > 1 | x * 2] AS xs"
     require ((q.splitOn "WITH ORDINALITY").length == 2) "expected an ordered list comprehension"
     let q ← compileText mapping "RETURN 0.0000000000000000141592653589793 AS x"
@@ -155,6 +203,24 @@ private def regressions : IO Unit := do
     let result ← Cypher.specRun request
     let rows ← Cypher.Wire.field result "rows"
     require (rows == toWire [[(3004498500 : Nat)]]) "large-range scenario produced the wrong sum"
+    let query ← parseWire "UNWIND [0, 0] AS i RETURN rand() AS a, [x IN [i, i] | rand()] AS b"
+    let request := WireValue.mkObj [("query", query), ("seed", toWire (17 : Nat))]
+    let result ← Cypher.specRun request
+    require ((← Cypher.specRun request) == result) "random stream did not repeat for the same seed"
+    let other ← Cypher.specRun (request.setObjVal! "seed" (toWire (18 : Nat)))
+    require (other != result) "changing the seed did not change the random stream"
+    let .list [.list [.float a, .list [.float b, .float c]],
+      .list [.float d, .list [.float e, .float f]]] ←
+      Cypher.Wire.field result "rows" >>= Cypher.Wire.value | throw "expected six random floats"
+    let draws := [a, b, c, d, e, f]
+    require (draws.all (fun x => x >= 0.0 && x < 1.0)) "random draw outside [0, 1)"
+    require ((draws.map Float.toBits).eraseDups.length == draws.length)
+      "separate evaluations reused a random draw"
+    let grouped ← parseWire "UNWIND [0, 0] AS i RETURN rand() AS a, count(*) AS n"
+    let ungrouped ← parseWire "UNWIND [0, 0] AS i RETURN rand() AS a, 1 AS n"
+    let grouped ← Cypher.specRun (request.setObjVal! "query" grouped)
+    let ungrouped ← Cypher.specRun (request.setObjVal! "query" ungrouped)
+    require (grouped == ungrouped) "aggregation evaluated random grouping keys twice"
 
 def main : IO Unit := do
   let parser ← fixtures "tests/golden/parser.jsonl"

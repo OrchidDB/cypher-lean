@@ -1,7 +1,10 @@
 import CypherLean.Frontend
 import CypherLean.Render
+import CypherLean.MappedResults
+import CypherLean.TemporalResults
 import CypherLean.Cypher.Parser
 import CypherLean.SExpr
+import Lean.Data.Json.Printer
 
 open Lean CypherLean
 open CypherLean.Cypher
@@ -27,6 +30,7 @@ private def scenario (msg : WireValue) : WireValue := Id.run do
   | .error e => return errorWire "parse_error" e
   | .ok query =>
     match Cypher.specRun (WireValue.mkObj [("setup", .arr setup), ("query", query),
+        ("seed", (Wire.opt msg "seed").getD (toWire (0 : Nat))),
         ("params", (Wire.opt msg "params").getD .null),
         ("procedures", (Wire.opt msg "procedures").getD .null)]) with
     | .ok result => return result
@@ -61,6 +65,8 @@ private inductive Emit where
 private structure CliOptions where
   emit : Emit := .ir
   params : WireValue := WireValue.mkObj []
+  reportStage : Bool := false
+  exactTemporalResults : Bool := false
 
 private def options : List String → CliOptions → Except String CliOptions
   | [], opts => pure opts
@@ -116,18 +122,69 @@ private partial def bindParams (params : WireValue) (j : WireValue) : Except Str
       pure (obj.setObjVal! k (← bindParams params v))) (pure (WireValue.mkObj []))
   | _ => pure j
 
+private def compileAst (opts : CliOptions) (m : Mapping) (ast : WireValue) : Except String String := do
+  let context (stage message : String) := if opts.reportStage then s!"{stage}: {message}" else message
+  let bound ← (bindParams opts.params ast).mapError (context "parameters")
+  let plan ← (elaborateCypher m bound).mapError (context "elaboration")
+  if opts.emit == .graph then return SExpr.encode (toWire plan)
+  if opts.emit == .explain then return reprStr plan.root
+  let request : Request := ⟨plan, m⟩
+  let lowered : Except String Sql.Query := match compileOptimized request with
+    | .ok sql => .ok sql
+    | .error error =>
+      if opts.emit == .sql then
+        match compileMappedResults request with
+        | .ok sql => .ok sql
+        | .error mapped => .error s!"{error} (mapped PostgreSQL: {mapped})"
+      else .error error
+  let sql ← lowered.mapError (context "lowering")
+  if opts.emit == .sql then
+    let sql := if opts.exactTemporalResults then exactTemporalProjection m bound sql else sql
+    return ← (Sql.renderPostgres m sql).mapError (context "render")
+  return SExpr.encode (sql.wireWithJoins ⟨Sql.planJoinPredicates, some m⟩ [])
+
 private def compileText (opts : CliOptions) (mapping source : String) : Except String String := do
   let ast ← Cypher.parseWire source
   if opts.emit == .ast then return SExpr.encode ast
   let m : Mapping ← SExpr.decode mapping >>= fromWire?
-  let plan ← elaborateCypher m (← bindParams opts.params ast)
-  if opts.emit == .graph then return SExpr.encode (toWire plan)
-  if opts.emit == .explain then return reprStr plan.root
-  let sql ← compileOptimized ⟨plan, m⟩
-  if opts.emit == .sql then return ← Sql.renderPostgres m sql
-  return SExpr.encode (sql.wireWithJoins ⟨Sql.planJoinPredicates, some m⟩ [])
+  compileAst opts m ast
 
-private def usage := "usage: cypher-lean MAPPING.sexp [--emit ast|explain|graph|ir|sql] [--params SEXP] < query.cypher"
+private def compileRequest (input : String) : Except String String := do
+  let request ← SExpr.decode input
+  let source ← Wire.str request "query"
+  let ast ← (Cypher.parseWire source).mapError ("parse: " ++ ·)
+  let mapping : Mapping ← (request.getObjValAs? _ "mapping").mapError ("mapping: " ++ ·)
+  let params := (Wire.opt request "params").getD (WireValue.mkObj [])
+  let .obj _ := params | throw "parameters: expected a (map ...) expression"
+  let exactTemporalResults ← match Wire.opt request "exact_temporal_results" with
+    | some value => value.getBool?
+    | none => pure false
+  compileAst { emit := .sql, params, reportStage := true, exactTemporalResults } mapping ast
+
+private partial def fixtureJson (value : WireValue) : Json :=
+  match value with
+  | .null => .null
+  | .bool b => .bool b
+  | .str s => .str s
+  | .num n => .num ⟨n.mantissa, n.exponent⟩
+  | .arr xs => .arr (xs.map fixtureJson)
+  | .obj fields => Json.mkObj (fields.map fun (k, v) => (k, fixtureJson v))
+
+private def fixtureRequest (input : String) : Except String String := do
+  let request ← SExpr.decode input
+  let params ← Wire.params ((Wire.opt request "params").getD .null)
+  let setup ← (← Wire.arr request "setup").toList.mapM fun source => do
+    source.getStr? >>= Cypher.parseWire >>= Wire.query
+  let graph ← Cypher.setupGraph params (fun _ _ => none) setup
+  let props := fun entries => WireValue.mkObj (entries.map fun (k, v) => (k, Wire.render graph v))
+  let nodes := graph.nodes.map fun n => WireValue.mkObj [
+    ("id", toWire n.id), ("labels", toWire n.labels), ("properties", props n.props)]
+  let edges := graph.rels.map fun e => WireValue.mkObj [
+    ("id", toWire e.id), ("label", toWire e.type), ("src", toWire e.src),
+    ("dst", toWire e.dst), ("properties", props e.props)]
+  return (fixtureJson (WireValue.mkObj [("nodes", toWire nodes), ("edges", toWire edges)])).compress
+
+private def usage := "usage: cypher-lean MAPPING.sexp [--emit ast|explain|graph|ir|sql] [--params SEXP] < query.cypher\n       cypher-lean --compile-request < request.sexp"
 
 private def report (r : Except String String) : IO UInt32 := do
   match r with
@@ -139,6 +196,8 @@ def main (args : List String) : IO UInt32 := do
     match args with
     | ["--help"] => report (.ok usage)
     | ["--spec-server"] => specServer; pure 0
+    | ["--compile-request"] => report (compileRequest (← readInput))
+    | ["--fixture-request"] => report (fixtureRequest (← readInput))
     | [] =>
       let input ← readInput
       report (SExpr.decode input >>= decode >>= compileResponse |>.map SExpr.encode)

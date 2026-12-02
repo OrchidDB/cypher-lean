@@ -235,19 +235,44 @@ def applyWindow (sk : Nat) (lim : Option Nat) (rows : List (Row × Row × Option
 
 /-! ## Evaluation -/
 
+/-- Effects used by the evaluator. The denotation rejects random draws unless
+the caller supplies a generator. Both modes use the same evaluation rules. -/
+class EvalEffects (m : Type → Type) where
+  ofResult : Result α → m α
+  randomValue : m Value
+
+@[default_instance]
+instance : EvalEffects Result where
+  ofResult := id
+  randomValue := .error "rand() requires a random generator"
+
+abbrev RandomEval := StateT StdGen Result
+
+instance : EvalEffects RandomEval where
+  ofResult := fun result => fun gen => result.map (·, gen)
+  randomValue := fun gen =>
+    let (bits, next) := randNat gen 0 (2^53 - 1)
+    .ok (.float (Float.ofNat bits / 9007199254740992.0), next)
+
+section
+variable {m : Type → Type} [Monad m] [MonadExceptOf Err m] [EvalEffects m]
+
+private abbrev ofResult (result : Result α) : m α := EvalEffects.ofResult result
+
+
 mutual
 
-def evalE (E : Env) (grp : Option (List Row)) (r : Row) : Expr → Result Value
-  | .lit l => ofLiteral l
+def evalE (E : Env) (grp : Option (List Row)) (r : Row) : Expr → m Value
+  | .lit l => ofResult (ofLiteral l)
   | .param n => match E.params.lookup n with
-    | some v => .ok v
-    | none => .error s!"parameter ${n} not given"
+    | some v => pure v
+    | none => throw s!"parameter ${n} not given"
   | .var x => match r.lookup x with
-    | some v => .ok v
-    | none => .error s!"variable {x} not defined"
+    | some v => pure v
+    | none => throw s!"variable {x} not defined"
   | .list xs => do return .list (← evalEs E grp r xs)
   | .map es => do return mkMap (← evalEntries E grp r es)
-  | .prop t k => do propOf E.G (← evalE E grp r t) k
+  | .prop t k => do ofResult (propOf E.G (← evalE E grp r t) k)
   | .hasLabels t ls => do
     match ← evalE E grp r t with
     | .null => return .null
@@ -265,7 +290,7 @@ def evalE (E : Env) (grp : Option (List Row)) (r : Row) : Expr → Result Value
       let j := if n < 0 then n + len else n
       return if 0 ≤ j ∧ j < len then xs.getD j.toNat .null else .null
     | .map es, .string s => return lookupProp es s
-    | .node _, .string s | .rel _, .string s => propOf E.G v s
+    | .node _, .string s | .rel _, .string s => ofResult (propOf E.G v s)
     | _, _ => throw s!"cannot index {v.typeName} by {k.typeName}"
   | .slice t lo hi => do
     let v ← evalE E grp r t
@@ -284,24 +309,24 @@ def evalE (E : Env) (grp : Option (List Row)) (r : Row) : Expr → Result Value
         return .list ((xs.drop x'.toNat).take (y' - x').toNat)
       | _, _ => throw "slice bounds must be integers"
     | _ => throw s!"cannot slice {v.typeName}"
-  | .not e => do return ofTruth (not3 (← truth (← evalE E grp r e)))
-  | .neg e => do Value.neg (← evalE E grp r e)
+  | .not e => do return ofTruth (not3 (← ofResult (truth (← evalE E grp r e))))
+  | .neg e => do ofResult (Value.neg (← evalE E grp r e))
   | .pos e => do
     let v ← evalE E grp r e
     if v.isNumber || v.isNull then return v else throw s!"cannot apply unary + to {v.typeName}"
   | .and a b => do
-    let x ← truth (← evalE E grp r a); let y ← truth (← evalE E grp r b)
+    let x ← ofResult (truth (← evalE E grp r a)); let y ← ofResult (truth (← evalE E grp r b))
     return ofTruth (and3 x y)
   | .or a b => do
-    let x ← truth (← evalE E grp r a); let y ← truth (← evalE E grp r b)
+    let x ← ofResult (truth (← evalE E grp r a)); let y ← ofResult (truth (← evalE E grp r b))
     return ofTruth (or3 x y)
   | .xor a b => do
-    let x ← truth (← evalE E grp r a); let y ← truth (← evalE E grp r b)
+    let x ← ofResult (truth (← evalE E grp r a)); let y ← ofResult (truth (← evalE E grp r b))
     return ofTruth (xor3 x y)
   | .cmp a rest => do
     let v ← evalE E grp r a
     return ofTruth (← evalChain E grp r v (some true) rest)
-  | .arith op a b => do arith op (← evalE E grp r a) (← evalE E grp r b)
+  | .arith op a b => do ofResult (arith op (← evalE E grp r a) (← evalE E grp r b))
   | .inList a b => do
     let x ← evalE E grp r a
     match ← evalE E grp r b with
@@ -330,17 +355,18 @@ def evalE (E : Env) (grp : Option (List Row)) (r : Row) : Expr → Result Value
     | some res => return res
     | none => return (← evalOpt E grp r d).getD .null
   | .countStar => match grp with
-    | some rows => .ok (.int rows.length)
-    | none => .error "count(*) outside an aggregating projection"
+    | some rows => pure (.int rows.length)
+    | none => throw "count(*) outside an aggregating projection"
   | .fn name distinct args =>
     let n := name.toLower
     if isAggregateName n then
       match grp with
       | some rows => do
         let argss ← rows.mapM fun row => evalEs E none row args
-        aggregate n distinct argss
-      | none => .error s!"aggregate {name} outside an aggregating projection"
-    else do callFn E.G n (← evalEs E grp r args)
+        ofResult (aggregate n distinct argss)
+      | none => throw s!"aggregate {name} outside an aggregating projection"
+    else if n == "rand" && args.isEmpty then EvalEffects.randomValue
+    else do ofResult (callFn E.G n (← evalEs E grp r args))
   | .listComp v coll pred proj => do
     match ← evalE E grp r coll with
     | .null => return .null
@@ -348,7 +374,7 @@ def evalE (E : Env) (grp : Option (List Row)) (r : Row) : Expr → Result Value
       let kept ← xs.filterM fun x => do
         match pred with
         | none => pure true
-        | some p => pure ((← truth (← evalE E grp (r.bindV v x) p)) == some true)
+        | some p => pure ((← ofResult (truth (← evalE E grp (r.bindV v x) p))) == some true)
       match proj with
       | none => return .list kept
       | some e => return .list (← kept.mapM fun x => evalE E grp (r.bindV v x) e)
@@ -357,7 +383,7 @@ def evalE (E : Env) (grp : Option (List Row)) (r : Row) : Expr → Result Value
     match ← evalE E grp r coll with
     | .null => return .null
     | .list xs =>
-      let ts ← xs.mapM fun x => do truth (← evalE E grp (r.bindV v x) pred)
+      let ts ← xs.mapM fun x => do ofResult (truth (← evalE E grp (r.bindV v x) pred))
       let nTrue := (ts.filter (· == some true)).length
       let anyNull := ts.contains none
       return ofTruth <| match q with
@@ -373,7 +399,7 @@ def evalE (E : Env) (grp : Option (List Row)) (r : Row) : Expr → Result Value
     let kept ← rows.filterM fun row => do
       match pred with
       | none => pure true
-      | some p => pure ((← truth (← evalE E grp row p)) == some true)
+      | some p => pure ((← ofResult (truth (← evalE E grp row p))) == some true)
     return .list (← kept.mapM fun row => evalE E grp row proj)
   | .patternPred pat => do return .bool !(← matchElem E r [] pat).isEmpty
   | .exists body => do return .bool (← evalExists E r body)
@@ -384,49 +410,49 @@ def evalE (E : Env) (grp : Option (List Row)) (r : Row) : Expr → Result Value
     | .list xs => xs.foldlM (fun a x => evalE E grp ((r.bindV acc a).bindV v x) step) a0
     | w => throw s!"reduce over {w.typeName}"
 
-def evalOpt (E : Env) (grp : Option (List Row)) (r : Row) : Option Expr → Result (Option Value)
-  | none => .ok none
+def evalOpt (E : Env) (grp : Option (List Row)) (r : Row) : Option Expr → m (Option Value)
+  | none => pure none
   | some e => do return some (← evalE E grp r e)
 
-def evalEs (E : Env) (grp : Option (List Row)) (r : Row) : List Expr → Result (List Value)
-  | [] => .ok []
+def evalEs (E : Env) (grp : Option (List Row)) (r : Row) : List Expr → m (List Value)
+  | [] => pure []
   | e :: es => do return (← evalE E grp r e) :: (← evalEs E grp r es)
 
 def evalEntries (E : Env) (grp : Option (List Row)) (r : Row) :
-    List (String × Expr) → Result (List (String × Value))
-  | [] => .ok []
+    List (String × Expr) → m (List (String × Value))
+  | [] => pure []
   | (k, e) :: es => do return (k, ← evalE E grp r e) :: (← evalEntries E grp r es)
 
 def evalChain (E : Env) (grp : Option (List Row)) (r : Row) (prev : Value) (acc : Truth) :
-    List (CmpOp × Expr) → Result Truth
-  | [] => .ok acc
+    List (CmpOp × Expr) → m Truth
+  | [] => pure acc
   | (op, e) :: rest => do
     let v ← evalE E grp r e
     evalChain E grp r v (and3 acc (cmpOp op prev v)) rest
 
 /-- The first arm whose value equals `v`; `none` falls through to `ELSE`. -/
 def evalSimpleArms (E : Env) (grp : Option (List Row)) (r : Row) (v : Value) :
-    List (Expr × Expr) → Result (Option Value)
-  | [] => .ok none
+    List (Expr × Expr) → m (Option Value)
+  | [] => pure none
   | (w, res) :: arms => do
     if eq3 v (← evalE E grp r w) == some true then return some (← evalE E grp r res)
     else evalSimpleArms E grp r v arms
 
 /-- The first arm whose condition is true. -/
 def evalGenericArms (E : Env) (grp : Option (List Row)) (r : Row) :
-    List (Expr × Expr) → Result (Option Value)
-  | [] => .ok none
+    List (Expr × Expr) → m (Option Value)
+  | [] => pure none
   | (c, res) :: arms => do
-    if (← truth (← evalE E grp r c)) == some true then return some (← evalE E grp r res)
+    if (← ofResult (truth (← evalE E grp r c))) == some true then return some (← evalE E grp r res)
     else evalGenericArms E grp r arms
 
 /-- Candidates for a node pattern: the row with the node bound, and its id. -/
-def matchNode (E : Env) (r : Row) : NodePat → Result (List (Row × Nat))
+def matchNode (E : Env) (r : Row) : NodePat → m (List (Row × Nat))
   | .mk v ls pm => do
     let want ← (evalOpt E none r pm)
-    let ok : NodeRec → Result Bool := fun n => do
+    let ok : NodeRec → m Bool := fun n => do
       if !labelsMatch ls n.labels then return false
-      propsMatch n.props (want.getD .null)
+      ofResult (propsMatch n.props (want.getD .null))
     match v.bind (r.lookup ·) with
     | some (.node i) =>
       match E.G.node? i with
@@ -441,7 +467,7 @@ def matchNode (E : Env) (r : Row) : NodePat → Result (List (Row × Nat))
 /-- The relationship part of a chain step: rows with the relationship bound,
 used relationships, steps taken, node reached. -/
 def matchRel (E : Env) (r : Row) (used : List Nat) (cur : Nat) :
-    RelPat → Result (List (Row × List Nat × List (Nat × Nat) × Nat))
+    RelPat → m (List (Row × List Nat × List (Nat × Nat) × Nat))
   | .mk v types range dir pm => do
     let want := (← evalOpt E none r pm).getD .null
     let ok := relOk types want
@@ -467,8 +493,8 @@ def matchRel (E : Env) (r : Row) (used : List Nat) (cur : Nat) :
         (match v with | some x => r.bindV x (bindList st) | none => r, u, st, nxt)
 
 def matchChain (E : Env) (r : Row) (used : List Nat) (cur : Nat) :
-    List (RelPat × NodePat) → Result (List (Row × List Nat × List (Nat × Nat)))
-  | [] => .ok [(r, used, [])]
+    List (RelPat × NodePat) → m (List (Row × List Nat × List (Nat × Nat)))
+  | [] => pure [(r, used, [])]
   | (rp, np) :: rest => do
     let rs ← matchRel E r used cur rp
     let out ← rs.mapM fun (r1, u1, st1, nxt) => do
@@ -480,7 +506,7 @@ def matchChain (E : Env) (r : Row) (used : List Nat) (cur : Nat) :
 
 /-- Matches of one pattern element: row, used relationships, start node, steps. -/
 def matchElem (E : Env) (r : Row) (used : List Nat) :
-    PatternElem → Result (List (Row × List Nat × Nat × List (Nat × Nat)))
+    PatternElem → m (List (Row × List Nat × Nat × List (Nat × Nat)))
   | .mk start chain => do
     let ss ← matchNode E r start
     let out ← ss.mapM fun (r1, s) => do
@@ -490,8 +516,8 @@ def matchElem (E : Env) (r : Row) (used : List Nat) :
 
 /-- Matches of a comma-separated pattern; relationships are unique across it. -/
 def matchParts (E : Env) (r : Row) (used : List Nat) :
-    List PatternPart → Result (List (Row × List Nat))
-  | [] => .ok [(r, used)]
+    List PatternPart → m (List (Row × List Nat))
+  | [] => pure [(r, used)]
   | .mk pv elem :: rest => do
     let ms ← matchElem E r used elem
     let out ← ms.mapM fun (r1, u, s, st) => do
@@ -499,42 +525,54 @@ def matchParts (E : Env) (r : Row) (used : List Nat) :
       matchParts E r2 u rest
     return out.flatten
 
-def evalExists (E : Env) (r : Row) : ExistsBody → Result Bool
+def evalExists (E : Env) (r : Row) : ExistsBody → m Bool
   | .pattern parts pred => do
     let ms ← matchParts E r [] parts
     let kept ← ms.filterM fun (row, _) => do
       match pred with
       | none => pure true
-      | some p => pure ((← truth (← evalE E none row p)) == some true)
+      | some p => pure ((← ofResult (truth (← evalE E none row p))) == some true)
     return !kept.isEmpty
   | .query q => do return !(← evalQuery E [r] q).isEmpty
 
-def evalItems (E : Env) (grp : Option (List Row)) (r : Row) : List Item → Result Row
-  | [] => .ok []
+def evalItems (E : Env) (grp : Option (List Row)) (r : Row) : List Item → m Row
+  | [] => pure []
   | .mk e name _ :: rest => do return (name, ← evalE E grp r e) :: (← evalItems E grp r rest)
 
-def groupKeys (E : Env) (r : Row) : List Item → Result (List Value)
-  | [] => .ok []
+def groupKeys (E : Env) (r : Row) : List Item → m (List Value)
+  | [] => pure []
   | .mk e _ _ :: rest => do
     let k ← if e.hasAgg then pure [] else do pure [← evalE E none r e]
     return k ++ (← groupKeys E r rest)
 
+/-- Use the values that formed the group for the non-aggregate items. -/
+def evalGroupedItems (E : Env) (rows : List Row) (rep : Row) (keys : List Value) :
+    List Item → m Row
+  | [] => pure []
+  | .mk e name _ :: rest => do
+    if e.hasAgg then
+      return (name, ← evalE E (some rows) rep e) :: (← evalGroupedItems E rows rep keys rest)
+    else
+      match keys with
+      | key :: keys => return (name, key) :: (← evalGroupedItems E rows rep keys rest)
+      | [] => throw "missing grouping key"
+
 def sortKeys (E : Env) (grp : Option (List Row)) (r : Row) :
-    List (Expr × SortDir) → Result (List (Value × SortDir))
-  | [] => .ok []
+    List (Expr × SortDir) → m (List (Value × SortDir))
+  | [] => pure []
   | (e, d) :: rest => do return (← evalE E grp r e, d) :: (← sortKeys E grp r rest)
 
-def evalSkip (E : Env) : Option Expr → Result Nat
+def evalSkip (E : Env) : Option Expr → m Nat
   | none => pure 0
-  | some e => do nonNegInt "SKIP" (← evalE E none [] e)
+  | some e => do ofResult (nonNegInt "SKIP" (← evalE E none [] e))
 
-def evalLimit (E : Env) : Option Expr → Result (Option Nat)
+def evalLimit (E : Env) : Option Expr → m (Option Nat)
   | none => pure none
-  | some e => do pure (some (← nonNegInt "LIMIT" (← evalE E none [] e)))
+  | some e => do pure (some (← ofResult (nonNegInt "LIMIT" (← evalE E none [] e))))
 
 /-- `WITH`/`RETURN` projection body: each output row, with the row it came
 from (a `WITH … WHERE` sees both). -/
-def evalProjection (E : Env) (t : List Row) : Projection → Result (List (Row × Row))
+def evalProjection (E : Env) (t : List Row) : Projection → m (List (Row × Row))
   | .mk distinct star items order skip limit => do
     let projected : List (Row × Row × Option (List Row)) ←
       if itemsAgg items then do
@@ -542,9 +580,9 @@ def evalProjection (E : Env) (t : List Row) : Projection → Result (List (Row �
         let groups := groupBy keyed
         let groups := if groups.isEmpty && (items.all (·.expr.hasAgg))
           then [([], [])] else groups
-        groups.mapM fun (_, rows) => do
+        groups.mapM fun (keys, rows) => do
           let rep := rows.headD []
-          let out ← evalItems E (some rows) rep items
+          let out ← evalGroupedItems E rows rep keys items
           return ((if star then rep else []) ++ out, rep, some rows)
       else
         t.mapM fun r => do
@@ -560,14 +598,14 @@ def evalProjection (E : Env) (t : List Row) : Projection → Result (List (Row �
     let lim ← evalLimit E limit
     return applyWindow sk lim sorted
 
-def evalClause (E : Env) (t : List Row) : Clause → Result (List Row)
+def evalClause (E : Env) (t : List Row) : Clause → m (List Row)
   | .match optional parts pred => do
     let out ← t.mapM fun r => do
       let ms ← matchParts E r [] parts
       let kept ← ms.filterM fun (row, _) => do
         match pred with
         | none => pure true
-        | some p => pure ((← truth (← evalE E none row p)) == some true)
+        | some p => pure ((← ofResult (truth (← evalE E none row p))) == some true)
       if optional && kept.isEmpty then
         let fresh := (parts.flatMap PatternPart.vars).filter (!r.has ·)
         return [fresh.foldl (fun row x => row.bindV x .null) r]
@@ -588,43 +626,45 @@ def evalClause (E : Env) (t : List Row) : Clause → Result (List Row)
       match E.procs proc.toLower vs with
       | none => throw s!"unknown procedure {proc}"
       | some res => do
-        let rows ← res
+        let rows ← ofResult res
         let rows := rows.map fun out => match yields with
           | none => out.foldl (fun acc (k, v) => acc.bindV k v) r
           | some ys => ys.foldl (fun acc (f, a) => acc.bindV a (lookupProp out f)) r
         rows.filterM fun row => do
           match pred with
           | none => pure true
-          | some p => pure ((← truth (← evalE E none row p)) == some true)
+          | some p => pure ((← ofResult (truth (← evalE E none row p))) == some true)
     return out.flatten
   | .with proj pred => do
     let rows ← evalProjection E t proj
     let kept ← rows.filterM fun (out, src) => do
       match pred with
       | none => pure true
-      | some p => pure ((← truth (← evalE E none (out ++ src) p)) == some true)
+      | some p => pure ((← ofResult (truth (← evalE E none (out ++ src) p))) == some true)
     return kept.map (·.1)
   | .return proj => do return (← evalProjection E t proj).map (·.1)
-  | .create _ => .error "CREATE is not part of the read-only semantics"
-  | .delete _ => .error "DELETE is not part of the read-only semantics"
+  | .create _ => throw "CREATE is not part of the read-only semantics"
+  | .delete _ => throw "DELETE is not part of the read-only semantics"
 
-def evalClauses (E : Env) (t : List Row) : List Clause → Result (List Row)
-  | [] => .ok t
+def evalClauses (E : Env) (t : List Row) : List Clause → m (List Row)
+  | [] => pure t
   | c :: cs => do evalClauses E (← evalClause E t c) cs
 
 def evalUnions (E : Env) (input : List Row) (acc : List Row) :
-    List (Bool × List Clause) → Result (List Row)
-  | [] => .ok acc
+    List (Bool × List Clause) → m (List Row)
+  | [] => pure acc
   | (all, cs) :: rest => do
     let rows ← evalClauses E input cs
     let acc := if all then acc ++ rows else distinctBy rowEquiv (acc ++ rows)
     evalUnions E input acc rest
 
-def evalQuery (E : Env) (input : List Row) : Query → Result (List Row)
+def evalQuery (E : Env) (input : List Row) : Query → m (List Row)
   | .mk first rest => do
     let rows ← evalClauses E input first
     let rows := if rest.any (!·.1) then distinctBy rowEquiv rows else rows
     evalUnions E input rows rest
+
+end
 
 end
 
@@ -646,5 +686,9 @@ theorem evalProjection_plain (E : Env) (t : List Row) (items : List Item)
 
 /-- The result of a query: its rows, each with the columns in `RETURN` order. -/
 def run (E : Env) (q : Query) : Result (List Row) := evalQuery E [[]] q
+
+/-- Execute the read-only semantics with an explicit, query-local random stream. -/
+def runWithRandom (E : Env) (gen : StdGen) (q : Query) : Result (List Row) :=
+  (evalQuery (m := RandomEval) E [[]] q gen).map Prod.fst
 
 end CypherLean.Cypher

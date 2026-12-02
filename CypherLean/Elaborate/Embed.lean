@@ -198,7 +198,11 @@ instance : Scalar CypherScalar where
       | _ => none
     | _, _ => none
   evalFn name args :=
-    match callFn emptyGraph name (args.map ofCypherScalarOpt) with
+    let vals := args.map ofCypherScalarOpt
+    let result := match name, vals with
+      | "property", [value, .string key] => propOf emptyGraph value key
+      | _, _ => callFn emptyGraph name vals
+    match result with
     | .ok v => toCypherScalar? v
     | .error _ => none
   truth_ofBool _ := rfl

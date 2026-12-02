@@ -73,6 +73,17 @@ abbrev OutputSchema := List (String × OutputType)
 abbrev TypeLevel := List OutputSchema
 abbrev TypeStack := List TypeLevel
 
+/-- The SQL text backend supports scalar operations beyond the portable wire IR. -/
+structure OutputContext where
+  mapping : Mapping
+  postgres : Bool := false
+
+instance : Coe Mapping OutputContext where
+  coe m := ⟨m, false⟩
+
+def OutputContext.forPostgres (m : Mapping) : OutputContext := ⟨m, true⟩
+
+
 def mergeOutputs : List OutputType → List OutputType → Option (List OutputType)
   | [], [] => some []
   | a :: as, b :: bs => do
@@ -184,6 +195,7 @@ private def fnReturnType (m : Mapping) (name : String) (ts : List OutputType) : 
   | "cypher_coalesce", t :: rest => match mergeAll rest t with | some u => some u | none => some .jsonb
   | "cypher_xor", [ta, tb] => do guard (ta.isPredicate && tb.isPredicate); return .boolean
   | "map", args => do guard (args.length % 2 == 0); return .jsonb
+  | "jsonb_strip_nulls", [.jsonb] => some .jsonb
   | "property", [_, tk] => do guard (tk == .text || tk == .nullLit || tk == .jsonb); return .jsonb
   | "cypher_subscript", [ta, ti] => match ta with
     | .array t => do guard (ti == .int64 || ti == .nullLit || ti == .jsonb); return t
@@ -234,7 +246,7 @@ private def membershipTypeOf (tx ts : OutputType) (xs : Expr) : Option String :=
   t.resolved.membershipSqlType
 
 mutual
-def Expr.outputType (m : Mapping) (s : TypeStack) : Expr → Option OutputType
+def Expr.outputType (m : OutputContext) (s : TypeStack) : Expr → Option OutputType
   | .col lvl pos name => do
     guard (validOutputName name)
     let level ← s[lvl]?
@@ -252,7 +264,9 @@ def Expr.outputType (m : Mapping) (s : TypeStack) : Expr → Option OutputType
     return .text
   | .lit (.bool _) => some .boolean
   | .cmp _ a b => do
-    let _ ← OutputType.commonOperand (← a.outputType m s) (← b.outputType m s)
+    let ta ← a.outputType m s
+    let tb ← b.outputType m s
+    guard (m.postgres || (OutputType.commonOperand ta tb).isSome)
     return .boolean
   | .and a b | .or a b => do
     guard ((← a.outputType m s).isPredicate && (← b.outputType m s).isPredicate)
@@ -269,6 +283,7 @@ def Expr.outputType (m : Mapping) (s : TypeStack) : Expr → Option OutputType
   | .size a => do
     match ← a.outputType m s with
     | .array _ | .jsonb | .nullLit => return .int64
+    | .text => if m.postgres then some .int64 else none
     | _ => none
   | .countStar => some .int64
   | .arith op a b => do
@@ -305,11 +320,33 @@ def Expr.outputType (m : Mapping) (s : TypeStack) : Expr → Option OutputType
     let ts ← exprTypes m s xs
     match name, xs, ts with
     | "cypher_in", [_, array], [tx, ta] => do
-      let _ ← membershipTypeOf tx ta array
+      guard ((membershipTypeOf tx ta array).isSome ||
+        (m.postgres && match ta with | .array _ | .jsonb | .nullLit => true | _ => false))
       return .boolean
-    | _, _, _ => fnReturnType m name ts
+    | "__graph_field", [_, _], [t, .text] =>
+      if m.postgres && (t == .jsonb || t == .nullLit) then some .jsonb else none
+    | "__graph_trail", [_, _, _, _, _], [_, .jsonb, _, .int64, max] =>
+      if m.postgres && (max == .int64 || max == .nullLit) then some .jsonb else none
+    | "__graph_public", [_], [t] =>
+      if m.postgres then some (if t == .array .jsonb then .jsonb else t) else none
+    | "__graph_id_equal", [_, _], [.jsonb, .jsonb] =>
+      if m.postgres then some .boolean else none
+    | "__graph_box", [_], [_] => if m.postgres then some .jsonb else none
+    | name, [_], [t] =>
+      if m.postgres && (t == .jsonb || t == .nullLit) then
+        match name with
+        | "__graph_trail_relationships" | "nodes" | "relationships" | "labels" | "properties" => some .jsonb
+        | "length" => some .int64
+        | "type" => some .text
+        | "keys" => some (.array .text)
+        | _ => fnReturnType m.mapping name ts
+      else fnReturnType m.mapping name ts
+    | "__graph_has_label", [_, _], [t, .text] =>
+      if m.postgres && (t == .jsonb || t == .nullLit) then some .boolean else none
+    | _, _, _ => fnReturnType m.mapping name ts
   | .array xs => do
     match arrayType m s xs .nullLit with
+    | some (.array _) => return .jsonb
     | some t => return .array t.resolved
     | none =>
       let _ ← exprTypes m s xs
@@ -329,7 +366,7 @@ def Expr.outputType (m : Mapping) (s : TypeStack) : Expr → Option OutputType
       return t
     | .collectList =>
       match t with
-      | .array _ | .jsonb => none
+      | .array _ | .jsonb => return .jsonb
       | _ => return .array t.resolved
     | .collect | .collectDistinct =>
       return if t == .jsonb then .jsonb else .array t.resolved
@@ -337,30 +374,30 @@ def Expr.outputType (m : Mapping) (s : TypeStack) : Expr → Option OutputType
     let [(_, t)] ← q.outputSchema m s | none
     return t.resolved
 
-private def arrayType (m : Mapping) (s : TypeStack) : List Expr → OutputType → Option OutputType
+private def arrayType (m : OutputContext) (s : TypeStack) : List Expr → OutputType → Option OutputType
   | [], t => some t
   | e :: es, t => do
     let u ← e.outputType m s
     if let .array _ := u then none else arrayType m s es (← t.merge u)
 
-private def exprTypes (m : Mapping) (s : TypeStack) : List Expr → Option (List OutputType)
+private def exprTypes (m : OutputContext) (s : TypeStack) : List Expr → Option (List OutputType)
   | [] => some []
   | e :: es => do return (← e.outputType m s) :: (← exprTypes m s es)
 
-private def armType (m : Mapping) (s : TypeStack) : List (Expr × Expr) → OutputType → Option OutputType
+private def armType (m : OutputContext) (s : TypeStack) : List (Expr × Expr) → OutputType → Option OutputType
   | [], t => some t
   | (c, v) :: vs, t => do
     guard (← c.outputType m s).isPredicate
     armType m s vs (← t.merge (← v.outputType m s))
 
-private def itemColumns (m : Mapping) (outer : TypeStack) (level : TypeLevel) : Item → Option OutputSchema
+private def itemColumns (m : OutputContext) (outer : TypeStack) (level : TypeLevel) : Item → Option OutputSchema
   | .table n => do
     guard (validOutputName n)
-    match lookupUnique m.tables (·.name == n) with
+    match lookupUnique m.mapping.tables (·.name == n) with
     | some table => return table.columns.map fun c => (c.name, OutputType.ofTy c.type)
     | none =>
-      let dt ← lookupUnique m.dependentTables (·.name == n)
-      dependentTableSchema m dt
+      let dt ← lookupUnique m.mapping.dependentTables (·.name == n)
+      dependentTableSchema m.mapping dt
   | .derived q => do
     return (← q.outputSchema m outer).map fun (n, t) => (n, t.resolved)
   | .unnest e => do
@@ -373,8 +410,8 @@ private def itemColumns (m : Mapping) (outer : TypeStack) (level : TypeLevel) : 
     return (← q.outputSchema m (outer ++ [level])).map fun (n, t) => (n, t.resolved)
   | .recTrail et near far eid tt tk tc _ sk sc prior kf => do
     guard (validOutputName et && validOutputName tt)
-    let etab ← lookupUnique m.tables (·.name == et)
-    let ttab ← lookupUnique m.tables (·.name == tt)
+    let etab ← lookupUnique m.mapping.tables (·.name == et)
+    let ttab ← lookupUnique m.mapping.tables (·.name == tt)
     guard (near.all fun c => etab.columns.any (·.name == c))
     guard (far.all fun c => etab.columns.any (·.name == c))
     guard (eid.all fun c => etab.columns.any (·.name == c))
@@ -391,8 +428,8 @@ private def itemColumns (m : Mapping) (outer : TypeStack) (level : TypeLevel) : 
       return ("t." ++ c, OutputType.ofTy col.type)
   | .magicRecTrail seed et near far eid tt tk tc _ kf => do
     guard (validOutputName et && validOutputName tt)
-    let etab ← lookupUnique m.tables (·.name == et)
-    let ttab ← lookupUnique m.tables (·.name == tt)
+    let etab ← lookupUnique m.mapping.tables (·.name == et)
+    let ttab ← lookupUnique m.mapping.tables (·.name == tt)
     guard (near.all fun c => etab.columns.any (·.name == c))
     guard (far.all fun c => etab.columns.any (·.name == c))
     guard (eid.all fun c => etab.columns.any (·.name == c))
@@ -407,11 +444,11 @@ private def itemColumns (m : Mapping) (outer : TypeStack) (level : TypeLevel) : 
       return ("t." ++ c, OutputType.ofTy col.type)
     return (seedCols.map fun (n, t) => (n, t.resolved)) ++ tcols
 
-private def extendItems (m : Mapping) (outer : TypeStack) (level : TypeLevel) : List Item → Option TypeLevel
+private def extendItems (m : OutputContext) (outer : TypeStack) (level : TypeLevel) : List Item → Option TypeLevel
   | [] => some level
   | i :: rest => do extendItems m outer (level ++ [← itemColumns m outer level i]) rest
 
-def fromColumns (m : Mapping) (outer : TypeStack) (level : TypeLevel) : List From → Option TypeLevel
+def fromColumns (m : OutputContext) (outer : TypeStack) (level : TypeLevel) : List From → Option TypeLevel
   | [] => some level
   | .item i :: rest => do fromColumns m outer (level ++ [← itemColumns m outer level i]) rest
   | .leftJoin items on :: rest => do
@@ -419,36 +456,36 @@ def fromColumns (m : Mapping) (outer : TypeStack) (level : TypeLevel) : List Fro
     guard (← on.outputType m (outer ++ [joined])).isPredicate
     fromColumns m outer joined rest
 
-def checkExprs (m : Mapping) (s : TypeStack) (predicate : Bool) : List Expr → Option Unit
+def checkExprs (m : OutputContext) (s : TypeStack) (predicate : Bool) : List Expr → Option Unit
   | [] => some ()
   | e :: es => do
     let t ← e.outputType m s
     guard (!predicate || t.isPredicate)
     checkExprs m s predicate es
 
-private def checkNamedExprs (m : Mapping) (s : TypeStack) : List (String × Expr) → Option Unit
+private def checkNamedExprs (m : OutputContext) (s : TypeStack) : List (String × Expr) → Option Unit
   | [] => some ()
   | (_, e) :: rest => do
     let _ ← e.outputType m s
     checkNamedExprs m s rest
 
-private def checkKeyFilters (m : Mapping) (s : TypeStack) : List (Nat × Expr) → Option Unit
+private def checkKeyFilters (m : OutputContext) (s : TypeStack) : List (Nat × Expr) → Option Unit
   | [] => some ()
   | (_, e) :: rest => do
     let _ ← e.outputType m s
     checkKeyFilters m s rest
 
-private def checkExprLists (m : Mapping) (s : TypeStack) : List (List Expr) → Option Unit
+private def checkExprLists (m : OutputContext) (s : TypeStack) : List (List Expr) → Option Unit
   | [] => some ()
   | xs :: rest => do
     checkExprs m s false xs
     checkExprLists m s rest
 
-def projectionTypes (m : Mapping) (s : TypeStack) : List (Expr × String) → Option OutputSchema
+def projectionTypes (m : OutputContext) (s : TypeStack) : List (Expr × String) → Option OutputSchema
   | [] => some []
   | (e, n) :: rest => do return (n, ← e.outputType m s) :: (← projectionTypes m s rest)
 
-def Select.outputSchema (m : Mapping) (outer : TypeStack) : Select → Option OutputSchema
+def Select.outputSchema (m : OutputContext) (outer : TypeStack) : Select → Option OutputSchema
   | .mk _ items froms cond grp ord .. => do
     let names := items.map Prod.snd
     guard (names.all validOutputName && decide names.Nodup)
@@ -509,17 +546,17 @@ def checkTableFnFroms (m : Mapping) (lvl : Nat) (conds : List Expr) : Nat → Li
     checkTableFnFroms m lvl conds p rest
 
 /-- Element type used by the typed membership encoder. -/
-def membershipType (m : Mapping) (s : TypeStack) (x xs : Expr) : Option String := do
+def membershipType (m : OutputContext) (s : TypeStack) (x xs : Expr) : Option String := do
   membershipTypeOf (← x.outputType m s) (← xs.outputType m s) xs
 
 /-- Check each SELECT and set operation in the outer result tree. -/
-def checkOutput (m : Mapping) : Select → Except String Unit
+def checkOutput (m : OutputContext) : Select → Except String Unit
   | q@(.mk _ items froms cond _ ord _ _) => do
     let names := items.map Prod.snd
     ensure (names.all validOutputName) "invalid PostgreSQL output column name"
     ensure names.Nodup "duplicate output column name"
     ensure (ord.all fun k => k.1 < names.length) "ORDER BY ordinal outside output columns"
-    checkTableFnFroms m 0 cond 0 froms
+    checkTableFnFroms m.mapping 0 cond 0 froms
     ensure (q.outputSchema m []).isSome "unsupported SQL expression type, unresolved column, or unsafe division"
   | .unionAll names a b => do
     checkOutput m a

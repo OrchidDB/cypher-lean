@@ -7,7 +7,7 @@ Expected values are parsed with the TCK value grammar of
 orchiddb/conformance/upstream/cypher.py (copied: that module imports the Neo4j
 driver at load time).
 
-usage: tck_spec.py [--filter TEXT] [--limit N] [--show-failures N] [--out FILE] [--catalog FILE]
+usage: tck_spec.py [--filter TEXT] [--limit N] [--show-failures N] [--seed N] [--out FILE] [--catalog FILE]
 Needs `lark` and `json5`.
 """
 import argparse, json, math, re, struct, subprocess, sys
@@ -203,8 +203,6 @@ def scenario(case):
         elif t.startswith('the side effects should be'): return None, 'updates'
     if UPDATING.search(msg['query']): return None, 'updates'
     if expect is None: return None, 'no expectation'
-    if expect['kind'] != 'error' and re.search(r'\brand\s*\(\s*\)', msg['query'], re.I):
-        return None, 'nondeterministic (rand())'
     return (msg, expect), None
 
 
@@ -238,9 +236,11 @@ def main():
     p.add_argument('--filter', default='')
     p.add_argument('--limit', type=int)
     p.add_argument('--show-failures', type=int, default=0)
+    p.add_argument('--seed', type=int, default=0, help='Initial random seed for each scenario')
     p.add_argument('--out', type=Path)
     p.add_argument('--catalog', type=Path, default=CATALOG)
     a = p.parse_args()
+    if a.seed < 0: p.error('--seed must be nonnegative')
     cases = [c for c in json.loads(a.catalog.read_text())['cases'] if c['suite'] == 'opencypher' and a.filter in c['id']]
     if a.limit: cases = cases[:a.limit]
     start = lambda: subprocess.Popen([str(BINARY), '--spec-server'], stdin=subprocess.PIPE,
@@ -250,8 +250,12 @@ def main():
     for c in cases:
         built, skip = scenario(c)
         if skip:
-            counts['skip: ' + skip] += 1; continue
+            status = 'skip: ' + skip
+            counts[status] += 1
+            results.append({'id': c['id'], 'status': status, 'query': None, 'detail': None})
+            continue
         msg, expect = built
+        msg['seed'] = a.seed
         try:
             server.stdin.write(sexp.dumps(msg) + '\n'); server.stdin.flush()
             reply = sexp.loads(server.stdout.readline())
@@ -265,9 +269,10 @@ def main():
     for k, v in sorted(counts.items()): print(f'{v:6d}  {k}')
     shown = 0
     for r in results:
-        if r['status'] != 'pass' and shown < a.show_failures:
+        if r['status'] != 'pass' and not r['status'].startswith('skip: ') and shown < a.show_failures:
             print('---', r['id'], r['status']); print(r['query']); print(json.dumps(r['detail'])[:600]); shown += 1
     if a.out: a.out.write_text(json.dumps(results, indent=1))
+    return int(any(status not in ('pass', 'skip: updates') for status in counts))
 
 
 if __name__ == '__main__':

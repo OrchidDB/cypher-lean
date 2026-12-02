@@ -69,7 +69,7 @@ def createRow (params : List (String × Value)) (procs : Procs) (G : Graph) (r :
       let (G, r, s, st) ← createElem params procs acc.1 acc.2 pe
       pure (G, match pv with | some p => r.bindV p (.path s st) | none => r)) (G, r)
 
-/-- Run a query that may contain `CREATE`; returns the new graph and the rows. -/
+/-- Evaluate fixture setup clauses and return the resulting graph and rows. -/
 def exec (params : List (String × Value)) (procs : Procs) (G : Graph) (q : Query) :
     Result (Graph × List Row) :=
   match q with
@@ -145,6 +145,10 @@ def tableProc (j : WireValue) : Except String TableProc := do
 
 end Wire
 
+def setupGraph (params : List (String × Value)) (procs : Procs) (setup : List Query) :
+    Result Graph :=
+  setup.foldlM (fun graph q => do pure (← exec params procs graph q).1) ⟨[], []⟩
+
 /-- One TCK scenario: setup queries, then the query, all as AST JSON. -/
 def specRun (j : WireValue) : Except String WireValue := do
   let ps ← (match Wire.opt j "procedures" with
@@ -152,23 +156,24 @@ def specRun (j : WireValue) : Except String WireValue := do
     | none => pure [])
   let params ← Wire.params ((Wire.opt j "params").getD .null)
   let procs := tableProcs params ps
+  let seed ← ((Wire.opt j "seed").getD (toWire (0 : Nat))).getNat?
   let setup ← (match Wire.opt j "setup" with
     | some a => do (← a.getArr?).toList.mapM Wire.query
     | none => pure [])
-  let G ← setup.foldlM (fun G q => do pure (← exec params procs G q).1) (⟨[], []⟩ : Graph)
+  let G ← setupGraph params procs setup
   let q ← Wire.query (← Wire.field j "query")
   let sigs : ProcSigs := fun n => (ps.find? (·.name.toLower == n)).map fun p => (p.inputs, p.inputTypes, p.outputs)
   match checkWithParams sigs (params.map (·.1)) q with
   | .error code => pure (WireValue.mkObj [("compile_error", code)])
   | .ok cols =>
-  match exec params procs G q with
+  match runWithRandom ⟨G, params, procs⟩ (mkStdGen seed) q with
   | .error msg => pure (WireValue.mkObj [("runtime_error", msg)])
-  | .ok (G', rows) =>
+  | .ok rows =>
     -- A query without RETURN (a standalone void CALL) has no result rows.
     let rows := if cols.isEmpty then [] else rows
     pure (WireValue.mkObj [
       ("columns", toWire cols),
       ("rows", .arr (rows.map fun r =>
-        WireValue.arr (cols.map fun c => Wire.render G' ((r.lookup c).getD .null)).toArray).toArray)])
+        WireValue.arr (cols.map fun c => Wire.render G ((r.lookup c).getD .null)).toArray).toArray)])
 
 end CypherLean.Cypher

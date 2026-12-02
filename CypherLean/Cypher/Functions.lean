@@ -3,8 +3,8 @@ import CypherLean.Cypher.Graph
 /-!
 # openCypher 9 scalar functions
 
-Every non-aggregating function of openCypher 9 except `rand()`, which is
-nondeterministic and therefore an error here. Names are case-insensitive.
+The scalar functions of openCypher 9. The evaluator supplies `rand()` separately.
+Names are case-insensitive.
 Unless stated otherwise a `null` argument gives `null`.
 -/
 
@@ -822,7 +822,6 @@ def callFn (G : Graph) (name : String) (args : List Value) : Result Value :=
     let y ← numArg "atan2" a; let x ← numArg "atan2" b; pure (.float (Float.atan2 y x))
   | "e", [] => .ok (.float (Float.exp 1.0))
   | "pi", [] => .ok (.float pi)
-  | "rand", [] => .error "rand() is nondeterministic and not modeled"
   -- strings
   | "tolower", [.null] => .ok .null
   | "tolower", [.string s] => .ok (.string s.toLower)

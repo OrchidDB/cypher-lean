@@ -134,6 +134,21 @@ private def matchHistory (parts : List Cypher.PatternPart) : ElabM (Option Strin
   if types.all (!·.isEmpty) && names.eraseDups.length == names.length then return none
   return some (← fresh)
 
+private def materializeHops (path : Option String) : List Bool → Node → Node
+  | [], node => node
+  | flags@(_ :: _), .graphFilter condition input =>
+    .graphFilter condition (materializeHops path flags input)
+  | ranged :: rest, .graphExpand spec input =>
+    let materialization := if ranged then PathMaterialization.visitedEdgesAndVertices
+      else if path.isSome then .nodesAndRelationships else .none
+    let update := if path.isSome then PathUpdate.appendEdgeAndTargetVertex else .none
+    .graphExpand { spec with
+        path := path
+        pathMaterialization := materialization
+        pathUpdate := update }
+      (materializeHops path rest input)
+  | _, node => node
+
 private def runtimeMatch (scope : List String) (input : Node) (parts : List Cypher.PatternPart) :
     ElabM (Node × List String) := do
   let history ← matchHistory parts
@@ -144,7 +159,25 @@ private def runtimeMatch (scope : List String) (input : Node) (parts : List Cyph
           .graphFilter (.call "cypher_has_label" [.binding v, .lit (.string label)]) acc) node
         else node
       | _ => node
-    liftM (elabPatternPart history sc node part)) (input, scope)
+    let .mk path element := part
+    let .mk start chain := element
+    let (node, sc) ← liftM (elabPatternPart history sc node (.mk none element))
+    let ranged := chain.reverse.map fun (rel, _) =>
+      match rel with | .mk binding _ range _ _ => binding.isSome && range.isSome
+    match path, chain with
+    | some binding, [] =>
+      let .mk (some source) _ _ := start | throw "path start needs a node binding"
+      pure (.graphProject .preserveVisible
+        [⟨binding, .call "cypher_path_start" [.binding source]⟩] .propagateError node, sc ++ [binding])
+    | _, _ => pure (materializeHops path ranged node, sc ++ path.toList)) (input, scope)
+
+private def runtimeSortNulls : Node → Node
+  | .graphReturn fields mode input => .graphReturn fields mode (runtimeSortNulls input)
+  | .graphSlice offset limit tail input => .graphSlice offset limit tail (runtimeSortNulls input)
+  | .graphFilter pred input => .graphFilter pred (runtimeSortNulls input)
+  | .graphSort keys input =>
+    .graphSort (keys.map fun k => { k with nulls := if k.dir == .desc then .first else .last }) input
+  | node => node
 
 private def runtimeClause (scope : List String) (input : Node) (clause : Cypher.Clause) :
     ElabM (Node × List String × Bool) := do
@@ -161,7 +194,16 @@ private def runtimeClause (scope : List String) (input : Node) (clause : Cypher.
     pure (node, sc, false)
   | .with .. | .return .. =>
     let hidden := (← get).hidden
-    liftM (elabClause (scope.filter (!hidden.contains ·)) input clause)
+    let (node, fields, returned) ← liftM (elabClause (scope.filter (!hidden.contains ·)) input clause)
+    let node := match node with
+      | .graphFilter pred (.graphProject .replaceScope items .propagateError child) =>
+        if (exprBindings pred).any (fun name => scope.contains name && !fields.contains name) then
+          let carried := .graphProject .preserveVisible items .propagateError child
+          let visible := fields.map fun name => ProjectionItem.mk name (.binding name)
+          .graphProject .replaceScope visible .propagateError (.graphFilter pred carried)
+        else node
+      | _ => runtimeSortNulls node
+    pure (node, fields, returned)
   | _ => liftM (elabClause scope input clause)
 
 private def runtimeClauses (clauses : List Cypher.Clause) (seed : Node)
@@ -287,13 +329,42 @@ private partial def runtimeExpr (scope : List String) (input : Node) (j : WireVa
     let (source, input) ← wireExpr scope input coll
     let item ← str "v"
     let predicate ← field "pred"
-    if includes requiresRelational predicate then
-      throw "relational expressions inside a quantifier predicate require its item scope"
-    let (pred, _) ← wireExpr (item :: scope) .graphOneRow predicate
     let q ← str "q"
     let quantifier : QuantifierKind ← match q with
-      | "all" => pure .all | "any" => pure .any | "none" => pure .none | "single" => pure .single
+      | "all" => pure QuantifierKind.all | "any" => pure QuantifierKind.any
+      | "none" => pure QuantifierKind.none | "single" => pure QuantifierKind.single
       | _ => throw s!"unknown quantifier {q}"
+    if includes requiresRelational predicate then
+      if includes (fun e => kind e == "fn" && fnName e == "rand") predicate then
+        throw "rand() in a relational quantifier predicate requires per-item evaluation"
+      let sourceName ← fresh
+      let sourceCaptures := (exprBindings source).eraseDups
+      let left := withScalar input sourceCaptures sourceName
+        (projectOne sourceName source (.graphCorrelate sourceCaptures))
+      let captures := sourceName :: (scopeUsed scope predicate).filter (· != item)
+      let rows := Node.graphUnwind (.binding sourceName) item false (.graphCorrelate captures)
+      let (pred, rows) ← wireExpr (item :: captures) rows predicate
+      let hit ← fresh
+      let miss ← fresh
+      let unknown ← fresh
+      let output ← fresh
+      let tally := fun name cond =>
+        AggCall.mk .countRows name (some (.caseWhen [(cond, .lit (.int 1))] none)) false
+      let counts := Node.graphAggregate []
+        [tally hit pred, tally miss (.not pred), tally unknown (.isNull pred)]
+        [hit, miss, unknown] rows
+      let moreThan := fun name n => Expr.binary .gt (.binding name) (.lit (.int n))
+      let yes := GraphIR.Expr.lit (.bool true)
+      let no := GraphIR.Expr.lit (.bool false)
+      let unknownArm := (moreThan unknown 0, GraphIR.Expr.lit .null)
+      let result := match quantifier with
+        | .all => Expr.caseWhen [(moreThan miss 0, no), unknownArm] (some yes)
+        | .any => Expr.caseWhen [(moreThan hit 0, yes), unknownArm] (some no)
+        | .none => Expr.caseWhen [(moreThan hit 0, no), unknownArm] (some yes)
+        | .single => Expr.caseWhen [(moreThan hit 1, no), unknownArm] (some (moreThan hit 0))
+      let right := withScalar left captures output (projectOne output result counts)
+      return (.caseWhen [(.isNull (.binding sourceName), .lit .null)] (some (.binding output)), right)
+    let (pred, _) ← wireExpr (item :: scope) .graphOneRow predicate
     let output ← fresh
     pure (.binding output, .graphQuantifier quantifier item source pred output input)
   | "fn" =>
@@ -343,8 +414,7 @@ private partial def runtimeExpr (scope : List String) (input : Node) (j : WireVa
       | _ => .call op [a,b]
     pure (e, input)
   | "patternComp" =>
-    if (Wire.opt j "pathVar").isSome then throw "named paths in comprehensions are unsupported"
-    let part := WireValue.mkObj [("pathVar", .null), ("elem", ← field "pattern")]
+    let part := WireValue.mkObj [("pathVar", (Wire.opt j "pathVar").getD .null), ("elem", ← field "pattern")]
     let captures := scopeUsed scope j
     let (right, innerScope) ← patternPlan captures (.graphCorrelate captures) [part]
     let right ← wireFilter innerScope right (Wire.opt j "pred")
@@ -428,14 +498,15 @@ private partial def rewriteNode (outer : List String) : Node → ElabM (Node × 
     pure (.graphReturn fs r n, fs)
   | .graphExpand spec input => do
     let (n, scope) ← rewriteNode outer input
-    pure (.graphExpand spec n, (scope ++ [spec.target] ++ spec.relBinding.toList).eraseDups)
+    pure (.graphExpand spec n, (scope ++ [spec.target] ++ spec.relBinding.toList ++ spec.path.toList).eraseDups)
   | .graphFilter e input => do
     let (n, scope) ← rewriteNode outer input
     pure (← rewriteFilter scope n e, scope)
   | .graphProject mode items policy input => do
     let (n, scope) ← rewriteNode outer input
     let (items, n) ← rewriteItems scope n items
-    pure (.graphProject mode items policy n, items.map (·.alias))
+    let names := items.map (·.alias)
+    pure (.graphProject mode items policy n, if mode == .preserveVisible then (scope ++ names).eraseDups else names)
   | .graphApply k captures out missing left right => do
     let (l, scope) ← rewriteNode outer left
     let (r, _) ← rewriteNode captures right
@@ -473,10 +544,110 @@ private partial def rewriteNode (outer : List String) : Node → ElabM (Node × 
   | n => pure (n, outer)
 end
 
+private def wireBinding (name : String) : WireValue :=
+  WireValue.mkObj [("k", "var"), ("name", toWire name)]
+
+private def isAggregate (j : WireValue) : Bool :=
+  kind j == "countStar" || (kind j == "fn" && Cypher.isAggregateName (fnName j))
+
+private def ownsScope (j : WireValue) : Bool :=
+  ["exists", "patternComp", "patternPred"].contains (kind j)
+
+private partial def hasLocalAggregate (j : WireValue) : Bool :=
+  isAggregate j || (!ownsScope j && match j with
+    | .arr values => values.any hasLocalAggregate
+    | .obj fields => WireValue.foldFields fields (fun acc _ v => acc || hasLocalAggregate v) false
+    | _ => false)
+
+private abbrev ProjectionAliases := List (WireValue × String)
+
+private def projectionAlias (aliases : ProjectionAliases) (j : WireValue) : Option String := do
+  if kind j == "var" && aliases.any (fun (_, alias) => (Wire.str j "name").toOption == some alias)
+    then none
+    else (aliases.find? (fun (expr, _) => expr == j)).map Prod.snd
+
+private partial def rewriteProjectionRefs (aliases : ProjectionAliases) (j : WireValue) : WireValue :=
+  if let some name := projectionAlias aliases j then wireBinding name
+  else if ownsScope j || ["listComp", "quant"].contains (kind j) then j
+  else match j with
+    | .arr xs => .arr (xs.map (rewriteProjectionRefs aliases))
+    | .obj fields =>
+      WireValue.mkObj (WireValue.foldFields fields (fun entries key value =>
+        (key, rewriteProjectionRefs aliases value) :: entries) [])
+    | _ => j
+
+private partial def liftProjectionAggregates (aliases : ProjectionAliases) (j : WireValue) :
+    ElabM (WireValue × List WireValue) := do
+  if let some name := projectionAlias aliases j then return (wireBinding name, [])
+  if isAggregate j then
+    let name ← fresh
+    let item := WireValue.mkObj [("e", j), ("name", toWire name), ("explicit", toWire true)]
+    return (wireBinding name, [item])
+  if ownsScope j then return (j, [])
+  let aliases := if ["listComp", "quant"].contains (kind j) then [] else aliases
+  match j with
+  | .arr xs =>
+    let parts ← xs.mapM (liftProjectionAggregates aliases)
+    pure (.arr (parts.map Prod.fst), parts.toList.flatMap Prod.snd)
+  | .obj fields =>
+    let entries := WireValue.foldFields fields (fun acc key value => (key, value) :: acc) []
+    let parts ← entries.mapM fun (key, value) => do
+      let (expr, items) ← liftProjectionAggregates aliases value
+      pure ((key, expr), items)
+    pure (WireValue.mkObj (parts.map Prod.fst), parts.flatMap Prod.snd)
+  | _ => pure (j, [])
+
+private def normalizeProjection (clause : WireValue) : ElabM (List WireValue) := do
+  if !["with", "return"].contains (kind clause) then return [clause]
+  let proj ← liftM (Wire.field clause "proj")
+  let items ← (← liftM (Wire.arr proj "items")).toList.mapM fun item => do
+    let expr ← liftM (Wire.field item "e")
+    let alias ← liftM (Wire.str item "name")
+    pure (item, expr, alias)
+  let aliases := items.map (·.2)
+  let order ← (← liftM (Wire.arr proj "order")).mapM fun key => do
+    let (expr, dir) ← liftM (Wire.pair key)
+    pure (.arr #[rewriteProjectionRefs aliases expr, dir])
+  let proj := proj.setObjVal! "order" (.arr order)
+  let clause := clause.setObjVal! "proj" proj
+  let restricted := (Wire.field proj "distinct" >>= WireValue.getBool?).toOption == some true ||
+    items.any (hasLocalAggregate ∘ (·.2.1))
+  let clause := if restricted then
+      match Wire.opt clause "pred" with
+      | some pred => clause.setObjVal! "pred" (rewriteProjectionRefs aliases pred)
+      | none => clause
+    else clause
+  let nested := fun expr => !isAggregate expr && hasLocalAggregate expr
+  if !items.any (nested ∘ (·.2.1)) ||
+      (Wire.field proj "star" >>= WireValue.getBool?).toOption != some false then
+    return [clause]
+  let reusable := aliases.filter fun (expr, _) => !nested expr
+  let columns ← items.mapM fun (item, expr, alias) => do
+    if nested expr then
+      let (expr, extracted) ← liftProjectionAggregates reusable expr
+      pure (item.setObjVal! "e" expr, extracted)
+    else pure (item.setObjVal! "e" (wireBinding alias), [item])
+  let inner := WireValue.mkObj [("k", "with"), ("pred", .null), ("proj", WireValue.mkObj [
+    ("distinct", toWire false), ("star", toWire false), ("items", toWire (columns.flatMap Prod.snd)),
+    ("order", .arr #[]), ("skip", .null), ("limit", .null)])]
+  let outer := clause.setObjVal! "proj" (proj.setObjVal! "items" (toWire (columns.map Prod.fst)))
+  pure [inner, outer]
+
+private def normalizeProjections (ast : WireValue) : ElabM WireValue := do
+  let normalize := fun (clauses : Array WireValue) => do
+    let normalized ← clauses.toList.mapM normalizeProjection
+    pure (toWire normalized.flatten)
+  let first ← normalize (← liftM (Wire.arr ast "first"))
+  let rest ← (← liftM (Wire.arr ast "rest")).mapM fun branch => do
+    let (mode, clauses) ← liftM (Wire.pair branch)
+    let .arr clauses := clauses | throw "UNION branch needs a clause list"
+    pure (.arr #[mode, ← normalize clauses])
+  pure ((ast.setObjVal! "first" first).setObjVal! "rest" (.arr rest))
+
 /-- Elaborate Cypher AST JSON using the checked core and the runtime clause extensions. -/
 def elaborateFrontend (ast : WireValue) : Except String Plan := do
   let action : ElabM Plan := do
-    let prepared ← prepare ast
+    let prepared ← prepare (← normalizeProjections ast)
     let .mk first rest ← liftM (Wire.query prepared)
     let mut root ← runtimeClauses first .graphOneRow [] true
     for (all, clauses) in rest do

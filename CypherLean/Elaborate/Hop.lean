@@ -253,7 +253,7 @@ private theorem matchNode_target_filter (G : PGraph CypherScalar) (hu : G.Unique
   · unfold matchNode
     simp only [evalOpt, Option.getD_none, Option.bind, hfresh, hG, embedGraph, bind, Except.bind, pure, Except.pure]
     simp only [pure, Except.pure] at hns0
-    rw [hns0]
+    erw [hns0]
   · rw [List.filter_map]
     simp only [Function.comp_def]
     exact hrel0.map (f := fun (n : NodeRec) => (r1.bindV b (.node n.id), n.id))
@@ -597,7 +597,7 @@ theorem evalClause_match_hop (G : PGraph CypherScalar) (hu : G.UniqueNodeKeys)
     simp only [evalOpt, Option.getD_none, Option.bind, List.lookup_nil, hG, embedGraph, Row.bindV,
       List.filter_nil, List.nil_append, bind, Except.bind, pure, Except.pure]
     simp only [pure, Except.pure] at hscanNodes
-    rw [hscanNodes]
+    erw [hscanNodes]
   -- Now run `matchHop_row` on each matched `a` node.
   have hflat : ∀ {xs : List NodeRec} {ys : List (GNode CypherScalar)},
       Forall2 (fun nr gn => G.nodes[nr.id]? = some gn) xs ys →

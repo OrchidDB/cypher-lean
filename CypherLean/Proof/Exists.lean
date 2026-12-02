@@ -146,7 +146,7 @@ theorem sim_applyScalar {m : Mapping} {db : Tables α} (hv : ValidDb m db) {lvl 
     (hb : (corrCtx L.ctx corr).all (fun p => p.2.levelsBelow (lvl + 1)) = true)
     (hR : Sim m db (lvl + 1) 0 (corrCtx L.ctx corr) inner R) (hvx : lowerExpr R.ctx value = .ok v) :
     Sim m db lvl base octx (.graphApply .scalar corr [alias] .null left (.graphCollect value false [] alias inner))
-      ⟨L.froms, L.conds, (alias, .val (.sub (.mk false [(.agg .collect v, alias)] R.froms R.conds (some []) [] 0 none)))
+      ⟨L.froms, L.conds, (alias, .val (.sub (.mk false [(.agg .collectList v, alias)] R.froms R.conds (some []) [] 0 none)))
         :: L.ctx⟩ := by
   intro S lv0 r hS h0 hag hcl
   obtain ⟨ls, hls, hrelL, hclL⟩ := hL S lv0 r hS h0 hag hcl
@@ -154,9 +154,9 @@ theorem sim_applyScalar {m : Mapping} {db : Tables α} (hv : ValidDb m db) {lvl 
   have step : ∀ g lv, (Agrees m db L.ctx g (S ++ [lv]) ∧ Closed L.ctx g) →
       ∃ zs, ((eval (graphOf m db) (.graphCollect value false [] alias inner) (restrict g corr)).bind
           fun rs => applyRows .scalar g [alias] rs) = some zs ∧
-        Forall2 (fun g lv => Agrees m db ((alias, .val (.sub (.mk false [(.agg .collect v, alias)] R.froms R.conds
+        Forall2 (fun g lv => Agrees m db ((alias, .val (.sub (.mk false [(.agg .collectList v, alias)] R.froms R.conds
           (some []) [] 0 none))) :: L.ctx) g (S ++ [lv]) ∧ Closed ((alias, .val (.sub (.mk false
-          [(.agg .collect v, alias)] R.froms R.conds (some []) [] 0 none))) :: L.ctx) g) zs [lv] := by
+          [(.agg .collectList v, alias)] R.froms R.conds (some []) [] 0 none))) :: L.ctx) g) zs [lv] := by
     rintro g lv ⟨hg, hgc⟩
     have hag' : Agrees m db (corrCtx L.ctx corr) (restrict g corr) ((S ++ [lv]) ++ [[]]) :=
       (hg.corr corr).push (by simpa [hS] using hb) _
