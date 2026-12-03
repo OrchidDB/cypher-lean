@@ -426,6 +426,28 @@ The mapped PostgreSQL compiler can traverse relationships across physical tables
 
 The probe requests exact temporal transport. Lean folds closed temporal expressions and carries their nanoseconds, offsets, and zone names into PostgreSQL. The probe uses the same JSONB representation for stored temporal properties. PostgreSQL compares and sorts exact instants and offsets, and evaluates duration arithmetic over the stored values. The result projection removes internal ordering keys. Clock calls stay in PostgreSQL. [Temporal result transport](CypherLean/TemporalResults.lean)
 
+## Gremlin and SPARQL reference evaluators
+
+`CypherLean/Gremlin/` and `CypherLean/Sparql/` are executable, read-only reference semantics for Gremlin (TinkerPop 3.7) and SPARQL 1.1 Query. Each has its own S-expression spec server (`gremlin-spec`, `sparql-spec`) and a conformance runner. They are not yet connected to Graph IR, SQL lowering, or the proofs.
+
+`tools/fetch_conformance.py` checks out the pinned suites into `target/upstream/`. The revisions match the OrchidDB conformance catalog.
+
+```bash
+python3 tools/fetch_conformance.py
+python3 -m venv .venv && .venv/bin/pip install -r tools/requirements-conformance.txt  # rdflib, for SPARQL only
+make conformance-sparql    # W3C rdf-tests, writes target/sparql-w3c.json
+make conformance-gremlin   # TinkerPop feature files, writes target/gremlin-tinkerpop.json
+```
+
+| Suite | Pass | Fail | Skip |
+|---|---:|---:|---:|
+| W3C SPARQL 1.0 + 1.1 (`rdf-tests` 369a90d) | 820 | 0 | 287 |
+| TinkerPop Gherkin features (3.7.4) | 1,272 | 16 | 223 |
+
+**SPARQL.** Lean parses and evaluates every query. The runner uses rdflib only to read manifests, data and expected results, and to check CONSTRUCT graphs for isomorphism. Results are compared as multisets with a single blank-node bijection, and in order where `ORDER BY` applies. Numeric literals of the same datatype compare by value because the expected files spell computed numbers inconsistently. `--strict-lexical` compares spellings exactly and reports 17 such differences. The skipped tests are update (157), entailment (70), protocol (47), `SERVICE` (10) and service description (3).
+
+**Gremlin.** The runner uses only the standard library. It parses the feature files, loads the modern, crew, grateful and sink graphs from GraphSON, and decodes TinkerPop result notation. Java numeric types are kept distinct, so `d[1].i` does not equal `d[1].l`. Skipped scenarios are traversals that mutate the graph (180), Groovy lambdas (28) and tests TinkerPop marks unsupported (15). `addV`, `addE` and `property` run only in fixture initializers, as fixture `CREATE` does for Cypher. The remaining failures are `pageRank()` (9) and `peerPressure()` (3), which are not implemented, seeded `sample()` (3), which needs Java's exact weighted draw order, and one shortest-path traversal in `integrated/Paths.feature`.
+
 ## Live PostgreSQL Execution & Visual SQL Inspection (`--emit sql`)
 
 ### 1. Differential Verification Against Local PostgreSQL
