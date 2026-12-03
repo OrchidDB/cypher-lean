@@ -21,3 +21,7 @@ root = "Tests"
 [[lean_exe]]
 name = "sparql-spec"
 root = "SparqlSpec"
+
+[[lean_exe]]
+name = "gremlin-spec"
+root = "GremlinSpec"
