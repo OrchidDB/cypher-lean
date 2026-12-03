@@ -1168,67 +1168,109 @@ partial def whereStep (c : CStep) (t : Traverser) : M Bool := do
   | #[k, a] => viaPred (← look 0 (← argStr k)) a 1
   | _ => throw "unsupported where() form"
 
-/-- `match()`: extend label bindings pattern by pattern. -/
-partial def matchStep (c : CStep) (t : Traverser) : M (Array Traverser) := do
-  let pats := c.args.filterMap travOf?
-  -- each binding: the traverser carrying labelled path entries
-  let startLabel (p : Array Step) : Option String :=
-    match p[0]? with
-    | some (Step.mk "as" #[.lit (.str x)]) => some x
-    | some (Step.mk n #[.trav inner]) => if n == "not" || n == "where" then
-        match inner[0]? with
-        | some (Step.mk "as" #[.lit (.str x)]) => some x
-        | _ => none
-      else none
+/-- Start label of a plain `as(x)...` match pattern. -/
+partial def patStart (p : Array Step) : Option String :=
+  match p[0]? with
+  | some (Step.mk "as" #[.lit (.str x)]) => some x
+  | _ => none
+
+/-- End label of a plain match pattern (`...as(y)` with at least one step before). -/
+partial def patEnd (p : Array Step) : Option String :=
+  if p.size < 2 then none else match p.back? with
+    | some (Step.mk "as" #[.lit (.str y)]) => some y
     | _ => none
-  let bound (b : Traverser) (x : String) : Bool := (popGet "last" b x).isSome
-  -- the first pattern's start label binds to the incoming object
-  let mut cur : Array Traverser := #[t]
-  if let some p0 := pats[0]? then
-    if let some x := startLabel p0 then
-      if !bound t x then cur := #[t.addLabels #[x]]
+
+/-- Labels a match pattern needs bound before it can run. -/
+partial def patNeeds (p : Array Step) : Array String :=
+  let p := infixConnectives p
+  match p with
+  | #[Step.mk n args] =>
+    if ["and", "or", "not", "where"].contains n then
+      args.foldl (fun acc a => match a with
+        | .trav inner => acc ++ patNeeds inner
+        | .lit (.str l) => acc.push l
+        | .call _ pargs => acc ++ pargs.filterMap fun | .lit (.str l) => some l | _ => none
+        | _ => acc) #[]
+    else (patStart p).toArray
+  | p => (patStart p).toArray
+
+/-- All labels mentioned in match patterns, in order. -/
+partial def patLabels (p : Array Step) : Array String :=
+  p.foldl (fun acc s =>
+    let own := if s.name == "as" then labelArgs s.args else #[]
+    let inner := s.args.foldl (fun acc a => match a with
+      | .trav i => acc ++ patLabels i
+      | _ => acc) #[]
+    let all := own ++ inner
+    all.foldl (fun acc l => if acc.contains l then acc else acc.push l) acc) #[]
+
+/-- Evaluate one pattern against a binding (a traverser whose path carries the labels). -/
+partial def evalPattern (p : Array Step) (b : Traverser) : M (Array Traverser) := do
+  let p := infixConnectives p
+  match p with
+  | #[Step.mk "and" args] =>
+    if let some cs := args.mapM travOf? then return ← matchAll cs b
+  | #[Step.mk "or" args] =>
+    if let some cs := args.mapM travOf? then
+      for ch in cs do
+        if !(← evalPattern ch b).isEmpty then return #[b]
+      return #[]
+  | #[Step.mk "not" #[.trav inner]] =>
+    return if (← evalPattern inner b).isEmpty then #[b] else #[]
+  | #[Step.mk "where" _] =>
+    return if ← whereStep { name := "where", args := p[0]!.args } b then #[b] else #[]
+  | _ => pure ()
+  let start := patStart p
+  let body := if start.isSome then p.extract 1 p.size else p
+  let sv ← match start with
+    | some x => pure (popGet "last" b x)
+    | none => pure (some b.obj)
+  let some sv := sv | return #[]
+  let b' : Traverser := { b with obj := sv }
+  match patEnd p with
+  | some y =>
+    match popGet "last" b y with
+    | some yv =>
+      let res ← run body.pop b'
+      return if res.any (Value.eqC ·.obj yv) then #[b] else #[]
+    | none =>
+      -- reducing steps start fresh paths: keep the bindings made so far
+      let res ← run body b'
+      return res.map fun r =>
+        let keepsPrefix := r.path.size ≥ b.path.size &&
+          (b.path.zip r.path).all fun (x, y) => Value.javaEq x.1 y.1 && x.2 == y.2
+        { r with path := if keepsPrefix then r.path else b.path ++ r.path.filter (!·.2.isEmpty) }
+  | none =>
+    let res ← run body b'
+    return if res.isEmpty then #[] else #[b]
+
+/-- Evaluate patterns in dependency order (each when its labels are bound). -/
+partial def matchAll (pats : Array (Array Step)) (b : Traverser) : M (Array Traverser) := do
+  let mut cur : Array Traverser := #[b]
   let mut remaining := pats
-  let mut guard := 0
-  while !remaining.isEmpty && guard < 100 do
-    guard := guard + 1
-    -- pick the first pattern whose start label is bound (in all current bindings)
-    let idx := remaining.findIdx? fun p => match startLabel p with
-      | some x => cur.all (bound · x)
-      | none => true
-    let some i := idx | throw "match() patterns are not connected"
+  while !remaining.isEmpty do
+    let some probe := cur[0]? | return #[]
+    let ready := remaining.findIdx? fun p => (patNeeds p).all fun l => (popGet "last" probe l).isSome
+    let i := ready.getD 0
     let p := remaining[i]!
     remaining := remaining.eraseIdx! i
-    let mut next := #[]
-    for b in cur do
-      match p[0]? with
-      | some (Step.mk n #[.trav inner]) =>
-        if n == "not" || n == "where" then
-          let ok ← whereTrav inner b
-          if (n == "where" && ok) || (n == "not" && !ok) then next := next.push b
-          continue
-        else pure ()
-      | _ => pure ()
-      let some x := startLabel p | continue
-      let some sv := popGet "last" b x | continue
-      let body := p.extract 1 p.size
-      let (body, endLabel) := match body.back? with
-        | some (Step.mk "as" #[.lit (.str y)]) => (body.pop, some y)
-        | _ => (body, none)
-      let res ← run body { b with obj := sv }
-      match endLabel with
-      | none => if !res.isEmpty then next := next.push b
-      | some y =>
-        match popGet "last" b y with
-        | some yv => if res.any (Value.eqC ·.obj yv) then next := next.push b
-        | none =>
-          for r in res do
-            next := next.push ({ b with path := b.path.push (r.obj, #[y]) })
-    cur := next
-  -- output: the bindings as a map
-  return cur.map fun b =>
-    let labels := b.path.foldl (fun acc (_, ls) => ls.foldl (fun a l => if a.contains l then a else a.push l) acc) #[]
-    let m := labels.filterMap fun l => (popGet "last" b l).map (.str l, ·)
-    { b with obj := .map m }
+    cur ← concatMapM cur (evalPattern p)
+  return cur
+
+/-- `match()`: bind the start label to the incoming object, then solve the patterns. -/
+partial def matchStep (c : CStep) (t : Traverser) : M (Array Traverser) := do
+  let pats := c.args.filterMap travOf?
+  let starts := pats.filterMap patStart
+  let ends := pats.filterMap patEnd
+  let startLabel := (starts.find? (!ends.contains ·)) <|> starts[0]?
+  let t := match startLabel with
+    | some x => if (popGet "last" t x).isSome then t else t.addLabels #[x]
+    | none => t
+  let labels := pats.foldl (fun acc p => (patLabels p).foldl (fun a l => if a.contains l then a else a.push l) acc) #[]
+  let res ← matchAll pats t
+  return res.map fun r =>
+    let m := labels.filterMap fun l => (popGet "last" r l).map (.str l, ·)
+    { r with obj := .map m, path := r.path.push (.map m, #[]) }
 
 -- ### repeat
 
@@ -1490,6 +1532,220 @@ partial def formatStep (fmt : String) (c : CStep) (t : Traverser) : M (Option Va
       out := out.push cs[i]!
       i := i + 1
   return some (.str out)
+
+-- ### with() configuration of a step
+
+partial def withOpts (c : CStep) (t : Traverser) (evalTrav : Bool := true) : M (Array (String × Arg × Value)) := do
+  let mut out := #[]
+  for w in c.mods.filter (·.name == "with") do
+    let k ← match w.args[0]? with
+      | some a => do
+        match ← argVal a with
+        | .str s => pure s
+        | v => pure v.javaString
+      | none => pure ""
+    let raw := w.args[1]?.getD (.lit (.bool true))
+    let v ← match raw with
+      | .trav steps => if evalTrav then do pure ((← firstOf steps t).getD .null) else pure .null
+      | a => argVal a
+    out := out.push (k, raw, v)
+  return out
+
+-- ### Services (TinkerGraph's call() registry) and graph algorithms
+
+partial def callStep (c : CStep) (ts : Array Traverser) (start : Bool) : M (Array Traverser) := do
+  let services : Array String := #["tinker.search", "tinker.degree.centrality"]
+  let name ← match c.args[0]? with
+    | some a => argStr a
+    | none => pure "--list"
+  let params (t : Traverser) : M (Array (Value × Value)) := do
+    let mut m : Array (Value × Value) := #[]
+    for a in c.args.extract 1 c.args.size do
+      match a with
+      | .trav steps =>
+        if let some (.map kvs) ← firstOf steps t then m := kvs.foldl (fun m (k, v) => Value.mapPut m k v) m
+      | a =>
+        if let .map kvs ← argVal a then m := kvs.foldl (fun m (k, v) => Value.mapPut m k v) m
+    for (k, _, v) in ← withOpts c t do m := Value.mapPut m (.str k) v
+    return m
+  let inputs := if start then #[Traverser.fresh .null] else ts
+  concatMapM inputs fun t => do
+    let m ← params t
+    let get (k : String) := Value.mapGet? m (.str k)
+    match name with
+    | "--list" =>
+      let names := match get "service" with
+        | some (.str s) => services.filter (· == s)
+        | _ => services
+      return names.map fun n => Traverser.fresh (.str n)
+    | "tinker.search" =>
+      let some (.str q) := get "search" | return #[]
+      let ty := match get "type" with
+        | some (.str s) => s
+        | _ => ""
+      let contains (v : Value) : Bool := match v with
+        | .str x => (x.splitOn q).length > 1
+        | _ => false
+      let g ← graph
+      let mut out := #[]
+      if ty == "" || ty == "Vertex" then
+        for v in g.vertices do
+          for p in v.props do
+            if contains p.value then out := out.push (Traverser.fresh (vpropValue v.id p))
+      if ty == "" || ty == "Edge" then
+        for e in g.edges do
+          for (k, x) in e.props do
+            if contains x then out := out.push (Traverser.fresh (.prop k x (.edge e.id)))
+      if ty == "" || ty == "VertexProperty" then
+        for v in g.vertices do
+          for p in v.props do
+            for (k, x) in p.meta do
+              if contains x then out := out.push (Traverser.fresh (.prop k x (vpropValue v.id p)))
+      return out
+    | "tinker.degree.centrality" =>
+      let dir := match get "direction" with
+        | some (.token _ d) => d
+        | _ => "IN"
+      let n := (← adjacent t.obj dir #[] true).size
+      return #[t.ext (.num (.int .long n))]
+    | n => throw s!"The service {n} is not registered"
+
+/-- Neighbouring (edge, vertex) pairs for graph algorithms: a direction or an edge traversal. -/
+partial def algoEdges (edgeSpec : Option Arg) (v : Value) : M (Array (Value × Value)) := do
+  let g ← graph
+  let es ← match edgeSpec with
+    | some (Arg.trav steps) => do pure ((← run steps (Traverser.fresh v)).map (·.obj))
+    | some a => do
+      match ← argVal a with
+      | .token _ d => adjacent v d #[] true
+      | _ => adjacent v "BOTH" #[] true
+    | none => adjacent v "BOTH" #[] true
+  let vid ← idOf v
+  let mut out := #[]
+  for e in es do
+    let er ← edgeRec (← idOf e)
+    let ov := (g.vertices[er.outV]!).id
+    let iv := (g.vertices[er.inV]!).id
+    let other := if Value.javaEq ov vid then iv else ov
+    out := out.push (e, .vertex other)
+  return out
+
+partial def shortestPathStep (c : CStep) (ts : Array Traverser) : M (Array Traverser) := do
+  let opts ← withOpts c (Traverser.fresh .null) false
+  let opt (k : String) := opts.find? (·.1 == "~tinkerpop.shortestPath." ++ k)
+  let includeEdges := match opt "includeEdges" with
+    | some (_, _, .bool b) => b
+    | _ => false
+  let edgeSpec := (opt "edges").map (·.2.1)
+  let target := (opt "target").map (·.2.1)
+  let distance := (opt "distance").map (·.2.1)
+  let maxDist : Option Float := match opt "maxDistance" with
+    | some (_, _, .num n) => some n.toFloat
+    | _ => none
+  let g ← graph
+  let all ← allVertices
+  let mut targets : Array Value := #[]
+  for v in all do
+    match target with
+    | some (Arg.trav steps) => if !(← run steps (Traverser.fresh v)).isEmpty then targets := targets.push v
+    | _ => targets := targets.push v
+  let weight (e : Value) : M Float := do
+    match distance with
+    | none => return 1.0
+    | some (Arg.trav steps) =>
+      match ← firstOf steps (Traverser.fresh e) with
+      | some (.num n) => return n.toFloat
+      | _ => return 1.0
+    | some a =>
+      let k ← argStr a
+      match ← keyProj k e with
+      | some (.num n) => return n.toFloat
+      | _ => return 1.0
+  let mut out := #[]
+  for t in ts do
+    let src := t.obj
+    -- Dijkstra with all equal-cost predecessors
+    let mut dist : Std.HashMap String Float := ({} : Std.HashMap String Float).insert src.hashKey 0.0
+    let mut preds : Std.HashMap String (Array (Value × Value)) := {}
+    let mut vals : Std.HashMap String Value := ({} : Std.HashMap String Value).insert src.hashKey src
+    let mut done : Std.HashSet String := {}
+    let mut frontier : Array Value := #[src]
+    while !frontier.isEmpty do
+      -- pick the closest unfinished vertex (first in discovery order on ties)
+      let mut best := frontier[0]!
+      let mut bi := 0
+      for (v, i) in frontier.zipIdx do
+        if (dist.getD v.hashKey 0.0) < (dist.getD best.hashKey 0.0) then
+          best := v
+          bi := i
+      frontier := frontier.eraseIdx! bi
+      if done.contains best.hashKey then continue
+      done := done.insert best.hashKey
+      let d := dist.getD best.hashKey 0.0
+      for (e, nb) in ← algoEdges edgeSpec best do
+        let nd := d + (← weight e)
+        if let some m := maxDist then
+          if nd > m then continue
+        let k := nb.hashKey
+        match dist.get? k with
+        | some od =>
+          if nd < od then
+            dist := dist.insert k nd
+            preds := preds.insert k #[(e, best)]
+            frontier := frontier.push nb
+          else if nd == od && !done.contains k then
+            preds := preds.insert k ((preds.getD k #[]).push (e, best))
+        | none =>
+          dist := dist.insert k nd
+          preds := preds.insert k #[(e, best)]
+          vals := vals.insert k nb
+          frontier := frontier.push nb
+    -- enumerate the shortest paths to each target
+    let rec paths (v : Value) (fuel : Nat) : M (Array (Array Value)) := do
+      if fuel == 0 then return #[]
+      if Value.javaEq v src then return #[#[v]]
+      let mut res := #[]
+      for (e, p) in preds.getD v.hashKey #[] do
+        for pre in ← paths p (fuel - 1) do
+          res := res.push (if includeEdges then pre ++ #[e, v] else pre.push v)
+      return res
+    for tv in targets do
+      if dist.contains tv.hashKey then
+        for p in ← paths tv g.vertices.size do
+          out := out.push (t.ext (.path (p.map (·, #[]))))
+  return out
+
+partial def connectedComponentStep (c : CStep) (ts : Array Traverser) : M (Array Traverser) := do
+  let opts ← withOpts c (Traverser.fresh .null) false
+  let opt (k : String) := opts.find? (·.1 == "~tinkerpop.connectedComponent." ++ k)
+  let edgeSpec := (opt "edges").map (·.2.1)
+  let prop := match opt "propertyName" with
+    | some (_, _, .str s) => s
+    | _ => "gremlin.connectedComponentVertexProgram.component"
+  let g ← graph
+  -- label propagation: the component is the least vertex id (as a string)
+  let mut comp : Array String := g.vertices.map (·.id.javaString)
+  let mut changed := true
+  let mut rounds := 0
+  while changed && rounds < g.vertices.size + 1 do
+    changed := false
+    rounds := rounds + 1
+    for i in [0:g.vertices.size] do
+      for (_, nb) in ← algoEdges edgeSpec (.vertex (g.vertices[i]!).id) do
+        let j ← vertexIdxOf nb
+        if comp[j]! < comp[i]! then
+          comp := comp.set! i comp[j]!
+          changed := true
+        else if comp[i]! < comp[j]! then
+          comp := comp.set! j comp[i]!
+          changed := true
+  -- the computed property is visible to the rest of the traversal
+  let mut g' := g
+  for i in [0:g.vertices.size] do
+    let (id, g2) := g'.freshId
+    g' := g2.setVProp i { id, key := prop, value := .str comp[i]! }
+  modify fun s => { s with graph := g' }
+  return ts
 
 -- ### Writes (setup mode only)
 
@@ -2167,6 +2423,9 @@ partial def applyStep (c : CStep) (ts : Array Traverser) (start : Bool) : M (Arr
   | "property" =>
     for t in ts do propertyStep c t
     return ts
+  | "call" => callStep c ts start
+  | "shortestPath" => shortestPathStep c ts
+  | "connectedComponent" => connectedComponentStep c ts
   | n => throw s!"unsupported step {n}()"
 
 end
