@@ -513,17 +513,6 @@ private theorem width_append_m (fs1 fs2 : List From) : width (fs1 ++ fs2) = widt
   | nil => simp [width]
   | cons f r ih => simp only [List.cons_append, width, List.map_cons, List.sum_cons] at ih ⊢; omega
 
-private theorem forall2_map_same_m {β γ : Type} {R : γ → γ → Prop} {f g : β → γ} :
-    ∀ {xs : List β}, (∀ x ∈ xs, R (f x) (g x)) → Forall2 R (xs.map f) (xs.map g)
-  | [], _ => .nil
-  | x :: _, h => .cons (h x (List.mem_cons_self ..)) (forall2_map_same_m (fun y hy => h y (List.mem_cons_of_mem x hy)))
-
-private theorem forall2_flatMap_same_m {β γ : Type} {R : γ → γ → Prop} {f g : β → List γ} :
-    ∀ {xs : List β}, (∀ x ∈ xs, Forall2 R (f x) (g x)) → Forall2 R (xs.flatMap f) (xs.flatMap g)
-  | [], _ => .nil
-  | x :: _, h =>
-    Forall2.append (h x (List.mem_cons_self ..)) (forall2_flatMap_same_m (fun y hy => h y (List.mem_cons_of_mem x hy)))
-
 private theorem magicSetsStep_sound (db : Tables α) (q : Select) :
     evalSelect db [] (magicSetsStep q) = evalSelect db [] q := by
   cases q with
@@ -776,11 +765,11 @@ private theorem magicSetsStep_sound (db : Tables α) (q : Select) :
                       rw [evalKeyFilters_const db lv kf hkf_const]
                       exact evalRecTrailKeyFiltered_minDepth_ge1_srcRow _ _ _ _ _ _ _ _ _ _ _ _ hmin
                     rw [hlat_eq, List.map_map]
-                    apply forall2_map_same_m
+                    apply Forall2.of_map
                     intro row _
                     exact ⟨lv, [], row, _, hlv_len, by simp, by simp [Function.comp_def],
                       tagMk_rowAgree tk.length (evalValues db [lv] [] sk) row⟩
-              exact forall2_flatMap_same_m hstep
+              exact Forall2.flatMap_same hstep
             -- Now lift `hmid_pre` across `post` and the enclosing `SELECT`!
             have hpf_ext : ∀ cur ∈ evalFroms db [] (pre ++ [.item iLat]) [[]], ∀ ext : Level α,
                 holdsAll db [cur ++ ext] preFilter = holdsAll db [cur] preFilter := by

@@ -64,23 +64,6 @@ theorem evalSelect_mk_congr (db : Tables α)
   exact (congrArg (List.map fun p => evalItems db (S ++ [p.1]) p.2 items) hg).trans
     (List.map_congr_left fun p _ => hitems p)
 
-private theorem forall2_length {R : β → γ → Prop} :
-    ∀ {xs : List β} {ys : List γ}, Forall2 R xs ys → xs.length = ys.length
-  | _, _, .nil => rfl
-  | _, _, .cons _ h => congrArg (· + 1) (forall2_length h)
-
-private theorem forall2_map_eq {R : β → γ → Prop} {f : β → δ} {g : γ → δ}
-    (hfg : ∀ x y, R x y → f x = g y) :
-    ∀ {xs : List β} {ys : List γ}, Forall2 R xs ys → xs.map f = ys.map g
-  | _, _, .nil => rfl
-  | _, _, .cons h hs => by simp only [List.map_cons, hfg _ _ h, forall2_map_eq hfg hs]
-
-private theorem forall2_refl {R : β → β → Prop} :
-    ∀ (xs : List β), (∀ x ∈ xs, R x x) → Forall2 R xs xs
-  | [], _ => .nil
-  | x :: xs, h => .cons (h x (List.mem_cons_self ..))
-      (forall2_refl xs (fun y hy => h y (List.mem_cons_of_mem _ hy)))
-
 end Helpers
 
 /-! ## 1. Generic column predicate (`allCols`) and column rewriter (`mapCols`) -/
@@ -435,7 +418,7 @@ theorem evalExpr_mapCols {db : Tables α} {stop : Option Nat} {p : Nat → Nat �
     exact hs.onCol d S1 S2 grp1 grp2 l pos c hR hgrp h
   | .lit _, _ => rfl
   | .countStar, _ => by
-    simp only [Expr.mapCols, evalExpr, forall2_length hgrp]
+    simp only [Expr.mapCols, evalExpr, Forall2.length hgrp]
   | .cmp _ a b, h | .arith _ a b, h | .and a b, h | .or a b, h | .strPred _ a b, h => by
     simp only [Expr.allCols, Bool.and_eq_true] at h
     simp only [Expr.mapCols, evalExpr,
@@ -454,7 +437,7 @@ theorem evalExpr_mapCols {db : Tables α} {stop : Option Nat} {p : Nat → Nat �
     simp only [Expr.allCols] at h
     simp only [Expr.mapCols, evalExpr]
     congr 1
-    exact (forall2_map_eq (R := fun l1 l2 => R d (S1.dropLast ++ [l1]) (S2.dropLast ++ [l2]))
+    exact (Forall2.map_eq (R := fun l1 l2 => R d (S1.dropLast ++ [l1]) (S2.dropLast ++ [l2]))
       (fun l1 l2 hl => (evalExpr_mapCols hs hl .nil a h).symm) hgrp).symm
   | .exists q, h => by
     simp only [Expr.allCols] at h
@@ -669,7 +652,7 @@ theorem evalSelect_mapCols {db : Tables α} {stop : Option Nat} {p : Nat → Nat
             rw [hkeys]
       · intro pr
         have hgrp : Forall2 (fun l1 l2 => R (nextDepth stop d) ((S1 ++ [pr.1]).dropLast ++ [l1]) ((S2 ++ [pr.1]).dropLast ++ [l2])) pr.2 pr.2 :=
-          forall2_refl pr.2 fun lv _ => by
+          Forall2.refl_of_mem pr.2 fun lv _ => by
             simp only [List.dropLast_concat]
             exact hs.push d S1 S2 lv hR hst
         exact evalItems_mapCols hs (hs.push d S1 S2 pr.1 hR hst) hgrp items h'.1.1.1
@@ -1485,7 +1468,7 @@ theorem evalExpr_flatMapCols {db : Tables α} {agg : AggMode} {p : Nat → Nat �
   | .countStar, hp, _ => by
     cases agg with
     | reject => simp [Expr.flatAll] at hp
-    | recurse | skip => simp only [Expr.flatMapCols, evalExpr, forall2_length hgrp]
+    | recurse | skip => simp only [Expr.flatMapCols, evalExpr, Forall2.length hgrp]
   | .cmp _ a b, hp, hQ | .arith _ a b, hp, hQ | .and a b, hp, hQ
   | .or a b, hp, hQ | .strPred _ a b, hp, hQ => by
     simp only [Expr.flatAll, Bool.and_eq_true] at hp
@@ -1518,7 +1501,7 @@ theorem evalExpr_flatMapCols {db : Tables α} {agg : AggMode} {p : Nat → Nat �
       simp only [Expr.flatAll] at hp
       simp only [Expr.flatMapCols, evalExpr]
       congr 1
-      exact (forall2_map_eq (R := fun l1 l2 => R (S1.dropLast ++ [l1]) (S2.dropLast ++ [l2]))
+      exact (Forall2.map_eq (R := fun l1 l2 => R (S1.dropLast ++ [l1]) (S2.dropLast ++ [l2]))
         (fun l1 l2 hl => (evalExpr_flatMapCols hcol hl .nil (by intro h; cases h) a hp hQ).symm) hgrp).symm
   | .exists _, hp, _ | .sub _, hp, _ => by simp [Expr.flatAll] at hp
 

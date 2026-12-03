@@ -87,11 +87,6 @@ theorem ResultContract.names {m : Mapping} {q : Query} (h : ResultContract m q) 
   | select _ hd hn _ => exact ⟨hd, hn⟩
   | unionAll _ _ hn _ _ _ _ ih _ => simpa only [Select.outputNames, hn] using ih
 
-private theorem evalItems_names {α} [Scalar α] [DecidableEq α] (db : Tables α) (s : Stack α)
-    (g : List (Level α)) : ∀ items, (evalItems db s g items).map Prod.fst = items.map Prod.snd
-  | [] => rfl
-  | (_, _) :: items => by simp [evalItems, evalItems_names db s g items]
-
 private theorem window_subset {xs : List β} {off lim} : window off lim xs ⊆ xs := by
   cases lim with
   | none => exact List.drop_subset ..
@@ -111,7 +106,7 @@ theorem ResultContract.rowNames {m : Mapping} {q : Query} (h : ResultContract m 
       cases d <;> simp only [Bool.false_eq_true, if_false, if_true, mem_uniqueBy_id] at hm
       all_goals
         obtain ⟨_, _, rfl⟩ := List.mem_map.mp hm
-        apply evalItems_names
+        apply evalItems_map_fst
   | unionAll _ _ hn hw _ _ _ ihL ihR =>
     intro o ho
     simp only [evalSelect, List.mem_append, List.mem_map] at ho
@@ -142,20 +137,11 @@ theorem sortBy_perm (lt : β → β → Bool) (xs : List β) : (sortBy lt xs).Pe
     intro acc
     exact (ih _).trans (((insert_perm lt x acc).append_left ys).trans List.perm_middle)
 
-private theorem unique_nodup [DecidableEq β] : ∀ xs : List β, (uniqueBy id xs).Nodup
-  | [] => .nil
-  | x :: xs => by
-    simp only [uniqueBy]
-    split
-    · exact unique_nodup xs
-    · rename_i h
-      simp_all [List.any_eq_true, mem_uniqueBy_id, unique_nodup xs]
-
 theorem evalSelect_distinct {α} [Scalar α] [DecidableEq α] (db : Tables α) (s : Stack α)
     (items froms cond grp ord off lim) :
     (evalSelect db s (.mk true items froms cond grp ord off lim)).Nodup := by
   have sorted (xs : List (OutRow α)) : (orderRows ord (uniqueBy id xs)).Nodup :=
-    (sortBy_perm _ _).nodup_iff.mpr (unique_nodup xs)
+    (sortBy_perm _ _).nodup_iff.mpr (uniqueBy_id_nodup xs)
   rcases grp with _ | (_ | ⟨_, _⟩) <;> simp only [evalSelect, if_true]
   all_goals
     cases lim with

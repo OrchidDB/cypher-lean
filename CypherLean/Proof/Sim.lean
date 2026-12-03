@@ -31,41 +31,15 @@ def Sim (m : Mapping) (db : Tables α) (lvl base : Nat) (octx : Ctx) (n : Node) 
 
 /-! ## Lists in correspondence -/
 
-theorem Forall2.append {R : β → γ → Prop} : ∀ {a b c d}, Forall2 R a b → Forall2 R c d → Forall2 R (a ++ c) (b ++ d)
-  | _, _, _, _, .nil, h => h
-  | _, _, _, _, .cons h1 h2, h => .cons h1 (Forall2.append h2 h)
-
 theorem Forall2.flatMap {R : β → γ → Prop} {R' : δ → ε → Prop} {f : β → List δ} {g : γ → List ε}
     (hfg : ∀ x y, R x y → Forall2 R' (f x) (g y)) : ∀ {xs ys}, Forall2 R xs ys → Forall2 R' (xs.flatMap f) (ys.flatMap g)
   | _, _, .nil => .nil
   | _, _, .cons h hs => by simp only [List.flatMap_cons]; exact Forall2.append (hfg _ _ h) (Forall2.flatMap hfg hs)
 
-theorem Forall2.of_map {R : β → γ → Prop} {f : δ → β} {g : δ → γ} :
-    ∀ {l : List δ}, (∀ x ∈ l, R (f x) (g x)) → Forall2 R (l.map f) (l.map g)
-  | [], _ => .nil
-  | x :: xs, h => .cons (h x (by simp)) (Forall2.of_map fun y hy => h y (by simp [hy]))
-
-theorem Forall2.flatMap_same {R : β → γ → Prop} {f : δ → List β} {g : δ → List γ} :
-    ∀ {l : List δ}, (∀ x ∈ l, Forall2 R (f x) (g x)) → Forall2 R (l.flatMap f) (l.flatMap g)
-  | [], _ => .nil
-  | x :: xs, h => by
-    simp only [List.flatMap_cons]
-    exact Forall2.append (h x (by simp)) (Forall2.flatMap_same fun y hy => h y (by simp [hy]))
-
 theorem Forall2.map {R : β → γ → Prop} {R' : δ → ε → Prop} {f : β → δ} {g : γ → ε}
     (hfg : ∀ x y, R x y → R' (f x) (g y)) : ∀ {xs ys}, Forall2 R xs ys → Forall2 R' (xs.map f) (ys.map g)
   | _, _, .nil => .nil
   | _, _, .cons h hs => .cons (hfg _ _ h) (Forall2.map hfg hs)
-
-theorem Forall2.filter {R : β → γ → Prop} {p : β → Bool} {q : γ → Bool}
-    (hpq : ∀ x y, R x y → p x = q y) {xs ys} (h : Forall2 R xs ys) : Forall2 R (xs.filter p) (ys.filter q) := by
-  induction h with
-  | nil => exact .nil
-  | cons hr _ ih =>
-    simp only [List.filter_cons, hpq _ _ hr]
-    split
-    · exact .cons hr ih
-    · exact ih
 
 theorem Forall2.imp_mem {R R' : β → γ → Prop} {xs ys} (h : Forall2 R xs ys)
     (hi : ∀ x y, y ∈ ys → R x y → R' x y) : Forall2 R' xs ys := by

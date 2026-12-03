@@ -44,18 +44,6 @@ theorem noAggArms_grp (db : Tables α) (T : Stack α) (grp : List (Level α)) :
     simp only [evalArms, noAgg_grp db T grp c h.1.1, noAgg_grp db T grp v h.1.2, noAggArms_grp db T grp rest h.2]
 end
 
-/-- Two members of a list with pairwise-distinct keys and equal keys are equal. -/
-theorem pairwise_unique {R : β → β → Prop} : ∀ {l : List β}, l.Pairwise R → ∀ {x y}, x ∈ l → y ∈ l →
-    ¬R x y → ¬R y x → x = y
-  | [], _, _, _, hx, _, _, _ => by simp at hx
-  | z :: zs, h, x, y, hx, hy, hxy, hyx => by
-    rw [List.pairwise_cons] at h
-    rcases List.mem_cons.mp hx with rfl | hx' <;> rcases List.mem_cons.mp hy with rfl | hy'
-    · rfl
-    · exact absurd (h.1 y hy') hxy
-    · exact absurd (h.1 x hx') hyx
-    · exact pairwise_unique h.2 hx' hy' hxy hyx
-
 theorem node_key_unique {m : Mapping} {db : Tables α} (hv : ValidDb m db) {nm : NodeMapping} (hnm : nm ∈ m.nodes)
     {r s : Row α} (hr : r ∈ db nm.table) (hs : s ∈ db nm.table) (h : nm.key.map r = nm.key.map s) : r = s :=
   pairwise_unique (hv.1 nm hnm).2 hr hs (fun h' => h' h) (fun h' => h' h.symm)

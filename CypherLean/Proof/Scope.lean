@@ -120,12 +120,6 @@ theorem Wide.snoc_last {k w : Nat} {T : Stack α} (hl : T.length = k + 1) (lv : 
   simp [show k - (T.length - 1) = 0 by omega] at hx
   subst hx; exact hw
 
-theorem flatMap_congr' {l : List β} {f g : β → List γ} (h : ∀ x ∈ l, f x = g x) :
-    l.flatMap f = l.flatMap g := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih => simp [h x (by simp), ih (fun y hy => h y (by simp [hy]))]
-
 private def ExtRel (k w : Nat) (ext : Level α) (d : Nat) (T T' : Stack α) : Prop :=
   T.length = d ∧ Ext k ext T T' ∧ Wide k w T
 

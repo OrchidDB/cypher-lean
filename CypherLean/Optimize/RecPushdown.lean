@@ -1016,34 +1016,10 @@ private theorem pushRecFroms_sound (db : Tables α) (S : Stack α) :
     simp only [List.mem_flatMap, List.mem_map] at hlv1
     obtain ⟨lv0, hlv0, _, _, rfl⟩ := hlv1
     simp [hacc lv0 hlv0]
-  | .item (.table n) :: rest, pos, acc, filter, hacc => by
-    simp only [pushRecFroms, evalFroms, From.width]
-    apply pushRecFroms_sound db S rest (pos + 1) _ filter
-    intro lv1 hlv1
-    simp only [List.mem_flatMap, List.mem_map] at hlv1
-    obtain ⟨lv0, hlv0, _, _, rfl⟩ := hlv1
-    simp [hacc lv0 hlv0]
-  | .item (.derived q) :: rest, pos, acc, filter, hacc => by
-    simp only [pushRecFroms, evalFroms, From.width]
-    apply pushRecFroms_sound db S rest (pos + 1) _ filter
-    intro lv1 hlv1
-    simp only [List.mem_flatMap, List.mem_map] at hlv1
-    obtain ⟨lv0, hlv0, _, _, rfl⟩ := hlv1
-    simp [hacc lv0 hlv0]
-  | .item (.lateral q) :: rest, pos, acc, filter, hacc => by
-    simp only [pushRecFroms, evalFroms, From.width]
-    apply pushRecFroms_sound db S rest (pos + 1) _ filter
-    intro lv1 hlv1
-    simp only [List.mem_flatMap, List.mem_map] at hlv1
-    obtain ⟨lv0, hlv0, _, _, rfl⟩ := hlv1
-    simp [hacc lv0 hlv0]
-  | .item (.unnest e) :: rest, pos, acc, filter, hacc => by
-    simp only [pushRecFroms, evalFroms, From.width]
-    apply pushRecFroms_sound db S rest (pos + 1) _ filter
-    intro lv1 hlv1
-    simp only [List.mem_flatMap, List.mem_map] at hlv1
-    obtain ⟨lv0, hlv0, _, _, rfl⟩ := hlv1
-    simp [hacc lv0 hlv0]
+  | .item (.table _) :: rest, pos, acc, filter, hacc
+  | .item (.derived _) :: rest, pos, acc, filter, hacc
+  | .item (.lateral _) :: rest, pos, acc, filter, hacc
+  | .item (.unnest _) :: rest, pos, acc, filter, hacc
   | .item (.magicRecTrail ..) :: rest, pos, acc, filter, hacc => by
     simp only [pushRecFroms, evalFroms, From.width]
     apply pushRecFroms_sound db S rest (pos + 1) _ filter

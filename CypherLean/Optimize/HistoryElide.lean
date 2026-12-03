@@ -48,18 +48,6 @@ theorem AgreeExcept.setB_self_left {h : String} {v : GVal α} {r₁ r₂ : BRow 
   simp only [setB, beq_iff_eq, hk, ↓reduceIte]
   exact hag k hk
 
-private theorem forall2_append {R : β → γ → Prop} :
-    ∀ {xs₁ xs₂ : List β} {ys₁ ys₂ : List γ},
-      Forall2 R xs₁ ys₁ → Forall2 R xs₂ ys₂ → Forall2 R (xs₁ ++ xs₂) (ys₁ ++ ys₂)
-  | [], _, [], _, .nil, h2 => h2
-  | _ :: _, _, _ :: _, _, .cons h h1, h2 => .cons h (forall2_append h1 h2)
-
-private theorem forall2_map_same {R : β → γ → Prop} {f : δ → β} {g : δ → γ} :
-    ∀ (l : List δ), (∀ x ∈ l, R (f x) (g x)) → Forall2 R (l.map f) (l.map g)
-  | [], _ => .nil
-  | x :: xs, h => .cons (h x (List.mem_cons_self ..))
-      (forall2_map_same xs (fun y hy => h y (List.mem_cons_of_mem _ hy)))
-
 /-- If every edge in `hist` fails `labelMatch relTypes`, then no edge matching
 `relTypes` can appear in `hist`. -/
 theorem not_contains_of_disjoint {relTypes : LabelExpr} {hist : List (GEdge α)} {e : GEdge α}
@@ -109,7 +97,7 @@ theorem expandRow_elideHistory (G : PGraph α) (s : ExpandSpec) (h : String)
     | nil => exact .nil
     | cons e es ih =>
       simp only [List.flatMap_cons]
-      apply forall2_append _ ih
+      apply Forall2.append _ ih
       by_cases hlm : labelMatch s.relTypes e.type = true
       · have hnc : (historyOf r₁ (some h)).contains e = false :=
           not_contains_of_disjoint hdisj hlm
@@ -137,7 +125,7 @@ theorem expandRow_elideHistory (G : PGraph α) (s : ExpandSpec) (h : String)
               · exact .cons hag2 .nil
               · exact .nil
             | _ => exact .nil
-          · exact forall2_map_same _ (fun _ _ => hag2.setB_ne)
+          · exact Forall2.of_map (fun _ _ => hag2.setB_ne)
         · simp only [hmatch, ↓reduceIte]
           exact .nil
       · have hlmf : labelMatch s.relTypes e.type = false := Bool.eq_false_iff.mpr hlm
@@ -231,7 +219,7 @@ theorem expandRow_twoHop_elideHistory (G : PGraph α) (s₁ s₂ : ExpandSpec) (
     | cons hxy0 _ ih =>
       intro hinv'
       simp only [List.flatMap_cons]
-      apply forall2_append
+      apply Forall2.append
       · exact expandRow_elideHistory G s₂ h hh₂ hsrc₂ htgt₂ hxy0
           (hinv' _ (List.mem_cons_self ..))
       · exact ih (fun r' hr' => hinv' r' (List.mem_cons_of_mem _ hr'))

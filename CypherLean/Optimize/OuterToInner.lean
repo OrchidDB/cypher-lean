@@ -383,22 +383,13 @@ private theorem rewriteLeftJoins_sound (db : Tables α) (S : Stack α) (filter :
           simp [hlen lv hlv, hext]
       exact rewriteLeftJoins_sound db S filter rest (pos + is.length) _ hlen'
 
-private theorem evalSelect_kept_congr (db : Tables α) (S : Stack α)
-    (d items froms₁ froms₂ filter₁ filter₂ grp ord off lim)
-    (h : (evalFroms db S froms₁ [[]]).filter (fun lv => holdsAll db (S ++ [lv]) filter₁) =
-         (evalFroms db S froms₂ [[]]).filter (fun lv => holdsAll db (S ++ [lv]) filter₂)) :
-    evalSelect db S (.mk d items froms₁ filter₁ grp ord off lim) =
-    evalSelect db S (.mk d items froms₂ filter₂ grp ord off lim) := by
-  unfold evalSelect
-  rw [h]
-
 theorem outerToInnerSelect_sound (db : Tables α) (S : Stack α) :
     ∀ q : Select, evalSelect db S (outerToInnerSelect S.length q) = evalSelect db S q
   | .mk d items froms filter grp ord off lim => by
     have h := rewriteLeftJoins_sound db S filter froms 0 [[]] (fun lv hlv => by
       simp at hlv; subst hlv; rfl)
     dsimp only at h
-    exact evalSelect_kept_congr db S d items _ froms _ filter grp ord off lim h
+    exact evalSelect_mk_congr db S S d items items _ froms _ filter grp grp ord off lim h (fun _ => rfl) (fun _ => rfl)
   | .unionAll names a b => by
     simp only [outerToInnerSelect, evalSelect,
       outerToInnerSelect_sound db S a, outerToInnerSelect_sound db S b]

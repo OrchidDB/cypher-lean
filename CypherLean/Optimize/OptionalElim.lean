@@ -166,66 +166,6 @@ theorem evalFroms_leftJoin_atMostOne (db : Tables α) (S : Stack α)
       exact .cons ⟨ext, rfl, hlen lv hlv⟩ (ih (fun x hx => hlvs x (List.mem_cons_of_mem _ hx)))
   exact aux (evalFroms db S pre [[]]) (fun _ h => h)
 
-private theorem forall2_filter_congr {R : β → γ → Prop} {p : β → Bool} {q : γ → Bool}
-    {xs : List β} {ys : List γ} (h : Forall2 R xs ys)
-    (hpq : ∀ x y, R x y → p x = q y) :
-    Forall2 R (xs.filter p) (ys.filter q) := by
-  induction h with
-  | nil => exact .nil
-  | @cons x y xs' ys' hxy _ ih =>
-    simp only [List.filter_cons, hpq x y hxy]
-    cases q y
-    · exact ih
-    · exact .cons hxy ih
-
-private theorem forall2_headD {R : β → γ → Prop} {xs : List β} {ys : List γ}
-    {d₁ : β} {d₂ : γ} (h : Forall2 R xs ys) (hd : R d₁ d₂) :
-    R (xs.headD d₁) (ys.headD d₂) := by
-  cases h with
-  | nil => exact hd
-  | cons hxy _ => exact hxy
-
-private theorem forall2_map_eq {R : β → γ → Prop} {f : β → δ} {g : γ → δ}
-    {xs : List β} {ys : List γ} (h : Forall2 R xs ys)
-    (hfg : ∀ x y, R x y → f x = g y) :
-    xs.map f = ys.map g := by
-  induction h with
-  | nil => rfl
-  | cons hxy _ ih => simp [hfg _ _ hxy, ih]
-
-private theorem groupBy_forall2 {R : β → γ → Prop} {k₁ : β → κ} {k₂ : γ → κ} [DecidableEq κ]
-    {xs : List β} {ys : List γ} (h : Forall2 R xs ys)
-    (hk : ∀ x y, R x y → k₁ x = k₂ y) :
-    Forall2 (Forall2 R) (groupBy k₁ xs) (groupBy k₂ ys) := by
-  have aux : ∀ (n : Nat) (xs : List β) (ys : List γ),
-      xs.length ≤ n → Forall2 R xs ys → Forall2 (Forall2 R) (groupBy k₁ xs) (groupBy k₂ ys) := by
-    intro n
-    induction n with
-    | zero =>
-      intro xs ys hlen hrel
-      cases hrel with
-      | nil => simp only [groupBy]; exact .nil
-      | cons _ _ => simp at hlen
-    | succ m ih =>
-      intro xs ys hlen hrel
-      cases hrel with
-      | nil => simp only [groupBy]; exact .nil
-      | @cons x y xs' ys' hxy htail =>
-        simp only [groupBy]
-        have hkeq : k₁ x = k₂ y := hk x y hxy
-        have hsame := forall2_filter_congr (p := fun a => decide (k₁ a = k₁ x))
-          (q := fun b => decide (k₂ b = k₂ y)) htail (fun a b hab => by
-            dsimp only; rw [hk a b hab, hkeq])
-        have hdiff := forall2_filter_congr (p := fun a => !decide (k₁ a = k₁ x))
-          (q := fun b => !decide (k₂ b = k₂ y)) htail (fun a b hab => by
-            dsimp only; rw [hk a b hab, hkeq])
-        have hlt : (xs'.filter (fun a => !decide (k₁ a = k₁ x))).length ≤ m := by
-          have h1 := List.length_filter_le (fun a => !decide (k₁ a = k₁ x)) xs'
-          simp only [List.length_cons] at hlen
-          omega
-        exact .cons (.cons hxy hsame) (ih _ _ hlt hdiff)
-  exact aux xs.length xs ys (Nat.le_refl _) h
-
 private def PrefixRel (k w : Nat) (d : Nat) (T₂ T₁ : Stack α) : Prop :=
   T₂.length = d ∧ (T₁ = T₂ ∨ ∃ ext, Ext k ext T₂ T₁ ∧ Wide k w T₂)
 
@@ -324,7 +264,7 @@ theorem evalSelect_drop_unused_leftJoin (db : Tables α) (S : Stack α)
   have hkept : Forall2 R
       ((evalFroms db S (pre ++ [.leftJoin is on]) [[]]).filter fun lv => holdsAll db (S ++ [lv]) filter)
       ((evalFroms db S pre [[]]).filter fun lv => holdsAll db (S ++ [lv]) filter) :=
-    forall2_filter_congr hfroms (fun lv' lv ⟨ext, hlv', hlen⟩ => by
+    hfroms.filter (fun lv' lv ⟨ext, hlv', hlen⟩ => by
       subst hlv'
       exact holdsAll_grow db S lv ext (width pre) (Nat.le_of_eq hlen.symm) filter hfilter)
   unfold evalSelect
@@ -332,8 +272,8 @@ theorem evalSelect_drop_unused_leftJoin (db : Tables α) (S : Stack α)
   cases grp with
   | none =>
     simp only [List.map_map, Function.comp_def]
-    exact forall2_map_eq hkept (fun lv₁ lv₂ hr =>
-      evalItems_prefix_grp db S (width pre) lv₁ lv₂ [lv₁] [lv₂] (Or.inr hr) (.cons hr .nil) items hitems)
+    exact Forall2.map_eq (fun lv₁ lv₂ hr =>
+      evalItems_prefix_grp db S (width pre) lv₁ lv₂ [lv₁] [lv₂] (Or.inr hr) (.cons hr .nil) items hitems) hkept
   | some ks =>
     cases ks with
     | nil =>
@@ -347,13 +287,13 @@ theorem evalSelect_drop_unused_leftJoin (db : Tables α) (S : Stack α)
             ((evalFroms db S (pre ++ [.leftJoin is on]) [[]]).filter fun lv => holdsAll db (S ++ [lv]) filter))
           (groupBy (fun lv => evalKeys db (S ++ [lv]) (k :: rest))
             ((evalFroms db S pre [[]]).filter fun lv => holdsAll db (S ++ [lv]) filter)) :=
-        groupBy_forall2 (k₁ := fun lv => evalKeys db (S ++ [lv]) (k :: rest))
-          (k₂ := fun lv => evalKeys db (S ++ [lv]) (k :: rest)) hkept
+        hkept.groupBy_eq (k₁ := fun lv => evalKeys db (S ++ [lv]) (k :: rest))
+          (k₂ := fun lv => evalKeys db (S ++ [lv]) (k :: rest))
           (fun lv₁ lv₂ ⟨ext, hlv', hlen⟩ => by
             subst hlv'
             exact evalKeys_grow db S lv₂ ext (width pre) (Nat.le_of_eq hlen.symm) (k :: rest) hgrp)
-      exact forall2_map_eq hgroups (fun g₁ g₂ hg =>
-        evalItems_prefix_grp db S (width pre) _ _ g₁ g₂ (headD_of_forall2 hg) hg items hitems)
+      exact Forall2.map_eq (fun g₁ g₂ hg =>
+        evalItems_prefix_grp db S (width pre) _ _ g₁ g₂ (headD_of_forall2 hg) hg items hitems) hgroups
 
 end OptionalElim
 
