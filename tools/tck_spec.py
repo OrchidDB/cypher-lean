@@ -293,7 +293,7 @@ def main():
     scope.add_argument('--writes', action='store_true', help='Run all updating scenarios')
     p.add_argument('--graph-probe', '--postgres-graph-probe', dest='graph_probe', type=Path,
                    help='Run through the public OrchidDB SQL graph API')
-    p.add_argument('--database', choices=['postgres', 'sqlite', 'duckdb'], default='postgres')
+    p.add_argument('--database', choices=['postgres', 'sqlite', 'duckdb', 'trino'], default='postgres')
     p.add_argument('--mapped', '--postgres-mapped', dest='mapped', action='store_true',
                    help='Use application-owned tables in the graph probe')
     a = p.parse_args()

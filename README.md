@@ -441,6 +441,31 @@ SQLite and DuckDB each pass the 3,579 read-only cases through the managed API
 and the 318 updating cases through both the managed and mapped APIs. PostgreSQL
 passes the same catalog through its mapped read and write paths.
 
+Trino 484 passes all 3,579 read-only cases and 318 updating cases using the
+managed Iceberg graph API. The mapped PostgreSQL catalog passes all 318
+updating cases through Trino. Both mutation runs include all 81 `MERGE`
+scenarios. Run the same probe from this checkout.
+
+```bash
+make build
+docker compose -p orchid-lean-trino \
+  -f ../orchiddb/tools/diagnostics/execution-integration/compose.yml up -d --wait
+cargo build --manifest-path ../orchiddb/Cargo.toml --locked --features trino \
+  --example postgres_graph_probe
+export ORCHIDDB_TEST_TRINO_URL=http://localhost:18089
+probe=../orchiddb/target/debug/examples/postgres_graph_probe
+python3 tools/tck_spec.py --database trino --graph-probe "$probe" \
+  --out target/cypher-reads-trino.json
+python3 tools/tck_spec.py --database trino --graph-probe "$probe" --writes \
+  --out target/cypher-writes-trino.json
+PGHOST=127.0.0.1 PGPORT=15439 PGUSER=postgres PGDATABASE=orchid PGPASSWORD=orchid-fixture \
+  python3 tools/tck_spec.py --database trino --graph-probe "$probe" --writes --mapped \
+  --out target/cypher-writes-mapped-trino.json
+```
+
+The mapped probe uses PostgreSQL to provision fixture tables and independently
+check their contents. All Cypher queries go through Trino.
+
 The mapped PostgreSQL compiler can traverse relationships across physical tables and return named paths, including zero-hop paths. PostgreSQL tracks visited relationship identities and preserves segment direction and order for `nodes(p)` and `relationships(p)`. Node, relationship, and path identities are carried through lists, aggregates, `DISTINCT`, and `UNION`, then removed from the returned JSONB. `ORDER BY` can use projected aggregates and, with an ungrouped projection, bindings from the input scope. The compiler theorem covers `compileOptimized`, and the PostgreSQL corpus exercises the additional mapped result path. [Mapped result compiler](CypherLean/MappedResults.lean)
 
 The probe requests exact temporal transport. Lean folds closed temporal expressions and carries their nanoseconds, offsets, and zone names into PostgreSQL. The probe uses the same JSONB representation for stored temporal properties. PostgreSQL compares and sorts exact instants and offsets, and evaluates duration arithmetic over the stored values. The result projection removes internal ordering keys. Clock calls stay in PostgreSQL. [Temporal result transport](CypherLean/TemporalResults.lean)
