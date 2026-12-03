@@ -508,11 +508,6 @@ private theorem noPosFrom_mono {lvl p1 p2 : Nat} (hle : p1 ≤ p2) {e : Expr}
     · exact .inl hlt
     · exact .inr ⟨rfl, by omega⟩) h
 
-private theorem width_append_m (fs1 fs2 : List From) : width (fs1 ++ fs2) = width fs1 + width fs2 := by
-  induction fs1 with
-  | nil => simp [width]
-  | cons f r ih => simp only [List.cons_append, width, List.map_cons, List.sum_cons] at ih ⊢; omega
-
 private theorem magicSetsStep_sound (db : Tables α) (q : Select) :
     evalSelect db [] (magicSetsStep q) = evalSelect db [] q := by
   cases q with
@@ -777,7 +772,7 @@ private theorem magicSetsStep_sound (db : Tables α) (q : Select) :
               have hcur_len : cur.length = pos + 1 := by
                 have := evalFroms_width_eq db [] (pre ++ [.item iLat]) 0 [[]]
                   (fun x hx => by simp at hx; subst hx; rfl) cur hcur
-                simpa only [pos, Nat.zero_add, width_append_m] using this
+                simpa only [pos, Nat.zero_add, width_append] using this
               apply holdsAll_noPosFrom_m db cur ext preFilter
               intro e he
               exact noPosFrom_mono (by omega) ((Bool.and_eq_true _ _ |>.mp (List.mem_filter.mp he).2).1)
@@ -787,7 +782,7 @@ private theorem magicSetsStep_sound (db : Tables α) (q : Select) :
               have hcur_len : cur.length = pos + 1 := by
                 have := evalFroms_width_eq db [] (pre ++ [.item iDer]) 0 [[]]
                   (fun x hx => by simp at hx; subst hx; rfl) cur hcur
-                simpa only [pos, Nat.zero_add, width_append_m] using this
+                simpa only [pos, Nat.zero_add, width_append] using this
               apply holdsAll_noPosFrom_m db cur ext (preFilter ++ lifted)
               intro e he
               rcases List.mem_append.mp he with h1 | h2

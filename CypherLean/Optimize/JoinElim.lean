@@ -264,38 +264,6 @@ private theorem lookupCol_remap (db : Tables α) {lvl j i : Nat} {pairs : List (
           rw [List.getElem?_append_left hlt, List.append_assoc, List.getElem?_append_left hlt]
   · simp only [remapCol, beq_iff_eq, hl, ↓reduceIte, evalExpr, lookupCol, hne l hl]
 
-private theorem drop_append_eq {β : Type} (xs ys : List β) :
-    (xs ++ ys).drop xs.length = ys := by
-  simp
-
-private theorem crossItems_append {db : Tables α} {S : Stack α} :
-    ∀ (its : List Item) (lv : Level α),
-      ∀ r ∈ crossItems db S its [lv], ∃ ext, r = lv ++ ext
-  | [], lv, r, hr => by
-    simp only [crossItems, List.mem_singleton] at hr
-    exact ⟨[], by simp [hr]⟩
-  | it :: rest, lv, r, hr => by
-    simp only [crossItems, List.flatMap_cons, List.flatMap_nil, List.append_nil] at hr
-    have hgo : ∀ (acc : List (Level α)),
-        (∀ a ∈ acc, ∃ ext, a = lv ++ ext) →
-        ∀ r ∈ crossItems db S rest acc, ∃ ext, r = lv ++ ext := by
-      clear hr
-      induction rest with
-      | nil => intro acc hacc r hr; exact hacc r hr
-      | cons i2 rest2 ih =>
-        intro acc hacc r hr
-        apply ih _ _ r hr
-        intro a ha
-        simp only [List.mem_flatMap, List.mem_map] at ha
-        obtain ⟨b, hb, row, _, rfl⟩ := ha
-        obtain ⟨ext, rfl⟩ := hacc b hb
-        exact ⟨ext ++ [row], by simp [List.append_assoc]⟩
-    apply hgo _ _ r hr
-    intro a ha
-    simp only [List.mem_map] at ha
-    obtain ⟨row, _, rfl⟩ := ha
-    exact ⟨[row], rfl⟩
-
 /-! ## Evaluation preservation under `remap` via `MapColsSpec` -/
 
 private def RemapRel (lvl j i : Nat) (pairs : List (String × String))
@@ -352,10 +320,10 @@ private theorem remapItems_eval (db : Tables α) (lvl j i : Nat) (pairs : List (
       hlen (by simp) hs' hok.2
     have hdrop1 : ∀ r ∈ crossItems db S rest [lv1 ++ [row]],
         r.drop lv1.length = row :: r.drop (lv1 ++ [row]).length := fun r hr => by
-      obtain ⟨ext, rfl⟩ := crossItems_append rest (lv1 ++ [row]) r hr; simp [List.append_assoc]
+      obtain ⟨ext, rfl, _⟩ := crossItems_prefix db S rest (lv1 ++ [row]) r hr; simp [List.append_assoc]
     have hdrop2 : ∀ r ∈ crossItems db S (remapItems lvl j i lvl pairs rest) [lv2 ++ [row]],
         r.drop lv2.length = row :: r.drop (lv2 ++ [row]).length := fun r hr => by
-      obtain ⟨ext, rfl⟩ := crossItems_append (remapItems lvl j i lvl pairs rest) (lv2 ++ [row]) r hr
+      obtain ⟨ext, rfl, _⟩ := crossItems_prefix db S (remapItems lvl j i lvl pairs rest) (lv2 ++ [row]) r hr
       simp [List.append_assoc]
     rw [List.map_congr_left hdrop2, List.map_congr_left hdrop1]
     simpa [List.map_map] using congrArg (List.map (row :: ·)) ih
@@ -393,9 +361,7 @@ def tablePositions : Nat → List From → List (Nat × String)
   | pos, .item (.table t) :: rest => (pos, t) :: tablePositions (pos + 1) rest
   | pos, f :: rest => tablePositions (pos + f.width) rest
 
-def fromsWidth : List From → Nat
-  | [] => 0
-  | f :: rest => f.width + fromsWidth rest
+abbrev fromsWidth (fs : List From) : Nat := width fs
 
 /-- Find an eliminable `.item (.table nodeTbl)` at position `j = fromsWidth pre`
 with an earlier `.item (.table edgeTbl)` at position `i < j`. -/
@@ -491,51 +457,6 @@ theorem joinElim_outputNames (m : Mapping) (q : Query) :
 section
 variable {α : Type} [Scalar α] [DecidableEq α]
 
-private theorem evalFroms_prefix_ext (db : Tables α) (S : Stack α) :
-    ∀ (fs : List From) (acc : List (Level α)),
-      ∀ r ∈ evalFroms db S fs acc, ∃ a ∈ acc, ∃ ext, r = a ++ ext ∧ ext.length = fromsWidth fs
-  | [], acc, r, hr => by
-    exact ⟨r, hr, [], by simp [fromsWidth]⟩
-  | .item i :: rest, acc, r, hr => by
-    simp only [evalFroms] at hr
-    obtain ⟨b, hb, ext, rfl, hlen⟩ := evalFroms_prefix_ext db S rest _ r hr
-    simp only [List.mem_flatMap, List.mem_map] at hb
-    obtain ⟨a, ha, row, _, rfl⟩ := hb
-    exact ⟨a, ha, row :: ext, by simp [List.append_assoc], by simp [fromsWidth, From.width, hlen]; omega⟩
-  | .leftJoin is on :: rest, acc, r, hr => by
-    simp only [evalFroms] at hr
-    obtain ⟨b, hb, ext, rfl, hlen⟩ := evalFroms_prefix_ext db S rest _ r hr
-    simp only [List.mem_flatMap] at hb
-    obtain ⟨a, ha, hb'⟩ := hb
-    by_cases hemp : ((crossItems db S is [a]).filter fun lv' => isTrue (evalExpr db (S ++ [lv']) [] on)).isEmpty
-    · simp only [hemp, ↓reduceIte, List.mem_singleton] at hb'
-      subst hb'
-      exact ⟨a, ha, (is.map fun _ => nullRow) ++ ext, by simp [List.append_assoc],
-        by simp [fromsWidth, From.width, hlen]⟩
-    · simp only [hemp, Bool.false_eq_true, ↓reduceIte, List.mem_filter] at hb'
-      obtain ⟨ext1, hb1⟩ := crossItems_append is a b hb'.1
-      have hex1 : ext1.length = is.length := by
-        have hlen_ci : ∀ (l : List Item) (x : Level α),
-            ∀ y ∈ crossItems db S l [x], y.length = x.length + l.length := by
-          intro l
-          induction l with
-          | nil => intro x y hy; simp [crossItems] at hy; simp [hy]
-          | cons i0 l0 ih =>
-            intro x y hy
-            simp only [crossItems, List.flatMap_cons, List.flatMap_nil, List.append_nil] at hy
-            rw [crossItems_flatMap db S l0, List.mem_flatMap] at hy
-            obtain ⟨z, hz, hyz⟩ := hy
-            simp only [List.mem_map] at hz
-            obtain ⟨row, _, rfl⟩ := hz
-            have := ih (x ++ [row]) y hyz
-            simp only [List.length_append, List.length_singleton, List.length_cons, List.length_nil] at this ⊢
-            omega
-        have h1 := hlen_ci is a b hb'.1
-        rw [hb1, List.length_append] at h1
-        exact Nat.add_left_cancel h1
-      exact ⟨a, ha, ext1 ++ ext, by simp [hb1, List.append_assoc],
-        by simp [fromsWidth, From.width, hlen, hex1]⟩
-
 private theorem evalFroms_tablePositions (db : Tables α) (S : Stack α) :
     ∀ (fs : List From) (pos : Nat) (acc : List (Level α)),
       (∀ a ∈ acc, a.length = pos) →
@@ -543,80 +464,42 @@ private theorem evalFroms_tablePositions (db : Tables α) (S : Stack α) :
       i < pos + fromsWidth fs ∧
       ∀ lv ∈ evalFroms db S fs acc, ∃ r ∈ db t, lv[i]? = some r
   | [], _, _, _, _, _, h => by simp [tablePositions] at h
-  | .item (.table t0) :: rest, pos, acc, hacc, i, t, hmem => by
-    simp only [tablePositions, List.mem_cons] at hmem
-    rcases hmem with ⟨rfl, rfl⟩ | hmem
-    · refine ⟨by simp [fromsWidth, From.width]; omega, fun lv hlv => ?_⟩
-      simp only [evalFroms] at hlv
-      obtain ⟨b, hb, ext, rfl, _⟩ := evalFroms_prefix_ext db S rest _ lv hlv
-      simp only [List.mem_flatMap, List.mem_map] at hb
-      obtain ⟨a, ha, row, hrow, rfl⟩ := hb
-      have hal : a.length = pos := hacc a ha
-      refine ⟨row, hrow, ?_⟩
-      rw [List.append_assoc, List.getElem?_append_right (by omega), show pos - a.length = 0 by omega]
-      simp
-    · have hacc' : ∀ b ∈ acc.flatMap (fun lv => (evalItem db S lv (.table t0)).map (fun row => lv ++ [row])),
+  | .item it :: rest, pos, acc, hacc, i, t, hmem => by
+    have hstep : (i, t) ∈ tablePositions (pos + 1) rest →
+        i < pos + fromsWidth (.item it :: rest) ∧
+        ∀ lv ∈ evalFroms db S (.item it :: rest) acc, ∃ r ∈ db t, lv[i]? = some r := fun hmem' => by
+      have hacc' : ∀ b ∈ acc.flatMap (fun lv => (evalItem db S lv it).map (fun row => lv ++ [row])),
           b.length = pos + 1 := by
         intro b hb
         simp only [List.mem_flatMap, List.mem_map] at hb
-        obtain ⟨a, ha, row, _, rfl⟩ := hb
-        simp [hacc a ha]
-      have ⟨hlt, hget⟩ := evalFroms_tablePositions db S rest (pos + 1) _ hacc' i t hmem
-      refine ⟨by simp [fromsWidth, From.width]; omega, ?_⟩
-      simpa [evalFroms] using hget
-  | .item (.derived q) :: rest, pos, acc, hacc, i, t, hmem => by
-    simp only [tablePositions, From.width] at hmem
-    have hacc' : ∀ b ∈ acc.flatMap (fun lv => (evalItem db S lv (.derived q)).map (fun row => lv ++ [row])),
-        b.length = pos + 1 := by
-      intro b hb
-      simp only [List.mem_flatMap, List.mem_map] at hb
-      obtain ⟨a, ha, row, _, rfl⟩ := hb; simp [hacc a ha]
-    have ⟨hlt, hget⟩ := evalFroms_tablePositions db S rest (pos + 1) _ hacc' i t hmem
-    exact ⟨by simp [fromsWidth, From.width]; omega, by simpa [evalFroms] using hget⟩
-  | .item (.lateral q) :: rest, pos, acc, hacc, i, t, hmem => by
-    simp only [tablePositions, From.width] at hmem
-    have hacc' : ∀ b ∈ acc.flatMap (fun lv => (evalItem db S lv (.lateral q)).map (fun row => lv ++ [row])),
-        b.length = pos + 1 := by
-      intro b hb
-      simp only [List.mem_flatMap, List.mem_map] at hb
-      obtain ⟨a, ha, row, _, rfl⟩ := hb; simp [hacc a ha]
-    have ⟨hlt, hget⟩ := evalFroms_tablePositions db S rest (pos + 1) _ hacc' i t hmem
-    exact ⟨by simp [fromsWidth, From.width]; omega, by simpa [evalFroms] using hget⟩
-  | .item (.unnest e) :: rest, pos, acc, hacc, i, t, hmem => by
-    simp only [tablePositions, From.width] at hmem
-    have hacc' : ∀ b ∈ acc.flatMap (fun lv => (evalItem db S lv (.unnest e)).map (fun row => lv ++ [row])),
-        b.length = pos + 1 := by
-      intro b hb
-      simp only [List.mem_flatMap, List.mem_map] at hb
-      obtain ⟨a, ha, row, _, rfl⟩ := hb; simp [hacc a ha]
-    have ⟨hlt, hget⟩ := evalFroms_tablePositions db S rest (pos + 1) _ hacc' i t hmem
-    exact ⟨by simp [fromsWidth, From.width]; omega, by simpa [evalFroms] using hget⟩
-  | .item (.recTrail a b c d e f g h k l m n) :: rest, pos, acc, hacc, i, t, hmem => by
-    simp only [tablePositions, From.width] at hmem
-    have hacc' : ∀ b0 ∈ acc.flatMap (fun lv => (evalItem db S lv (.recTrail a b c d e f g h k l m n)).map (fun row => lv ++ [row])),
-        b0.length = pos + 1 := by
-      intro b0 hb
-      simp only [List.mem_flatMap, List.mem_map] at hb
-      obtain ⟨a0, ha, row, _, rfl⟩ := hb; simp [hacc a0 ha]
-    have ⟨hlt, hget⟩ := evalFroms_tablePositions db S rest (pos + 1) _ hacc' i t hmem
-    exact ⟨by simp [fromsWidth, From.width]; omega, by simpa [evalFroms] using hget⟩
-  | .item (.magicRecTrail a b c d e f g h k l) :: rest, pos, acc, hacc, i, t, hmem => by
-    simp only [tablePositions, From.width] at hmem
-    have hacc' : ∀ b0 ∈ acc.flatMap (fun lv => (evalItem db S lv (.magicRecTrail a b c d e f g h k l)).map (fun row => lv ++ [row])),
-        b0.length = pos + 1 := by
-      intro b0 hb
-      simp only [List.mem_flatMap, List.mem_map] at hb
-      obtain ⟨a0, ha, row, _, rfl⟩ := hb; simp [hacc a0 ha]
-    have ⟨hlt, hget⟩ := evalFroms_tablePositions db S rest (pos + 1) _ hacc' i t hmem
-    exact ⟨by simp [fromsWidth, From.width]; omega, by simpa [evalFroms] using hget⟩
+        obtain ⟨a, ha, row, _, rfl⟩ := hb; simp [hacc a ha]
+      have ⟨hlt, hget⟩ := evalFroms_tablePositions db S rest (pos + 1) _ hacc' i t hmem'
+      exact ⟨by simp [fromsWidth, width, From.width] at hlt ⊢; omega, by simpa [evalFroms] using hget⟩
+    cases it with
+    | table t0 =>
+      simp only [tablePositions, List.mem_cons] at hmem
+      rcases hmem with ⟨rfl, rfl⟩ | hmem'
+      · refine ⟨by simp [fromsWidth, width, From.width]; omega, fun lv hlv => ?_⟩
+        simp only [evalFroms] at hlv
+        obtain ⟨b, hb, ext, rfl, _⟩ := evalFroms_prefix_acc db S rest _ lv hlv
+        simp only [List.mem_flatMap, List.mem_map] at hb
+        obtain ⟨a, ha, row, hrow, rfl⟩ := hb
+        have hal : a.length = pos := hacc a ha
+        refine ⟨row, hrow, ?_⟩
+        rw [List.append_assoc, List.getElem?_append_right (by omega), show pos - a.length = 0 by omega]
+        simp
+      · exact hstep hmem'
+    | _ =>
+      simp only [tablePositions, From.width] at hmem
+      exact hstep hmem
   | .leftJoin is on :: rest, pos, acc, hacc, i, t, hmem => by
     simp only [tablePositions, From.width] at hmem
     have hacc' : ∀ b ∈ evalFroms db S [.leftJoin is on] acc, b.length = pos + is.length := by
       intro b hb
-      obtain ⟨a, ha, ext, rfl, hlen⟩ := evalFroms_prefix_ext db S [.leftJoin is on] acc b hb
-      simp [hacc a ha, hlen, fromsWidth, From.width]
+      obtain ⟨a, ha, ext, rfl, hlen⟩ := evalFroms_prefix_acc db S [.leftJoin is on] acc b hb
+      simp [hacc a ha, hlen, width, From.width]
     have ⟨hlt, hget⟩ := evalFroms_tablePositions db S rest (pos + is.length) _ hacc' i t hmem
-    exact ⟨by simp [fromsWidth, From.width]; omega, by simpa [evalFroms] using hget⟩
+    exact ⟨by simp [fromsWidth, width, From.width] at hlt ⊢; omega, by simpa [evalFroms] using hget⟩
 
 private theorem findFkEdge_spec {m : Mapping} {edgeTbl nodeTbl : String}
     {pairs : List (String × String)} (h : findFkEdge m edgeTbl nodeTbl = some pairs) :
@@ -814,13 +697,13 @@ private theorem remapPost_eval_aux (db : Tables α) (lvl j i : Nat) (pairs : Lis
     have hdrop1 : ∀ r ∈ evalFroms db S r0 [pre ++ [nr] ++ (ext0 ++ [row0])],
         r.drop (pre ++ [nr] ++ ext0).length = row0 :: r.drop (pre ++ [nr] ++ (ext0 ++ [row0])).length := by
       intro r hr
-      obtain ⟨a, ha, ext1, rfl, _⟩ := evalFroms_prefix_ext db S r0 _ r hr
+      obtain ⟨a, ha, ext1, rfl, _⟩ := evalFroms_prefix_acc db S r0 _ r hr
       simp only [List.mem_singleton] at ha; subst ha
       simp [List.append_assoc]
     have hdrop2 : ∀ r ∈ evalFroms db S (remapFroms lvl j i lvl pairs r0) [pre ++ (ext0 ++ [row0])],
         r.drop (pre ++ ext0).length = row0 :: r.drop (pre ++ (ext0 ++ [row0])).length := by
       intro r hr
-      obtain ⟨a, ha, ext1, rfl, _⟩ := evalFroms_prefix_ext db S (remapFroms lvl j i lvl pairs r0) _ r hr
+      obtain ⟨a, ha, ext1, rfl, _⟩ := evalFroms_prefix_acc db S (remapFroms lvl j i lvl pairs r0) _ r hr
       simp only [List.mem_singleton] at ha; subst ha
       simp [List.append_assoc]
     simp only [List.append_assoc] at hdrop1 hdrop2 ih' ⊢
@@ -852,12 +735,12 @@ private theorem remapPost_eval_aux (db : Tables α) (lvl j i : Nat) (pairs : Lis
       have h1 : ∀ r ∈ crossItems db S its0 [pre ++ [nr] ++ ext0],
           isTrue (evalExpr db (S ++ [r]) [] on0) =
           isTrue (evalExpr db (S ++ [pre ++ [nr] ++ ext0 ++ r.drop (pre ++ [nr] ++ ext0).length]) [] on0) := by
-        intro r hr; obtain ⟨e1, rfl⟩ := crossItems_append its0 _ r hr; simp
+        intro r hr; obtain ⟨e1, rfl, _⟩ := crossItems_prefix db S its0 _ r hr; simp
       have h2 : ∀ r ∈ crossItems db S (remapItems lvl j i lvl pairs its0) [pre ++ ext0],
           isTrue (evalExpr db (S ++ [r]) [] (remapExpr lvl j i (lvl + 1) pairs on0)) =
           isTrue (evalExpr db (S ++ [pre ++ [nr] ++ ext0 ++ r.drop (pre ++ ext0).length]) [] on0) := by
         intro r hr
-        obtain ⟨e1, rfl⟩ := crossItems_append (remapItems lvl j i lvl pairs its0) _ r hr
+        obtain ⟨e1, rfl, _⟩ := crossItems_prefix db S (remapItems lvl j i lvl pairs its0) _ r hr
         simp only [List.drop_left']
         have hse : StackRemap lvl j i pairs (S ++ [pre ++ [nr] ++ (ext0 ++ e1)]) (S ++ [pre ++ (ext0 ++ e1)]) :=
           StackRemap.append_at hS hpre hij her hkv
@@ -900,13 +783,13 @@ private theorem remapPost_eval_aux (db : Tables α) (lvl j i : Nat) (pairs : Lis
       have hdrop1 : ∀ r ∈ evalFroms db S r0 [pre ++ [nr] ++ ext0 ++ pad],
           r.drop (pre ++ [nr] ++ ext0).length = pad ++ r.drop (pre ++ [nr] ++ ext0 ++ pad).length := by
         intro r hr
-        obtain ⟨a, ha, ext1, rfl, _⟩ := evalFroms_prefix_ext db S r0 _ r hr
+        obtain ⟨a, ha, ext1, rfl, _⟩ := evalFroms_prefix_acc db S r0 _ r hr
         simp only [List.mem_singleton] at ha; subst ha
         simp [List.append_assoc]
       have hdrop2 : ∀ r ∈ evalFroms db S (remapFroms lvl j i lvl pairs r0) [pre ++ ext0 ++ pad],
           r.drop (pre ++ ext0).length = pad ++ r.drop (pre ++ ext0 ++ pad).length := by
         intro r hr
-        obtain ⟨a, ha, ext1, rfl, _⟩ := evalFroms_prefix_ext db S (remapFroms lvl j i lvl pairs r0) _ r hr
+        obtain ⟨a, ha, ext1, rfl, _⟩ := evalFroms_prefix_acc db S (remapFroms lvl j i lvl pairs r0) _ r hr
         simp only [List.mem_singleton] at ha; subst ha
         simp [List.append_assoc]
       simp only [List.append_assoc] at hdrop1 hdrop2 ih' ⊢
@@ -937,13 +820,13 @@ private theorem remapPost_eval_aux (db : Tables α) (lvl j i : Nat) (pairs : Lis
         apply flatMap_congr'
         intro lv hlv
         simp only [List.mem_filter] at hlv
-        obtain ⟨e1, hlveq⟩ := crossItems_append its0 _ lv hlv.1
+        obtain ⟨e1, hlveq, _⟩ := crossItems_prefix db S its0 _ lv hlv.1
         rw [hlveq]
         simp only [List.drop_left', List.append_assoc]
         have hdrop1 : ∀ r ∈ evalFroms db S r0 [pre ++ [nr] ++ ext0 ++ e1],
             r.drop (pre ++ [nr] ++ ext0).length = e1 ++ r.drop (pre ++ [nr] ++ ext0 ++ e1).length := by
           intro r hr
-          obtain ⟨a, ha, ext1, rfl, _⟩ := evalFroms_prefix_ext db S r0 _ r hr
+          obtain ⟨a, ha, ext1, rfl, _⟩ := evalFroms_prefix_acc db S r0 _ r hr
           simp only [List.mem_singleton] at ha; subst ha
           simp [List.append_assoc]
         simp only [List.append_assoc] at hdrop1 ⊢
@@ -961,13 +844,13 @@ private theorem remapPost_eval_aux (db : Tables α) (lvl j i : Nat) (pairs : Lis
         apply flatMap_congr'
         intro lv hlv
         simp only [List.mem_filter] at hlv
-        obtain ⟨e1, hlveq⟩ := crossItems_append (remapItems lvl j i lvl pairs its0) _ lv hlv.1
+        obtain ⟨e1, hlveq, _⟩ := crossItems_prefix db S (remapItems lvl j i lvl pairs its0) _ lv hlv.1
         rw [hlveq]
         simp only [List.drop_left', List.append_assoc]
         have hdrop2 : ∀ r ∈ evalFroms db S (remapFroms lvl j i lvl pairs r0) [pre ++ ext0 ++ e1],
             r.drop (pre ++ ext0).length = e1 ++ r.drop (pre ++ ext0 ++ e1).length := by
           intro r hr
-          obtain ⟨a, ha, ext1, rfl, _⟩ := evalFroms_prefix_ext db S (remapFroms lvl j i lvl pairs r0) _ r hr
+          obtain ⟨a, ha, ext1, rfl, _⟩ := evalFroms_prefix_acc db S (remapFroms lvl j i lvl pairs r0) _ r hr
           simp only [List.mem_singleton] at ha; subst ha
           simp [List.append_assoc]
         simp only [List.append_assoc] at hdrop2 ⊢
@@ -1086,7 +969,7 @@ private theorem elimSelectStep_sound {m : Mapping} {db : Tables α}
               intro nr hnr hne
               obtain ⟨lv, hlv⟩ := List.exists_mem_of_ne_nil _ hne
               simp only [List.mem_filter] at hlv
-              obtain ⟨a, ha, ext, rfl, _⟩ := evalFroms_prefix_ext db S post _ lv hlv.1
+              obtain ⟨a, ha, ext, rfl, _⟩ := evalFroms_prefix_acc db S post _ lv hlv.1
               simp only [List.mem_singleton] at ha; subst ha
               have hi_ext : (lv_pre ++ [nr] ++ ext)[i]? = some er := by
                 rw [List.append_assoc, List.getElem?_append_left (by omega)]; exact her_get
@@ -1168,11 +1051,11 @@ private theorem elimSelectStep_sound {m : Mapping} {db : Tables α}
                       (fun b hb => h2 b (List.mem_cons_of_mem _ hb)) hm.2
               apply hmk _ _ _ _ hpost
               · intro x hx
-                obtain ⟨a, ha, ext, rfl, _⟩ := evalFroms_prefix_ext db S post _ x hx
+                obtain ⟨a, ha, ext, rfl, _⟩ := evalFroms_prefix_acc db S post _ x hx
                 simp only [List.mem_singleton] at ha; subst ha
                 exact ⟨ext, rfl⟩
               · intro y hy
-                obtain ⟨a, ha, ext, rfl, _⟩ := evalFroms_prefix_ext db S (remapFroms lvl j i lvl pairs post) _ y hy
+                obtain ⟨a, ha, ext, rfl, _⟩ := evalFroms_prefix_acc db S (remapFroms lvl j i lvl pairs post) _ y hy
                 simp only [List.mem_singleton] at ha; subst ha
                 exact ⟨ext, rfl⟩
             -- Filter preserves Forall2 when predicates agree
@@ -1197,7 +1080,7 @@ private theorem elimSelectStep_sound {m : Mapping} {db : Tables α}
             exact hfilt_for hrel_post
         apply hgo
         intro lv_pre hlv
-        obtain ⟨a, ha, ext, rfl, hlen⟩ := evalFroms_prefix_ext db S pre [[]] lv_pre hlv
+        obtain ⟨a, ha, ext, rfl, hlen⟩ := evalFroms_prefix_acc db S pre [[]] lv_pre hlv
         simp only [List.mem_singleton] at ha; subst ha
         simp only [List.nil_append]
         obtain ⟨er, her, hget⟩ := hpre_er ext hlv

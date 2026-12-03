@@ -538,108 +538,6 @@ def recPushdown (q : Query) : Query := q.recPushdown 0
 section Soundness
 variable {α : Type} [Scalar α] [DecidableEq α]
 
-private theorem evalFroms_flatMap_fn (db : Tables α) (S : Stack α) (fs : List From)
-    {β : Type} (xs : List β) (f : β → List (Level α)) :
-    evalFroms db S fs (xs.flatMap f) = xs.flatMap (fun x => evalFroms db S fs (f x)) := by
-  rw [Sql.evalFroms_flatMap, List.flatMap_assoc]
-  exact congrArg List.flatten (List.map_congr_left fun x _ => (Sql.evalFroms_flatMap db S fs (f x)).symm)
-
-private theorem crossItems_extends (db : Tables α) (S : Stack α) (is : List Item) :
-    ∀ (acc : List (Level α)) (lv' : Level α),
-      lv' ∈ crossItems db S is acc →
-      ∃ lv ∈ acc, ∃ ext : Level α, lv' = lv ++ ext ∧ ext.length = is.length := by
-  induction is with
-  | nil =>
-    intro acc lv' h; exact ⟨lv', h, [], by simp, rfl⟩
-  | cons i rest ih =>
-    intro acc lv' h
-    simp only [crossItems] at h
-    obtain ⟨lv1, hlv1, ext2, rfl, hlen2⟩ := ih _ lv' h
-    simp only [List.mem_flatMap, List.mem_map] at hlv1
-    obtain ⟨lv0, hlv0, row, _, rfl⟩ := hlv1
-    exact ⟨lv0, hlv0, row :: ext2, by simp [List.append_assoc], by simp [hlen2]⟩
-
-private theorem evalFroms_extends (db : Tables α) (S : Stack α) (fs : List From) :
-    ∀ (acc : List (Level α)) (lv' : Level α),
-      lv' ∈ evalFroms db S fs acc →
-      ∃ lv ∈ acc, ∃ ext : Level α, lv' = lv ++ ext := by
-  induction fs with
-  | nil =>
-    intro acc lv' h; exact ⟨lv', h, [], by simp⟩
-  | cons fr rest ih =>
-    intro acc lv' h
-    cases fr with
-    | item i =>
-      simp only [evalFroms] at h
-      obtain ⟨lv1, hlv1, ext2, rfl⟩ := ih _ lv' h
-      simp only [List.mem_flatMap, List.mem_map] at hlv1
-      obtain ⟨lv0, hlv0, row, _, rfl⟩ := hlv1
-      exact ⟨lv0, hlv0, row :: ext2, by simp [List.append_assoc]⟩
-    | leftJoin is on =>
-      simp only [evalFroms] at h
-      obtain ⟨lv1, hlv1, ext2, rfl⟩ := ih _ lv' h
-      simp only [List.mem_flatMap] at hlv1
-      obtain ⟨lv0, hlv0, hms⟩ := hlv1
-      split at hms
-      · simp only [List.mem_singleton] at hms; subst hms
-        exact ⟨lv0, hlv0, (is.map fun _ => nullRow) ++ ext2, by simp [List.append_assoc]⟩
-      · simp only [List.mem_filter] at hms
-        obtain ⟨lv2, hlv2, ext1, rfl, _⟩ := crossItems_extends db S is [lv0] lv1 hms.1
-        simp only [List.mem_singleton] at hlv2; subst hlv2
-        exact ⟨lv2, hlv0, ext1 ++ ext2, by simp [List.append_assoc]⟩
-
-private theorem evalFroms_length (db : Tables α) (S : Stack α) (fs : List From) (pos : Nat) :
-    ∀ (acc : List (Level α)), (∀ lv ∈ acc, lv.length = pos) →
-      ∀ lv' ∈ evalFroms db S fs acc, lv'.length = pos + fs.foldl (fun n f => n + f.width) 0 := by
-  induction fs generalizing pos with
-  | nil =>
-    intro acc hacc lv' hlv'
-    simpa using hacc lv' hlv'
-  | cons fr rest ih =>
-    intro acc hacc lv' hlv'
-    have hfold : ∀ (init : Nat) (l : List From),
-        l.foldl (fun n f => n + f.width) init = init + l.foldl (fun n f => n + f.width) 0 := by
-      intro init l
-      induction l generalizing init with
-      | nil => simp
-      | cons x xs ihx =>
-        simp only [List.foldl_cons]
-        rw [ihx (init + x.width), ihx (0 + x.width)]
-        omega
-    simp only [List.foldl_cons]
-    rw [hfold (0 + fr.width) rest]
-    cases fr with
-    | item i =>
-      simp only [evalFroms] at hlv'
-      have hnext : ∀ lv1 ∈ acc.flatMap (fun lv => (evalItem db S lv i).map fun row => lv ++ [row]),
-          lv1.length = pos + 1 := by
-        intro lv1 h1
-        simp only [List.mem_flatMap, List.mem_map] at h1
-        obtain ⟨lv0, hlv0, row, _, rfl⟩ := h1
-        simp [hacc lv0 hlv0]
-      have hres := ih (pos + 1) _ hnext lv' hlv'
-      simp only [From.width] at hres ⊢
-      omega
-    | leftJoin is on =>
-      simp only [evalFroms] at hlv'
-      have hnext : ∀ lv1 ∈ acc.flatMap (fun lv =>
-            let ms := (crossItems db S is [lv]).filter fun lv' => isTrue (evalExpr db (S ++ [lv']) [] on)
-            if ms.isEmpty then [lv ++ is.map fun _ => nullRow] else ms),
-          lv1.length = pos + is.length := by
-        intro lv1 h1
-        simp only [List.mem_flatMap] at h1
-        obtain ⟨lv0, hlv0, hms⟩ := h1
-        split at hms
-        · simp only [List.mem_singleton] at hms; subst hms
-          simp [hacc lv0 hlv0]
-        · simp only [List.mem_filter] at hms
-          obtain ⟨lv2, hlv2, ext1, rfl, hlen1⟩ := crossItems_extends db S is [lv0] lv1 hms.1
-          simp only [List.mem_singleton] at hlv2; subst hlv2
-          simp [hacc lv2 hlv0, hlen1]
-      have hres := ih (pos + is.length) _ hnext lv' hlv'
-      simp only [From.width] at hres ⊢
-      omega
-
 private theorem lookupCell_evalNamedExprs_of_find (db : Tables α) (S : Stack α)
     (sc : List (String × Expr)) (col : String) (e : Expr)
     (h : sc.find? (·.1 == col) = some (col, e)) :
@@ -883,8 +781,7 @@ private theorem push_one_recKeyCond (db : Tables α) (S : Stack α)
         isTrue (evalExpr db (S ++ [lv']) [] cond) =
         isTrue (cmpCell .eq (row ("t." ++ tCol)) (evalExpr db (S ++ [lv]) [] rhs)) := by
       intro row lv' hlv'
-      obtain ⟨lv1, hlv1, ext, rfl⟩ := evalFroms_extends db S restFroms [lv ++ [row]] lv' hlv'
-      simp only [List.mem_singleton] at hlv1; subst hlv1
+      obtain ⟨ext, rfl, _⟩ := evalFroms_prefix db S restFroms (lv ++ [row]) lv' hlv'
       have hassoc : (lv ++ [row]) ++ ext = lv ++ (row :: ext) := by simp [List.append_assoc]
       have hcol_val : evalExpr db (S ++ [(lv ++ [row]) ++ ext]) [] (.col S.length pos ("t." ++ tCol)) =
           row ("t." ++ tCol) := by
@@ -1037,9 +934,8 @@ private theorem pushRecFroms_sound (db : Tables α) (S : Stack α) :
     · simp only [List.mem_singleton] at hms; subst hms
       simp [hacc lv0 hlv0]
     · simp only [List.mem_filter] at hms
-      obtain ⟨lv2, hlv2, ext1, rfl, hlen1⟩ := crossItems_extends db S is [lv0] lv1 hms.1
-      simp only [List.mem_singleton] at hlv2; subst hlv2
-      simp [hacc lv2 hlv0, hlen1]
+      obtain ⟨ext1, rfl, hlen1⟩ := crossItems_prefix db S is lv0 lv1 hms.1
+      simp [hacc lv0 hlv0, hlen1]
 
 private theorem itemListRecPushdown_map_nullRow (lvl : Nat) :
     ∀ is : List Item, (itemListRecPushdown lvl is).map (fun _ => (nullRow : Row α)) =
