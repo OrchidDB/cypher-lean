@@ -275,10 +275,14 @@ def main():
     p.add_argument('--merge', action='store_true', help='Run the MERGE feature scenarios')
     p.add_argument('--postgres-graph-probe', type=Path,
                    help='Run MERGE through the public OrchidDB PostgreSQL graph API')
+    p.add_argument('--postgres-mapped', action='store_true',
+                   help='Use application-owned PostgreSQL tables in the graph probe')
     a = p.parse_args()
     if a.seed < 0: p.error('--seed must be nonnegative')
     if a.postgres_graph_probe and not a.merge:
         p.error('--postgres-graph-probe requires --merge')
+    if a.postgres_mapped and not a.postgres_graph_probe:
+        p.error('--postgres-mapped requires --postgres-graph-probe')
     cases = [c for c in json.loads(a.catalog.read_text())['cases'] if c['suite'] == 'opencypher' and a.filter in c['id']]
     if a.merge:
         cases = [c for c in cases if '/clauses/merge/' in c['id']]
@@ -286,6 +290,8 @@ def main():
     if a.limit: cases = cases[:a.limit]
     command = ([str(a.postgres_graph_probe.resolve()), str(BINARY)] if a.postgres_graph_probe
                else [str(BINARY), '--spec-server'])
+    if a.postgres_mapped:
+        command.append('--mapped')
     encode, decode = (json.dumps, json.loads) if a.postgres_graph_probe else (sexp.dumps, sexp.loads)
     start = lambda: subprocess.Popen(command, stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, text=True)

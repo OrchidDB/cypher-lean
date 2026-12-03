@@ -416,13 +416,16 @@ Lean evaluates fixture setup in memory. OrchidDB maps the fixture into typed tem
 
 The pinned openCypher 9 run passed all 3,579 read-only cases, including 36 procedure cases and 655 error expectations.
 
-The Lean reference evaluator passes all 75 scenarios in the pinned openCypher 9 `MERGE` feature files. The same harness verifies the public OrchidDB managed PostgreSQL graph API. It reads the durable graph before and after execution to check graph changes, and runs follow-up reads through a fresh graph handle. The mapped SQL compiler supports read workloads over application-owned tables.
+All 75 scenarios in the pinned openCypher 9 `MERGE` feature files pass in the Lean reference evaluator and through OrchidDB's managed and mapped PostgreSQL graph APIs. The harness reads the database before and after execution to check graph changes and runs follow-up reads through a fresh graph handle. Use `--postgres-mapped` to run against application tables registered with the mapped API.
 
 ```bash
 python3 tools/tck_spec.py --merge --out target/merge-opencypher.json
 cargo build --manifest-path ../orchiddb/Cargo.toml --example postgres_graph_probe
 python3 tools/tck_spec.py --merge --postgres-graph-probe ../orchiddb/target/debug/examples/postgres_graph_probe \
   --out target/merge-postgres-public.json
+python3 tools/tck_spec.py --merge --postgres-mapped \
+  --postgres-graph-probe ../orchiddb/target/debug/examples/postgres_graph_probe \
+  --out target/merge-postgres-mapped.json
 ```
 
 The mapped PostgreSQL compiler can traverse relationships across physical tables and return named paths, including zero-hop paths. PostgreSQL tracks visited relationship identities and preserves segment direction and order for `nodes(p)` and `relationships(p)`. Node, relationship, and path identities are carried through lists, aggregates, `DISTINCT`, and `UNION`, then removed from the returned JSONB. `ORDER BY` can use projected aggregates and, with an ungrouped projection, bindings from the input scope. The compiler theorem covers `compileOptimized`, and the PostgreSQL corpus exercises the additional mapped result path. [Mapped result compiler](CypherLean/MappedResults.lean)
