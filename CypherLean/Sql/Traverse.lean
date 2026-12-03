@@ -1261,4 +1261,373 @@ end
 
 end TransformDerivedSound
 
+/-! ## 4. Flat-expression combinators (`flatAll`, `flatCollect`, `flatMapCols`)
+
+For expressions with no subqueries (`.exists` / `.sub`), structural recursion
+over `Expr`, `List (Expr × Expr)`, and `List Expr` suffices directly without
+`Nat.strongRecOn`. -/
+
+/-- How `flatAll` handles `.countStar` and `.agg`. -/
+inductive AggMode where
+  | recurse  -- check aggregate body (e.g. `Expr.flat`, `Expr.noPosFrom`)
+  | skip     -- accept `.agg` without checking body (e.g. `Expr.noBareCol` on empty group)
+  | reject   -- reject `.countStar` and `.agg` (e.g. `Expr.liftable`)
+
+mutual
+def Expr.flatAll (agg : AggMode) (p : Nat → Nat → String → Bool) : Expr → Bool
+  | .col l pos c => p l pos c
+  | .lit _ => true
+  | .countStar => match agg with | .reject => false | _ => true
+  | .agg _ a => match agg with | .recurse => a.flatAll agg p | .skip => true | .reject => false
+  | .cmp _ a b | .arith _ a b | .and a b | .or a b | .strPred _ a b =>
+    a.flatAll agg p && b.flatAll agg p
+  | .not a | .isNull a | .isNotNull a | .size a | .abs a => a.flatAll agg p
+  | .caseWhen arms e => armsFlatAll agg p arms && e.flatAll agg p
+  | .array xs | .fn _ xs => exprsFlatAll agg p xs
+  | .exists _ | .sub _ => false
+
+def armsFlatAll (agg : AggMode) (p : Nat → Nat → String → Bool) : List (Expr × Expr) → Bool
+  | [] => true
+  | (c, v) :: rest => c.flatAll agg p && v.flatAll agg p && armsFlatAll agg p rest
+
+def exprsFlatAll (agg : AggMode) (p : Nat → Nat → String → Bool) : List Expr → Bool
+  | [] => true
+  | e :: rest => e.flatAll agg p && exprsFlatAll agg p rest
+end
+
+@[simp] theorem exprsFlatAll_nil (agg : AggMode) (p : Nat → Nat → String → Bool) :
+    exprsFlatAll agg p [] = true := rfl
+@[simp] theorem exprsFlatAll_cons (agg : AggMode) (p : Nat → Nat → String → Bool)
+    (e : Expr) (rest : List Expr) :
+    exprsFlatAll agg p (e :: rest) = (e.flatAll agg p && exprsFlatAll agg p rest) := rfl
+
+mutual
+theorem Expr.flatAll_mono {agg : AggMode} {p q : Nat → Nat → String → Bool}
+    (hpq : ∀ l pos c, p l pos c = true → q l pos c = true) :
+    ∀ e : Expr, e.flatAll agg p = true → e.flatAll agg q = true
+  | .col l pos c, h => hpq l pos c h
+  | .lit _, _ => rfl
+  | .countStar, h => h
+  | .agg _ a, h => by
+    cases agg with
+    | recurse => exact a.flatAll_mono hpq h
+    | skip => rfl
+    | reject => exact h
+  | .cmp _ a b, h | .arith _ a b, h | .and a b, h | .or a b, h | .strPred _ a b, h => by
+    simp only [Expr.flatAll, Bool.and_eq_true] at h ⊢
+    exact ⟨a.flatAll_mono hpq h.1, b.flatAll_mono hpq h.2⟩
+  | .not a, h | .isNull a, h | .isNotNull a, h | .size a, h | .abs a, h =>
+    a.flatAll_mono hpq h
+  | .caseWhen arms e, h => by
+    simp only [Expr.flatAll, Bool.and_eq_true] at h ⊢
+    exact ⟨armsFlatAll_mono hpq arms h.1, e.flatAll_mono hpq h.2⟩
+  | .array xs, h | .fn _ xs, h => exprsFlatAll_mono hpq xs h
+  | .exists _, h | .sub _, h => h
+
+theorem armsFlatAll_mono {agg : AggMode} {p q : Nat → Nat → String → Bool}
+    (hpq : ∀ l pos c, p l pos c = true → q l pos c = true) :
+    ∀ arms : List (Expr × Expr), armsFlatAll agg p arms = true → armsFlatAll agg q arms = true
+  | [], _ => rfl
+  | (c, v) :: rest, h => by
+    simp only [armsFlatAll, Bool.and_eq_true] at h ⊢
+    exact ⟨⟨c.flatAll_mono hpq h.1.1, v.flatAll_mono hpq h.1.2⟩, armsFlatAll_mono hpq rest h.2⟩
+
+theorem exprsFlatAll_mono {agg : AggMode} {p q : Nat → Nat → String → Bool}
+    (hpq : ∀ l pos c, p l pos c = true → q l pos c = true) :
+    ∀ xs : List Expr, exprsFlatAll agg p xs = true → exprsFlatAll agg q xs = true
+  | [], _ => rfl
+  | e :: rest, h => by
+    simp only [exprsFlatAll, Bool.and_eq_true] at h ⊢
+    exact ⟨e.flatAll_mono hpq h.1, exprsFlatAll_mono hpq rest h.2⟩
+end
+
+mutual
+def Expr.flatCollect {β : Type} (f : Nat → Nat → String → List β) : Expr → List β
+  | .col l pos c => f l pos c
+  | .lit _ | .countStar | .exists _ | .sub _ => []
+  | .cmp _ a b | .arith _ a b | .and a b | .or a b | .strPred _ a b =>
+    a.flatCollect f ++ b.flatCollect f
+  | .not a | .isNull a | .isNotNull a | .size a | .abs a | .agg _ a => a.flatCollect f
+  | .caseWhen arms e => armsFlatCollect f arms ++ e.flatCollect f
+  | .array xs | .fn _ xs => exprsFlatCollect f xs
+
+def armsFlatCollect {β : Type} (f : Nat → Nat → String → List β) : List (Expr × Expr) → List β
+  | [] => []
+  | (c, v) :: rest => c.flatCollect f ++ v.flatCollect f ++ armsFlatCollect f rest
+
+def exprsFlatCollect {β : Type} (f : Nat → Nat → String → List β) : List Expr → List β
+  | [] => []
+  | e :: rest => e.flatCollect f ++ exprsFlatCollect f rest
+end
+
+abbrev Expr.flatCols (e : Expr) : List (Nat × Nat × String) :=
+  e.flatCollect fun l pos c => [(l, pos, c)]
+abbrev armsFlatCols (arms : List (Expr × Expr)) : List (Nat × Nat × String) :=
+  armsFlatCollect (fun l pos c => [(l, pos, c)]) arms
+abbrev exprsFlatCols (xs : List Expr) : List (Nat × Nat × String) :=
+  exprsFlatCollect (fun l pos c => [(l, pos, c)]) xs
+
+mutual
+theorem mem_flatCollect_of_mem_flatCols {β : Type} {f : Nat → Nat → String → List β} :
+    ∀ (e : Expr) {l pos : Nat} {c : String} {x : β},
+      (l, pos, c) ∈ e.flatCols → x ∈ f l pos c → x ∈ e.flatCollect f
+  | .col .., _, _, _, _, hm, hx => by
+    simp only [Expr.flatCols, Expr.flatCollect, List.mem_singleton, Prod.mk.injEq] at hm
+    obtain ⟨rfl, rfl, rfl⟩ := hm; exact hx
+  | .lit _, _, _, _, _, hm, _ | .countStar, _, _, _, _, hm, _
+  | .exists _, _, _, _, _, hm, _ | .sub _, _, _, _, _, hm, _ => by
+    simp [Expr.flatCols, Expr.flatCollect] at hm
+  | .cmp _ a b, _, _, _, _, hm, hx | .arith _ a b, _, _, _, _, hm, hx
+  | .and a b, _, _, _, _, hm, hx | .or a b, _, _, _, _, hm, hx | .strPred _ a b, _, _, _, _, hm, hx => by
+    simp only [Expr.flatCols, Expr.flatCollect, List.mem_append] at hm ⊢
+    exact hm.elim (fun h => .inl (mem_flatCollect_of_mem_flatCols a h hx))
+      (fun h => .inr (mem_flatCollect_of_mem_flatCols b h hx))
+  | .not a, _, _, _, _, hm, hx | .isNull a, _, _, _, _, hm, hx | .isNotNull a, _, _, _, _, hm, hx
+  | .size a, _, _, _, _, hm, hx | .abs a, _, _, _, _, hm, hx | .agg _ a, _, _, _, _, hm, hx =>
+    mem_flatCollect_of_mem_flatCols a hm hx
+  | .caseWhen arms e, _, _, _, _, hm, hx => by
+    simp only [Expr.flatCols, Expr.flatCollect, List.mem_append] at hm ⊢
+    exact hm.elim (fun h => .inl (mem_armsFlatCollect_of_mem_armsFlatCols arms h hx))
+      (fun h => .inr (mem_flatCollect_of_mem_flatCols e h hx))
+  | .array xs, _, _, _, _, hm, hx | .fn _ xs, _, _, _, _, hm, hx =>
+    mem_exprsFlatCollect_of_mem_exprsFlatCols xs hm hx
+
+theorem mem_armsFlatCollect_of_mem_armsFlatCols {β : Type} {f : Nat → Nat → String → List β} :
+    ∀ (arms : List (Expr × Expr)) {l pos : Nat} {c : String} {x : β},
+      (l, pos, c) ∈ armsFlatCols arms → x ∈ f l pos c → x ∈ armsFlatCollect f arms
+  | [], _, _, _, _, hm, _ => by simp [armsFlatCols, armsFlatCollect] at hm
+  | (cond, val) :: rest, _, _, _, _, hm, hx => by
+    simp only [armsFlatCols, armsFlatCollect, List.mem_append] at hm ⊢
+    rcases hm with (h | h) | h
+    · exact .inl (.inl (mem_flatCollect_of_mem_flatCols cond h hx))
+    · exact .inl (.inr (mem_flatCollect_of_mem_flatCols val h hx))
+    · exact .inr (mem_armsFlatCollect_of_mem_armsFlatCols rest h hx)
+
+theorem mem_exprsFlatCollect_of_mem_exprsFlatCols {β : Type} {f : Nat → Nat → String → List β} :
+    ∀ (xs : List Expr) {l pos : Nat} {c : String} {x : β},
+      (l, pos, c) ∈ exprsFlatCols xs → x ∈ f l pos c → x ∈ exprsFlatCollect f xs
+  | [], _, _, _, _, hm, _ => by simp [exprsFlatCols, exprsFlatCollect] at hm
+  | e :: rest, _, _, _, _, hm, hx => by
+    simp only [exprsFlatCols, exprsFlatCollect, List.mem_append] at hm ⊢
+    exact hm.elim (fun h => .inl (mem_flatCollect_of_mem_flatCols e h hx))
+      (fun h => .inr (mem_exprsFlatCollect_of_mem_exprsFlatCols rest h hx))
+end
+
+mutual
+def Expr.flatMapCols (f : Nat → Nat → String → Expr) : Expr → Expr
+  | .col l pos c => f l pos c
+  | .lit v => .lit v
+  | .countStar => .countStar
+  | .cmp op a b => .cmp op (a.flatMapCols f) (b.flatMapCols f)
+  | .arith op a b => .arith op (a.flatMapCols f) (b.flatMapCols f)
+  | .and a b => .and (a.flatMapCols f) (b.flatMapCols f)
+  | .or a b => .or (a.flatMapCols f) (b.flatMapCols f)
+  | .strPred op a b => .strPred op (a.flatMapCols f) (b.flatMapCols f)
+  | .not a => .not (a.flatMapCols f)
+  | .isNull a => .isNull (a.flatMapCols f)
+  | .isNotNull a => .isNotNull (a.flatMapCols f)
+  | .size a => .size (a.flatMapCols f)
+  | .abs a => .abs (a.flatMapCols f)
+  | .agg fn a => .agg fn (a.flatMapCols f)
+  | .caseWhen arms e => .caseWhen (armsFlatMapCols f arms) (e.flatMapCols f)
+  | .array xs => .array (exprsFlatMapCols f xs)
+  | .fn n xs => .fn n (exprsFlatMapCols f xs)
+  | .exists q => .exists q
+  | .sub q => .sub q
+
+def armsFlatMapCols (f : Nat → Nat → String → Expr) : List (Expr × Expr) → List (Expr × Expr)
+  | [] => []
+  | (c, v) :: rest => (c.flatMapCols f, v.flatMapCols f) :: armsFlatMapCols f rest
+
+def exprsFlatMapCols (f : Nat → Nat → String → Expr) : List Expr → List Expr
+  | [] => []
+  | e :: rest => e.flatMapCols f :: exprsFlatMapCols f rest
+end
+
+mutual
+theorem Expr.flatMapCols_id : ∀ e : Expr, e.flatMapCols Expr.col = e
+  | .col .. | .lit _ | .countStar | .exists _ | .sub _ => rfl
+  | .cmp _ a b | .arith _ a b | .and a b | .or a b | .strPred _ a b => by
+    simp [Expr.flatMapCols, a.flatMapCols_id, b.flatMapCols_id]
+  | .not a | .isNull a | .isNotNull a | .size a | .abs a | .agg _ a => by
+    simp [Expr.flatMapCols, a.flatMapCols_id]
+  | .caseWhen arms e => by simp [Expr.flatMapCols, armsFlatMapCols_id arms, e.flatMapCols_id]
+  | .array xs | .fn _ xs => by simp [Expr.flatMapCols, exprsFlatMapCols_id xs]
+
+theorem armsFlatMapCols_id : ∀ arms : List (Expr × Expr), armsFlatMapCols Expr.col arms = arms
+  | [] => rfl
+  | (c, v) :: rest => by simp [armsFlatMapCols, c.flatMapCols_id, v.flatMapCols_id, armsFlatMapCols_id rest]
+
+theorem exprsFlatMapCols_id : ∀ xs : List Expr, exprsFlatMapCols Expr.col xs = xs
+  | [] => rfl
+  | e :: rest => by simp [exprsFlatMapCols, e.flatMapCols_id, exprsFlatMapCols_id rest]
+end
+
+section FlatMapColsSound
+variable {α : Type} [Scalar α] [DecidableEq α]
+
+mutual
+theorem evalExpr_flatMapCols {db : Tables α} {agg : AggMode} {p : Nat → Nat → String → Bool}
+    {f : Nat → Nat → String → Expr} {R : Stack α → Stack α → Prop} {Q : Nat → Nat → String → Prop}
+    (hcol : ∀ (S1 S2 : Stack α) (grp2 : List (Level α)) (l pos : Nat) (c : String),
+      R S1 S2 → p l pos c = true → Q l pos c →
+      evalExpr db S2 grp2 (f l pos c) = lookupCol S1 l pos c)
+    {S1 S2 : Stack α} {grp1 grp2 : List (Level α)}
+    (hR : R S1 S2)
+    (hgrp : Forall2 (fun l1 l2 => R (S1.dropLast ++ [l1]) (S2.dropLast ++ [l2])) grp1 grp2)
+    (hskip : agg = .skip → grp1 = [] ∧ grp2 = []) :
+    ∀ e : Expr, e.flatAll agg p = true →
+      (∀ l pos c, (l, pos, c) ∈ e.flatCols → Q l pos c) →
+      evalExpr db S2 grp2 (e.flatMapCols f) = evalExpr db S1 grp1 e
+  | .col l pos c, hp, hQ =>
+    hcol S1 S2 grp2 l pos c hR hp (hQ l pos c (by simp [Expr.flatCols, Expr.flatCollect]))
+  | .lit _, _, _ => rfl
+  | .countStar, hp, _ => by
+    cases agg with
+    | reject => simp [Expr.flatAll] at hp
+    | recurse | skip => simp only [Expr.flatMapCols, evalExpr, forall2_length hgrp]
+  | .cmp _ a b, hp, hQ | .arith _ a b, hp, hQ | .and a b, hp, hQ
+  | .or a b, hp, hQ | .strPred _ a b, hp, hQ => by
+    simp only [Expr.flatAll, Bool.and_eq_true] at hp
+    simp only [Expr.flatMapCols, evalExpr,
+      evalExpr_flatMapCols hcol hR hgrp hskip a hp.1
+        (fun l pos c hm => hQ l pos c (by simp [Expr.flatCols, Expr.flatCollect, hm])),
+      evalExpr_flatMapCols hcol hR hgrp hskip b hp.2
+        (fun l pos c hm => hQ l pos c (by simp [Expr.flatCols, Expr.flatCollect, hm]))]
+  | .not a, hp, hQ | .isNull a, hp, hQ | .isNotNull a, hp, hQ
+  | .size a, hp, hQ | .abs a, hp, hQ => by
+    simp only [Expr.flatAll] at hp
+    simp only [Expr.flatMapCols, evalExpr, evalExpr_flatMapCols hcol hR hgrp hskip a hp hQ]
+  | .caseWhen arms e, hp, hQ => by
+    simp only [Expr.flatAll, Bool.and_eq_true] at hp
+    simp only [Expr.flatMapCols, evalExpr,
+      evalArms_flatMapCols hcol hR hgrp hskip arms hp.1
+        (fun l pos c hm => hQ l pos c (by simp [Expr.flatCols, Expr.flatCollect, hm])),
+      evalExpr_flatMapCols hcol hR hgrp hskip e hp.2
+        (fun l pos c hm => hQ l pos c (by simp [Expr.flatCols, Expr.flatCollect, hm]))]
+  | .array xs, hp, hQ | .fn _ xs, hp, hQ => by
+    simp only [Expr.flatAll] at hp
+    simp only [Expr.flatMapCols, evalExpr, evalValues_flatMapCols hcol hR hgrp hskip xs hp hQ]
+  | .agg fn a, hp, hQ => by
+    cases agg with
+    | reject => simp [Expr.flatAll] at hp
+    | skip =>
+      obtain ⟨rfl, rfl⟩ := hskip rfl
+      rfl
+    | recurse =>
+      simp only [Expr.flatAll] at hp
+      simp only [Expr.flatMapCols, evalExpr]
+      congr 1
+      exact (forall2_map_eq (R := fun l1 l2 => R (S1.dropLast ++ [l1]) (S2.dropLast ++ [l2]))
+        (fun l1 l2 hl => (evalExpr_flatMapCols hcol hl .nil (by intro h; cases h) a hp hQ).symm) hgrp).symm
+  | .exists _, hp, _ | .sub _, hp, _ => by simp [Expr.flatAll] at hp
+
+theorem evalArms_flatMapCols {db : Tables α} {agg : AggMode} {p : Nat → Nat → String → Bool}
+    {f : Nat → Nat → String → Expr} {R : Stack α → Stack α → Prop} {Q : Nat → Nat → String → Prop}
+    (hcol : ∀ (S1 S2 : Stack α) (grp2 : List (Level α)) (l pos : Nat) (c : String),
+      R S1 S2 → p l pos c = true → Q l pos c →
+      evalExpr db S2 grp2 (f l pos c) = lookupCol S1 l pos c)
+    {S1 S2 : Stack α} {grp1 grp2 : List (Level α)}
+    (hR : R S1 S2)
+    (hgrp : Forall2 (fun l1 l2 => R (S1.dropLast ++ [l1]) (S2.dropLast ++ [l2])) grp1 grp2)
+    (hskip : agg = .skip → grp1 = [] ∧ grp2 = []) :
+    ∀ arms : List (Expr × Expr), armsFlatAll agg p arms = true →
+      (∀ l pos c, (l, pos, c) ∈ armsFlatCols arms → Q l pos c) →
+      evalArms db S2 grp2 (armsFlatMapCols f arms) = evalArms db S1 grp1 arms
+  | [], _, _ => rfl
+  | (c, v) :: rest, hp, hQ => by
+    simp only [armsFlatAll, Bool.and_eq_true] at hp
+    simp only [armsFlatMapCols, evalArms,
+      evalExpr_flatMapCols hcol hR hgrp hskip c hp.1.1
+        (fun l pos col hm => hQ l pos col (by simp [armsFlatCols, armsFlatCollect, hm])),
+      evalExpr_flatMapCols hcol hR hgrp hskip v hp.1.2
+        (fun l pos col hm => hQ l pos col (by simp [armsFlatCols, armsFlatCollect, hm])),
+      evalArms_flatMapCols hcol hR hgrp hskip rest hp.2
+        (fun l pos col hm => hQ l pos col (by simp [armsFlatCols, armsFlatCollect, hm]))]
+
+theorem evalValues_flatMapCols {db : Tables α} {agg : AggMode} {p : Nat → Nat → String → Bool}
+    {f : Nat → Nat → String → Expr} {R : Stack α → Stack α → Prop} {Q : Nat → Nat → String → Prop}
+    (hcol : ∀ (S1 S2 : Stack α) (grp2 : List (Level α)) (l pos : Nat) (c : String),
+      R S1 S2 → p l pos c = true → Q l pos c →
+      evalExpr db S2 grp2 (f l pos c) = lookupCol S1 l pos c)
+    {S1 S2 : Stack α} {grp1 grp2 : List (Level α)}
+    (hR : R S1 S2)
+    (hgrp : Forall2 (fun l1 l2 => R (S1.dropLast ++ [l1]) (S2.dropLast ++ [l2])) grp1 grp2)
+    (hskip : agg = .skip → grp1 = [] ∧ grp2 = []) :
+    ∀ xs : List Expr, exprsFlatAll agg p xs = true →
+      (∀ l pos c, (l, pos, c) ∈ exprsFlatCols xs → Q l pos c) →
+      evalValues db S2 grp2 (exprsFlatMapCols f xs) = evalValues db S1 grp1 xs
+  | [], _, _ => rfl
+  | e :: rest, hp, hQ => by
+    simp only [exprsFlatAll, Bool.and_eq_true] at hp
+    simp only [exprsFlatMapCols, evalValues,
+      evalExpr_flatMapCols hcol hR hgrp hskip e hp.1
+        (fun l pos c hm => hQ l pos c (by simp [exprsFlatCols, exprsFlatCollect, hm])),
+      evalValues_flatMapCols hcol hR hgrp hskip rest hp.2
+        (fun l pos c hm => hQ l pos c (by simp [exprsFlatCols, exprsFlatCollect, hm]))]
+end
+
+theorem evalExpr_flatAll_congr {db : Tables α} {p : Nat → Nat → String → Bool}
+    {S1 S2 : Stack α}
+    (hcol : ∀ l pos c, p l pos c = true → lookupCol S2 l pos c = lookupCol S1 l pos c)
+    (e : Expr) (hp : e.flatAll .recurse p = true) :
+    evalExpr db S2 [] e = evalExpr db S1 [] e := by
+  simpa only [e.flatMapCols_id] using
+    evalExpr_flatMapCols (db := db) (f := Expr.col) (R := fun A B => A = S1 ∧ B = S2) (Q := fun _ _ _ => True)
+      (fun _ _ _ l pos c hAB hp' _ => by rcases hAB with ⟨rfl, rfl⟩; exact hcol l pos c hp')
+      ⟨rfl, rfl⟩ .nil (by intro h; cases h) e hp (fun _ _ _ _ => trivial)
+
+end FlatMapColsSound
+
+mutual
+theorem Expr.flatAll_flatMapCols {agg : AggMode} {p q : Nat → Nat → String → Bool}
+    {f : Nat → Nat → String → Expr}
+    (hcol : ∀ l pos c, p l pos c = true → (f l pos c).flatAll .recurse q = true) :
+    ∀ e : Expr, e.flatAll agg p = true → agg ≠ .skip → (e.flatMapCols f).flatAll .recurse q = true
+  | .col l pos c, h, _ => hcol l pos c h
+  | .lit _, _, _ => rfl
+  | .countStar, _, _ => rfl
+  | .agg _ a, h, hns => by
+    cases agg with
+    | recurse => exact a.flatAll_flatMapCols hcol h hns
+    | skip => exact absurd rfl hns
+    | reject => simp [Expr.flatAll] at h
+  | .cmp _ a b, h, hns | .arith _ a b, h, hns | .and a b, h, hns
+  | .or a b, h, hns | .strPred _ a b, h, hns => by
+    simp only [Expr.flatAll, Bool.and_eq_true] at h
+    simp only [Expr.flatMapCols, Expr.flatAll, Bool.and_eq_true]
+    exact ⟨a.flatAll_flatMapCols hcol h.1 hns, b.flatAll_flatMapCols hcol h.2 hns⟩
+  | .not a, h, hns | .isNull a, h, hns | .isNotNull a, h, hns | .size a, h, hns | .abs a, h, hns =>
+    a.flatAll_flatMapCols hcol h hns
+  | .caseWhen arms e, h, hns => by
+    simp only [Expr.flatAll, Bool.and_eq_true] at h
+    simp only [Expr.flatMapCols, Expr.flatAll, Bool.and_eq_true]
+    exact ⟨armsFlatAll_flatMapCols hcol arms h.1 hns, e.flatAll_flatMapCols hcol h.2 hns⟩
+  | .array xs, h, hns | .fn _ xs, h, hns => exprsFlatAll_flatMapCols hcol xs h hns
+  | .exists _, h, _ | .sub _, h, _ => by simp [Expr.flatAll] at h
+
+theorem armsFlatAll_flatMapCols {agg : AggMode} {p q : Nat → Nat → String → Bool}
+    {f : Nat → Nat → String → Expr}
+    (hcol : ∀ l pos c, p l pos c = true → (f l pos c).flatAll .recurse q = true) :
+    ∀ arms : List (Expr × Expr), armsFlatAll agg p arms = true → agg ≠ .skip →
+      armsFlatAll .recurse q (armsFlatMapCols f arms) = true
+  | [], _, _ => rfl
+  | (c, v) :: rest, h, hns => by
+    simp only [armsFlatAll, Bool.and_eq_true] at h
+    simp only [armsFlatMapCols, armsFlatAll, Bool.and_eq_true]
+    exact ⟨⟨c.flatAll_flatMapCols hcol h.1.1 hns, v.flatAll_flatMapCols hcol h.1.2 hns⟩,
+      armsFlatAll_flatMapCols hcol rest h.2 hns⟩
+
+theorem exprsFlatAll_flatMapCols {agg : AggMode} {p q : Nat → Nat → String → Bool}
+    {f : Nat → Nat → String → Expr}
+    (hcol : ∀ l pos c, p l pos c = true → (f l pos c).flatAll .recurse q = true) :
+    ∀ xs : List Expr, exprsFlatAll agg p xs = true → agg ≠ .skip →
+      exprsFlatAll .recurse q (exprsFlatMapCols f xs) = true
+  | [], _, _ => rfl
+  | e :: rest, h, hns => by
+    simp only [exprsFlatAll, Bool.and_eq_true] at h
+    simp only [exprsFlatMapCols, exprsFlatAll, Bool.and_eq_true]
+    exact ⟨e.flatAll_flatMapCols hcol h.1 hns, exprsFlatAll_flatMapCols hcol rest h.2 hns⟩
+end
+
 end CypherLean.Sql

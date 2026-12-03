@@ -56,46 +56,20 @@ set_option linter.unusedSectionVars false
 
 /-! ## Flat expressions and the count-column substitution -/
 
-mutual
 /-- No subqueries. -/
-def Expr.flat : Expr → Bool
-  | .col .. | .lit _ | .countStar => true
-  | .cmp _ a b | .arith _ a b | .and a b | .or a b | .strPred _ a b => a.flat && b.flat
-  | .not a | .isNull a | .isNotNull a | .size a | .abs a | .agg _ a => a.flat
-  | .caseWhen arms e => armsFlat arms && e.flat
-  | .array xs | .fn _ xs => exprsFlat xs
-  | .exists _ | .sub _ => false
+abbrev Expr.flat (e : Expr) : Bool := e.flatAll .recurse (fun _ _ _ => true)
+abbrev armsFlat (arms : List (Expr × Expr)) : Bool := armsFlatAll .recurse (fun _ _ _ => true) arms
+abbrev exprsFlat (xs : List Expr) : Bool := exprsFlatAll .recurse (fun _ _ _ => true) xs
 
-def armsFlat : List (Expr × Expr) → Bool
-  | [] => true
-  | (c, v) :: rest => c.flat && v.flat && armsFlat rest
-
-def exprsFlat : List Expr → Bool
-  | [] => true
-  | e :: rest => e.flat && exprsFlat rest
-end
-
-mutual
 /-- No bare reference to `(0, p, _)` outside an aggregate (and no subqueries).
 On an empty group `[]`, `agg fn a` evaluates to `evalAgg fn []` regardless of `a`,
 so `substCnt p name` preserves evaluation on `[[]]` whenever `noBareCol p = true`. -/
-def Expr.noBareCol (p : Nat) : Expr → Bool
-  | .col l q _ => decide (¬ (l = 0 ∧ q = p))
-  | .lit _ | .countStar | .agg _ _ => true
-  | .cmp _ a b | .arith _ a b | .and a b | .or a b | .strPred _ a b => a.noBareCol p && b.noBareCol p
-  | .not a | .isNull a | .isNotNull a | .size a | .abs a => a.noBareCol p
-  | .caseWhen arms e => armsNoBareCol p arms && e.noBareCol p
-  | .array xs | .fn _ xs => exprsNoBareCol p xs
-  | .exists _ | .sub _ => false
-
-def armsNoBareCol (p : Nat) : List (Expr × Expr) → Bool
-  | [] => true
-  | (c, v) :: rest => c.noBareCol p && v.noBareCol p && armsNoBareCol p rest
-
-def exprsNoBareCol (p : Nat) : List Expr → Bool
-  | [] => true
-  | e :: rest => e.noBareCol p && exprsNoBareCol p rest
-end
+abbrev Expr.noBareCol (p : Nat) (e : Expr) : Bool :=
+  e.flatAll .skip (fun l q _ => decide (¬ (l = 0 ∧ q = p)))
+abbrev armsNoBareCol (p : Nat) (arms : List (Expr × Expr)) : Bool :=
+  armsFlatAll .skip (fun l q _ => decide (¬ (l = 0 ∧ q = p))) arms
+abbrev exprsNoBareCol (p : Nat) (xs : List Expr) : Bool :=
+  exprsFlatAll .skip (fun l q _ => decide (¬ (l = 0 ∧ q = p))) xs
 
 abbrev noColPred (lvl pos : Nat) : Nat → Nat → String → Bool :=
   fun l q _ => decide (¬ (l = lvl ∧ q = pos))
@@ -115,39 +89,17 @@ abbrev fromsNoColTop (p : Nat) (fs : List From) : Bool := fromsAllCols (some 0) 
 def zeroCol (p : Nat) (name : String) : Expr :=
   .caseWhen [(.isNull (.col 0 p name), .lit (.int 0))] (.col 0 p name)
 
-mutual
+abbrev substCntCol (p : Nat) (name : String) (l q : Nat) (c : String) : Expr :=
+  if l = 0 ∧ q = p then (if c = name then zeroCol p name else .lit .null) else .col l q c
+
 /-- Redirect top-level references to FROM position `p`: column `name` reads the
 count with `0` for a missing group; any other column of it reads NULL. -/
-def Expr.substCnt (p : Nat) (name : String) : Expr → Expr
-  | .col l q c =>
-    if l = 0 ∧ q = p then (if c = name then zeroCol p name else .lit .null) else .col l q c
-  | .lit v => .lit v
-  | .countStar => .countStar
-  | .cmp op a b => .cmp op (a.substCnt p name) (b.substCnt p name)
-  | .arith op a b => .arith op (a.substCnt p name) (b.substCnt p name)
-  | .and a b => .and (a.substCnt p name) (b.substCnt p name)
-  | .or a b => .or (a.substCnt p name) (b.substCnt p name)
-  | .strPred op a b => .strPred op (a.substCnt p name) (b.substCnt p name)
-  | .not a => .not (a.substCnt p name)
-  | .isNull a => .isNull (a.substCnt p name)
-  | .isNotNull a => .isNotNull (a.substCnt p name)
-  | .size a => .size (a.substCnt p name)
-  | .abs a => .abs (a.substCnt p name)
-  | .agg fn a => .agg fn (a.substCnt p name)
-  | .caseWhen arms e => .caseWhen (armsSubstCnt p name arms) (e.substCnt p name)
-  | .array xs => .array (exprsSubstCnt p name xs)
-  | .fn n xs => .fn n (exprsSubstCnt p name xs)
-  | .exists q => .exists q
-  | .sub q => .sub q
-
-def armsSubstCnt (p : Nat) (name : String) : List (Expr × Expr) → List (Expr × Expr)
-  | [] => []
-  | (c, v) :: rest => (c.substCnt p name, v.substCnt p name) :: armsSubstCnt p name rest
-
-def exprsSubstCnt (p : Nat) (name : String) : List Expr → List Expr
-  | [] => []
-  | e :: rest => e.substCnt p name :: exprsSubstCnt p name rest
-end
+abbrev Expr.substCnt (p : Nat) (name : String) (e : Expr) : Expr :=
+  e.flatMapCols (substCntCol p name)
+abbrev armsSubstCnt (p : Nat) (name : String) (arms : List (Expr × Expr)) : List (Expr × Expr) :=
+  armsFlatMapCols (substCntCol p name) arms
+abbrev exprsSubstCnt (p : Nat) (name : String) (xs : List Expr) : List Expr :=
+  exprsFlatMapCols (substCntCol p name) xs
 
 /-! ## Semantics: substituted expressions on related rows -/
 
@@ -203,222 +155,39 @@ private theorem lookupCol_tail (lv : Level α) (l q : Nat) (c : String) (h : l �
   | zero => exact absurd rfl h
   | succ l => simp [lookupCol]
 
-private def SimP (db : Tables α) (p : Nat) (name : String) (n : Nat) : Prop :=
-  (∀ (e : Expr) (a b : Level α) (ga gb : List (Level α)), sizeOf e ≤ n → e.flat = true →
-    LevRel p name a b → Forall2 (LevRel p name) ga gb →
-    evalExpr db [b] gb (e.substCnt p name) = evalExpr db [a] ga e) ∧
-  (∀ (xs : List Expr) (a b : Level α) (ga gb : List (Level α)), sizeOf xs ≤ n → exprsFlat xs = true →
-    LevRel p name a b → Forall2 (LevRel p name) ga gb →
-    evalValues db [b] gb (exprsSubstCnt p name xs) = evalValues db [a] ga xs) ∧
-  (∀ (arms : List (Expr × Expr)) (a b : Level α) (ga gb : List (Level α)), sizeOf arms ≤ n →
-    armsFlat arms = true → LevRel p name a b → Forall2 (LevRel p name) ga gb →
-    evalArms db [b] gb (armsSubstCnt p name arms) = evalArms db [a] ga arms)
-
-private theorem sim_aux (db : Tables α) (p : Nat) (name : String) : ∀ n, SimP db p name n := fun n =>
-  Nat.strongRecOn (motive := SimP db p name) n fun n ih => by
-    have ihE := fun {m} (hm : m < n) => (ih m hm).1
-    have ihV := fun {m} (hm : m < n) => (ih m hm).2.1
-    have ihA := fun {m} (hm : m < n) => (ih m hm).2.2
-    refine ⟨?_, ?_, ?_⟩
-    · intro e a b ga gb hsz hf hab hg
-      cases e with
-      | col l q c =>
-        simp only [Expr.substCnt]
-        by_cases hlq : l = 0 ∧ q = p
-        · obtain ⟨rfl, rfl⟩ := hlq
-          simp only [and_self, if_true]
-          by_cases hc : c = name
-          · subst hc; simp only [if_true, evalExpr]; exact eval_zeroCol hab db gb
-          · simp only [hc, if_false, evalExpr, Scalar.ofLit_null]
-            exact (lookupCol_other hab c hc).symm
-        · simp only [hlq, if_false, evalExpr]; exact lookupCol_rel hab l q c hlq
-      | lit v => rfl
-      | countStar => simp only [Expr.substCnt, evalExpr, hg.length']
-      | cmp op x y =>
-        simp only [Expr.flat, Bool.and_eq_true] at hf
-        simp only [Expr.substCnt, evalExpr,
-          ihE (by simp at hsz; omega) x a b ga gb (Nat.le_refl _) hf.1 hab hg,
-          ihE (by simp at hsz; omega) y a b ga gb (Nat.le_refl _) hf.2 hab hg]
-      | arith op x y =>
-        simp only [Expr.flat, Bool.and_eq_true] at hf
-        simp only [Expr.substCnt, evalExpr,
-          ihE (by simp at hsz; omega) x a b ga gb (Nat.le_refl _) hf.1 hab hg,
-          ihE (by simp at hsz; omega) y a b ga gb (Nat.le_refl _) hf.2 hab hg]
-      | and x y =>
-        simp only [Expr.flat, Bool.and_eq_true] at hf
-        simp only [Expr.substCnt, evalExpr,
-          ihE (by simp at hsz; omega) x a b ga gb (Nat.le_refl _) hf.1 hab hg,
-          ihE (by simp at hsz; omega) y a b ga gb (Nat.le_refl _) hf.2 hab hg]
-      | or x y =>
-        simp only [Expr.flat, Bool.and_eq_true] at hf
-        simp only [Expr.substCnt, evalExpr,
-          ihE (by simp at hsz; omega) x a b ga gb (Nat.le_refl _) hf.1 hab hg,
-          ihE (by simp at hsz; omega) y a b ga gb (Nat.le_refl _) hf.2 hab hg]
-      | strPred op x y =>
-        simp only [Expr.flat, Bool.and_eq_true] at hf
-        simp only [Expr.substCnt, evalExpr,
-          ihE (by simp at hsz; omega) x a b ga gb (Nat.le_refl _) hf.1 hab hg,
-          ihE (by simp at hsz; omega) y a b ga gb (Nat.le_refl _) hf.2 hab hg]
-      | not x =>
-        simp only [Expr.flat] at hf
-        simp only [Expr.substCnt, evalExpr, ihE (by simp at hsz; omega) x a b ga gb (Nat.le_refl _) hf hab hg]
-      | isNull x =>
-        simp only [Expr.flat] at hf
-        simp only [Expr.substCnt, evalExpr, ihE (by simp at hsz; omega) x a b ga gb (Nat.le_refl _) hf hab hg]
-      | isNotNull x =>
-        simp only [Expr.flat] at hf
-        simp only [Expr.substCnt, evalExpr, ihE (by simp at hsz; omega) x a b ga gb (Nat.le_refl _) hf hab hg]
-      | size x =>
-        simp only [Expr.flat] at hf
-        simp only [Expr.substCnt, evalExpr, ihE (by simp at hsz; omega) x a b ga gb (Nat.le_refl _) hf hab hg]
-      | abs x =>
-        simp only [Expr.flat] at hf
-        simp only [Expr.substCnt, evalExpr, ihE (by simp at hsz; omega) x a b ga gb (Nat.le_refl _) hf hab hg]
-      | agg fn x =>
-        simp only [Expr.flat] at hf
-        have hda : ([a] : List (Level α)).dropLast = [] := rfl
-        have hdb : ([b] : List (Level α)).dropLast = [] := rfl
-        simp only [Expr.substCnt, evalExpr, hda, hdb, List.nil_append]
-        congr 1
-        exact (Forall2.map_eq' (fun u v huv =>
-          (ihE (by simp at hsz; omega) x u v [] [] (Nat.le_refl _) hf huv .nil).symm) hg).symm
-      | caseWhen arms d =>
-        simp only [Expr.flat, Bool.and_eq_true] at hf
-        simp only [Expr.substCnt, evalExpr,
-          ihA (by simp at hsz; omega) arms a b ga gb (Nat.le_refl _) hf.1 hab hg,
-          ihE (by simp at hsz; omega) d a b ga gb (Nat.le_refl _) hf.2 hab hg]
-      | array xs =>
-        simp only [Expr.flat] at hf
-        simp only [Expr.substCnt, evalExpr, ihV (by simp at hsz; omega) xs a b ga gb (Nat.le_refl _) hf hab hg]
-      | fn nm xs =>
-        simp only [Expr.flat] at hf
-        simp only [Expr.substCnt, evalExpr, ihV (by simp at hsz; omega) xs a b ga gb (Nat.le_refl _) hf hab hg]
-      | «exists» q => simp [Expr.flat] at hf
-      | sub q => simp [Expr.flat] at hf
-    · intro xs a b ga gb hsz hf hab hg
-      cases xs with
-      | nil => rfl
-      | cons x rest =>
-        simp only [exprsFlat, Bool.and_eq_true] at hf
-        simp only [exprsSubstCnt, evalValues,
-          ihE (by simp at hsz; omega) x a b ga gb (Nat.le_refl _) hf.1 hab hg,
-          ihV (by simp at hsz; omega) rest a b ga gb (Nat.le_refl _) hf.2 hab hg]
-    · intro arms a b ga gb hsz hf hab hg
-      cases arms with
-      | nil => rfl
-      | cons arm rest =>
-        obtain ⟨c, v⟩ := arm
-        simp only [armsFlat, Bool.and_eq_true] at hf
-        simp only [armsSubstCnt, evalArms,
-          ihE (by simp at hsz; omega) c a b ga gb (Nat.le_refl _) hf.1.1 hab hg,
-          ihE (by simp at hsz; omega) v a b ga gb (Nat.le_refl _) hf.1.2 hab hg,
-          ihA (by simp at hsz; omega) rest a b ga gb (Nat.le_refl _) hf.2 hab hg]
-
 theorem evalExpr_substCnt (db : Tables α) {p : Nat} {name : String} {e : Expr} (hf : e.flat = true)
     {a b : Level α} {ga gb : List (Level α)} (hab : LevRel p name a b) (hg : Forall2 (LevRel p name) ga gb) :
-    evalExpr db [b] gb (e.substCnt p name) = evalExpr db [a] ga e :=
-  (sim_aux db p name (sizeOf e)).1 e a b ga gb (Nat.le_refl _) hf hab hg
+    evalExpr db [b] gb (e.substCnt p name) = evalExpr db [a] ga e := by
+  let R : Stack α → Stack α → Prop := fun S1 S2 => ∃ u v, S1 = [u] ∧ S2 = [v] ∧ LevRel p name u v
+  have hgrp : Forall2 (fun l1 l2 => R ([a].dropLast ++ [l1]) ([b].dropLast ++ [l2])) ga gb := by
+    induction hg with
+    | nil => exact .nil
+    | cons h1 _ ih => exact .cons ⟨_, _, rfl, rfl, h1⟩ ih
+  refine evalExpr_flatMapCols (R := R) (Q := fun _ _ _ => True) ?_ ⟨a, b, rfl, rfl, hab⟩ hgrp
+    (by intro h; cases h) e hf (fun _ _ _ _ => trivial)
+  intro S1 S2 grp2 l q c hR _ _
+  obtain ⟨u, v, rfl, rfl, huv⟩ := hR
+  simp only [substCntCol]
+  by_cases hlq : l = 0 ∧ q = p
+  · obtain ⟨rfl, rfl⟩ := hlq
+    simp only [and_self, if_true]
+    by_cases hc : c = name
+    · subst hc; simp only [if_true, evalExpr]; exact eval_zeroCol huv db grp2
+    · simp only [hc, if_false, evalExpr, Scalar.ofLit_null]
+      exact (lookupCol_other huv c hc).symm
+  · simp only [hlq, if_false, evalExpr]; exact lookupCol_rel huv l q c hlq
 
 /-! ### Empty-group invariance for `groupBy = some []` -/
-
-private def EmptySimP (db : Tables α) (p : Nat) (name : String) (n : Nat) : Prop :=
-  (∀ (e : Expr), sizeOf e ≤ n → e.noBareCol p = true →
-    evalExpr db [[]] [] (e.substCnt p name) = evalExpr db [[]] [] e) ∧
-  (∀ (xs : List Expr), sizeOf xs ≤ n → exprsNoBareCol p xs = true →
-    evalValues db [[]] [] (exprsSubstCnt p name xs) = evalValues db [[]] [] xs) ∧
-  (∀ (arms : List (Expr × Expr)), sizeOf arms ≤ n → armsNoBareCol p arms = true →
-    evalArms db [[]] [] (armsSubstCnt p name arms) = evalArms db [[]] [] arms)
-
-private theorem empty_sim_aux (db : Tables α) (p : Nat) (name : String) : ∀ n, EmptySimP db p name n := fun n =>
-  Nat.strongRecOn (motive := EmptySimP db p name) n fun n ih => by
-    have ihE := fun {m} (hm : m < n) => (ih m hm).1
-    have ihV := fun {m} (hm : m < n) => (ih m hm).2.1
-    have ihA := fun {m} (hm : m < n) => (ih m hm).2.2
-    refine ⟨?_, ?_, ?_⟩
-    · intro e hsz hf
-      cases e with
-      | col l q c =>
-        simp only [Expr.noBareCol, decide_eq_true_eq] at hf
-        simp only [Expr.substCnt, hf, if_false]
-      | lit _ => rfl
-      | countStar => rfl
-      | agg fn x => rfl
-      | cmp op x y =>
-        simp only [Expr.noBareCol, Bool.and_eq_true] at hf
-        simp only [Expr.substCnt, evalExpr,
-          ihE (by simp at hsz; omega) x (Nat.le_refl _) hf.1,
-          ihE (by simp at hsz; omega) y (Nat.le_refl _) hf.2]
-      | arith op x y =>
-        simp only [Expr.noBareCol, Bool.and_eq_true] at hf
-        simp only [Expr.substCnt, evalExpr,
-          ihE (by simp at hsz; omega) x (Nat.le_refl _) hf.1,
-          ihE (by simp at hsz; omega) y (Nat.le_refl _) hf.2]
-      | and x y =>
-        simp only [Expr.noBareCol, Bool.and_eq_true] at hf
-        simp only [Expr.substCnt, evalExpr,
-          ihE (by simp at hsz; omega) x (Nat.le_refl _) hf.1,
-          ihE (by simp at hsz; omega) y (Nat.le_refl _) hf.2]
-      | or x y =>
-        simp only [Expr.noBareCol, Bool.and_eq_true] at hf
-        simp only [Expr.substCnt, evalExpr,
-          ihE (by simp at hsz; omega) x (Nat.le_refl _) hf.1,
-          ihE (by simp at hsz; omega) y (Nat.le_refl _) hf.2]
-      | strPred op x y =>
-        simp only [Expr.noBareCol, Bool.and_eq_true] at hf
-        simp only [Expr.substCnt, evalExpr,
-          ihE (by simp at hsz; omega) x (Nat.le_refl _) hf.1,
-          ihE (by simp at hsz; omega) y (Nat.le_refl _) hf.2]
-      | not x =>
-        simp only [Expr.noBareCol] at hf
-        simp only [Expr.substCnt, evalExpr, ihE (by simp at hsz; omega) x (Nat.le_refl _) hf]
-      | isNull x =>
-        simp only [Expr.noBareCol] at hf
-        simp only [Expr.substCnt, evalExpr, ihE (by simp at hsz; omega) x (Nat.le_refl _) hf]
-      | isNotNull x =>
-        simp only [Expr.noBareCol] at hf
-        simp only [Expr.substCnt, evalExpr, ihE (by simp at hsz; omega) x (Nat.le_refl _) hf]
-      | size x =>
-        simp only [Expr.noBareCol] at hf
-        simp only [Expr.substCnt, evalExpr, ihE (by simp at hsz; omega) x (Nat.le_refl _) hf]
-      | abs x =>
-        simp only [Expr.noBareCol] at hf
-        simp only [Expr.substCnt, evalExpr, ihE (by simp at hsz; omega) x (Nat.le_refl _) hf]
-      | caseWhen arms d =>
-        simp only [Expr.noBareCol, Bool.and_eq_true] at hf
-        simp only [Expr.substCnt, evalExpr,
-          ihA (by simp at hsz; omega) arms (Nat.le_refl _) hf.1,
-          ihE (by simp at hsz; omega) d (Nat.le_refl _) hf.2]
-      | array xs =>
-        simp only [Expr.noBareCol] at hf
-        simp only [Expr.substCnt, evalExpr, ihV (by simp at hsz; omega) xs (Nat.le_refl _) hf]
-      | fn nm xs =>
-        simp only [Expr.noBareCol] at hf
-        simp only [Expr.substCnt, evalExpr, ihV (by simp at hsz; omega) xs (Nat.le_refl _) hf]
-      | «exists» _ => simp [Expr.noBareCol] at hf
-      | sub _ => simp [Expr.noBareCol] at hf
-    · intro xs hsz hf
-      cases xs with
-      | nil => rfl
-      | cons x rest =>
-        simp only [exprsNoBareCol, Bool.and_eq_true] at hf
-        simp only [exprsSubstCnt, evalValues,
-          ihE (by simp at hsz; omega) x (Nat.le_refl _) hf.1,
-          ihV (by simp at hsz; omega) rest (Nat.le_refl _) hf.2]
-    · intro arms hsz hf
-      cases arms with
-      | nil => rfl
-      | cons arm rest =>
-        obtain ⟨c, v⟩ := arm
-        simp only [armsNoBareCol, Bool.and_eq_true] at hf
-        simp only [armsSubstCnt, evalArms,
-          ihE (by simp at hsz; omega) c (Nat.le_refl _) hf.1.1,
-          ihE (by simp at hsz; omega) v (Nat.le_refl _) hf.1.2,
-          ihA (by simp at hsz; omega) rest (Nat.le_refl _) hf.2]
 
 theorem evalExpr_substCnt_empty (db : Tables α) {p : Nat} {name : String} {e : Expr}
     (hf : e.noBareCol p = true) :
     evalExpr db [[]] [] (e.substCnt p name) = evalExpr db [[]] [] e :=
-  (empty_sim_aux db p name (sizeOf e)).1 e (Nat.le_refl _) hf
+  evalExpr_flatMapCols (R := fun S1 S2 => S1 = [[]] ∧ S2 = [[]]) (Q := fun _ _ _ => True)
+    (fun _ _ _ l q c hR hp _ => by
+      obtain ⟨rfl, rfl⟩ := hR
+      simp only [decide_eq_true_eq] at hp
+      simp only [substCntCol, hp, if_false, evalExpr])
+    ⟨rfl, rfl⟩ .nil (fun _ => ⟨rfl, rfl⟩) e hf (fun _ _ _ _ => trivial)
 
 /-! ### Invariance of expressions / FROM suffixes that do not read `(0, p, _)` -/
 
@@ -1054,16 +823,16 @@ private theorem holdsAll_substCnt (db : Tables α) {p : Nat} {name : String} {a 
       holdsAll db [b] (exprsSubstCnt p name fs) = holdsAll db [a] fs
   | [], _ => rfl
   | e :: rest, hf => by
-    simp only [exprsFlat, Bool.and_eq_true] at hf
-    simp only [exprsSubstCnt, holdsAll, evalExpr_substCnt db hf.1 hab .nil, holdsAll_substCnt db hab rest hf.2]
+    simp only [exprsFlatAll_cons, Bool.and_eq_true] at hf
+    simp only [exprsFlatMapCols, holdsAll, evalExpr_substCnt db hf.1 hab .nil, holdsAll_substCnt db hab rest hf.2]
 
 private theorem evalKeys_substCnt (db : Tables α) {p : Nat} {name : String} {a b : Level α}
     (hab : LevRel p name a b) : ∀ ks : List Expr, exprsFlat ks = true →
       evalKeys db [b] (exprsSubstCnt p name ks) = evalKeys db [a] ks
   | [], _ => rfl
   | e :: rest, hf => by
-    simp only [exprsFlat, Bool.and_eq_true] at hf
-    simp only [exprsSubstCnt, evalKeys, evalExpr_substCnt db hf.1 hab .nil, evalKeys_substCnt db hab rest hf.2]
+    simp only [exprsFlatAll_cons, Bool.and_eq_true] at hf
+    simp only [exprsFlatMapCols, evalKeys, evalExpr_substCnt db hf.1 hab .nil, evalKeys_substCnt db hab rest hf.2]
 
 private theorem evalItems_substCnt (db : Tables α) {p : Nat} {name : String} {a b : Level α}
     {ga gb : List (Level α)} (hab : LevRel p name a b) (hg : Forall2 (LevRel p name) ga gb) :
@@ -1142,7 +911,7 @@ theorem evalSelect_countRewrite (db : Tables α) (d : Bool) (items : List (Expr 
       (evalItems_substCnt db hab (.cons hab .nil) items hitems).symm) hkept).symm
   · unfold evalSelect
     apply congrArg (fun out => window off lim (orderRows ord (if d then uniqueBy id out else out)))
-    simp only [Option.map, exprsSubstCnt, List.nil_append]
+    simp only [Option.map, exprsFlatMapCols, List.nil_append]
     simp only [List.nil_append] at hkept
     generalize hk1 : (evalFroms db [] (L ++ [.item (countLateral name v F conds)] ++ R) [[]]).filter
       (fun lv => holdsAll db [lv] filter) = k1 at hkept ⊢
@@ -1158,7 +927,7 @@ theorem evalSelect_countRewrite (db : Tables α) (d : Bool) (items : List (Expr 
       simp only [List.headD, List.map_cons, List.map_nil, List.nil_append]
       congr 1
       exact evalItems_substCnt db hab (.cons hab hrest) items hitems
-  · simp only [Option.map, exprsSubstCnt]
+  · simp only [Option.map, exprsFlatMapCols]
     unfold evalSelect
     apply congrArg (fun out => window off lim (orderRows ord (if d then uniqueBy id out else out)))
     simp only [optFlat] at hgrp
@@ -1171,13 +940,13 @@ theorem evalSelect_countRewrite (db : Tables α) (d : Bool) (items : List (Expr 
       _ (Nat.le_refl _) hkept
     have hg' := hg.imp_mem fun gO gN hmem hrel => And.intro hrel
       (groupBy_ne_nil _ _ _ (Nat.le_refl _) gN hmem)
-    refine (Forall2.map_eq' (fun gO gN hrel => ?_) hg').symm
-    obtain ⟨hrel, hne⟩ := hrel
-    cases hrel with
-    | nil => exact absurd rfl hne
-    | cons hab hrest =>
-      simp only [Function.comp_def, List.headD_cons, List.nil_append]
-      exact (evalItems_substCnt db hab (.cons hab hrest) items hitems).symm
+    exact (Forall2.map_eq' (fun gO gN hrel => by
+      obtain ⟨hrel, hne⟩ := hrel
+      cases hrel with
+      | nil => exact absurd rfl hne
+      | cons hab hrest =>
+        simp only [Function.comp_def, List.headD_cons, List.nil_append]
+        exact (evalItems_substCnt db hab (.cons hab hrest) items hitems).symm) hg').symm
 
 theorem tryCountSplit_sound (db : Tables α) {d items filter grp ord off lim L i R q'}
     (h : tryCountSplit d items filter grp ord off lim L i R = some q') :

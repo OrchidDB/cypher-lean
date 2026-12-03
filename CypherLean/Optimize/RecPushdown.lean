@@ -401,27 +401,16 @@ end CoreProof
 
 /-! ## Part 2: Expression Independence & Outer `WHERE` Extraction -/
 
-mutual
+abbrev noPosFromPred (lvl pos : Nat) (l p : Nat) (_ : String) : Bool :=
+  decide (l < lvl) || (l == lvl && decide (p < pos))
+
 /-- `true` iff `e` contains no subqueries (`exists`/`sub`) and every column reference
 `(l, p)` satisfies `l < lvl ∨ (l = lvl ∧ p < pos)`. -/
-def Expr.noPosFrom (lvl pos : Nat) : Expr → Bool
-  | .col l p _ => decide (l < lvl) || (l == lvl && decide (p < pos))
-  | .lit _ | .countStar => true
-  | .cmp _ a b | .arith _ a b | .and a b | .or a b | .strPred _ a b =>
-    a.noPosFrom lvl pos && b.noPosFrom lvl pos
-  | .not a | .isNull a | .isNotNull a | .size a | .abs a | .agg _ a => a.noPosFrom lvl pos
-  | .caseWhen arms d => armsNoPosFrom lvl pos arms && d.noPosFrom lvl pos
-  | .array xs | .fn _ xs => exprsNoPosFrom lvl pos xs
-  | .exists _ | .sub _ => false
-
-def armsNoPosFrom (lvl pos : Nat) : List (Expr × Expr) → Bool
-  | [] => true
-  | (c, v) :: rest => c.noPosFrom lvl pos && v.noPosFrom lvl pos && armsNoPosFrom lvl pos rest
-
-def exprsNoPosFrom (lvl pos : Nat) : List Expr → Bool
-  | [] => true
-  | e :: rest => e.noPosFrom lvl pos && exprsNoPosFrom lvl pos rest
-end
+abbrev Expr.noPosFrom (lvl pos : Nat) (e : Expr) : Bool := e.flatAll .recurse (noPosFromPred lvl pos)
+abbrev armsNoPosFrom (lvl pos : Nat) (arms : List (Expr × Expr)) : Bool :=
+  armsFlatAll .recurse (noPosFromPred lvl pos) arms
+abbrev exprsNoPosFrom (lvl pos : Nat) (xs : List Expr) : Bool :=
+  exprsFlatAll .recurse (noPosFromPred lvl pos) xs
 
 section NoPosFromProof
 variable {α : Type} [Scalar α] [DecidableEq α]
@@ -437,88 +426,10 @@ private theorem lookupCol_append_right (S : Stack α) (lv ext : Level α) (l p :
     simp only [Nat.sub_self, List.getElem?_cons_zero]
     rw [List.getElem?_append_left hplt]
 
-private theorem evalExpr_noPosFrom_aux (db : Tables α) (S : Stack α) (lv ext : Level α) :
-    ∀ n,
-    (∀ e : Expr, sizeOf e ≤ n → e.noPosFrom S.length lv.length = true →
-      evalExpr db (S ++ [lv ++ ext]) [] e = evalExpr db (S ++ [lv]) [] e) ∧
-    (∀ arms : List (Expr × Expr), sizeOf arms ≤ n → armsNoPosFrom S.length lv.length arms = true →
-      evalArms db (S ++ [lv ++ ext]) [] arms = evalArms db (S ++ [lv]) [] arms) ∧
-    (∀ es : List Expr, sizeOf es ≤ n → exprsNoPosFrom S.length lv.length es = true →
-      evalValues db (S ++ [lv ++ ext]) [] es = evalValues db (S ++ [lv]) [] es)
-  | 0 => ⟨fun e h => by cases e <;> simp at h,
-          fun a h => by cases a <;> simp at h,
-          fun es h => by cases es <;> simp at h⟩
-  | n + 1 => by
-    obtain ⟨ihE, ihA, ihV⟩ := evalExpr_noPosFrom_aux db S lv ext n
-    refine ⟨?_, ?_, ?_⟩
-    · intro e hsz hnp
-      cases e with
-      | col l p c =>
-        simp only [Expr.noPosFrom] at hnp
-        exact lookupCol_append_right S lv ext l p c hnp
-      | lit _ | countStar => rfl
-      | cmp op a b =>
-        simp only [Expr.noPosFrom, Bool.and_eq_true] at hnp
-        simp only [evalExpr, ihE a (by simp at hsz; omega) hnp.1, ihE b (by simp at hsz; omega) hnp.2]
-      | arith op a b =>
-        simp only [Expr.noPosFrom, Bool.and_eq_true] at hnp
-        simp only [evalExpr, ihE a (by simp at hsz; omega) hnp.1, ihE b (by simp at hsz; omega) hnp.2]
-      | and a b =>
-        simp only [Expr.noPosFrom, Bool.and_eq_true] at hnp
-        simp only [evalExpr, ihE a (by simp at hsz; omega) hnp.1, ihE b (by simp at hsz; omega) hnp.2]
-      | or a b =>
-        simp only [Expr.noPosFrom, Bool.and_eq_true] at hnp
-        simp only [evalExpr, ihE a (by simp at hsz; omega) hnp.1, ihE b (by simp at hsz; omega) hnp.2]
-      | strPred op a b =>
-        simp only [Expr.noPosFrom, Bool.and_eq_true] at hnp
-        simp only [evalExpr, ihE a (by simp at hsz; omega) hnp.1, ihE b (by simp at hsz; omega) hnp.2]
-      | not a =>
-        simp only [Expr.noPosFrom] at hnp
-        simp only [evalExpr, ihE a (by simp at hsz; omega) hnp]
-      | isNull a =>
-        simp only [Expr.noPosFrom] at hnp
-        simp only [evalExpr, ihE a (by simp at hsz; omega) hnp]
-      | isNotNull a =>
-        simp only [Expr.noPosFrom] at hnp
-        simp only [evalExpr, ihE a (by simp at hsz; omega) hnp]
-      | size a =>
-        simp only [Expr.noPosFrom] at hnp
-        simp only [evalExpr, ihE a (by simp at hsz; omega) hnp]
-      | abs a =>
-        simp only [Expr.noPosFrom] at hnp
-        simp only [evalExpr, ihE a (by simp at hsz; omega) hnp]
-      | agg _ _ => rfl
-      | caseWhen arms d =>
-        simp only [Expr.noPosFrom, Bool.and_eq_true] at hnp
-        simp only [evalExpr, ihA arms (by simp at hsz; omega) hnp.1, ihE d (by simp at hsz; omega) hnp.2]
-      | array xs =>
-        simp only [Expr.noPosFrom] at hnp
-        simp only [evalExpr, ihV xs (by simp at hsz; omega) hnp]
-      | fn name xs =>
-        simp only [Expr.noPosFrom] at hnp
-        simp only [evalExpr, ihV xs (by simp at hsz; omega) hnp]
-      | «exists» _ => simp [Expr.noPosFrom] at hnp
-      | sub _ => simp [Expr.noPosFrom] at hnp
-    · intro arms hsz hnp
-      cases arms with
-      | nil => rfl
-      | cons p rest =>
-        cases p with | mk c v =>
-        simp only [armsNoPosFrom, Bool.and_eq_true] at hnp
-        simp only [evalArms, ihE c (by simp at hsz; omega) hnp.1.1,
-          ihE v (by simp at hsz; omega) hnp.1.2, ihA rest (by simp at hsz; omega) hnp.2]
-    · intro es hsz hnp
-      cases es with
-      | nil => rfl
-      | cons e rest =>
-        simp only [exprsNoPosFrom, Bool.and_eq_true] at hnp
-        simp only [evalValues, ihE e (by simp at hsz; omega) hnp.1,
-          ihV rest (by simp at hsz; omega) hnp.2]
-
 theorem evalExpr_noPosFrom (db : Tables α) (S : Stack α) (lv ext : Level α) (e : Expr)
     (h : e.noPosFrom S.length lv.length = true) :
     evalExpr db (S ++ [lv ++ ext]) [] e = evalExpr db (S ++ [lv]) [] e :=
-  (evalExpr_noPosFrom_aux db S lv ext (sizeOf e)).1 e (Nat.le_refl _) h
+  evalExpr_flatAll_congr (lookupCol_append_right S lv ext) e h
 
 end NoPosFromProof
 

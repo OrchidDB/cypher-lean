@@ -52,90 +52,47 @@ set_option linter.unusedSectionVars false
 
 /-! ## Lifting inner column references from `lvl + 1` to `(lvl, p, alias)` -/
 
-mutual
+abbrev liftablePred (lvl p : Nat) (l q : Nat) (_ : String) : Bool :=
+  decide (l < lvl ∨ (l = lvl ∧ q < p) ∨ l = lvl + 1)
+
 /-- Plain scalar expression with no subqueries, no aggregates, all levels `≤ lvl + 1`,
 and any level-`lvl` column strictly to the left of `p`. -/
-def Expr.liftable (lvl p : Nat) : Expr → Bool
-  | .col l q _ => decide (l < lvl ∨ (l = lvl ∧ q < p) ∨ l = lvl + 1)
-  | .lit _ => true
-  | .cmp _ a b | .arith _ a b | .and a b | .or a b | .strPred _ a b =>
-    a.liftable lvl p && b.liftable lvl p
-  | .not a | .isNull a | .isNotNull a | .size a | .abs a => a.liftable lvl p
-  | .caseWhen arms e => armsLiftable lvl p arms && e.liftable lvl p
-  | .array xs | .fn _ xs => exprsLiftable lvl p xs
-  | .countStar | .agg _ _ | .exists _ | .sub _ => false
+abbrev Expr.liftable (lvl p : Nat) (e : Expr) : Bool := e.flatAll .reject (liftablePred lvl p)
+abbrev armsLiftable (lvl p : Nat) (arms : List (Expr × Expr)) : Bool :=
+  armsFlatAll .reject (liftablePred lvl p) arms
+abbrev exprsLiftable (lvl p : Nat) (xs : List Expr) : Bool :=
+  exprsFlatAll .reject (liftablePred lvl p) xs
 
-def armsLiftable (lvl p : Nat) : List (Expr × Expr) → Bool
-  | [] => true
-  | (c, v) :: rest => c.liftable lvl p && v.liftable lvl p && armsLiftable lvl p rest
+abbrev innerColOf (innerLvl : Nat) (l q : Nat) (c : String) : List (Nat × String) :=
+  if l == innerLvl then [(q, c)] else []
 
-def exprsLiftable (lvl p : Nat) : List Expr → Bool
-  | [] => true
-  | e :: rest => e.liftable lvl p && exprsLiftable lvl p rest
-end
-
-mutual
 /-- Collect all `(qi, ci)` column references at level `innerLvl`. -/
-def Expr.innerCols (innerLvl : Nat) : Expr → List (Nat × String)
-  | .col l q c => if l == innerLvl then [(q, c)] else []
-  | .lit _ | .countStar => []
-  | .cmp _ a b | .arith _ a b | .and a b | .or a b | .strPred _ a b =>
-    a.innerCols innerLvl ++ b.innerCols innerLvl
-  | .not a | .isNull a | .isNotNull a | .size a | .abs a | .agg _ a => a.innerCols innerLvl
-  | .caseWhen arms e => armsInnerCols innerLvl arms ++ e.innerCols innerLvl
-  | .array xs | .fn _ xs => exprsInnerCols innerLvl xs
-  | .exists _ | .sub _ => []
-
-def armsInnerCols (innerLvl : Nat) : List (Expr × Expr) → List (Nat × String)
-  | [] => []
-  | (c, v) :: rest => c.innerCols innerLvl ++ v.innerCols innerLvl ++ armsInnerCols innerLvl rest
-
-def exprsInnerCols (innerLvl : Nat) : List Expr → List (Nat × String)
-  | [] => []
-  | e :: rest => e.innerCols innerLvl ++ exprsInnerCols innerLvl rest
-end
+abbrev Expr.innerCols (innerLvl : Nat) (e : Expr) : List (Nat × String) :=
+  e.flatCollect (innerColOf innerLvl)
+abbrev armsInnerCols (innerLvl : Nat) (arms : List (Expr × Expr)) : List (Nat × String) :=
+  armsFlatCollect (innerColOf innerLvl) arms
+abbrev exprsInnerCols (innerLvl : Nat) (xs : List Expr) : List (Nat × String) :=
+  exprsFlatCollect (innerColOf innerLvl) xs
 
 /-- Look up the fresh alias assigned to inner column `(q, c)`. -/
 def findLiftAlias (pairs : List ((Nat × String) × String)) (q : Nat) (c : String) : Option String :=
   (pairs.find? fun pr => pr.1 == (q, c)).map Prod.snd
 
-mutual
+abbrev liftInnerCol (lvl p : Nat) (pairs : List ((Nat × String) × String)) (l q : Nat) (c : String) : Expr :=
+  if l == lvl + 1 then
+    match findLiftAlias pairs q c with
+    | some alias => .col lvl p alias
+    | none => .col l q c
+  else .col l q c
+
 /-- Replace every `.col (lvl + 1) q c` with `.col lvl p alias` according to `pairs`. -/
-def Expr.liftInner (lvl p : Nat) (pairs : List ((Nat × String) × String)) : Expr → Expr
-  | .col l q c =>
-    if l == lvl + 1 then
-      match findLiftAlias pairs q c with
-      | some alias => .col lvl p alias
-      | none => .col l q c
-    else .col l q c
-  | .lit v => .lit v
-  | .countStar => .countStar
-  | .cmp op a b => .cmp op (a.liftInner lvl p pairs) (b.liftInner lvl p pairs)
-  | .arith op a b => .arith op (a.liftInner lvl p pairs) (b.liftInner lvl p pairs)
-  | .and a b => .and (a.liftInner lvl p pairs) (b.liftInner lvl p pairs)
-  | .or a b => .or (a.liftInner lvl p pairs) (b.liftInner lvl p pairs)
-  | .strPred op a b => .strPred op (a.liftInner lvl p pairs) (b.liftInner lvl p pairs)
-  | .not a => .not (a.liftInner lvl p pairs)
-  | .isNull a => .isNull (a.liftInner lvl p pairs)
-  | .isNotNull a => .isNotNull (a.liftInner lvl p pairs)
-  | .size a => .size (a.liftInner lvl p pairs)
-  | .abs a => .abs (a.liftInner lvl p pairs)
-  | .agg fn a => .agg fn (a.liftInner lvl p pairs)
-  | .caseWhen arms e => .caseWhen (armsLiftInner lvl p pairs arms) (e.liftInner lvl p pairs)
-  | .array xs => .array (exprsLiftInner lvl p pairs xs)
-  | .fn n xs => .fn n (exprsLiftInner lvl p pairs xs)
-  | .exists q => .exists q
-  | .sub q => .sub q
-
-def armsLiftInner (lvl p : Nat) (pairs : List ((Nat × String) × String)) :
-    List (Expr × Expr) → List (Expr × Expr)
-  | [] => []
-  | (c, v) :: rest => (c.liftInner lvl p pairs, v.liftInner lvl p pairs) :: armsLiftInner lvl p pairs rest
-
-def exprsLiftInner (lvl p : Nat) (pairs : List ((Nat × String) × String)) : List Expr → List Expr
-  | [] => []
-  | e :: rest => e.liftInner lvl p pairs :: exprsLiftInner lvl p pairs rest
-end
+abbrev Expr.liftInner (lvl p : Nat) (pairs : List ((Nat × String) × String)) (e : Expr) : Expr :=
+  e.flatMapCols (liftInnerCol lvl p pairs)
+abbrev armsLiftInner (lvl p : Nat) (pairs : List ((Nat × String) × String)) (arms : List (Expr × Expr)) :
+    List (Expr × Expr) :=
+  armsFlatMapCols (liftInnerCol lvl p pairs) arms
+abbrev exprsLiftInner (lvl p : Nat) (pairs : List ((Nat × String) × String)) (xs : List Expr) : List Expr :=
+  exprsFlatMapCols (liftInnerCol lvl p pairs) xs
 
 /-! ## Checking that fresh alias names are unused at `(lvl, p)` -/
 
@@ -167,26 +124,9 @@ def liftNames (n : Nat) : List String := (List.range n).map fun i => s!"__lk{i}"
 def liftItems (lvl : Nat) (pairs : List ((Nat × String) × String)) : List (Expr × String) :=
   pairs.map fun pr => (.col (lvl + 1) pr.1.1 pr.1.2, pr.2)
 
-mutual
 /-- True when `e` references any ancestor level strictly below `lvl`. -/
-def Expr.hasLevelBelow (lvl : Nat) : Expr → Bool
-  | .col l _ _ => decide (l < lvl)
-  | .lit _ | .countStar => false
-  | .cmp _ a b | .arith _ a b | .and a b | .or a b | .strPred _ a b =>
-    a.hasLevelBelow lvl || b.hasLevelBelow lvl
-  | .not a | .isNull a | .isNotNull a | .size a | .abs a | .agg _ a => a.hasLevelBelow lvl
-  | .caseWhen arms e => armsHasLevelBelow lvl arms || e.hasLevelBelow lvl
-  | .array xs | .fn _ xs => exprsHasLevelBelow lvl xs
-  | .exists _ | .sub _ => false
-
-def armsHasLevelBelow (lvl : Nat) : List (Expr × Expr) → Bool
-  | [] => false
-  | (c, v) :: rest => c.hasLevelBelow lvl || v.hasLevelBelow lvl || armsHasLevelBelow lvl rest
-
-def exprsHasLevelBelow (lvl : Nat) : List Expr → Bool
-  | [] => false
-  | e :: rest => e.hasLevelBelow lvl || exprsHasLevelBelow lvl rest
-end
+def Expr.hasLevelBelow (lvl : Nat) (e : Expr) : Bool :=
+  !(e.flatCollect fun l _ _ => if l < lvl then [()] else []).isEmpty
 
 /-- Split `conds` into `(locals, corrs)`: keep `c` local only when it neither references `lvl`
 nor is a liftable predicate referencing an ancestor level `< lvl` (so multi-hop trail
@@ -462,152 +402,40 @@ private theorem evalItems_liftItems (db : Tables α) (T : Stack α) (g : List (L
     simp only [liftItems, List.map_cons, evalItems, evalExpr]
     exact congrArg (_ :: ·) (evalItems_liftItems db T g lvl rest)
 
-private def LiftP (db : Tables α) (S : Stack α) (lv : Level α) (c : Level α) (r : Row α)
-    (ext : Level α) (pairs : List ((Nat × String) × String)) (n : Nat) : Prop :=
-  (∀ e : Expr, sizeOf e ≤ n → e.liftable S.length lv.length = true →
-    (∀ qi ci, (qi, ci) ∈ e.innerCols (S.length + 1) →
-      ∃ a, findLiftAlias pairs qi ci = some a ∧ r a = lookupCol (S ++ [lv, c]) (S.length + 1) qi ci) →
+private theorem evalExpr_liftInner (db : Tables α) (S : Stack α) (lv c : Level α) (r : Row α)
+    (ext : Level α) (pairs : List ((Nat × String) × String)) (e : Expr)
+    (hlf : e.liftable S.length lv.length = true)
+    (hcov : ∀ qi ci, (qi, ci) ∈ e.innerCols (S.length + 1) →
+      ∃ a, findLiftAlias pairs qi ci = some a ∧ r a = lookupCol (S ++ [lv, c]) (S.length + 1) qi ci) :
     evalExpr db (S ++ [lv ++ [r] ++ ext]) [] (e.liftInner S.length lv.length pairs) =
-      evalExpr db (S ++ [lv, c]) [] e) ∧
-  (∀ xs : List Expr, sizeOf xs ≤ n → exprsLiftable S.length lv.length xs = true →
-    (∀ qi ci, (qi, ci) ∈ exprsInnerCols (S.length + 1) xs →
-      ∃ a, findLiftAlias pairs qi ci = some a ∧ r a = lookupCol (S ++ [lv, c]) (S.length + 1) qi ci) →
-    evalValues db (S ++ [lv ++ [r] ++ ext]) [] (exprsLiftInner S.length lv.length pairs xs) =
-      evalValues db (S ++ [lv, c]) [] xs) ∧
-  (∀ arms : List (Expr × Expr), sizeOf arms ≤ n → armsLiftable S.length lv.length arms = true →
-    (∀ qi ci, (qi, ci) ∈ armsInnerCols (S.length + 1) arms →
-      ∃ a, findLiftAlias pairs qi ci = some a ∧ r a = lookupCol (S ++ [lv, c]) (S.length + 1) qi ci) →
-    evalArms db (S ++ [lv ++ [r] ++ ext]) [] (armsLiftInner S.length lv.length pairs arms) =
-      evalArms db (S ++ [lv, c]) [] arms)
-
-private theorem lift_aux (db : Tables α) (S : Stack α) (lv c : Level α) (r : Row α)
-    (ext : Level α) (pairs : List ((Nat × String) × String)) :
-    ∀ n, LiftP db S lv c r ext pairs n := fun n =>
-  Nat.strongRecOn (motive := LiftP db S lv c r ext pairs) n fun n ih => by
-    have ihE := fun {m} (hm : m < n) => (ih m hm).1
-    have ihV := fun {m} (hm : m < n) => (ih m hm).2.1
-    have ihA := fun {m} (hm : m < n) => (ih m hm).2.2
-    refine ⟨?_, ?_, ?_⟩
-    · intro e hsz hlf hcov
-      cases e with
-      | col l q col =>
-        simp only [Expr.liftable, decide_eq_true_eq] at hlf
-        simp only [Expr.liftInner]
-        rcases hlf with hlt | ⟨rfl, hq⟩ | rfl
-        · have hne : (l == S.length + 1) = false := by simp; omega
-          simp only [hne, Bool.false_eq_true, if_false, evalExpr, lookupCol,
-            List.getElem?_append_left hlt]
-        · have hne : (S.length == S.length + 1) = false := by simp
-          simp only [hne, Bool.false_eq_true, if_false, evalExpr, lookupCol,
-            List.getElem?_append_right (Nat.le_refl _), Nat.sub_self, List.getElem?_cons_zero,
-            List.append_assoc, List.getElem?_append_left hq]
-        · simp only [beq_self_eq_true, if_true]
-          have hmem : (q, col) ∈ (Expr.col (S.length + 1) q col).innerCols (S.length + 1) := by
-            simp [Expr.innerCols]
-          obtain ⟨a, hfa, hra⟩ := hcov q col hmem
-          rw [hfa]
-          simp only [evalExpr, lookupCol, List.getElem?_append_right (Nat.le_refl _),
-            Nat.sub_self, List.getElem?_cons_zero, List.append_assoc,
-            List.getElem?_append_right (Nat.le_refl _)]
-          simpa [lookupCol] using hra
-      | lit _ => rfl
-      | countStar => simp [Expr.liftable] at hlf
-      | agg _ _ => simp [Expr.liftable] at hlf
-      | «exists» _ => simp [Expr.liftable] at hlf
-      | sub _ => simp [Expr.liftable] at hlf
-      | cmp op x y =>
-        simp only [Expr.liftable, Bool.and_eq_true] at hlf
-        simp only [Expr.liftInner, evalExpr,
-          ihE (by simp at hsz; omega) x (Nat.le_refl _) hlf.1
-            (fun qi ci hm => hcov qi ci (by simp [Expr.innerCols, hm])),
-          ihE (by simp at hsz; omega) y (Nat.le_refl _) hlf.2
-            (fun qi ci hm => hcov qi ci (by simp [Expr.innerCols, hm]))]
-      | arith op x y =>
-        simp only [Expr.liftable, Bool.and_eq_true] at hlf
-        simp only [Expr.liftInner, evalExpr,
-          ihE (by simp at hsz; omega) x (Nat.le_refl _) hlf.1
-            (fun qi ci hm => hcov qi ci (by simp [Expr.innerCols, hm])),
-          ihE (by simp at hsz; omega) y (Nat.le_refl _) hlf.2
-            (fun qi ci hm => hcov qi ci (by simp [Expr.innerCols, hm]))]
-      | and x y =>
-        simp only [Expr.liftable, Bool.and_eq_true] at hlf
-        simp only [Expr.liftInner, evalExpr,
-          ihE (by simp at hsz; omega) x (Nat.le_refl _) hlf.1
-            (fun qi ci hm => hcov qi ci (by simp [Expr.innerCols, hm])),
-          ihE (by simp at hsz; omega) y (Nat.le_refl _) hlf.2
-            (fun qi ci hm => hcov qi ci (by simp [Expr.innerCols, hm]))]
-      | or x y =>
-        simp only [Expr.liftable, Bool.and_eq_true] at hlf
-        simp only [Expr.liftInner, evalExpr,
-          ihE (by simp at hsz; omega) x (Nat.le_refl _) hlf.1
-            (fun qi ci hm => hcov qi ci (by simp [Expr.innerCols, hm])),
-          ihE (by simp at hsz; omega) y (Nat.le_refl _) hlf.2
-            (fun qi ci hm => hcov qi ci (by simp [Expr.innerCols, hm]))]
-      | strPred op x y =>
-        simp only [Expr.liftable, Bool.and_eq_true] at hlf
-        simp only [Expr.liftInner, evalExpr,
-          ihE (by simp at hsz; omega) x (Nat.le_refl _) hlf.1
-            (fun qi ci hm => hcov qi ci (by simp [Expr.innerCols, hm])),
-          ihE (by simp at hsz; omega) y (Nat.le_refl _) hlf.2
-            (fun qi ci hm => hcov qi ci (by simp [Expr.innerCols, hm]))]
-      | not x =>
-        simp only [Expr.liftable] at hlf
-        simp only [Expr.liftInner, evalExpr,
-          ihE (by simp at hsz; omega) x (Nat.le_refl _) hlf hcov]
-      | isNull x =>
-        simp only [Expr.liftable] at hlf
-        simp only [Expr.liftInner, evalExpr,
-          ihE (by simp at hsz; omega) x (Nat.le_refl _) hlf hcov]
-      | isNotNull x =>
-        simp only [Expr.liftable] at hlf
-        simp only [Expr.liftInner, evalExpr,
-          ihE (by simp at hsz; omega) x (Nat.le_refl _) hlf hcov]
-      | size x =>
-        simp only [Expr.liftable] at hlf
-        simp only [Expr.liftInner, evalExpr,
-          ihE (by simp at hsz; omega) x (Nat.le_refl _) hlf hcov]
-      | abs x =>
-        simp only [Expr.liftable] at hlf
-        simp only [Expr.liftInner, evalExpr,
-          ihE (by simp at hsz; omega) x (Nat.le_refl _) hlf hcov]
-      | caseWhen arms d =>
-        simp only [Expr.liftable, Bool.and_eq_true] at hlf
-        simp only [Expr.liftInner, evalExpr,
-          ihA (by simp at hsz; omega) arms (Nat.le_refl _) hlf.1
-            (fun qi ci hm => hcov qi ci (by simp [Expr.innerCols, hm])),
-          ihE (by simp at hsz; omega) d (Nat.le_refl _) hlf.2
-            (fun qi ci hm => hcov qi ci (by simp [Expr.innerCols, hm]))]
-      | array xs =>
-        simp only [Expr.liftable] at hlf
-        simp only [Expr.liftInner, evalExpr,
-          ihV (by simp at hsz; omega) xs (Nat.le_refl _) hlf hcov]
-      | fn nm xs =>
-        simp only [Expr.liftable] at hlf
-        simp only [Expr.liftInner, evalExpr,
-          ihV (by simp at hsz; omega) xs (Nat.le_refl _) hlf hcov]
-    · intro xs hsz hlf hcov
-      cases xs with
-      | nil => rfl
-      | cons x rest =>
-        simp only [exprsLiftable, Bool.and_eq_true] at hlf
-        simp only [exprsLiftInner, evalValues,
-          ihE (by simp at hsz; omega) x (Nat.le_refl _) hlf.1
-            (fun qi ci hm => hcov qi ci (by simp [exprsInnerCols, hm])),
-          ihV (by simp at hsz; omega) rest (Nat.le_refl _) hlf.2
-            (fun qi ci hm => hcov qi ci (by simp [exprsInnerCols, hm]))]
-    · intro arms hsz hlf hcov
-      cases arms with
-      | nil => rfl
-      | cons arm rest =>
-        obtain ⟨cc, vv⟩ := arm
-        simp only [armsLiftable, Bool.and_eq_true] at hlf
-        simp only [armsLiftInner, evalArms,
-          ihE (by simp at hsz; omega) cc (Nat.le_refl _) hlf.1.1
-            (fun qi ci hm => hcov qi ci (by simp [armsInnerCols, hm])),
-          ihE (by simp at hsz; omega) vv (Nat.le_refl _) hlf.1.2
-            (fun qi ci hm => hcov qi ci (by simp [armsInnerCols, hm])),
-          ihA (by simp at hsz; omega) rest (Nat.le_refl _) hlf.2
-            (fun qi ci hm => hcov qi ci (by simp [armsInnerCols, hm]))]
+      evalExpr db (S ++ [lv, c]) [] e := by
+  let Q : Nat → Nat → String → Prop := fun l q col =>
+    l = S.length + 1 → ∃ a, findLiftAlias pairs q col = some a ∧
+      r a = lookupCol (S ++ [lv, c]) (S.length + 1) q col
+  refine evalExpr_flatMapCols (R := fun A B => A = S ++ [lv, c] ∧ B = S ++ [lv ++ [r] ++ ext]) (Q := Q)
+    ?_ ⟨rfl, rfl⟩ .nil (by intro h; cases h) e hlf ?_
+  · intro _ _ _ l q col hR hp hq
+    obtain ⟨rfl, rfl⟩ := hR
+    simp only [liftablePred, decide_eq_true_eq] at hp
+    simp only [liftInnerCol]
+    rcases hp with hlt | ⟨rfl, hq'⟩ | rfl
+    · have hne : (l == S.length + 1) = false := by simp; omega
+      simp only [hne, Bool.false_eq_true, if_false, evalExpr, lookupCol,
+        List.getElem?_append_left hlt]
+    · have hne : (S.length == S.length + 1) = false := by simp
+      simp only [hne, Bool.false_eq_true, if_false, evalExpr, lookupCol,
+        List.getElem?_append_right (Nat.le_refl _), Nat.sub_self, List.getElem?_cons_zero,
+        List.append_assoc, List.getElem?_append_left hq']
+    · simp only [beq_self_eq_true, if_true]
+      obtain ⟨a, hfa, hra⟩ := hq rfl
+      rw [hfa]
+      simp only [evalExpr, lookupCol, List.getElem?_append_right (Nat.le_refl _),
+        Nat.sub_self, List.getElem?_cons_zero, List.append_assoc,
+        List.getElem?_append_right (Nat.le_refl _)]
+      simpa [lookupCol] using hra
+  · intro l q col hm hl
+    subst hl
+    exact hcov q col (mem_flatCollect_of_mem_flatCols e hm (by simp [innerColOf]))
 
 private theorem holdsAll_liftInner (db : Tables α) (S : Stack α) (lv c : Level α) (r : Row α)
     (ext : Level α) (pairs : List ((Nat × String) × String)) :
@@ -618,12 +446,12 @@ private theorem holdsAll_liftInner (db : Tables α) (S : Stack α) (lv c : Level
         holdsAll db (S ++ [lv, c]) corrs
   | [], _, _ => rfl
   | e :: rest, hlf, hcov => by
-    simp only [exprsLiftable, Bool.and_eq_true] at hlf
-    simp only [exprsLiftInner, holdsAll]
-    rw [(lift_aux db S lv c r ext pairs (sizeOf e)).1 e (Nat.le_refl _) hlf.1
-      (fun qi ci hm => hcov qi ci (by simp [exprsInnerCols, hm])),
+    simp only [exprsFlatAll_cons, Bool.and_eq_true] at hlf
+    simp only [exprsFlatMapCols, holdsAll]
+    rw [evalExpr_liftInner db S lv c r ext pairs e hlf.1
+      (fun qi ci hm => hcov qi ci (by simp [exprsFlatCollect, hm])),
       holdsAll_liftInner db S lv c r ext pairs rest hlf.2
-        (fun qi ci hm => hcov qi ci (by simp [exprsInnerCols, hm]))]
+        (fun qi ci hm => hcov qi ci (by simp [exprsFlatCollect, hm]))]
 
 /-! ### Commuting `evalFroms` with a prefix-determined filter -/
 
@@ -962,119 +790,37 @@ theorem evalSelect_pullupStep (db : Tables α) (S : Stack α)
     obtain ⟨lv, hlv, r, _, rfl⟩ := hcur
     obtain ⟨ext0, hext0, hlen0⟩ := evalFroms_prefix db S L [] lv hlv
     have hl : lv.length = width L := by rw [hext0, List.nil_append, hlen0]
-    -- Every expression in `lifted` only reads columns at level `< S.length` or at `(S.length, q)` with `q ≤ lv.length`.
-    have hpre_expr : ∀ (e : Expr) (n : Nat), sizeOf e ≤ n → e.liftable S.length lv.length = true →
+    -- Every expression in `lifted` only reads columns at level `≠ S.length` or at `(S.length, q)` with `q ≤ lv.length`.
+    have hpre_expr : ∀ e : Expr, e.liftable S.length lv.length = true →
         evalExpr db (S ++ [lv ++ [r] ++ ext]) [] (e.liftInner S.length lv.length pairs) =
         evalExpr db (S ++ [lv ++ [r]]) [] (e.liftInner S.length lv.length pairs) := by
-      intro e n
-      induction n generalizing e with
-      | zero => intro hsz; cases e <;> simp at hsz
-      | succ n ih =>
-        intro hsz hlf_e
-        cases e with
-        | col l q col =>
-          simp only [Expr.liftable, decide_eq_true_eq] at hlf_e
-          simp only [Expr.liftInner]
-          rcases hlf_e with hlt | ⟨rfl, hq⟩ | rfl
+      intro e hlf_e
+      have hflat : (e.liftInner S.length lv.length pairs).flatAll .recurse
+          (fun l q _ => decide (l ≠ S.length ∨ q < lv.length + 1)) = true :=
+        e.flatAll_flatMapCols (fun l q col hp => by
+          simp only [liftablePred, decide_eq_true_eq] at hp
+          simp only [liftInnerCol]
+          rcases hp with hlt | ⟨rfl, hq⟩ | rfl
           · have hne : (l == S.length + 1) = false := by simp; omega
-            simp only [hne, Bool.false_eq_true, if_false, evalExpr, lookupCol, List.getElem?_append_left hlt]
+            simp [hne, Expr.flatAll, show l ≠ S.length by omega]
           · have hne : (S.length == S.length + 1) = false := by simp
-            simp only [hne, Bool.false_eq_true, if_false, evalExpr, lookupCol,
-              List.getElem?_append_right (Nat.le_refl _), Nat.sub_self, List.getElem?_cons_zero,
-              List.append_assoc, List.getElem?_append_left hq]
+            simp [hne, Expr.flatAll, show q < lv.length + 1 by omega]
           · simp only [beq_self_eq_true, if_true]
-            cases findLiftAlias pairs q col with
-            | none =>
-              simp only [evalExpr, lookupCol]
-              have hgt : S.length + 1 ≥ (S ++ [lv ++ [r] ++ ext]).length := by simp
-              have hgt2 : S.length + 1 ≥ (S ++ [lv ++ [r]]).length := by simp
-              rw [List.getElem?_eq_none hgt, List.getElem?_eq_none hgt2]
-            | some a =>
-              simp only [evalExpr, lookupCol, List.getElem?_append_right (Nat.le_refl _),
-                Nat.sub_self, List.cons_append, List.getElem?_cons_zero, List.append_assoc]
-        | lit _ => rfl
-        | countStar => simp [Expr.liftable] at hlf_e
-        | agg _ _ => simp [Expr.liftable] at hlf_e
-        | «exists» _ => simp [Expr.liftable] at hlf_e
-        | sub _ => simp [Expr.liftable] at hlf_e
-        | cmp op x y =>
-          simp only [Expr.liftable, Bool.and_eq_true] at hlf_e
-          simp only [Expr.liftInner, evalExpr,
-            ih x (by simp at hsz; omega) hlf_e.1, ih y (by simp at hsz; omega) hlf_e.2]
-        | arith op x y =>
-          simp only [Expr.liftable, Bool.and_eq_true] at hlf_e
-          simp only [Expr.liftInner, evalExpr,
-            ih x (by simp at hsz; omega) hlf_e.1, ih y (by simp at hsz; omega) hlf_e.2]
-        | and x y =>
-          simp only [Expr.liftable, Bool.and_eq_true] at hlf_e
-          simp only [Expr.liftInner, evalExpr,
-            ih x (by simp at hsz; omega) hlf_e.1, ih y (by simp at hsz; omega) hlf_e.2]
-        | or x y =>
-          simp only [Expr.liftable, Bool.and_eq_true] at hlf_e
-          simp only [Expr.liftInner, evalExpr,
-            ih x (by simp at hsz; omega) hlf_e.1, ih y (by simp at hsz; omega) hlf_e.2]
-        | strPred op x y =>
-          simp only [Expr.liftable, Bool.and_eq_true] at hlf_e
-          simp only [Expr.liftInner, evalExpr,
-            ih x (by simp at hsz; omega) hlf_e.1, ih y (by simp at hsz; omega) hlf_e.2]
-        | not x =>
-          simp only [Expr.liftable] at hlf_e
-          simp only [Expr.liftInner, evalExpr, ih x (by simp at hsz; omega) hlf_e]
-        | isNull x =>
-          simp only [Expr.liftable] at hlf_e
-          simp only [Expr.liftInner, evalExpr, ih x (by simp at hsz; omega) hlf_e]
-        | isNotNull x =>
-          simp only [Expr.liftable] at hlf_e
-          simp only [Expr.liftInner, evalExpr, ih x (by simp at hsz; omega) hlf_e]
-        | size x =>
-          simp only [Expr.liftable] at hlf_e
-          simp only [Expr.liftInner, evalExpr, ih x (by simp at hsz; omega) hlf_e]
-        | abs x =>
-          simp only [Expr.liftable] at hlf_e
-          simp only [Expr.liftInner, evalExpr, ih x (by simp at hsz; omega) hlf_e]
-        | caseWhen arms d =>
-          simp only [Expr.liftable, Bool.and_eq_true] at hlf_e
-          have har : ∀ as : List (Expr × Expr), sizeOf as ≤ n → armsLiftable S.length lv.length as = true →
-              evalArms db (S ++ [lv ++ [r] ++ ext]) [] (armsLiftInner S.length lv.length pairs as) =
-              evalArms db (S ++ [lv ++ [r]]) [] (armsLiftInner S.length lv.length pairs as) := by
-            intro as; induction as with
-            | nil => intro _ _; rfl
-            | cons pr rest iha =>
-              obtain ⟨cc, vv⟩ := pr
-              intro hsza hfa
-              simp only [armsLiftable, Bool.and_eq_true] at hfa
-              simp only [armsLiftInner, evalArms,
-                ih cc (by simp at hsza; omega) hfa.1.1,
-                ih vv (by simp at hsza; omega) hfa.1.2,
-                iha (by simp at hsza; omega) hfa.2]
-          simp only [Expr.liftInner, evalExpr, har arms (by simp at hsz; omega) hlf_e.1,
-            ih d (by simp at hsz; omega) hlf_e.2]
-        | array xs =>
-          simp only [Expr.liftable] at hlf_e
-          have hvs : ∀ ys : List Expr, sizeOf ys ≤ n → exprsLiftable S.length lv.length ys = true →
-              evalValues db (S ++ [lv ++ [r] ++ ext]) [] (exprsLiftInner S.length lv.length pairs ys) =
-              evalValues db (S ++ [lv ++ [r]]) [] (exprsLiftInner S.length lv.length pairs ys) := by
-            intro ys; induction ys with
-            | nil => intro _ _; rfl
-            | cons y rest ihv =>
-              intro hszy hfy
-              simp only [exprsLiftable, Bool.and_eq_true] at hfy
-              simp only [exprsLiftInner, evalValues,
-                ih y (by simp at hszy; omega) hfy.1, ihv (by simp at hszy; omega) hfy.2]
-          simp only [Expr.liftInner, evalExpr, hvs xs (by simp at hsz; omega) hlf_e]
-        | fn nm xs =>
-          simp only [Expr.liftable] at hlf_e
-          have hvs : ∀ ys : List Expr, sizeOf ys ≤ n → exprsLiftable S.length lv.length ys = true →
-              evalValues db (S ++ [lv ++ [r] ++ ext]) [] (exprsLiftInner S.length lv.length pairs ys) =
-              evalValues db (S ++ [lv ++ [r]]) [] (exprsLiftInner S.length lv.length pairs ys) := by
-            intro ys; induction ys with
-            | nil => intro _ _; rfl
-            | cons y rest ihv =>
-              intro hszy hfy
-              simp only [exprsLiftable, Bool.and_eq_true] at hfy
-              simp only [exprsLiftInner, evalValues,
-                ih y (by simp at hszy; omega) hfy.1, ihv (by simp at hszy; omega) hfy.2]
-          simp only [Expr.liftInner, evalExpr, hvs xs (by simp at hsz; omega) hlf_e]
+            cases findLiftAlias pairs q col <;> simp [Expr.flatAll]) hlf_e (by intro h; cases h)
+      refine evalExpr_flatAll_congr (fun l q col hq => ?_) _ hflat
+      simp only [decide_eq_true_eq] at hq
+      unfold lookupCol
+      by_cases hlS : l = S.length
+      · subst hlS
+        have hqlt : q < (lv ++ [r]).length := by
+          rcases hq with hne | hlt
+          · exact absurd rfl hne
+          · simp; omega
+        simp only [List.getElem?_append_right (Nat.le_refl _), Nat.sub_self, List.getElem?_cons_zero,
+          List.getElem?_append_left hqlt]
+      · by_cases hlt : l < S.length
+        · rw [List.getElem?_append_left hlt, List.getElem?_append_left hlt]
+        · rw [List.getElem?_eq_none (by simp; omega), List.getElem?_eq_none (by simp; omega)]
     have hpre_all : ∀ cs : List Expr, exprsLiftable S.length lv.length cs = true →
         holdsAll db (S ++ [lv ++ [r] ++ ext]) (exprsLiftInner S.length lv.length pairs cs) =
         holdsAll db (S ++ [lv ++ [r]]) (exprsLiftInner S.length lv.length pairs cs) := by
@@ -1082,8 +828,8 @@ theorem evalSelect_pullupStep (db : Tables α) (S : Stack α)
       | nil => intro _; rfl
       | cons e rest ihc =>
         intro hfc
-        simp only [exprsLiftable, Bool.and_eq_true] at hfc
-        simp only [exprsLiftInner, holdsAll, hpre_expr e (sizeOf e) (Nat.le_refl _) hfc.1, ihc hfc.2]
+        simp only [exprsFlatAll_cons, Bool.and_eq_true] at hfc
+        simp only [exprsFlatMapCols, holdsAll, hpre_expr e hfc.1, ihc hfc.2]
     have hl' : lifted = exprsLiftInner S.length lv.length pairs corrs := by simp [lifted, hl]
     rw [hl']
     exact hpre_all corrs (by simpa [hl] using hlf)
