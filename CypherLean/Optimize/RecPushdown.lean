@@ -627,54 +627,11 @@ def recPushdown (q : Query) : Query := q.recPushdown 0
 section Soundness
 variable {α : Type} [Scalar α] [DecidableEq α]
 
-private theorem evalFroms_append (db : Tables α) (S : Stack α) (fs1 fs2 : List From) (acc : List (Level α)) :
-    evalFroms db S (fs1 ++ fs2) acc = evalFroms db S fs2 (evalFroms db S fs1 acc) := by
-  induction fs1 generalizing acc with
-  | nil => rfl
-  | cons f rest ih =>
-    cases f <;> simp only [List.cons_append, evalFroms] <;> exact ih _
-
-private theorem crossItems_flatMap (db : Tables α) (S : Stack α) (is : List Item)
-    {β : Type} (xs : List β) (f : β → List (Level α)) :
-    crossItems db S is (xs.flatMap f) = xs.flatMap (fun x => crossItems db S is (f x)) := by
-  induction is generalizing xs f with
-  | nil => rfl
-  | cons i rest ih =>
-    simp only [crossItems]
-    have h1 : (xs.flatMap f).flatMap (fun lv => (evalItem db S lv i).map fun row => lv ++ [row]) =
-        xs.flatMap (fun x => (f x).flatMap (fun lv => (evalItem db S lv i).map fun row => lv ++ [row])) := by
-      induction xs with
-      | nil => rfl
-      | cons x r ihx => simp only [List.flatMap_cons, List.flatMap_append, ihx]
-    rw [h1, ih]
-
-private theorem evalFroms_flatMap (db : Tables α) (S : Stack α) (fs : List From)
+private theorem evalFroms_flatMap_fn (db : Tables α) (S : Stack α) (fs : List From)
     {β : Type} (xs : List β) (f : β → List (Level α)) :
     evalFroms db S fs (xs.flatMap f) = xs.flatMap (fun x => evalFroms db S fs (f x)) := by
-  induction fs generalizing xs f with
-  | nil => rfl
-  | cons fr rest ih =>
-    cases fr with
-    | item i =>
-      simp only [evalFroms]
-      have h1 : (xs.flatMap f).flatMap (fun lv => (evalItem db S lv i).map fun row => lv ++ [row]) =
-          xs.flatMap (fun x => (f x).flatMap (fun lv => (evalItem db S lv i).map fun row => lv ++ [row])) := by
-        induction xs with
-        | nil => rfl
-        | cons x r ihx => simp only [List.flatMap_cons, List.flatMap_append, ihx]
-      rw [h1, ih]
-    | leftJoin is on =>
-      simp only [evalFroms]
-      have h1 : (xs.flatMap f).flatMap (fun lv =>
-            let ms := (crossItems db S is [lv]).filter fun lv' => isTrue (evalExpr db (S ++ [lv']) [] on)
-            if ms.isEmpty then [lv ++ is.map fun _ => nullRow] else ms) =
-          xs.flatMap (fun x => (f x).flatMap (fun lv =>
-            let ms := (crossItems db S is [lv]).filter fun lv' => isTrue (evalExpr db (S ++ [lv']) [] on)
-            if ms.isEmpty then [lv ++ is.map fun _ => nullRow] else ms)) := by
-        induction xs with
-        | nil => rfl
-        | cons x r ihx => simp only [List.flatMap_cons, List.flatMap_append, ihx]
-      rw [h1, ih]
+  rw [Sql.evalFroms_flatMap, List.flatMap_assoc]
+  exact congrArg List.flatten (List.map_congr_left fun x _ => (Sql.evalFroms_flatMap db S fs (f x)).symm)
 
 private theorem crossItems_extends (db : Tables α) (S : Stack α) (is : List Item) :
     ∀ (acc : List (Level α)) (lv' : Level α),
@@ -999,7 +956,7 @@ private theorem push_one_recKeyCond (db : Tables α) (S : Stack α)
   obtain ⟨eCol, tCol, skExpr, htk, hnear, hfar, hsk, hnp, hbaseSc, hcond⟩ :=
     matchRecKeyCond_spec S.length pos near far tk minD sk sc cond idx rhs hmatch
   simp only [evalFroms]
-  rw [evalFroms_flatMap, evalFroms_flatMap, filter_flatMap_eq]
+  rw [evalFroms_flatMap_fn, evalFroms_flatMap_fn, filter_flatMap_eq]
   -- Pointwise on each `lv ∈ acc` (with `lv.length = pos`).
   clear hmatch
   induction acc with
@@ -1046,7 +1003,7 @@ private theorem push_one_recKeyCond (db : Tables α) (S : Stack α)
           (rows.filter fun row => isTrue (cmpCell .eq (row ("t." ++ tCol)) (evalExpr db (S ++ [lv]) [] rhs))).flatMap
             (fun row => [lv ++ [row]]) := by
         induction (rows.filter _) with | nil => rfl | cons _ _ ihr => simp [ihr]
-      rw [h1, h2, evalFroms_flatMap, evalFroms_flatMap, filter_flatMap_eq]
+      rw [h1, h2, evalFroms_flatMap_fn, evalFroms_flatMap_fn, filter_flatMap_eq]
       clear h1 h2
       induction rows with
       | nil => rfl

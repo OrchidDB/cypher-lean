@@ -43,167 +43,50 @@ inductive Direction where
   | out | inbound | both
   deriving Repr, DecidableEq
 
-instance : ToWire Direction where
-  toWire
-    | .out => .str "out"
-    | .inbound => .str "inbound"
-    | .both => .str "both"
-
-instance : FromWire Direction where
-  fromWire? value := do
-    let tag ← value.getStr?
-    match tag with
-    | "out" => pure .out
-    | "inbound" => pure .inbound
-    | "both" => pure .both
-    | other => throw s!"unknown Direction constructor {other}"
+wire_enum Direction [out, inbound, both]
 
 inductive TargetMode where
   | bindNew | replaceCurrent | replaceCurrentAndBindLabel | existing | bindNewOrReplaceCurrent
   deriving Repr, DecidableEq
 
-instance : ToWire TargetMode where
-  toWire
-    | .bindNew => .str "bindNew"
-    | .replaceCurrent => .str "replaceCurrent"
-    | .replaceCurrentAndBindLabel => .str "replaceCurrentAndBindLabel"
-    | .existing => .str "existing"
-    | .bindNewOrReplaceCurrent => .str "bindNewOrReplaceCurrent"
-
-instance : FromWire TargetMode where
-  fromWire? value := do
-    let tag ← value.getStr?
-    match tag with
-    | "bindNew" => pure .bindNew
-    | "replaceCurrent" => pure .replaceCurrent
-    | "replaceCurrentAndBindLabel" => pure .replaceCurrentAndBindLabel
-    | "existing" => pure .existing
-    | "bindNewOrReplaceCurrent" => pure .bindNewOrReplaceCurrent
-    | other => throw s!"unknown TargetMode constructor {other}"
+wire_enum TargetMode [bindNew, replaceCurrent, replaceCurrentAndBindLabel, existing, bindNewOrReplaceCurrent]
 
 structure Length where
   min : Nat
   max : Option Nat
   deriving Repr, DecidableEq
 
-instance : ToWire Length where
-  toWire value := WireValue.mkObj
-    [("min", toWire value.min), ("max", toWire value.max)]
-
-instance : FromWire Length where
-  fromWire? value := do
-    pure ⟨← value.getObjValAs? _ "min", ← value.getObjValAs? _ "max"⟩
+wire_struct Length [min, max]
 
 inductive PathMode where
   | none | walk | trail | simple | acyclic | traverserHistory
   deriving Repr, DecidableEq
 
-instance : ToWire PathMode where
-  toWire
-    | .none => .str "none"
-    | .walk => .str "walk"
-    | .trail => .str "trail"
-    | .simple => .str "simple"
-    | .acyclic => .str "acyclic"
-    | .traverserHistory => .str "traverserHistory"
-
-instance : FromWire PathMode where
-  fromWire? value := do
-    let tag ← value.getStr?
-    match tag with
-    | "none" => pure .none
-    | "walk" => pure .walk
-    | "trail" => pure .trail
-    | "simple" => pure .simple
-    | "acyclic" => pure .acyclic
-    | "traverserHistory" => pure .traverserHistory
-    | other => throw s!"unknown PathMode constructor {other}"
+wire_enum PathMode [none, walk, trail, simple, acyclic, traverserHistory]
 
 inductive MatchMode where
   | none | differentRelationships | repeatableElements | providerDefined
   deriving Repr, DecidableEq
 
-instance : ToWire MatchMode where
-  toWire
-    | .none => .str "none"
-    | .differentRelationships => .str "differentRelationships"
-    | .repeatableElements => .str "repeatableElements"
-    | .providerDefined => .str "providerDefined"
-
-instance : FromWire MatchMode where
-  fromWire? value := do
-    let tag ← value.getStr?
-    match tag with
-    | "none" => pure .none
-    | "differentRelationships" => pure .differentRelationships
-    | "repeatableElements" => pure .repeatableElements
-    | "providerDefined" => pure .providerDefined
-    | other => throw s!"unknown MatchMode constructor {other}"
+wire_enum MatchMode [none, differentRelationships, repeatableElements, providerDefined]
 
 inductive PathMaterialization where
   | none | endpointsOnly | nodesAndRelationships | visitedEdgesAndVertices | verticesOnly
   deriving Repr, DecidableEq
 
-instance : ToWire PathMaterialization where
-  toWire
-    | .none => .str "none"
-    | .endpointsOnly => .str "endpointsOnly"
-    | .nodesAndRelationships => .str "nodesAndRelationships"
-    | .visitedEdgesAndVertices => .str "visitedEdgesAndVertices"
-    | .verticesOnly => .str "verticesOnly"
-
-instance : FromWire PathMaterialization where
-  fromWire? value := do
-    let tag ← value.getStr?
-    match tag with
-    | "none" => pure .none
-    | "endpointsOnly" => pure .endpointsOnly
-    | "nodesAndRelationships" => pure .nodesAndRelationships
-    | "visitedEdgesAndVertices" => pure .visitedEdgesAndVertices
-    | "verticesOnly" => pure .verticesOnly
-    | other => throw s!"unknown PathMaterialization constructor {other}"
+wire_enum PathMaterialization [none, endpointsOnly, nodesAndRelationships, visitedEdgesAndVertices, verticesOnly]
 
 inductive PathUpdate where
   | none | appendTargetVertex | appendEdgeAndTargetVertex
   deriving Repr, DecidableEq
 
-instance : ToWire PathUpdate where
-  toWire
-    | .none => .str "none"
-    | .appendTargetVertex => .str "appendTargetVertex"
-    | .appendEdgeAndTargetVertex => .str "appendEdgeAndTargetVertex"
-
-instance : FromWire PathUpdate where
-  fromWire? value := do
-    let tag ← value.getStr?
-    match tag with
-    | "none" => pure .none
-    | "appendTargetVertex" => pure .appendTargetVertex
-    | "appendEdgeAndTargetVertex" => pure .appendEdgeAndTargetVertex
-    | other => throw s!"unknown PathUpdate constructor {other}"
+wire_enum PathUpdate [none, appendTargetVertex, appendEdgeAndTargetVertex]
 
 inductive PropertyMissing where
   | nullOnMissing | dropUnproductive | unbound | error | providerDefined
   deriving Repr, DecidableEq
 
-instance : ToWire PropertyMissing where
-  toWire
-    | .nullOnMissing => .str "nullOnMissing"
-    | .dropUnproductive => .str "dropUnproductive"
-    | .unbound => .str "unbound"
-    | .error => .str "error"
-    | .providerDefined => .str "providerDefined"
-
-instance : FromWire PropertyMissing where
-  fromWire? value := do
-    let tag ← value.getStr?
-    match tag with
-    | "nullOnMissing" => pure .nullOnMissing
-    | "dropUnproductive" => pure .dropUnproductive
-    | "unbound" => pure .unbound
-    | "error" => pure .error
-    | "providerDefined" => pure .providerDefined
-    | other => throw s!"unknown PropertyMissing constructor {other}"
+wire_enum PropertyMissing [nullOnMissing, dropUnproductive, unbound, error, providerDefined]
 
 /-- `Lit`. Floats carry their IEEE-754 bit pattern so that equality is exact.
 Engine `Scalar` literals are not mirrored. -/
@@ -242,57 +125,13 @@ inductive BinaryOp where
   | eq | neq | lt | lte | gt | gte | add | sub | mul | div | and | or
   deriving Repr, DecidableEq
 
-instance : ToWire BinaryOp where
-  toWire
-    | .eq => .str "eq"
-    | .neq => .str "neq"
-    | .lt => .str "lt"
-    | .lte => .str "lte"
-    | .gt => .str "gt"
-    | .gte => .str "gte"
-    | .add => .str "add"
-    | .sub => .str "sub"
-    | .mul => .str "mul"
-    | .div => .str "div"
-    | .and => .str "and"
-    | .or => .str "or"
-
-instance : FromWire BinaryOp where
-  fromWire? value := do
-    let tag ← value.getStr?
-    match tag with
-    | "eq" => pure .eq
-    | "neq" => pure .neq
-    | "lt" => pure .lt
-    | "lte" => pure .lte
-    | "gt" => pure .gt
-    | "gte" => pure .gte
-    | "add" => pure .add
-    | "sub" => pure .sub
-    | "mul" => pure .mul
-    | "div" => pure .div
-    | "and" => pure .and
-    | "or" => pure .or
-    | other => throw s!"unknown BinaryOp constructor {other}"
+wire_enum BinaryOp [eq, neq, lt, lte, gt, gte, add, sub, mul, div, and, or]
 
 inductive StringOp where
   | startsWith | endsWith | contains
   deriving Repr, DecidableEq
 
-instance : ToWire StringOp where
-  toWire
-    | .startsWith => .str "startsWith"
-    | .endsWith => .str "endsWith"
-    | .contains => .str "contains"
-
-instance : FromWire StringOp where
-  fromWire? value := do
-    let tag ← value.getStr?
-    match tag with
-    | "startsWith" => pure .startsWith
-    | "endsWith" => pure .endsWith
-    | "contains" => pure .contains
-    | other => throw s!"unknown StringOp constructor {other}"
+wire_enum StringOp [startsWith, endsWith, contains]
 
 /-- `IrExpr`, restricted to the variants that occur in the supported slice
 plus `call`, through which the Cypher planner emits comparisons such as
@@ -376,163 +215,55 @@ structure ProjectionItem where
   expr : Expr
   deriving Repr
 
-instance : ToWire ProjectionItem where
-  toWire value := WireValue.mkObj
-    [("alias", toWire value.alias), ("expr", toWire value.expr)]
-
-instance : FromWire ProjectionItem where
-  fromWire? value := do
-    pure ⟨← value.getObjValAs? _ "alias", ← value.getObjValAs? _ "expr"⟩
+wire_struct ProjectionItem [alias, expr]
 
 inductive ProjectMode where
   | preserveVisible | replaceScope | replaceCurrent
   deriving Repr, DecidableEq
 
-instance : ToWire ProjectMode where
-  toWire
-    | .preserveVisible => .str "preserveVisible"
-    | .replaceScope => .str "replaceScope"
-    | .replaceCurrent => .str "replaceCurrent"
-
-instance : FromWire ProjectMode where
-  fromWire? value := do
-    let tag ← value.getStr?
-    match tag with
-    | "preserveVisible" => pure .preserveVisible
-    | "replaceScope" => pure .replaceScope
-    | "replaceCurrent" => pure .replaceCurrent
-    | other => throw s!"unknown ProjectMode constructor {other}"
+wire_enum ProjectMode [preserveVisible, replaceScope, replaceCurrent]
 
 inductive ProjectErrorPolicy where
   | propagateError | unboundOnExpressionError
   deriving Repr, DecidableEq
 
-instance : ToWire ProjectErrorPolicy where
-  toWire
-    | .propagateError => .str "propagateError"
-    | .unboundOnExpressionError => .str "unboundOnExpressionError"
-
-instance : FromWire ProjectErrorPolicy where
-  fromWire? value := do
-    let tag ← value.getStr?
-    match tag with
-    | "propagateError" => pure .propagateError
-    | "unboundOnExpressionError" => pure .unboundOnExpressionError
-    | other => throw s!"unknown ProjectErrorPolicy constructor {other}"
+wire_enum ProjectErrorPolicy [propagateError, unboundOnExpressionError]
 
 inductive ApplyKind where
   | inner | optional | semi | anti | scalar
   deriving Repr, DecidableEq
 
-instance : ToWire ApplyKind where
-  toWire
-    | .inner => .str "inner"
-    | .optional => .str "optional"
-    | .semi => .str "semi"
-    | .anti => .str "anti"
-    | .scalar => .str "scalar"
-
-instance : FromWire ApplyKind where
-  fromWire? value := do
-    let tag ← value.getStr?
-    match tag with
-    | "inner" => pure .inner
-    | "optional" => pure .optional
-    | "semi" => pure .semi
-    | "anti" => pure .anti
-    | "scalar" => pure .scalar
-    | other => throw s!"unknown ApplyKind constructor {other}"
+wire_enum ApplyKind [inner, optional, semi, anti, scalar]
 
 inductive OptionalMissing where
   | null | unbound
   deriving Repr, DecidableEq
 
-instance : ToWire OptionalMissing where
-  toWire
-    | .null => .str "null"
-    | .unbound => .str "unbound"
-
-instance : FromWire OptionalMissing where
-  fromWire? value := do
-    let tag ← value.getStr?
-    match tag with
-    | "null" => pure .null
-    | "unbound" => pure .unbound
-    | other => throw s!"unknown OptionalMissing constructor {other}"
+wire_enum OptionalMissing [null, unbound]
 
 inductive DistinctMode where
   | row | traverser | solution
   deriving Repr, DecidableEq
 
-instance : ToWire DistinctMode where
-  toWire
-    | .row => .str "row"
-    | .traverser => .str "traverser"
-    | .solution => .str "solution"
-
-instance : FromWire DistinctMode where
-  fromWire? value := do
-    let tag ← value.getStr?
-    match tag with
-    | "row" => pure .row
-    | "traverser" => pure .traverser
-    | "solution" => pure .solution
-    | other => throw s!"unknown DistinctMode constructor {other}"
+wire_enum DistinctMode [row, traverser, solution]
 
 inductive DistinctBulk where
   | notApplicable | resetToOne | preserve
   deriving Repr, DecidableEq
 
-instance : ToWire DistinctBulk where
-  toWire
-    | .notApplicable => .str "notApplicable"
-    | .resetToOne => .str "resetToOne"
-    | .preserve => .str "preserve"
-
-instance : FromWire DistinctBulk where
-  fromWire? value := do
-    let tag ← value.getStr?
-    match tag with
-    | "notApplicable" => pure .notApplicable
-    | "resetToOne" => pure .resetToOne
-    | "preserve" => pure .preserve
-    | other => throw s!"unknown DistinctBulk constructor {other}"
+wire_enum DistinctBulk [notApplicable, resetToOne, preserve]
 
 inductive SortDir where
   | asc | desc
   deriving Repr, DecidableEq
 
-instance : ToWire SortDir where
-  toWire
-    | .asc => .str "asc"
-    | .desc => .str "desc"
-
-instance : FromWire SortDir where
-  fromWire? value := do
-    let tag ← value.getStr?
-    match tag with
-    | "asc" => pure .asc
-    | "desc" => pure .desc
-    | other => throw s!"unknown SortDir constructor {other}"
+wire_enum SortDir [asc, desc]
 
 inductive NullsOrder where
   | first | last | providerDefined
   deriving Repr, DecidableEq
 
-instance : ToWire NullsOrder where
-  toWire
-    | .first => .str "first"
-    | .last => .str "last"
-    | .providerDefined => .str "providerDefined"
-
-instance : FromWire NullsOrder where
-  fromWire? value := do
-    let tag ← value.getStr?
-    match tag with
-    | "first" => pure .first
-    | "last" => pure .last
-    | "providerDefined" => pure .providerDefined
-    | other => throw s!"unknown NullsOrder constructor {other}"
+wire_enum NullsOrder [first, last, providerDefined]
 
 structure SortKey where
   expr : Expr
@@ -540,13 +271,7 @@ structure SortKey where
   nulls : NullsOrder
   deriving Repr
 
-instance : ToWire SortKey where
-  toWire value := WireValue.mkObj
-    [("expr", toWire value.expr), ("dir", toWire value.dir), ("nulls", toWire value.nulls)]
-
-instance : FromWire SortKey where
-  fromWire? value := do
-    pure ⟨← value.getObjValAs? _ "expr", ← value.getObjValAs? _ "dir", ← value.getObjValAs? _ "nulls"⟩
+wire_struct SortKey [expr, dir, nulls]
 
 inductive AggKind where
   | engineFunction | countRows | countBulk | countDistinct | countIf | sum | avg | min | max
@@ -556,58 +281,7 @@ inductive AggKind where
   | collectList
   deriving Repr, DecidableEq
 
-instance : ToWire AggKind where
-  toWire
-    | .engineFunction => .str "engineFunction"
-    | .countRows => .str "countRows"
-    | .countBulk => .str "countBulk"
-    | .countDistinct => .str "countDistinct"
-    | .countIf => .str "countIf"
-    | .sum => .str "sum"
-    | .avg => .str "avg"
-    | .min => .str "min"
-    | .max => .str "max"
-    | .sumOrZero => .str "sumOrZero"
-    | .avgOrZero => .str "avgOrZero"
-    | .avgOrNull => .str "avgOrNull"
-    | .minOrNull => .str "minOrNull"
-    | .maxOrNull => .str "maxOrNull"
-    | .stDev => .str "stDev"
-    | .stDevP => .str "stDevP"
-    | .percentileCont => .str "percentileCont"
-    | .percentileDisc => .str "percentileDisc"
-    | .collectRows => .str "collectRows"
-    | .collectNonNull => .str "collectNonNull"
-    | .collectTraversers => .str "collectTraversers"
-    | .collectList => .str "collectList"
-
-instance : FromWire AggKind where
-  fromWire? value := do
-    let tag ← value.getStr?
-    match tag with
-    | "engineFunction" => pure .engineFunction
-    | "countRows" => pure .countRows
-    | "countBulk" => pure .countBulk
-    | "countDistinct" => pure .countDistinct
-    | "countIf" => pure .countIf
-    | "sum" => pure .sum
-    | "avg" => pure .avg
-    | "min" => pure .min
-    | "max" => pure .max
-    | "sumOrZero" => pure .sumOrZero
-    | "avgOrZero" => pure .avgOrZero
-    | "avgOrNull" => pure .avgOrNull
-    | "minOrNull" => pure .minOrNull
-    | "maxOrNull" => pure .maxOrNull
-    | "stDev" => pure .stDev
-    | "stDevP" => pure .stDevP
-    | "percentileCont" => pure .percentileCont
-    | "percentileDisc" => pure .percentileDisc
-    | "collectRows" => pure .collectRows
-    | "collectNonNull" => pure .collectNonNull
-    | "collectTraversers" => pure .collectTraversers
-    | "collectList" => pure .collectList
-    | other => throw s!"unknown AggKind constructor {other}"
+wire_enum AggKind [engineFunction, countRows, countBulk, countDistinct, countIf, sum, avg, min, max, sumOrZero, avgOrZero, avgOrNull, minOrNull, maxOrNull, stDev, stDevP, percentileCont, percentileDisc, collectRows, collectNonNull, collectTraversers, collectList]
 
 structure AggCall where
   kind : AggKind
@@ -616,78 +290,25 @@ structure AggCall where
   distinct : Bool
   deriving Repr
 
-instance : ToWire AggCall where
-  toWire value := WireValue.mkObj
-    [("kind", toWire value.kind),
-      ("alias", toWire value.alias),
-      ("arg", toWire value.arg),
-      ("distinct", toWire value.distinct)]
-
-instance : FromWire AggCall where
-  fromWire? value := do
-    pure ⟨← value.getObjValAs? _ "kind",
-      ← value.getObjValAs? _ "alias",
-      ← value.getObjValAs? _ "arg",
-      ← value.getObjValAs? _ "distinct"⟩
+wire_struct AggCall [kind, alias, arg, distinct]
 
 inductive QuantifierKind where
   | all | any | none | single
   deriving Repr, DecidableEq
 
-instance : ToWire QuantifierKind where
-  toWire
-    | .all => .str "all"
-    | .any => .str "any"
-    | .none => .str "none"
-    | .single => .str "single"
-
-instance : FromWire QuantifierKind where
-  fromWire? value := do
-    let tag ← value.getStr?
-    match tag with
-    | "all" => pure .all
-    | "any" => pure .any
-    | "none" => pure .none
-    | "single" => pure .single
-    | other => throw s!"unknown QuantifierKind constructor {other}"
+wire_enum QuantifierKind [all, any, none, single]
 
 inductive UnionAlign where
   | byPosition | byVariableName
   deriving Repr, DecidableEq
 
-instance : ToWire UnionAlign where
-  toWire
-    | .byPosition => .str "byPosition"
-    | .byVariableName => .str "byVariableName"
-
-instance : FromWire UnionAlign where
-  fromWire? value := do
-    let tag ← value.getStr?
-    match tag with
-    | "byPosition" => pure .byPosition
-    | "byVariableName" => pure .byVariableName
-    | other => throw s!"unknown UnionAlign constructor {other}"
+wire_enum UnionAlign [byPosition, byVariableName]
 
 inductive ResultForm where
   | rowSet | traverserStream | rdfGraph | boolean
   deriving Repr, DecidableEq
 
-instance : ToWire ResultForm where
-  toWire
-    | .rowSet => .str "rowSet"
-    | .traverserStream => .str "traverserStream"
-    | .rdfGraph => .str "rdfGraph"
-    | .boolean => .str "boolean"
-
-instance : FromWire ResultForm where
-  fromWire? value := do
-    let tag ← value.getStr?
-    match tag with
-    | "rowSet" => pure .rowSet
-    | "traverserStream" => pure .traverserStream
-    | "rdfGraph" => pure .rdfGraph
-    | "boolean" => pure .boolean
-    | other => throw s!"unknown ResultForm constructor {other}"
+wire_enum ResultForm [rowSet, traverserStream, rdfGraph, boolean]
 
 /-- The fields of `Node::GraphExpand` other than its input. -/
 structure ExpandSpec where
@@ -708,41 +329,7 @@ structure ExpandSpec where
   pathUpdate : PathUpdate
   deriving Repr
 
-instance : ToWire ExpandSpec where
-  toWire value := WireValue.mkObj
-    [("graph", toWire value.graph),
-      ("source", toWire value.source),
-      ("target", toWire value.target),
-      ("targetMode", toWire value.targetMode),
-      ("targetLabels", toWire value.targetLabels),
-      ("relBinding", toWire value.relBinding),
-      ("relTypes", toWire value.relTypes),
-      ("dir", toWire value.dir),
-      ("length", toWire value.length),
-      ("history", toWire value.history),
-      ("path", toWire value.path),
-      ("pathMode", toWire value.pathMode),
-      ("matchMode", toWire value.matchMode),
-      ("pathMaterialization", toWire value.pathMaterialization),
-      ("pathUpdate", toWire value.pathUpdate)]
-
-instance : FromWire ExpandSpec where
-  fromWire? value := do
-    pure ⟨← value.getObjValAs? _ "graph",
-      ← value.getObjValAs? _ "source",
-      ← value.getObjValAs? _ "target",
-      ← value.getObjValAs? _ "targetMode",
-      ← value.getObjValAs? _ "targetLabels",
-      ← value.getObjValAs? _ "relBinding",
-      ← value.getObjValAs? _ "relTypes",
-      ← value.getObjValAs? _ "dir",
-      ← value.getObjValAs? _ "length",
-      ← value.getObjValAs? _ "history",
-      ← value.getObjValAs? _ "path",
-      ← value.getObjValAs? _ "pathMode",
-      ← value.getObjValAs? _ "matchMode",
-      ← value.getObjValAs? _ "pathMaterialization",
-      ← value.getObjValAs? _ "pathUpdate"⟩
+wire_struct ExpandSpec [graph, source, target, targetMode, targetLabels, relBinding, relTypes, dir, length, history, path, pathMode, matchMode, pathMaterialization, pathUpdate]
 
 inductive Node where
   | graphReturn (fields : List String) (resultForm : ResultForm) (input : Node)
@@ -911,41 +498,13 @@ inductive Language where
   | cypher | gql | sparql | gremlin
   deriving Repr, DecidableEq
 
-instance : ToWire Language where
-  toWire
-    | .cypher => .str "cypher"
-    | .gql => .str "gql"
-    | .sparql => .str "sparql"
-    | .gremlin => .str "gremlin"
-
-instance : FromWire Language where
-  fromWire? value := do
-    let tag ← value.getStr?
-    match tag with
-    | "cypher" => pure .cypher
-    | "gql" => pure .gql
-    | "sparql" => pure .sparql
-    | "gremlin" => pure .gremlin
-    | other => throw s!"unknown Language constructor {other}"
+wire_enum Language [cypher, gql, sparql, gremlin]
 
 inductive Multiplicity where
   | bag | bulkAwareBag | set
   deriving Repr, DecidableEq
 
-instance : ToWire Multiplicity where
-  toWire
-    | .bag => .str "bag"
-    | .bulkAwareBag => .str "bulkAwareBag"
-    | .set => .str "set"
-
-instance : FromWire Multiplicity where
-  fromWire? value := do
-    let tag ← value.getStr?
-    match tag with
-    | "bag" => pure .bag
-    | "bulkAwareBag" => pure .bulkAwareBag
-    | "set" => pure .set
-    | other => throw s!"unknown Multiplicity constructor {other}"
+wire_enum Multiplicity [bag, bulkAwareBag, set]
 
 /-- The `GraphPlanPolicy` fields that change row semantics in this fragment. -/
 structure Policy where
@@ -956,33 +515,13 @@ structure Policy where
   optionalMissing : OptionalMissing
   deriving Repr
 
-instance : ToWire Policy where
-  toWire value := WireValue.mkObj
-    [("language", toWire value.language),
-      ("resultForm", toWire value.resultForm),
-      ("multiplicity", toWire value.multiplicity),
-      ("propertyMissing", toWire value.propertyMissing),
-      ("optionalMissing", toWire value.optionalMissing)]
-
-instance : FromWire Policy where
-  fromWire? value := do
-    pure ⟨← value.getObjValAs? _ "language",
-      ← value.getObjValAs? _ "resultForm",
-      ← value.getObjValAs? _ "multiplicity",
-      ← value.getObjValAs? _ "propertyMissing",
-      ← value.getObjValAs? _ "optionalMissing"⟩
+wire_struct Policy [language, resultForm, multiplicity, propertyMissing, optionalMissing]
 
 structure Plan where
   policy : Policy
   root : Node
   deriving Repr
 
-instance : ToWire Plan where
-  toWire value := WireValue.mkObj
-    [("policy", toWire value.policy), ("root", toWire value.root)]
-
-instance : FromWire Plan where
-  fromWire? value := do
-    pure ⟨← value.getObjValAs? _ "policy", ← value.getObjValAs? _ "root"⟩
+wire_struct Plan [policy, root]
 
 end CypherLean.GraphIR

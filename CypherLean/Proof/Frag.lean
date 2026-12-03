@@ -20,44 +20,6 @@ variable {α : Type} [Scalar α] [DecidableEq α]
 def fragRows (db : Tables α) (S : Stack α) (lv0 : Level α) (F : Frag) : List (Level α) :=
   (evalFroms db S F.froms [lv0]).filter fun lv => holdsAll db (S ++ [lv]) F.conds
 
-theorem evalFroms_append (db : Tables α) (S : Stack α) :
-    ∀ (fs gs : List From) (acc : List (Level α)),
-      evalFroms db S (fs ++ gs) acc = evalFroms db S gs (evalFroms db S fs acc)
-  | [], _, _ => rfl
-  | .item _ :: rest, gs, acc => by simp only [List.cons_append, evalFroms]; exact evalFroms_append db S rest gs _
-  | .leftJoin _ _ :: rest, gs, acc => by simp only [List.cons_append, evalFroms]; exact evalFroms_append db S rest gs _
-
-theorem crossItems_flatMap (db : Tables α) (S : Stack α) :
-    ∀ (is : List Item) (acc : List (Level α)),
-      crossItems db S is acc = acc.flatMap fun lv => crossItems db S is [lv]
-  | [], acc => by simp [crossItems]
-  | i :: rest, acc => by
-    simp only [crossItems]
-    rw [crossItems_flatMap db S rest, List.flatMap_assoc]
-    apply flatMap_congr'
-    intro lv _
-    rw [crossItems_flatMap db S rest]
-    simp
-
-theorem evalFroms_flatMap (db : Tables α) (S : Stack α) :
-    ∀ (fs : List From) (acc : List (Level α)),
-      evalFroms db S fs acc = acc.flatMap fun lv => evalFroms db S fs [lv]
-  | [], acc => by simp [evalFroms]
-  | .item i :: rest, acc => by
-    simp only [evalFroms]
-    rw [evalFroms_flatMap db S rest, List.flatMap_assoc]
-    apply flatMap_congr'
-    intro lv _
-    rw [evalFroms_flatMap db S rest (List.flatMap _ [lv])]
-    simp
-  | .leftJoin is on :: rest, acc => by
-    simp only [evalFroms]
-    rw [evalFroms_flatMap db S rest, List.flatMap_assoc]
-    apply flatMap_congr'
-    intro lv _
-    rw [evalFroms_flatMap db S rest (List.flatMap _ [lv])]
-    simp
-
 theorem crossItems_prefix (db : Tables α) (S : Stack α) :
     ∀ (is : List Item) (lv lv' : Level α), lv' ∈ crossItems db S is [lv] →
       ∃ ext, lv' = lv ++ ext ∧ ext.length = is.length
@@ -141,12 +103,6 @@ theorem flatMap_filter' (l : List β) (p : β → Bool) (f : β → List γ) :
   induction l with
   | nil => rfl
   | cons x xs ih => by_cases h : p x <;> simp [List.filter_cons, h, ih]
-
-theorem holdsAll_append (db : Tables α) (T : Stack α) (cs ds : List Expr) :
-    holdsAll db T (cs ++ ds) = (holdsAll db T cs && holdsAll db T ds) := by
-  induction cs with
-  | nil => simp [holdsAll]
-  | cons c cs ih => simp [holdsAll, ih, Bool.and_assoc]
 
 /-- Appending FROM items and conditions to a scoped fragment extends each of
 its rows. -/

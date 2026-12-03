@@ -142,26 +142,14 @@ def magicSetsIter : Nat → Select → Select
   | 0, q => q
   | n + 1, q => magicSetsIter n (magicSetsStep q)
 
-/- Top-level Magic Sets decorrelation pass (recurses into `.unionAll` branches and
+private def magicSetsSelect : Select → Select
+  | q@(.mk _ _ froms _ _ _ _ _) => magicSetsIter froms.length q
+  | q => q
+
+/-- Top-level Magic Sets decorrelation pass (recurses into `.unionAll` branches and
 top-level `.derived` subqueries). -/
-mutual
-def magicSets : Query → Query
-  | .unionAll names a b => .unionAll names (magicSets a) (magicSets b)
-  | .mk d items froms filter grp ord off lim =>
-    let froms' := magicSetsFroms froms
-    magicSetsIter froms'.length (.mk d items froms' filter grp ord off lim)
-
-def magicSetsFroms : List From → List From
-  | [] => []
-  | .item (.derived q) :: rest => .item (.derived (magicSets q)) :: magicSetsFroms rest
-  | .item i :: rest => .item i :: magicSetsFroms rest
-  | .leftJoin is on :: rest => .leftJoin (magicSetsItems is) on :: magicSetsFroms rest
-
-def magicSetsItems : List Item → List Item
-  | [] => []
-  | .derived q :: rest => .derived (magicSets q) :: magicSetsItems rest
-  | i :: rest => i :: magicSetsItems rest
-end
+def magicSets (q : Query) : Query :=
+  q.transformDerived magicSetsSelect
 
 /-! ## Soundness Proof (`magicSets_sound`) -/
 
@@ -281,12 +269,6 @@ private theorem evalKeyFilters_const (db : Tables α) (lv : Level α) :
       exact (hconst (sizeOf e)).1 e (Nat.le_refl _) h.1
     rw [he, evalKeyFilters_const db lv rest h.2]
 
-private theorem holdsAll_append_m (db : Tables α) (S : Stack α) (xs ys : List Expr) :
-    holdsAll db S (xs ++ ys) = (holdsAll db S xs && holdsAll db S ys) := by
-  induction xs with
-  | nil => simp [holdsAll]
-  | cons x r ih => simp [holdsAll, ih, Bool.and_assoc]
-
 private theorem holdsAll_noPosFrom_m (db : Tables α) (lv ext : Level α) :
     ∀ (es : List Expr), (∀ e ∈ es, e.noPosFrom 0 lv.length = true) →
       holdsAll db [lv ++ ext] es = holdsAll db [lv] es
@@ -391,23 +373,6 @@ private theorem tagMk_rowAgree (n : Nat) (sk : List (Option α)) (row : Row α) 
       rw [hceq]; simp only [mkKeyNames]; exact List.mem_map.mpr ⟨k, hmem, rfl⟩
     have hc' : (mkKeyNames n).contains c = true := List.elem_eq_true_of_mem hmem_mk
     rw [hc'] at hc; cases hc
-
-private theorem uniqueBy_id_mem {β : Type} [DecidableEq β] (xs : List β) (x : β) :
-    x ∈ uniqueBy id xs ↔ x ∈ xs :=
-  mem_uniqueBy_id
-
-private theorem uniqueBy_id_nodup {β : Type} [DecidableEq β] :
-    ∀ xs : List β, (uniqueBy id xs).Nodup
-  | [] => List.nodup_nil
-  | y :: ys => by
-    simp only [uniqueBy]
-    split
-    · exact uniqueBy_id_nodup ys
-    · rename_i h
-      refine List.nodup_cons.mpr ⟨?_, uniqueBy_id_nodup ys⟩
-      intro hy
-      have hy' : y ∈ ys := (mem_uniqueBy_id (l := ys)).mp hy
-      exact h (List.any_eq_true.mpr ⟨y, hy', decide_eq_true rfl⟩)
 
 private theorem evalValues_length (db : Tables α) (S : Stack α) (es : List Expr) :
     (evalValues db S [] es).length = es.length := by
@@ -784,14 +749,14 @@ private theorem magicSetsStep_sound (db : Tables α) (q : Select) :
               rw [hsk_map]
               refine ⟨uniqueBy_id_nodup _, ?_, ?_⟩
               · intro sk' hmem
-                have hmem' := (uniqueBy_id_mem _ sk').mp hmem
+                have hmem' := mem_uniqueBy_id.mp hmem
                 obtain ⟨lv, _, rfl⟩ := List.mem_map.mp hmem'
                 exact evalValues_length db [lv] sk
               · intro lv hlv hpf hnn
-                rw [uniqueBy_id_mem]
+                rw [mem_uniqueBy_id]
                 apply List.mem_map.mpr
                 refine ⟨lv, List.mem_filter.mpr ⟨hlv, ?_⟩, rfl⟩
-                rw [holdsAll_append_m, hpf, Bool.true_and]
+                rw [holdsAll_append, hpf, Bool.true_and]
                 exact (holdsAll_isNotNull_iff db [lv] sk).mpr hnn
             -- Now prove the main `Forall2 (LevAgree pos aliases)` on the filtered `pre ++ [.item ...]` rows!
             have hpre_len : ∀ lv ∈ evalFroms db [] pre [[]], lv.length = pos :=
@@ -826,7 +791,7 @@ private theorem magicSetsStep_sound (db : Tables α) (q : Select) :
                   have h2 : (((evalItem db [] lv iDer).map fun row => lv ++ [row]).filter fun cur => holdsAll db [cur] (preFilter ++ lifted)) = [] := by
                     rw [List.filter_eq_nil_iff]; intro cur hcur
                     obtain ⟨row, _, rfl⟩ := List.mem_map.mp hcur
-                    simp [holdsAll_append_m, hpf_inv, hpf]
+                    simp [holdsAll_append, hpf_inv, hpf]
                   rw [h1, h2]; exact .nil
                 | true =>
                   have h1 : (((evalItem db [] lv iLat).map fun row => lv ++ [row]).filter fun cur => holdsAll db [cur] preFilter) =
@@ -838,7 +803,7 @@ private theorem magicSetsStep_sound (db : Tables α) (q : Select) :
                       ((evalItem db [] lv iDer).filter fun row => holdsAll db [lv ++ [row]] lifted).map fun row => lv ++ [row] := by
                     rw [List.filter_map]
                     congr 1; congr 1; funext row
-                    simp only [Function.comp_def, holdsAll_append_m, hpf_inv, hpf, Bool.true_and]
+                    simp only [Function.comp_def, holdsAll_append, hpf_inv, hpf, Bool.true_and]
                   rw [h1, h2]
                   -- Now compare `evalItem db [] lv iLat` vs `(evalItem db [] lv iDer).filter (holdsAll lifted)`.
                   cases hnn : (evalValues db [lv] [] sk).any Option.isNone with
@@ -977,7 +942,7 @@ private theorem magicSetsStep_sound (db : Tables α) (q : Select) :
                   ((evalFroms db [] (pre ++ [.item iDer] ++ tail) [[]]).filter (fun cur => holdsAll db [cur] (preFilter ++ lifted))).filter
                     (fun cur => holdsAll db [cur] filter) := by
                 rw [List.filter_filter]; apply List.filter_congr; intro cur _
-                simp only [holdsAll_append_m]
+                simp only [holdsAll_append]
                 cases hf' : holdsAll db [cur] filter with
                 | false => simp
                 | true => simp [hpreFilter_kept cur hf']
@@ -1002,79 +967,14 @@ private theorem magicSetsIter_sound (db : Tables α) :
     simp only [magicSetsIter]
     rw [magicSetsIter_sound db n (magicSetsStep q), magicSetsStep_sound db q]
 
-private theorem magicSetsItems_map_nullRow :
-    ∀ is : List Item, (magicSetsItems is).map (fun _ => (nullRow : Row α)) = is.map (fun _ => nullRow)
-  | [] => rfl
-  | .derived _ :: rest => by simp [magicSetsItems, magicSetsItems_map_nullRow rest]
-  | .table _ :: rest => by simp [magicSetsItems, magicSetsItems_map_nullRow rest]
-  | .lateral _ :: rest => by simp [magicSetsItems, magicSetsItems_map_nullRow rest]
-  | .unnest _ :: rest => by simp [magicSetsItems, magicSetsItems_map_nullRow rest]
-  | .recTrail .. :: rest => by simp [magicSetsItems, magicSetsItems_map_nullRow rest]
-  | .magicRecTrail .. :: rest => by simp [magicSetsItems, magicSetsItems_map_nullRow rest]
-
-private theorem magicSets_aux (db : Tables α) :
-    ∀ n,
-    (∀ q : Query, sizeOf q ≤ n → evalSelect db [] (magicSets q) = evalSelect db [] q) ∧
-    (∀ fs : List From, sizeOf fs ≤ n → ∀ acc : List (Level α),
-      evalFroms db [] (magicSetsFroms fs) acc = evalFroms db [] fs acc) ∧
-    (∀ is : List Item, sizeOf is ≤ n → ∀ acc : List (Level α),
-      crossItems db [] (magicSetsItems is) acc = crossItems db [] is acc)
-  | 0 => ⟨fun q h => by cases q <;> simp at h,
-          fun fs h => by cases fs <;> simp at h,
-          fun is h => by cases is <;> simp at h⟩
-  | n + 1 => by
-    obtain ⟨ihQ, ihF, ihI⟩ := magicSets_aux db n
-    refine ⟨?_, ?_, ?_⟩
-    · intro q hsz
-      cases q with
-      | unionAll names a b =>
-        simp only [magicSets, evalSelect]
-        rw [ihQ a (by simp at hsz; omega), ihQ b (by simp at hsz; omega)]
-      | mk d items froms filter grp ord off lim =>
-        simp only [magicSets]
-        rw [magicSetsIter_sound db]
-        have hfroms := ihF froms (by simp at hsz; omega) [[]]
-        unfold evalSelect
-        simp only [hfroms]
-    · intro fs hsz acc
-      cases fs with
-      | nil => rfl
-      | cons f rest =>
-        cases f with
-        | item i =>
-          cases i with
-          | derived q =>
-            simp only [magicSetsFroms, evalFroms]
-            rw [ihF rest (by simp at hsz; omega)]
-            congr 1; apply flatMap_congr'; intro lv _
-            simp only [evalItem, ihQ q (by simp at hsz; omega)]
-          | table _ | lateral _ | unnest _ | recTrail _ _ _ _ _ _ _ _ _ _ _ _ | magicRecTrail _ _ _ _ _ _ _ _ _ _ =>
-            simp only [magicSetsFroms, evalFroms]
-            exact ihF rest (by simp at hsz; omega) _
-        | leftJoin is on =>
-          simp only [magicSetsFroms, evalFroms]
-          rw [ihF rest (by simp at hsz; omega)]
-          congr 1; apply flatMap_congr'; intro lv _
-          rw [ihI is (by simp at hsz; omega) [lv], magicSetsItems_map_nullRow]
-    · intro is hsz acc
-      cases is with
-      | nil => rfl
-      | cons i rest =>
-        cases i with
-        | derived q =>
-          simp only [magicSetsItems, crossItems]
-          rw [ihI rest (by simp at hsz; omega)]
-          congr 1; apply flatMap_congr'; intro lv _
-          simp only [evalItem, ihQ q (by simp at hsz; omega)]
-        | table _ | lateral _ | unnest _ | recTrail _ _ _ _ _ _ _ _ _ _ _ _ | magicRecTrail _ _ _ _ _ _ _ _ _ _ =>
-          simp only [magicSetsItems, crossItems]
-          exact ihI rest (by simp at hsz; omega) _
-
 /-- **`magicSets_sound`**: set-at-a-time Magic Sets decorrelation for `WITH RECURSIVE`
 is exact (same rows, multiplicities, NULLs, and order on every database). -/
 theorem magicSets_sound (db : Tables α) (q : Query) :
     evalQuery db (magicSets q) = evalQuery db q :=
-  (magicSets_aux db (sizeOf q)).1 q (Nat.le_refl _)
+  evalSelect_transformDerived (onSelect := magicSetsSelect) (fun q => by
+    cases q with
+    | mk _ _ froms _ _ _ _ _ => exact magicSetsIter_sound db froms.length _
+    | unionAll _ _ _ => rfl) q
 
 private theorem magicSetsStep_outputNames : ∀ q : Select, (magicSetsStep q).outputNames = q.outputNames
   | .unionAll .. => rfl
@@ -1088,9 +988,11 @@ private theorem magicSetsIter_outputNames : ∀ n q, (magicSetsIter n q).outputN
     simp only [magicSetsIter]
     rw [magicSetsIter_outputNames n, magicSetsStep_outputNames]
 
-theorem magicSets_outputNames : ∀ q : Query, (magicSets q).outputNames = q.outputNames
-  | .unionAll .. => rfl
-  | .mk .. => by simp only [magicSets]; rw [magicSetsIter_outputNames]; rfl
+theorem magicSets_outputNames (q : Query) : (magicSets q).outputNames = q.outputNames :=
+  q.transformDerived_outputNames magicSetsSelect fun q => by
+    cases q with
+    | mk _ _ froms _ _ _ _ _ => exact magicSetsIter_outputNames froms.length _
+    | unionAll _ _ _ => rfl
 
 end Soundness
 
