@@ -17,3 +17,7 @@ root = "Main"
 [[lean_exe]]
 name = "cypher-tests"
 root = "Tests"
+
+[[lean_exe]]
+name = "gremlin-spec"
+root = "GremlinSpec"
