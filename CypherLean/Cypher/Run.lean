@@ -118,6 +118,14 @@ private def patchProperties (before patch : List (String × Value)) : List (Stri
     let rest := props.filter (·.1 != key)
     if value.isNull then rest else rest ++ [(key, value)]) before
 
+private def validPropertyValue (value : Value) : Bool :=
+  let scalar : Value → Bool
+    | .map _ | .list _ | .node _ | .rel _ | .path .. => false
+    | _ => true
+  match value with
+  | .list values => values.all scalar
+  | value => scalar value
+
 private def actionProperties (env : Env) : Value → m (List (String × Value))
   | .map props => pure props
   | .node id => pure ((env.G.node? id).map (·.props) |>.getD [])
@@ -127,10 +135,12 @@ private def actionProperties (env : Env) : Value → m (List (String × Value))
 private def applyAction (env : Env) (row : Row) (graph : Graph) : SetItem → m Graph
   | .property binding key expr => do
     let value ← evalE { env with G := graph } none row expr
+    unless validPropertyValue value do throw "InvalidPropertyType"
     updateProperties graph (lookupProp row binding) (patchProperties · [(key, value)])
   | .properties binding replace expr => do
     let env := { env with G := graph }
     let props ← actionProperties env (← evalE env none row expr)
+    unless props.all (validPropertyValue ·.2) do throw "InvalidPropertyType"
     updateProperties graph (lookupProp row binding) fun before =>
       patchProperties (if replace then [] else before) props
   | .labels binding labels =>
@@ -139,6 +149,16 @@ private def applyAction (env : Env) (row : Row) (graph : Graph) : SetItem → m 
     | .node id => pure { graph with nodes := graph.nodes.map fun node =>
         if node.id == id then { node with labels := (node.labels ++ labels).eraseDups } else node }
     | value => throw s!"cannot set labels on {value.typeName}"
+
+private def applyRemove (row : Row) (graph : Graph) : RemoveItem → m Graph
+  | .property binding key =>
+    updateProperties graph (lookupProp row binding) (List.filter (·.1 != key))
+  | .labels binding labels =>
+    match lookupProp row binding with
+    | .null => pure graph
+    | .node id => pure { graph with nodes := graph.nodes.map fun node =>
+        if node.id == id then { node with labels := node.labels.filter (!labels.contains ·) } else node }
+    | value => throw s!"cannot remove labels from {value.typeName}"
 
 private def mergeRow (env : Env) (part : PatternPart) (onCreate onMatch : List SetItem)
     (acc : Snapshot × List Row) (row : Row) : m (Snapshot × List Row) := do
@@ -155,7 +175,7 @@ private def mergeRow (env : Env) (part : PatternPart) (onCreate onMatch : List S
   let graph ← rows.foldlM (fun graph row => actions.foldlM (applyAction env row) graph) state.graph
   pure ({ state with graph }, output ++ rows)
 
-private def deleteRows (env : Env) (rows : List Row) (exprs : List Expr) : m Graph := do
+private def deleteRows (env : Env) (rows : List Row) (exprs : List Expr) (detach : Bool) : m Graph := do
   let targets ← rows.flatMapM fun row => exprs.mapM (evalE env none row)
   let mut nodes := []
   let mut rels := []
@@ -163,12 +183,21 @@ private def deleteRows (env : Env) (rows : List Row) (exprs : List Expr) : m Gra
     match target with
     | .node id => nodes := id :: nodes
     | .rel id => rels := id :: rels
+    | .path first steps =>
+      nodes := first :: (steps.map Prod.snd ++ nodes)
+      rels := steps.map Prod.fst ++ rels
     | .null => pure ()
     | value => throw s!"cannot delete {value.typeName}"
+  let incident := fun (rel : RelRec) => nodes.contains rel.src || nodes.contains rel.dst
   let remaining := env.G.rels.filter (!rels.contains ·.id)
-  if remaining.any (fun rel => nodes.contains rel.src || nodes.contains rel.dst) then
+  if !detach && remaining.any incident then
     throw "DeleteConnectedNode"
-  pure ⟨env.G.nodes.filter (!nodes.contains ·.id), remaining⟩
+  let removed := env.G.rels.filter (fun rel => rels.contains rel.id || (detach && incident rel))
+  pure {
+    nodes := env.G.nodes.filter (!nodes.contains ·.id)
+    rels := if detach then remaining.filter (!incident ·) else remaining
+    deletedRelTypes := removed.map (fun rel => (rel.id, rel.type)) ++ env.G.deletedRelTypes
+  }
 
 private def execClauses (env : Env) (state : Snapshot) (clauses : List Clause) :
     m (Snapshot × List Row) :=
@@ -184,8 +213,11 @@ private def execClauses (env : Env) (state : Snapshot) (clauses : List Clause) :
     | .set items =>
       let graph ← rows.foldlM (fun graph row => items.foldlM (applyAction env row) graph) state.graph
       pure ({ state with graph }, rows)
-    | .delete exprs =>
-      pure ({ state with graph := ← deleteRows env rows exprs }, rows)
+    | .remove items =>
+      let graph ← rows.foldlM (fun graph row => items.foldlM (applyRemove row) graph) state.graph
+      pure ({ state with graph }, rows)
+    | .delete exprs detach =>
+      pure ({ state with graph := ← deleteRows env rows exprs detach }, rows)
     | clause => pure (state, ← evalClause env rows clause)) (state, [[]])
 
 private def execQuery (env : Env) (initial : Snapshot) : Query → m (Snapshot × List Row)
@@ -263,7 +295,7 @@ end Wire
 
 def setupGraph (params : List (String × Value)) (procs : Procs) (setup : List Query) :
     Result Graph :=
-  setup.foldlM (fun graph q => do pure (← exec params procs graph q).1) ⟨[], []⟩
+  setup.foldlM (fun graph q => do pure (← exec params procs graph q).1) ⟨[], [], []⟩
 
 private def graphDelta (before after : Graph) : WireValue := Id.run do
   let labels (graph : Graph) := (graph.nodes.flatMap (·.labels)).eraseDups
@@ -285,6 +317,11 @@ def scenarioRows (graph : Graph) (cols : List String) (rows : List Row) :
   [("columns", toWire cols), ("rows", toWire (rows.map fun row =>
     cols.map fun col => Wire.render graph (lookupProp row col)))]
 
+def runtimeFailure (msg : String) : WireValue :=
+  let codes := ["MergeReadOwnWrites", "DeleteConnectedNode", "DeletedEntityAccess", "InvalidPropertyType"]
+  let code := if codes.contains msg then [("runtime_error_code", toWire msg)] else []
+  WireValue.mkObj (("runtime_error", toWire msg) :: code)
+
 /-- One TCK scenario: setup queries, then the query, all as AST JSON. -/
 def specRun (j : WireValue) : Except String WireValue := do
   let ps ← (match Wire.opt j "procedures" with
@@ -305,9 +342,7 @@ def specRun (j : WireValue) : Except String WireValue := do
     let observe := ((Wire.opt j "observe_writes").bind (·.getBool?.toOption)).getD false
     let env := ⟨G, params, procs⟩
     match (execQuery (m := RandomEval) env (Snapshot.start G) q (mkStdGen seed)).map Prod.fst with
-    | .error msg =>
-      let code := if msg == "MergeReadOwnWrites" then [("runtime_error_code", toWire msg)] else []
-      pure (WireValue.mkObj (("runtime_error", toWire msg) :: code))
+    | .error msg => pure (runtimeFailure msg)
     | .ok (state, rows) => do
       let graph := state.graph
       if !observe then return WireValue.mkObj (scenarioRows graph cols rows)

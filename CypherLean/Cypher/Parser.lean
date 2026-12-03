@@ -512,8 +512,15 @@ private partial def projection : P WireValue := do
   pure (obj [("distinct", toWire distinct), ("star", toWire star), ("items", arr items),
     ("order", arr order), ("skip", skip), ("limit", limit)])
 
+private partial def updateBinding : P String := do
+  if ← accept "(" then
+    let binding ← updateBinding
+    expect ")"
+    return binding
+  name
+
 private partial def setItem : P WireValue := do
-  let v := ("var", toWire (← name))
+  let v := ("var", toWire (← updateBinding))
   if ← accept "." then
     let key ← name
     expect "="
@@ -525,6 +532,14 @@ private partial def setItem : P WireValue := do
   let replace := !(← accept "+")
   expect "="
   return tag "setProperties" [v, ("replace", toWire replace), ("value", ← expr)]
+
+private partial def removeItem : P WireValue := do
+  let v := ("var", toWire (← updateBinding))
+  if ← accept "." then return tag "removeProperty" [v, ("key", toWire (← name))]
+  expect ":"
+  let mut labels := [← name]
+  while ← accept ":" do labels := (← name) :: labels
+  return tag "removeLabels" [v, ("labels", toWire labels.reverse)]
 
 private partial def clause : P WireValue := do
   let optional ← accept "OPTIONAL"
@@ -552,8 +567,13 @@ private partial def clause : P WireValue := do
       if create then onCreate := onCreate ++ items else onMatch := onMatch ++ items
     return tag "merge" [("pattern", pattern), ("onCreate", arr onCreate), ("onMatch", arr onMatch)]
   if ← accept "SET" then return tag "set" [("items", arr (← separated setItem))]
+  if ← accept "REMOVE" then return tag "remove" [("items", arr (← separated removeItem))]
   if ← accept "CREATE" then return tag "create" [("pattern", arr (← separated patternPart))]
-  if ← accept "DELETE" then return tag "delete" [("exprs", arr (← separated (expr 1)))]
+  let detach ← accept "DETACH"
+  if detach || (← sees "DELETE") then
+    expect "DELETE"
+    let items := [("exprs", arr (← separated (expr 1)))]
+    return tag "delete" (if detach then items ++ [("detach", toWire true)] else items)
   if ← accept "CALL" then
     let mut names := [← name]
     while ← accept "." do names := (← name) :: names

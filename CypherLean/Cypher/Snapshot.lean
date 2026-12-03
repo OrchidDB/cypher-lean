@@ -56,7 +56,7 @@ private def encode (snapshot : Snapshot) : WireValue :=
     ("nodes", toWire nodes), ("relationships", toWire rels)]
 
 private def decode (wire : WireValue) : Except String Snapshot := do
-  if wire == .null then return ⟨⟨[], []⟩, 1⟩
+  if wire == .null then return ⟨⟨[], [], []⟩, 1⟩
   let readNat (record : WireValue) (key : String) := field record key >>= WireValue.getNat?
   unless (← readNat wire "format") == 1 do throw "unsupported PostgreSQL graph snapshot format"
   let properties (record : WireValue) := (arr record "properties") >>= fun props =>
@@ -73,7 +73,7 @@ private def decode (wire : WireValue) : Except String Snapshot := do
   unless ids.length == (Std.HashSet.ofList ids).size && ids.all (· < nextId) &&
       rels.all (fun rel => nodeIds.contains rel.src && nodeIds.contains rel.dst) do
     throw "invalid graph identities in PostgreSQL snapshot"
-  return ⟨⟨nodes, rels⟩, nextId⟩
+  return ⟨⟨nodes, rels, []⟩, nextId⟩
 
 /-- Execute a query against a durable snapshot. Only successful changes produce a replacement. -/
 def executeSnapshotRequest (request : WireValue) : Except String WireValue := do
@@ -93,8 +93,7 @@ def executeSnapshotRequest (request : WireValue) : Except String WireValue := do
   let seed ← (field request "seed" >>= WireValue.getNat?)
   match execSnapshot parameters state seed query with
   | .error error =>
-    let code := if error == "MergeReadOwnWrites" then [("runtime_error_code", toWire error)] else []
-    pure (WireValue.mkObj (("runtime_error", toWire error) :: code))
+    pure (runtimeFailure error)
   | .ok (next, rows) =>
     let encoded := encode next
     let change := if encode state == encoded then [] else [("state", encoded)]

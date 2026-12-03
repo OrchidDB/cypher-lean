@@ -576,10 +576,12 @@ def callFn (G : Graph) (name : String) (args : List Value) : Result Value :=
   | "id", [.node i] => .ok (.int i)
   | "id", [.rel i] => .ok (.int i)
   | "labels", [.null] => .ok .null
-  | "labels", [.node i] =>
-    .ok (.list (((G.node? i).map (·.labels)).getD [] |>.map Value.string))
+  | "labels", [.node i] => match G.node? i with
+    | some n => .ok (.list (n.labels.map Value.string))
+    | none => .error "DeletedEntityAccess"
   | "type", [.null] => .ok .null
-  | "type", [.rel i] => .ok (((G.rel? i).map (fun r => Value.string r.type)).getD .null)
+  | "type", [.rel i] =>
+    .ok ((((G.rel? i).map (·.type)).orElse (fun _ => G.deletedRelTypes.lookup i)).elim .null Value.string)
   | "properties", [.null] => .ok .null
   | "properties", [.node i] => .ok (mkMap (((G.node? i).map (·.props)).getD []))
   | "properties", [.rel i] => .ok (mkMap (((G.rel? i).map (·.props)).getD []))

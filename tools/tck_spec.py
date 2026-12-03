@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Run the pinned openCypher TCK against the Lean specification (Cypher.Semantics).
 
-Runs read-only scenarios by default. With --merge, verifies the MERGE scenarios,
-including their graph changes and control queries.
+Runs read-only scenarios by default. Use --writes for all updating scenarios or
+--merge for the subset containing MERGE. Both check graph changes and control queries.
 Expected values are parsed with the TCK value grammar of
 orchiddb/conformance/upstream/cypher.py (copied: that module imports the Neo4j
 driver at load time).
@@ -162,6 +162,15 @@ CREATE (b1)-[:FRIEND]->(b2), (b2)-[:FRIEND]->(b3), (b3)-[:FRIEND]->(b4), (b4)-[:
 
 UPDATING = re.compile(r'\b(CREATE|MERGE|SET|DELETE|REMOVE|DETACH)\b', re.I)
 
+# Strip quoted values/identifiers and comments before looking for a clause token.
+CYPHER_QUOTED = re.compile(r"""//[^\n]*|/\*[\s\S]*?\*/|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:``|[^`])*`""")
+MERGE_CLAUSE = re.compile(r"\bMERGE\s*(?:[A-Za-z_]\w*\s*=\s*|=\s*)?\(", re.I)
+
+
+def has_merge(case):
+    query = next(step['doc'] for step in case['steps'] if step['text'] == 'executing query:')
+    return bool(MERGE_CLAUSE.search(CYPHER_QUOTED.sub(' ', query)))
+
 
 def scenario(case, *, merge=False):
     """Message for the spec server, or a skip reason."""
@@ -272,21 +281,27 @@ def main():
     p.add_argument('--seed', type=int, default=0, help='Initial random seed for each scenario')
     p.add_argument('--out', type=Path)
     p.add_argument('--catalog', type=Path, default=CATALOG)
-    p.add_argument('--merge', action='store_true', help='Run the MERGE feature scenarios')
+    scope = p.add_mutually_exclusive_group()
+    scope.add_argument('--merge', action='store_true', help='Run all scenarios whose executed query contains MERGE')
+    scope.add_argument('--writes', action='store_true', help='Run all updating scenarios')
     p.add_argument('--postgres-graph-probe', type=Path,
-                   help='Run MERGE through the public OrchidDB PostgreSQL graph API')
+                   help='Run writes through the public OrchidDB PostgreSQL graph API')
     p.add_argument('--postgres-mapped', action='store_true',
                    help='Use application-owned PostgreSQL tables in the graph probe')
     a = p.parse_args()
     if a.seed < 0: p.error('--seed must be nonnegative')
-    if a.postgres_graph_probe and not a.merge:
-        p.error('--postgres-graph-probe requires --merge')
+    updating = a.merge or a.writes
+    if a.postgres_graph_probe and not updating:
+        p.error('--postgres-graph-probe requires --merge or --writes')
     if a.postgres_mapped and not a.postgres_graph_probe:
         p.error('--postgres-mapped requires --postgres-graph-probe')
     cases = [c for c in json.loads(a.catalog.read_text())['cases'] if c['suite'] == 'opencypher' and a.filter in c['id']]
     if a.merge:
-        cases = [c for c in cases if '/clauses/merge/' in c['id']]
+        cases = [c for c in cases if has_merge(c)]
         if not cases: p.error('no MERGE scenarios matched')
+    if a.writes:
+        cases = [c for c in cases if scenario(c)[1] == 'updates']
+        if not cases: p.error('no updating scenarios matched')
     if a.limit: cases = cases[:a.limit]
     command = ([str(a.postgres_graph_probe.resolve()), str(BINARY)] if a.postgres_graph_probe
                else [str(BINARY), '--spec-server'])
@@ -298,7 +313,7 @@ def main():
     server = start()
     results, counts = [], Counter()
     for c in cases:
-        built, skip = scenario(c, merge=a.merge)
+        built, skip = scenario(c, merge=updating)
         if skip:
             status = 'skip: ' + skip
             counts[status] += 1
@@ -306,6 +321,8 @@ def main():
             continue
         msg, expect = built
         msg['seed'] = a.seed
+        if a.postgres_graph_probe:
+            msg['params'] = from_wire(msg['params'])
         try:
             server.stdin.write(encode(msg) + '\n'); server.stdin.flush()
             reply = decode(server.stdout.readline())
@@ -316,7 +333,7 @@ def main():
             server.wait()
             server = start()
             reply = {'error': 'spec server crashed'}
-        status, detail = (judge_merge if a.merge else judge)(reply, expect)
+        status, detail = (judge_merge if updating else judge)(reply, expect)
         counts[status] += 1
         results.append({'id': c['id'], 'status': status, 'query': msg['query'], 'detail': detail})
     server.stdin.close()
@@ -327,7 +344,7 @@ def main():
         if r['status'] != 'pass' and not r['status'].startswith('skip: ') and shown < a.show_failures:
             print('---', r['id'], r['status']); print(r['query']); print(json.dumps(r['detail'])[:600]); shown += 1
     if a.out: a.out.write_text(json.dumps(results, indent=1))
-    return int(any(status != 'pass' and (a.merge or status != 'skip: updates') for status in counts))
+    return int(any(status != 'pass' and (updating or status != 'skip: updates') for status in counts))
 
 
 if __name__ == '__main__':

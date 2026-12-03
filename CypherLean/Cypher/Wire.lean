@@ -176,6 +176,13 @@ private partial def setItem (j : WireValue) : Except String SetItem := do
   | "setLabels" => pure (.labels v (← strs j "labels"))
   | k => throw s!"unknown SET item kind {k}"
 
+private partial def removeItem (j : WireValue) : Except String RemoveItem := do
+  let v ← str j "var"
+  match ← str j "k" with
+  | "removeProperty" => pure (.property v (← str j "key"))
+  | "removeLabels" => pure (.labels v (← strs j "labels"))
+  | k => throw s!"unknown REMOVE item kind {k}"
+
 partial def clause (j : WireValue) : Except String Clause := do
   let pred : Except String (Option Expr) := match opt j "pred" with
     | some p => some <$> expr p
@@ -197,8 +204,10 @@ partial def clause (j : WireValue) : Except String Clause := do
   | "merge" => pure (.merge (← part (← field j "pattern"))
       (← (← arr j "onCreate").toList.mapM setItem) (← (← arr j "onMatch").toList.mapM setItem))
   | "set" => pure (.set (← (← arr j "items").toList.mapM setItem))
+  | "remove" => pure (.remove (← (← arr j "items").toList.mapM removeItem))
   | "create" => pure (.create (← (← arr j "pattern").toList.mapM part))
-  | "delete" => pure (.delete (← (← arr j "exprs").toList.mapM expr))
+  | "delete" => pure (.delete (← (← arr j "exprs").toList.mapM expr)
+      (← (opt j "detach").elim (pure false) WireValue.getBool?))
   | k => throw s!"unknown clause kind {k}"
 
 partial def query (j : WireValue) : Except String Query := do

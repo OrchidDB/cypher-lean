@@ -27,6 +27,8 @@ structure RelRec where
 structure Graph where
   nodes : List NodeRec
   rels : List RelRec
+  /-- Relationship types remain readable through bindings after DELETE in the same query. -/
+  deletedRelTypes : List (Nat × String) := []
   deriving Repr, Inhabited
 
 namespace Graph
@@ -96,8 +98,12 @@ def durationProp (d : CypherDuration) : String → Value
 /-- `v.k` on a node, relationship, map, or temporal value. -/
 def propOf (G : Graph) : Value → String → Result Value
   | .null, _ => .ok .null
-  | .node id, k => .ok (match G.node? id with | some n => lookupProp n.props k | none => .null)
-  | .rel id, k => .ok (match G.rel? id with | some r => lookupProp r.props k | none => .null)
+  | .node id, k => match G.node? id with
+    | some n => .ok (lookupProp n.props k)
+    | none => .error "DeletedEntityAccess"
+  | .rel id, k => match G.rel? id with
+    | some r => .ok (lookupProp r.props k)
+    | none => .error "DeletedEntityAccess"
   | .map es, k => .ok (lookupProp es k)
   | .date d, k => .ok (dateProp d k)
   | .localTime t, k => .ok (localTimeProp t k)

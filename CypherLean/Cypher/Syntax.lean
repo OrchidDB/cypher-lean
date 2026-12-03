@@ -139,6 +139,10 @@ inductive SetItem where
   | properties (binding : String) (replace : Bool) (value : Expr)
   | labels (binding : String) (labels : List String)
 
+inductive RemoveItem where
+  | property (binding key : String)
+  | labels (binding : String) (labels : List String)
+
 inductive Clause where
   | «match» (optional : Bool) (pattern : List PatternPart) (pred : Option Expr)
   | unwind (e : Expr) (v : String)
@@ -150,16 +154,24 @@ inductive Clause where
   | «return» (proj : Projection)
   | merge (pattern : PatternPart) (onCreate onMatch : List SetItem)
   | set (items : List SetItem)
+  | remove (items : List RemoveItem)
   /-- `CREATE pattern`. Used by fixtures and mixed update scenarios. -/
   | create (pattern : List PatternPart)
   /-- `DELETE exprs`. Used by fixtures and mixed update scenarios. -/
-  | delete (exprs : List Expr)
+  | delete (exprs : List Expr) (detach : Bool)
 
 /-- `q₁ UNION [ALL] q₂ …`; openCypher forbids mixing `UNION` and `UNION ALL`. -/
 inductive Query where
   | mk (first : List Clause) (rest : List (Bool × List Clause))
 
 end
+
+def Clause.isUpdating : Clause → Bool
+  | .create .. | .merge .. | .set .. | .remove .. | .delete .. => true
+  | _ => false
+
+def Query.isUpdating : Query → Bool
+  | .mk first rest => first.any Clause.isUpdating || rest.any (·.2.any Clause.isUpdating)
 
 instance : Inhabited Expr := ⟨.lit .null⟩
 instance : Inhabited Query := ⟨.mk [] []⟩
