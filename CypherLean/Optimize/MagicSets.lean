@@ -205,68 +205,8 @@ private theorem evalKeyFilters_const (db : Tables α) (lv : Level α) :
   | (idx, e) :: rest, h => by
     simp only [keyFiltersConst, Bool.and_eq_true] at h
     simp only [evalKeyFilters]
-    have he : evalExpr db [lv] [] e = evalExpr db [] [] e := by
-      -- `e.noPosFrom 0 0 = true` means `e` has no `.col`, `.exists`, or `.sub` at all!
-      have hconst : ∀ n,
-          (∀ e' : Expr, sizeOf e' ≤ n → e'.noPosFrom 0 0 = true → evalExpr db [lv] [] e' = evalExpr db [] [] e') ∧
-          (∀ arms : List (Expr × Expr), sizeOf arms ≤ n → armsNoPosFrom 0 0 arms = true →
-            evalArms db [lv] [] arms = evalArms db [] [] arms) ∧
-          (∀ es : List Expr, sizeOf es ≤ n → exprsNoPosFrom 0 0 es = true →
-            evalValues db [lv] [] es = evalValues db [] [] es) := by
-        intro n; induction n with
-        | zero =>
-          exact ⟨fun e' h => by cases e' <;> simp at h,
-                 fun a h => by cases a <;> simp at h,
-                 fun es h => by cases es <;> simp at h⟩
-        | succ m ih =>
-          obtain ⟨ihE, ihA, ihV⟩ := ih
-          refine ⟨?_, ?_, ?_⟩
-          · intro e' hsz hnp
-            cases e' with
-            | col l p c => simp [Expr.noPosFrom] at hnp
-            | lit _ | countStar | agg _ _ => rfl
-            | cmp op a b =>
-              simp only [Expr.noPosFrom, Bool.and_eq_true] at hnp
-              simp only [evalExpr, ihE a (by simp at hsz; omega) hnp.1, ihE b (by simp at hsz; omega) hnp.2]
-            | arith op a b =>
-              simp only [Expr.noPosFrom, Bool.and_eq_true] at hnp
-              simp only [evalExpr, ihE a (by simp at hsz; omega) hnp.1, ihE b (by simp at hsz; omega) hnp.2]
-            | and a b =>
-              simp only [Expr.noPosFrom, Bool.and_eq_true] at hnp
-              simp only [evalExpr, ihE a (by simp at hsz; omega) hnp.1, ihE b (by simp at hsz; omega) hnp.2]
-            | or a b =>
-              simp only [Expr.noPosFrom, Bool.and_eq_true] at hnp
-              simp only [evalExpr, ihE a (by simp at hsz; omega) hnp.1, ihE b (by simp at hsz; omega) hnp.2]
-            | strPred op a b =>
-              simp only [Expr.noPosFrom, Bool.and_eq_true] at hnp
-              simp only [evalExpr, ihE a (by simp at hsz; omega) hnp.1, ihE b (by simp at hsz; omega) hnp.2]
-            | not a => simp only [Expr.noPosFrom] at hnp; simp only [evalExpr, ihE a (by simp at hsz; omega) hnp]
-            | isNull a => simp only [Expr.noPosFrom] at hnp; simp only [evalExpr, ihE a (by simp at hsz; omega) hnp]
-            | isNotNull a => simp only [Expr.noPosFrom] at hnp; simp only [evalExpr, ihE a (by simp at hsz; omega) hnp]
-            | size a => simp only [Expr.noPosFrom] at hnp; simp only [evalExpr, ihE a (by simp at hsz; omega) hnp]
-            | abs a => simp only [Expr.noPosFrom] at hnp; simp only [evalExpr, ihE a (by simp at hsz; omega) hnp]
-            | caseWhen arms d =>
-              simp only [Expr.noPosFrom, Bool.and_eq_true] at hnp
-              simp only [evalExpr, ihA arms (by simp at hsz; omega) hnp.1, ihE d (by simp at hsz; omega) hnp.2]
-            | array xs => simp only [Expr.noPosFrom] at hnp; simp only [evalExpr, ihV xs (by simp at hsz; omega) hnp]
-            | fn name xs => simp only [Expr.noPosFrom] at hnp; simp only [evalExpr, ihV xs (by simp at hsz; omega) hnp]
-            | «exists» _ => simp [Expr.noPosFrom] at hnp
-            | sub _ => simp [Expr.noPosFrom] at hnp
-          · intro arms hsz hnp
-            cases arms with
-            | nil => rfl
-            | cons p rest' =>
-              cases p with | mk c v =>
-              simp only [armsNoPosFrom, Bool.and_eq_true] at hnp
-              simp only [evalArms, ihE c (by simp at hsz; omega) hnp.1.1,
-                ihE v (by simp at hsz; omega) hnp.1.2, ihA rest' (by simp at hsz; omega) hnp.2]
-          · intro es hsz hnp
-            cases es with
-            | nil => rfl
-            | cons e' rest' =>
-              simp only [exprsNoPosFrom, Bool.and_eq_true] at hnp
-              simp only [evalValues, ihE e' (by simp at hsz; omega) hnp.1, ihV rest' (by simp at hsz; omega) hnp.2]
-      exact (hconst (sizeOf e)).1 e (Nat.le_refl _) h.1
+    have he : evalExpr db [lv] [] e = evalExpr db [] [] e :=
+      evalExpr_flatAll_congr (fun l p _ hp => by simp [noPosFromPred] at hp) e h.1
     rw [he, evalKeyFilters_const db lv rest h.2]
 
 private theorem holdsAll_noPosFrom_m (db : Tables α) (lv ext : Level α) :
@@ -560,72 +500,18 @@ private theorem flatMap_filter_unique_mem {β γ : Type} [DecidableEq β]
       have hih := ih hnd_ys hys (fun w hw => hmatch w (List.mem_cons_of_mem y hw))
       simpa using hih
 
-private theorem noPosFrom_mono_aux (lvl p1 p2 : Nat) (hle : p1 ≤ p2) :
-    ∀ n,
-    (∀ e : Expr, sizeOf e ≤ n → e.noPosFrom lvl p1 = true → e.noPosFrom lvl p2 = true) ∧
-    (∀ arms : List (Expr × Expr), sizeOf arms ≤ n → armsNoPosFrom lvl p1 arms = true → armsNoPosFrom lvl p2 arms = true) ∧
-    (∀ es : List Expr, sizeOf es ≤ n → exprsNoPosFrom lvl p1 es = true → exprsNoPosFrom lvl p2 es = true)
-  | 0 => ⟨fun e h => by cases e <;> simp at h,
-          fun a h => by cases a <;> simp at h,
-          fun es h => by cases es <;> simp at h⟩
-  | n + 1 => by
-    obtain ⟨ihE, ihA, ihV⟩ := noPosFrom_mono_aux lvl p1 p2 hle n
-    refine ⟨?_, ?_, ?_⟩
-    · intro e hsz hnp
-      cases e with
-      | col l p c =>
-        simp only [Expr.noPosFrom, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hnp ⊢
-        rcases hnp with hlt | ⟨rfl, hplt⟩
-        · exact Or.inl hlt
-        · exact Or.inr ⟨rfl, by omega⟩
-      | lit _ | countStar => rfl
-      | cmp _ a b | arith _ a b | and a b | or a b | strPred _ a b =>
-        simp only [Expr.noPosFrom, Bool.and_eq_true] at hnp ⊢
-        exact ⟨ihE a (by simp at hsz; omega) hnp.1, ihE b (by simp at hsz; omega) hnp.2⟩
-      | not a | isNull a | isNotNull a | size a | abs a | agg _ a =>
-        simp only [Expr.noPosFrom] at hnp ⊢
-        exact ihE a (by simp at hsz; omega) hnp
-      | caseWhen arms d =>
-        simp only [Expr.noPosFrom, Bool.and_eq_true] at hnp ⊢
-        exact ⟨ihA arms (by simp at hsz; omega) hnp.1, ihE d (by simp at hsz; omega) hnp.2⟩
-      | array xs | fn _ xs =>
-        simp only [Expr.noPosFrom] at hnp ⊢
-        exact ihV xs (by simp at hsz; omega) hnp
-      | «exists» _ | sub _ => simp [Expr.noPosFrom] at hnp
-    · intro arms hsz hnp
-      cases arms with
-      | nil => rfl
-      | cons p rest =>
-        cases p with | mk c v =>
-        simp only [armsNoPosFrom, Bool.and_eq_true] at hnp ⊢
-        exact ⟨⟨ihE c (by simp at hsz; omega) hnp.1.1, ihE v (by simp at hsz; omega) hnp.1.2⟩,
-          ihA rest (by simp at hsz; omega) hnp.2⟩
-    · intro es hsz hnp
-      cases es with
-      | nil => rfl
-      | cons e rest =>
-        simp only [exprsNoPosFrom, Bool.and_eq_true] at hnp ⊢
-        exact ⟨ihE e (by simp at hsz; omega) hnp.1, ihV rest (by simp at hsz; omega) hnp.2⟩
-
 private theorem noPosFrom_mono {lvl p1 p2 : Nat} (hle : p1 ≤ p2) {e : Expr}
     (h : e.noPosFrom lvl p1 = true) : e.noPosFrom lvl p2 = true :=
-  (noPosFrom_mono_aux lvl p1 p2 hle (sizeOf e)).1 e (Nat.le_refl _) h
+  e.flatAll_mono (fun _ _ _ hnp => by
+    simp only [noPosFromPred, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hnp ⊢
+    rcases hnp with hlt | ⟨rfl, hplt⟩
+    · exact .inl hlt
+    · exact .inr ⟨rfl, by omega⟩) h
 
 private theorem width_append_m (fs1 fs2 : List From) : width (fs1 ++ fs2) = width fs1 + width fs2 := by
   induction fs1 with
   | nil => simp [width]
   | cons f r ih => simp only [List.cons_append, width, List.map_cons, List.sum_cons] at ih ⊢; omega
-
-private theorem forall2_map_same_m {β γ : Type} {R : γ → γ → Prop} {f g : β → γ} :
-    ∀ {xs : List β}, (∀ x ∈ xs, R (f x) (g x)) → Forall2 R (xs.map f) (xs.map g)
-  | [], _ => .nil
-  | x :: _, h => .cons (h x (List.mem_cons_self ..)) (forall2_map_same_m (fun y hy => h y (List.mem_cons_of_mem x hy)))
-
-private theorem forall2_flatMap_same_m {β γ : Type} {R : γ → γ → Prop} {f g : β → List γ} :
-    ∀ {xs : List β}, (∀ x ∈ xs, Forall2 R (f x) (g x)) → Forall2 R (xs.flatMap f) (xs.flatMap g)
-  | [], _ => .nil
-  | x :: _, h =>
-    Forall2.append (h x (List.mem_cons_self ..)) (forall2_flatMap_same_m (fun y hy => h y (List.mem_cons_of_mem x hy)))
 
 private theorem magicSetsStep_sound (db : Tables α) (q : Select) :
     evalSelect db [] (magicSetsStep q) = evalSelect db [] q := by
@@ -879,11 +765,11 @@ private theorem magicSetsStep_sound (db : Tables α) (q : Select) :
                       rw [evalKeyFilters_const db lv kf hkf_const]
                       exact evalRecTrailKeyFiltered_minDepth_ge1_srcRow _ _ _ _ _ _ _ _ _ _ _ _ hmin
                     rw [hlat_eq, List.map_map]
-                    apply forall2_map_same_m
+                    apply Forall2.of_map
                     intro row _
                     exact ⟨lv, [], row, _, hlv_len, by simp, by simp [Function.comp_def],
                       tagMk_rowAgree tk.length (evalValues db [lv] [] sk) row⟩
-              exact forall2_flatMap_same_m hstep
+              exact Forall2.flatMap_same hstep
             -- Now lift `hmid_pre` across `post` and the enclosing `SELECT`!
             have hpf_ext : ∀ cur ∈ evalFroms db [] (pre ++ [.item iLat]) [[]], ∀ ext : Level α,
                 holdsAll db [cur ++ ext] preFilter = holdsAll db [cur] preFilter := by
@@ -912,8 +798,8 @@ private theorem magicSetsStep_sound (db : Tables α) (q : Select) :
                 have hget : sk[i]? = some sk[i] := List.getElem?_eq_getElem hi'
                 rw [hget] at heq; cases heq
                 have hnp_i : sk[i].noPosFrom 0 pos = true := exprsNoPosFrom_getElem sk hsk_np i hi'
-                simp only [Expr.noPosFrom, Bool.and_eq_true]
-                exact ⟨noPosFrom_mono (by omega) hnp_i, by simp [hcur_len]⟩
+                simp only [Expr.flatAll, Bool.and_eq_true]
+                exact ⟨noPosFrom_mono (by omega) hnp_i, by simp [noPosFromPred, hcur_len]⟩
             -- Combine with `evalFroms_agree` across `post` and `evalSelect`!
             have hrows_post : Forall2 (LevAgree pos aliases)
                 ((evalFroms db [] (pre ++ [.item iLat] ++ tail) [[]]).filter fun cur => holdsAll db [cur] preFilter)

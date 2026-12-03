@@ -523,15 +523,7 @@ private theorem evalFroms_prefix_ext (db : Tables α) (S : Stack α) :
           | cons i0 l0 ih =>
             intro x y hy
             simp only [crossItems, List.flatMap_cons, List.flatMap_nil, List.append_nil] at hy
-            have hdist : ∀ (xs : List (Level α)),
-                crossItems db S l0 xs = xs.flatMap (fun z => crossItems db S l0 [z]) := by
-              clear ih hy
-              induction l0 with
-              | nil => intro xs; simp [crossItems]
-              | cons j0 r0 ihr =>
-                intro xs; simp only [crossItems]; rw [ihr, List.flatMap_assoc]
-                congr 1; funext z; rw [ihr]; simp [crossItems]
-            rw [hdist, List.mem_flatMap] at hy
+            rw [crossItems_flatMap db S l0, List.mem_flatMap] at hy
             obtain ⟨z, hz, hyz⟩ := hy
             simp only [List.mem_map] at hz
             obtain ⟨row, _, rfl⟩ := hz
@@ -674,46 +666,6 @@ private theorem unique_node_by_label : ∀ {ns : List NodeMapping}, (ns.map (·.
     · exfalso; exact hnd.1 ⟨n2, h2, hl.symm⟩
     · exfalso; exact hnd.1 ⟨n1, h1, hl⟩
     · exact unique_node_by_label hnd.2 h1 h2 hl
-
-private theorem pairwise_unique_filter {β : Type} {f : β → List (Option α)} {xs : List β}
-    (hpw : xs.Pairwise fun r s => f r ≠ f s) {r0 : β} (hr0 : r0 ∈ xs) {k : List (Option α)}
-    (hk : f r0 = k) :
-    ∀ r ∈ xs, f r = k → r = r0 := by
-  induction xs with
-  | nil => cases hr0
-  | cons x rest ih =>
-    simp only [List.pairwise_cons] at hpw
-    simp only [List.mem_cons] at hr0
-    intro r hr hfr
-    simp only [List.mem_cons] at hr
-    rcases hr0 with rfl | hr0 <;> rcases hr with rfl | hr
-    · rfl
-    · exfalso; exact hpw.1 r hr (by rw [hk, hfr])
-    · exfalso; exact hpw.1 r0 hr0 (by rw [hfr, hk])
-    · exact ih hpw.2 hr0 r hr hfr
-
-private theorem filter_unique_elem {β : Type} {p : β → Bool} {xs : List β}
-    (hnd : xs.Pairwise (fun a b => p a = true → p b = true → False))
-    {x0 : β} (hx0 : x0 ∈ xs) (hp0 : p x0 = true) :
-    xs.filter p = [x0] := by
-  induction xs with
-  | nil => cases hx0
-  | cons x rest ih =>
-    simp only [List.pairwise_cons] at hnd
-    simp only [List.mem_cons] at hx0
-    rcases hx0 with rfl | hx0
-    · simp only [List.filter_cons, hp0, ↓reduceIte, List.cons.injEq, true_and]
-      rw [List.filter_eq_nil_iff]
-      intro y hy
-      cases hpy : p y with
-      | false => simp
-      | true => exact False.elim (hnd.1 y hy hp0 hpy)
-    · have hpx : p x = false := by
-        cases h : p x with
-        | false => rfl
-        | true => exact False.elim (hnd.1 x0 hx0 h hp0)
-      simp only [List.filter_cons, hpx, Bool.false_eq_true, ↓reduceIte]
-      exact ih hnd.2 hx0
 
 private theorem hasAllKeyEqs_implies_keyEq {db : Tables α} {S : Stack α} {lv : Level α}
     {i j : Nat} {er nr : Row α} {filter : List Expr}
@@ -982,12 +934,7 @@ private theorem remapPost_eval_aux (db : Tables α) (lvl j i : Nat) (pairs : Lis
             (fun e1 => ((evalFroms db S r0 [pre ++ [nr] ++ (ext0 ++ e1)]).map
               (fun r => r.drop (pre ++ [nr] ++ (ext0 ++ e1)).length)).map (e1 ++ ·)) := by
         rw [List.flatMap_map]
-        have hcongr : ∀ {β γ : Type} {f g : β → List γ} {l : List β},
-            (∀ x ∈ l, f x = g x) → l.flatMap f = l.flatMap g := by
-          intro β γ f g l h; induction l with
-          | nil => rfl
-          | cons x xs ihc => simp [h x (List.mem_cons_self ..), ihc (fun y hy => h y (List.mem_cons_of_mem _ hy))]
-        apply hcongr
+        apply flatMap_congr'
         intro lv hlv
         simp only [List.mem_filter] at hlv
         obtain ⟨e1, hlveq⟩ := crossItems_append its0 _ lv hlv.1
@@ -1011,12 +958,7 @@ private theorem remapPost_eval_aux (db : Tables α) (lvl j i : Nat) (pairs : Lis
             (fun e1 => ((evalFroms db S (remapFroms lvl j i lvl pairs r0) [pre ++ (ext0 ++ e1)]).map
               (fun r => r.drop (pre ++ (ext0 ++ e1)).length)).map (e1 ++ ·)) := by
         rw [List.flatMap_map]
-        have hcongr : ∀ {β γ : Type} {f g : β → List γ} {l : List β},
-            (∀ x ∈ l, f x = g x) → l.flatMap f = l.flatMap g := by
-          intro β γ f g l h; induction l with
-          | nil => rfl
-          | cons x xs ihc => simp [h x (List.mem_cons_self ..), ihc (fun y hy => h y (List.mem_cons_of_mem _ hy))]
-        apply hcongr
+        apply flatMap_congr'
         intro lv hlv
         simp only [List.mem_filter] at hlv
         obtain ⟨e1, hlveq⟩ := crossItems_append (remapItems lvl j i lvl pairs its0) _ lv hlv.1
@@ -1154,7 +1096,7 @@ private theorem elimSelectStep_sound {m : Mapping} {db : Tables α}
               have hkeq_nr := hasAllKeyEqs_implies_keyEq hi_ext hj_ext hlv.2 hlen_fk (hpairs_eq ▸ hkeys)
               have h1 := ((keyEq_eq_iff _ _).mp hkeq_nr).1
               have h0 := ((keyEq_eq_iff _ _).mp hnr0_keq).1
-              exact pairwise_unique_filter hpw_nm hnr0_mem h0 nr hnr h1
+              exact pairwise_unique hpw_nm hnr hnr0_mem (fun h => h (h1.trans h0.symm)) (fun h => h (h0.trans h1.symm))
             -- Collapse `((db nm.table).map ...).flatMap` to just `nr0`
             have hcollapse :
                 ((db nm.table).map fun nr => lv_pre ++ [nr]).flatMap (fun x =>
@@ -1294,43 +1236,6 @@ private theorem elimSelectStep_sound {m : Mapping} {db : Tables α}
                 exact ⟨by simp [lvl], by omega, fun h => by omega, fun _ => ha⟩
             exact hconv h1.2
           exact evalItems_mapCols (remap_spec db lvl j i pairs) hRp hfor items hok_its
-      have hgroupBy_for : ∀ {β γ K : Type} [DecidableEq K] {R : β → γ → Prop}
-          {f1 : β → K} {f2 : γ → K} {xs : List β} {ys : List γ},
-          Forall2 R xs ys → (∀ a b, R a b → f2 b = f1 a) →
-          Forall2 (Forall2 R) (groupBy f1 xs) (groupBy f2 ys) := by
-        intro β γ K _ R f1 f2 xs ys hrel hfeq
-        have hfilt2 : ∀ {p1 : β → Bool} {p2 : γ → Bool} {l1 : List β} {l2 : List γ},
-            Forall2 R l1 l2 → (∀ a b, R a b → p2 b = p1 a) →
-            Forall2 R (l1.filter p1) (l2.filter p2) := by
-          intro p1 p2 l1 l2 hr hp
-          induction hr with
-          | nil => exact Forall2.nil
-          | @cons a b _ _ h1 _ ihf =>
-            rw [List.filter_cons, List.filter_cons, hp a b h1]
-            cases p1 a <;> simp [ihf]
-            exact Forall2.cons h1 ihf
-        have hgo_gb : ∀ (n : Nat) (xs : List β) (ys : List γ),
-            xs.length ≤ n → Forall2 R xs ys →
-            Forall2 (Forall2 R) (groupBy f1 xs) (groupBy f2 ys) := by
-          intro n
-          induction n with
-          | zero =>
-            intro xs ys hlen hr
-            cases hr with
-            | nil => simp [groupBy]; exact Forall2.nil
-            | cons _ _ => simp at hlen
-          | succ n ihn =>
-            intro xs ys hlen hr
-            cases hr with
-            | nil => simp [groupBy]; exact Forall2.nil
-            | @cons x y xs' ys' h1 hrest =>
-              rw [groupBy, groupBy]
-              have hxy : f2 y = f1 x := hfeq x y h1
-              refine Forall2.cons (Forall2.cons h1 (hfilt2 hrest fun a b hab => by rw [hfeq a b hab, hxy])) ?_
-              apply ihn _ _ _ (hfilt2 hrest fun a b hab => by rw [hfeq a b hab, hxy])
-              have hle := List.length_filter_le (fun a => !decide (f1 a = f1 x)) xs'
-              simp at hlen; omega
-        exact hgo_gb xs.length xs ys (Nat.le_refl _) hrel
       have hheadD_for : ∀ {l1 l2 : List (Level α)},
           Forall2 (fun lv1 lv2 => StackRemap lvl j i pairs (S ++ [lv1]) (S ++ [lv2])) l1 l2 →
           StackRemap lvl j i pairs (S ++ [l1.headD []]) (S ++ [l2.headD []]) := by
@@ -1374,7 +1279,7 @@ private theorem elimSelectStep_sound {m : Mapping} {db : Tables α}
               evalKeys db (S ++ [lv1]) (k :: rest)
             rw [evalKeys_eq_evalValues, evalKeys_eq_evalValues,
               evalValues_mapCols (remap_spec db lvl j i pairs) hRk Forall2.nil (k :: rest) hok_gb]
-          have hgb_for := hgroupBy_for hkept_rel hkey_eq
+          have hgb_for := hkept_rel.groupBy_eq (fun a b hab => (hkey_eq a b hab).symm)
           have hmk_some : ∀ {g1 g2 : List (List (Level α))},
               Forall2 (Forall2 (fun lv1 lv2 => StackRemap lvl j i pairs (S ++ [lv1]) (S ++ [lv2]))) g1 g2 →
               Forall2 (fun p1 p2 =>

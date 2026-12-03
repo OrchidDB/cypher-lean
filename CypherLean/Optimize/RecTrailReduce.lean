@@ -334,14 +334,6 @@ def recTrailStepNoHist (edges targets : List (Row α)) (near far targetKey : Lis
           recTrailStepNoHist edges targets near far targetKey (k + 1) (targetKey.map tr)
       else []
 
-private theorem flatMap_congr_mem {β γ : Type} {xs : List β} {f g : β → List γ}
-    (h : ∀ x ∈ xs, f x = g x) : xs.flatMap f = xs.flatMap g := by
-  induction xs with
-  | nil => rfl
-  | cons x rest ih =>
-    simp only [List.flatMap_cons, h x (List.mem_cons_self ..),
-      ih (fun y hy => h y (List.mem_cons_of_mem _ hy))]
-
 /-- **Theorem 4a (DAG History Elision per step):**
 On a directed acyclic graph witnessed by a rank function `rank : List (Option α) → Nat`
 that strictly increases across every edge (`rank (near.map er) < rank (far.map er)`),
@@ -363,7 +355,7 @@ theorem recTrailStep_eq_noHist_of_dag (edges targets : List (Row α))
   | 0, _, _, _ => rfl
   | 1, curKey, usedIds, hused => by
     simp only [recTrailStep, recTrailStepNoHist]
-    apply flatMap_congr_mem
+    apply flatMap_congr'
     intro er her
     by_cases hke : keyEq curKey (near.map er) = true
     · have hnotmem : usedIds.contains (edgeId.map er) = false := by
@@ -383,7 +375,7 @@ theorem recTrailStep_eq_noHist_of_dag (edges targets : List (Row α))
       simp only [hf, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
   | k + 2, curKey, usedIds, hused => by
     simp only [recTrailStep, recTrailStepNoHist]
-    apply flatMap_congr_mem
+    apply flatMap_congr'
     intro er her
     by_cases hke : keyEq curKey (near.map er) = true
     · have hnotmem : usedIds.contains (edgeId.map er) = false := by
@@ -397,7 +389,7 @@ theorem recTrailStep_eq_noHist_of_dag (edges targets : List (Row α))
           have h3 := hIdRank er her er' her' heid.symm
           omega
       simp only [hke, hnotmem, Bool.not_false, Bool.and_self, ↓reduceIte]
-      apply flatMap_congr_mem
+      apply flatMap_congr'
       intro tr htr
       have htk : keyEq (far.map er) (targetKey.map tr) = true := (List.mem_filter.mp htr).2
       have h1 := hrankEq _ _ hke
@@ -436,7 +428,7 @@ theorem evalRecTrail_eq_noHist_of_dag (edges targets : List (Row α))
   unfold evalRecTrail
   split
   · rfl
-  · apply flatMap_congr_mem
+  · apply flatMap_congr'
     intro k _
     cases k with
     | zero => rfl

@@ -57,12 +57,6 @@ def hopWitnesses (G : PGraph α) (dir : Direction) (la rt lb : LabelExpr) :
 def hopValue (property : String) (w : GNode α × GEdge α × GNode α) : GVal α :=
   readProp (.node w.2.2) property
 
-theorem flatMap_congr' {l : List β} {f g : β → List γ} (h : ∀ x ∈ l, f x = g x) :
-    l.flatMap f = l.flatMap g := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih => simp [List.flatMap_cons, h x (by simp), ih fun y hy => h y (by simp [hy])]
-
 theorem setB_same (r : BRow α) (b : String) (v : GVal α) : setB r b v b = v := by simp [setB]
 
 /-- The hop over the rows of a scan, before projection. -/

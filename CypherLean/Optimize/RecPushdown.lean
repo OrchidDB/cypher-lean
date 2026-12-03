@@ -401,27 +401,16 @@ end CoreProof
 
 /-! ## Part 2: Expression Independence & Outer `WHERE` Extraction -/
 
-mutual
+abbrev noPosFromPred (lvl pos : Nat) (l p : Nat) (_ : String) : Bool :=
+  decide (l < lvl) || (l == lvl && decide (p < pos))
+
 /-- `true` iff `e` contains no subqueries (`exists`/`sub`) and every column reference
 `(l, p)` satisfies `l < lvl ∨ (l = lvl ∧ p < pos)`. -/
-def Expr.noPosFrom (lvl pos : Nat) : Expr → Bool
-  | .col l p _ => decide (l < lvl) || (l == lvl && decide (p < pos))
-  | .lit _ | .countStar => true
-  | .cmp _ a b | .arith _ a b | .and a b | .or a b | .strPred _ a b =>
-    a.noPosFrom lvl pos && b.noPosFrom lvl pos
-  | .not a | .isNull a | .isNotNull a | .size a | .abs a | .agg _ a => a.noPosFrom lvl pos
-  | .caseWhen arms d => armsNoPosFrom lvl pos arms && d.noPosFrom lvl pos
-  | .array xs | .fn _ xs => exprsNoPosFrom lvl pos xs
-  | .exists _ | .sub _ => false
-
-def armsNoPosFrom (lvl pos : Nat) : List (Expr × Expr) → Bool
-  | [] => true
-  | (c, v) :: rest => c.noPosFrom lvl pos && v.noPosFrom lvl pos && armsNoPosFrom lvl pos rest
-
-def exprsNoPosFrom (lvl pos : Nat) : List Expr → Bool
-  | [] => true
-  | e :: rest => e.noPosFrom lvl pos && exprsNoPosFrom lvl pos rest
-end
+abbrev Expr.noPosFrom (lvl pos : Nat) (e : Expr) : Bool := e.flatAll .recurse (noPosFromPred lvl pos)
+abbrev armsNoPosFrom (lvl pos : Nat) (arms : List (Expr × Expr)) : Bool :=
+  armsFlatAll .recurse (noPosFromPred lvl pos) arms
+abbrev exprsNoPosFrom (lvl pos : Nat) (xs : List Expr) : Bool :=
+  exprsFlatAll .recurse (noPosFromPred lvl pos) xs
 
 section NoPosFromProof
 variable {α : Type} [Scalar α] [DecidableEq α]
@@ -437,88 +426,10 @@ private theorem lookupCol_append_right (S : Stack α) (lv ext : Level α) (l p :
     simp only [Nat.sub_self, List.getElem?_cons_zero]
     rw [List.getElem?_append_left hplt]
 
-private theorem evalExpr_noPosFrom_aux (db : Tables α) (S : Stack α) (lv ext : Level α) :
-    ∀ n,
-    (∀ e : Expr, sizeOf e ≤ n → e.noPosFrom S.length lv.length = true →
-      evalExpr db (S ++ [lv ++ ext]) [] e = evalExpr db (S ++ [lv]) [] e) ∧
-    (∀ arms : List (Expr × Expr), sizeOf arms ≤ n → armsNoPosFrom S.length lv.length arms = true →
-      evalArms db (S ++ [lv ++ ext]) [] arms = evalArms db (S ++ [lv]) [] arms) ∧
-    (∀ es : List Expr, sizeOf es ≤ n → exprsNoPosFrom S.length lv.length es = true →
-      evalValues db (S ++ [lv ++ ext]) [] es = evalValues db (S ++ [lv]) [] es)
-  | 0 => ⟨fun e h => by cases e <;> simp at h,
-          fun a h => by cases a <;> simp at h,
-          fun es h => by cases es <;> simp at h⟩
-  | n + 1 => by
-    obtain ⟨ihE, ihA, ihV⟩ := evalExpr_noPosFrom_aux db S lv ext n
-    refine ⟨?_, ?_, ?_⟩
-    · intro e hsz hnp
-      cases e with
-      | col l p c =>
-        simp only [Expr.noPosFrom] at hnp
-        exact lookupCol_append_right S lv ext l p c hnp
-      | lit _ | countStar => rfl
-      | cmp op a b =>
-        simp only [Expr.noPosFrom, Bool.and_eq_true] at hnp
-        simp only [evalExpr, ihE a (by simp at hsz; omega) hnp.1, ihE b (by simp at hsz; omega) hnp.2]
-      | arith op a b =>
-        simp only [Expr.noPosFrom, Bool.and_eq_true] at hnp
-        simp only [evalExpr, ihE a (by simp at hsz; omega) hnp.1, ihE b (by simp at hsz; omega) hnp.2]
-      | and a b =>
-        simp only [Expr.noPosFrom, Bool.and_eq_true] at hnp
-        simp only [evalExpr, ihE a (by simp at hsz; omega) hnp.1, ihE b (by simp at hsz; omega) hnp.2]
-      | or a b =>
-        simp only [Expr.noPosFrom, Bool.and_eq_true] at hnp
-        simp only [evalExpr, ihE a (by simp at hsz; omega) hnp.1, ihE b (by simp at hsz; omega) hnp.2]
-      | strPred op a b =>
-        simp only [Expr.noPosFrom, Bool.and_eq_true] at hnp
-        simp only [evalExpr, ihE a (by simp at hsz; omega) hnp.1, ihE b (by simp at hsz; omega) hnp.2]
-      | not a =>
-        simp only [Expr.noPosFrom] at hnp
-        simp only [evalExpr, ihE a (by simp at hsz; omega) hnp]
-      | isNull a =>
-        simp only [Expr.noPosFrom] at hnp
-        simp only [evalExpr, ihE a (by simp at hsz; omega) hnp]
-      | isNotNull a =>
-        simp only [Expr.noPosFrom] at hnp
-        simp only [evalExpr, ihE a (by simp at hsz; omega) hnp]
-      | size a =>
-        simp only [Expr.noPosFrom] at hnp
-        simp only [evalExpr, ihE a (by simp at hsz; omega) hnp]
-      | abs a =>
-        simp only [Expr.noPosFrom] at hnp
-        simp only [evalExpr, ihE a (by simp at hsz; omega) hnp]
-      | agg _ _ => rfl
-      | caseWhen arms d =>
-        simp only [Expr.noPosFrom, Bool.and_eq_true] at hnp
-        simp only [evalExpr, ihA arms (by simp at hsz; omega) hnp.1, ihE d (by simp at hsz; omega) hnp.2]
-      | array xs =>
-        simp only [Expr.noPosFrom] at hnp
-        simp only [evalExpr, ihV xs (by simp at hsz; omega) hnp]
-      | fn name xs =>
-        simp only [Expr.noPosFrom] at hnp
-        simp only [evalExpr, ihV xs (by simp at hsz; omega) hnp]
-      | «exists» _ => simp [Expr.noPosFrom] at hnp
-      | sub _ => simp [Expr.noPosFrom] at hnp
-    · intro arms hsz hnp
-      cases arms with
-      | nil => rfl
-      | cons p rest =>
-        cases p with | mk c v =>
-        simp only [armsNoPosFrom, Bool.and_eq_true] at hnp
-        simp only [evalArms, ihE c (by simp at hsz; omega) hnp.1.1,
-          ihE v (by simp at hsz; omega) hnp.1.2, ihA rest (by simp at hsz; omega) hnp.2]
-    · intro es hsz hnp
-      cases es with
-      | nil => rfl
-      | cons e rest =>
-        simp only [exprsNoPosFrom, Bool.and_eq_true] at hnp
-        simp only [evalValues, ihE e (by simp at hsz; omega) hnp.1,
-          ihV rest (by simp at hsz; omega) hnp.2]
-
 theorem evalExpr_noPosFrom (db : Tables α) (S : Stack α) (lv ext : Level α) (e : Expr)
     (h : e.noPosFrom S.length lv.length = true) :
     evalExpr db (S ++ [lv ++ ext]) [] e = evalExpr db (S ++ [lv]) [] e :=
-  (evalExpr_noPosFrom_aux db S lv ext (sizeOf e)).1 e (Nat.le_refl _) h
+  evalExpr_flatAll_congr (lookupCol_append_right S lv ext) e h
 
 end NoPosFromProof
 
@@ -1105,34 +1016,10 @@ private theorem pushRecFroms_sound (db : Tables α) (S : Stack α) :
     simp only [List.mem_flatMap, List.mem_map] at hlv1
     obtain ⟨lv0, hlv0, _, _, rfl⟩ := hlv1
     simp [hacc lv0 hlv0]
-  | .item (.table n) :: rest, pos, acc, filter, hacc => by
-    simp only [pushRecFroms, evalFroms, From.width]
-    apply pushRecFroms_sound db S rest (pos + 1) _ filter
-    intro lv1 hlv1
-    simp only [List.mem_flatMap, List.mem_map] at hlv1
-    obtain ⟨lv0, hlv0, _, _, rfl⟩ := hlv1
-    simp [hacc lv0 hlv0]
-  | .item (.derived q) :: rest, pos, acc, filter, hacc => by
-    simp only [pushRecFroms, evalFroms, From.width]
-    apply pushRecFroms_sound db S rest (pos + 1) _ filter
-    intro lv1 hlv1
-    simp only [List.mem_flatMap, List.mem_map] at hlv1
-    obtain ⟨lv0, hlv0, _, _, rfl⟩ := hlv1
-    simp [hacc lv0 hlv0]
-  | .item (.lateral q) :: rest, pos, acc, filter, hacc => by
-    simp only [pushRecFroms, evalFroms, From.width]
-    apply pushRecFroms_sound db S rest (pos + 1) _ filter
-    intro lv1 hlv1
-    simp only [List.mem_flatMap, List.mem_map] at hlv1
-    obtain ⟨lv0, hlv0, _, _, rfl⟩ := hlv1
-    simp [hacc lv0 hlv0]
-  | .item (.unnest e) :: rest, pos, acc, filter, hacc => by
-    simp only [pushRecFroms, evalFroms, From.width]
-    apply pushRecFroms_sound db S rest (pos + 1) _ filter
-    intro lv1 hlv1
-    simp only [List.mem_flatMap, List.mem_map] at hlv1
-    obtain ⟨lv0, hlv0, _, _, rfl⟩ := hlv1
-    simp [hacc lv0 hlv0]
+  | .item (.table _) :: rest, pos, acc, filter, hacc
+  | .item (.derived _) :: rest, pos, acc, filter, hacc
+  | .item (.lateral _) :: rest, pos, acc, filter, hacc
+  | .item (.unnest _) :: rest, pos, acc, filter, hacc
   | .item (.magicRecTrail ..) :: rest, pos, acc, filter, hacc => by
     simp only [pushRecFroms, evalFroms, From.width]
     apply pushRecFroms_sound db S rest (pos + 1) _ filter
@@ -1159,17 +1046,6 @@ private theorem itemListRecPushdown_map_nullRow (lvl : Nat) :
       is.map (fun _ => nullRow)
   | [] => rfl
   | _ :: rest => by simp [itemListRecPushdown, itemListRecPushdown_map_nullRow lvl rest]
-
-private theorem evalSelect_mk_congr (db : Tables α) (S : Stack α)
-    (d : Bool) (items : List (Expr × String)) (f1 f2 : List From) (fl1 fl2 : List Expr)
-    (grp : Option (List Expr)) (ord : List (Nat × GraphIR.SortDir × GraphIR.NullsOrder))
-    (off : Nat) (lim : Option Nat)
-    (hrows : (evalFroms db S f1 [[]]).filter (fun lv => holdsAll db (S ++ [lv]) fl1) =
-             (evalFroms db S f2 [[]]).filter (fun lv => holdsAll db (S ++ [lv]) fl2)) :
-    evalSelect db S (.mk d items f1 fl1 grp ord off lim) =
-    evalSelect db S (.mk d items f2 fl2 grp ord off lim) := by
-  unfold evalSelect
-  simp only [hrows]
 
 private theorem recPushdown_aux (db : Tables α) :
     ∀ n,
@@ -1198,7 +1074,8 @@ private theorem recPushdown_aux (db : Tables α) :
         have hpush := pushRecFroms_sound db S (fromsRecPushdown S.length froms) 0 [[]] filter
           (fun lv hlv => by simp at hlv; subst hlv; rfl)
         have hfroms := ihF froms (by simp at hsz; omega) S [[]]
-        exact evalSelect_mk_congr db S d items _ froms _ filter grp ord off lim (by rw [← hpush, hfroms])
+        exact evalSelect_mk_congr db S S d items items _ froms _ filter grp grp ord off lim
+          (by rw [← hpush, hfroms]) (fun _ => rfl) (fun _ => rfl)
     · intro i hsz S cur
       cases i with
       | derived q =>
