@@ -24,84 +24,19 @@ inductive CmpOp where
   | eq | ne | lt | le | gt | ge
   deriving Repr, DecidableEq
 
-instance : ToWire CmpOp where
-  toWire
-    | .eq => .str "eq"
-    | .ne => .str "ne"
-    | .lt => .str "lt"
-    | .le => .str "le"
-    | .gt => .str "gt"
-    | .ge => .str "ge"
-
-instance : FromWire CmpOp where
-  fromWire? value := do
-    let tag ← value.getStr?
-    match tag with
-    | "eq" => pure .eq
-    | "ne" => pure .ne
-    | "lt" => pure .lt
-    | "le" => pure .le
-    | "gt" => pure .gt
-    | "ge" => pure .ge
-    | other => throw s!"unknown CmpOp constructor {other}"
+wire_enum CmpOp [eq, ne, lt, le, gt, ge]
 
 inductive ArithOp where
   | add | sub | mul | div | mod | pow
   deriving Repr, DecidableEq
 
-instance : ToWire ArithOp where
-  toWire
-    | .add => .str "add"
-    | .sub => .str "sub"
-    | .mul => .str "mul"
-    | .div => .str "div"
-    | .mod => .str "mod"
-    | .pow => .str "pow"
-
-instance : FromWire ArithOp where
-  fromWire? value := do
-    let tag ← value.getStr?
-    match tag with
-    | "add" => pure .add
-    | "sub" => pure .sub
-    | "mul" => pure .mul
-    | "div" => pure .div
-    | "mod" => pure .mod
-    | "pow" => pure .pow
-    | other => throw s!"unknown ArithOp constructor {other}"
+wire_enum ArithOp [add, sub, mul, div, mod, pow]
 
 inductive AggFn where
   | countStar | count | countDistinct | sum | avg | min | max | collect | collectDistinct | collectList
   deriving Repr, DecidableEq
 
-instance : ToWire AggFn where
-  toWire
-    | .countStar => .str "countStar"
-    | .count => .str "count"
-    | .countDistinct => .str "countDistinct"
-    | .sum => .str "sum"
-    | .avg => .str "avg"
-    | .min => .str "min"
-    | .max => .str "max"
-    | .collect => .str "collect"
-    | .collectDistinct => .str "collectDistinct"
-    | .collectList => .str "collectList"
-
-instance : FromWire AggFn where
-  fromWire? value := do
-    let tag ← value.getStr?
-    match tag with
-    | "countStar" => pure .countStar
-    | "count" => pure .count
-    | "countDistinct" => pure .countDistinct
-    | "sum" => pure .sum
-    | "avg" => pure .avg
-    | "min" => pure .min
-    | "max" => pure .max
-    | "collect" => pure .collect
-    | "collectDistinct" => pure .collectDistinct
-    | "collectList" => pure .collectList
-    | other => throw s!"unknown AggFn constructor {other}"
+wire_enum AggFn [countStar, count, countDistinct, sum, avg, min, max, collect, collectDistinct, collectList]
 
 class Scalar (α : Type) where
   ofLit : Lit → Option α

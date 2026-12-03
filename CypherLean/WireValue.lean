@@ -139,4 +139,48 @@ instance [FromWire α] : FromWire (Option α) := ⟨WireValue.decodeOpt fromWire
 instance [ToWire α] [ToWire β] : ToWire (α × β) := ⟨WireValue.encodePair toWire toWire⟩
 instance [FromWire α] [FromWire β] : FromWire (α × β) := ⟨WireValue.decodePair fromWire? fromWire?⟩
 
+def WireValue.enumToWire [BEq α] (entries : List (String × α)) (v : α) : WireValue :=
+  match entries.find? (fun p => p.2 == v) with
+  | some (tag, _) => .str tag
+  | none => .null
+
+def WireValue.enumFromWire (typeName : String) (entries : List (String × α))
+    (value : WireValue) : Except String α := do
+  let tag ← value.getStr?
+  match entries.lookup tag with
+  | some v => pure v
+  | none => throw s!"unknown {typeName} constructor {tag}"
+
+/-- Generate `ToWire` and `FromWire` instances for a nullary enum whose wire tags
+match its constructor names. -/
+syntax "wire_enum " ident " [" ident,* "]" : command
+macro_rules
+  | `(wire_enum $ty [$cs,*]) => do
+    let tyStr := Lean.Syntax.mkStrLit ty.getId.toString
+    let pairs ← cs.getElems.mapM fun (c : Lean.Ident) => do
+      let cStr := Lean.Syntax.mkStrLit c.getId.toString
+      `(($cStr, .$c))
+    `(
+      instance : ToWire $ty := ⟨WireValue.enumToWire [$pairs,*]⟩
+      instance : FromWire $ty := ⟨WireValue.enumFromWire $tyStr [$pairs,*]⟩
+    )
+
+/-- Generate `ToWire` and `FromWire` instances for a record whose wire field names
+match its structure fields in declaration order. -/
+syntax "wire_struct " ident " [" ident,* "]" : command
+macro_rules
+  | `(wire_struct $ty [$fs,*]) => do
+    let encPairs ← fs.getElems.mapM fun (f : Lean.Ident) => do
+      let fStr := Lean.Syntax.mkStrLit f.getId.toString
+      `(($fStr, toWire v.$f))
+    let decVals ← fs.getElems.mapM fun (f : Lean.Ident) => do
+      let fStr := Lean.Syntax.mkStrLit f.getId.toString
+      `(← value.getObjValAs? _ $fStr)
+    `(
+      instance : ToWire $ty where
+        toWire v := WireValue.mkObj [$encPairs,*]
+      instance : FromWire $ty where
+        fromWire? value := do pure ⟨$decVals,*⟩
+    )
+
 end CypherLean
