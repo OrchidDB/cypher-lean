@@ -19,3 +19,14 @@ proofs:
 
 test: build
 	$(LAKE_ENV) $(LAKE) exe cypher-tests
+
+# SPARQL 1.1 Query reference evaluator and the W3C suite (needs rdflib in .venv).
+SPARQL_PYTHON ?= $(if $(wildcard .venv/bin/python),.venv/bin/python,python3)
+
+.PHONY: sparql-spec conformance-sparql
+
+sparql-spec:
+	$(LAKE_ENV) $(LAKE) build sparql-spec
+
+conformance-sparql: sparql-spec
+	$(SPARQL_PYTHON) tools/sparql_spec.py --out target/sparql-w3c.json
