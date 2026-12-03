@@ -1,5 +1,6 @@
 import CypherLean.GraphSemantics
 import CypherLean.Output
+import CypherLean.Sql.Traverse
 
 /-!
 # Graph IR → SQL IR
@@ -1118,7 +1119,7 @@ def lower (m : Mapping) (lvl base : Nat) (octx : Ctx) : Node → Except String F
   | .graphSort keys input => do
     lowerStage lvl base (← lower m lvl base octx input) none keys 0 none
   | .graphSlice off lim none input => do
-    match hinput : input with
+    match _hinput : input with
     | .graphSort keys child =>
       lowerStage lvl base (← lower m lvl base octx child) none keys off lim
     | _ => lowerStage lvl base (← lower m lvl base octx input) none [] off lim

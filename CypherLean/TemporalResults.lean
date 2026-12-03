@@ -84,7 +84,7 @@ private abbrev Constants := List (String × Value × Bool)
 
 private def evalConstant (known : Constants) (expression : Cypher.Expr) : Option (Value × Bool) := do
   let temporal ← closedTemporal (known.map fun (name, _, usesTemporal) => (name, usesTemporal)) expression
-  let env : Cypher.Env := ⟨⟨[], []⟩, [], fun _ _ => none⟩
+  let env : Cypher.Env := ⟨⟨[], [], []⟩, [], fun _ _ => none⟩
   let row := known.map fun (name, value, _) => (name, value)
   let value ← (Cypher.evalE (m := Cypher.Result) env none row expression).toOption
   pure (value, temporal)

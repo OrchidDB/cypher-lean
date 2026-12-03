@@ -713,7 +713,7 @@ private def foldWindow (proj : WireValue) (key : String) : WireValue := Id.run d
     !["abs", "ceil", "floor", "round", "tointeger", "tofloat"].contains (fnName j)) expr then
     return proj
   let .ok expression := Wire.expr expr | return proj
-  let env : Cypher.Env := ⟨⟨[], []⟩, [], fun _ _ => none⟩
+  let env : Cypher.Env := ⟨⟨[], [], []⟩, [], fun _ _ => none⟩
   let .ok (.int n) := Cypher.evalE (m := Cypher.Result) env none [] expression | return proj
   if n < 0 then return proj
   let literal := WireValue.mkObj [("k", "lit"), ("v", WireValue.mkObj [("k", "int"), ("v", toWire (toString n))])]

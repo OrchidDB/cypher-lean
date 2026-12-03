@@ -3,8 +3,10 @@ import CypherLean.Render
 import CypherLean.MappedResults
 import CypherLean.TemporalResults
 import CypherLean.Cypher.Parser
+import CypherLean.Cypher.Snapshot
 import CypherLean.SExpr
 import Lean.Data.Json.Printer
+import Lean.Data.Json.Parser
 
 open Lean CypherLean
 open CypherLean.Cypher
@@ -207,6 +209,15 @@ private partial def fixtureJson (value : WireValue) : Json :=
   | .arr xs => .arr (xs.map fixtureJson)
   | .obj fields => Json.mkObj (fields.map fun (k, v) => (k, fixtureJson v))
 
+private partial def fromJson (value : Json) : WireValue :=
+  match value with
+  | .null => .null
+  | .bool b => .bool b
+  | .str s => .str s
+  | .num n => .num ⟨n.mantissa, n.exponent⟩
+  | .arr xs => .arr (xs.map fromJson)
+  | .obj fields => WireValue.mkObj (fields.fold (fun acc k v => (k, fromJson v) :: acc) [])
+
 private def fixtureRequest (input : String) : Except String String := do
   let request ← SExpr.decode input
   let params ← Wire.params ((Wire.opt request "params").getD .null)
@@ -236,6 +247,9 @@ def main (args : List String) : IO UInt32 := do
     | ["--validate-request"] => report (validateRequest (← readInput))
     | ["--compile-request"] => report (compileRequest (← readInput))
     | ["--fixture-request"] => report (fixtureRequest (← readInput))
+    | ["--execute-snapshot"] =>
+      report ((Json.parse (← readInput) >>= fun json => executeSnapshotRequest (fromJson json)).map
+        (Json.compress ∘ fixtureJson))
     | [] =>
       let input ← readInput
       report (SExpr.decode input >>= decode >>= compileResponse |>.map SExpr.encode)

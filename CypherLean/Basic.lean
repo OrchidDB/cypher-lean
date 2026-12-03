@@ -24,84 +24,19 @@ inductive CmpOp where
   | eq | ne | lt | le | gt | ge
   deriving Repr, DecidableEq
 
-instance : ToWire CmpOp where
-  toWire
-    | .eq => .str "eq"
-    | .ne => .str "ne"
-    | .lt => .str "lt"
-    | .le => .str "le"
-    | .gt => .str "gt"
-    | .ge => .str "ge"
-
-instance : FromWire CmpOp where
-  fromWire? value := do
-    let tag ← value.getStr?
-    match tag with
-    | "eq" => pure .eq
-    | "ne" => pure .ne
-    | "lt" => pure .lt
-    | "le" => pure .le
-    | "gt" => pure .gt
-    | "ge" => pure .ge
-    | other => throw s!"unknown CmpOp constructor {other}"
+wire_enum CmpOp [eq, ne, lt, le, gt, ge]
 
 inductive ArithOp where
   | add | sub | mul | div | mod | pow
   deriving Repr, DecidableEq
 
-instance : ToWire ArithOp where
-  toWire
-    | .add => .str "add"
-    | .sub => .str "sub"
-    | .mul => .str "mul"
-    | .div => .str "div"
-    | .mod => .str "mod"
-    | .pow => .str "pow"
-
-instance : FromWire ArithOp where
-  fromWire? value := do
-    let tag ← value.getStr?
-    match tag with
-    | "add" => pure .add
-    | "sub" => pure .sub
-    | "mul" => pure .mul
-    | "div" => pure .div
-    | "mod" => pure .mod
-    | "pow" => pure .pow
-    | other => throw s!"unknown ArithOp constructor {other}"
+wire_enum ArithOp [add, sub, mul, div, mod, pow]
 
 inductive AggFn where
   | countStar | count | countDistinct | sum | avg | min | max | collect | collectDistinct | collectList
   deriving Repr, DecidableEq
 
-instance : ToWire AggFn where
-  toWire
-    | .countStar => .str "countStar"
-    | .count => .str "count"
-    | .countDistinct => .str "countDistinct"
-    | .sum => .str "sum"
-    | .avg => .str "avg"
-    | .min => .str "min"
-    | .max => .str "max"
-    | .collect => .str "collect"
-    | .collectDistinct => .str "collectDistinct"
-    | .collectList => .str "collectList"
-
-instance : FromWire AggFn where
-  fromWire? value := do
-    let tag ← value.getStr?
-    match tag with
-    | "countStar" => pure .countStar
-    | "count" => pure .count
-    | "countDistinct" => pure .countDistinct
-    | "sum" => pure .sum
-    | "avg" => pure .avg
-    | "min" => pure .min
-    | "max" => pure .max
-    | "collect" => pure .collect
-    | "collectDistinct" => pure .collectDistinct
-    | "collectList" => pure .collectList
-    | other => throw s!"unknown AggFn constructor {other}"
+wire_enum AggFn [countStar, count, countDistinct, sum, avg, min, max, collect, collectDistinct, collectList]
 
 class Scalar (α : Type) where
   ofLit : Lit → Option α
@@ -162,11 +97,107 @@ theorem mem_uniqueBy_id [DecidableEq β] {x : β} : ∀ {l : List β}, x ∈ uni
         · exact hx
     · simp [mem_uniqueBy_id]
 
+theorem uniqueBy_id_nodup [DecidableEq β] : ∀ l : List β, (uniqueBy id l).Nodup
+  | [] => .nil
+  | x :: xs => by
+    simp only [uniqueBy]
+    split
+    · exact uniqueBy_id_nodup xs
+    · rename_i h
+      refine List.nodup_cons.mpr ⟨fun hx => h ?_, uniqueBy_id_nodup xs⟩
+      simp only [List.any_eq_true, id, decide_eq_true_eq]
+      exact ⟨x, mem_uniqueBy_id.mp hx, rfl⟩
+
+theorem findSome?_some {β γ : Type} {f : β → Option γ} {y : γ} :
+    ∀ {xs : List β}, xs.findSome? f = some y → ∃ x ∈ xs, f x = some y
+  | [], h => by simp at h
+  | x :: xs, h => by
+    simp only [List.findSome?_cons] at h
+    cases hf : f x with
+    | none =>
+      rw [hf] at h
+      obtain ⟨z, hz, hfz⟩ := findSome?_some h
+      exact ⟨z, List.mem_cons_of_mem _ hz, hfz⟩
+    | some z =>
+      rw [hf] at h
+      cases h
+      exact ⟨x, List.mem_cons_self .., hf⟩
+
+theorem getElem?_mid_ne {β : Type} (pre suf : List β) (x y : β) (q : Nat) (h : q ≠ pre.length) :
+    (pre ++ [x] ++ suf)[q]? = (pre ++ [y] ++ suf)[q]? := by
+  by_cases hlt : q < pre.length
+  · rw [List.append_assoc, List.append_assoc,
+      List.getElem?_append_left hlt, List.getElem?_append_left hlt]
+  · have hle : pre.length ≤ q := by omega
+    rw [List.append_assoc, List.append_assoc,
+      List.getElem?_append_right hle, List.getElem?_append_right hle]
+    cases hd : q - pre.length with
+    | zero => omega
+    | succ m => rfl
+
 /-- `Forall2 R xs ys`: the lists have the same length and related elements
 at each position. -/
 inductive Forall2 (R : β → γ → Prop) : List β → List γ → Prop where
   | nil : Forall2 R [] []
   | cons {x y xs ys} : R x y → Forall2 R xs ys → Forall2 R (x :: xs) (y :: ys)
+
+theorem flatMap_congr' {l : List β} {f g : β → List γ} (h : ∀ x ∈ l, f x = g x) :
+    l.flatMap f = l.flatMap g := by
+  induction l with
+  | nil => rfl
+  | cons x xs ih => simp [h x (by simp), ih (fun y hy => h y (by simp [hy]))]
+
+theorem pairwise_unique {R : β → β → Prop} : ∀ {l : List β}, l.Pairwise R → ∀ {x y}, x ∈ l → y ∈ l →
+    ¬R x y → ¬R y x → x = y
+  | [], _, _, _, hx, _, _, _ => by simp at hx
+  | z :: zs, h, x, y, hx, hy, hxy, hyx => by
+    rw [List.pairwise_cons] at h
+    rcases List.mem_cons.mp hx with rfl | hx' <;> rcases List.mem_cons.mp hy with rfl | hy'
+    · rfl
+    · exact absurd (h.1 y hy') hxy
+    · exact absurd (h.1 x hx') hyx
+    · exact pairwise_unique h.2 hx' hy' hxy hyx
+
+theorem Forall2.length {R : β → γ → Prop} : ∀ {xs ys}, Forall2 R xs ys → xs.length = ys.length
+  | _, _, .nil => rfl
+  | _, _, .cons _ h => congrArg (· + 1) (Forall2.length h)
+
+theorem Forall2.map_eq {R : β → γ → Prop} {f : β → δ} {g : γ → δ} (hr : ∀ x y, R x y → f x = g y) :
+    ∀ {xs ys}, Forall2 R xs ys → xs.map f = ys.map g
+  | _, _, .nil => rfl
+  | _, _, .cons h hs => by simp only [List.map_cons, hr _ _ h, Forall2.map_eq hr hs]
+
+theorem Forall2.refl_of_mem {R : β → β → Prop} :
+    ∀ (xs : List β), (∀ x ∈ xs, R x x) → Forall2 R xs xs
+  | [], _ => .nil
+  | x :: xs, h => .cons (h x (List.mem_cons_self ..))
+      (Forall2.refl_of_mem xs fun y hy => h y (List.mem_cons_of_mem _ hy))
+
+theorem Forall2.append {R : β → γ → Prop} : ∀ {a b c d}, Forall2 R a b → Forall2 R c d → Forall2 R (a ++ c) (b ++ d)
+  | _, _, _, _, .nil, h => h
+  | _, _, _, _, .cons h1 h2, h => .cons h1 (Forall2.append h2 h)
+
+theorem Forall2.of_map {R : β → γ → Prop} {f : δ → β} {g : δ → γ} :
+    ∀ {l : List δ}, (∀ x ∈ l, R (f x) (g x)) → Forall2 R (l.map f) (l.map g)
+  | [], _ => .nil
+  | x :: xs, h => .cons (h x (by simp)) (Forall2.of_map fun y hy => h y (by simp [hy]))
+
+theorem Forall2.flatMap_same {R : β → γ → Prop} {f : δ → List β} {g : δ → List γ} :
+    ∀ {l : List δ}, (∀ x ∈ l, Forall2 R (f x) (g x)) → Forall2 R (l.flatMap f) (l.flatMap g)
+  | [], _ => .nil
+  | x :: xs, h => by
+    simp only [List.flatMap_cons]
+    exact Forall2.append (h x (by simp)) (Forall2.flatMap_same fun y hy => h y (by simp [hy]))
+
+theorem Forall2.filter {R : β → γ → Prop} {p : β → Bool} {q : γ → Bool}
+    (hpq : ∀ x y, R x y → p x = q y) {xs ys} (h : Forall2 R xs ys) : Forall2 R (xs.filter p) (ys.filter q) := by
+  induction h with
+  | nil => exact .nil
+  | cons hr _ ih =>
+    simp only [List.filter_cons, hpq _ _ hr]
+    split
+    · exact .cons hr ih
+    · exact ih
 
 section
 variable {α : Type} [Scalar α] [DecidableEq α]
@@ -345,6 +376,35 @@ termination_by l => l.length
 decreasing_by
   simp_wf
   exact Nat.lt_succ_of_le (Nat.le_trans (List.length_filter_le _ _) (by simp))
+
+theorem Forall2.groupBy_eq {R : β → γ → Prop} {k₁ : β → κ} {k₂ : γ → κ} [DecidableEq κ]
+    {xs : List β} {ys : List γ} (h : Forall2 R xs ys) (hk : ∀ x y, R x y → k₁ x = k₂ y) :
+    Forall2 (Forall2 R) (groupBy k₁ xs) (groupBy k₂ ys) := by
+  have aux : ∀ (n : Nat) (xs : List β) (ys : List γ),
+      xs.length ≤ n → Forall2 R xs ys → Forall2 (Forall2 R) (groupBy k₁ xs) (groupBy k₂ ys) := by
+    intro n
+    induction n with
+    | zero =>
+      intro xs ys hlen hrel
+      cases hrel with
+      | nil => simp only [groupBy]; exact .nil
+      | cons _ _ => simp at hlen
+    | succ m ih =>
+      intro xs ys hlen hrel
+      cases hrel with
+      | nil => simp only [groupBy]; exact .nil
+      | @cons x y xs' ys' hxy htail =>
+        simp only [groupBy]
+        have hkeq : k₁ x = k₂ y := hk x y hxy
+        have hsame := htail.filter (p := fun a => decide (k₁ a = k₁ x)) (q := fun b => decide (k₂ b = k₂ y))
+          (fun a b hab => by dsimp only; rw [hk a b hab, hkeq])
+        have hdiff := htail.filter (p := fun a => !decide (k₁ a = k₁ x)) (q := fun b => !decide (k₂ b = k₂ y))
+          (fun a b hab => by dsimp only; rw [hk a b hab, hkeq])
+        have hlt : (xs'.filter (fun a => !decide (k₁ a = k₁ x))).length ≤ m := by
+          have h1 := List.length_filter_le (fun a => !decide (k₁ a = k₁ x)) xs'
+          simp only [List.length_cons] at hlen; omega
+        exact .cons (.cons hxy hsame) (ih _ _ hlt hdiff)
+  exact aux xs.length xs ys (Nat.le_refl _) h
 
 /-! ## Except helpers -/
 

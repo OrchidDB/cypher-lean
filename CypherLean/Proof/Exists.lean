@@ -83,13 +83,6 @@ theorem Agrees.push {m : Mapping} {db : Tables α} {ctx : Ctx} {g : BRow α} {T 
     rw [← hxy.2]; apply List.map_congr_left; intro e he; exact pe e (hsb y hy e he)
   | untracked => trivial
 
-theorem orderRows_nil (rows : List (OutRow α)) : orderRows [] rows = rows := by
-  have : (fun x y : OutRow α => cmpKeys (([] : List (Nat × SortDir × NullsOrder)).map fun k => (k.2.1, k.2.2))
-      (([] : List (Nat × SortDir × NullsOrder)).map fun k => (x[k.1]?.bind (·.2)))
-      (([] : List (Nat × SortDir × NullsOrder)).map fun k => (y[k.1]?.bind (·.2))) == .lt) = fun _ _ => false := by
-    funext x y; simp [cmpKeys]
-  simp only [orderRows, this, sortBy_never]
-
 /-- A subquery without grouping or ordering returns one row per fragment row. -/
 theorem evalSelect_plain (db : Tables α) (T : Stack α) (items : List (Sql.Expr × String)) (F : Frag) :
     evalSelect db T (.mk false items F.froms F.conds none [] 0 none) =

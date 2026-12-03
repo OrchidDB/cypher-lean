@@ -12,11 +12,11 @@ namespace CypherLean.Cypher
 
 open Lean Value
 
-private structure WriteState where
+structure Snapshot where
   graph : Graph
   nextId : Nat
 
-private def WriteState.start (graph : Graph) : WriteState :=
+private def Snapshot.start (graph : Graph) : Snapshot :=
   ⟨graph, (graph.nodes.map (·.id) ++ graph.rels.map (·.id)).foldl max 0 + 1⟩
 
 section
@@ -30,8 +30,8 @@ private def propMap (env : Env) (row : Row) : Option Expr → m (List (String ×
     | .null => pure []
     | value => throw s!"properties must be a map, got {value.typeName}"
 
-private def createNode (env : Env) (state : WriteState) (row : Row) :
-    NodePat → m (WriteState × Row × Nat)
+private def createNode (env : Env) (state : Snapshot) (row : Row) :
+    NodePat → m (Snapshot × Row × Nat)
   | .mk binding labels props =>
     match binding.bind (row.lookup ·) with
     | some (.node id) =>
@@ -44,8 +44,8 @@ private def createNode (env : Env) (state : WriteState) (row : Row) :
       let graph := { state.graph with nodes := state.graph.nodes ++ [⟨id, labels.eraseDups, props⟩] }
       pure (⟨graph, id + 1⟩, binding.elim row (row.bindV · (.node id)), id)
 
-private def createPart (env : Env) (allowUndirected : Bool) (state : WriteState) (row : Row) :
-    PatternPart → m (WriteState × Row)
+private def createPart (env : Env) (allowUndirected : Bool) (state : Snapshot) (row : Row) :
+    PatternPart → m (Snapshot × Row)
   | PatternPart.mk pv (PatternElem.mk start chain) => do
     let (state, row, first) ← createNode env state row start
     let mut state := state
@@ -118,6 +118,14 @@ private def patchProperties (before patch : List (String × Value)) : List (Stri
     let rest := props.filter (·.1 != key)
     if value.isNull then rest else rest ++ [(key, value)]) before
 
+private def validPropertyValue (value : Value) : Bool :=
+  let scalar : Value → Bool
+    | .map _ | .list _ | .node _ | .rel _ | .path .. => false
+    | _ => true
+  match value with
+  | .list values => values.all scalar
+  | value => scalar value
+
 private def actionProperties (env : Env) : Value → m (List (String × Value))
   | .map props => pure props
   | .node id => pure ((env.G.node? id).map (·.props) |>.getD [])
@@ -127,10 +135,12 @@ private def actionProperties (env : Env) : Value → m (List (String × Value))
 private def applyAction (env : Env) (row : Row) (graph : Graph) : SetItem → m Graph
   | .property binding key expr => do
     let value ← evalE { env with G := graph } none row expr
+    unless validPropertyValue value do throw "InvalidPropertyType"
     updateProperties graph (lookupProp row binding) (patchProperties · [(key, value)])
   | .properties binding replace expr => do
     let env := { env with G := graph }
     let props ← actionProperties env (← evalE env none row expr)
+    unless props.all (validPropertyValue ·.2) do throw "InvalidPropertyType"
     updateProperties graph (lookupProp row binding) fun before =>
       patchProperties (if replace then [] else before) props
   | .labels binding labels =>
@@ -140,8 +150,18 @@ private def applyAction (env : Env) (row : Row) (graph : Graph) : SetItem → m 
         if node.id == id then { node with labels := (node.labels ++ labels).eraseDups } else node }
     | value => throw s!"cannot set labels on {value.typeName}"
 
+private def applyRemove (row : Row) (graph : Graph) : RemoveItem → m Graph
+  | .property binding key =>
+    updateProperties graph (lookupProp row binding) (List.filter (·.1 != key))
+  | .labels binding labels =>
+    match lookupProp row binding with
+    | .null => pure graph
+    | .node id => pure { graph with nodes := graph.nodes.map fun node =>
+        if node.id == id then { node with labels := node.labels.filter (!labels.contains ·) } else node }
+    | value => throw s!"cannot remove labels from {value.typeName}"
+
 private def mergeRow (env : Env) (part : PatternPart) (onCreate onMatch : List SetItem)
-    (acc : WriteState × List Row) (row : Row) : m (WriteState × List Row) := do
+    (acc : Snapshot × List Row) (row : Row) : m (Snapshot × List Row) := do
   let (state, output) := acc
   let env := { env with G := state.graph }
   let (keys, part) ← freezeMergePattern env row part
@@ -155,7 +175,7 @@ private def mergeRow (env : Env) (part : PatternPart) (onCreate onMatch : List S
   let graph ← rows.foldlM (fun graph row => actions.foldlM (applyAction env row) graph) state.graph
   pure ({ state with graph }, output ++ rows)
 
-private def deleteRows (env : Env) (rows : List Row) (exprs : List Expr) : m Graph := do
+private def deleteRows (env : Env) (rows : List Row) (exprs : List Expr) (detach : Bool) : m Graph := do
   let targets ← rows.flatMapM fun row => exprs.mapM (evalE env none row)
   let mut nodes := []
   let mut rels := []
@@ -163,15 +183,24 @@ private def deleteRows (env : Env) (rows : List Row) (exprs : List Expr) : m Gra
     match target with
     | .node id => nodes := id :: nodes
     | .rel id => rels := id :: rels
+    | .path first steps =>
+      nodes := first :: (steps.map Prod.snd ++ nodes)
+      rels := steps.map Prod.fst ++ rels
     | .null => pure ()
     | value => throw s!"cannot delete {value.typeName}"
+  let incident := fun (rel : RelRec) => nodes.contains rel.src || nodes.contains rel.dst
   let remaining := env.G.rels.filter (!rels.contains ·.id)
-  if remaining.any (fun rel => nodes.contains rel.src || nodes.contains rel.dst) then
+  if !detach && remaining.any incident then
     throw "DeleteConnectedNode"
-  pure ⟨env.G.nodes.filter (!nodes.contains ·.id), remaining⟩
+  let removed := env.G.rels.filter (fun rel => rels.contains rel.id || (detach && incident rel))
+  pure {
+    nodes := env.G.nodes.filter (!nodes.contains ·.id)
+    rels := if detach then remaining.filter (!incident ·) else remaining
+    deletedRelTypes := removed.map (fun rel => (rel.id, rel.type)) ++ env.G.deletedRelTypes
+  }
 
-private def execClauses (env : Env) (state : WriteState) (clauses : List Clause) :
-    m (WriteState × List Row) :=
+private def execClauses (env : Env) (state : Snapshot) (clauses : List Clause) :
+    m (Snapshot × List Row) :=
   clauses.foldlM (fun (state, rows) clause => do
     let env := { env with G := state.graph }
     match clause with
@@ -181,24 +210,36 @@ private def execClauses (env : Env) (state : WriteState) (clauses : List Clause)
         pure (state, output ++ [row])) (state, [])
     | .merge part onCreate onMatch =>
       rows.foldlM (mergeRow env part onCreate onMatch) (state, [])
-    | .delete exprs =>
-      pure ({ state with graph := ← deleteRows env rows exprs }, rows)
+    | .set items =>
+      let graph ← rows.foldlM (fun graph row => items.foldlM (applyAction env row) graph) state.graph
+      pure ({ state with graph }, rows)
+    | .remove items =>
+      let graph ← rows.foldlM (fun graph row => items.foldlM (applyRemove row) graph) state.graph
+      pure ({ state with graph }, rows)
+    | .delete exprs detach =>
+      pure ({ state with graph := ← deleteRows env rows exprs detach }, rows)
     | clause => pure (state, ← evalClause env rows clause)) (state, [[]])
 
-private def execQuery (env : Env) : Query → m (Graph × List Row)
+private def execQuery (env : Env) (initial : Snapshot) : Query → m (Snapshot × List Row)
   | .mk first rest => do
-    let (state, rows) ← execClauses env (WriteState.start env.G) first
+    let (state, rows) ← execClauses env initial first
     let rows := if rest.any (!·.1) then distinctBy rowEquiv rows else rows
     let (state, rows) ← rest.foldlM (fun (state, rows) (all, clauses) => do
       let (state, next) ← execClauses env state clauses
       pure (state, if all then rows ++ next else distinctBy rowEquiv (rows ++ next))) (state, rows)
-    pure (state.graph, rows)
+    pure (state, rows)
 
 end
 
 /-- Evaluate fixture setup clauses and return the resulting graph and rows. -/
 def exec (params : List (String × Value)) (procs : Procs) (graph : Graph) (query : Query) :
-    Result (Graph × List Row) := execQuery ⟨graph, params, procs⟩ query
+    Result (Graph × List Row) :=
+  (execQuery (m := Result) ⟨graph, params, procs⟩ (Snapshot.start graph) query).map fun (state, rows) =>
+    (state.graph, rows)
+
+def execSnapshot (params : List (String × Value)) (procs : Procs) (state : Snapshot) (seed : Nat) (query : Query) :
+    Result (Snapshot × List Row) :=
+  (execQuery (m := RandomEval) ⟨state.graph, params, procs⟩ state query (mkStdGen seed)).map Prod.fst
 
 /-- A procedure given by a table, as the TCK declares them: rows whose input
 columns equal the arguments, projected to the output columns. -/
@@ -243,18 +284,20 @@ def params (j : WireValue) : Except String (List (String × Value)) :=
   | .null => pure []
   | _ => throw "parameters must be an object"
 
-def tableProc (j : WireValue) : Except String TableProc := do
+def tableProcWith (decode : WireValue → Except String Value) (j : WireValue) : Except String TableProc := do
   let inTypes ← match Wire.opt j "input_types" with
     | some a => (← a.getArr?).toList.mapM (·.getStr?)
     | none => pure []
   pure ⟨← str j "name", ← strs j "inputs", inTypes, ← strs j "outputs",
-    ← (← arr j "rows").toList.mapM fun r => do (← r.getArr?).toList.mapM value⟩
+    ← (← arr j "rows").toList.mapM fun r => do (← r.getArr?).toList.mapM decode⟩
+
+def tableProc (j : WireValue) : Except String TableProc := tableProcWith value j
 
 end Wire
 
 def setupGraph (params : List (String × Value)) (procs : Procs) (setup : List Query) :
     Result Graph :=
-  setup.foldlM (fun graph q => do pure (← exec params procs graph q).1) ⟨[], []⟩
+  setup.foldlM (fun graph q => do pure (← exec params procs graph q).1) ⟨[], [], []⟩
 
 private def graphDelta (before after : Graph) : WireValue := Id.run do
   let labels (graph : Graph) := (graph.nodes.flatMap (·.labels)).eraseDups
@@ -270,11 +313,29 @@ private def graphDelta (before after : Graph) : WireValue := Id.run do
   return WireValue.mkObj ([("+", counts before after), ("-", counts after before)].flatMap
     fun (sign, entries) => entries.map fun (name, n) => (sign ++ name, toWire n))
 
-private def scenarioRows (graph : Graph) (cols : List String) (rows : List Row) :
+def scenarioRows (graph : Graph) (cols : List String) (rows : List Row) :
     List (String × WireValue) :=
   let rows := if cols.isEmpty then [] else rows
   [("columns", toWire cols), ("rows", toWire (rows.map fun row =>
     cols.map fun col => Wire.render graph (lookupProp row col)))]
+
+def runtimeFailure (msg : String) : WireValue :=
+  let codes := ["MergeReadOwnWrites", "DeleteConnectedNode", "DeletedEntityAccess", "InvalidPropertyType"]
+  let code := if codes.contains msg then some msg
+    else if msg.startsWith "cannot index MAP by " then some "MapElementAccessByNonString"
+    else if msg.startsWith "cannot index " || msg.startsWith "unknown function range/" ||
+        msg.startsWith "LIMIT must be an integer" || msg.startsWith "SKIP must be an integer" then
+      some "InvalidArgumentType"
+    else if msg == "range: step must not be zero" || msg == "percentile must be in [0, 1]" then
+      some "NumberOutOfRange"
+    else if msg == "LIMIT must be non-negative" || msg == "SKIP must be non-negative" then
+      some "NegativeIntegerArgument"
+    else if ["toboolean", "tofloat", "tointeger", "tostring", "type", "labels"].any
+        (fun name => msg.startsWith ("unknown function " ++ name ++ "/")) then
+      some "InvalidArgumentValue"
+    else none
+  WireValue.mkObj (("runtime_error", toWire msg) ::
+    code.toList.map (fun code => ("runtime_error_code", toWire code)))
 
 /-- One TCK scenario: setup queries, then the query, all as AST JSON. -/
 def specRun (j : WireValue) : Except String WireValue := do
@@ -295,11 +356,10 @@ def specRun (j : WireValue) : Except String WireValue := do
   | .ok cols => do
     let observe := ((Wire.opt j "observe_writes").bind (·.getBool?.toOption)).getD false
     let env := ⟨G, params, procs⟩
-    match (execQuery (m := RandomEval) env q (mkStdGen seed)).map Prod.fst with
-    | .error msg =>
-      let code := if msg == "MergeReadOwnWrites" then [("runtime_error_code", toWire msg)] else []
-      pure (WireValue.mkObj (("runtime_error", toWire msg) :: code))
-    | .ok (graph, rows) => do
+    match (execQuery (m := RandomEval) env (Snapshot.start G) q (mkStdGen seed)).map Prod.fst with
+    | .error msg => pure (runtimeFailure msg)
+    | .ok (state, rows) => do
+      let graph := state.graph
       if !observe then return WireValue.mkObj (scenarioRows graph cols rows)
       let controlQueries ← ((Wire.arr j "controls").toOption.getD #[]).mapM Wire.query
       let controls ← controlQueries.mapM fun control => do

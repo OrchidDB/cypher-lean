@@ -19,15 +19,6 @@ variable {α : Type} [Scalar α] [DecidableEq α]
 def ExprOk (m : Mapping) (db : Tables α) (ctx : Ctx) (f : Den α) (y : Sql.Expr) : Prop :=
   ∀ g T, Agrees m db ctx g T → f g = ofCell (evalExpr db T [] y)
 
-theorem Forall2.length {R : β → γ → Prop} : ∀ {xs ys}, Forall2 R xs ys → xs.length = ys.length
-  | _, _, .nil => rfl
-  | _, _, .cons _ h => by simp [Forall2.length h]
-
-theorem Forall2.map_eq {R : β → γ → Prop} {f : β → δ} {g : γ → δ} (hr : ∀ x y, R x y → f x = g y) :
-    ∀ {xs ys}, Forall2 R xs ys → xs.map f = ys.map g
-  | _, _, .nil => rfl
-  | _, _, .cons h hs => by simp [hr _ _ h, Forall2.map_eq hr hs]
-
 theorem lowerExpr_binding {m : Mapping} {db : Tables α} {ctx : Ctx} {b : String} {y : Sql.Expr}
     (h : lowerExpr ctx (.binding b) = .ok y) :
     ExprOk m db ctx (fun r => r b) y := by

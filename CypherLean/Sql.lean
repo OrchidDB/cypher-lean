@@ -304,80 +304,76 @@ theorem holdsAll_eq_evalValues (db : Tables α) (S : Stack α) :
 
 def evalQuery (db : Tables α) (q : Query) : List (OutRow α) := evalSelect db [] q
 
+omit [DecidableEq α] in
+theorem orderRows_nil (rows : List (OutRow α)) : orderRows [] rows = rows :=
+  sortBy_never rows
+
+theorem evalFroms_append (db : Tables α) (S : Stack α) :
+    ∀ (fs gs : List From) (acc : List (Level α)),
+      evalFroms db S (fs ++ gs) acc = evalFroms db S gs (evalFroms db S fs acc)
+  | [], _, _ => rfl
+  | .item _ :: rest, gs, acc => by simp only [List.cons_append, evalFroms]; exact evalFroms_append db S rest gs _
+  | .leftJoin _ _ :: rest, gs, acc => by simp only [List.cons_append, evalFroms]; exact evalFroms_append db S rest gs _
+
+theorem crossItems_flatMap (db : Tables α) (S : Stack α) :
+    ∀ (is : List Item) (acc : List (Level α)),
+      crossItems db S is acc = acc.flatMap fun lv => crossItems db S is [lv]
+  | [], acc => by simp [crossItems]
+  | i :: rest, acc => by
+    simp only [crossItems]
+    rw [crossItems_flatMap db S rest, List.flatMap_assoc]
+    exact congrArg List.flatten (List.map_congr_left fun lv _ => by rw [crossItems_flatMap db S rest]; simp)
+
+theorem evalFroms_flatMap (db : Tables α) (S : Stack α) :
+    ∀ (fs : List From) (acc : List (Level α)),
+      evalFroms db S fs acc = acc.flatMap fun lv => evalFroms db S fs [lv]
+  | [], acc => by simp [evalFroms]
+  | .item i :: rest, acc => by
+    simp only [evalFroms]
+    rw [evalFroms_flatMap db S rest, List.flatMap_assoc]
+    exact congrArg List.flatten (List.map_congr_left fun lv _ => by rw [evalFroms_flatMap db S rest (List.flatMap _ [lv])]; simp)
+  | .leftJoin is on :: rest, acc => by
+    simp only [evalFroms]
+    rw [evalFroms_flatMap db S rest, List.flatMap_assoc]
+    exact congrArg List.flatten (List.map_congr_left fun lv _ => by rw [evalFroms_flatMap db S rest (List.flatMap _ [lv])]; simp)
+
+theorem holdsAll_append (db : Tables α) (T : Stack α) (cs ds : List Expr) :
+    holdsAll db T (cs ++ ds) = (holdsAll db T cs && holdsAll db T ds) := by
+  induction cs with
+  | nil => simp [holdsAll]
+  | cons c cs ih => simp [holdsAll, ih, Bool.and_assoc]
+
+theorem evalItems_map_fst (db : Tables α) (T : Stack α) (g : List (Level α)) :
+    ∀ its : List (Expr × String), (evalItems db T g its).map Prod.fst = its.map Prod.snd
+  | [] => rfl
+  | (_, _) :: rest => by simp [evalItems, evalItems_map_fst db T g rest]
+
+omit [Scalar α] [DecidableEq α] in
+theorem lookupCell_append_eq (xs ys : OutRow α) (nm : String)
+    (h : ∀ p ∈ xs, p.1 ≠ nm) : lookupCell (xs ++ ys) nm = lookupCell ys nm := by
+  unfold lookupCell
+  rw [List.find?_append, List.find?_eq_none.mpr (fun x hx => by simpa using h x hx)]
+  rfl
+
+omit [Scalar α] [DecidableEq α] in
+theorem lookupCell_nodup_mem :
+    ∀ {xs : OutRow α} {nm : String} {v : Option α},
+      (xs.map Prod.fst).Nodup → (nm, v) ∈ xs → lookupCell xs nm = v
+  | [], _, _, _, h => by cases h
+  | (k, w) :: rest, nm, v, hnd, hmem => by
+    simp only [List.map_cons, List.nodup_cons] at hnd
+    rcases List.mem_cons.mp hmem with h | h
+    · cases h; simp [lookupCell]
+    · have hne : k ≠ nm := fun heq => hnd.1 (heq ▸ List.mem_map.mpr ⟨(nm, v), h, rfl⟩)
+      simp only [lookupCell, List.find?_cons]
+      have hbeq : (k == nm) = false := by simp [hne]
+      rw [hbeq]
+      exact lookupCell_nodup_mem hnd.2 h
+
 end
 
-end CypherLean.Sql
-
-namespace CypherLean.Sql
-
-/-! ## Scope
-
-`scoped k w d e`: every reference in `e` to query level `k` names a FROM
-position below `w`. `d` is the level at which `e` is evaluated. A derived
-table evaluated at level `k` has its own level `k`, so it cannot see the
-outer one and is not inspected. -/
-
-mutual
-def Expr.scoped (k w d : Nat) : Expr → Bool
-  | .col l p _ => l != k || p < w
-  | .lit _ | .countStar => true
-  | .cmp _ a b | .arith _ a b | .and a b | .or a b | .strPred _ a b => a.scoped k w d && b.scoped k w d
-  | .not a | .isNull a | .isNotNull a | .size a | .abs a | .agg _ a => a.scoped k w d
-  | .caseWhen arms e => armsScoped k w d arms && e.scoped k w d
-  | .array xs | .fn _ xs => exprsScoped k w d xs
-  | .exists q | .sub q => q.scoped k w (d + 1)
-
-def armsScoped (k w d : Nat) : List (Expr × Expr) → Bool
-  | [] => true
-  | (c, v) :: rest => c.scoped k w d && v.scoped k w d && armsScoped k w d rest
-
-def exprsScoped (k w d : Nat) : List Expr → Bool
-  | [] => true
-  | e :: rest => e.scoped k w d && exprsScoped k w d rest
-
-def exprListsScoped (k w d : Nat) : List (List Expr) → Bool
-  | [] => true
-  | xs :: rest => exprsScoped k w d xs && exprListsScoped k w d rest
-
-def namedExprsScoped (k w d : Nat) : List (String × Expr) → Bool
-  | [] => true
-  | (_, e) :: rest => e.scoped k w d && namedExprsScoped k w d rest
-
-def keyFiltersScoped (k w d : Nat) : List (Nat × Expr) → Bool
-  | [] => true
-  | (_, e) :: rest => e.scoped k w d && keyFiltersScoped k w d rest
-
-def itemsScoped (k w d : Nat) : List (Expr × String) → Bool
-  | [] => true
-  | (e, _) :: rest => e.scoped k w d && itemsScoped k w d rest
-
-def Item.scoped (k w d : Nat) : Item → Bool
-  | .table _ => true
-  | .derived q => d == k || q.scoped k w d
-  | .unnest e => e.scoped k w d
-  | .lateral q => q.scoped k w (d + 1)
-  | .recTrail _ _ _ _ _ _ _ _ sk sc prior kf =>
-    exprsScoped k w d sk && namedExprsScoped k w d sc && exprListsScoped k w d prior &&
-      keyFiltersScoped k w d kf
-  | .magicRecTrail seed _ _ _ _ _ _ _ _ kf =>
-    d == k || (seed.scoped k w d && keyFiltersScoped k w (d - 1) kf)
-
-def itemListScoped (k w d : Nat) : List Item → Bool
-  | [] => true
-  | i :: rest => i.scoped k w d && itemListScoped k w d rest
-
-def fromsScoped (k w d : Nat) : List From → Bool
-  | [] => true
-  | .item i :: rest => i.scoped k w d && fromsScoped k w d rest
-  | .leftJoin is on :: rest => itemListScoped k w d is && on.scoped k w d && fromsScoped k w d rest
-
-def Select.scoped (k w d : Nat) : Select → Bool
-  | .mk _ items froms filter grp _ _ _ =>
-    d == k || (itemsScoped k w d items && fromsScoped k w d froms && exprsScoped k w d filter &&
-      match grp with
-      | some ks => exprsScoped k w d ks
-      | none => true)
-  | .unionAll _ a b => a.scoped k w d && b.scoped k w d
-end
+def Select.outputNames : Select → List String
+  | .mk _ items .. => items.map Prod.snd
+  | .unionAll names .. => names
 
 end CypherLean.Sql

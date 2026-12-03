@@ -139,7 +139,7 @@ end
 def arithOpToCypher : CypherLean.ArithOp → Cypher.ArithOp
   | .add => .add | .sub => .sub | .mul => .mul | .div => .div | .mod => .mod | .pow => .pow
 
-def emptyGraph : Cypher.Graph := ⟨[], []⟩
+def emptyGraph : Cypher.Graph := ⟨[], [], []⟩
 
 instance : Scalar CypherScalar where
   ofLit
@@ -232,7 +232,7 @@ def mapIdxFrom {β γ : Type} (f : Nat → β → γ) : Nat → List β → List
 
 /-- Canonical embedding of a mapped `PGraph` into openCypher's `Graph`. -/
 def embedGraph (G : PGraph CypherScalar) : Cypher.Graph :=
-  ⟨mapIdxFrom embedNode 0 G.nodes, mapIdxFrom (embedEdge G.nodes) 0 G.edges⟩
+  ⟨mapIdxFrom embedNode 0 G.nodes, mapIdxFrom (embedEdge G.nodes) 0 G.edges, []⟩
 
 theorem find?_mapIdxFrom_id {β : Type} (f : Nat → β → γ) (getId : γ → Nat)
     (hid : ∀ i x, getId (f i x) = i) :

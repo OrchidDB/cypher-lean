@@ -21,28 +21,14 @@ structure Column where
   nullable : Bool
   deriving Repr
 
-instance : ToWire Column where
-  toWire value := WireValue.mkObj
-    [("name", toWire value.name), ("type", toWire value.type), ("nullable", toWire value.nullable)]
-
-instance : FromWire Column where
-  fromWire? value := do
-    pure ⟨← value.getObjValAs? _ "name",
-      ← value.getObjValAs? _ "type",
-      ← value.getObjValAs? _ "nullable"⟩
+wire_struct Column [name, type, nullable]
 
 structure Table where
   name : String
   columns : List Column
   deriving Repr
 
-instance : ToWire Table where
-  toWire value := WireValue.mkObj
-    [("name", toWire value.name), ("columns", toWire value.columns)]
-
-instance : FromWire Table where
-  fromWire? value := do
-    pure ⟨← value.getObjValAs? _ "name", ← value.getObjValAs? _ "columns"⟩
+wire_struct Table [name, columns]
 
 structure SubtypeSpec where
   column : String
@@ -247,19 +233,7 @@ structure FunctionDecl where
   returnType : Ty
   deriving Repr, DecidableEq
 
-instance : ToWire FunctionDecl where
-  toWire value := WireValue.mkObj
-    [("name", toWire value.name),
-      ("sqlName", toWire value.sqlName),
-      ("argTypes", toWire value.argTypes),
-      ("returnType", toWire value.returnType)]
-
-instance : FromWire FunctionDecl where
-  fromWire? value := do
-    pure ⟨← value.getObjValAs? _ "name",
-      ← value.getObjValAs? _ "sqlName",
-      ← value.getObjValAs? _ "argTypes",
-      ← value.getObjValAs? _ "returnType"⟩
+wire_struct FunctionDecl [name, sqlName, argTypes, returnType]
 
 /-- An argument of a PostgreSQL set-returning table function. -/
 structure TableFnArg where
@@ -291,17 +265,7 @@ structure TableFunctionDecl where
   arguments : List TableFnArg
   deriving Repr, DecidableEq
 
-instance : ToWire TableFunctionDecl where
-  toWire value := WireValue.mkObj
-    [("table", toWire value.table),
-      ("sqlFunction", toWire value.sqlFunction),
-      ("arguments", toWire value.arguments)]
-
-instance : FromWire TableFunctionDecl where
-  fromWire? value := do
-    pure ⟨← value.getObjValAs? _ "table",
-      ← value.getObjValAs? _ "sqlFunction",
-      ← value.getObjValAs? _ "arguments"⟩
+wire_struct TableFunctionDecl [table, sqlFunction, arguments]
 
 /-- Window functions for dependent tables mapped to PostgreSQL `OVER (...)`. -/
 inductive WindowFn where
@@ -360,19 +324,7 @@ structure WindowCol where
   orderBy : List (String × GraphIR.SortDir)
   deriving Repr, DecidableEq
 
-instance : ToWire WindowCol where
-  toWire value := WireValue.mkObj
-    [("alias", toWire value.alias),
-      ("fn", toWire value.fn),
-      ("partitionBy", toWire value.partitionBy),
-      ("orderBy", toWire value.orderBy)]
-
-instance : FromWire WindowCol where
-  fromWire? value := do
-    pure ⟨← value.getObjValAs? _ "alias",
-      ← value.getObjValAs? _ "fn",
-      ← value.getObjValAs? _ "partitionBy",
-      ← value.getObjValAs? _ "orderBy"⟩
+wire_struct WindowCol [alias, fn, partitionBy, orderBy]
 
 /-- A dependent table computed from a base table via PostgreSQL window functions. -/
 structure DependentTable where
@@ -382,19 +334,7 @@ structure DependentTable where
   windows : List WindowCol
   deriving Repr, DecidableEq
 
-instance : ToWire DependentTable where
-  toWire value := WireValue.mkObj
-    [("name", toWire value.name),
-      ("sourceTable", toWire value.sourceTable),
-      ("passThrough", toWire value.passThrough),
-      ("windows", toWire value.windows)]
-
-instance : FromWire DependentTable where
-  fromWire? value := do
-    pure ⟨← value.getObjValAs? _ "name",
-      ← value.getObjValAs? _ "sourceTable",
-      ← value.getObjValAs? _ "passThrough",
-      ← value.getObjValAs? _ "windows"⟩
+wire_struct DependentTable [name, sourceTable, passThrough, windows]
 
 /-- A relationship defined by a predicate between its endpoints rather than
 by a table. With `orderBy`/`limit`, each source keeps only its first

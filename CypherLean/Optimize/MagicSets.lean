@@ -142,26 +142,14 @@ def magicSetsIter : Nat → Select → Select
   | 0, q => q
   | n + 1, q => magicSetsIter n (magicSetsStep q)
 
-/- Top-level Magic Sets decorrelation pass (recurses into `.unionAll` branches and
+private def magicSetsSelect : Select → Select
+  | q@(.mk _ _ froms _ _ _ _ _) => magicSetsIter froms.length q
+  | q => q
+
+/-- Top-level Magic Sets decorrelation pass (recurses into `.unionAll` branches and
 top-level `.derived` subqueries). -/
-mutual
-def magicSets : Query → Query
-  | .unionAll names a b => .unionAll names (magicSets a) (magicSets b)
-  | .mk d items froms filter grp ord off lim =>
-    let froms' := magicSetsFroms froms
-    magicSetsIter froms'.length (.mk d items froms' filter grp ord off lim)
-
-def magicSetsFroms : List From → List From
-  | [] => []
-  | .item (.derived q) :: rest => .item (.derived (magicSets q)) :: magicSetsFroms rest
-  | .item i :: rest => .item i :: magicSetsFroms rest
-  | .leftJoin is on :: rest => .leftJoin (magicSetsItems is) on :: magicSetsFroms rest
-
-def magicSetsItems : List Item → List Item
-  | [] => []
-  | .derived q :: rest => .derived (magicSets q) :: magicSetsItems rest
-  | i :: rest => i :: magicSetsItems rest
-end
+def magicSets (q : Query) : Query :=
+  q.transformDerived magicSetsSelect
 
 /-! ## Soundness Proof (`magicSets_sound`) -/
 
@@ -217,75 +205,9 @@ private theorem evalKeyFilters_const (db : Tables α) (lv : Level α) :
   | (idx, e) :: rest, h => by
     simp only [keyFiltersConst, Bool.and_eq_true] at h
     simp only [evalKeyFilters]
-    have he : evalExpr db [lv] [] e = evalExpr db [] [] e := by
-      -- `e.noPosFrom 0 0 = true` means `e` has no `.col`, `.exists`, or `.sub` at all!
-      have hconst : ∀ n,
-          (∀ e' : Expr, sizeOf e' ≤ n → e'.noPosFrom 0 0 = true → evalExpr db [lv] [] e' = evalExpr db [] [] e') ∧
-          (∀ arms : List (Expr × Expr), sizeOf arms ≤ n → armsNoPosFrom 0 0 arms = true →
-            evalArms db [lv] [] arms = evalArms db [] [] arms) ∧
-          (∀ es : List Expr, sizeOf es ≤ n → exprsNoPosFrom 0 0 es = true →
-            evalValues db [lv] [] es = evalValues db [] [] es) := by
-        intro n; induction n with
-        | zero =>
-          exact ⟨fun e' h => by cases e' <;> simp at h,
-                 fun a h => by cases a <;> simp at h,
-                 fun es h => by cases es <;> simp at h⟩
-        | succ m ih =>
-          obtain ⟨ihE, ihA, ihV⟩ := ih
-          refine ⟨?_, ?_, ?_⟩
-          · intro e' hsz hnp
-            cases e' with
-            | col l p c => simp [Expr.noPosFrom] at hnp
-            | lit _ | countStar | agg _ _ => rfl
-            | cmp op a b =>
-              simp only [Expr.noPosFrom, Bool.and_eq_true] at hnp
-              simp only [evalExpr, ihE a (by simp at hsz; omega) hnp.1, ihE b (by simp at hsz; omega) hnp.2]
-            | arith op a b =>
-              simp only [Expr.noPosFrom, Bool.and_eq_true] at hnp
-              simp only [evalExpr, ihE a (by simp at hsz; omega) hnp.1, ihE b (by simp at hsz; omega) hnp.2]
-            | and a b =>
-              simp only [Expr.noPosFrom, Bool.and_eq_true] at hnp
-              simp only [evalExpr, ihE a (by simp at hsz; omega) hnp.1, ihE b (by simp at hsz; omega) hnp.2]
-            | or a b =>
-              simp only [Expr.noPosFrom, Bool.and_eq_true] at hnp
-              simp only [evalExpr, ihE a (by simp at hsz; omega) hnp.1, ihE b (by simp at hsz; omega) hnp.2]
-            | strPred op a b =>
-              simp only [Expr.noPosFrom, Bool.and_eq_true] at hnp
-              simp only [evalExpr, ihE a (by simp at hsz; omega) hnp.1, ihE b (by simp at hsz; omega) hnp.2]
-            | not a => simp only [Expr.noPosFrom] at hnp; simp only [evalExpr, ihE a (by simp at hsz; omega) hnp]
-            | isNull a => simp only [Expr.noPosFrom] at hnp; simp only [evalExpr, ihE a (by simp at hsz; omega) hnp]
-            | isNotNull a => simp only [Expr.noPosFrom] at hnp; simp only [evalExpr, ihE a (by simp at hsz; omega) hnp]
-            | size a => simp only [Expr.noPosFrom] at hnp; simp only [evalExpr, ihE a (by simp at hsz; omega) hnp]
-            | abs a => simp only [Expr.noPosFrom] at hnp; simp only [evalExpr, ihE a (by simp at hsz; omega) hnp]
-            | caseWhen arms d =>
-              simp only [Expr.noPosFrom, Bool.and_eq_true] at hnp
-              simp only [evalExpr, ihA arms (by simp at hsz; omega) hnp.1, ihE d (by simp at hsz; omega) hnp.2]
-            | array xs => simp only [Expr.noPosFrom] at hnp; simp only [evalExpr, ihV xs (by simp at hsz; omega) hnp]
-            | fn name xs => simp only [Expr.noPosFrom] at hnp; simp only [evalExpr, ihV xs (by simp at hsz; omega) hnp]
-            | «exists» _ => simp [Expr.noPosFrom] at hnp
-            | sub _ => simp [Expr.noPosFrom] at hnp
-          · intro arms hsz hnp
-            cases arms with
-            | nil => rfl
-            | cons p rest' =>
-              cases p with | mk c v =>
-              simp only [armsNoPosFrom, Bool.and_eq_true] at hnp
-              simp only [evalArms, ihE c (by simp at hsz; omega) hnp.1.1,
-                ihE v (by simp at hsz; omega) hnp.1.2, ihA rest' (by simp at hsz; omega) hnp.2]
-          · intro es hsz hnp
-            cases es with
-            | nil => rfl
-            | cons e' rest' =>
-              simp only [exprsNoPosFrom, Bool.and_eq_true] at hnp
-              simp only [evalValues, ihE e' (by simp at hsz; omega) hnp.1, ihV rest' (by simp at hsz; omega) hnp.2]
-      exact (hconst (sizeOf e)).1 e (Nat.le_refl _) h.1
+    have he : evalExpr db [lv] [] e = evalExpr db [] [] e :=
+      evalExpr_flatAll_congr (fun l p _ hp => by simp [noPosFromPred] at hp) e h.1
     rw [he, evalKeyFilters_const db lv rest h.2]
-
-private theorem holdsAll_append_m (db : Tables α) (S : Stack α) (xs ys : List Expr) :
-    holdsAll db S (xs ++ ys) = (holdsAll db S xs && holdsAll db S ys) := by
-  induction xs with
-  | nil => simp [holdsAll]
-  | cons x r ih => simp [holdsAll, ih, Bool.and_assoc]
 
 private theorem holdsAll_noPosFrom_m (db : Tables α) (lv ext : Level α) :
     ∀ (es : List Expr), (∀ e ∈ es, e.noPosFrom 0 lv.length = true) →
@@ -391,23 +313,6 @@ private theorem tagMk_rowAgree (n : Nat) (sk : List (Option α)) (row : Row α) 
       rw [hceq]; simp only [mkKeyNames]; exact List.mem_map.mpr ⟨k, hmem, rfl⟩
     have hc' : (mkKeyNames n).contains c = true := List.elem_eq_true_of_mem hmem_mk
     rw [hc'] at hc; cases hc
-
-private theorem uniqueBy_id_mem {β : Type} [DecidableEq β] (xs : List β) (x : β) :
-    x ∈ uniqueBy id xs ↔ x ∈ xs :=
-  mem_uniqueBy_id
-
-private theorem uniqueBy_id_nodup {β : Type} [DecidableEq β] :
-    ∀ xs : List β, (uniqueBy id xs).Nodup
-  | [] => List.nodup_nil
-  | y :: ys => by
-    simp only [uniqueBy]
-    split
-    · exact uniqueBy_id_nodup ys
-    · rename_i h
-      refine List.nodup_cons.mpr ⟨?_, uniqueBy_id_nodup ys⟩
-      intro hy
-      have hy' : y ∈ ys := (mem_uniqueBy_id (l := ys)).mp hy
-      exact h (List.any_eq_true.mpr ⟨y, hy', decide_eq_true rfl⟩)
 
 private theorem evalValues_length (db : Tables α) (S : Stack α) (es : List Expr) :
     (evalValues db S [] es).length = es.length := by
@@ -595,72 +500,18 @@ private theorem flatMap_filter_unique_mem {β γ : Type} [DecidableEq β]
       have hih := ih hnd_ys hys (fun w hw => hmatch w (List.mem_cons_of_mem y hw))
       simpa using hih
 
-private theorem noPosFrom_mono_aux (lvl p1 p2 : Nat) (hle : p1 ≤ p2) :
-    ∀ n,
-    (∀ e : Expr, sizeOf e ≤ n → e.noPosFrom lvl p1 = true → e.noPosFrom lvl p2 = true) ∧
-    (∀ arms : List (Expr × Expr), sizeOf arms ≤ n → armsNoPosFrom lvl p1 arms = true → armsNoPosFrom lvl p2 arms = true) ∧
-    (∀ es : List Expr, sizeOf es ≤ n → exprsNoPosFrom lvl p1 es = true → exprsNoPosFrom lvl p2 es = true)
-  | 0 => ⟨fun e h => by cases e <;> simp at h,
-          fun a h => by cases a <;> simp at h,
-          fun es h => by cases es <;> simp at h⟩
-  | n + 1 => by
-    obtain ⟨ihE, ihA, ihV⟩ := noPosFrom_mono_aux lvl p1 p2 hle n
-    refine ⟨?_, ?_, ?_⟩
-    · intro e hsz hnp
-      cases e with
-      | col l p c =>
-        simp only [Expr.noPosFrom, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hnp ⊢
-        rcases hnp with hlt | ⟨rfl, hplt⟩
-        · exact Or.inl hlt
-        · exact Or.inr ⟨rfl, by omega⟩
-      | lit _ | countStar => rfl
-      | cmp _ a b | arith _ a b | and a b | or a b | strPred _ a b =>
-        simp only [Expr.noPosFrom, Bool.and_eq_true] at hnp ⊢
-        exact ⟨ihE a (by simp at hsz; omega) hnp.1, ihE b (by simp at hsz; omega) hnp.2⟩
-      | not a | isNull a | isNotNull a | size a | abs a | agg _ a =>
-        simp only [Expr.noPosFrom] at hnp ⊢
-        exact ihE a (by simp at hsz; omega) hnp
-      | caseWhen arms d =>
-        simp only [Expr.noPosFrom, Bool.and_eq_true] at hnp ⊢
-        exact ⟨ihA arms (by simp at hsz; omega) hnp.1, ihE d (by simp at hsz; omega) hnp.2⟩
-      | array xs | fn _ xs =>
-        simp only [Expr.noPosFrom] at hnp ⊢
-        exact ihV xs (by simp at hsz; omega) hnp
-      | «exists» _ | sub _ => simp [Expr.noPosFrom] at hnp
-    · intro arms hsz hnp
-      cases arms with
-      | nil => rfl
-      | cons p rest =>
-        cases p with | mk c v =>
-        simp only [armsNoPosFrom, Bool.and_eq_true] at hnp ⊢
-        exact ⟨⟨ihE c (by simp at hsz; omega) hnp.1.1, ihE v (by simp at hsz; omega) hnp.1.2⟩,
-          ihA rest (by simp at hsz; omega) hnp.2⟩
-    · intro es hsz hnp
-      cases es with
-      | nil => rfl
-      | cons e rest =>
-        simp only [exprsNoPosFrom, Bool.and_eq_true] at hnp ⊢
-        exact ⟨ihE e (by simp at hsz; omega) hnp.1, ihV rest (by simp at hsz; omega) hnp.2⟩
-
 private theorem noPosFrom_mono {lvl p1 p2 : Nat} (hle : p1 ≤ p2) {e : Expr}
     (h : e.noPosFrom lvl p1 = true) : e.noPosFrom lvl p2 = true :=
-  (noPosFrom_mono_aux lvl p1 p2 hle (sizeOf e)).1 e (Nat.le_refl _) h
+  e.flatAll_mono (fun _ _ _ hnp => by
+    simp only [noPosFromPred, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hnp ⊢
+    rcases hnp with hlt | ⟨rfl, hplt⟩
+    · exact .inl hlt
+    · exact .inr ⟨rfl, by omega⟩) h
 
 private theorem width_append_m (fs1 fs2 : List From) : width (fs1 ++ fs2) = width fs1 + width fs2 := by
   induction fs1 with
   | nil => simp [width]
   | cons f r ih => simp only [List.cons_append, width, List.map_cons, List.sum_cons] at ih ⊢; omega
-
-private theorem forall2_map_same_m {β γ : Type} {R : γ → γ → Prop} {f g : β → γ} :
-    ∀ {xs : List β}, (∀ x ∈ xs, R (f x) (g x)) → Forall2 R (xs.map f) (xs.map g)
-  | [], _ => .nil
-  | x :: _, h => .cons (h x (List.mem_cons_self ..)) (forall2_map_same_m (fun y hy => h y (List.mem_cons_of_mem x hy)))
-
-private theorem forall2_flatMap_same_m {β γ : Type} {R : γ → γ → Prop} {f g : β → List γ} :
-    ∀ {xs : List β}, (∀ x ∈ xs, Forall2 R (f x) (g x)) → Forall2 R (xs.flatMap f) (xs.flatMap g)
-  | [], _ => .nil
-  | x :: _, h =>
-    Forall2.append (h x (List.mem_cons_self ..)) (forall2_flatMap_same_m (fun y hy => h y (List.mem_cons_of_mem x hy)))
 
 private theorem magicSetsStep_sound (db : Tables α) (q : Select) :
     evalSelect db [] (magicSetsStep q) = evalSelect db [] q := by
@@ -784,14 +635,14 @@ private theorem magicSetsStep_sound (db : Tables α) (q : Select) :
               rw [hsk_map]
               refine ⟨uniqueBy_id_nodup _, ?_, ?_⟩
               · intro sk' hmem
-                have hmem' := (uniqueBy_id_mem _ sk').mp hmem
+                have hmem' := mem_uniqueBy_id.mp hmem
                 obtain ⟨lv, _, rfl⟩ := List.mem_map.mp hmem'
                 exact evalValues_length db [lv] sk
               · intro lv hlv hpf hnn
-                rw [uniqueBy_id_mem]
+                rw [mem_uniqueBy_id]
                 apply List.mem_map.mpr
                 refine ⟨lv, List.mem_filter.mpr ⟨hlv, ?_⟩, rfl⟩
-                rw [holdsAll_append_m, hpf, Bool.true_and]
+                rw [holdsAll_append, hpf, Bool.true_and]
                 exact (holdsAll_isNotNull_iff db [lv] sk).mpr hnn
             -- Now prove the main `Forall2 (LevAgree pos aliases)` on the filtered `pre ++ [.item ...]` rows!
             have hpre_len : ∀ lv ∈ evalFroms db [] pre [[]], lv.length = pos :=
@@ -826,7 +677,7 @@ private theorem magicSetsStep_sound (db : Tables α) (q : Select) :
                   have h2 : (((evalItem db [] lv iDer).map fun row => lv ++ [row]).filter fun cur => holdsAll db [cur] (preFilter ++ lifted)) = [] := by
                     rw [List.filter_eq_nil_iff]; intro cur hcur
                     obtain ⟨row, _, rfl⟩ := List.mem_map.mp hcur
-                    simp [holdsAll_append_m, hpf_inv, hpf]
+                    simp [holdsAll_append, hpf_inv, hpf]
                   rw [h1, h2]; exact .nil
                 | true =>
                   have h1 : (((evalItem db [] lv iLat).map fun row => lv ++ [row]).filter fun cur => holdsAll db [cur] preFilter) =
@@ -838,7 +689,7 @@ private theorem magicSetsStep_sound (db : Tables α) (q : Select) :
                       ((evalItem db [] lv iDer).filter fun row => holdsAll db [lv ++ [row]] lifted).map fun row => lv ++ [row] := by
                     rw [List.filter_map]
                     congr 1; congr 1; funext row
-                    simp only [Function.comp_def, holdsAll_append_m, hpf_inv, hpf, Bool.true_and]
+                    simp only [Function.comp_def, holdsAll_append, hpf_inv, hpf, Bool.true_and]
                   rw [h1, h2]
                   -- Now compare `evalItem db [] lv iLat` vs `(evalItem db [] lv iDer).filter (holdsAll lifted)`.
                   cases hnn : (evalValues db [lv] [] sk).any Option.isNone with
@@ -914,11 +765,11 @@ private theorem magicSetsStep_sound (db : Tables α) (q : Select) :
                       rw [evalKeyFilters_const db lv kf hkf_const]
                       exact evalRecTrailKeyFiltered_minDepth_ge1_srcRow _ _ _ _ _ _ _ _ _ _ _ _ hmin
                     rw [hlat_eq, List.map_map]
-                    apply forall2_map_same_m
+                    apply Forall2.of_map
                     intro row _
                     exact ⟨lv, [], row, _, hlv_len, by simp, by simp [Function.comp_def],
                       tagMk_rowAgree tk.length (evalValues db [lv] [] sk) row⟩
-              exact forall2_flatMap_same_m hstep
+              exact Forall2.flatMap_same hstep
             -- Now lift `hmid_pre` across `post` and the enclosing `SELECT`!
             have hpf_ext : ∀ cur ∈ evalFroms db [] (pre ++ [.item iLat]) [[]], ∀ ext : Level α,
                 holdsAll db [cur ++ ext] preFilter = holdsAll db [cur] preFilter := by
@@ -947,8 +798,8 @@ private theorem magicSetsStep_sound (db : Tables α) (q : Select) :
                 have hget : sk[i]? = some sk[i] := List.getElem?_eq_getElem hi'
                 rw [hget] at heq; cases heq
                 have hnp_i : sk[i].noPosFrom 0 pos = true := exprsNoPosFrom_getElem sk hsk_np i hi'
-                simp only [Expr.noPosFrom, Bool.and_eq_true]
-                exact ⟨noPosFrom_mono (by omega) hnp_i, by simp [hcur_len]⟩
+                simp only [Expr.flatAll, Bool.and_eq_true]
+                exact ⟨noPosFrom_mono (by omega) hnp_i, by simp [noPosFromPred, hcur_len]⟩
             -- Combine with `evalFroms_agree` across `post` and `evalSelect`!
             have hrows_post : Forall2 (LevAgree pos aliases)
                 ((evalFroms db [] (pre ++ [.item iLat] ++ tail) [[]]).filter fun cur => holdsAll db [cur] preFilter)
@@ -977,7 +828,7 @@ private theorem magicSetsStep_sound (db : Tables α) (q : Select) :
                   ((evalFroms db [] (pre ++ [.item iDer] ++ tail) [[]]).filter (fun cur => holdsAll db [cur] (preFilter ++ lifted))).filter
                     (fun cur => holdsAll db [cur] filter) := by
                 rw [List.filter_filter]; apply List.filter_congr; intro cur _
-                simp only [holdsAll_append_m]
+                simp only [holdsAll_append]
                 cases hf' : holdsAll db [cur] filter with
                 | false => simp
                 | true => simp [hpreFilter_kept cur hf']
@@ -1002,79 +853,14 @@ private theorem magicSetsIter_sound (db : Tables α) :
     simp only [magicSetsIter]
     rw [magicSetsIter_sound db n (magicSetsStep q), magicSetsStep_sound db q]
 
-private theorem magicSetsItems_map_nullRow :
-    ∀ is : List Item, (magicSetsItems is).map (fun _ => (nullRow : Row α)) = is.map (fun _ => nullRow)
-  | [] => rfl
-  | .derived _ :: rest => by simp [magicSetsItems, magicSetsItems_map_nullRow rest]
-  | .table _ :: rest => by simp [magicSetsItems, magicSetsItems_map_nullRow rest]
-  | .lateral _ :: rest => by simp [magicSetsItems, magicSetsItems_map_nullRow rest]
-  | .unnest _ :: rest => by simp [magicSetsItems, magicSetsItems_map_nullRow rest]
-  | .recTrail .. :: rest => by simp [magicSetsItems, magicSetsItems_map_nullRow rest]
-  | .magicRecTrail .. :: rest => by simp [magicSetsItems, magicSetsItems_map_nullRow rest]
-
-private theorem magicSets_aux (db : Tables α) :
-    ∀ n,
-    (∀ q : Query, sizeOf q ≤ n → evalSelect db [] (magicSets q) = evalSelect db [] q) ∧
-    (∀ fs : List From, sizeOf fs ≤ n → ∀ acc : List (Level α),
-      evalFroms db [] (magicSetsFroms fs) acc = evalFroms db [] fs acc) ∧
-    (∀ is : List Item, sizeOf is ≤ n → ∀ acc : List (Level α),
-      crossItems db [] (magicSetsItems is) acc = crossItems db [] is acc)
-  | 0 => ⟨fun q h => by cases q <;> simp at h,
-          fun fs h => by cases fs <;> simp at h,
-          fun is h => by cases is <;> simp at h⟩
-  | n + 1 => by
-    obtain ⟨ihQ, ihF, ihI⟩ := magicSets_aux db n
-    refine ⟨?_, ?_, ?_⟩
-    · intro q hsz
-      cases q with
-      | unionAll names a b =>
-        simp only [magicSets, evalSelect]
-        rw [ihQ a (by simp at hsz; omega), ihQ b (by simp at hsz; omega)]
-      | mk d items froms filter grp ord off lim =>
-        simp only [magicSets]
-        rw [magicSetsIter_sound db]
-        have hfroms := ihF froms (by simp at hsz; omega) [[]]
-        unfold evalSelect
-        simp only [hfroms]
-    · intro fs hsz acc
-      cases fs with
-      | nil => rfl
-      | cons f rest =>
-        cases f with
-        | item i =>
-          cases i with
-          | derived q =>
-            simp only [magicSetsFroms, evalFroms]
-            rw [ihF rest (by simp at hsz; omega)]
-            congr 1; apply flatMap_congr'; intro lv _
-            simp only [evalItem, ihQ q (by simp at hsz; omega)]
-          | table _ | lateral _ | unnest _ | recTrail _ _ _ _ _ _ _ _ _ _ _ _ | magicRecTrail _ _ _ _ _ _ _ _ _ _ =>
-            simp only [magicSetsFroms, evalFroms]
-            exact ihF rest (by simp at hsz; omega) _
-        | leftJoin is on =>
-          simp only [magicSetsFroms, evalFroms]
-          rw [ihF rest (by simp at hsz; omega)]
-          congr 1; apply flatMap_congr'; intro lv _
-          rw [ihI is (by simp at hsz; omega) [lv], magicSetsItems_map_nullRow]
-    · intro is hsz acc
-      cases is with
-      | nil => rfl
-      | cons i rest =>
-        cases i with
-        | derived q =>
-          simp only [magicSetsItems, crossItems]
-          rw [ihI rest (by simp at hsz; omega)]
-          congr 1; apply flatMap_congr'; intro lv _
-          simp only [evalItem, ihQ q (by simp at hsz; omega)]
-        | table _ | lateral _ | unnest _ | recTrail _ _ _ _ _ _ _ _ _ _ _ _ | magicRecTrail _ _ _ _ _ _ _ _ _ _ =>
-          simp only [magicSetsItems, crossItems]
-          exact ihI rest (by simp at hsz; omega) _
-
 /-- **`magicSets_sound`**: set-at-a-time Magic Sets decorrelation for `WITH RECURSIVE`
 is exact (same rows, multiplicities, NULLs, and order on every database). -/
 theorem magicSets_sound (db : Tables α) (q : Query) :
     evalQuery db (magicSets q) = evalQuery db q :=
-  (magicSets_aux db (sizeOf q)).1 q (Nat.le_refl _)
+  evalSelect_transformDerived (onSelect := magicSetsSelect) (fun q => by
+    cases q with
+    | mk _ _ froms _ _ _ _ _ => exact magicSetsIter_sound db froms.length _
+    | unionAll _ _ _ => rfl) q
 
 private theorem magicSetsStep_outputNames : ∀ q : Select, (magicSetsStep q).outputNames = q.outputNames
   | .unionAll .. => rfl
@@ -1088,9 +874,11 @@ private theorem magicSetsIter_outputNames : ∀ n q, (magicSetsIter n q).outputN
     simp only [magicSetsIter]
     rw [magicSetsIter_outputNames n, magicSetsStep_outputNames]
 
-theorem magicSets_outputNames : ∀ q : Query, (magicSets q).outputNames = q.outputNames
-  | .unionAll .. => rfl
-  | .mk .. => by simp only [magicSets]; rw [magicSetsIter_outputNames]; rfl
+theorem magicSets_outputNames (q : Query) : (magicSets q).outputNames = q.outputNames :=
+  q.transformDerived_outputNames magicSetsSelect fun q => by
+    cases q with
+    | mk _ _ froms _ _ _ _ _ => exact magicSetsIter_outputNames froms.length _
+    | unionAll _ _ _ => rfl
 
 end Soundness
 

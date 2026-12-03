@@ -252,7 +252,7 @@ def checkE (sc : Scope) (cx : Ctx) (e : Expr) : CheckResult Unit :=
   | .fn name _ args => do
     let n := name.toLower
     unless knownFunctions.contains n || temporalFunction n do throw "UnknownFunction"
-    if n == "size" then
+    if n == "size" || n == "head" then
       if let [.patternPred _] := args then throw "UnexpectedSyntax"
     if let [a] := args then
       if badArgKind n (staticKind sc a) then throw "InvalidArgumentType"
@@ -281,7 +281,9 @@ def checkE (sc : Scope) (cx : Ctx) (e : Expr) : CheckResult Unit :=
   | .exists (.pattern parts p) => do
     let sc' ← checkParts sc [] parts
     checkOptE sc'.1 .plain p
-  | .exists (.query q) => do let _ ← checkQuery (fun _ => none) [] sc q
+  | .exists (.query q) => do
+    if q.isUpdating then throw "InvalidClauseComposition"
+    let _ ← checkQuery (fun _ => none) [] sc q
 
 /-- Inside a comprehension the aggregation context is kept, except that an
 aggregating item's keys no longer cover the new variable. -/
@@ -443,9 +445,9 @@ def checkOrderAgg (projected : Scope) (cov simpleCov compoundCov : List String) 
     checkOrderAgg projected cov simpleCov compoundCov agg rest
 
 /-- The scope after a projection. -/
-def checkProjection (sc : Scope) (isWith : Bool) : Projection → CheckResult Scope
+def checkProjection (sc : Scope) (isWith allowEmptyStar : Bool) : Projection → CheckResult Scope
   | .mk distinct star items order skip limit => do
-    if star && sc.isEmpty then throw "NoVariablesInScope"
+    if star && sc.isEmpty && !allowEmptyStar then throw "NoVariablesInScope"
     let names := items.map fun | .mk _ n _ => n
     if names.length != names.eraseDups.length then throw "ColumnNameConflict"
     let agg := itemsAgg items
@@ -503,30 +505,51 @@ def checkWriteChain (input sc : Scope) (merge : Bool) :
 
 def checkWritePart (input sc : Scope) (merge : Bool) : PatternPart → CheckResult Scope
   | .mk path (.mk start chain) => do
-    let sc ← checkWriteNode input sc (!merge || !chain.isEmpty) start
+    let sc ← checkWriteNode input sc (!chain.isEmpty) start
     let out ← checkWriteChain input sc merge chain
     if let some p := path then
       if (out.kind? p).isSome then throw "VariableAlreadyBound"
       return out.add p .path
     pure out
 
-def checkCreateParts (input sc : Scope) : List PatternPart → CheckResult Scope
+def checkCreateParts (sc : Scope) : List PatternPart → CheckResult Scope
   | [] => pure sc
-  | part :: rest => do checkCreateParts input (← checkWritePart input sc false part) rest
+  | part :: rest => do checkCreateParts (← checkWritePart sc sc false part) rest
 
-def checkMergeActions (sc : Scope) : List SetItem → CheckResult Unit
+def checkSetItems (sc : Scope) : List SetItem → CheckResult Unit
   | [] => pure ()
   | .property v _ value :: rest | .properties v _ value :: rest => do
     let some kind := sc.kind? v | throw "UndefinedVariable"
     unless kind == .node || kind == .rel || kind == .any do throw "InvalidArgumentType"
     checkE sc .plain value
-    checkMergeActions sc rest
+    checkSetItems sc rest
   | .labels v _ :: rest => do
     let some kind := sc.kind? v | throw "UndefinedVariable"
     unless kind == .node || kind == .any do throw "InvalidArgumentType"
-    checkMergeActions sc rest
+    checkSetItems sc rest
 
-def checkClause (procs : ProcSigs) (paramNames : List String) (sc : Scope) (last : Bool) : Clause → CheckResult Scope
+def checkRemoveItems (sc : Scope) (items : List RemoveItem) : CheckResult Unit :=
+  items.forM fun item => do
+    let (v, labels) := match item with
+      | .property v _ => (v, false)
+      | .labels v _ => (v, true)
+    let some kind := sc.kind? v | throw "UndefinedVariable"
+    unless kind == .node || (!labels && kind == .rel) || kind == .any do throw "InvalidArgumentType"
+
+def checkDeleteTargets (sc : Scope) : List Expr → CheckResult Unit
+  | [] => pure ()
+  | e :: rest => do
+    match e with
+    | .hasLabels .. => throw "InvalidDelete"
+    | .arith _ (.lit _) (.lit _) | .neg (.lit _) | .pos (.lit _) => throw "InvalidArgumentType"
+    | _ => match staticKind sc e with
+      | .node | .rel | .path | .any => pure ()
+      | _ => throw "InvalidArgumentType"
+    checkE sc .plain e
+    checkDeleteTargets sc rest
+
+def checkClause (procs : ProcSigs) (paramNames : List String) (sc : Scope)
+    (last afterUpdate : Bool) : Clause → CheckResult Scope
   | .match _ parts pred => do
     let (sc, _) ← checkParts sc [] parts
     if let some p := pred then boolOperandIn sc p
@@ -564,7 +587,7 @@ def checkClause (procs : ProcSigs) (paramNames : List String) (sc : Scope) (last
       checkOptE sc .plain pred
       pure sc
   | .with proj pred => do
-    let out ← checkProjection sc true proj
+    let out ← checkProjection sc true afterUpdate proj
     if let some p := pred then boolOperand p
     -- WHERE sees the projected columns and, unless the projection
     -- aggregates, the variables before it
@@ -572,38 +595,45 @@ def checkClause (procs : ProcSigs) (paramNames : List String) (sc : Scope) (last
       else out.foldl (fun (acc : Scope) (x, k) => Scope.add acc x k) sc
     checkOptE visible .plain pred
     pure out
-  | .return proj => checkProjection sc false proj
+  | .return proj => checkProjection sc false false proj
   | .merge pattern onCreate onMatch => do
     let out ← checkWritePart sc sc true pattern
-    checkMergeActions out onCreate
-    checkMergeActions out onMatch
+    checkSetItems out onCreate
+    checkSetItems out onMatch
     pure (if last then [] else out)
+  | .set items => do
+    checkSetItems sc items
+    pure (if last then [] else sc)
+  | .remove items => do
+    checkRemoveItems sc items
+    pure (if last then [] else sc)
   | .create parts => do
-    let out ← checkCreateParts sc sc parts
+    let out ← checkCreateParts sc parts
     pure (if last then [] else out)
-  | .delete exprs => do
-    checkEs sc .plain exprs
+  | .delete exprs _ => do
+    checkDeleteTargets sc exprs
     pure (if last then [] else sc)
 
-def checkClauses (procs : ProcSigs) (paramNames : List String) (sc : Scope) : List Clause → CheckResult Scope
+def checkClauses (procs : ProcSigs) (paramNames : List String) (sc : Scope)
+    (afterUpdate : Bool) : List Clause → CheckResult Scope
   | [] => pure sc
-  | [c] => checkClause procs paramNames sc true c
+  | [c] => checkClause procs paramNames sc true afterUpdate c
   | c :: cs => do
     if let .return _ := c then throw "InvalidClauseComposition"
-    checkClauses procs paramNames (← checkClause procs paramNames sc false c) cs
+    checkClauses procs paramNames (← checkClause procs paramNames sc false afterUpdate c) c.isUpdating cs
 
 def checkUnions (procs : ProcSigs) (paramNames : List String) (sc : Scope) (cols : List String) :
     List (Bool × List Clause) → CheckResult Unit
   | [] => pure ()
   | (_, cs) :: rest => do
-    let out ← checkClauses procs paramNames sc cs
+    let out ← checkClauses procs paramNames sc false cs
     if out.map (·.1) != cols then throw "DifferentColumnsInUnion"
     checkUnions procs paramNames sc cols rest
 
 /-- Check a query in an outer scope; returns its output columns. -/
 def checkQuery (procs : ProcSigs) (paramNames : List String) (sc : Scope) : Query → CheckResult Scope
   | .mk first rest => do
-    let out ← checkClauses procs paramNames sc first
+    let out ← checkClauses procs paramNames sc false first
     if !rest.isEmpty && !(rest.all (·.1) || rest.all (!·.1)) then throw "InvalidClauseComposition"
     checkUnions procs paramNames sc (out.map (·.1)) rest
     pure out

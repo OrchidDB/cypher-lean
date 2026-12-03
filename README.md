@@ -399,7 +399,7 @@ Specifically: every node has a unique non-NULL `(label, key)`, every edge has no
 
 </details>
 
-The runner skips 318 scenarios with updating queries. Fixture setup can still create the input graph.
+The read-only run skips 318 scenarios with updating queries. Use `--writes` to run those cases with graph-change and error assertions enabled.
 
 ### OrchidDB integration probe
 
@@ -416,11 +416,30 @@ Lean evaluates fixture setup in memory. OrchidDB maps the fixture into typed tem
 
 The pinned openCypher 9 run passed all 3,579 read-only cases, including 36 procedure cases and 655 error expectations.
 
-The Lean reference evaluator passes all 75 scenarios in the pinned openCypher 9 `MERGE` feature files. The harness checks result rows, graph changes, follow-up reads, and error phase and code. PostgreSQL mutation lowering is still pending.
+All 81 scenarios that execute `MERGE` in the pinned openCypher 9 catalog pass through OrchidDB's managed and mapped PostgreSQL graph APIs. That includes 75 dedicated `MERGE` cases and six in the `CREATE`, `MATCH`, and `UNWIND` feature files. The harness reads the database before and after execution to check graph changes and runs follow-up reads through a fresh graph handle. Use `--postgres-mapped` to run against application tables registered with the mapped API.
+
+All 318 updating scenarios pass in the Lean reference evaluator and through both PostgreSQL graph APIs, including `CREATE`, `SET`, `REMOVE`, `DELETE`, and `DETACH DELETE`.
 
 ```bash
 python3 tools/tck_spec.py --merge --out target/merge-opencypher.json
+cargo build --manifest-path ../orchiddb/Cargo.toml --example postgres_graph_probe
+python3 tools/tck_spec.py --merge --postgres-graph-probe ../orchiddb/target/debug/examples/postgres_graph_probe \
+  --out target/merge-postgres-public.json
+python3 tools/tck_spec.py --merge --postgres-mapped \
+  --postgres-graph-probe ../orchiddb/target/debug/examples/postgres_graph_probe \
+  --out target/merge-postgres-mapped.json
+python3 tools/tck_spec.py --writes --postgres-mapped \
+  --postgres-graph-probe ../orchiddb/target/debug/examples/postgres_graph_probe \
+  --out target/cypher-writes-postgres-mapped.json
 ```
+
+Build the graph probe with `--features sqlite,duckdb` and use `--database sqlite`
+or `--database duckdb` with `--graph-probe` for the embedded backends. Add
+`--writes --mapped` for the application-table mutation corpus.
+
+SQLite and DuckDB each pass the 3,579 read-only cases through the managed API
+and the 318 updating cases through both the managed and mapped APIs. PostgreSQL
+passes the same catalog through its mapped read and write paths.
 
 The mapped PostgreSQL compiler can traverse relationships across physical tables and return named paths, including zero-hop paths. PostgreSQL tracks visited relationship identities and preserves segment direction and order for `nodes(p)` and `relationships(p)`. Node, relationship, and path identities are carried through lists, aggregates, `DISTINCT`, and `UNION`, then removed from the returned JSONB. `ORDER BY` can use projected aggregates and, with an ungrouped projection, bindings from the input scope. The compiler theorem covers `compileOptimized`, and the PostgreSQL corpus exercises the additional mapped result path. [Mapped result compiler](CypherLean/MappedResults.lean)
 
