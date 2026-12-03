@@ -96,9 +96,6 @@ theorem ends_cEdge {dir : Direction} (hd : dir = .out ∨ dir = .inbound) (ce : 
       ((snm.label, snm.key.map nr), (tnm.label, tnm.key.map fr)) := by
   rcases hd with rfl | rfl <;> simp_all [cEdge, ends, computedEdgeOf, nearFarLabels, RelMapping.ends]
 
-theorem flatMap_ite_filter' (l : List β) (p : β → Bool) (f : β → List γ) :
-    (l.flatMap fun x => if p x then f x else []) = (l.filter p).flatMap f := (flatMap_filter' l p f).symm
-
 /-- A computed hop from the node of row `nr` traverses one relationship per
 far row satisfying the predicate, in table order. -/
 theorem computed_near {m : Mapping} {db : Tables α} (hv : ValidDb m db) (hlab : (m.nodes.map (·.label)).Nodup)
@@ -142,7 +139,7 @@ theorem computed_near {m : Mapping} {db : Tables α} (hv : ValidDb m db) (hlab :
     simp only [relEdges, computedEdges_eq hlab htnm htl' hsnm hsl, rankTargets_unranked h1 h2, List.flatMap_assoc,
       List.flatMap_map]
     simp only [cSrc, cTgt, cEdge, hd, decide_true, if_true]
-    rw [← flatMap_ite_filter']
+    rw [flatMap_filter']
     apply flatMap_congr'
     intro fr _
     rw [flatMap_filter_nil (p := fun r => keyEq (snm.key.map nr) (snm.key.map r))]
@@ -251,9 +248,6 @@ theorem cEdge_type (inb : Bool) (ce : ComputedEdge) (snm tnm : NodeMapping) (nr 
 theorem cEdge_props (inb : Bool) (ce : ComputedEdge) (snm tnm : NodeMapping) (nr fr : Row α) :
     (cEdge inb ce snm tnm nr fr).props = ce.properties.map fun p => (p.1, evalP (cSrc inb nr fr) (cTgt inb nr fr) p.2) := by
   cases inb <;> rfl
-
-theorem holdsAll_single (db : Tables α) (T : Stack α) (e : Sql.Expr) :
-    holdsAll db T [e] = isTrue (evalExpr db T [] e) := by simp [holdsAll]
 
 section CompRow
 variable {m : Mapping} {db : Tables α} (hv : ValidDb m db) (hlab : (m.nodes.map (·.label)).Nodup)

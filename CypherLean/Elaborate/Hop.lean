@@ -259,15 +259,6 @@ private theorem matchNode_target_filter (G : PGraph CypherScalar) (hu : G.Unique
     exact hrel0.map (f := fun (n : NodeRec) => (r1.bindV b (.node n.id), n.id))
       (g := fun (t : GNode CypherScalar) => setB gr1 b (.node t)) (fun _ _ h => h)
 
-private theorem mapM_ok_of_forall {α β : Type} {f : α → Result β} {xs : List α}
-    (h : ∀ x ∈ xs, ∃ y, f x = .ok y) : ∃ ys, xs.mapM f = .ok ys := by
-  induction xs with
-  | nil => exact ⟨[], rfl⟩
-  | cons x rest ih =>
-    obtain ⟨y, hy⟩ := h x (List.mem_cons_self ..)
-    obtain ⟨ys, hys⟩ := ih (fun z hz => h z (List.mem_cons_of_mem _ hz))
-    exact ⟨y :: ys, by simp [List.mapM_cons, hy, hys, bind, Except.bind, pure, Except.pure]⟩
-
 private theorem Forall2_flatten_mapM {α β γ : Type} {R : β → γ → Prop}
     {f : α → Result (List β)} {g : α → List γ} :
     ∀ {xs : List α},

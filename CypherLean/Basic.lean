@@ -247,6 +247,9 @@ theorem isTrue_cmpCell_eq_iff (a b : Option α) :
     isTrue (cmpCell .eq a b) = true ↔ ∃ x, a = some x ∧ b = some x := by
   cases a <;> cases b <;> simp [cmpCell, cmpVal, isTrue, truthOf, Scalar.truth_ofBool, eq_comm]
 
+theorem cmpCell_eq_comm (a b : Option α) : cmpCell .eq a b = cmpCell .eq b a := by
+  cases a <;> cases b <;> simp [cmpCell, cmpVal, eq_comm]
+
 def cypherEqCell : Option α → Option α → Option α
   | some x, some y => (Scalar.cypherEq x y).map Scalar.ofBool
   | _, _ => none
@@ -452,6 +455,19 @@ theorem flatMap_unique {l : List α} {p : α → Bool} {x : α} {f : α → List
       have hfy : f y = [] := hz y (by simp) (by simpa using hy)
       rw [List.flatMap_cons, hfy, List.nil_append]
       exact ih hu (fun z hz' => hz z (List.mem_cons_of_mem _ hz'))
+
+theorem flatMap_filter' (l : List β) (p : β → Bool) (f : β → List γ) :
+    (l.filter p).flatMap f = l.flatMap fun x => if p x then f x else [] := by
+  induction l with
+  | nil => rfl
+  | cons x xs ih => by_cases h : p x <;> simp [List.filter_cons, h, ih]
+
+theorem all_congr_mem {β : Type} {l : List β} {f g : β → Bool} (h : ∀ x ∈ l, f x = g x) :
+    l.all f = l.all g := by
+  induction l with
+  | nil => rfl
+  | cons a t ih =>
+    simp only [List.all_cons, h a (List.mem_cons_self ..), ih (fun x hx => h x (List.mem_cons_of_mem _ hx))]
 
 /-- Physical column types supported by the PostgreSQL fragment. -/
 inductive Ty where

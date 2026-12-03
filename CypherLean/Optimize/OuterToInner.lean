@@ -226,20 +226,6 @@ private theorem holdsAll_rejectsNullAt (db : Tables α) (S : Stack α) (lv : Lev
     · rw [evalExpr_rejectsNullAt db S lv lo hi hnull c hc]; rfl
     · rw [holdsAll_rejectsNullAt db S lv lo hi hnull rest hrest, Bool.and_false]
 
-private theorem evalFroms_map_item (db : Tables α) (S : Stack α) :
-    ∀ (is : List Item) (acc : List (Level α)),
-      evalFroms db S (is.map From.item) acc = crossItems db S is acc
-  | [], acc => rfl
-  | i :: rest, acc => by
-    simp only [List.map_cons, evalFroms, crossItems]
-    exact evalFroms_map_item db S rest _
-
-private theorem filter_flatMap_eq {p : β → Bool} {f : γ → List β} (xs : List γ) :
-    (xs.flatMap f).filter p = xs.flatMap (fun x => (f x).filter p) := by
-  induction xs with
-  | nil => rfl
-  | cons x rest ih => simp [List.flatMap_cons, List.filter_append, ih]
-
 private theorem filter_eq_nil_of_all_false {p : β → Bool} :
     ∀ {xs : List β}, (∀ x ∈ xs, p x = false) → xs.filter p = []
   | [], _ => rfl
@@ -274,16 +260,16 @@ private theorem rewriteLeftJoins_sound (db : Tables α) (S : Stack α) (filter :
       let rwRes := rewriteLeftJoins S.length (pos + is.length) filter rest
       have hih := rewriteLeftJoins_sound db S filter rest (pos + is.length)
       -- Compare both sides per input `lv ∈ acc`
-      rw [evalFroms_append, evalFroms_map_item]
+      rw [evalFroms_append, evalFroms_items]
       rw [evalFroms_flatMap db S rwRes.1 (crossItems db S is acc)]
       rw [crossItems_flatMap db S is acc]
       rw [List.flatMap_assoc]
-      rw [filter_flatMap_eq]
+      rw [List.filter_flatMap]
       -- RHS
       simp only [evalFroms]
       rw [evalFroms_flatMap db S rest]
       rw [List.flatMap_assoc]
-      rw [filter_flatMap_eq]
+      rw [List.filter_flatMap]
       apply flatMap_congr'
       intro lv hlv
       have hlv_len : lv.length = pos := hlen lv hlv
@@ -315,7 +301,7 @@ private theorem rewriteLeftJoins_sound (db : Tables α) (S : Stack α) (filter :
       rw [hrec (crossItems db S is [lv]) hcross_len]
       -- Now both sides only use `rest` and `filter`!
       rw [evalFroms_flatMap db S rest (crossItems db S is [lv])]
-      rw [filter_flatMap_eq, filter_flatMap_eq]
+      rw [List.filter_flatMap, List.filter_flatMap]
       let ms := (crossItems db S is [lv]).filter (fun lv' => isTrue (evalExpr db (S ++ [lv']) [] on))
       have hconst : ∀ lv' ∈ crossItems db S is [lv],
           ((evalFroms db S rest [lv']).filter (fun lv'' => holdsAll db (S ++ [lv'']) filter)).filter
@@ -340,16 +326,7 @@ private theorem rewriteLeftJoins_sound (db : Tables α) (S : Stack α) (filter :
           intro lv'' hlv''
           rw [hgrow lv'' (List.mem_filter.mp hlv'').1, hon]
       rw [flatMap_congr' hconst]
-      -- Compare `flatMap (if p then f else [])` with `if ms.isEmpty then pad else ms`
-      have hflat_if : ∀ (xs : List (Level α)) (p : Level α → Bool) (f : Level α → List (Level α)),
-          xs.flatMap (fun x => if p x then f x else []) = (xs.filter p).flatMap f := by
-        intro xs p f
-        induction xs with
-        | nil => rfl
-        | cons x rest' ih' =>
-          simp only [List.flatMap_cons, List.filter_cons]
-          cases p x <;> simp [ih']
-      rw [hflat_if]
+      rw [← flatMap_filter']
       -- RHS: if ms.isEmpty then pad_result else ms.flatMap ...
       by_cases hemp : ms.isEmpty
       · have hms_nil : ms = [] := List.isEmpty_iff.mp hemp
@@ -365,7 +342,7 @@ private theorem rewriteLeftJoins_sound (db : Tables α) (S : Stack α) (filter :
         exact holdsAll_rejectsNullAt db S _ pos (pos + is.length) hnr filter hrej
       · simp only [ms] at hemp
         simp only [hemp, Bool.false_eq_true, ↓reduceIte]
-        rw [filter_flatMap_eq]
+        rw [List.filter_flatMap]
     · -- Not rewritten: keep `.leftJoin is on`
       dsimp only
       simp only [evalFroms]

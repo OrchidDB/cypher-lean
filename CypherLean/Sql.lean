@@ -404,16 +404,42 @@ theorem evalFroms_width_eq (db : Tables α) (S : Stack α) (fs : List From) (pos
   obtain ⟨pre, hpre, ext, rfl, hlen⟩ := evalFroms_prefix_acc db S fs acc lv h
   rw [List.length_append, hacc pre hpre, hlen]
 
+theorem evalFroms_items (db : Tables α) (S : Stack α) :
+    ∀ (is : List Item) (acc : List (Level α)), evalFroms db S (is.map .item) acc = crossItems db S is acc
+  | [], _ => rfl
+  | _ :: rest, acc => by simp only [List.map_cons, evalFroms, crossItems]; exact evalFroms_items db S rest _
+
 theorem holdsAll_append (db : Tables α) (T : Stack α) (cs ds : List Expr) :
     holdsAll db T (cs ++ ds) = (holdsAll db T cs && holdsAll db T ds) := by
   induction cs with
   | nil => simp [holdsAll]
   | cons c cs ih => simp [holdsAll, ih, Bool.and_assoc]
 
-theorem evalItems_map_fst (db : Tables α) (T : Stack α) (g : List (Level α)) :
-    ∀ its : List (Expr × String), (evalItems db T g its).map Prod.fst = its.map Prod.snd
+theorem holdsAll_single (db : Tables α) (T : Stack α) (e : Expr) :
+    holdsAll db T [e] = isTrue (evalExpr db T [] e) := by simp [holdsAll]
+
+theorem holdsAll_all (db : Tables α) (T : Stack α) :
+    ∀ es : List Expr, holdsAll db T es = es.all fun e => isTrue (evalExpr db T [] e)
   | [] => rfl
-  | (_, _) :: rest => by simp [evalItems, evalItems_map_fst db T g rest]
+  | _ :: rest => by simp [holdsAll, holdsAll_all db T rest]
+
+theorem evalItems_eq (db : Tables α) (T : Stack α) (grp : List (Level α)) :
+    ∀ items : List (Expr × String), evalItems db T grp items = items.map fun q => (q.2, evalExpr db T grp q.1)
+  | [] => rfl
+  | (_, _) :: rest => by simp [evalItems, evalItems_eq db T grp rest]
+
+theorem evalItems_map_fst (db : Tables α) (T : Stack α) (g : List (Level α)) (its : List (Expr × String)) :
+    (evalItems db T g its).map Prod.fst = its.map Prod.snd := by
+  simp [evalItems_eq]
+
+theorem evalItems_snd (db : Tables α) (T : Stack α) (grp : List (Level α)) (items : List (Expr × String)) :
+    (evalItems db T grp items).map (·.2) = items.map fun it => evalExpr db T grp it.1 := by
+  simp [evalItems_eq]
+
+theorem evalKeys_map (db : Tables α) (T : Stack α) :
+    ∀ ks : List Expr, evalKeys db T ks = ks.map (evalExpr db T [])
+  | [] => rfl
+  | _ :: rest => by simp [evalKeys, evalKeys_map db T rest]
 
 omit [Scalar α] [DecidableEq α] in
 theorem lookupCell_append_eq (xs ys : OutRow α) (nm : String)

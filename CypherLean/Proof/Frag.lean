@@ -49,12 +49,6 @@ theorem lookupCol_grow (S : Stack α) (lv ext : Level α) (w : Nat) (hw : w ≤ 
     lookupCol (S ++ [lv ++ ext]) l p c = lookupCol (S ++ [lv]) l p c :=
   lookupCol_ext (Ext.last S lv ext) (Wide.last S lv w hw) l p c hs
 
-theorem flatMap_filter' (l : List β) (p : β → Bool) (f : β → List γ) :
-    (l.filter p).flatMap f = l.flatMap fun x => if p x then f x else [] := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih => by_cases h : p x <;> simp [List.filter_cons, h, ih]
-
 /-- Appending FROM items and conditions to a scoped fragment extends each of
 its rows. -/
 theorem fragRows_append (db : Tables α) (S : Stack α) (lv0 : Level α) (F : Frag) (new : List From)

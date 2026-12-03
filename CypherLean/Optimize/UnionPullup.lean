@@ -156,16 +156,6 @@ def unionPullup (q : Query) : Query :=
 section Sound
 variable {α : Type} [Scalar α] [DecidableEq α]
 
-private theorem cmpCell_eq_comm_u (a b : Option α) : cmpCell .eq a b = cmpCell .eq b a := by
-  cases a <;> cases b <;> simp [cmpCell, cmpVal, eq_comm]
-
-private theorem all_congr_u {β : Type} {l : List β} {f g : β → Bool} (h : ∀ x ∈ l, f x = g x) :
-    l.all f = l.all g := by
-  induction l with
-  | nil => rfl
-  | cons a t ih =>
-    simp only [List.all_cons, h a (List.mem_cons_self ..), ih (fun x hx => h x (List.mem_cons_of_mem _ hx))]
-
 private theorem matchUnionCorr_spec {lvl p : Nat} {c : Expr} {ko ki : Nat × String}
     (h : matchUnionCorr lvl p c = some (ko, ki)) :
     ko.1 < p ∧
@@ -186,7 +176,7 @@ private theorem matchUnionCorr_spec {lvl p : Nat} {c : Expr} {ko ki : Nat × Str
         obtain ⟨⟨rfl, hq⟩, rfl⟩ := hc
         refine ⟨hq, fun db T => ?_⟩
         simp only [evalExpr]
-        exact cmpCell_eq_comm_u _ _
+        exact cmpCell_eq_comm _ _
       · cases h
   · cases h
 
@@ -497,7 +487,7 @@ private theorem rewriteUnionTree_spec (db : Tables α) (S : Stack α) (lv : Leve
           have h2 := holdsAll_unionLifted_eq db S lv (lookupCell r) [] outerKeys aliases hlt_keys
           simp only [List.append_nil] at h1 h2
           rw [h1, h2]
-          apply all_congr_u
+          apply all_congr_mem
           intro pr hpr
           have hal_mem : pr.2 ∈ aliases := (List.of_mem_zip hpr).2
           rw [hrelabel_split r hlen hdrop]
