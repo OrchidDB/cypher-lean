@@ -875,20 +875,24 @@ partial def collOf (v : Value) (step : String) : M (Array Value) := do
   | .list xs | .set xs => return xs
   | .path os => return os.map (·.1)
   | .null => throw s!"Incoming traverser for {step} step can't be null"
-  | v => throw s!"{step} step can only take an array or an Iterable type for incoming traversers, encountered {v.javaString}"
+  | v => throw s!"{step} step can only take an array or an Iterable type for incoming traversers, encountered {← toStr v}"
 
 /-- An argument that is a collection: a literal, a parameter, or a traversal's first result. -/
-partial def collArg (a : Arg) (t : Traverser) (step : String) : M Value := do
-  let v ← match a with
-    | .trav steps => do
-      match ← firstOf steps t with
-      | some v => pure v
-      | none => pure .null
-    | a => argVal a
-  match v with
-  | .list _ | .set _ | .map _ => return v
-  | .null => throw s!"{step} step argument can't be null"
-  | v => throw s!"{step} step can only take an array or an Iterable type as an argument, encountered {v.javaString}"
+partial def collArg (a : Arg) (t : Traverser) (step : String) (mapOk : Bool) : M Value := do
+  match a with
+  | .trav steps =>
+    let v := (← firstOf steps t).getD .null
+    match v with
+    | .list _ | .set _ => return v
+    | .map _ => if mapOk then return v
+                else throw s!"traversal argument for {step} step must yield an iterable type, encountered {← toStr v}"
+    | .null => throw s!"traversal argument for {step} step must yield an iterable type, not null"
+    | v => throw s!"traversal argument for {step} step must yield an iterable type, encountered {← toStr v}"
+  | a =>
+    match ← argVal a with
+    | v@(.list _) | v@(.set _) | v@(.map _) => return v
+    | .null => throw s!"Argument provided for {step} step can't be null"
+    | v => throw s!"{step} step can only take an array or an Iterable as an argument, encountered {← toStr v}"
 
 partial def numericReduce (name : String) (vals : Array Value) (global : Bool) : M (Option Value) := do
   if vals.isEmpty then return none
@@ -1454,11 +1458,16 @@ partial def javaTrim (s : String) (left right : Bool) : String :=
   let cs := if right then (cs.reverse.dropWhile ws).reverse else cs
   String.mk cs
 
-partial def strMap (local_ : Bool) (t : Traverser) (f : Value → M Value) : M Value := do
+partial def strMap (local_ : Bool) (t : Traverser) (f : Value → M Value) (name : String := "") : M Value := do
+  let checked (v : Value) : M Value := do
+    match v with
+    | .str _ | .null => f v
+    | _ => if name.isEmpty then f v
+           else throw s!"The {name}(local) step can only take string or list of strings, encountered {← toStr v}"
   if local_ then
     match t.obj with
-    | .list xs | .set xs => return .list (← xs.mapM f)
-    | v => f v
+    | .list xs | .set xs => return .list (← xs.mapM checked)
+    | v => checked v
   else f t.obj
 
 partial def stringStep (name : String) (args : Array Arg) (v : Value) : M Value := do
@@ -1496,7 +1505,7 @@ partial def stringStep (name : String) (args : Array Arg) (v : Value) : M Value 
       if en ≤ st then return .str ""
       return .str (String.mk ((s.toList.drop st.toNat).take (en - st).toNat))
     | _ => throw s!"unknown string step {name}"
-  | v => throw s!"The {name}() step can only take string as argument, encountered {v.javaString}"
+  | v => throw s!"The {name}() step can only take string as argument, encountered {← toStr v}"
 
 partial def formatStep (fmt : String) (c : CStep) (t : Traverser) : M (Option Value) := do
   let cs := fmt.toList.toArray
@@ -2273,7 +2282,7 @@ partial def applyStep (c : CStep) (ts : Array Traverser) (start : Bool) : M (Arr
   | "match" => perT (matchStep c)
   -- strings
   | "toUpper" | "toLower" | "length" | "trim" | "lTrim" | "rTrim" | "replace" | "split" | "substring" =>
-    mapT fun t => strMap isLocal t (stringStep c.name sargs)
+    mapT fun t => strMap isLocal t (stringStep c.name sargs) c.name
   | "reverse" => mapT fun t => do
       match t.obj with
       | .list xs => return .list xs.reverse
@@ -2290,7 +2299,7 @@ partial def applyStep (c : CStep) (ts : Array Traverser) (start : Bool) : M (Arr
       let base ← match t.obj with
         | .str s => pure s
         | .null => pure ""
-        | v => throw s!"The concat() step can only take string as argument, encountered {v.javaString}"
+        | v => throw s!"String concat() can only take string as argument, encountered {← toStr v}"
       let mut out := base
       for a in c.args do
         match a with
@@ -2315,11 +2324,15 @@ partial def applyStep (c : CStep) (ts : Array Traverser) (start : Bool) : M (Arr
   -- list functions
   | "combine" | "difference" | "disjunct" | "intersect" | "merge" | "product" =>
     perT fun t => do
-      let arg ← collArg c.args[0]! t c.name
+      if t.obj matches .null then throw s!"Incoming traverser for {c.name} step can't be null"
+      let isMapIn := t.obj matches .map _
+      if !isMapIn || c.name != "merge" then discard <| collOf t.obj c.name
+      let arg ← collArg c.args[0]! t c.name (c.name == "merge" && isMapIn)
       match t.obj, arg with
       | .map a, .map b =>
-        if c.name != "merge" then throw s!"{c.name} step can only take an array or an Iterable type"
         return #[t.ext (.map (b.foldl (fun m (k, v) => Value.mapPut m k v) a))]
+      | .map _, v => throw s!"merge step expected provided argument to evaluate to a Map, encountered {← toStr v}"
+      | _, .map _ => throw "step type mismatch: expected argument to be Iterable but got Map"
       | _, _ =>
         let xs ← collOf t.obj c.name
         let ys ← collOf arg c.name

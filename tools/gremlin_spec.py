@@ -12,7 +12,7 @@ Skipped scenarios: traversals that mutate the graph (`writes`), Groovy closures
 (`lambda`), and `an unsupported test`. `the graph initializer of` runs the fixture
 traversal in the server's setup mode (the only place writes are accepted).
 
-usage: gremlin_spec.py [--filter TEXT] [--limit N] [--show-failures N] [--out FILE] [--timeout SECONDS]
+usage: gremlin_spec.py [--parse-check] [--filter TEXT] [--limit N] [--show-failures N] [--out FILE] [--timeout SECONDS]
 Standard library only.
 """
 import argparse, json, math, re, struct, subprocess, sys, threading, queue, time
@@ -576,6 +576,8 @@ def main():
     ap.add_argument('--out')
     ap.add_argument('--timeout', type=float, default=20.0)
     ap.add_argument('--binary', default=str(BINARY))
+    ap.add_argument('--parse-check', action='store_true',
+                    help='only check that every traversal text in the suite parses (writes included)')
     args = ap.parse_args()
 
     upstream = fetch_conformance.path('tinkerpop')
@@ -587,6 +589,19 @@ def main():
         scenarios = scenarios[:args.limit]
 
     server = Server(args.binary)
+    if args.parse_check:
+        texts = [st.doc for sc in scenarios for st in sc.steps
+                 if st.doc and st.text in ('the traversal of', 'the graph initializer of')]
+        bad = []
+        for text in texts:
+            reply = server.request({'op': 'parse', 'traversal': text}, args.timeout)
+            if 'ok' not in reply:
+                bad.append((text, reply))
+        server.kill()
+        print(f'{len(texts)} traversals parsed, {len(bad)} failed')
+        for text, reply in bad[:args.show_failures]:
+            print('PARSE', reply, text.strip()[:200])
+        return 1 if bad else 0
     runner = Runner(server, upstream / 'data', args.timeout)
     status, by_dir, reasons, records = Counter(), defaultdict(Counter), Counter(), []
     base = upstream / FEATURES
