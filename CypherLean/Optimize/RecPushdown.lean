@@ -943,76 +943,58 @@ private theorem itemListRecPushdown_map_nullRow (lvl : Nat) :
   | [] => rfl
   | _ :: rest => by simp [itemListRecPushdown, itemListRecPushdown_map_nullRow lvl rest]
 
-private theorem recPushdown_aux (db : Tables α) :
-    ∀ n,
-    (∀ q : Select, sizeOf q ≤ n → ∀ S : Stack α,
-      evalSelect db S (q.recPushdown S.length) = evalSelect db S q) ∧
-    (∀ i : Item, sizeOf i ≤ n → ∀ (S : Stack α) (cur : Level α),
-      evalItem db S cur (i.recPushdown S.length) = evalItem db S cur i) ∧
-    (∀ is : List Item, sizeOf is ≤ n → ∀ (S : Stack α) (acc : List (Level α)),
-      crossItems db S (itemListRecPushdown S.length is) acc = crossItems db S is acc) ∧
-    (∀ fs : List From, sizeOf fs ≤ n → ∀ (S : Stack α) (acc : List (Level α)),
-      evalFroms db S (fromsRecPushdown S.length fs) acc = evalFroms db S fs acc)
-  | 0 => ⟨fun q h => by cases q <;> simp at h,
-          fun i h => by cases i <;> simp at h,
-          fun is h => by cases is <;> simp at h,
-          fun fs h => by cases fs <;> simp at h⟩
-  | n + 1 => by
-    obtain ⟨ihQ, ihI, ihIL, ihF⟩ := recPushdown_aux db n
-    refine ⟨?_, ?_, ?_, ?_⟩
-    · intro q hsz S
-      cases q with
-      | unionAll names a b =>
-        simp only [Select.recPushdown, evalSelect]
-        rw [ihQ a (by simp at hsz; omega) S, ihQ b (by simp at hsz; omega) S]
-      | mk d items froms filter grp ord off lim =>
-        simp only [Select.recPushdown]
-        have hpush := pushRecFroms_sound db S (fromsRecPushdown S.length froms) 0 [[]] filter
-          (fun lv hlv => by simp at hlv; subst hlv; rfl)
-        have hfroms := ihF froms (by simp at hsz; omega) S [[]]
-        exact evalSelect_mk_congr db S S d items items _ froms _ filter grp grp ord off lim
-          (by rw [← hpush, hfroms]) (fun _ => rfl) (fun _ => rfl)
-    · intro i hsz S cur
-      cases i with
-      | derived q =>
-        simp only [Item.recPushdown, evalItem, ihQ q (by simp at hsz; omega) S]
-      | lateral q =>
-        simp only [Item.recPushdown, evalItem]
-        have hlen : S.length + 1 = (S ++ [cur]).length := by simp
-        rw [hlen, ihQ q (by simp at hsz; omega) (S ++ [cur])]
-      | table _ | unnest _ | recTrail _ _ _ _ _ _ _ _ _ _ _ _ | magicRecTrail _ _ _ _ _ _ _ _ _ _ => rfl
-    · intro is hsz S acc
-      cases is with
-      | nil => rfl
-      | cons i rest =>
-        simp only [itemListRecPushdown, crossItems]
-        rw [ihIL rest (by simp at hsz; omega) S]
-        congr 1
-        apply flatMap_congr'; intro cur _
-        rw [ihI i (by simp at hsz; omega) S cur]
-    · intro fs hsz S acc
-      cases fs with
-      | nil => rfl
-      | cons f rest =>
-        cases f with
-        | item i =>
-          simp only [fromsRecPushdown, evalFroms]
-          rw [ihF rest (by simp at hsz; omega) S]
-          congr 1
-          apply flatMap_congr'; intro cur _
-          rw [ihI i (by simp at hsz; omega) S cur]
-        | leftJoin is on =>
-          simp only [fromsRecPushdown, evalFroms]
-          rw [ihF rest (by simp at hsz; omega) S]
-          congr 1
-          apply flatMap_congr'; intro cur _
-          rw [ihIL is (by simp at hsz; omega) S [cur], itemListRecPushdown_map_nullRow]
+mutual
+private theorem recPushdownSelect_sound (db : Tables α) :
+    ∀ (q : Select) (S : Stack α), evalSelect db S (q.recPushdown S.length) = evalSelect db S q
+  | .unionAll names a b, S => by
+    simp only [Select.recPushdown, evalSelect, recPushdownSelect_sound db a S, recPushdownSelect_sound db b S]
+  | .mk d items froms filter grp ord off lim, S => by
+    simp only [Select.recPushdown]
+    have hpush := pushRecFroms_sound db S (fromsRecPushdown S.length froms) 0 [[]] filter
+      (fun lv hlv => by simp at hlv; subst hlv; rfl)
+    exact evalSelect_mk_congr db S S d items items _ froms _ filter grp grp ord off lim
+      (by rw [← hpush, recPushdownFroms_sound db froms S [[]]]) (fun _ => rfl) (fun _ => rfl)
+
+private theorem recPushdownItem_sound (db : Tables α) :
+    ∀ (i : Item) (S : Stack α) (cur : Level α), evalItem db S cur (i.recPushdown S.length) = evalItem db S cur i
+  | .derived q, S, _ => by simp only [Item.recPushdown, evalItem, recPushdownSelect_sound db q S]
+  | .lateral q, S, cur => by
+    simp only [Item.recPushdown, evalItem]
+    have hlen : S.length + 1 = (S ++ [cur]).length := by simp
+    rw [hlen, recPushdownSelect_sound db q (S ++ [cur])]
+  | .table _, _, _ | .unnest _, _, _ | .recTrail .., _, _ | .magicRecTrail .., _, _ => rfl
+
+private theorem recPushdownItemList_sound (db : Tables α) :
+    ∀ (is : List Item) (S : Stack α) (acc : List (Level α)),
+      crossItems db S (itemListRecPushdown S.length is) acc = crossItems db S is acc
+  | [], _, _ => rfl
+  | i :: rest, S, acc => by
+    simp only [itemListRecPushdown, crossItems]
+    rw [recPushdownItemList_sound db rest S]
+    congr 1; apply flatMap_congr'; intro cur _
+    rw [recPushdownItem_sound db i S cur]
+
+private theorem recPushdownFroms_sound (db : Tables α) :
+    ∀ (fs : List From) (S : Stack α) (acc : List (Level α)),
+      evalFroms db S (fromsRecPushdown S.length fs) acc = evalFroms db S fs acc
+  | [], _, _ => rfl
+  | .item i :: rest, S, acc => by
+    simp only [fromsRecPushdown, evalFroms]
+    rw [recPushdownFroms_sound db rest S]
+    congr 1; apply flatMap_congr'; intro cur _
+    rw [recPushdownItem_sound db i S cur]
+  | .leftJoin is on :: rest, S, acc => by
+    simp only [fromsRecPushdown, evalFroms]
+    rw [recPushdownFroms_sound db rest S]
+    congr 1; apply flatMap_congr'; intro cur _
+    rw [recPushdownItemList_sound db is S [cur], itemListRecPushdown_map_nullRow]
+end
 
 /-- **`recPushdown_sound`**: recursive predicate pushdown across the `WITH RECURSIVE`
 boundary is exact (same rows, multiplicities, NULLs, and order on every database). -/
 theorem recPushdown_sound (db : Tables α) (q : Query) :
     evalQuery db (recPushdown q) = evalQuery db q :=
-  (recPushdown_aux db (sizeOf q)).1 q (Nat.le_refl _) []
+  recPushdownSelect_sound db q []
 
 theorem Select.recPushdown_outputNames (lvl : Nat) :
     ∀ q : Select, (q.recPushdown lvl).outputNames = q.outputNames
