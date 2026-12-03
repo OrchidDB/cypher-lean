@@ -1,5 +1,6 @@
 import CypherLean.Gremlin.Syntax
 import CypherLean.Gremlin.Graph
+import Std.Data.HashSet
 
 /-!
 # Evaluator state, predicates and element access
@@ -57,6 +58,14 @@ structure St where
   productiveBy : Bool := false
   seed : Option Nat := none
   fuel : Nat := 2000000
+  counter : Nat := 0
+  dedupSeen : Array (String × Std.HashSet String) := #[]
+  /-- nesting depth of child traversals (0 at the root) -/
+  depth : Nat := 0
+  /-- whether traversers must carry paths (otherwise equal traversers are bulked) -/
+  trackPaths : Bool := true
+  /-- inside `not()`: comparison errors propagate instead of filtering -/
+  negated : Nat := 0
   deriving Inhabited
 
 abbrev M := StateT St (Except String)
@@ -95,6 +104,10 @@ def mkToken (ty name : String) : Value :=
     | "Order", "decr" => "desc"
     | _, n => n
   .token ty name
+
+def Value.isDirection : Value → Bool
+  | .token "Direction" _ => true
+  | _ => false
 
 /-! ## Predicates -/
 

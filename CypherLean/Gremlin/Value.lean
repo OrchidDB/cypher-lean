@@ -285,6 +285,20 @@ def binop (forceFp : Bool) (a b : Num)
     | .int _ x, .int _ y => return ofInt bits (onInt x y)
     | _, _ => return ofInt bits (onInt a.toRat.1 b.toRat.1)
 
+/-- Convert to the class described by `(bits, floating)`. -/
+def castTo (bits : Nat) (fp : Bool) (n : Num) : Num :=
+  if fp then
+    if bits ≤ 32 then .float (f32 n.toFloat)
+    else if bits ≤ 64 then .double n.toFloat
+    else let (u, s) := n.toDec; .dec u s
+  else ofInt bits n.toRat.1
+
+/-- `NumberHelper`'s common class of two numbers. -/
+def commonClass (a b : Num) : Nat × Bool :=
+  let (ba, fa) := a.classOf
+  let (bb, fb) := b.classOf
+  (max (max ba bb) 8, fa || fb)
+
 def decAlign (a b : Int × Int) : Int × Int × Int :=
   let s := max a.2 b.2
   (a.1 * 10 ^ (s - a.2).toNat, b.1 * 10 ^ (s - b.2).toNat, s)
@@ -344,7 +358,7 @@ def double (v : Float) : Value := .num (.double v)
 def typeRank : Value → Nat
   | .null => 0 | .bool _ => 1 | .num _ => 2 | .date _ => 3 | .str _ => 4
   | .vertex _ => 6 | .edge _ => 7 | .vprop .. => 8 | .prop .. => 9 | .path _ => 10
-  | .set _ => 11 | .list _ => 12 | .map _ => 13 | .entry .. => 13 | .token .. => 14 | .pred _ => 15
+  | .set _ => 11 | .list _ => 12 | .map _ => 13 | .entry .. => 13 | .token .. => 4 | .pred _ => 15
 
 def isElement : Value → Bool
   | .vertex _ | .edge _ | .vprop .. => true
@@ -416,7 +430,7 @@ partial def orderCmp (a b : Value) : Ordering :=
   | .bool x, .bool y => compareOfLessAndEq (if x then 1 else 0 : Nat) (if y then 1 else 0)
   | .num x, .num y => x.totalCompare y
   | .date x, .date y => compareOfLessAndEq x y
-  | .str x, .str y => cmpStr x y
+  | .str x, .str y | .str x, .token _ y | .token _ x, .str y => cmpStr x y
   | .vertex x, .vertex y | .edge x, .edge y => orderCmp x y
   | .vprop x .., .vprop y .. => orderCmp x y
   | .prop k v _, .prop k' v' _ => match cmpStr k k' with
@@ -462,6 +476,28 @@ partial def javaString : Value → String
   | .token _ n => n
   | .date ms => toString ms
   | .pred _ => "P"
+
+/-- A string key that is equal exactly when values are Java-equal (for hashing). -/
+partial def hashKey : Value → String
+  | .null => "N"
+  | .bool b => s!"B{b}"
+  | .num (.int k v) => s!"I{k.tag}{v}"
+  | .num (.float v) => if FloatBits.isNaN v then "FNaN" else s!"F{v.toBits}"
+  | .num (.double v) => if FloatBits.isNaN v then "DNaN" else s!"D{v.toBits}"
+  | .num (.dec u s) => s!"M{u}e{s}"
+  | .str s => "S" ++ s
+  | .list xs => "L[" ++ ",".intercalate (xs.map hashKey).toList ++ "]"
+  | .set xs => "Z[" ++ ",".intercalate ((xs.map hashKey).qsort (· < ·)).toList ++ "]"
+  | .map kvs => "M{" ++ ",".intercalate ((kvs.map fun (k, v) => hashKey k ++ ":" ++ hashKey v).qsort (· < ·)).toList ++ "}"
+  | .entry k v => "E" ++ hashKey k ++ "=" ++ hashKey v
+  | .vertex i => "V" ++ hashKey i
+  | .edge i => "G" ++ hashKey i
+  | .vprop i .. => "Q" ++ hashKey i
+  | .prop k v _ => "P" ++ k ++ "=" ++ hashKey v
+  | .path os => "H[" ++ ",".intercalate (os.map (hashKey ·.1)).toList ++ "]"
+  | .token k n => "T" ++ k ++ "." ++ n
+  | .date ms => s!"A{ms}"
+  | .pred _ => "?"
 
 /-- Insertion into a list-backed set under Java equality. -/
 def setInsert (xs : Array Value) (x : Value) : Array Value :=

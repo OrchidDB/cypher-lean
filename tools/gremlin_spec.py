@@ -197,7 +197,7 @@ def hashable(w):
     if tag == 'e':
         return ('e', hashable(val))
     if tag == 'vp':
-        return ('vp', val[1], vp_text(val[2]))
+        return ('vp', hashable(val[0])) if val[0] is not None else ('vp?', val[1], hashable(val[2]))
     if tag == 'p':
         return ('p', val[0], hashable(val[1]))
     if tag == 'path':
@@ -234,7 +234,7 @@ class Graph:
             if isinstance(name, str):
                 self.v[name] = v['id']
             for p in v['props']:
-                self.vp[f"{p['key']}->{vp_text(p['value'])}"] = p
+                self.vp[(name, p['key'], hashable(p['value']))] = p
         for e in wire['edges']:
             o = names.get(json.dumps(e['out'], sort_keys=True))
             i = names.get(json.dumps(e['in'], sort_keys=True))
@@ -312,12 +312,12 @@ def convert(val, g):
         if not g or m[1] not in g.e:
             raise Unsupported(f'unknown edge {m[1]}')
         return {'e': g.e[m[1]]}
-    m = re.fullmatch(r'vp\[(.*)\]', s)
+    m = re.fullmatch(r'vp\[(.*?)-([^-]*)->(.*)\]', s)
     if m:
-        p = g.vp.get(m[1]) if g else None
+        value = convert(m[3], g)
+        p = g.vp.get((m[1], m[2], hashable(value))) if g else None
         if p is None:
-            key, _, value = m[1].partition('->')
-            return {'vp': [None, key, value]}
+            return {'vp': [None, m[2], value]}
         return {'vp': [p['id'], p['key'], p['value']]}
     m = re.fullmatch(r'm\[(.*)\]', s, re.S)
     if m:
