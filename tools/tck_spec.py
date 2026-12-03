@@ -249,7 +249,7 @@ def judge(reply, expect):
     return 'fail', {'expected': expect['rows'], 'actual': got}
 
 
-def judge_merge(reply, expect):
+def judge_strict(reply, expect):
     status, detail = judge(reply, expect)
     if status != 'pass':
         return status, detail
@@ -260,6 +260,12 @@ def judge_merge(reply, expect):
         code = reply.get('runtime_error_code', reply.get('parse_error_code', reply.get('compile_error')))
         if expect['detail'] not in ('*', code):
             return 'wrong-error', {'expected': expect['detail'], 'actual': code}
+    return status, detail
+
+
+def judge_merge(reply, expect):
+    status, detail = judge_strict(reply, expect)
+    if status != 'pass' or expect['kind'] == 'error':
         return status, detail
     if reply.get('effects') != expect['effects']:
         return 'side-effects', {'expected': expect['effects'], 'actual': reply.get('effects')}
@@ -281,20 +287,22 @@ def main():
     p.add_argument('--seed', type=int, default=0, help='Initial random seed for each scenario')
     p.add_argument('--out', type=Path)
     p.add_argument('--catalog', type=Path, default=CATALOG)
+    p.add_argument('--lean', type=Path, default=BINARY)
     scope = p.add_mutually_exclusive_group()
     scope.add_argument('--merge', action='store_true', help='Run all scenarios whose executed query contains MERGE')
     scope.add_argument('--writes', action='store_true', help='Run all updating scenarios')
-    p.add_argument('--postgres-graph-probe', type=Path,
-                   help='Run writes through the public OrchidDB PostgreSQL graph API')
-    p.add_argument('--postgres-mapped', action='store_true',
-                   help='Use application-owned PostgreSQL tables in the graph probe')
+    p.add_argument('--graph-probe', '--postgres-graph-probe', dest='graph_probe', type=Path,
+                   help='Run through the public OrchidDB SQL graph API')
+    p.add_argument('--database', choices=['postgres', 'sqlite', 'duckdb'], default='postgres')
+    p.add_argument('--mapped', '--postgres-mapped', dest='mapped', action='store_true',
+                   help='Use application-owned tables in the graph probe')
     a = p.parse_args()
     if a.seed < 0: p.error('--seed must be nonnegative')
     updating = a.merge or a.writes
-    if a.postgres_graph_probe and not updating:
-        p.error('--postgres-graph-probe requires --merge or --writes')
-    if a.postgres_mapped and not a.postgres_graph_probe:
-        p.error('--postgres-mapped requires --postgres-graph-probe')
+    if a.database != 'postgres' and not a.graph_probe:
+        p.error('--database requires --graph-probe')
+    if a.mapped and (not a.graph_probe or not updating):
+        p.error('--mapped requires the graph probe and --merge or --writes')
     cases = [c for c in json.loads(a.catalog.read_text())['cases'] if c['suite'] == 'opencypher' and a.filter in c['id']]
     if a.merge:
         cases = [c for c in cases if has_merge(c)]
@@ -303,11 +311,13 @@ def main():
         cases = [c for c in cases if scenario(c)[1] == 'updates']
         if not cases: p.error('no updating scenarios matched')
     if a.limit: cases = cases[:a.limit]
-    command = ([str(a.postgres_graph_probe.resolve()), str(BINARY)] if a.postgres_graph_probe
-               else [str(BINARY), '--spec-server'])
-    if a.postgres_mapped:
+    command = ([str(a.graph_probe.resolve()), str(a.lean.resolve())] if a.graph_probe
+               else [str(a.lean.resolve()), '--spec-server'])
+    if a.database != 'postgres':
+        command.append('--' + a.database)
+    if a.mapped:
         command.append('--mapped')
-    encode, decode = (json.dumps, json.loads) if a.postgres_graph_probe else (sexp.dumps, sexp.loads)
+    encode, decode = (json.dumps, json.loads) if a.graph_probe else (sexp.dumps, sexp.loads)
     start = lambda: subprocess.Popen(command, stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, text=True)
     server = start()
@@ -321,19 +331,21 @@ def main():
             continue
         msg, expect = built
         msg['seed'] = a.seed
-        if a.postgres_graph_probe:
+        if a.graph_probe:
             msg['params'] = from_wire(msg['params'])
+            msg['procedures'] = from_wire(msg['procedures'])
         try:
             server.stdin.write(encode(msg) + '\n'); server.stdin.flush()
             reply = decode(server.stdout.readline())
         except (BrokenPipeError, ValueError):
-            if a.postgres_graph_probe:
-                raise RuntimeError(f"PostgreSQL graph probe stopped during {c['id']}")
+            if a.graph_probe:
+                raise RuntimeError(f"{a.database} graph probe stopped during {c['id']}")
             server.kill()
             server.wait()
             server = start()
             reply = {'error': 'spec server crashed'}
-        status, detail = (judge_merge if updating else judge)(reply, expect)
+        check = judge_merge if updating else (judge_strict if a.graph_probe else judge)
+        status, detail = check(reply, expect)
         counts[status] += 1
         results.append({'id': c['id'], 'status': status, 'query': msg['query'], 'detail': detail})
     server.stdin.close()

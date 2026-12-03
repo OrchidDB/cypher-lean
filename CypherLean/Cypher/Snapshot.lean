@@ -58,7 +58,7 @@ private def encode (snapshot : Snapshot) : WireValue :=
 private def decode (wire : WireValue) : Except String Snapshot := do
   if wire == .null then return ⟨⟨[], [], []⟩, 1⟩
   let readNat (record : WireValue) (key : String) := field record key >>= WireValue.getNat?
-  unless (← readNat wire "format") == 1 do throw "unsupported PostgreSQL graph snapshot format"
+  unless (← readNat wire "format") == 1 do throw "unsupported graph snapshot format"
   let properties (record : WireValue) := (arr record "properties") >>= fun props =>
     props.toList.mapM fun entry => do
       let (key, value) ← pair entry
@@ -72,7 +72,7 @@ private def decode (wire : WireValue) : Except String Snapshot := do
   let ids := nodes.map (·.id) ++ rels.map (·.id)
   unless ids.length == (Std.HashSet.ofList ids).size && ids.all (· < nextId) &&
       rels.all (fun rel => nodeIds.contains rel.src && nodeIds.contains rel.dst) do
-    throw "invalid graph identities in PostgreSQL snapshot"
+    throw "invalid graph identities in stored snapshot"
   return ⟨⟨nodes, rels, []⟩, nextId⟩
 
 /-- Execute a query against a durable snapshot. Only successful changes produce a replacement. -/
@@ -86,12 +86,17 @@ def executeSnapshotRequest (request : WireValue) : Except String WireValue := do
     | .obj fields => fields.mapM fun (key, value) => do pure (key, ← restoreValue value)
     | .null => pure []
     | _ => throw "parameters must be an object"
-  let columns ← match checkWithParams (fun _ => none) (parameters.map (·.1)) query with
+  let procedures ← match opt request "procedures" with
+    | none => pure []
+    | some values => do (← values.getArr?).toList.mapM (tableProcWith restoreValue)
+  let signatures : ProcSigs := fun name =>
+    (procedures.find? (·.name.toLower == name)).map fun p => (p.inputs, p.inputTypes, p.outputs)
+  let columns ← match checkWithParams signatures (parameters.map (·.1)) query with
     | .error code => return WireValue.mkObj [("compile_error", toWire code)]
     | .ok columns => pure columns
   let state ← decode ((opt request "state").getD .null)
   let seed ← (field request "seed" >>= WireValue.getNat?)
-  match execSnapshot parameters state seed query with
+  match execSnapshot parameters (tableProcs parameters procedures) state seed query with
   | .error error =>
     pure (runtimeFailure error)
   | .ok (next, rows) =>

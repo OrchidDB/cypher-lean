@@ -237,9 +237,9 @@ def exec (params : List (String × Value)) (procs : Procs) (graph : Graph) (quer
   (execQuery (m := Result) ⟨graph, params, procs⟩ (Snapshot.start graph) query).map fun (state, rows) =>
     (state.graph, rows)
 
-def execSnapshot (params : List (String × Value)) (state : Snapshot) (seed : Nat) (query : Query) :
+def execSnapshot (params : List (String × Value)) (procs : Procs) (state : Snapshot) (seed : Nat) (query : Query) :
     Result (Snapshot × List Row) :=
-  (execQuery (m := RandomEval) ⟨state.graph, params, fun _ _ => none⟩ state query (mkStdGen seed)).map Prod.fst
+  (execQuery (m := RandomEval) ⟨state.graph, params, procs⟩ state query (mkStdGen seed)).map Prod.fst
 
 /-- A procedure given by a table, as the TCK declares them: rows whose input
 columns equal the arguments, projected to the output columns. -/
@@ -284,12 +284,14 @@ def params (j : WireValue) : Except String (List (String × Value)) :=
   | .null => pure []
   | _ => throw "parameters must be an object"
 
-def tableProc (j : WireValue) : Except String TableProc := do
+def tableProcWith (decode : WireValue → Except String Value) (j : WireValue) : Except String TableProc := do
   let inTypes ← match Wire.opt j "input_types" with
     | some a => (← a.getArr?).toList.mapM (·.getStr?)
     | none => pure []
   pure ⟨← str j "name", ← strs j "inputs", inTypes, ← strs j "outputs",
-    ← (← arr j "rows").toList.mapM fun r => do (← r.getArr?).toList.mapM value⟩
+    ← (← arr j "rows").toList.mapM fun r => do (← r.getArr?).toList.mapM decode⟩
+
+def tableProc (j : WireValue) : Except String TableProc := tableProcWith value j
 
 end Wire
 
@@ -319,8 +321,21 @@ def scenarioRows (graph : Graph) (cols : List String) (rows : List Row) :
 
 def runtimeFailure (msg : String) : WireValue :=
   let codes := ["MergeReadOwnWrites", "DeleteConnectedNode", "DeletedEntityAccess", "InvalidPropertyType"]
-  let code := if codes.contains msg then [("runtime_error_code", toWire msg)] else []
-  WireValue.mkObj (("runtime_error", toWire msg) :: code)
+  let code := if codes.contains msg then some msg
+    else if msg.startsWith "cannot index MAP by " then some "MapElementAccessByNonString"
+    else if msg.startsWith "cannot index " || msg.startsWith "unknown function range/" ||
+        msg.startsWith "LIMIT must be an integer" || msg.startsWith "SKIP must be an integer" then
+      some "InvalidArgumentType"
+    else if msg == "range: step must not be zero" || msg == "percentile must be in [0, 1]" then
+      some "NumberOutOfRange"
+    else if msg == "LIMIT must be non-negative" || msg == "SKIP must be non-negative" then
+      some "NegativeIntegerArgument"
+    else if ["toboolean", "tofloat", "tointeger", "tostring", "type", "labels"].any
+        (fun name => msg.startsWith ("unknown function " ++ name ++ "/")) then
+      some "InvalidArgumentValue"
+    else none
+  WireValue.mkObj (("runtime_error", toWire msg) ::
+    code.toList.map (fun code => ("runtime_error_code", toWire code)))
 
 /-- One TCK scenario: setup queries, then the query, all as AST JSON. -/
 def specRun (j : WireValue) : Except String WireValue := do

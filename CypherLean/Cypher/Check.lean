@@ -512,9 +512,9 @@ def checkWritePart (input sc : Scope) (merge : Bool) : PatternPart → CheckResu
       return out.add p .path
     pure out
 
-def checkCreateParts (input sc : Scope) : List PatternPart → CheckResult Scope
+def checkCreateParts (sc : Scope) : List PatternPart → CheckResult Scope
   | [] => pure sc
-  | part :: rest => do checkCreateParts input (← checkWritePart input sc false part) rest
+  | part :: rest => do checkCreateParts (← checkWritePart sc sc false part) rest
 
 def checkSetItems (sc : Scope) : List SetItem → CheckResult Unit
   | [] => pure ()
@@ -608,7 +608,7 @@ def checkClause (procs : ProcSigs) (paramNames : List String) (sc : Scope)
     checkRemoveItems sc items
     pure (if last then [] else sc)
   | .create parts => do
-    let out ← checkCreateParts sc sc parts
+    let out ← checkCreateParts sc parts
     pure (if last then [] else out)
   | .delete exprs _ => do
     checkDeleteTargets sc exprs

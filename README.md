@@ -433,6 +433,14 @@ python3 tools/tck_spec.py --writes --postgres-mapped \
   --out target/cypher-writes-postgres-mapped.json
 ```
 
+Build the graph probe with `--features sqlite,duckdb` and use `--database sqlite`
+or `--database duckdb` with `--graph-probe` for the embedded backends. Add
+`--writes --mapped` for the application-table mutation corpus.
+
+SQLite and DuckDB each pass the 3,579 read-only cases through the managed API
+and the 318 updating cases through both the managed and mapped APIs. PostgreSQL
+passes the same catalog through its mapped read and write paths.
+
 The mapped PostgreSQL compiler can traverse relationships across physical tables and return named paths, including zero-hop paths. PostgreSQL tracks visited relationship identities and preserves segment direction and order for `nodes(p)` and `relationships(p)`. Node, relationship, and path identities are carried through lists, aggregates, `DISTINCT`, and `UNION`, then removed from the returned JSONB. `ORDER BY` can use projected aggregates and, with an ungrouped projection, bindings from the input scope. The compiler theorem covers `compileOptimized`, and the PostgreSQL corpus exercises the additional mapped result path. [Mapped result compiler](CypherLean/MappedResults.lean)
 
 The probe requests exact temporal transport. Lean folds closed temporal expressions and carries their nanoseconds, offsets, and zone names into PostgreSQL. The probe uses the same JSONB representation for stored temporal properties. PostgreSQL compares and sorts exact instants and offsets, and evaluates duration arithmetic over the stored values. The result projection removes internal ordering keys. Clock calls stay in PostgreSQL. [Temporal result transport](CypherLean/TemporalResults.lean)
