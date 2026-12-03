@@ -32,6 +32,14 @@ def CStep.mod? (c : CStep) (n : String) : Option Step := c.mods.find? (·.name =
 private def labelArgs (args : Array Arg) : Array String :=
   args.filterMap fun | .lit (.str x) => some x | _ => none
 
+def Value.isPickNone : Value → Bool
+  | .token "Pick" "none" => true
+  | _ => false
+
+def isPickNone : Arg → Bool
+  | .enum ty n => (mkToken ty n).isPickNone
+  | _ => false
+
 def isDirArg : Arg → Bool
   | .enum ty n => (mkToken ty n).isDirection
   | _ => false
@@ -136,25 +144,27 @@ def bulkMerge (ts : Array Traverser) : Array Traverser := Id.run do
   let mut out : Array Traverser := #[]
   let mut idx : Std.HashMap String Nat := {}
   for t in ts do
-    let k := t.obj.hashKey ++ "|" ++ toString (t.loops.map (·.2)) ++ "|" ++ (t.sack.map Value.hashKey).getD ""
+    let pk := ",".intercalate (t.path.map fun (o, ls) => o.hashKey ++ toString ls).toList
+    let k := t.obj.hashKey ++ "|" ++ toString (t.loops.map (·.2)) ++ "|" ++ (t.sack.map Value.hashKey).getD "" ++ "|" ++ pk
     match idx.get? k with
     | some i => out := out.modify i fun u => { u with bulk := u.bulk + t.bulk }
     | none =>
       idx := idx.insert k out.size
-      out := out.push { t with path := #[] }
+      out := out.push t
   return out
 
-/-- Does a traversal (or any child) observe paths or step labels? -/
-partial def needsPaths (steps : Array Step) : Bool :=
-  steps.any fun s =>
-    ["path", "simplePath", "cyclicPath", "as", "otherV", "tree", "match", "select", "where", "dedup",
-     "format", "math", "shortestPath"].contains s.name ||
-    s.args.any fun a => match a with
-      | .trav inner => needsPaths inner
-      | .strategy _ cfg => cfg.any fun (_, x) => match x with
-        | .trav inner => needsPaths inner
-        | _ => false
-      | _ => false
+/-- How much of the path a traversal observes: 2 = whole paths, 1 = labelled entries only, 0 = none. -/
+partial def pathMode (steps : Array Step) : Nat :=
+  steps.foldl (fun m s =>
+    let own := if ["path", "simplePath", "cyclicPath", "otherV", "tree", "shortestPath"].contains s.name then 2
+      else if ["as", "match"].contains s.name then 1 else 0
+    let inner := s.args.foldl (fun m a => match a with
+      | .trav inner => max m (pathMode inner)
+      | .strategy _ cfg => cfg.foldl (fun m (_, x) => match x with
+        | .trav inner => max m (pathMode inner)
+        | _ => m) m
+      | _ => m) 0
+    max m (max own inner)) 0
 
 /-! ## Arguments -/
 
@@ -410,7 +420,11 @@ partial def runSteps (cs : Array CStep) (ts : Array Traverser) (start : Bool) : 
     ts ← applyStep c ts start
     start := false
     if !c.labels.isEmpty then ts := ts.map (·.addLabels c.labels)
-    if !(← get).trackPaths && ts.size > 1000 then ts := bulkMerge ts
+    let mode := (← get).pathMode
+    if mode < 2 then
+      -- only labelled path entries are observable
+      ts := ts.map fun t => { t with path := t.path.filter (!·.2.isEmpty) }
+      if ts.size > 1000 then ts := bulkMerge ts
     burn (ts.size + 1)
   return ts
 
@@ -447,6 +461,9 @@ partial def configure (c : CStep) : M Unit := do
       match ← argVal op with
       | .token _ o => modify fun s => { s with seOps := s.seOps.push (k, o) }
       | _ => pure ()
+  | "withBulk" =>
+    if let some a := c.args[0]? then
+      if let .bool b ← argVal a then modify fun s => { s with bulk := b }
   | "withSack" =>
     modify fun s => { s with sackInit := c.args[0]? }
     if let some op := c.args[1]? then
@@ -837,11 +854,14 @@ partial def valueMapStep (c : CStep) (kind : String) (t : Traverser) : M Value :
     else
       out := out.push (k, item)
   -- by() modulates the property values (lists for vertices)
-  if let some b := byMod then
+  if byMod.isSome then
     let mut out2 := #[]
+    let mut j := 0
     for (k, x) in out do
       if k matches .str _ then
-        match ← proj b.args (t.ext x) with
+        let b := byAt c j
+        j := j + 1
+        match ← byProj b (t.ext x) with
         | some y => out2 := out2.push (k, y)
         | none => pure ()
       else out2 := out2.push (k, x)
@@ -1287,24 +1307,53 @@ partial def optionKey (a : Arg) : M Value := do
   | some p => return .pred p
   | none => argVal a
 
-partial def branchOn (c : CStep) (t : Traverser) (keyOf : Traverser → M (Option Value)) (any : Bool) :
-    M (Array Traverser) := do
-  let opts ← c.mods.filter (·.name == "option") |>.mapM fun o => do
-    return (← optionKey o.args[0]!, o.args[1]?)
+/-- Does a branch traversal contain a global barrier (so all traversers must enter it together)? -/
+partial def isGlobalBranch (steps : Array Step) : Bool :=
+  (compile steps).any fun c =>
+    let (loc, _) := scopeArgs c.args
+    !loc && ["count", "sum", "min", "max", "mean", "fold", "order", "dedup", "group", "groupCount",
+             "aggregate", "barrier", "cap", "tail", "range", "limit", "skip", "sample"].contains c.name
+
+/-- Options of `choose`/`branch`: traversers are routed to matching options; options are
+global children, so an option with a barrier sees all of its traversers at once. -/
+partial def branchGlobal (opts : Array (Arg × Option Arg)) (ts : Array Traverser)
+    (matchesOpt : Arg → Traverser → M Bool) (any : Bool) : M (Array Traverser) := do
+  let runOne (b : Option Arg) (xs : Array Traverser) : M (Array Traverser) := do
+    match b with
+    | some (Arg.trav steps) => runMany steps xs
+    | some a => do let v ← argVal a; return xs.map (·.ext v)
+    | none => return xs
+  let isGlobal := opts.map fun (_, b) => match b with
+    | some (Arg.trav steps) => isGlobalBranch steps
+    | _ => false
+  let isNone (k : Arg) : Bool := isPickNone k
+  let mut buckets : Array (Array Traverser) := opts.map fun _ => #[]
+  let mut out := #[]
+  for t in ts do
+    let mut chosen := #[]
+    for (k, i) in (opts.map (·.1)).zipIdx do
+      if !isNone k && (← matchesOpt k t) then chosen := chosen.push i
+    if chosen.isEmpty then
+      chosen := (opts.map (·.1)).zipIdx.filterMap fun (k, i) => if isNone k then some i else none
+    if !any then chosen := chosen.extract 0 1
+    for i in chosen do
+      if isGlobal[i]! then buckets := buckets.modify i (·.push t)
+      else out := out ++ (← runOne (opts[i]!).2 #[t])
+  for (b, i) in buckets.zipIdx do
+    if !b.isEmpty then out := out ++ (← runOne (opts[i]!).2 b)
+  return out
+
+partial def optionMatcher (keyOf : Traverser → M (Option Value)) (k : Arg) (t : Traverser) : M Bool := do
+  if let .trav steps := k then
+    if (← argPred? k).isNone then return !(← run steps t).isEmpty
+  let kv ← optionKey k
   let key ← keyOf t
-  let matches_ := opts.filter fun (k, _) => match k, key with
-    | .token "Pick" "any", _ => true
-    | .token "Pick" "none", _ => false
-    | .pred p, some v => p.holds v
-    | k, some v => Value.eqC k v
-    | _, none => false
-  let chosen := if matches_.isEmpty then opts.filter fun (k, _) => k matches .token "Pick" "none" else matches_
-  let chosen := if any then chosen else chosen.extract 0 1
-  if chosen.isEmpty then return #[]
-  concatMapM chosen fun (_, b) => match b with
-    | some (Arg.trav steps) => run steps t
-    | some a => do return #[t.ext (← argVal a)]
-    | none => return #[t]
+  match kv, key with
+  | .token "Pick" "any", _ => return true
+  | .token "Pick" "none", _ => return false
+  | .pred p, some v => return p.holds v
+  | k, some v => return Value.eqC k v
+  | _, none => return false
 
 -- ### math
 
@@ -1506,7 +1555,18 @@ partial def applyStep (c : CStep) (ts : Array Traverser) (start : Bool) : M (Arr
   match c.name with
   | "identity" | "as" => return ts
   | "barrier" =>
+    let isNorm ← match c.args[0]? with
+      | some a => do pure ((← argVal a) matches .token _ "normSack")
+      | none => pure false
+    if isNorm then
+      let total := ts.foldl (fun acc t => match t.sack with
+        | some (.num n) => acc + n.toFloat * Float.ofNat t.bulk
+        | _ => acc) 0.0
+      return ts.map fun t => match t.sack with
+        | some (.num n) => { t with sack := some (.num (.double (n.toFloat / total))) }
+        | _ => t
     -- traversers merge at a barrier; with a sack operator their sacks are merged
+    let bulkOn := (← get).bulk
     match (← get).sackMerge with
     | none => return ts
     | some op =>
@@ -1520,7 +1580,7 @@ partial def applyStep (c : CStep) (ts : Array Traverser) (start : Bool) : M (Arr
           let merged ← match u.sack, t.sack with
             | some a, some b => do pure (some (← opApply op a b))
             | a, _ => pure a
-          out := out.set! i { u with sack := merged }
+          out := out.set! i { u with sack := merged, bulk := if bulkOn then u.bulk + t.bulk else 1 }
         | none =>
           idx := idx.insert k out.size
           out := out.push t
@@ -1540,9 +1600,16 @@ partial def applyStep (c : CStep) (ts : Array Traverser) (start : Bool) : M (Arr
       concatMapM c.args fun a => match a with
         | .trav steps => runSteps (compile steps) #[] true
         | _ => return #[]
-    else concatMapM c.args fun a => match a with
-      | .trav steps => runMany steps ts
-      | _ => return #[]
+    else
+      let branches := c.args.filterMap travOf?
+      -- per traverser (branch-major), except branches with barriers, which see all traversers
+      let mut out := #[]
+      for t in ts do
+        for b in branches do
+          if !isGlobalBranch b then out := out ++ (← run b t)
+      for b in branches do
+        if isGlobalBranch b then out := out ++ (← runMany b ts)
+      return out
   | "out" | "in" | "both" | "outE" | "inE" | "bothE" =>
     let labels ← edgeLabels c.args
     let dir := if c.name.startsWith "out" then "OUT" else if c.name.startsWith "in" then "IN" else "BOTH"
@@ -1655,11 +1722,16 @@ partial def applyStep (c : CStep) (ts : Array Traverser) (start : Bool) : M (Arr
       match mkToken ty n with
       | .token "Column" col => perT fun t => return ((columnOf col t.obj).map t.ext).toArray
       | _ => throw "unsupported select()"
-    | #[.trav steps] => perT fun t => do
+    | #[.trav steps] | #[.enum _ _, .trav steps] => perT fun t => do
+        let pop := match c.args[0]! with
+          | .enum ty n => match mkToken ty n with
+            | .token "Pop" p => p
+            | _ => "last"
+          | _ => "last"
         let some k ← firstOf steps t | return #[]
         let v ← match t.obj, k with
           | .map kvs, k => pure (Value.mapGet? kvs k)
-          | _, .str s => scopeValue "last" t s
+          | _, .str s => scopeValue pop t s
           | _, _ => pure none
         let some v := v | return #[]
         match ← byProj (byAt c 0) (t.ext v) with
@@ -1717,24 +1789,25 @@ partial def applyStep (c : CStep) (ts : Array Traverser) (start : Bool) : M (Arr
       let r ← run ((travOf? c.args[0]!).getD #[]) t
       return if r.isEmpty then #[t] else r
   | "choose" =>
-    perT fun t => do
-      if c.args.size ≥ 2 then
-        let cond ← testArg c.args[0]! t
-        let branch := if cond then c.args[1]? else c.args[2]?
-        match branch with
-        | some (Arg.trav steps) => run steps t
-        | some a => return #[t.ext (← argVal a)]
-        | none => return #[t]
-      else
-        let keyOf (t : Traverser) : M (Option Value) := match c.args[0]! with
-          | .trav steps => firstOf steps t
-          | a => proj #[a] t
-        branchOn c t keyOf false
-  | "branch" => perT fun t => do
+    if c.args.size ≥ 2 then
+      let opts : Array (Arg × Option Arg) := #[(.lit (.bool true), c.args[1]?),
+        (.enum "Pick" "none", match c.args[2]? with | some a => some a | none => some (.trav #[]))]
+      branchGlobal opts ts (fun k t => do
+        match k with
+        | .lit (.bool true) => testArg c.args[0]! t
+        | _ => return false) false
+    else
       let keyOf (t : Traverser) : M (Option Value) := match c.args[0]! with
         | .trav steps => firstOf steps t
         | a => proj #[a] t
-      branchOn c t keyOf true
+      let opts := c.mods.filter (·.name == "option") |>.map fun o => (o.args[0]!, o.args[1]?)
+      branchGlobal opts ts (optionMatcher keyOf) false
+  | "branch" =>
+    let keyOf (t : Traverser) : M (Option Value) := match c.args[0]! with
+      | .trav steps => firstOf steps t
+      | a => proj #[a] t
+    let opts := c.mods.filter (·.name == "option") |>.map fun o => (o.args[0]!, o.args[1]?)
+    branchGlobal opts ts (optionMatcher keyOf) true
   | "repeat" => repeatStep c ts
   | "dedup" =>
     if isLocal then
@@ -1855,6 +1928,13 @@ partial def applyStep (c : CStep) (ts : Array Traverser) (start : Bool) : M (Arr
   | "aggregate" | "store" =>
     let key ← argStr sargs[0]!
     let op := (← get).seOps.find? (·.1 == key) |>.map (·.2)
+    if op == some "assign" && !isLocal then
+      let mut vals := #[]
+      for t in ts do
+        if let some v ← byProj c.bys[0]? t then
+          for _ in [0:t.bulk] do vals := vals.push v
+      setSideEffect key (.list vals)
+      return ts
     for t in ts do
       let some v ← byProj c.bys[0]? t | continue
       for _ in [0:t.bulk] do
@@ -1909,12 +1989,16 @@ partial def applyStep (c : CStep) (ts : Array Traverser) (start : Bool) : M (Arr
     let pr := match p with | .num n => n.toFloat | _ => 0.0
     if pr ≥ 1.0 then return ts
     if pr ≤ 0.0 then return #[]
-    -- deterministic pseudo-random choice
+    -- java.util.Random seeded by SeedStrategy (CoinStep)
+    let mut rng := JavaRandom.init ((← get).seed.getD 0)
     let mut out := #[]
-    let mut s := (← get).seed.getD 42
     for t in ts do
-      s := (s * 1103515245 + 12345) % 2147483648
-      if (Float.ofNat s) / 2147483648.0 < pr then out := out.push t
+      let mut nb := 0
+      for _ in [0:t.bulk] do
+        let (d, r) := JavaRandom.nextDouble rng
+        rng := r
+        if pr ≥ d then nb := nb + 1
+      if nb > 0 then out := out.push { t with bulk := nb }
     return out
   | "sample" =>
     let n ← argNat sargs[0]!
@@ -2110,7 +2194,7 @@ def evalTraversal (t : Traversal) : M (Array Value) := do
     "withoutStrategies", "withBulk", "withPath", "with", "withComputer"].contains c.name
   for c in cfg do configure c
   declareSideEffects t.steps
-  modify fun st => { st with trackPaths := needsPaths t.steps }
+  modify fun st => { st with pathMode := pathMode t.steps }
   let ts ← runSteps rest #[] true
   return expand ts
 

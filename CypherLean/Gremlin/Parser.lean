@@ -35,7 +35,7 @@ partial def tokenize (s : String) : Except String (Array Tok) := do
   let mut out : Array Tok := #[]
   while i < cs.size do
     let c := cs[i]!
-    if c.isWhitespace then
+    if c.isWhitespace || c == ';' then
       i := i + 1
     else if c == '/' && cs[i+1]? == some '/' then
       while i < cs.size && cs[i]! != '\n' do i := i + 1

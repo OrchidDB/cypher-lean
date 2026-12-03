@@ -28,8 +28,12 @@ def ext (t : Traverser) (v : Value) : Traverser :=
 
 def addLabels (t : Traverser) (ls : Array String) : Traverser :=
   if ls.isEmpty then t
-  else if t.path.isEmpty then { t with path := #[(t.obj, ls)] }
-  else { t with path := t.path.modify (t.path.size - 1) (fun (o, l) => (o, l ++ ls)) }
+  else match t.path.back? with
+    | some (o, _) =>
+      if Value.javaEq o t.obj then
+        { t with path := t.path.modify (t.path.size - 1) (fun (o, l) => (o, l ++ ls)) }
+      else { t with path := t.path.push (t.obj, ls) }
+    | none => { t with path := #[(t.obj, ls)] }
 
 /-- A fresh traverser for a reducing step's result. -/
 def fresh (v : Value) : Traverser := { obj := v, path := #[(v, #[])] }
@@ -63,9 +67,10 @@ structure St where
   /-- nesting depth of child traversals (0 at the root) -/
   depth : Nat := 0
   /-- whether traversers must carry paths (otherwise equal traversers are bulked) -/
-  trackPaths : Bool := true
+  pathMode : Nat := 2
   /-- inside `not()`: comparison errors propagate instead of filtering -/
   negated : Nat := 0
+  bulk : Bool := true
   deriving Inhabited
 
 abbrev M := StateT St (Except String)
@@ -74,6 +79,21 @@ def burn (n : Nat := 1) : M Unit := do
   let s ← get
   if s.fuel < n then throw "evaluation limit exceeded"
   set { s with fuel := s.fuel - n }
+
+/-! ## java.util.Random (for `SeedStrategy`) -/
+
+def JavaRandom.mask : Nat := 2 ^ 48 - 1
+
+def JavaRandom.init (seed : Nat) : Nat := (seed ^^^ 0x5DEECE66D) &&& JavaRandom.mask
+
+def JavaRandom.next (s : Nat) (bits : Nat) : Nat × Nat :=
+  let s := (s * 0x5DEECE66D + 0xB) &&& JavaRandom.mask
+  (s >>> (48 - bits), s)
+
+def JavaRandom.nextDouble (s : Nat) : Float × Nat :=
+  let (a, s) := JavaRandom.next s 26
+  let (b, s) := JavaRandom.next s 27
+  (Float.ofNat ((a <<< 27) + b) / 9007199254740992.0, s)
 
 /-! ## Enums -/
 
