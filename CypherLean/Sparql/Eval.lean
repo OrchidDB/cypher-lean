@@ -476,9 +476,10 @@ partial def evalAgg (ctx : Ctx) (members : Array Sol) (agg : Expr) : EM (Option 
   | "GROUP_CONCAT" =>
     let mut parts : List String := []
     for v in vals do
-      let some t := v | return none
-      let some (s, _) := strArg t | return none
-      parts := parts ++ [s]
+      match v with
+      | some (.lit lex _ _) => parts := parts ++ [lex]
+      | some (.iri i) => parts := parts ++ [i]
+      | _ => return none
     return some (.str ((sep.getD " ").intercalate parts))
   | _ => return none
 

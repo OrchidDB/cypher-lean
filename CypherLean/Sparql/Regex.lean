@@ -371,6 +371,7 @@ def replace (text pattern repl flagsText : String) : Except String String := do
     match search r g flags input pos with
     | none => break
     | some (s, e, caps) =>
+      let caps := caps.set! 0 (some (s, e))
       out := out ++ String.mk (input.extract pos s).toList
       let mut j := 0
       while j < rs.size do
