@@ -52,11 +52,6 @@ theorem edge_id_unique {m : Mapping} {db : Tables α} (hv : ValidDb m db) {em : 
     {r s : Row α} (hr : r ∈ db em.table) (hs : s ∈ db em.table) (h : em.id.map r = em.id.map s) : r = s :=
   pairwise_unique (hv.2 em hem).2 hr hs (fun h' => h' h) (fun h' => h' h.symm)
 
-theorem evalKeys_map (db : Tables α) (T : Stack α) :
-    ∀ ks : List Sql.Expr, evalKeys db T ks = ks.map (evalExpr db T [])
-  | [] => rfl
-  | _ :: rest => by simp [evalKeys, evalKeys_map db T rest]
-
 theorem lookupCell_evalItems (db : Tables α) (T : Stack α) (grp : List (Level α)) :
     ∀ (items : List (Sql.Expr × String)), (items.map (·.2)).Nodup → ∀ q ∈ items,
       lookupCell (evalItems db T grp items) q.2 = evalExpr db T grp q.1

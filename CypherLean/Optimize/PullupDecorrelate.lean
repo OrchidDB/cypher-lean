@@ -218,22 +218,6 @@ private theorem StackAgree.append_right {lvl p : Nat} {forb : List String} {S1 S
   obtain ⟨pre, suf, a, b, hl, rfl, rfl, hab⟩ := h
   exact ⟨pre, suf ++ [lv], a, b, hl, by simp [List.append_assoc], by simp [List.append_assoc], hab⟩
 
-private theorem StackAgree.dropLast_append {lvl p : Nat} {forb : List String} {S1 S2 : Stack α}
-    (h : StackAgree lvl p forb S1 S2) (hlv : S1.length > lvl + 1) (lv : Level α) :
-    StackAgree lvl p forb (S1.dropLast ++ [lv]) (S2.dropLast ++ [lv]) := by
-  obtain ⟨pre, suf, a, b, hl, rfl, rfl, hab⟩ := h
-  cases suf with
-  | nil => simp [hl] at hlv
-  | cons s ss =>
-    have hd1 : (pre ++ [a] ++ (s :: ss)).dropLast = pre ++ [a] ++ (s :: ss).dropLast := by
-      rw [List.append_assoc, List.dropLast_append_of_ne_nil (by simp)]
-      simp [List.append_assoc]
-    have hd2 : (pre ++ [b] ++ (s :: ss)).dropLast = pre ++ [b] ++ (s :: ss).dropLast := by
-      rw [List.append_assoc, List.dropLast_append_of_ne_nil (by simp)]
-      simp [List.append_assoc]
-    rw [hd1, hd2]
-    exact ⟨pre, (s :: ss).dropLast ++ [lv], a, b, hl, by simp [List.append_assoc], by simp [List.append_assoc], hab⟩
-
 private theorem lookupCol_stackAgree {lvl p : Nat} {forb : List String} {S1 S2 : Stack α}
     (h : StackAgree lvl p forb S1 S2) (l q : Nat) (c : String)
     (hok : (!(l == lvl && q == p && forb.contains c)) = true) :
@@ -255,17 +239,6 @@ private theorem lookupCol_stackAgree {lvl p : Nat} {forb : List String} {S1 S2 :
       exact (hrow c hok).symm
     · rw [getElem?_mid_ne preL sufL rn ro q (by omega)]
   · rw [getElem?_mid_ne preS sufS b a l (by omega)]
-
-private theorem StackAgree.dropLast_eq {lvl p : Nat} {forb : List String} {S1 S2 : Stack α}
-    (h : StackAgree lvl p forb S1 S2) (hlv : S1.length = lvl + 1) :
-    S1.dropLast = S2.dropLast ∧ ∃ pre, pre.length = lvl ∧ S1.dropLast = pre := by
-  obtain ⟨pre, suf, a, b, hl, rfl, rfl, _⟩ := h
-  cases suf with
-  | nil =>
-    simp only [List.append_nil]
-    exact ⟨by simp [List.dropLast_concat], pre, hl, by simp [List.dropLast_concat]⟩
-  | cons _ _ =>
-    simp [hl] at hlv
 
 private def AgreeRel (lvl p : Nat) (forb : List String) : Nat → Stack α → Stack α → Prop :=
   fun _ S1 S2 => S1 = S2 ∨ StackAgree lvl p forb S1 S2

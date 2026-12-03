@@ -35,11 +35,6 @@ theorem window_zero (lim : Option Nat) (rows : List β) :
       | none => rows := by
   cases lim <;> rfl
 
-theorem evalItems_eq (db : Tables α) (T : Stack α) (grp : List (Level α)) :
-    ∀ items : List (Sql.Expr × String), evalItems db T grp items = items.map fun q => (q.2, evalExpr db T grp q.1)
-  | [] => rfl
-  | (e, n) :: rest => by simp [evalItems, evalItems_eq db T grp rest]
-
 theorem cmpKeys_nil (x y : List (Option α)) : cmpKeys [] x y = .eq := by cases x <;> cases y <;> rfl
 
 /-- The ORDER BY cells of a ranked relationship's subquery are its ranking keys. -/

@@ -67,21 +67,11 @@ theorem holdsAll_notLoop (db : Tables α) (S : Stack α) (em : EdgeMapping) (er 
   have hk : isTrue (evalExpr db (S ++ [[er]]) []
       (conjE (eqExprs (cols S.length 0 "" em.sourceKey) (cols S.length 0 "" em.targetKey)))) =
       keyEq (em.sourceKey.map er) (em.targetKey.map er) := by
-    have holdsAll_eq_all (es : List Sql.Expr) :
-        holdsAll db (S ++ [[er]]) es = es.all (fun e => isTrue (evalExpr db (S ++ [[er]]) [] e)) := by
-      induction es with
-      | nil => rfl
-      | cons e es ih => simp [holdsAll, ih]
-    rw [isTrue_conjE, ← holdsAll_eq_all, holdsAll_eqExprs _ _ _ _ (by simp [cols, hl]), hcols, hcols]
+    rw [isTrue_conjE, ← holdsAll_all, holdsAll_eqExprs _ _ _ _ (by simp [cols, hl]), hcols, hcols]
   simp only [holdsAll, notLoop, evalExpr, evalArms, caseCell, Bool.and_true]
   cases hc : isTrue (evalExpr db (S ++ [[er]]) []
       (conjE (eqExprs (cols S.length 0 "" em.sourceKey) (cols S.length 0 "" em.targetKey)))) <;>
     rw [hc] at hk <;> simp [← hk, Scalar.ofLit_bool, isTrue_ofBool]
-
-theorem evalItems_snd (db : Tables α) (T : Stack α) (grp : List (Level α)) :
-    ∀ items : List (Sql.Expr × String), (evalItems db T grp items).map (·.2) = items.map fun it => evalExpr db T grp it.1
-  | [] => rfl
-  | _ :: rest => by simp [evalItems, evalItems_snd db T grp rest]
 
 theorem List.map_fst_zip' {xs : List β} {ys : List γ} {f : β → δ} (h : xs.length = ys.length) :
     (xs.zip ys).map (fun p => f p.1) = xs.map f := by
@@ -133,12 +123,6 @@ theorem evalItem_bothEdges (db : Tables α) (S : Stack α) (lv : Level α) (em :
 
 /-! ## Graph side -/
 
-theorem flatMap_filter_ite (p : β → Bool) (f : β → List γ) :
-    ∀ l : List β, (l.filter p).flatMap f = l.flatMap fun x => if p x then f x else []
-  | [] => rfl
-  | x :: xs => by
-    by_cases hx : p x <;> simp [List.filter_cons, hx, flatMap_filter_ite p f xs]
-
 theorem expandBoth_node {G : PGraph α} {s : ExpandSpec} {g : BRow α} {n : GNode α} (h : g s.source = .node n) :
     expandBoth G s g = G.edges.flatMap (hopStep G { s with dir := .out } g n) ++
       (G.edges.filter fun e => !(e.srcLabel == e.dstLabel && keyEq e.src e.dst)).flatMap
@@ -159,7 +143,7 @@ theorem hop_reduce_filter {m : Mapping} {db : Tables α} {s : ExpandSpec} {g : B
     (p : GEdge α → Bool) :
     ((graphOf m db).edges.filter p).flatMap (hopStep (graphOf m db) s g n) =
       ((relEdges m db r).filter p).flatMap (hopStep (graphOf m db) s g n) := by
-  rw [flatMap_filter_ite, flatMap_filter_ite, graphOf_edges, List.flatMap_assoc,
+  rw [flatMap_filter', flatMap_filter', graphOf_edges, List.flatMap_assoc,
     flatMap_filter_nil (p := okRel m s n.label), hu]
   · simp
   · intro r' _ hok
@@ -756,8 +740,8 @@ theorem both_walk_step (huOut : (relList m).filter (okRel m { s with dir := .out
               fun w => (edgeOf em er :: w.1, w.2)
         else [] := by
     simp only [dropLoops]
-    rw [flatMap_filter_ite, walk_edges hT (fun e he => by by_cases hp : !(e.srcLabel == e.dstLabel && keyEq e.src e.dst) <;> simp [hp, he]),
-      ← flatMap_filter_ite]
+    rw [flatMap_filter', walk_edges hT (fun e he => by by_cases hp : !(e.srcLabel == e.dstLabel && keyEq e.src e.dst) <;> simp [hp, he]),
+      ← flatMap_filter']
     have hfilt' : (db em.table).filter (fun er => !((edgeOf em er).srcLabel == (edgeOf em er).dstLabel &&
         keyEq (edgeOf em er).src (edgeOf em er).dst)) =
         (db em.table).filter fun er => !keyEq (em.sourceKey.map er) (em.targetKey.map er) := by

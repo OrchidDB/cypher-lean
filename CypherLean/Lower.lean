@@ -55,7 +55,7 @@ structure Frag where
   conds : List Sql.Expr
   ctx : Ctx
 
-def width (fs : List Sql.From) : Nat := (fs.map Sql.From.width).sum
+export Sql (width width_append)
 
 def Slot.scoped (k w : Nat) : Slot → Bool
   | .node l p _ _ => l != k || p < w

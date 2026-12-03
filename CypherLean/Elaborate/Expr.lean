@@ -355,6 +355,168 @@ inductive CoreExpr (G : PGraph CypherScalar) (E : Env) (r : Cypher.Row) (gr : BR
         ValRel G va ga → ValRel G vb gb → CmpCompatible G op va vb ga gb) →
       CoreExpr G E r gr (.cmp a [(op, b)])
 
+private theorem denoteAll_mem {xs : List GraphIR.Expr} {fs : List (BRow CypherScalar → GVal CypherScalar)}
+    (h : denoteAll (α := CypherScalar) xs = some fs) :
+    ∀ x ∈ xs, ∃ f, denote (α := CypherScalar) x = some f := by
+  induction xs generalizing fs with
+  | nil => intro x hx; cases hx
+  | cons y ys ih =>
+    simp only [denoteAll, Option.bind_eq_bind, Option.bind_eq_some, Option.pure_def, Option.some.injEq] at h
+    obtain ⟨fy, hfy, fys, hfys, rfl⟩ := h
+    intro x hx; rcases List.mem_cons.mp hx with rfl | hx
+    · exact ⟨fy, hfy⟩
+    · exact ih hfys x hx
+
+mutual
+theorem elabExpr_denote_isSome :
+    ∀ {e : Cypher.Expr} {ge : GraphIR.Expr}, elabExpr e = .ok ge → ∃ f, denote (α := CypherScalar) ge = some f
+  | .lit _, _, h | .var _, _, h => by
+    simp only [elabExpr, Except.ok.injEq] at h; subst h; exact ⟨_, rfl⟩
+  | .prop t _, _, h => by
+    cases t with
+    | var _ => simp only [elabExpr, Except.ok.injEq] at h; subst h; exact ⟨_, rfl⟩
+    | _ => simp [elabExpr] at h
+  | .pos _, _, h => by simp only [elabExpr] at h; exact elabExpr_denote_isSome h
+  | .not _, _, h | .isNull _, _, h | .isNotNull _, _, h => by
+    simp only [elabExpr, bind_ok, Except.ok.injEq] at h
+    obtain ⟨ga, hga, rfl⟩ := h
+    obtain ⟨fa, hfa⟩ := elabExpr_denote_isSome hga
+    simp [denote, hfa]
+  | .neg a, ge, h => by
+    have hneg : ∀ (a : Cypher.Expr), (elabExpr a >>= fun ga => .ok (.binary .sub (.lit (.int 0)) ga)) = .ok ge →
+        (∀ {ga}, elabExpr a = .ok ga → ∃ f, denote (α := CypherScalar) ga = some f) →
+        ∃ f, denote (α := CypherScalar) ge = some f := by
+      intro _ h' ih
+      simp only [bind_ok, Except.ok.injEq] at h'
+      obtain ⟨ga, hga, rfl⟩ := h'
+      obtain ⟨fa, hfa⟩ := ih hga
+      simp [denote, hfa, cmpOfBinary, arithOfBinary]
+    cases a with
+    | lit l => cases l with
+      | int _ => simp only [elabExpr, Except.ok.injEq] at h; subst h; exact ⟨_, rfl⟩
+      | null | bool _ | float _ | string _ => exact hneg _ h (fun hga => elabExpr_denote_isSome hga)
+    | _ => exact hneg _ h (fun hga => elabExpr_denote_isSome hga)
+  | .and _ _, _, h | .or _ _, _, h | .xor _ _, _, h => by
+    simp only [elabExpr, bind_ok, Except.ok.injEq] at h
+    obtain ⟨ga, hga, gb, hgb, rfl⟩ := h
+    obtain ⟨fa, hfa⟩ := elabExpr_denote_isSome hga
+    obtain ⟨fb, hfb⟩ := elabExpr_denote_isSome hgb
+    simp [denote, hfa, hfb, cmpOfBinary, arithOfBinary]
+  | .cmp _ _, _, h => by
+    simp only [elabExpr, bind_ok, Except.ok.injEq] at h
+    obtain ⟨e0, he0, er, her, rfl⟩ := h
+    obtain ⟨f0, hf0⟩ := elabExpr_denote_isSome he0
+    exact denote_elabCmpChain e0 f0 er hf0 (elabCmpRest_denote_isSome her)
+  | .arith op _ _, _, h => by
+    simp only [elabExpr, bind_ok, Except.ok.injEq] at h
+    obtain ⟨bop, hbop, ga, hga, gb, hgb, rfl⟩ := h
+    obtain ⟨fa, hfa⟩ := elabExpr_denote_isSome hga
+    obtain ⟨fb, hfb⟩ := elabExpr_denote_isSome hgb
+    cases op <;> simp [elabArithOp] at hbop <;> subst hbop <;>
+      simp [denote, hfa, hfb, cmpOfBinary, arithOfBinary]
+  | .inList _ b, _, h => by
+    cases b with
+    | list _ =>
+      simp only [elabExpr, bind_ok, Except.ok.injEq] at h
+      obtain ⟨ea, hea, exs, hexs, rfl⟩ := h
+      obtain ⟨fa, hfa⟩ := elabExpr_denote_isSome hea
+      obtain ⟨_, hfs⟩ := elabExprList_denote_isSome hexs
+      exact denote_elabInList ea fa hfa exs (denoteAll_mem hfs)
+    | _ => simp [elabExpr] at h
+  | .caseGeneric _ _, _, h => by
+    simp only [elabExpr, bind_ok, Except.ok.injEq] at h
+    obtain ⟨ga, hga, go, hgo, rfl⟩ := h
+    obtain ⟨fa, hfa⟩ := elabArms_denote_isSome hga
+    obtain ⟨fo, hfo⟩ := elabExprOpt_denote_isSome hgo
+    simp [denote, hfa, hfo]
+  | .caseSimple _ _ _, _, h => by
+    simp only [elabExpr, bind_ok, Except.ok.injEq] at h
+    obtain ⟨gs, hgs, ga, hga, go, hgo, rfl⟩ := h
+    obtain ⟨fs, hfs⟩ := elabExpr_denote_isSome hgs
+    obtain ⟨fa, hfa⟩ := elabSimpleArms_denote_isSome gs hfs hga
+    obtain ⟨fo, hfo⟩ := elabExprOpt_denote_isSome hgo
+    simp [denote, hfa, hfo]
+  | .list _, _, h => by
+    simp only [elabExpr, bind_ok, Except.ok.injEq] at h
+    obtain ⟨gxs, hgxs, rfl⟩ := h
+    obtain ⟨fs, hfs⟩ := elabExprList_denote_isSome hgxs
+    simp [denote, hfs]
+  | .fn _ dist args, _, h => by
+    unfold elabExpr at h
+    cases dist with
+    | true => simp at h
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte] at h
+      split at h
+      · cases args with
+        | cons a rest =>
+          cases rest with
+          | nil =>
+            simp only [bind_ok, Except.ok.injEq] at h
+            obtain ⟨ga, hga, rfl⟩ := h
+            obtain ⟨fa, hfa⟩ := elabExpr_denote_isSome hga
+            have hck : callKind "size" 1 = some .size := rfl
+            simp [denote, denoteAll, hfa, hck]
+          | cons _ _ => cases h
+        | nil => cases h
+      · cases h
+  | .param _, _, h | .map _, _, h | .hasLabels _ _, _, h | .index _ _, _, h | .slice _ _ _, _, h
+  | .strPred _ _ _, _, h | .countStar, _, h | .listComp .., _, h | .quant .., _, h
+  | .patternComp .., _, h | .patternPred _, _, h | .«exists» _, _, h | .reduce .., _, h => by
+    simp [elabExpr] at h
+
+private theorem elabExprList_denote_isSome :
+    ∀ {es ges}, elabExprList es = .ok ges → ∃ fs, denoteAll (α := CypherScalar) ges = some fs
+  | [], _, h => by simp only [elabExprList, Except.ok.injEq] at h; subst h; exact ⟨[], rfl⟩
+  | _ :: _, _, h => by
+    simp only [elabExprList, bind_ok, Except.ok.injEq] at h
+    obtain ⟨ge, hge, gr, hgr, rfl⟩ := h
+    obtain ⟨fe, hfe⟩ := elabExpr_denote_isSome hge
+    obtain ⟨fr, hfr⟩ := elabExprList_denote_isSome hgr
+    exact ⟨fe :: fr, by simp [denoteAll, hfe, hfr]⟩
+
+private theorem elabExprOpt_denote_isSome :
+    ∀ {oe oge}, elabExprOpt oe = .ok oge → ∃ f, denoteOpt (α := CypherScalar) oge = some f
+  | none, _, h => by simp only [elabExprOpt, Except.ok.injEq] at h; subst h; exact ⟨_, rfl⟩
+  | some _, _, h => by
+    simp only [elabExprOpt, bind_ok, Except.ok.injEq] at h
+    obtain ⟨ge, hge, rfl⟩ := h
+    exact elabExpr_denote_isSome hge
+
+private theorem elabCmpRest_denote_isSome :
+    ∀ {rs grs}, elabCmpRest rs = .ok grs → ∀ p ∈ grs, ∃ f, denote (α := CypherScalar) p.2 = some f
+  | [], _, h => by simp only [elabCmpRest, Except.ok.injEq] at h; subst h; intro _ hp; cases hp
+  | (_, _) :: _, _, h => by
+    simp only [elabCmpRest, bind_ok, Except.ok.injEq] at h
+    obtain ⟨ge, hge, gr, hgr, rfl⟩ := h
+    intro p hp; rcases List.mem_cons.mp hp with rfl | hp
+    · exact elabExpr_denote_isSome hge
+    · exact elabCmpRest_denote_isSome hgr p hp
+
+private theorem elabArms_denote_isSome :
+    ∀ {arms garms}, elabArms arms = .ok garms → ∃ fs, denoteArms (α := CypherScalar) garms = some fs
+  | [], _, h => by simp only [elabArms, Except.ok.injEq] at h; subst h; exact ⟨[], rfl⟩
+  | (_, _) :: _, _, h => by
+    simp only [elabArms, bind_ok, Except.ok.injEq] at h
+    obtain ⟨gc, hgc, gv, hgv, gr, hgr, rfl⟩ := h
+    obtain ⟨fc, hfc⟩ := elabExpr_denote_isSome hgc
+    obtain ⟨fv, hfv⟩ := elabExpr_denote_isSome hgv
+    obtain ⟨fr, hfr⟩ := elabArms_denote_isSome hgr
+    exact ⟨(fc, fv) :: fr, by simp [denoteArms, hfc, hfv, hfr]⟩
+
+private theorem elabSimpleArms_denote_isSome (es : GraphIR.Expr) {fes} (hfes : denote (α := CypherScalar) es = some fes) :
+    ∀ {arms garms}, elabSimpleArms es arms = .ok garms → ∃ fs, denoteArms (α := CypherScalar) garms = some fs
+  | [], _, h => by simp only [elabSimpleArms, Except.ok.injEq] at h; subst h; exact ⟨[], rfl⟩
+  | (_, _) :: _, _, h => by
+    simp only [elabSimpleArms, bind_ok, Except.ok.injEq] at h
+    obtain ⟨gw, hgw, gv, hgv, gr, hgr, rfl⟩ := h
+    obtain ⟨fw, hfw⟩ := elabExpr_denote_isSome hgw
+    obtain ⟨fv, hfv⟩ := elabExpr_denote_isSome hgv
+    obtain ⟨fr, hfr⟩ := elabSimpleArms_denote_isSome es hfes hgr
+    exact ⟨(fun r => cmpG .eq (fes r) (fw r), fv) :: fr,
+      by simp [denoteArms, denote, denoteAll, hfes, hfw, callKind, cmpOfCall, hfv, hfr]⟩
+end
+
 theorem elabExpr_denote_isSome_aux :
     (∀ e ge, elabExpr e = .ok ge → ∃ f, denote (α := CypherScalar) ge = some f) ∧
     (∀ es ges, elabExprList es = .ok ges → ∃ fs, denoteAll (α := CypherScalar) ges = some fs) ∧
@@ -362,252 +524,10 @@ theorem elabExpr_denote_isSome_aux :
     (∀ rs grs, elabCmpRest rs = .ok grs → ∀ p ∈ grs, ∃ f, denote (α := CypherScalar) p.2 = some f) ∧
     (∀ arms garms, elabArms arms = .ok garms → ∃ fs, denoteArms (α := CypherScalar) garms = some fs) ∧
     (∀ es fes, denote (α := CypherScalar) es = some fes →
-      ∀ arms garms, elabSimpleArms es arms = .ok garms → ∃ fs, denoteArms (α := CypherScalar) garms = some fs) := by
-  -- Prove by well-founded / structural recursion using a helper lemma on Expr size
-  have hmain : ∀ (n : Nat),
-    (∀ e ge, sizeOf e ≤ n → elabExpr e = .ok ge → ∃ f, denote (α := CypherScalar) ge = some f) ∧
-    (∀ es ges, sizeOf es ≤ n → elabExprList es = .ok ges → ∃ fs, denoteAll (α := CypherScalar) ges = some fs) ∧
-    (∀ oe oge, sizeOf oe ≤ n → elabExprOpt oe = .ok oge → ∃ f, denoteOpt (α := CypherScalar) oge = some f) ∧
-    (∀ rs grs, sizeOf rs ≤ n → elabCmpRest rs = .ok grs → ∀ p ∈ grs, ∃ f, denote (α := CypherScalar) p.2 = some f) ∧
-    (∀ arms garms, sizeOf arms ≤ n → elabArms arms = .ok garms → ∃ fs, denoteArms (α := CypherScalar) garms = some fs) ∧
-    (∀ es fes, denote (α := CypherScalar) es = some fes →
-      ∀ arms garms, sizeOf arms ≤ n → elabSimpleArms es arms = .ok garms → ∃ fs, denoteArms (α := CypherScalar) garms = some fs) := by
-    intro n
-    induction n with
-    | zero =>
-      refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
-      · intro e _ h; cases e <;> simp at h
-      · intro es _ h; cases es <;> simp at h
-      · intro oe _ h; cases oe <;> simp at h
-      · intro rs _ h; cases rs <;> simp at h
-      · intro arms _ h; cases arms <;> simp at h
-      · intro _ _ _ arms _ h; cases arms <;> simp at h
-    | succ k ih =>
-      obtain ⟨ihE, ihL, ihO, ihC, ihA, ihSA⟩ := ih
-      refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
-      · intro e ge hsz h
-        cases e with
-        | lit l =>
-          change Except.ok (.lit (elabLit l)) = .ok ge at h; cases h
-          exact ⟨_, rfl⟩
-        | var x =>
-          change Except.ok (.binding x) = .ok ge at h; cases h
-          exact ⟨_, rfl⟩
-        | prop t key =>
-          cases t with
-          | var x =>
-            change Except.ok (.property x key .nullOnMissing) = .ok ge at h; cases h
-            exact ⟨_, rfl⟩
-          | _ => change Except.error _ = .ok ge at h; cases h
-        | not a =>
-          change (elabExpr a >>= fun ga => .ok (.not ga)) = .ok ge at h
-          simp only [bind_ok, Except.ok.injEq] at h
-          obtain ⟨ga, hga, rfl⟩ := h
-          obtain ⟨fa, hfa⟩ := ihE a ga (by simp at hsz; omega) hga
-          simp [denote, hfa]
-        | pos a =>
-          change elabExpr a = .ok ge at h
-          exact ihE a ge (by simp at hsz; omega) h
-        | neg a =>
-          have hszA : sizeOf a ≤ k := by simp at hsz; omega
-          cases a with
-          | lit l =>
-            cases l with
-            | int i =>
-              change Except.ok (.lit (.int (-i))) = .ok ge at h; cases h
-              exact ⟨_, rfl⟩
-            | null | bool _ | float _ | string _ =>
-              change (elabExpr _ >>= fun ga => .ok (.binary .sub (.lit (.int 0)) ga)) = .ok ge at h
-              simp only [bind_ok, Except.ok.injEq] at h
-              obtain ⟨ga, hga, rfl⟩ := h
-              obtain ⟨fa, hfa⟩ := ihE _ ga hszA hga
-              simp [denote, hfa, cmpOfBinary, arithOfBinary]
-          | _ =>
-            change (elabExpr _ >>= fun ga => .ok (.binary .sub (.lit (.int 0)) ga)) = .ok ge at h
-            simp only [bind_ok, Except.ok.injEq] at h
-            obtain ⟨ga, hga, rfl⟩ := h
-            obtain ⟨fa, hfa⟩ := ihE _ ga hszA hga
-            simp [denote, hfa, cmpOfBinary, arithOfBinary]
-        | and a b =>
-          change (elabExpr a >>= fun ga => elabExpr b >>= fun gb => .ok (.binary .and ga gb)) = .ok ge at h
-          simp only [bind_ok, Except.ok.injEq] at h
-          obtain ⟨ga, hga, gb, hgb, rfl⟩ := h
-          obtain ⟨fa, hfa⟩ := ihE a ga (by simp at hsz; omega) hga
-          obtain ⟨fb, hfb⟩ := ihE b gb (by simp at hsz; omega) hgb
-          simp [denote, hfa, hfb, cmpOfBinary, arithOfBinary]
-        | or a b =>
-          change (elabExpr a >>= fun ga => elabExpr b >>= fun gb => .ok (.binary .or ga gb)) = .ok ge at h
-          simp only [bind_ok, Except.ok.injEq] at h
-          obtain ⟨ga, hga, gb, hgb, rfl⟩ := h
-          obtain ⟨fa, hfa⟩ := ihE a ga (by simp at hsz; omega) hga
-          obtain ⟨fb, hfb⟩ := ihE b gb (by simp at hsz; omega) hgb
-          simp [denote, hfa, hfb, cmpOfBinary, arithOfBinary]
-        | xor a b =>
-          change (elabExpr a >>= fun ga => elabExpr b >>= fun gb =>
-            .ok (.binary .or (.binary .and ga (.not gb)) (.binary .and (.not ga) gb))) = .ok ge at h
-          simp only [bind_ok, Except.ok.injEq] at h
-          obtain ⟨ga, hga, gb, hgb, rfl⟩ := h
-          obtain ⟨fa, hfa⟩ := ihE a ga (by simp at hsz; omega) hga
-          obtain ⟨fb, hfb⟩ := ihE b gb (by simp at hsz; omega) hgb
-          simp [denote, hfa, hfb, cmpOfBinary, arithOfBinary]
-        | cmp first rest =>
-          change (elabExpr first >>= fun e0 => elabCmpRest rest >>= fun er => .ok (elabCmpChain e0 er)) = .ok ge at h
-          simp only [bind_ok, Except.ok.injEq] at h
-          obtain ⟨e0, he0, er, her, rfl⟩ := h
-          obtain ⟨f0, hf0⟩ := ihE first e0 (by simp at hsz; omega) he0
-          have hr := ihC rest er (by simp at hsz; omega) her
-          exact denote_elabCmpChain e0 f0 er hf0 hr
-        | arith op a b =>
-          change (elabArithOp op >>= fun bop => elabExpr a >>= fun ga => elabExpr b >>= fun gb => .ok (.binary bop ga gb)) = .ok ge at h
-          simp only [bind_ok, Except.ok.injEq] at h
-          obtain ⟨bop, hbop, ga, hga, gb, hgb, rfl⟩ := h
-          obtain ⟨fa, hfa⟩ := ihE a ga (by simp at hsz; omega) hga
-          obtain ⟨fb, hfb⟩ := ihE b gb (by simp at hsz; omega) hgb
-          cases op <;> simp [elabArithOp] at hbop <;> subst hbop <;>
-            simp [denote, hfa, hfb, cmpOfBinary, arithOfBinary]
-        | inList a b =>
-          cases b with
-          | list xs =>
-            change (elabExpr a >>= fun ea => elabExprList xs >>= fun exs => .ok (elabInList ea exs)) = .ok ge at h
-            simp only [bind_ok, Except.ok.injEq] at h
-            obtain ⟨ea, hea, exs, hexs, rfl⟩ := h
-            obtain ⟨fa, hfa⟩ := ihE a ea (by simp at hsz; omega) hea
-            obtain ⟨fs, hfs⟩ := ihL xs exs (by simp at hsz; omega) hexs
-            have hmem : ∀ x ∈ exs, ∃ f, denote (α := CypherScalar) x = some f := by
-              clear hfa hea hsz a hexs xs ea
-              induction exs generalizing fs with
-              | nil => intro x hx; cases hx
-              | cons y ys ihy =>
-                simp only [denoteAll, Option.bind_eq_bind, Option.bind_eq_some, Option.pure_def,
-                  Option.some.injEq] at hfs
-                obtain ⟨fy, hfy, fys, hfys, rfl⟩ := hfs
-                intro x hx; rcases List.mem_cons.mp hx with rfl | hx
-                · exact ⟨fy, hfy⟩
-                · exact ihy fys hfys x hx
-            exact denote_elabInList ea fa hfa exs hmem
-          | _ => change Except.error _ = .ok ge at h; cases h
-        | isNull a =>
-          change (elabExpr a >>= fun ga => .ok (.isNull ga)) = .ok ge at h
-          simp only [bind_ok, Except.ok.injEq] at h
-          obtain ⟨ga, hga, rfl⟩ := h
-          obtain ⟨fa, hfa⟩ := ihE a ga (by simp at hsz; omega) hga
-          simp [denote, hfa]
-        | isNotNull a =>
-          change (elabExpr a >>= fun ga => .ok (.isNotNull ga)) = .ok ge at h
-          simp only [bind_ok, Except.ok.injEq] at h
-          obtain ⟨ga, hga, rfl⟩ := h
-          obtain ⟨fa, hfa⟩ := ihE a ga (by simp at hsz; omega) hga
-          simp [denote, hfa]
-        | caseGeneric arms oth =>
-          change (elabArms arms >>= fun ga => elabExprOpt oth >>= fun go => .ok (.caseWhen ga go)) = .ok ge at h
-          simp only [bind_ok, Except.ok.injEq] at h
-          obtain ⟨ga, hga, go, hgo, rfl⟩ := h
-          obtain ⟨fa, hfa⟩ := ihA arms ga (by simp at hsz; omega) hga
-          obtain ⟨fo, hfo⟩ := ihO oth go (by simp at hsz; omega) hgo
-          simp [denote, hfa, hfo]
-        | caseSimple s arms oth =>
-          change (elabExpr s >>= fun gs => elabSimpleArms gs arms >>= fun ga => elabExprOpt oth >>= fun go =>
-            .ok (.caseWhen ga go)) = .ok ge at h
-          simp only [bind_ok, Except.ok.injEq] at h
-          obtain ⟨gs, hgs, ga, hga, go, hgo, rfl⟩ := h
-          obtain ⟨fs, hfs⟩ := ihE s gs (by simp at hsz; omega) hgs
-          obtain ⟨fa, hfa⟩ := ihSA gs fs hfs arms ga (by simp at hsz; omega) hga
-          obtain ⟨fo, hfo⟩ := ihO oth go (by simp at hsz; omega) hgo
-          simp [denote, hfa, hfo]
-        | list xs =>
-          change (elabExprList xs >>= fun gxs => .ok (.list gxs)) = .ok ge at h
-          simp only [bind_ok, Except.ok.injEq] at h
-          obtain ⟨gxs, hgxs, rfl⟩ := h
-          obtain ⟨fs, hfs⟩ := ihL xs gxs (by simp at hsz; omega) hgxs
-          simp [denote, hfs]
-        | fn name dist args =>
-          unfold elabExpr at h
-          cases dist with
-          | true => simp at h
-          | false =>
-            simp only [Bool.false_eq_true, ↓reduceIte] at h
-            split at h
-            · cases args with
-              | nil => cases h
-              | cons a rest =>
-                cases rest with
-                | cons _ _ => cases h
-                | nil =>
-                  simp only [bind_ok, Except.ok.injEq] at h
-                  obtain ⟨ga, hga, rfl⟩ := h
-                  obtain ⟨fa, hfa⟩ := ihE a ga (by simp at hsz; omega) hga
-                  have hck : callKind "size" 1 = some .size := rfl
-                  simp [denote, denoteAll, hfa, hck]
-            · cases h
-        | param _ | map _ | hasLabels _ _ | index _ _ | slice _ _ _ | strPred _ _ _
-        | countStar | listComp _ _ _ _ | quant _ _ _ _ | patternComp _ _ _ _ | patternPred _ | «exists» _ | reduce _ _ _ _ _ =>
-          change Except.error _ = .ok ge at h; cases h
-      · intro es ges hsz h
-        cases es with
-        | nil =>
-          change Except.ok [] = .ok ges at h; cases h; exact ⟨[], rfl⟩
-        | cons e rest =>
-          change (elabExpr e >>= fun ge => elabExprList rest >>= fun gr => .ok (ge :: gr)) = .ok ges at h
-          simp only [bind_ok, Except.ok.injEq] at h
-          obtain ⟨ge, hge, gr, hgr, rfl⟩ := h
-          obtain ⟨fe, hfe⟩ := ihE e ge (by simp at hsz; omega) hge
-          obtain ⟨fr, hfr⟩ := ihL rest gr (by simp at hsz; omega) hgr
-          exact ⟨fe :: fr, by simp [denoteAll, hfe, hfr]⟩
-      · intro oe oge hsz h
-        cases oe with
-        | none => change Except.ok none = .ok oge at h; cases h; exact ⟨_, rfl⟩
-        | some e =>
-          change (elabExpr e >>= fun ge => .ok (some ge)) = .ok oge at h
-          simp only [bind_ok, Except.ok.injEq] at h
-          obtain ⟨ge, hge, rfl⟩ := h
-          exact ihE e ge (by simp at hsz; omega) hge
-      · intro rs grs hsz h
-        cases rs with
-        | nil => change Except.ok [] = .ok grs at h; cases h; intro p hp; cases hp
-        | cons x rest =>
-          obtain ⟨op, e⟩ := x
-          change (elabExpr e >>= fun ge => elabCmpRest rest >>= fun gr => .ok ((op, ge) :: gr)) = .ok grs at h
-          simp only [bind_ok, Except.ok.injEq] at h
-          obtain ⟨ge, hge, gr, hgr, rfl⟩ := h
-          intro p hp; rcases List.mem_cons.mp hp with rfl | hp
-          · exact ihE e ge (by simp at hsz; omega) hge
-          · exact ihC rest gr (by simp at hsz; omega) hgr p hp
-      · intro arms garms hsz h
-        cases arms with
-        | nil => change Except.ok [] = .ok garms at h; cases h; exact ⟨[], rfl⟩
-        | cons x rest =>
-          obtain ⟨c, v⟩ := x
-          change (elabExpr c >>= fun gc => elabExpr v >>= fun gv => elabArms rest >>= fun gr => .ok ((gc, gv) :: gr)) = .ok garms at h
-          simp only [bind_ok, Except.ok.injEq] at h
-          obtain ⟨gc, hgc, gv, hgv, gr, hgr, rfl⟩ := h
-          obtain ⟨fc, hfc⟩ := ihE c gc (by simp at hsz; omega) hgc
-          obtain ⟨fv, hfv⟩ := ihE v gv (by simp at hsz; omega) hgv
-          obtain ⟨fr, hfr⟩ := ihA rest gr (by simp at hsz; omega) hgr
-          exact ⟨(fc, fv) :: fr, by simp [denoteArms, hfc, hfv, hfr]⟩
-      · intro es fes hfes arms garms hsz h
-        cases arms with
-        | nil => change Except.ok [] = .ok garms at h; cases h; exact ⟨[], rfl⟩
-        | cons x rest =>
-          obtain ⟨w, v⟩ := x
-          change (elabExpr w >>= fun gw => elabExpr v >>= fun gv => elabSimpleArms es rest >>= fun gr =>
-            .ok ((.call "cypher_eq" [es, gw], gv) :: gr)) = .ok garms at h
-          simp only [bind_ok, Except.ok.injEq] at h
-          obtain ⟨gw, hgw, gv, hgv, gr, hgr, rfl⟩ := h
-          obtain ⟨fw, hfw⟩ := ihE w gw (by simp at hsz; omega) hgw
-          obtain ⟨fv, hfv⟩ := ihE v gv (by simp at hsz; omega) hgv
-          obtain ⟨fr, hfr⟩ := ihSA es fes hfes rest gr (by simp at hsz; omega) hgr
-          exact ⟨(fun r => cmpG .eq (fes r) (fw r), fv) :: fr,
-            by simp [denoteArms, denote, denoteAll, hfes, hfw, callKind, cmpOfCall, hfv, hfr]⟩
-  exact ⟨fun e ge h => (hmain (sizeOf e)).1 e ge (Nat.le_refl _) h,
-         fun es ges h => (hmain (sizeOf es)).2.1 es ges (Nat.le_refl _) h,
-         fun oe oge h => (hmain (sizeOf oe)).2.2.1 oe oge (Nat.le_refl _) h,
-         fun rs grs h => (hmain (sizeOf rs)).2.2.2.1 rs grs (Nat.le_refl _) h,
-         fun arms garms h => (hmain (sizeOf arms)).2.2.2.2.1 arms garms (Nat.le_refl _) h,
-         fun es fes hfes arms garms h => (hmain (sizeOf arms)).2.2.2.2.2 es fes hfes arms garms (Nat.le_refl _) h⟩
-
-theorem elabExpr_denote_isSome {e : Cypher.Expr} {ge : GraphIR.Expr} (h : elabExpr e = .ok ge) :
-    ∃ f, denote (α := CypherScalar) ge = some f :=
-  elabExpr_denote_isSome_aux.1 e ge h
+      ∀ arms garms, elabSimpleArms es arms = .ok garms → ∃ fs, denoteArms (α := CypherScalar) garms = some fs) :=
+  ⟨fun _ _ h => elabExpr_denote_isSome h, fun _ _ h => elabExprList_denote_isSome h,
+   fun _ _ h => elabExprOpt_denote_isSome h, fun _ _ h => elabCmpRest_denote_isSome h,
+   fun _ _ h => elabArms_denote_isSome h, fun es _ hfes _ _ h => elabSimpleArms_denote_isSome es hfes h⟩
 
 /-- **Expression elaboration correctness (`elabExpr_correct`):**
 For every core expression `e` on `embedGraph G`, if `elabExpr e = .ok ge` and

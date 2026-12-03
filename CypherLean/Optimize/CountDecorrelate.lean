@@ -149,12 +149,6 @@ private theorem lookupCol_other {p : Nat} {name : String} {a b : Level α} (h : 
   obtain ⟨pre, suf, ro, rn, hl, rfl, rfl, _, hn⟩ := h
   simp [lookupCol, ← hl, List.append_assoc, hn c hc]
 
-private theorem lookupCol_tail (lv : Level α) (l q : Nat) (c : String) (h : l ≠ 0) :
-    lookupCol [lv] l q c = none := by
-  cases l with
-  | zero => exact absurd rfl h
-  | succ l => simp [lookupCol]
-
 theorem evalExpr_substCnt (db : Tables α) {p : Nat} {name : String} {e : Expr} (hf : e.flat = true)
     {a b : Level α} {ga gb : List (Level α)} (hab : LevRel p name a b) (hg : Forall2 (LevRel p name) ga gb) :
     evalExpr db [b] gb (e.substCnt p name) = evalExpr db [a] ga e := by
@@ -456,9 +450,6 @@ def eqTrue : Option α → Option α → Bool
 private theorem isTrue_cmp_eq (a b : Option α) : isTrue (cmpCell .eq a b) = eqTrue a b := by
   cases a <;> cases b <;> simp [cmpCell, cmpVal, eqTrue, isTrue, truthOf, Scalar.truth_ofBool]
 
-private theorem cmpCell_eq_comm (a b : Option α) : cmpCell .eq a b = cmpCell .eq b a := by
-  cases a <;> cases b <;> simp [cmpCell, cmpVal, eq_comm]
-
 private theorem corrEq_spec {p : Nat} {c : Expr} {t : Corr} (h : corrEq p c = some t) :
     t.qo < p ∧ ∀ (db : Tables α) (T : Stack α) g, evalExpr db T g c = evalExpr db T g t.eqE := by
   unfold corrEq at h
@@ -680,18 +671,6 @@ private theorem evalSelect_groupedCount (db : Tables α) (lv : Level α) (name :
   simp only [Function.comp_def]
   rw [evalItems_append, evalItems_keyItems]
   simp [evalItems, evalExpr]
-
-private theorem all_congr_mem {β : Type} {l : List β} {f g : β → Bool} (h : ∀ x ∈ l, f x = g x) :
-    l.all f = l.all g := by
-  induction l with
-  | nil => rfl
-  | cons a t ih =>
-    simp only [List.all_cons, h a (List.mem_cons_self ..), ih (fun x hx => h x (List.mem_cons_of_mem _ hx))]
-
-private theorem holdsAll_all (db : Tables α) (T : Stack α) :
-    ∀ es : List Expr, holdsAll db T es = es.all fun e => isTrue (evalExpr db T [] e)
-  | [] => rfl
-  | e :: rest => by simp [holdsAll, holdsAll_all db T rest]
 
 private theorem lookupCol_snoc_lt (lv : Level α) (r : Row α) (q : Nat) (c : String) (h : q < lv.length) :
     lookupCol [lv ++ [r]] 0 q c = lookupCol [lv] 0 q c := by

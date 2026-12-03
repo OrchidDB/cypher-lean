@@ -44,26 +44,12 @@ set_option linter.unusedSectionVars false
 section CoreProof
 variable {α : Type} [Scalar α] [DecidableEq α]
 
-private theorem isTrue_cmpCell_eq_comm (a b : Option α) :
-    isTrue (cmpCell .eq a b) = isTrue (cmpCell .eq b a) := by
-  apply Bool.eq_iff_iff.mpr
-  simp only [isTrue_cmpCell_eq_iff, and_comm]
-
 private theorem keyEq_getElem?_eq {xs ys : List (Option α)} {idx : Nat} {a b : Option α}
     (h : keyEq xs ys = true) (hx : xs[idx]? = some a) (hy : ys[idx]? = some b) :
     a = b ∧ a.isSome = true := by
   obtain ⟨rfl, hsome⟩ := (keyEq_eq_iff xs ys).mp h
   rw [hx] at hy; cases hy
   exact ⟨rfl, hsome a (List.mem_of_getElem? hx)⟩
-
-private theorem outRow_tCol (tr : Row α) (tCol : String) :
-    (fun c : String => match c.data with | 't' :: '.' :: rest => tr ⟨rest⟩ | _ => none)
-      ("t." ++ tCol) = tr tCol := by
-  have hd : ("t." ++ tCol).data = 't' :: '.' :: tCol.data := by
-    simp [String.data_append]
-  dsimp only
-  rw [hd]
-  cases tCol; rfl
 
 private theorem getElem?_join_of_some {xs : List (Option α)} {idx : Nat} {a : Option α}
     (h : xs[idx]? = some a) : xs[idx]?.join = a := by
@@ -122,26 +108,17 @@ theorem recTrailStep_key_invariant (edges targets : List (Row α))
       rw [ih, getElem?_join_of_some h3, ← hft, hc]
     · simp at her
 
-private theorem flatMap_filter_eq {β γ : Type} (p : β → Bool) (f : β → List γ) :
-    ∀ xs : List β, (∀ x ∈ xs, f x ≠ [] → p x = true) →
-      (xs.filter p).flatMap f = xs.flatMap f
-  | [], _ => rfl
-  | x :: xs, h => by
-    simp only [List.filter_cons, List.flatMap_cons]
-    cases hp : p x with
-    | true =>
-      simp only [↓reduceIte, List.flatMap_cons]
-      rw [flatMap_filter_eq p f xs (fun y hy => h y (List.mem_cons_of_mem x hy))]
-    | false =>
-      simp only [Bool.false_eq_true, ↓reduceIte]
-      have hnil : f x = [] := by
-        cases hfx : f x with
-        | nil => rfl
-        | cons _ _ =>
-          have := h x (List.mem_cons_self ..) (by rw [hfx]; exact List.cons_ne_nil _ _)
-          rw [hp] at this; cases this
-      rw [hnil, List.nil_append]
-      exact flatMap_filter_eq p f xs (fun y hy => h y (List.mem_cons_of_mem x hy))
+private theorem flatMap_filter_eq {β γ : Type} (p : β → Bool) (f : β → List γ)
+    (xs : List β) (h : ∀ x ∈ xs, f x ≠ [] → p x = true) :
+    (xs.filter p).flatMap f = xs.flatMap f := by
+  rw [flatMap_filter']
+  apply flatMap_congr'; intro x hx
+  cases hp : p x
+  · simp only [Bool.false_eq_true, ↓reduceIte]
+    cases hfx : f x with
+    | nil => rfl
+    | cons _ _ => have := h x hx (by rw [hfx]; exact List.cons_ne_nil _ _); rw [hp] at this; cases this
+  · rfl
 
 private theorem filter_filter_eq {β : Type} (p q : β → Bool) :
     ∀ xs : List β, (∀ x ∈ xs, q x = true → p x = true) →
@@ -238,12 +215,6 @@ theorem recTrailStep_filter_eq_of_match (edges targets : List (Row α))
         rw [← keyEq_join_eq hcond.1 h1]; exact hmatch
       · exact absurd rfl hne
 
-private theorem filter_flatMap_eq {β γ : Type} (p : γ → Bool) (f : β → List γ) (xs : List β) :
-    (xs.flatMap f).filter p = xs.flatMap (fun x => (f x).filter p) := by
-  induction xs with
-  | nil => rfl
-  | cons x rest ih => simp only [List.flatMap_cons, List.filter_append, ih]
-
 /-- **Fixed-Point Boundary Pushdown for `evalRecTrail`**:
 filtering the output of `evalRecTrail` by `row ("t." ++ tCol) = v` is identically equal
 to checking `srcKey[idx] = v` at the base case and running `evalRecTrail` on the
@@ -273,7 +244,7 @@ theorem evalRecTrail_filter_pushdown (edges targets : List (Row α))
     cases hmatch : isTrue (cmpCell .eq (srcKey[idx]?.join) v) with
     | false =>
       simp only [Bool.false_eq_true, ↓reduceIte]
-      rw [filter_flatMap_eq, List.flatMap_eq_nil_iff]
+      rw [List.filter_flatMap, List.flatMap_eq_nil_iff]
       intro k hk
       cases k with
       | zero =>
@@ -317,16 +288,8 @@ theorem evalRecTrail_filter_pushdown (edges targets : List (Row α))
           rw [hfilt_self]
           exact (recTrailStep_filter_eq_of_match edges targets near far edgeId targetKey idx eCol tCol v
             hnear hfar htk (k' + 1) srcKey priorIds hmatch).symm
-      rw [filter_flatMap_eq]
-      have hcongr_aux : ∀ (l : List Nat) (f g : Nat → List (Row α)),
-          (∀ x ∈ l, f x = g x) → l.flatMap f = l.flatMap g := by
-        intro l f g hfg
-        induction l with
-        | nil => rfl
-        | cons x xs ih =>
-          simp only [List.flatMap_cons, hfg x (List.mem_cons_self ..),
-            ih (fun y hy => hfg y (List.mem_cons_of_mem x hy))]
-      refine (hcongr_aux _ _ _ hkeep).trans ?_
+      rw [List.filter_flatMap]
+      refine (flatMap_congr' hkeep).trans ?_
       -- Now shrink the depth range from `edges.length` to `edges'.length` using `recTrailStep_gt_avail`.
       have hle : edges'.length ≤ edges.length := List.length_filter_le _ _
       have hsplit : edges.length + 1 - minDepth =
@@ -537,108 +500,6 @@ def recPushdown (q : Query) : Query := q.recPushdown 0
 
 section Soundness
 variable {α : Type} [Scalar α] [DecidableEq α]
-
-private theorem evalFroms_flatMap_fn (db : Tables α) (S : Stack α) (fs : List From)
-    {β : Type} (xs : List β) (f : β → List (Level α)) :
-    evalFroms db S fs (xs.flatMap f) = xs.flatMap (fun x => evalFroms db S fs (f x)) := by
-  rw [Sql.evalFroms_flatMap, List.flatMap_assoc]
-  exact congrArg List.flatten (List.map_congr_left fun x _ => (Sql.evalFroms_flatMap db S fs (f x)).symm)
-
-private theorem crossItems_extends (db : Tables α) (S : Stack α) (is : List Item) :
-    ∀ (acc : List (Level α)) (lv' : Level α),
-      lv' ∈ crossItems db S is acc →
-      ∃ lv ∈ acc, ∃ ext : Level α, lv' = lv ++ ext ∧ ext.length = is.length := by
-  induction is with
-  | nil =>
-    intro acc lv' h; exact ⟨lv', h, [], by simp, rfl⟩
-  | cons i rest ih =>
-    intro acc lv' h
-    simp only [crossItems] at h
-    obtain ⟨lv1, hlv1, ext2, rfl, hlen2⟩ := ih _ lv' h
-    simp only [List.mem_flatMap, List.mem_map] at hlv1
-    obtain ⟨lv0, hlv0, row, _, rfl⟩ := hlv1
-    exact ⟨lv0, hlv0, row :: ext2, by simp [List.append_assoc], by simp [hlen2]⟩
-
-private theorem evalFroms_extends (db : Tables α) (S : Stack α) (fs : List From) :
-    ∀ (acc : List (Level α)) (lv' : Level α),
-      lv' ∈ evalFroms db S fs acc →
-      ∃ lv ∈ acc, ∃ ext : Level α, lv' = lv ++ ext := by
-  induction fs with
-  | nil =>
-    intro acc lv' h; exact ⟨lv', h, [], by simp⟩
-  | cons fr rest ih =>
-    intro acc lv' h
-    cases fr with
-    | item i =>
-      simp only [evalFroms] at h
-      obtain ⟨lv1, hlv1, ext2, rfl⟩ := ih _ lv' h
-      simp only [List.mem_flatMap, List.mem_map] at hlv1
-      obtain ⟨lv0, hlv0, row, _, rfl⟩ := hlv1
-      exact ⟨lv0, hlv0, row :: ext2, by simp [List.append_assoc]⟩
-    | leftJoin is on =>
-      simp only [evalFroms] at h
-      obtain ⟨lv1, hlv1, ext2, rfl⟩ := ih _ lv' h
-      simp only [List.mem_flatMap] at hlv1
-      obtain ⟨lv0, hlv0, hms⟩ := hlv1
-      split at hms
-      · simp only [List.mem_singleton] at hms; subst hms
-        exact ⟨lv0, hlv0, (is.map fun _ => nullRow) ++ ext2, by simp [List.append_assoc]⟩
-      · simp only [List.mem_filter] at hms
-        obtain ⟨lv2, hlv2, ext1, rfl, _⟩ := crossItems_extends db S is [lv0] lv1 hms.1
-        simp only [List.mem_singleton] at hlv2; subst hlv2
-        exact ⟨lv2, hlv0, ext1 ++ ext2, by simp [List.append_assoc]⟩
-
-private theorem evalFroms_length (db : Tables α) (S : Stack α) (fs : List From) (pos : Nat) :
-    ∀ (acc : List (Level α)), (∀ lv ∈ acc, lv.length = pos) →
-      ∀ lv' ∈ evalFroms db S fs acc, lv'.length = pos + fs.foldl (fun n f => n + f.width) 0 := by
-  induction fs generalizing pos with
-  | nil =>
-    intro acc hacc lv' hlv'
-    simpa using hacc lv' hlv'
-  | cons fr rest ih =>
-    intro acc hacc lv' hlv'
-    have hfold : ∀ (init : Nat) (l : List From),
-        l.foldl (fun n f => n + f.width) init = init + l.foldl (fun n f => n + f.width) 0 := by
-      intro init l
-      induction l generalizing init with
-      | nil => simp
-      | cons x xs ihx =>
-        simp only [List.foldl_cons]
-        rw [ihx (init + x.width), ihx (0 + x.width)]
-        omega
-    simp only [List.foldl_cons]
-    rw [hfold (0 + fr.width) rest]
-    cases fr with
-    | item i =>
-      simp only [evalFroms] at hlv'
-      have hnext : ∀ lv1 ∈ acc.flatMap (fun lv => (evalItem db S lv i).map fun row => lv ++ [row]),
-          lv1.length = pos + 1 := by
-        intro lv1 h1
-        simp only [List.mem_flatMap, List.mem_map] at h1
-        obtain ⟨lv0, hlv0, row, _, rfl⟩ := h1
-        simp [hacc lv0 hlv0]
-      have hres := ih (pos + 1) _ hnext lv' hlv'
-      simp only [From.width] at hres ⊢
-      omega
-    | leftJoin is on =>
-      simp only [evalFroms] at hlv'
-      have hnext : ∀ lv1 ∈ acc.flatMap (fun lv =>
-            let ms := (crossItems db S is [lv]).filter fun lv' => isTrue (evalExpr db (S ++ [lv']) [] on)
-            if ms.isEmpty then [lv ++ is.map fun _ => nullRow] else ms),
-          lv1.length = pos + is.length := by
-        intro lv1 h1
-        simp only [List.mem_flatMap] at h1
-        obtain ⟨lv0, hlv0, hms⟩ := h1
-        split at hms
-        · simp only [List.mem_singleton] at hms; subst hms
-          simp [hacc lv0 hlv0]
-        · simp only [List.mem_filter] at hms
-          obtain ⟨lv2, hlv2, ext1, rfl, hlen1⟩ := crossItems_extends db S is [lv0] lv1 hms.1
-          simp only [List.mem_singleton] at hlv2; subst hlv2
-          simp [hacc lv2 hlv0, hlen1]
-      have hres := ih (pos + is.length) _ hnext lv' hlv'
-      simp only [From.width] at hres ⊢
-      omega
 
 private theorem lookupCell_evalNamedExprs_of_find (db : Tables α) (S : Stack α)
     (sc : List (String × Expr)) (col : String) (e : Expr)
@@ -867,7 +728,7 @@ private theorem push_one_recKeyCond (db : Tables α) (S : Stack α)
   obtain ⟨eCol, tCol, skExpr, htk, hnear, hfar, hsk, hnp, hbaseSc, hcond⟩ :=
     matchRecKeyCond_spec S.length pos near far tk minD sk sc cond idx rhs hmatch
   simp only [evalFroms]
-  rw [evalFroms_flatMap_fn, evalFroms_flatMap_fn, filter_flatMap_eq]
+  rw [evalFroms_flatMap_fn, evalFroms_flatMap_fn, List.filter_flatMap]
   -- Pointwise on each `lv ∈ acc` (with `lv.length = pos`).
   clear hmatch
   induction acc with
@@ -883,8 +744,7 @@ private theorem push_one_recKeyCond (db : Tables α) (S : Stack α)
         isTrue (evalExpr db (S ++ [lv']) [] cond) =
         isTrue (cmpCell .eq (row ("t." ++ tCol)) (evalExpr db (S ++ [lv]) [] rhs)) := by
       intro row lv' hlv'
-      obtain ⟨lv1, hlv1, ext, rfl⟩ := evalFroms_extends db S restFroms [lv ++ [row]] lv' hlv'
-      simp only [List.mem_singleton] at hlv1; subst hlv1
+      obtain ⟨ext, rfl, _⟩ := evalFroms_prefix db S restFroms (lv ++ [row]) lv' hlv'
       have hassoc : (lv ++ [row]) ++ ext = lv ++ (row :: ext) := by simp [List.append_assoc]
       have hcol_val : evalExpr db (S ++ [(lv ++ [row]) ++ ext]) [] (.col S.length pos ("t." ++ tCol)) =
           row ("t." ++ tCol) := by
@@ -898,7 +758,7 @@ private theorem push_one_recKeyCond (db : Tables α) (S : Stack α)
       rcases hcond with rfl | rfl
       · rw [evalExpr, hcol_val, hrhs_val]
       · rw [evalExpr, hcol_val, hrhs_val]
-        exact isTrue_cmpCell_eq_comm _ _
+        exact congrArg isTrue (cmpCell_eq_comm _ _)
     -- Pull the filter on `cond` back across `evalFroms db S restFroms` onto `evalItem`.
     have hmap_flat : ∀ (rows : List (Row α)),
         (evalFroms db S restFroms (rows.map fun row => lv ++ [row])).filter
@@ -907,15 +767,7 @@ private theorem push_one_recKeyCond (db : Tables α) (S : Stack α)
           ((rows.filter fun row => isTrue (cmpCell .eq (row ("t." ++ tCol)) (evalExpr db (S ++ [lv]) [] rhs))).map
             fun row => lv ++ [row]) := by
       intro rows
-      have h1 : rows.map (fun row => lv ++ [row]) = rows.flatMap (fun row => [lv ++ [row]]) := by
-        induction rows with | nil => rfl | cons _ _ ihr => simp [ihr]
-      have h2 : (rows.filter fun row => isTrue (cmpCell .eq (row ("t." ++ tCol)) (evalExpr db (S ++ [lv]) [] rhs))).map
-            (fun row => lv ++ [row]) =
-          (rows.filter fun row => isTrue (cmpCell .eq (row ("t." ++ tCol)) (evalExpr db (S ++ [lv]) [] rhs))).flatMap
-            (fun row => [lv ++ [row]]) := by
-        induction (rows.filter _) with | nil => rfl | cons _ _ ihr => simp [ihr]
-      rw [h1, h2, evalFroms_flatMap_fn, evalFroms_flatMap_fn, filter_flatMap_eq]
-      clear h1 h2
+      rw [evalFroms_flatMap, evalFroms_flatMap, List.flatMap_map, List.flatMap_map, List.filter_flatMap]
       induction rows with
       | nil => rfl
       | cons r rs ihr =>
@@ -1037,9 +889,8 @@ private theorem pushRecFroms_sound (db : Tables α) (S : Stack α) :
     · simp only [List.mem_singleton] at hms; subst hms
       simp [hacc lv0 hlv0]
     · simp only [List.mem_filter] at hms
-      obtain ⟨lv2, hlv2, ext1, rfl, hlen1⟩ := crossItems_extends db S is [lv0] lv1 hms.1
-      simp only [List.mem_singleton] at hlv2; subst hlv2
-      simp [hacc lv2 hlv0, hlen1]
+      obtain ⟨ext1, rfl, hlen1⟩ := crossItems_prefix db S is lv0 lv1 hms.1
+      simp [hacc lv0 hlv0, hlen1]
 
 private theorem itemListRecPushdown_map_nullRow (lvl : Nat) :
     ∀ is : List Item, (itemListRecPushdown lvl is).map (fun _ => (nullRow : Row α)) =
@@ -1047,76 +898,58 @@ private theorem itemListRecPushdown_map_nullRow (lvl : Nat) :
   | [] => rfl
   | _ :: rest => by simp [itemListRecPushdown, itemListRecPushdown_map_nullRow lvl rest]
 
-private theorem recPushdown_aux (db : Tables α) :
-    ∀ n,
-    (∀ q : Select, sizeOf q ≤ n → ∀ S : Stack α,
-      evalSelect db S (q.recPushdown S.length) = evalSelect db S q) ∧
-    (∀ i : Item, sizeOf i ≤ n → ∀ (S : Stack α) (cur : Level α),
-      evalItem db S cur (i.recPushdown S.length) = evalItem db S cur i) ∧
-    (∀ is : List Item, sizeOf is ≤ n → ∀ (S : Stack α) (acc : List (Level α)),
-      crossItems db S (itemListRecPushdown S.length is) acc = crossItems db S is acc) ∧
-    (∀ fs : List From, sizeOf fs ≤ n → ∀ (S : Stack α) (acc : List (Level α)),
-      evalFroms db S (fromsRecPushdown S.length fs) acc = evalFroms db S fs acc)
-  | 0 => ⟨fun q h => by cases q <;> simp at h,
-          fun i h => by cases i <;> simp at h,
-          fun is h => by cases is <;> simp at h,
-          fun fs h => by cases fs <;> simp at h⟩
-  | n + 1 => by
-    obtain ⟨ihQ, ihI, ihIL, ihF⟩ := recPushdown_aux db n
-    refine ⟨?_, ?_, ?_, ?_⟩
-    · intro q hsz S
-      cases q with
-      | unionAll names a b =>
-        simp only [Select.recPushdown, evalSelect]
-        rw [ihQ a (by simp at hsz; omega) S, ihQ b (by simp at hsz; omega) S]
-      | mk d items froms filter grp ord off lim =>
-        simp only [Select.recPushdown]
-        have hpush := pushRecFroms_sound db S (fromsRecPushdown S.length froms) 0 [[]] filter
-          (fun lv hlv => by simp at hlv; subst hlv; rfl)
-        have hfroms := ihF froms (by simp at hsz; omega) S [[]]
-        exact evalSelect_mk_congr db S S d items items _ froms _ filter grp grp ord off lim
-          (by rw [← hpush, hfroms]) (fun _ => rfl) (fun _ => rfl)
-    · intro i hsz S cur
-      cases i with
-      | derived q =>
-        simp only [Item.recPushdown, evalItem, ihQ q (by simp at hsz; omega) S]
-      | lateral q =>
-        simp only [Item.recPushdown, evalItem]
-        have hlen : S.length + 1 = (S ++ [cur]).length := by simp
-        rw [hlen, ihQ q (by simp at hsz; omega) (S ++ [cur])]
-      | table _ | unnest _ | recTrail _ _ _ _ _ _ _ _ _ _ _ _ | magicRecTrail _ _ _ _ _ _ _ _ _ _ => rfl
-    · intro is hsz S acc
-      cases is with
-      | nil => rfl
-      | cons i rest =>
-        simp only [itemListRecPushdown, crossItems]
-        rw [ihIL rest (by simp at hsz; omega) S]
-        congr 1
-        apply flatMap_congr'; intro cur _
-        rw [ihI i (by simp at hsz; omega) S cur]
-    · intro fs hsz S acc
-      cases fs with
-      | nil => rfl
-      | cons f rest =>
-        cases f with
-        | item i =>
-          simp only [fromsRecPushdown, evalFroms]
-          rw [ihF rest (by simp at hsz; omega) S]
-          congr 1
-          apply flatMap_congr'; intro cur _
-          rw [ihI i (by simp at hsz; omega) S cur]
-        | leftJoin is on =>
-          simp only [fromsRecPushdown, evalFroms]
-          rw [ihF rest (by simp at hsz; omega) S]
-          congr 1
-          apply flatMap_congr'; intro cur _
-          rw [ihIL is (by simp at hsz; omega) S [cur], itemListRecPushdown_map_nullRow]
+mutual
+private theorem recPushdownSelect_sound (db : Tables α) :
+    ∀ (q : Select) (S : Stack α), evalSelect db S (q.recPushdown S.length) = evalSelect db S q
+  | .unionAll names a b, S => by
+    simp only [Select.recPushdown, evalSelect, recPushdownSelect_sound db a S, recPushdownSelect_sound db b S]
+  | .mk d items froms filter grp ord off lim, S => by
+    simp only [Select.recPushdown]
+    have hpush := pushRecFroms_sound db S (fromsRecPushdown S.length froms) 0 [[]] filter
+      (fun lv hlv => by simp at hlv; subst hlv; rfl)
+    exact evalSelect_mk_congr db S S d items items _ froms _ filter grp grp ord off lim
+      (by rw [← hpush, recPushdownFroms_sound db froms S [[]]]) (fun _ => rfl) (fun _ => rfl)
+
+private theorem recPushdownItem_sound (db : Tables α) :
+    ∀ (i : Item) (S : Stack α) (cur : Level α), evalItem db S cur (i.recPushdown S.length) = evalItem db S cur i
+  | .derived q, S, _ => by simp only [Item.recPushdown, evalItem, recPushdownSelect_sound db q S]
+  | .lateral q, S, cur => by
+    simp only [Item.recPushdown, evalItem]
+    have hlen : S.length + 1 = (S ++ [cur]).length := by simp
+    rw [hlen, recPushdownSelect_sound db q (S ++ [cur])]
+  | .table _, _, _ | .unnest _, _, _ | .recTrail .., _, _ | .magicRecTrail .., _, _ => rfl
+
+private theorem recPushdownItemList_sound (db : Tables α) :
+    ∀ (is : List Item) (S : Stack α) (acc : List (Level α)),
+      crossItems db S (itemListRecPushdown S.length is) acc = crossItems db S is acc
+  | [], _, _ => rfl
+  | i :: rest, S, acc => by
+    simp only [itemListRecPushdown, crossItems]
+    rw [recPushdownItemList_sound db rest S]
+    congr 1; apply flatMap_congr'; intro cur _
+    rw [recPushdownItem_sound db i S cur]
+
+private theorem recPushdownFroms_sound (db : Tables α) :
+    ∀ (fs : List From) (S : Stack α) (acc : List (Level α)),
+      evalFroms db S (fromsRecPushdown S.length fs) acc = evalFroms db S fs acc
+  | [], _, _ => rfl
+  | .item i :: rest, S, acc => by
+    simp only [fromsRecPushdown, evalFroms]
+    rw [recPushdownFroms_sound db rest S]
+    congr 1; apply flatMap_congr'; intro cur _
+    rw [recPushdownItem_sound db i S cur]
+  | .leftJoin is on :: rest, S, acc => by
+    simp only [fromsRecPushdown, evalFroms]
+    rw [recPushdownFroms_sound db rest S]
+    congr 1; apply flatMap_congr'; intro cur _
+    rw [recPushdownItemList_sound db is S [cur], itemListRecPushdown_map_nullRow]
+end
 
 /-- **`recPushdown_sound`**: recursive predicate pushdown across the `WITH RECURSIVE`
 boundary is exact (same rows, multiplicities, NULLs, and order on every database). -/
 theorem recPushdown_sound (db : Tables α) (q : Query) :
     evalQuery db (recPushdown q) = evalQuery db q :=
-  (recPushdown_aux db (sizeOf q)).1 q (Nat.le_refl _) []
+  recPushdownSelect_sound db q []
 
 theorem Select.recPushdown_outputNames (lvl : Nat) :
     ∀ q : Select, (q.recPushdown lvl).outputNames = q.outputNames

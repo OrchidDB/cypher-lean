@@ -337,16 +337,109 @@ theorem evalFroms_flatMap (db : Tables α) (S : Stack α) :
     rw [evalFroms_flatMap db S rest, List.flatMap_assoc]
     exact congrArg List.flatten (List.map_congr_left fun lv _ => by rw [evalFroms_flatMap db S rest (List.flatMap _ [lv])]; simp)
 
+def width (fs : List From) : Nat := (fs.map From.width).sum
+
+theorem width_append (fs gs : List From) : width (fs ++ gs) = width fs + width gs := by
+  induction fs with
+  | nil => simp [width]
+  | cons f fs ih => simp [width] at ih ⊢; omega
+
+theorem evalFroms_flatMap_fn (db : Tables α) (S : Stack α) (fs : List From)
+    {β : Type} (xs : List β) (f : β → List (Level α)) :
+    evalFroms db S fs (xs.flatMap f) = xs.flatMap (fun x => evalFroms db S fs (f x)) := by
+  rw [evalFroms_flatMap, List.flatMap_assoc]
+  exact congrArg List.flatten (List.map_congr_left fun x _ => (evalFroms_flatMap db S fs (f x)).symm)
+
+theorem crossItems_prefix (db : Tables α) (S : Stack α) :
+    ∀ (is : List Item) (lv lv' : Level α), lv' ∈ crossItems db S is [lv] →
+      ∃ ext, lv' = lv ++ ext ∧ ext.length = is.length
+  | [], lv, lv', h => by simp [crossItems] at h; exact ⟨[], by simp [h], rfl⟩
+  | i :: rest, lv, lv', h => by
+    simp only [crossItems] at h
+    rw [crossItems_flatMap] at h
+    obtain ⟨x, hx, h⟩ := List.mem_flatMap.mp h
+    simp only [List.flatMap_cons, List.flatMap_nil, List.append_nil, List.mem_map] at hx
+    obtain ⟨row, _, rfl⟩ := hx
+    obtain ⟨ext, rfl, hl⟩ := crossItems_prefix db S rest _ _ h
+    exact ⟨row :: ext, by simp, by simp [hl]⟩
+
+theorem evalFroms_prefix (db : Tables α) (S : Stack α) :
+    ∀ (fs : List From) (lv lv' : Level α), lv' ∈ evalFroms db S fs [lv] →
+      ∃ ext, lv' = lv ++ ext ∧ ext.length = width fs
+  | [], lv, lv', h => by simp [evalFroms] at h; exact ⟨[], by simp [h], by simp [width]⟩
+  | .item i :: rest, lv, lv', h => by
+    simp only [evalFroms] at h
+    rw [evalFroms_flatMap] at h
+    obtain ⟨x, hx, h⟩ := List.mem_flatMap.mp h
+    simp only [List.flatMap_cons, List.flatMap_nil, List.append_nil, List.mem_map] at hx
+    obtain ⟨row, _, rfl⟩ := hx
+    obtain ⟨ext, rfl, hl⟩ := evalFroms_prefix db S rest _ _ h
+    refine ⟨row :: ext, by simp, ?_⟩
+    simp [width, From.width, hl]; omega
+  | .leftJoin is on :: rest, lv, lv', h => by
+    simp only [evalFroms] at h
+    rw [evalFroms_flatMap] at h
+    obtain ⟨x, hx, h⟩ := List.mem_flatMap.mp h
+    simp only [List.flatMap_cons, List.flatMap_nil, List.append_nil] at hx
+    obtain ⟨ext, rfl, hl⟩ := evalFroms_prefix db S rest _ _ h
+    have hx' : ∃ e1, x = lv ++ e1 ∧ e1.length = is.length := by
+      split at hx
+      · simp at hx; exact ⟨_, hx, by simp⟩
+      · exact crossItems_prefix db S is lv x (List.mem_filter.mp hx).1
+    obtain ⟨e1, rfl, h1⟩ := hx'
+    refine ⟨e1 ++ ext, by simp, ?_⟩
+    simp [width, From.width, hl, h1]
+
+theorem evalFroms_prefix_acc (db : Tables α) (S : Stack α) (fs : List From) (acc : List (Level α))
+    (r : Level α) (hr : r ∈ evalFroms db S fs acc) :
+    ∃ a ∈ acc, ∃ ext, r = a ++ ext ∧ ext.length = width fs := by
+  rw [evalFroms_flatMap] at hr
+  obtain ⟨a, ha, hres⟩ := List.mem_flatMap.mp hr
+  obtain ⟨ext, hEq, hlen⟩ := evalFroms_prefix db S fs a r hres
+  exact ⟨a, ha, ext, hEq, hlen⟩
+
+theorem evalFroms_width_eq (db : Tables α) (S : Stack α) (fs : List From) (pos : Nat)
+    (acc : List (Level α)) (hacc : ∀ lv ∈ acc, lv.length = pos)
+    (lv : Level α) (h : lv ∈ evalFroms db S fs acc) : lv.length = pos + width fs := by
+  obtain ⟨pre, hpre, ext, rfl, hlen⟩ := evalFroms_prefix_acc db S fs acc lv h
+  rw [List.length_append, hacc pre hpre, hlen]
+
+theorem evalFroms_items (db : Tables α) (S : Stack α) :
+    ∀ (is : List Item) (acc : List (Level α)), evalFroms db S (is.map .item) acc = crossItems db S is acc
+  | [], _ => rfl
+  | _ :: rest, acc => by simp only [List.map_cons, evalFroms, crossItems]; exact evalFroms_items db S rest _
+
 theorem holdsAll_append (db : Tables α) (T : Stack α) (cs ds : List Expr) :
     holdsAll db T (cs ++ ds) = (holdsAll db T cs && holdsAll db T ds) := by
   induction cs with
   | nil => simp [holdsAll]
   | cons c cs ih => simp [holdsAll, ih, Bool.and_assoc]
 
-theorem evalItems_map_fst (db : Tables α) (T : Stack α) (g : List (Level α)) :
-    ∀ its : List (Expr × String), (evalItems db T g its).map Prod.fst = its.map Prod.snd
+theorem holdsAll_single (db : Tables α) (T : Stack α) (e : Expr) :
+    holdsAll db T [e] = isTrue (evalExpr db T [] e) := by simp [holdsAll]
+
+theorem holdsAll_all (db : Tables α) (T : Stack α) :
+    ∀ es : List Expr, holdsAll db T es = es.all fun e => isTrue (evalExpr db T [] e)
   | [] => rfl
-  | (_, _) :: rest => by simp [evalItems, evalItems_map_fst db T g rest]
+  | _ :: rest => by simp [holdsAll, holdsAll_all db T rest]
+
+theorem evalItems_eq (db : Tables α) (T : Stack α) (grp : List (Level α)) :
+    ∀ items : List (Expr × String), evalItems db T grp items = items.map fun q => (q.2, evalExpr db T grp q.1)
+  | [] => rfl
+  | (_, _) :: rest => by simp [evalItems, evalItems_eq db T grp rest]
+
+theorem evalItems_map_fst (db : Tables α) (T : Stack α) (g : List (Level α)) (its : List (Expr × String)) :
+    (evalItems db T g its).map Prod.fst = its.map Prod.snd := by
+  simp [evalItems_eq]
+
+theorem evalItems_snd (db : Tables α) (T : Stack α) (grp : List (Level α)) (items : List (Expr × String)) :
+    (evalItems db T grp items).map (·.2) = items.map fun it => evalExpr db T grp it.1 := by
+  simp [evalItems_eq]
+
+theorem evalKeys_map (db : Tables α) (T : Stack α) :
+    ∀ ks : List Expr, evalKeys db T ks = ks.map (evalExpr db T [])
+  | [] => rfl
+  | _ :: rest => by simp [evalKeys, evalKeys_map db T rest]
 
 omit [Scalar α] [DecidableEq α] in
 theorem lookupCell_append_eq (xs ys : OutRow α) (nm : String)

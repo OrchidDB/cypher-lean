@@ -682,9 +682,8 @@ theorem evalExpr_allCols_congr {db : Tables α} {stop : Option Nat} {p : Nat →
     (hgrp : Forall2 (fun l1 l2 => R d (S1.dropLast ++ [l1]) (S2.dropLast ++ [l2])) grp1 grp2)
     (e : Expr) (h : e.allCols stop p d = true) :
     evalExpr db S2 grp2 e = evalExpr db S1 grp1 e := by
-  have hs : MapColsSpec db stop p Expr.col R :=
-    ⟨fun d S1 S2 lv hR _ => hpush d S1 S2 lv hR, hstop, fun d S1 S2 _ _ l pos c hR _ hp => hcol d S1 S2 l pos c hR hp⟩
-  simpa only [e.mapCols_id stop d] using evalExpr_mapCols hs hR hgrp e h
+  simpa only [e.mapCols_id stop d] using
+    evalExpr_mapCols (MapColsSpec.of_col (fun d S1 S2 lv hR _ => hpush d S1 S2 lv hR) hstop hcol) hR hgrp e h
 
 theorem evalSelect_allCols_congr {db : Tables α} {stop : Option Nat} {p : Nat → Nat → String → Bool}
     {R : Nat → Stack α → Stack α → Prop}
@@ -694,9 +693,8 @@ theorem evalSelect_allCols_congr {db : Tables α} {stop : Option Nat} {p : Nat �
     {d : Nat} {S1 S2 : Stack α} (hR : R d S1 S2)
     (q : Select) (h : q.allCols stop p d = true) :
     evalSelect db S2 q = evalSelect db S1 q := by
-  have hs : MapColsSpec db stop p Expr.col R :=
-    ⟨fun d S1 S2 lv hR _ => hpush d S1 S2 lv hR, hstop, fun d S1 S2 _ _ l pos c hR _ hp => hcol d S1 S2 l pos c hR hp⟩
-  simpa only [q.mapCols_id stop d] using evalSelect_mapCols hs hR q h
+  simpa only [q.mapCols_id stop d] using
+    evalSelect_mapCols (MapColsSpec.of_col (fun d S1 S2 lv hR _ => hpush d S1 S2 lv hR) hstop hcol) hR q h
 
 theorem evalItem_allCols_congr {db : Tables α} {stop : Option Nat} {p : Nat → Nat → String → Bool}
     {R : Nat → Stack α → Stack α → Prop}
@@ -707,9 +705,8 @@ theorem evalItem_allCols_congr {db : Tables α} {stop : Option Nat} {p : Nat →
     (hR : R d S1 S2) (hSlv : R (nextDepth stop d) (S1 ++ [lv1]) (S2 ++ [lv2]))
     (it : Item) (h : it.allCols stop p d = true) :
     evalItem db S2 lv2 it = evalItem db S1 lv1 it := by
-  have hs : MapColsSpec db stop p Expr.col R :=
-    ⟨fun d S1 S2 lv hR _ => hpush d S1 S2 lv hR, hstop, fun d S1 S2 _ _ l pos c hR _ hp => hcol d S1 S2 l pos c hR hp⟩
-  simpa only [it.mapCols_id stop d] using evalItem_mapCols hs hR hSlv it h
+  simpa only [it.mapCols_id stop d] using
+    evalItem_mapCols (MapColsSpec.of_col (fun d S1 S2 lv hR _ => hpush d S1 S2 lv hR) hstop hcol) hR hSlv it h
 
 theorem evalItems_allCols_congr {db : Tables α} {stop : Option Nat} {p : Nat → Nat → String → Bool}
     {R : Nat → Stack α → Stack α → Prop}
@@ -721,9 +718,8 @@ theorem evalItems_allCols_congr {db : Tables α} {stop : Option Nat} {p : Nat �
     (hgrp : Forall2 (fun l1 l2 => R d (S1.dropLast ++ [l1]) (S2.dropLast ++ [l2])) grp1 grp2)
     (its : List (Expr × String)) (h : itemsAllCols stop p d its = true) :
     evalItems db S2 grp2 its = evalItems db S1 grp1 its := by
-  have hs : MapColsSpec db stop p Expr.col R :=
-    ⟨fun d S1 S2 lv hR _ => hpush d S1 S2 lv hR, hstop, fun d S1 S2 _ _ l pos c hR _ hp => hcol d S1 S2 l pos c hR hp⟩
-  simpa only [itemsMapCols_id stop d its] using evalItems_mapCols hs hR hgrp its h
+  simpa only [itemsMapCols_id stop d its] using
+    evalItems_mapCols (MapColsSpec.of_col (fun d S1 S2 lv hR _ => hpush d S1 S2 lv hR) hstop hcol) hR hgrp its h
 
 theorem evalValues_allCols_congr {db : Tables α} {stop : Option Nat} {p : Nat → Nat → String → Bool}
     {R : Nat → Stack α → Stack α → Prop}
@@ -735,9 +731,8 @@ theorem evalValues_allCols_congr {db : Tables α} {stop : Option Nat} {p : Nat �
     (hgrp : Forall2 (fun l1 l2 => R d (S1.dropLast ++ [l1]) (S2.dropLast ++ [l2])) grp1 grp2)
     (xs : List Expr) (h : exprsAllCols stop p d xs = true) :
     evalValues db S2 grp2 xs = evalValues db S1 grp1 xs := by
-  have hs : MapColsSpec db stop p Expr.col R :=
-    ⟨fun d S1 S2 lv hR _ => hpush d S1 S2 lv hR, hstop, fun d S1 S2 _ _ l pos c hR _ hp => hcol d S1 S2 l pos c hR hp⟩
-  simpa only [exprsMapCols_id stop d xs] using evalValues_mapCols hs hR hgrp xs h
+  simpa only [exprsMapCols_id stop d xs] using
+    evalValues_mapCols (MapColsSpec.of_col (fun d S1 S2 lv hR _ => hpush d S1 S2 lv hR) hstop hcol) hR hgrp xs h
 
 end MapColsSound
 

@@ -40,11 +40,6 @@ theorem asItems_ok : ∀ {fs : List From} {is : List Item}, asItems fs = .ok is 
     simp [asItems_ok h1]
   | .leftJoin _ _ :: _, is, h => by simp [asItems] at h
 
-theorem evalFroms_items (db : Tables α) (S : Stack α) :
-    ∀ (is : List Item) (acc : List (Level α)), evalFroms db S (is.map .item) acc = crossItems db S is acc
-  | [], _ => rfl
-  | _ :: rest, acc => by simp only [List.map_cons, evalFroms, crossItems]; exact evalFroms_items db S rest _
-
 /-- Positions `w` and up of level `k` hold all-NULL rows. -/
 def NullFrom (k w : Nat) (T : Stack α) : Prop :=
   ∀ lv, T[k]? = some lv → ∀ p row, w ≤ p → lv[p]? = some row → ∀ c, row c = none
@@ -84,22 +79,21 @@ theorem strict_none (db : Tables α) (k w : Nat) (T : Stack α) (hn : NullFrom k
     rcases h with h | h
     · rw [strict_none db k w T hn a h]; rfl
     · rw [strict_none db k w T hn b h]; cases evalExpr db T [] a <;> rfl
-  | .caseWhen [(c, v)] (.lit .null), h => by
-    simp only [Sql.Expr.strict] at h
-    simp only [evalExpr, evalArms, caseCell, nullFalse_false db k w T hn c h, Bool.false_eq_true, if_false,
-      Scalar.ofLit_null]
+  | .caseWhen arms d, h => by
+    cases arms with
+    | cons arm rest => cases rest with
+      | nil => cases d with
+        | lit l => cases l with
+          | null =>
+            simp only [Sql.Expr.strict] at h
+            simp only [evalExpr, evalArms, caseCell, nullFalse_false db k w T hn arm.1 h,
+              Bool.false_eq_true, if_false, Scalar.ofLit_null]
+          | _ => simp [Sql.Expr.strict] at h
+        | _ => simp [Sql.Expr.strict] at h
+      | cons _ _ => simp [Sql.Expr.strict] at h
+    | nil => simp [Sql.Expr.strict] at h
   | .lit _, h | .and _ _, h | .or _ _, h | .not _, h | .isNull _, h | .isNotNull _, h | .countStar, h
-  | .agg _ _, h | .exists _, h | .sub _, h | .fn _ _, h => by simp [Sql.Expr.strict] at h
-  | .caseWhen [] _, h | .caseWhen (_ :: _ :: _) _, h => by simp [Sql.Expr.strict] at h
-  | .caseWhen [_] (.col ..), h | .caseWhen [_] (.cmp ..), h | .caseWhen [_] (.arith ..), h
-  | .caseWhen [_] (.and ..), h | .caseWhen [_] (.or ..), h | .caseWhen [_] (.not ..), h
-  | .caseWhen [_] (.isNull ..), h | .caseWhen [_] (.isNotNull ..), h | .caseWhen [_] (.caseWhen ..), h
-  | .caseWhen [_] (.size ..), h | .caseWhen [_] (.abs ..), h | .caseWhen [_] (.strPred ..), h
-  | .caseWhen [_] (.fn ..), h | .caseWhen [_] .countStar, h
-  | .caseWhen [_] (.agg ..), h | .caseWhen [_] (.exists ..), h | .caseWhen [_] (.sub ..), h => by
-    simp [Sql.Expr.strict] at h
-  | .caseWhen [_] (.lit (.bool _)), h | .caseWhen [_] (.lit (.int _)), h | .caseWhen [_] (.lit (.float _)), h
-  | .caseWhen [_] (.lit (.string _)), h => by simp [Sql.Expr.strict] at h
+  | .agg _ _, h | .exists _, h | .sub _, h | .array _, h | .fn _ _, h => by simp [Sql.Expr.strict] at h
 
 theorem nullFalse_false (db : Tables α) (k w : Nat) (T : Stack α) (hn : NullFrom k w T) :
     ∀ e : Sql.Expr, Sql.Expr.nullFalse k w e = true → isTrue (evalExpr db T [] e) = false
