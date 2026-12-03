@@ -1,4 +1,5 @@
 import Std.Data.HashSet
+import Std.Data.HashMap
 import CypherLean.Sparql.Algebra
 import CypherLean.Sparql.Functions
 
@@ -124,12 +125,24 @@ def dedupTerms (xs : Array Term) : Array Term := Id.run do
       out := out.push x
   return out
 
+/-- Triples of a graph indexed by subject and by object, for path evaluation. -/
+structure GIdx where
+  out : Std.HashMap Term (Array Triple) := {}
+  inn : Std.HashMap Term (Array Triple) := {}
+
+def GIdx.ofGraph (g : Graph) : GIdx :=
+  g.foldl (fun idx t =>
+    { out := idx.out.insert t.1 ((idx.out.getD t.1 #[]).push t)
+      inn := idx.inn.insert t.2.2 ((idx.inn.getD t.2.2 #[]).push t) }) {}
+
 /-- Nodes reachable from `x` along path `p` (backwards when `inv`), as a multiset. -/
-partial def reach (g : Graph) (p : Path) (x : Term) (inv : Bool) : Array Term :=
+partial def reach (g : GIdx) (p : Path) (x : Term) (inv : Bool) : Array Term :=
+  let outs := g.out.getD x #[]
+  let ins := g.inn.getD x #[]
   match p with
   | .iri i =>
-    if inv then g.filterMap fun (s, q, o) => if o == x && q == .iri i then some s else none
-    else g.filterMap fun (s, q, o) => if s == x && q == .iri i then some o else none
+    if inv then ins.filterMap fun (s, q, _) => if q == .iri i then some s else none
+    else outs.filterMap fun (_, q, o) => if q == .iri i then some o else none
   | .inv q => reach g q x (!inv)
   | .seq a b =>
     let (first, second) := if inv then (b, a) else (a, b)
@@ -142,16 +155,16 @@ partial def reach (g : Graph) (p : Path) (x : Term) (inv : Bool) : Array Term :=
     let notIn := fun (l : List String) (t : Term) => match t with
       | .iri i => !l.contains i | _ => true
     let forward := if !fwd.isEmpty || bwd.isEmpty then
-        (if inv then g.filterMap fun (s, q, o) => if o == x && notIn fwd q then some s else none
-         else g.filterMap fun (s, q, o) => if s == x && notIn fwd q then some o else none)
+        (if inv then ins.filterMap fun (s, q, _) => if notIn fwd q then some s else none
+         else outs.filterMap fun (_, q, o) => if notIn fwd q then some o else none)
       else #[]
     let backward := if !bwd.isEmpty then
-        (if inv then g.filterMap fun (s, q, o) => if s == x && notIn bwd q then some o else none
-         else g.filterMap fun (s, q, o) => if o == x && notIn bwd q then some s else none)
+        (if inv then outs.filterMap fun (_, q, o) => if notIn bwd q then some o else none
+         else ins.filterMap fun (s, q, _) => if notIn bwd q then some s else none)
       else #[]
     forward ++ backward
 where
-  closure (g : Graph) (q : Path) (start : Array Term) (inv : Bool) : Array Term := Id.run do
+  closure (g : GIdx) (q : Path) (start : Array Term) (inv : Bool) : Array Term := Id.run do
     let mut seen : Std.HashSet Term := {}
     let mut out := #[]
     let mut todo := start.toList
@@ -166,7 +179,8 @@ where
         todo := (reach g q y inv).toList ++ todo
     return out
 
-def evalPath (g : Graph) (s : PTerm) (p : Path) (o : PTerm) (seed : Sol) : Array Sol := Id.run do
+def evalPath (graph : Graph) (s : PTerm) (p : Path) (o : PTerm) (seed : Sol) : Array Sol := Id.run do
+  let g := GIdx.ofGraph graph
   let sT := resolvePT seed s
   let oT := resolvePT seed o
   let mut pairs : Array (Term × Term) := #[]
@@ -177,7 +191,7 @@ def evalPath (g : Graph) (s : PTerm) (p : Path) (o : PTerm) (seed : Sol) : Array
   | none, some y =>
     for x in reach g p y true do pairs := pairs.push (x, y)
   | none, none =>
-    for x in graphNodes g do
+    for x in graphNodes graph do
       for y in reach g p x false do pairs := pairs.push (x, y)
   let mut out := #[]
   for (x, y) in pairs do
