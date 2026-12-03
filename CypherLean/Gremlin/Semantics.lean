@@ -886,8 +886,12 @@ partial def collArg (a : Arg) (t : Traverser) (step : String) (mapOk : Bool) : M
     | .list _ | .set _ => return v
     | .map _ => if mapOk then return v
                 else throw s!"traversal argument for {step} step must yield an iterable type, encountered {← toStr v}"
-    | .null => throw s!"traversal argument for {step} step must yield an iterable type, not null"
-    | v => throw s!"traversal argument for {step} step must yield an iterable type, encountered {← toStr v}"
+    | .null =>
+      if mapOk then throw s!"{step} step expected provided argument to evaluate to a Map, encountered null"
+      throw s!"traversal argument for {step} step must yield an iterable type, not null"
+    | v =>
+      if mapOk then throw s!"{step} step expected provided argument to evaluate to a Map, encountered {← toStr v}"
+      throw s!"traversal argument for {step} step must yield an iterable type, encountered {← toStr v}"
   | a =>
     match ← argVal a with
     | v@(.list _) | v@(.set _) | v@(.map _) => return v
@@ -2373,7 +2377,7 @@ partial def applyStep (c : CStep) (ts : Array Traverser) (start : Bool) : M (Arr
         if n.toRat.2 != 1 then throw s!"Can't parse {n.toJavaString} as Date."
         return .date n.toRat.1
       | .date ms => return .date ms
-      | v => throw s!"asDate() can only take string or number, encountered {v.javaString}"
+      | v => throw s!"Can't parse {← toStr v} as Date."
   | "dateAdd" =>
     let unit ← match ← argVal c.args[0]! with
       | .token _ u => pure u
