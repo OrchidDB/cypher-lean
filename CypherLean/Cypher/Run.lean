@@ -12,11 +12,11 @@ namespace CypherLean.Cypher
 
 open Lean Value
 
-private structure WriteState where
+structure Snapshot where
   graph : Graph
   nextId : Nat
 
-private def WriteState.start (graph : Graph) : WriteState :=
+private def Snapshot.start (graph : Graph) : Snapshot :=
   ⟨graph, (graph.nodes.map (·.id) ++ graph.rels.map (·.id)).foldl max 0 + 1⟩
 
 section
@@ -30,8 +30,8 @@ private def propMap (env : Env) (row : Row) : Option Expr → m (List (String ×
     | .null => pure []
     | value => throw s!"properties must be a map, got {value.typeName}"
 
-private def createNode (env : Env) (state : WriteState) (row : Row) :
-    NodePat → m (WriteState × Row × Nat)
+private def createNode (env : Env) (state : Snapshot) (row : Row) :
+    NodePat → m (Snapshot × Row × Nat)
   | .mk binding labels props =>
     match binding.bind (row.lookup ·) with
     | some (.node id) =>
@@ -44,8 +44,8 @@ private def createNode (env : Env) (state : WriteState) (row : Row) :
       let graph := { state.graph with nodes := state.graph.nodes ++ [⟨id, labels.eraseDups, props⟩] }
       pure (⟨graph, id + 1⟩, binding.elim row (row.bindV · (.node id)), id)
 
-private def createPart (env : Env) (allowUndirected : Bool) (state : WriteState) (row : Row) :
-    PatternPart → m (WriteState × Row)
+private def createPart (env : Env) (allowUndirected : Bool) (state : Snapshot) (row : Row) :
+    PatternPart → m (Snapshot × Row)
   | PatternPart.mk pv (PatternElem.mk start chain) => do
     let (state, row, first) ← createNode env state row start
     let mut state := state
@@ -141,7 +141,7 @@ private def applyAction (env : Env) (row : Row) (graph : Graph) : SetItem → m 
     | value => throw s!"cannot set labels on {value.typeName}"
 
 private def mergeRow (env : Env) (part : PatternPart) (onCreate onMatch : List SetItem)
-    (acc : WriteState × List Row) (row : Row) : m (WriteState × List Row) := do
+    (acc : Snapshot × List Row) (row : Row) : m (Snapshot × List Row) := do
   let (state, output) := acc
   let env := { env with G := state.graph }
   let (keys, part) ← freezeMergePattern env row part
@@ -170,8 +170,8 @@ private def deleteRows (env : Env) (rows : List Row) (exprs : List Expr) : m Gra
     throw "DeleteConnectedNode"
   pure ⟨env.G.nodes.filter (!nodes.contains ·.id), remaining⟩
 
-private def execClauses (env : Env) (state : WriteState) (clauses : List Clause) :
-    m (WriteState × List Row) :=
+private def execClauses (env : Env) (state : Snapshot) (clauses : List Clause) :
+    m (Snapshot × List Row) :=
   clauses.foldlM (fun (state, rows) clause => do
     let env := { env with G := state.graph }
     match clause with
@@ -181,24 +181,33 @@ private def execClauses (env : Env) (state : WriteState) (clauses : List Clause)
         pure (state, output ++ [row])) (state, [])
     | .merge part onCreate onMatch =>
       rows.foldlM (mergeRow env part onCreate onMatch) (state, [])
+    | .set items =>
+      let graph ← rows.foldlM (fun graph row => items.foldlM (applyAction env row) graph) state.graph
+      pure ({ state with graph }, rows)
     | .delete exprs =>
       pure ({ state with graph := ← deleteRows env rows exprs }, rows)
     | clause => pure (state, ← evalClause env rows clause)) (state, [[]])
 
-private def execQuery (env : Env) : Query → m (Graph × List Row)
+private def execQuery (env : Env) (initial : Snapshot) : Query → m (Snapshot × List Row)
   | .mk first rest => do
-    let (state, rows) ← execClauses env (WriteState.start env.G) first
+    let (state, rows) ← execClauses env initial first
     let rows := if rest.any (!·.1) then distinctBy rowEquiv rows else rows
     let (state, rows) ← rest.foldlM (fun (state, rows) (all, clauses) => do
       let (state, next) ← execClauses env state clauses
       pure (state, if all then rows ++ next else distinctBy rowEquiv (rows ++ next))) (state, rows)
-    pure (state.graph, rows)
+    pure (state, rows)
 
 end
 
 /-- Evaluate fixture setup clauses and return the resulting graph and rows. -/
 def exec (params : List (String × Value)) (procs : Procs) (graph : Graph) (query : Query) :
-    Result (Graph × List Row) := execQuery ⟨graph, params, procs⟩ query
+    Result (Graph × List Row) :=
+  (execQuery (m := Result) ⟨graph, params, procs⟩ (Snapshot.start graph) query).map fun (state, rows) =>
+    (state.graph, rows)
+
+def execSnapshot (params : List (String × Value)) (state : Snapshot) (seed : Nat) (query : Query) :
+    Result (Snapshot × List Row) :=
+  (execQuery (m := RandomEval) ⟨state.graph, params, fun _ _ => none⟩ state query (mkStdGen seed)).map Prod.fst
 
 /-- A procedure given by a table, as the TCK declares them: rows whose input
 columns equal the arguments, projected to the output columns. -/
@@ -270,7 +279,7 @@ private def graphDelta (before after : Graph) : WireValue := Id.run do
   return WireValue.mkObj ([("+", counts before after), ("-", counts after before)].flatMap
     fun (sign, entries) => entries.map fun (name, n) => (sign ++ name, toWire n))
 
-private def scenarioRows (graph : Graph) (cols : List String) (rows : List Row) :
+def scenarioRows (graph : Graph) (cols : List String) (rows : List Row) :
     List (String × WireValue) :=
   let rows := if cols.isEmpty then [] else rows
   [("columns", toWire cols), ("rows", toWire (rows.map fun row =>
@@ -295,11 +304,12 @@ def specRun (j : WireValue) : Except String WireValue := do
   | .ok cols => do
     let observe := ((Wire.opt j "observe_writes").bind (·.getBool?.toOption)).getD false
     let env := ⟨G, params, procs⟩
-    match (execQuery (m := RandomEval) env q (mkStdGen seed)).map Prod.fst with
+    match (execQuery (m := RandomEval) env (Snapshot.start G) q (mkStdGen seed)).map Prod.fst with
     | .error msg =>
       let code := if msg == "MergeReadOwnWrites" then [("runtime_error_code", toWire msg)] else []
       pure (WireValue.mkObj (("runtime_error", toWire msg) :: code))
-    | .ok (graph, rows) => do
+    | .ok (state, rows) => do
+      let graph := state.graph
       if !observe then return WireValue.mkObj (scenarioRows graph cols rows)
       let controlQueries ← ((Wire.arr j "controls").toOption.getD #[]).mapM Wire.query
       let controls ← controlQueries.mapM fun control => do

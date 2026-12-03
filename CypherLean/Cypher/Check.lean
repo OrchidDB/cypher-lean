@@ -514,17 +514,17 @@ def checkCreateParts (input sc : Scope) : List PatternPart → CheckResult Scope
   | [] => pure sc
   | part :: rest => do checkCreateParts input (← checkWritePart input sc false part) rest
 
-def checkMergeActions (sc : Scope) : List SetItem → CheckResult Unit
+def checkSetItems (sc : Scope) : List SetItem → CheckResult Unit
   | [] => pure ()
   | .property v _ value :: rest | .properties v _ value :: rest => do
     let some kind := sc.kind? v | throw "UndefinedVariable"
     unless kind == .node || kind == .rel || kind == .any do throw "InvalidArgumentType"
     checkE sc .plain value
-    checkMergeActions sc rest
+    checkSetItems sc rest
   | .labels v _ :: rest => do
     let some kind := sc.kind? v | throw "UndefinedVariable"
     unless kind == .node || kind == .any do throw "InvalidArgumentType"
-    checkMergeActions sc rest
+    checkSetItems sc rest
 
 def checkClause (procs : ProcSigs) (paramNames : List String) (sc : Scope) (last : Bool) : Clause → CheckResult Scope
   | .match _ parts pred => do
@@ -575,9 +575,12 @@ def checkClause (procs : ProcSigs) (paramNames : List String) (sc : Scope) (last
   | .return proj => checkProjection sc false proj
   | .merge pattern onCreate onMatch => do
     let out ← checkWritePart sc sc true pattern
-    checkMergeActions out onCreate
-    checkMergeActions out onMatch
+    checkSetItems out onCreate
+    checkSetItems out onMatch
     pure (if last then [] else out)
+  | .set items => do
+    checkSetItems sc items
+    pure (if last then [] else sc)
   | .create parts => do
     let out ← checkCreateParts sc sc parts
     pure (if last then [] else out)

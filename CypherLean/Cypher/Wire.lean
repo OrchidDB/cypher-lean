@@ -196,6 +196,7 @@ partial def clause (j : WireValue) : Except String Clause := do
   | "return" => pure (.return (← projection (← field j "proj")))
   | "merge" => pure (.merge (← part (← field j "pattern"))
       (← (← arr j "onCreate").toList.mapM setItem) (← (← arr j "onMatch").toList.mapM setItem))
+  | "set" => pure (.set (← (← arr j "items").toList.mapM setItem))
   | "create" => pure (.create (← (← arr j "pattern").toList.mapM part))
   | "delete" => pure (.delete (← (← arr j "exprs").toList.mapM expr))
   | k => throw s!"unknown clause kind {k}"

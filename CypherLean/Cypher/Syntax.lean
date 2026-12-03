@@ -149,6 +149,7 @@ inductive Clause where
   | «with» (proj : Projection) (pred : Option Expr)
   | «return» (proj : Projection)
   | merge (pattern : PatternPart) (onCreate onMatch : List SetItem)
+  | set (items : List SetItem)
   /-- `CREATE pattern`. Used by fixtures and mixed update scenarios. -/
   | create (pattern : List PatternPart)
   /-- `DELETE exprs`. Used by fixtures and mixed update scenarios. -/

@@ -512,7 +512,7 @@ private partial def projection : P WireValue := do
   pure (obj [("distinct", toWire distinct), ("star", toWire star), ("items", arr items),
     ("order", arr order), ("skip", skip), ("limit", limit)])
 
-private partial def mergeSetItem : P WireValue := do
+private partial def setItem : P WireValue := do
   let v := ("var", toWire (← name))
   if ← accept "." then
     let key ← name
@@ -548,9 +548,10 @@ private partial def clause : P WireValue := do
       let create ← accept "CREATE"
       unless create do expect "MATCH"
       expect "SET"
-      let items ← separated mergeSetItem
+      let items ← separated setItem
       if create then onCreate := onCreate ++ items else onMatch := onMatch ++ items
     return tag "merge" [("pattern", pattern), ("onCreate", arr onCreate), ("onMatch", arr onMatch)]
+  if ← accept "SET" then return tag "set" [("items", arr (← separated setItem))]
   if ← accept "CREATE" then return tag "create" [("pattern", arr (← separated patternPart))]
   if ← accept "DELETE" then return tag "delete" [("exprs", arr (← separated (expr 1)))]
   if ← accept "CALL" then

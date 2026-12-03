@@ -273,15 +273,22 @@ def main():
     p.add_argument('--out', type=Path)
     p.add_argument('--catalog', type=Path, default=CATALOG)
     p.add_argument('--merge', action='store_true', help='Run the MERGE feature scenarios')
+    p.add_argument('--postgres-graph-probe', type=Path,
+                   help='Run MERGE through the public OrchidDB PostgreSQL graph API')
     a = p.parse_args()
     if a.seed < 0: p.error('--seed must be nonnegative')
+    if a.postgres_graph_probe and not a.merge:
+        p.error('--postgres-graph-probe requires --merge')
     cases = [c for c in json.loads(a.catalog.read_text())['cases'] if c['suite'] == 'opencypher' and a.filter in c['id']]
     if a.merge:
         cases = [c for c in cases if '/clauses/merge/' in c['id']]
         if not cases: p.error('no MERGE scenarios matched')
     if a.limit: cases = cases[:a.limit]
-    start = lambda: subprocess.Popen([str(BINARY), '--spec-server'], stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    command = ([str(a.postgres_graph_probe.resolve()), str(BINARY)] if a.postgres_graph_probe
+               else [str(BINARY), '--spec-server'])
+    encode, decode = (json.dumps, json.loads) if a.postgres_graph_probe else (sexp.dumps, sexp.loads)
+    start = lambda: subprocess.Popen(command, stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, text=True)
     server = start()
     results, counts = [], Counter()
     for c in cases:
@@ -294,15 +301,20 @@ def main():
         msg, expect = built
         msg['seed'] = a.seed
         try:
-            server.stdin.write(sexp.dumps(msg) + '\n'); server.stdin.flush()
-            reply = sexp.loads(server.stdout.readline())
+            server.stdin.write(encode(msg) + '\n'); server.stdin.flush()
+            reply = decode(server.stdout.readline())
         except (BrokenPipeError, ValueError):
-            server.kill(); server = start()
+            if a.postgres_graph_probe:
+                raise RuntimeError(f"PostgreSQL graph probe stopped during {c['id']}")
+            server.kill()
+            server.wait()
+            server = start()
             reply = {'error': 'spec server crashed'}
         status, detail = (judge_merge if a.merge else judge)(reply, expect)
         counts[status] += 1
         results.append({'id': c['id'], 'status': status, 'query': msg['query'], 'detail': detail})
-    server.stdin.close(); server.wait()
+    server.stdin.close()
+    if server.wait(): raise RuntimeError(f"Conformance runner exited with status {server.returncode}")
     for k, v in sorted(counts.items()): print(f'{v:6d}  {k}')
     shown = 0
     for r in results:
