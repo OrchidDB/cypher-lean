@@ -4,94 +4,201 @@ import CypherLean.Cypher.Check
 /-!
 # Running the specification on conformance scenarios
 
-`CREATE` here only builds fixtures for the TCK: it is not part of the
-specification and no theorem mentions it. Reading clauses use the
-specification's `evalClause` unchanged.
+Reading clauses use the read-only evaluator. Updates carry an immutable graph
+through the rows of a clause so later rows observe earlier writes.
 -/
 
 namespace CypherLean.Cypher
 
 open Lean Value
 
-/-- The next unused id, shared by nodes and relationships. -/
-def Graph.freshId (G : Graph) : Nat :=
-  (G.nodes.map (·.id) ++ G.rels.map (·.id)).foldl max 0 + 1
+private structure WriteState where
+  graph : Graph
+  nextId : Nat
 
-def propMap (E : Env) (r : Row) : Option Expr → Result (List (String × Value))
-  | none => .ok []
-  | some e => do
-    match ← evalE E none r e with
-    | .map es => pure (es.filter (!·.2.isNull))
+private def WriteState.start (graph : Graph) : WriteState :=
+  ⟨graph, (graph.nodes.map (·.id) ++ graph.rels.map (·.id)).foldl max 0 + 1⟩
+
+section
+variable {m : Type → Type} [Monad m] [MonadExceptOf Err m] [EvalEffects m]
+
+private def propMap (env : Env) (row : Row) : Option Expr → m (List (String × Value))
+  | none => pure []
+  | some expr => do
+    match ← evalE env none row expr with
+    | .map props => pure (props.filter (!·.2.isNull))
     | .null => pure []
-    | v => throw s!"properties must be a map, got {v.typeName}"
+    | value => throw s!"properties must be a map, got {value.typeName}"
 
-/-- Create (or reuse, when bound) the node of a node pattern. -/
-def createNode (params : List (String × Value)) (procs : Procs) (G : Graph) (r : Row) :
-    NodePat → Result (Graph × Row × Nat)
-  | .mk v ls pm =>
-    match v.bind (r.lookup ·) with
-    | some (.node i) => .ok (G, r, i)
-    | some w => .error s!"cannot create a node from {w.typeName}"
+private def createNode (env : Env) (state : WriteState) (row : Row) :
+    NodePat → m (WriteState × Row × Nat)
+  | .mk binding labels props =>
+    match binding.bind (row.lookup ·) with
+    | some (.node id) =>
+      if (state.graph.node? id).isSome then pure (state, row, id)
+      else throw "cannot attach a relationship to a deleted node"
+    | some value => throw s!"cannot create a node from {value.typeName}"
     | none => do
-      let ps ← propMap ⟨G, params, procs⟩ r pm
-      let i := G.freshId
-      let G' := { G with nodes := G.nodes ++ [⟨i, ls.eraseDups, ps⟩] }
-      pure (G', (match v with | some x => r.bindV x (.node i) | none => r), i)
+      let props ← propMap { env with G := state.graph } row props
+      let id := state.nextId
+      let graph := { state.graph with nodes := state.graph.nodes ++ [⟨id, labels.eraseDups, props⟩] }
+      pure (⟨graph, id + 1⟩, binding.elim row (row.bindV · (.node id)), id)
 
-def createElem (params : List (String × Value)) (procs : Procs) (G : Graph) (r : Row)
-    (pe : PatternElem) : Result (Graph × Row × Nat × List (Nat × Nat)) :=
-  match pe with
-  | .mk start chain => do
-    let (G, r, s) ← createNode params procs G r start
-    chain.foldlM (fun (acc : Graph × Row × Nat × List (Nat × Nat)) (rp, np) => do
-      let (G, r, cur, st) := acc
-      let (G, r, nxt) ← createNode params procs G r np
-      match rp with
-      | .mk v types _ dir pm =>
-        let ty ← match types with
-          | [t] => pure t
-          | _ => throw "CREATE needs exactly one relationship type"
-        let ps ← propMap ⟨G, params, procs⟩ r pm
-        let i := G.freshId
+private def createPart (env : Env) (allowUndirected : Bool) (state : WriteState) (row : Row) :
+    PatternPart → m (WriteState × Row)
+  | PatternPart.mk pv (PatternElem.mk start chain) => do
+    let (state, row, first) ← createNode env state row start
+    let mut state := state
+    let mut row := row
+    let mut current := first
+    let mut steps := []
+    for step in chain do
+      match step.1 with
+      | .mk binding types range dir props =>
+        let [relType] := types | throw "creation requires exactly one relationship type"
+        if range.isSome then throw "cannot create a variable-length relationship"
+        let (nextState, nextRow, next) ← createNode env state row step.2
+        let props ← propMap { env with G := nextState.graph } nextRow props
         let (src, dst) ← match dir with
-          | .right => pure (cur, nxt)
-          | .left => pure (nxt, cur)
-          | .both => throw "CREATE needs a directed relationship"
-        let G := { G with rels := G.rels ++ [⟨i, ty, src, dst, ps⟩] }
-        let r := match v with | some x => r.bindV x (.rel i) | none => r
-        pure (G, r, nxt, st ++ [(i, nxt)])) (G, r, s, [])
+          | .left => pure (next, current)
+          | .right => pure (current, next)
+          | .both =>
+            if allowUndirected then pure (current, next)
+            else throw "CREATE needs a directed relationship"
+        let id := nextState.nextId
+        let graph := { nextState.graph with rels := nextState.graph.rels ++ [⟨id, relType, src, dst, props⟩] }
+        state := ⟨graph, id + 1⟩
+        row := binding.elim nextRow (nextRow.bindV · (.rel id))
+        steps := (id, next) :: steps
+        current := next
+    return (state, pv.elim row (row.bindV · (.path first steps.reverse)))
 
-def createRow (params : List (String × Value)) (procs : Procs) (G : Graph) (r : Row)
-    (parts : List PatternPart) : Result (Graph × Row) :=
-  parts.foldlM (fun (acc : Graph × Row) part => do
-    match part with
-    | .mk pv pe =>
-      let (G, r, s, st) ← createElem params procs acc.1 acc.2 pe
-      pure (G, match pv with | some p => r.bindV p (.path s st) | none => r)) (G, r)
+/-- Materialize a MERGE key once per input row, before trying either arm. -/
+private def freezeProps (env : Env) (row : Row) (slotPrefix : String) (keys : Row) :
+    Option Expr → m (Row × Option Expr)
+  | none => pure (keys, none)
+  | some expr => do
+    let value ← evalE env none row expr
+    let .map props := value | throw s!"pattern properties must be a map, got {value.typeName}"
+    if props.any (·.2.isNull) then throw "MergeReadOwnWrites"
+    let slot := slotPrefix ++ toString keys.length
+    pure ((slot, value) :: keys, some (.var slot))
+
+private def freezeMergePattern (env : Env) (row : Row) (part : PatternPart) :
+    m (Row × PatternPart) := do
+  match part with
+  | .mk pv (.mk (.mk v labels props) chain) => do
+    -- Longer than any source binding, including quoted identifiers.
+    let longest := ((row.map Prod.fst ++ part.vars).map String.length).foldl max 0
+    let slotPrefix := String.mk (List.replicate (longest + 1) '_')
+    let (keys, props) ← freezeProps env row slotPrefix [] props
+    let mut keys := keys
+    let mut frozen := []
+    for step in chain do
+      match step.1, step.2 with
+      | .mk rv types range dir rp, .mk nv labels np =>
+        let (next, rp) ← freezeProps env row slotPrefix keys rp
+        let (next, np) ← freezeProps env row slotPrefix next np
+        keys := next
+        frozen := (.mk rv types range dir rp, .mk nv labels np) :: frozen
+    return (keys, .mk pv (.mk (.mk v labels props) frozen.reverse))
+
+private def updateProperties (graph : Graph) (target : Value)
+    (update : List (String × Value) → List (String × Value)) : m Graph :=
+  match target with
+  | .null => pure graph
+  | .node id => pure { graph with nodes := graph.nodes.map fun node =>
+      if node.id == id then { node with props := update node.props } else node }
+  | .rel id => pure { graph with rels := graph.rels.map fun rel =>
+      if rel.id == id then { rel with props := update rel.props } else rel }
+  | value => throw s!"cannot set properties on {value.typeName}"
+
+private def patchProperties (before patch : List (String × Value)) : List (String × Value) :=
+  patch.foldl (fun props (key, value) =>
+    let rest := props.filter (·.1 != key)
+    if value.isNull then rest else rest ++ [(key, value)]) before
+
+private def actionProperties (env : Env) : Value → m (List (String × Value))
+  | .map props => pure props
+  | .node id => pure ((env.G.node? id).map (·.props) |>.getD [])
+  | .rel id => pure ((env.G.rel? id).map (·.props) |>.getD [])
+  | value => throw s!"cannot assign properties from {value.typeName}"
+
+private def applyAction (env : Env) (row : Row) (graph : Graph) : SetItem → m Graph
+  | .property binding key expr => do
+    let value ← evalE { env with G := graph } none row expr
+    updateProperties graph (lookupProp row binding) (patchProperties · [(key, value)])
+  | .properties binding replace expr => do
+    let env := { env with G := graph }
+    let props ← actionProperties env (← evalE env none row expr)
+    updateProperties graph (lookupProp row binding) fun before =>
+      patchProperties (if replace then [] else before) props
+  | .labels binding labels =>
+    match lookupProp row binding with
+    | .null => pure graph
+    | .node id => pure { graph with nodes := graph.nodes.map fun node =>
+        if node.id == id then { node with labels := (node.labels ++ labels).eraseDups } else node }
+    | value => throw s!"cannot set labels on {value.typeName}"
+
+private def mergeRow (env : Env) (part : PatternPart) (onCreate onMatch : List SetItem)
+    (acc : WriteState × List Row) (row : Row) : m (WriteState × List Row) := do
+  let (state, output) := acc
+  let env := { env with G := state.graph }
+  let (keys, part) ← freezeMergePattern env row part
+  let row := row ++ keys
+  let hits ← matchParts env row [] [part]
+  let (state, rows, actions) ← if hits.isEmpty then do
+      let (state, created) ← createPart env true state row part
+      pure (state, [created], onCreate)
+    else pure (state, hits.map Prod.fst, onMatch)
+  let rows := rows.map fun r => r.filter (!keys.has ·.1)
+  let graph ← rows.foldlM (fun graph row => actions.foldlM (applyAction env row) graph) state.graph
+  pure ({ state with graph }, output ++ rows)
+
+private def deleteRows (env : Env) (rows : List Row) (exprs : List Expr) : m Graph := do
+  let targets ← rows.flatMapM fun row => exprs.mapM (evalE env none row)
+  let mut nodes := []
+  let mut rels := []
+  for target in targets do
+    match target with
+    | .node id => nodes := id :: nodes
+    | .rel id => rels := id :: rels
+    | .null => pure ()
+    | value => throw s!"cannot delete {value.typeName}"
+  let remaining := env.G.rels.filter (!rels.contains ·.id)
+  if remaining.any (fun rel => nodes.contains rel.src || nodes.contains rel.dst) then
+    throw "DeleteConnectedNode"
+  pure ⟨env.G.nodes.filter (!nodes.contains ·.id), remaining⟩
+
+private def execClauses (env : Env) (state : WriteState) (clauses : List Clause) :
+    m (WriteState × List Row) :=
+  clauses.foldlM (fun (state, rows) clause => do
+    let env := { env with G := state.graph }
+    match clause with
+    | .create parts =>
+      rows.foldlM (fun (state, output) row => do
+        let (state, row) ← parts.foldlM (fun (state, row) => createPart env false state row) (state, row)
+        pure (state, output ++ [row])) (state, [])
+    | .merge part onCreate onMatch =>
+      rows.foldlM (mergeRow env part onCreate onMatch) (state, [])
+    | .delete exprs =>
+      pure ({ state with graph := ← deleteRows env rows exprs }, rows)
+    | clause => pure (state, ← evalClause env rows clause)) (state, [[]])
+
+private def execQuery (env : Env) : Query → m (Graph × List Row)
+  | .mk first rest => do
+    let (state, rows) ← execClauses env (WriteState.start env.G) first
+    let rows := if rest.any (!·.1) then distinctBy rowEquiv rows else rows
+    let (state, rows) ← rest.foldlM (fun (state, rows) (all, clauses) => do
+      let (state, next) ← execClauses env state clauses
+      pure (state, if all then rows ++ next else distinctBy rowEquiv (rows ++ next))) (state, rows)
+    pure (state.graph, rows)
+
+end
 
 /-- Evaluate fixture setup clauses and return the resulting graph and rows. -/
-def exec (params : List (String × Value)) (procs : Procs) (G : Graph) (q : Query) :
-    Result (Graph × List Row) :=
-  match q with
-  | .mk first [] => do
-    first.foldlM (fun (acc : Graph × List Row) c => do
-      let (G, t) := acc
-      match c with
-      | .create parts =>
-        t.foldlM (fun (acc : Graph × List Row) r => do
-          let (G', r') ← createRow params procs acc.1 r parts
-          pure (G', acc.2 ++ [r'])) (G, [])
-      | .delete exprs =>
-        let G' ← t.foldlM (fun G r =>
-          exprs.foldlM (fun G e => do
-            match ← evalE ⟨G, params, procs⟩ none r e with
-            | .rel i => pure { G with rels := G.rels.filter (·.id != i) }
-            | .node i => pure { G with nodes := G.nodes.filter (·.id != i) }
-            | .null => pure G
-            | _ => pure G) G) G
-        pure (G', t)
-      | c => do pure (G, ← evalClause ⟨G, params, procs⟩ t c)) (G, [[]])
-  | q => do pure (G, ← run ⟨G, params, procs⟩ q)
+def exec (params : List (String × Value)) (procs : Procs) (graph : Graph) (query : Query) :
+    Result (Graph × List Row) := execQuery ⟨graph, params, procs⟩ query
 
 /-- A procedure given by a table, as the TCK declares them: rows whose input
 columns equal the arguments, projected to the output columns. -/
@@ -149,6 +256,26 @@ def setupGraph (params : List (String × Value)) (procs : Procs) (setup : List Q
     Result Graph :=
   setup.foldlM (fun graph q => do pure (← exec params procs graph q).1) ⟨[], []⟩
 
+private def graphDelta (before after : Graph) : WireValue := Id.run do
+  let labels (graph : Graph) := (graph.nodes.flatMap (·.labels)).eraseDups
+  let properties (graph : Graph) :=
+    (graph.nodes.flatMap fun n => n.props.map fun (key, value) => (n.id, key, Wire.render graph value)) ++
+    (graph.rels.flatMap fun r => r.props.map fun (key, value) => (r.id, key, Wire.render graph value))
+  let countNew {α : Type} [BEq α] (old new : List α) := (new.filter (!old.contains ·)).length
+  let counts (old new : Graph) := [
+    ("nodes", countNew (old.nodes.map (·.id)) (new.nodes.map (·.id))),
+    ("relationships", countNew (old.rels.map (·.id)) (new.rels.map (·.id))),
+    ("labels", countNew (labels old) (labels new)),
+    ("properties", countNew (properties old) (properties new))]
+  return WireValue.mkObj ([("+", counts before after), ("-", counts after before)].flatMap
+    fun (sign, entries) => entries.map fun (name, n) => (sign ++ name, toWire n))
+
+private def scenarioRows (graph : Graph) (cols : List String) (rows : List Row) :
+    List (String × WireValue) :=
+  let rows := if cols.isEmpty then [] else rows
+  [("columns", toWire cols), ("rows", toWire (rows.map fun row =>
+    cols.map fun col => Wire.render graph (lookupProp row col)))]
+
 /-- One TCK scenario: setup queries, then the query, all as AST JSON. -/
 def specRun (j : WireValue) : Except String WireValue := do
   let ps ← (match Wire.opt j "procedures" with
@@ -165,15 +292,21 @@ def specRun (j : WireValue) : Except String WireValue := do
   let sigs : ProcSigs := fun n => (ps.find? (·.name.toLower == n)).map fun p => (p.inputs, p.inputTypes, p.outputs)
   match checkWithParams sigs (params.map (·.1)) q with
   | .error code => pure (WireValue.mkObj [("compile_error", code)])
-  | .ok cols =>
-  match runWithRandom ⟨G, params, procs⟩ (mkStdGen seed) q with
-  | .error msg => pure (WireValue.mkObj [("runtime_error", msg)])
-  | .ok rows =>
-    -- A query without RETURN (a standalone void CALL) has no result rows.
-    let rows := if cols.isEmpty then [] else rows
-    pure (WireValue.mkObj [
-      ("columns", toWire cols),
-      ("rows", .arr (rows.map fun r =>
-        WireValue.arr (cols.map fun c => Wire.render G ((r.lookup c).getD .null)).toArray).toArray)])
+  | .ok cols => do
+    let observe := ((Wire.opt j "observe_writes").bind (·.getBool?.toOption)).getD false
+    let env := ⟨G, params, procs⟩
+    match (execQuery (m := RandomEval) env q (mkStdGen seed)).map Prod.fst with
+    | .error msg =>
+      let code := if msg == "MergeReadOwnWrites" then [("runtime_error_code", toWire msg)] else []
+      pure (WireValue.mkObj (("runtime_error", toWire msg) :: code))
+    | .ok (graph, rows) => do
+      if !observe then return WireValue.mkObj (scenarioRows graph cols rows)
+      let controlQueries ← ((Wire.arr j "controls").toOption.getD #[]).mapM Wire.query
+      let controls ← controlQueries.mapM fun control => do
+        let cols ← checkWithParams sigs (params.map (·.1)) control
+        let rows ← runWithRandom { env with G := graph } (mkStdGen seed) control
+        pure (WireValue.mkObj (scenarioRows graph cols rows))
+      return WireValue.mkObj (scenarioRows graph cols rows ++ [
+        ("effects", graphDelta G graph), ("controls", .arr controls)])
 
 end CypherLean.Cypher

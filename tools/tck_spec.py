@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Run the pinned openCypher TCK against the Lean specification (Cypher.Semantics).
 
-Read-only scenarios only: the executed query must not update the graph. Setup
-queries (`having executed:`) run through the fixture-only CREATE in Cypher.Run.
+Runs read-only scenarios by default. With --merge, verifies the MERGE scenarios,
+including their graph changes and control queries.
 Expected values are parsed with the TCK value grammar of
 orchiddb/conformance/upstream/cypher.py (copied: that module imports the Neo4j
 driver at load time).
@@ -163,15 +163,18 @@ CREATE (b1)-[:FRIEND]->(b2), (b2)-[:FRIEND]->(b3), (b3)-[:FRIEND]->(b4), (b4)-[:
 UPDATING = re.compile(r'\b(CREATE|MERGE|SET|DELETE|REMOVE|DETACH)\b', re.I)
 
 
-def scenario(case):
+def scenario(case, *, merge=False):
     """Message for the spec server, or a skip reason."""
     msg = {'op': 'scenario', 'setup': [], 'params': {}, 'procedures': []}
     expect = None
+    effects = {sign + key: 0 for sign in '+-' for key in ('nodes', 'relationships', 'labels', 'properties')}
+    controls, control_results = [], []
     for s in case['steps']:
         t = s['text']
         if t == 'having executed:': msg['setup'].append(s['doc'])
         elif t == 'parameters are:': msg['params'] = {r[0]: to_wire(value(r[1])) for r in s['table']}
         elif t == 'executing query:': msg['query'] = s['doc']
+        elif t == 'executing control query:' and merge: controls.append(s['doc'])
         elif re.fullmatch(r'the binary-tree-[12] graph', t):
             name = t.split()[1]
             graph_file = CATALOG.parent / 'cache/opencypher/tck/graphs' / name / f'{name}.cypher'
@@ -191,18 +194,24 @@ def scenario(case):
             msg['procedures'].append({'name': m[1].strip(), 'inputs': ins, 'input_types': in_types, 'outputs': outs, 'rows': rows})
         elif t.startswith('the result should be'):
             table = s.get('table', [])
-            expect = {'kind': 'rows', 'ordered': t == 'the result should be, in order:',
-                      'unordered_lists': 'ignoring element order' in t,
-                      'columns': table[0] if table else [],
-                      'rows': [[value(x) for x in r] for r in table[1:]]}
-        elif t == 'the result should be empty': expect = {'kind': 'rows', 'ordered': False,
-                                                         'unordered_lists': False, 'columns': None, 'rows': []}
+            rows = {'kind': 'rows', 'ordered': t == 'the result should be, in order:',
+                    'unordered_lists': 'ignoring element order' in t,
+                    'columns': table[0] if table else [],
+                    'rows': [[value(x) for x in r] for r in table[1:]]}
+            if controls: control_results.append(rows)
+            else: expect = rows
         elif re.match(r'an? \w+ should be raised', t):
             m = re.fullmatch(r'an? (\w+) should be raised at (compile time|runtime|any time): (\w+|\*)', t)
             expect = {'kind': 'error', 'type': m[1], 'phase': m[2], 'detail': m[3]}
-        elif t.startswith('the side effects should be'): return None, 'updates'
-    if UPDATING.search(msg['query']): return None, 'updates'
+        elif t.startswith('the side effects should be'):
+            if not merge: return None, 'updates'
+            effects.update((kind, int(count)) for kind, count in s['table'])
+    if not merge and UPDATING.search(msg['query']): return None, 'updates'
     if expect is None: return None, 'no expectation'
+    if merge:
+        if len(controls) != len(control_results): raise ValueError(f"Missing control result for {case['id']}")
+        msg.update(observe_writes=True, controls=controls)
+        expect.update(effects=effects, controls=control_results)
     return (msg, expect), None
 
 
@@ -231,6 +240,30 @@ def judge(reply, expect):
     return 'fail', {'expected': expect['rows'], 'actual': got}
 
 
+def judge_merge(reply, expect):
+    status, detail = judge(reply, expect)
+    if status != 'pass':
+        return status, detail
+    if expect['kind'] == 'error':
+        phase = expect['phase']
+        if 'parse_error' in reply and phase == 'runtime':
+            return 'error-phase', 'parse error, expected runtime error'
+        code = reply.get('runtime_error_code', reply.get('parse_error_code', reply.get('compile_error')))
+        if expect['detail'] not in ('*', code):
+            return 'wrong-error', {'expected': expect['detail'], 'actual': code}
+        return status, detail
+    if reply.get('effects') != expect['effects']:
+        return 'side-effects', {'expected': expect['effects'], 'actual': reply.get('effects')}
+    controls = reply.get('controls', [])
+    if len(controls) != len(expect['controls']):
+        return 'control-count', {'expected': len(expect['controls']), 'actual': len(controls)}
+    for actual, wanted in zip(controls, expect['controls']):
+        status, detail = judge(actual, wanted)
+        if status != 'pass':
+            return 'control-result', detail
+    return 'pass', None
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('--filter', default='')
@@ -239,16 +272,20 @@ def main():
     p.add_argument('--seed', type=int, default=0, help='Initial random seed for each scenario')
     p.add_argument('--out', type=Path)
     p.add_argument('--catalog', type=Path, default=CATALOG)
+    p.add_argument('--merge', action='store_true', help='Run the MERGE feature scenarios')
     a = p.parse_args()
     if a.seed < 0: p.error('--seed must be nonnegative')
     cases = [c for c in json.loads(a.catalog.read_text())['cases'] if c['suite'] == 'opencypher' and a.filter in c['id']]
+    if a.merge:
+        cases = [c for c in cases if '/clauses/merge/' in c['id']]
+        if not cases: p.error('no MERGE scenarios matched')
     if a.limit: cases = cases[:a.limit]
     start = lambda: subprocess.Popen([str(BINARY), '--spec-server'], stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     server = start()
     results, counts = [], Counter()
     for c in cases:
-        built, skip = scenario(c)
+        built, skip = scenario(c, merge=a.merge)
         if skip:
             status = 'skip: ' + skip
             counts[status] += 1
@@ -262,7 +299,7 @@ def main():
         except (BrokenPipeError, ValueError):
             server.kill(); server = start()
             reply = {'error': 'spec server crashed'}
-        status, detail = judge(reply, expect)
+        status, detail = (judge_merge if a.merge else judge)(reply, expect)
         counts[status] += 1
         results.append({'id': c['id'], 'status': status, 'query': msg['query'], 'detail': detail})
     server.stdin.close(); server.wait()
@@ -272,7 +309,7 @@ def main():
         if r['status'] != 'pass' and not r['status'].startswith('skip: ') and shown < a.show_failures:
             print('---', r['id'], r['status']); print(r['query']); print(json.dumps(r['detail'])[:600]); shown += 1
     if a.out: a.out.write_text(json.dumps(results, indent=1))
-    return int(any(status not in ('pass', 'skip: updates') for status in counts))
+    return int(any(status != 'pass' and (a.merge or status != 'skip: updates') for status in counts))
 
 
 if __name__ == '__main__':

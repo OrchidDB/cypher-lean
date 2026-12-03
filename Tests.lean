@@ -233,6 +233,14 @@ private def regressions : IO Unit := do
     let grouped ← Cypher.specRun (request.setObjVal! "query" grouped)
     let ungrouped ← Cypher.specRun (request.setObjVal! "query" ungrouped)
     require (grouped == ungrouped) "aggregation evaluated random grouping keys twice"
+    let query ← parseWire "MERGE (n:N {x: rand()}) RETURN n.x AS x, rand() AS next"
+    let merged ← Cypher.specRun (request.setObjVal! "query" query)
+    let query ← parseWire "RETURN rand() AS x, rand() AS next"
+    let reference ← Cypher.specRun (request.setObjVal! "query" query)
+    require (merged == reference) "MERGE evaluated the pattern properties more than once"
+    match compileText mapping "MERGE (n:N) ON CREATE SET n:New RETURN n" with
+    | .error error => require (error.startsWith "MERGE is a write clause") error
+    | .ok _ => throw "read-only lowering accepted MERGE"
 
 def main : IO Unit := do
   let parser ← fixtures "tests/golden/parser.jsonl"

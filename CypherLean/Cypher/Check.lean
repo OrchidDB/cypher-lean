@@ -478,6 +478,54 @@ def checkProjection (sc : Scope) (isWith : Bool) : Projection → CheckResult Sc
     checkConst limit
     pure projected
 
+def checkWriteNode (input sc : Scope) (allowBound : Bool) : NodePat → CheckResult Scope
+  | .mk v labels props => do
+    if let some x := v then
+      if let some kind := sc.kind? x then
+        unless allowBound && labels.isEmpty && props.isNone do throw "VariableAlreadyBound"
+        unless kind == .node || kind == .any do throw "VariableTypeConflict"
+        return sc
+    checkProps input props
+    pure (v.elim sc (sc.add · .node))
+
+def checkWriteChain (input sc : Scope) (merge : Bool) :
+    List (RelPat × NodePat) → CheckResult Scope
+  | [] => pure sc
+  | (.mk v types range dir props, node) :: chain => do
+    if v.any (fun name => (sc.kind? name).isSome) then throw "VariableAlreadyBound"
+    unless types.length == 1 do throw "NoSingleRelationshipType"
+    if range.isSome then throw "CreatingVarLength"
+    if !merge && (match dir with | .both => true | _ => false) then
+      throw "RequiresDirectedRelationship"
+    checkProps input props
+    let sc := v.elim sc (sc.add · .rel)
+    checkWriteChain input (← checkWriteNode input sc true node) merge chain
+
+def checkWritePart (input sc : Scope) (merge : Bool) : PatternPart → CheckResult Scope
+  | .mk path (.mk start chain) => do
+    let sc ← checkWriteNode input sc (!merge || !chain.isEmpty) start
+    let out ← checkWriteChain input sc merge chain
+    if let some p := path then
+      if (out.kind? p).isSome then throw "VariableAlreadyBound"
+      return out.add p .path
+    pure out
+
+def checkCreateParts (input sc : Scope) : List PatternPart → CheckResult Scope
+  | [] => pure sc
+  | part :: rest => do checkCreateParts input (← checkWritePart input sc false part) rest
+
+def checkMergeActions (sc : Scope) : List SetItem → CheckResult Unit
+  | [] => pure ()
+  | .property v _ value :: rest | .properties v _ value :: rest => do
+    let some kind := sc.kind? v | throw "UndefinedVariable"
+    unless kind == .node || kind == .rel || kind == .any do throw "InvalidArgumentType"
+    checkE sc .plain value
+    checkMergeActions sc rest
+  | .labels v _ :: rest => do
+    let some kind := sc.kind? v | throw "UndefinedVariable"
+    unless kind == .node || kind == .any do throw "InvalidArgumentType"
+    checkMergeActions sc rest
+
 def checkClause (procs : ProcSigs) (paramNames : List String) (sc : Scope) (last : Bool) : Clause → CheckResult Scope
   | .match _ parts pred => do
     let (sc, _) ← checkParts sc [] parts
@@ -525,7 +573,17 @@ def checkClause (procs : ProcSigs) (paramNames : List String) (sc : Scope) (last
     checkOptE visible .plain pred
     pure out
   | .return proj => checkProjection sc false proj
-  | .create _ | .delete _ => pure sc
+  | .merge pattern onCreate onMatch => do
+    let out ← checkWritePart sc sc true pattern
+    checkMergeActions out onCreate
+    checkMergeActions out onMatch
+    pure (if last then [] else out)
+  | .create parts => do
+    let out ← checkCreateParts sc sc parts
+    pure (if last then [] else out)
+  | .delete exprs => do
+    checkEs sc .plain exprs
+    pure (if last then [] else sc)
 
 def checkClauses (procs : ProcSigs) (paramNames : List String) (sc : Scope) : List Clause → CheckResult Scope
   | [] => pure sc

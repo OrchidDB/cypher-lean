@@ -168,6 +168,14 @@ partial def projection (j : WireValue) : Except String Projection := do
     | none => pure none
   pure (.mk (← bool j "distinct") (← bool j "star") items order (← oe "skip") (← oe "limit"))
 
+private partial def setItem (j : WireValue) : Except String SetItem := do
+  let v ← str j "var"
+  match ← str j "k" with
+  | "setProperty" => pure (.property v (← str j "key") (← expr (← field j "value")))
+  | "setProperties" => pure (.properties v (← bool j "replace") (← expr (← field j "value")))
+  | "setLabels" => pure (.labels v (← strs j "labels"))
+  | k => throw s!"unknown SET item kind {k}"
+
 partial def clause (j : WireValue) : Except String Clause := do
   let pred : Except String (Option Expr) := match opt j "pred" with
     | some p => some <$> expr p
@@ -186,6 +194,8 @@ partial def clause (j : WireValue) : Except String Clause := do
     pure (.call (← str j "proc") args yields (← pred))
   | "with" => pure (.with (← projection (← field j "proj")) (← pred))
   | "return" => pure (.return (← projection (← field j "proj")))
+  | "merge" => pure (.merge (← part (← field j "pattern"))
+      (← (← arr j "onCreate").toList.mapM setItem) (← (← arr j "onMatch").toList.mapM setItem))
   | "create" => pure (.create (← (← arr j "pattern").toList.mapM part))
   | "delete" => pure (.delete (← (← arr j "exprs").toList.mapM expr))
   | k => throw s!"unknown clause kind {k}"

@@ -512,6 +512,20 @@ private partial def projection : P WireValue := do
   pure (obj [("distinct", toWire distinct), ("star", toWire star), ("items", arr items),
     ("order", arr order), ("skip", skip), ("limit", limit)])
 
+private partial def mergeSetItem : P WireValue := do
+  let v := ("var", toWire (← name))
+  if ← accept "." then
+    let key ← name
+    expect "="
+    return tag "setProperty" [v, ("key", toWire key), ("value", ← expr)]
+  if ← accept ":" then
+    let mut labels := [← name]
+    while ← accept ":" do labels := (← name) :: labels
+    return tag "setLabels" [v, ("labels", toWire labels.reverse)]
+  let replace := !(← accept "+")
+  expect "="
+  return tag "setProperties" [v, ("replace", toWire replace), ("value", ← expr)]
+
 private partial def clause : P WireValue := do
   let optional ← accept "OPTIONAL"
   if optional || (← sees "MATCH") then
@@ -526,6 +540,17 @@ private partial def clause : P WireValue := do
     let proj ← projection
     return tag "with" [("proj", proj), ("pred", ← predicate)]
   if ← accept "RETURN" then return tag "return" [("proj", ← projection)]
+  if ← accept "MERGE" then
+    let pattern ← patternPart
+    let mut onCreate := []
+    let mut onMatch := []
+    while ← accept "ON" do
+      let create ← accept "CREATE"
+      unless create do expect "MATCH"
+      expect "SET"
+      let items ← separated mergeSetItem
+      if create then onCreate := onCreate ++ items else onMatch := onMatch ++ items
+    return tag "merge" [("pattern", pattern), ("onCreate", arr onCreate), ("onMatch", arr onMatch)]
   if ← accept "CREATE" then return tag "create" [("pattern", arr (← separated patternPart))]
   if ← accept "DELETE" then return tag "delete" [("exprs", arr (← separated (expr 1)))]
   if ← accept "CALL" then

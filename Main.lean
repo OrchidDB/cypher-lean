@@ -25,11 +25,16 @@ private def scenario (msg : WireValue) : WireValue := Id.run do
   let setup ← match ((Wire.arr msg "setup").toOption.getD #[]).mapM parse with
     | .ok setup => pure setup
     | .error e => return errorWire "setup_error" e
-  let query := Wire.field msg "query" >>= parse
+  let query := (Wire.str msg "query").mapError (fun e => Cypher.SyntaxFailure.mk "UnexpectedSyntax" e) >>=
+    Cypher.parseWireDiagnostic
   match query with
-  | .error e => return errorWire "parse_error" e
+  | .error e => return WireValue.mkObj [("parse_error", toWire e.message), ("parse_error_code", toWire e.code)]
   | .ok query =>
+    let controls ← match ((Wire.arr msg "controls").toOption.getD #[]).mapM parse with
+      | .ok controls => pure controls
+      | .error e => return errorWire "setup_error" e
     match Cypher.specRun (WireValue.mkObj [("setup", .arr setup), ("query", query),
+        ("controls", .arr controls), ("observe_writes", (Wire.opt msg "observe_writes").getD (.bool false)),
         ("seed", (Wire.opt msg "seed").getD (toWire (0 : Nat))),
         ("params", (Wire.opt msg "params").getD .null),
         ("procedures", (Wire.opt msg "procedures").getD .null)]) with

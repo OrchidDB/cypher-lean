@@ -643,6 +643,7 @@ def evalClause (E : Env) (t : List Row) : Clause → m (List Row)
       | some p => pure ((← ofResult (truth (← evalE E none (out ++ src) p))) == some true)
     return kept.map (·.1)
   | .return proj => do return (← evalProjection E t proj).map (·.1)
+  | .merge .. => throw "MERGE is not part of the read-only semantics"
   | .create _ => throw "CREATE is not part of the read-only semantics"
   | .delete _ => throw "DELETE is not part of the read-only semantics"
 

@@ -134,6 +134,11 @@ inductive Projection where
   | mk (distinct : Bool) (star : Bool) (items : List Item) (order : List (Expr × SortDir))
       (skip limit : Option Expr)
 
+inductive SetItem where
+  | property (binding key : String) (value : Expr)
+  | properties (binding : String) (replace : Bool) (value : Expr)
+  | labels (binding : String) (labels : List String)
+
 inductive Clause where
   | «match» (optional : Bool) (pattern : List PatternPart) (pred : Option Expr)
   | unwind (e : Expr) (v : String)
@@ -143,10 +148,10 @@ inductive Clause where
       (pred : Option Expr)
   | «with» (proj : Projection) (pred : Option Expr)
   | «return» (proj : Projection)
-  /-- `CREATE pattern`. Used only to build test fixtures: the semantics of
-  updates is not part of any theorem, and the elaborator rejects it. -/
+  | merge (pattern : PatternPart) (onCreate onMatch : List SetItem)
+  /-- `CREATE pattern`. Used by fixtures and mixed update scenarios. -/
   | create (pattern : List PatternPart)
-  /-- `DELETE exprs`. Used only to build test fixtures in `Cypher.Run`. -/
+  /-- `DELETE exprs`. Used by fixtures and mixed update scenarios. -/
   | delete (exprs : List Expr)
 
 /-- `q₁ UNION [ALL] q₂ …`; openCypher forbids mixing `UNION` and `UNION ALL`. -/

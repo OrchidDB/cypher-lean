@@ -416,6 +416,12 @@ Lean evaluates fixture setup in memory. OrchidDB maps the fixture into typed tem
 
 The pinned openCypher 9 run passed all 3,579 read-only cases, including 36 procedure cases and 655 error expectations.
 
+The Lean reference evaluator passes all 75 scenarios in the pinned openCypher 9 `MERGE` feature files. The harness checks result rows, graph changes, follow-up reads, and error phase and code. PostgreSQL mutation lowering is still pending.
+
+```bash
+python3 tools/tck_spec.py --merge --out target/merge-opencypher.json
+```
+
 The mapped PostgreSQL compiler can traverse relationships across physical tables and return named paths, including zero-hop paths. PostgreSQL tracks visited relationship identities and preserves segment direction and order for `nodes(p)` and `relationships(p)`. Node, relationship, and path identities are carried through lists, aggregates, `DISTINCT`, and `UNION`, then removed from the returned JSONB. `ORDER BY` can use projected aggregates and, with an ungrouped projection, bindings from the input scope. The compiler theorem covers `compileOptimized`, and the PostgreSQL corpus exercises the additional mapped result path. [Mapped result compiler](CypherLean/MappedResults.lean)
 
 The probe requests exact temporal transport. Lean folds closed temporal expressions and carries their nanoseconds, offsets, and zone names into PostgreSQL. The probe uses the same JSONB representation for stored temporal properties. PostgreSQL compares and sorts exact instants and offsets, and evaluates duration arithmetic over the stored values. The result projection removes internal ordering keys. Clock calls stay in PostgreSQL. [Temporal result transport](CypherLean/TemporalResults.lean)
