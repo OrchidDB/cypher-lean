@@ -1,4 +1,4 @@
-import CypherLean.Output
+import CypherLean.Sql
 
 /-!
 # Generic SQL IR Traversals and Soundness Combinators
@@ -168,6 +168,8 @@ end
 
 @[simp] theorem Expr.allCols_col (stop : Option Nat) (p : Nat → Nat → String → Bool) (d l pos : Nat) (c : String) :
     (Expr.col l pos c).allCols stop p d = p l pos c := rfl
+@[simp] theorem Expr.allCols_lit (stop : Option Nat) (p : Nat → Nat → String → Bool) (d : Nat) (v : GraphIR.Lit) :
+    (Expr.lit v).allCols stop p d = true := rfl
 @[simp] theorem Expr.allCols_countStar (stop : Option Nat) (p : Nat → Nat → String → Bool) (d : Nat) :
     Expr.countStar.allCols stop p d = true := rfl
 @[simp] theorem exprsAllCols_nil (stop : Option Nat) (p : Nat → Nat → String → Bool) (d : Nat) :
@@ -189,6 +191,27 @@ end
     (Select.mk dis items froms filter grp ord off lim).allCols none p d =
       (itemsAllCols none p 0 items && fromsAllCols none p d froms &&
         exprsAllCols none p 0 filter && optExprsAllCols none p 0 grp) := rfl
+
+/-! ### Scope predicate (`scoped`) as an instance of `allCols`
+
+`scoped k w d e`: every reference in `e` to query level `k` names a FROM
+position below `w`. `d` is the level at which `e` is evaluated. A derived
+table evaluated at level `k` has its own level `k`, so it cannot see the
+outer one and is not inspected. -/
+
+abbrev scopedPred (k w : Nat) (l p : Nat) (_ : String) : Bool := l != k || p < w
+
+abbrev Expr.scoped (k w d : Nat) (e : Expr) : Bool := e.allCols (some k) (scopedPred k w) (d + 1)
+abbrev armsScoped (k w d : Nat) (arms : List (Expr × Expr)) : Bool := armsAllCols (some k) (scopedPred k w) (d + 1) arms
+abbrev exprsScoped (k w d : Nat) (xs : List Expr) : Bool := exprsAllCols (some k) (scopedPred k w) (d + 1) xs
+abbrev exprListsScoped (k w d : Nat) (xss : List (List Expr)) : Bool := exprListsAllCols (some k) (scopedPred k w) (d + 1) xss
+abbrev namedExprsScoped (k w d : Nat) (xs : List (String × Expr)) : Bool := namedExprsAllCols (some k) (scopedPred k w) (d + 1) xs
+abbrev keyFiltersScoped (k w d : Nat) (kf : List (Nat × Expr)) : Bool := keyFiltersAllCols (some k) (scopedPred k w) (d + 1) kf
+abbrev itemsScoped (k w d : Nat) (its : List (Expr × String)) : Bool := itemsAllCols (some k) (scopedPred k w) (d + 1) its
+abbrev Item.scoped (k w d : Nat) (i : Item) : Bool := i.allCols (some k) (scopedPred k w) d
+abbrev itemListScoped (k w d : Nat) (is : List Item) : Bool := itemListAllCols (some k) (scopedPred k w) d is
+abbrev fromsScoped (k w d : Nat) (fs : List From) : Bool := fromsAllCols (some k) (scopedPred k w) d fs
+abbrev Select.scoped (k w d : Nat) (q : Select) : Bool := q.allCols (some k) (scopedPred k w) d
 
 mutual
 def Expr.mapCols (stop : Option Nat) (f : Nat → Nat → String → Expr) (d : Nat) : Expr → Expr
@@ -655,6 +678,15 @@ theorem evalSelect_mapCols {db : Tables α} {stop : Option Nat} {p : Nat → Nat
     simp only [Select.mapCols, evalSelect,
       evalSelect_mapCols hs hR a h.1, evalSelect_mapCols hs hR b h.2]
 end
+
+/-- Construct a `MapColsSpec` for pure stack-agreement framing (`f := Expr.col`). -/
+theorem MapColsSpec.of_col {db : Tables α} {stop : Option Nat} {p : Nat → Nat → String → Bool}
+    {R : Nat → Stack α → Stack α → Prop}
+    (hpush : ∀ d S1 S2 lv, R d S1 S2 → (stop == some d) ≠ true → R (nextDepth stop d) (S1 ++ [lv]) (S2 ++ [lv]))
+    (hstop : ∀ d S1 S2, R d S1 S2 → (stop == some d) = true → S1 = S2)
+    (hcol : ∀ d S1 S2 l pos c, R d S1 S2 → p l pos c = true → lookupCol S2 l pos c = lookupCol S1 l pos c) :
+    MapColsSpec db stop p Expr.col R :=
+  ⟨hpush, hstop, fun d S1 S2 _ _ l pos c hR _ hp => hcol d S1 S2 l pos c hR hp⟩
 
 /-- Convenience corollary for pure stack-agreement framing (`f := Expr.col`). -/
 theorem evalExpr_allCols_congr {db : Tables α} {stop : Option Nat} {p : Nat → Nat → String → Bool}

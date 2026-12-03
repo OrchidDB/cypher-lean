@@ -190,7 +190,7 @@ theorem exprsScoped_mem {k w d : Nat} {es : List Sql.Expr} (h : exprsScoped k w 
   induction es with
   | nil => simp
   | cons e rest ih =>
-    simp only [exprsScoped, Bool.and_eq_true] at h
+    simp only [exprsAllCols_cons, Bool.and_eq_true] at h
     intro x hx; rcases List.mem_cons.mp hx with rfl | hx
     · exact h.1
     · exact ih h.2 x hx

@@ -522,11 +522,6 @@ def Select.outputSchema (m : OutputContext) (outer : TypeStack) : Select → Opt
     return names.zip (← mergeOutputs (left.map Prod.snd) (right.map Prod.snd))
 end
 
-def Select.outputNames : Select → List String
-  | .mk _ items .. => items.map Prod.snd
-  | .unionAll names .. => names
-
-
 private def eqLitsInExpr (lvl pos : Nat) (col : String) : Expr → List GraphIR.Lit
   | .and a b => eqLitsInExpr lvl pos col a ++ eqLitsInExpr lvl pos col b
   | .cmp .eq (.col l p c) (.lit v) => if l == lvl && p == pos && c == col && v != .null then [v] else []

@@ -1,5 +1,6 @@
 import CypherLean.GraphSemantics
 import CypherLean.Output
+import CypherLean.Sql.Traverse
 
 /-!
 # Graph IR → SQL IR

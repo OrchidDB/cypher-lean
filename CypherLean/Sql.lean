@@ -372,78 +372,8 @@ theorem lookupCell_nodup_mem :
 
 end
 
-end CypherLean.Sql
-
-namespace CypherLean.Sql
-
-/-! ## Scope
-
-`scoped k w d e`: every reference in `e` to query level `k` names a FROM
-position below `w`. `d` is the level at which `e` is evaluated. A derived
-table evaluated at level `k` has its own level `k`, so it cannot see the
-outer one and is not inspected. -/
-
-mutual
-def Expr.scoped (k w d : Nat) : Expr → Bool
-  | .col l p _ => l != k || p < w
-  | .lit _ | .countStar => true
-  | .cmp _ a b | .arith _ a b | .and a b | .or a b | .strPred _ a b => a.scoped k w d && b.scoped k w d
-  | .not a | .isNull a | .isNotNull a | .size a | .abs a | .agg _ a => a.scoped k w d
-  | .caseWhen arms e => armsScoped k w d arms && e.scoped k w d
-  | .array xs | .fn _ xs => exprsScoped k w d xs
-  | .exists q | .sub q => q.scoped k w (d + 1)
-
-def armsScoped (k w d : Nat) : List (Expr × Expr) → Bool
-  | [] => true
-  | (c, v) :: rest => c.scoped k w d && v.scoped k w d && armsScoped k w d rest
-
-def exprsScoped (k w d : Nat) : List Expr → Bool
-  | [] => true
-  | e :: rest => e.scoped k w d && exprsScoped k w d rest
-
-def exprListsScoped (k w d : Nat) : List (List Expr) → Bool
-  | [] => true
-  | xs :: rest => exprsScoped k w d xs && exprListsScoped k w d rest
-
-def namedExprsScoped (k w d : Nat) : List (String × Expr) → Bool
-  | [] => true
-  | (_, e) :: rest => e.scoped k w d && namedExprsScoped k w d rest
-
-def keyFiltersScoped (k w d : Nat) : List (Nat × Expr) → Bool
-  | [] => true
-  | (_, e) :: rest => e.scoped k w d && keyFiltersScoped k w d rest
-
-def itemsScoped (k w d : Nat) : List (Expr × String) → Bool
-  | [] => true
-  | (e, _) :: rest => e.scoped k w d && itemsScoped k w d rest
-
-def Item.scoped (k w d : Nat) : Item → Bool
-  | .table _ => true
-  | .derived q => d == k || q.scoped k w d
-  | .unnest e => e.scoped k w d
-  | .lateral q => q.scoped k w (d + 1)
-  | .recTrail _ _ _ _ _ _ _ _ sk sc prior kf =>
-    exprsScoped k w d sk && namedExprsScoped k w d sc && exprListsScoped k w d prior &&
-      keyFiltersScoped k w d kf
-  | .magicRecTrail seed _ _ _ _ _ _ _ _ kf =>
-    d == k || (seed.scoped k w d && keyFiltersScoped k w (d - 1) kf)
-
-def itemListScoped (k w d : Nat) : List Item → Bool
-  | [] => true
-  | i :: rest => i.scoped k w d && itemListScoped k w d rest
-
-def fromsScoped (k w d : Nat) : List From → Bool
-  | [] => true
-  | .item i :: rest => i.scoped k w d && fromsScoped k w d rest
-  | .leftJoin is on :: rest => itemListScoped k w d is && on.scoped k w d && fromsScoped k w d rest
-
-def Select.scoped (k w d : Nat) : Select → Bool
-  | .mk _ items froms filter grp _ _ _ =>
-    d == k || (itemsScoped k w d items && fromsScoped k w d froms && exprsScoped k w d filter &&
-      match grp with
-      | some ks => exprsScoped k w d ks
-      | none => true)
-  | .unionAll _ a b => a.scoped k w d && b.scoped k w d
-end
+def Select.outputNames : Select → List String
+  | .mk _ items .. => items.map Prod.snd
+  | .unionAll names .. => names
 
 end CypherLean.Sql

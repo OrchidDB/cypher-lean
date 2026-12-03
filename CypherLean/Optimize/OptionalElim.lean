@@ -226,155 +226,71 @@ private theorem groupBy_forall2 {R : β → γ → Prop} {k₁ : β → κ} {k�
         exact .cons (.cons hxy hsame) (ih _ _ hlt hdiff)
   exact aux xs.length xs ys (Nat.le_refl _) h
 
-private theorem dropLast_append_singleton {γ : Type} (xs : List γ) (x : γ) :
-    (xs ++ [x]).dropLast = xs := by
-  induction xs with
-  | nil => rfl
-  | cons a rest ih =>
-    cases rest with
-    | nil => rfl
-    | cons b rest' =>
-      simp only [List.cons_append, List.dropLast_cons_of_ne_nil (List.cons_ne_nil b (rest' ++ [x]))]
-      exact congrArg (a :: ·) ih
+private def PrefixRel (k w : Nat) (d : Nat) (T₂ T₁ : Stack α) : Prop :=
+  T₂.length = d ∧ (T₁ = T₂ ∨ ∃ ext, Ext k ext T₂ T₁ ∧ Wide k w T₂)
 
-private theorem forall2_length {R : β → γ → Prop} {xs : List β} {ys : List γ}
-    (h : Forall2 R xs ys) : xs.length = ys.length := by
-  induction h with
-  | nil => rfl
-  | cons _ _ ih => simp [ih]
+private theorem prefix_spec (db : Tables α) (k w : Nat) :
+    MapColsSpec db (some k) (scopedPred k w) Expr.col (PrefixRel k w) :=
+  MapColsSpec.of_col
+    (fun d T₂ T₁ lv ⟨hlen, h⟩ hns => by
+      dsimp only [nextDepth]
+      have hne : d ≠ k := by intro he; subst he; simp at hns
+      refine ⟨by simp [hlen], ?_⟩
+      rcases h with rfl | ⟨ext, hext, hw⟩
+      · exact .inl rfl
+      · by_cases hlt : k < d
+        · exact .inr ⟨ext, hext.snoc (by omega) lv, hw.snoc (by omega) lv⟩
+        · rw [hext.short (by omega)]; exact .inl rfl)
+    (fun d T₂ T₁ ⟨hlen, h⟩ hst => by
+      have hd : d = k := ((by simpa using hst : k = d)).symm
+      rcases h with rfl | ⟨_, hext, _⟩
+      · rfl
+      · exact hext.short (by omega))
+    (fun _ _ _ l p c ⟨_, h⟩ hp => by
+      rcases h with rfl | ⟨_, hext, hw⟩
+      · rfl
+      · exact lookupCol_ext hext hw l p c hp)
 
-mutual
-private theorem evalExpr_prefix_grp (db : Tables α) (S : Stack α) (w : Nat)
-    (lv₁ lv₂ : Level α) (g₁ g₂ : List (Level α))
-    (hlv : lv₁ = [] ∧ lv₂ = [] ∨ ∃ ext, lv₁ = lv₂ ++ ext ∧ lv₂.length = w)
-    (hg : Forall2 (fun a b => ∃ ext, a = b ++ ext ∧ b.length = w) g₁ g₂) :
-    ∀ (e : Expr), e.scoped S.length w S.length = true →
-      evalExpr db (S ++ [lv₁]) g₁ e = evalExpr db (S ++ [lv₂]) g₂ e
-  | .col l p c, hsc => by
-    rcases hlv with ⟨rfl, rfl⟩ | ⟨ext, rfl, hlen⟩
-    · rfl
-    · exact lookupCol_grow S lv₂ ext w (Nat.le_of_eq hlen.symm) l p c (by simpa [Expr.scoped] using hsc)
-  | .lit _, _ => rfl
-  | .cmp op a b, hsc => by
-    simp only [Expr.scoped, Bool.and_eq_true] at hsc
-    simp only [evalExpr, evalExpr_prefix_grp db S w lv₁ lv₂ g₁ g₂ hlv hg a hsc.1,
-      evalExpr_prefix_grp db S w lv₁ lv₂ g₁ g₂ hlv hg b hsc.2]
-  | .arith op a b, hsc => by
-    simp only [Expr.scoped, Bool.and_eq_true] at hsc
-    simp only [evalExpr, evalExpr_prefix_grp db S w lv₁ lv₂ g₁ g₂ hlv hg a hsc.1,
-      evalExpr_prefix_grp db S w lv₁ lv₂ g₁ g₂ hlv hg b hsc.2]
-  | .and a b, hsc => by
-    simp only [Expr.scoped, Bool.and_eq_true] at hsc
-    simp only [evalExpr, evalExpr_prefix_grp db S w lv₁ lv₂ g₁ g₂ hlv hg a hsc.1,
-      evalExpr_prefix_grp db S w lv₁ lv₂ g₁ g₂ hlv hg b hsc.2]
-  | .or a b, hsc => by
-    simp only [Expr.scoped, Bool.and_eq_true] at hsc
-    simp only [evalExpr, evalExpr_prefix_grp db S w lv₁ lv₂ g₁ g₂ hlv hg a hsc.1,
-      evalExpr_prefix_grp db S w lv₁ lv₂ g₁ g₂ hlv hg b hsc.2]
-  | .not a, hsc => by
-    simp only [Expr.scoped] at hsc
-    simp only [evalExpr, evalExpr_prefix_grp db S w lv₁ lv₂ g₁ g₂ hlv hg a hsc]
-  | .isNull a, hsc => by
-    simp only [Expr.scoped] at hsc
-    simp only [evalExpr, evalExpr_prefix_grp db S w lv₁ lv₂ g₁ g₂ hlv hg a hsc]
-  | .isNotNull a, hsc => by
-    simp only [Expr.scoped] at hsc
-    simp only [evalExpr, evalExpr_prefix_grp db S w lv₁ lv₂ g₁ g₂ hlv hg a hsc]
-  | .size a, hsc => by
-    simp only [Expr.scoped] at hsc
-    simp only [evalExpr, evalExpr_prefix_grp db S w lv₁ lv₂ g₁ g₂ hlv hg a hsc]
-  | .abs a, hsc => by
-    simp only [Expr.scoped] at hsc
-    simp only [evalExpr, evalExpr_prefix_grp db S w lv₁ lv₂ g₁ g₂ hlv hg a hsc]
-  | .strPred op a b, hsc => by
-    simp only [Expr.scoped, Bool.and_eq_true] at hsc
-    simp only [evalExpr, evalExpr_prefix_grp db S w lv₁ lv₂ g₁ g₂ hlv hg a hsc.1,
-      evalExpr_prefix_grp db S w lv₁ lv₂ g₁ g₂ hlv hg b hsc.2]
-  | .countStar, _ => by
-    simp only [evalExpr, forall2_length hg]
-  | .agg fn a, hsc => by
-    simp only [Expr.scoped] at hsc
-    simp only [evalExpr, dropLast_append_singleton]
-    congr 1
-    exact forall2_map_eq hg (fun x y ⟨ext, hxy, hlen⟩ => by
-      subst hxy
-      exact evalExpr_grow db S y ext w (Nat.le_of_eq hlen.symm) a hsc)
-  | .exists q, hsc => by
-    rcases hlv with ⟨rfl, rfl⟩ | ⟨ext, rfl, hlen⟩
-    · rfl
-    · simp only [evalExpr]
-      rw [evalSelect_ext db S.length w ext q _ _ (Ext.last S lv₂ ext) (Wide.last S lv₂ w (Nat.le_of_eq hlen.symm))
-        (by simpa [Expr.scoped] using hsc)]
-  | .sub q, hsc => by
-    rcases hlv with ⟨rfl, rfl⟩ | ⟨ext, rfl, hlen⟩
-    · rfl
-    · simp only [evalExpr]
-      rw [evalSelect_ext db S.length w ext q _ _ (Ext.last S lv₂ ext) (Wide.last S lv₂ w (Nat.le_of_eq hlen.symm))
-        (by simpa [Expr.scoped] using hsc)]
-  | .caseWhen arms d, hsc => by
-    simp only [Expr.scoped, Bool.and_eq_true] at hsc
-    simp only [evalExpr,
-      evalArms_prefix_grp db S w lv₁ lv₂ g₁ g₂ hlv hg arms hsc.1,
-      evalExpr_prefix_grp db S w lv₁ lv₂ g₁ g₂ hlv hg d hsc.2]
-  | .fn name args, hsc => by
-    simp only [Expr.scoped] at hsc
-    simp only [evalExpr, evalValues_prefix_grp db S w lv₁ lv₂ g₁ g₂ hlv hg args hsc]
-  | .array xs, hsc => by
-    simp only [Expr.scoped] at hsc
-    simp only [evalExpr, evalValues_prefix_grp db S w lv₁ lv₂ g₁ g₂ hlv hg xs hsc]
-
-private theorem evalArms_prefix_grp (db : Tables α) (S : Stack α) (w : Nat)
-    (lv₁ lv₂ : Level α) (g₁ g₂ : List (Level α))
-    (hlv : lv₁ = [] ∧ lv₂ = [] ∨ ∃ ext, lv₁ = lv₂ ++ ext ∧ lv₂.length = w)
-    (hg : Forall2 (fun a b => ∃ ext, a = b ++ ext ∧ b.length = w) g₁ g₂) :
-    ∀ (arms : List (Expr × Expr)), armsScoped S.length w S.length arms = true →
-      evalArms db (S ++ [lv₁]) g₁ arms = evalArms db (S ++ [lv₂]) g₂ arms
+private theorem itemsAllCols_of_map_fst {stop : Option Nat} {p : Nat → Nat → String → Bool} {d : Nat} :
+    ∀ items : List (Expr × String), exprsAllCols stop p d (items.map Prod.fst) = true →
+      itemsAllCols stop p d items = true
   | [], _ => rfl
-  | (c, v) :: rest, hsc => by
-    simp only [armsScoped, Bool.and_eq_true] at hsc
-    simp only [evalArms,
-      evalExpr_prefix_grp db S w lv₁ lv₂ g₁ g₂ hlv hg c hsc.1.1,
-      evalExpr_prefix_grp db S w lv₁ lv₂ g₁ g₂ hlv hg v hsc.1.2,
-      evalArms_prefix_grp db S w lv₁ lv₂ g₁ g₂ hlv hg rest hsc.2]
-
-private theorem evalValues_prefix_grp (db : Tables α) (S : Stack α) (w : Nat)
-    (lv₁ lv₂ : Level α) (g₁ g₂ : List (Level α))
-    (hlv : lv₁ = [] ∧ lv₂ = [] ∨ ∃ ext, lv₁ = lv₂ ++ ext ∧ lv₂.length = w)
-    (hg : Forall2 (fun a b => ∃ ext, a = b ++ ext ∧ b.length = w) g₁ g₂) :
-    ∀ (es : List Expr), exprsScoped S.length w S.length es = true →
-      evalValues db (S ++ [lv₁]) g₁ es = evalValues db (S ++ [lv₂]) g₂ es
-  | [], _ => rfl
-  | a :: rest, hsc => by
-    simp only [exprsScoped, Bool.and_eq_true] at hsc
-    simp only [evalValues,
-      evalExpr_prefix_grp db S w lv₁ lv₂ g₁ g₂ hlv hg a hsc.1,
-      evalValues_prefix_grp db S w lv₁ lv₂ g₁ g₂ hlv hg rest hsc.2]
-end
+  | (_, _) :: rest, h => by
+    simp only [List.map_cons, exprsAllCols_cons, Bool.and_eq_true] at h
+    simp only [itemsAllCols_cons, Bool.and_eq_true]
+    exact ⟨h.1, itemsAllCols_of_map_fst rest h.2⟩
 
 private theorem evalItems_prefix_grp (db : Tables α) (S : Stack α) (w : Nat)
     (lv₁ lv₂ : Level α) (g₁ g₂ : List (Level α))
     (hlv : lv₁ = [] ∧ lv₂ = [] ∨ ∃ ext, lv₁ = lv₂ ++ ext ∧ lv₂.length = w)
-    (hg : Forall2 (fun a b => ∃ ext, a = b ++ ext ∧ b.length = w) g₁ g₂) :
-    ∀ (items : List (Expr × String)),
-      exprsScoped S.length w S.length (items.map Prod.fst) = true →
-      evalItems db (S ++ [lv₁]) g₁ items = evalItems db (S ++ [lv₂]) g₂ items
-  | [], _ => rfl
-  | (e, n) :: rest, hsc => by
-    simp only [List.map_cons, exprsScoped, Bool.and_eq_true] at hsc
-    simp only [evalItems,
-      evalExpr_prefix_grp db S w lv₁ lv₂ g₁ g₂ hlv hg e hsc.1,
-      evalItems_prefix_grp db S w lv₁ lv₂ g₁ g₂ hlv hg rest hsc.2]
+    (hg : Forall2 (fun a b => ∃ ext, a = b ++ ext ∧ b.length = w) g₁ g₂)
+    (items : List (Expr × String))
+    (hsc : exprsScoped S.length w S.length (items.map Prod.fst) = true) :
+    evalItems db (S ++ [lv₁]) g₁ items = evalItems db (S ++ [lv₂]) g₂ items := by
+  have hR : PrefixRel S.length w (S.length + 1) (S ++ [lv₂]) (S ++ [lv₁]) := by
+    refine ⟨by simp, ?_⟩
+    rcases hlv with ⟨rfl, rfl⟩ | ⟨ext, rfl, hlen⟩
+    · exact .inl rfl
+    · exact .inr ⟨ext, Ext.last S lv₂ ext, Wide.last S lv₂ w (Nat.le_of_eq hlen.symm)⟩
+  have hgrp : Forall2 (fun l2 l1 =>
+      PrefixRel S.length w (S.length + 1) ((S ++ [lv₂]).dropLast ++ [l2]) ((S ++ [lv₁]).dropLast ++ [l1])) g₂ g₁ := by
+    induction hg with
+    | nil => exact .nil
+    | @cons a b _ _ h1 _ ih =>
+      obtain ⟨ext, rfl, hlen⟩ := h1
+      refine .cons ?_ ih
+      simp only [List.dropLast_concat]
+      exact ⟨by simp, .inr ⟨ext, Ext.last S b ext, Wide.last S b w (Nat.le_of_eq hlen.symm)⟩⟩
+  simpa only [itemsMapCols_id (some S.length) (S.length + 1) items] using
+    evalItems_mapCols (prefix_spec db S.length w) hR hgrp items (itemsAllCols_of_map_fst items hsc)
 
 private theorem evalKeys_grow (db : Tables α) (S : Stack α) (lv ext : Level α) (w : Nat)
-    (hw : w ≤ lv.length) :
-    ∀ (ks : List Expr), exprsScoped S.length w S.length ks = true →
-      evalKeys db (S ++ [lv ++ ext]) ks = evalKeys db (S ++ [lv]) ks
-  | [], _ => rfl
-  | k :: rest, hsc => by
-    simp only [exprsScoped, Bool.and_eq_true] at hsc
-    simp only [evalKeys,
-      evalExpr_grow db S lv ext w hw k hsc.1,
-      evalKeys_grow db S lv ext w hw rest hsc.2]
+    (hw : w ≤ lv.length) (ks : List Expr) (hsc : exprsScoped S.length w S.length ks = true) :
+    evalKeys db (S ++ [lv ++ ext]) ks = evalKeys db (S ++ [lv]) ks := by
+  rw [evalKeys_eq_evalValues, evalKeys_eq_evalValues]
+  exact evalValues_ext db S.length w ext ks (S ++ [lv]) (S ++ [lv ++ ext]) [] []
+    (Ext.last S lv ext) (Wide.last S lv w hw) (by simp [GrpExt]) (by simp [GrpWide]) (by simp)
+    (by simpa using hsc)
 
 private theorem headD_of_forall2 {R : List γ → List γ → Prop}
     {xs ys : List (List γ)} (h : Forall2 R xs ys) :

@@ -1160,17 +1160,6 @@ private theorem itemListRecPushdown_map_nullRow (lvl : Nat) :
   | [] => rfl
   | _ :: rest => by simp [itemListRecPushdown, itemListRecPushdown_map_nullRow lvl rest]
 
-private theorem evalSelect_mk_congr (db : Tables α) (S : Stack α)
-    (d : Bool) (items : List (Expr × String)) (f1 f2 : List From) (fl1 fl2 : List Expr)
-    (grp : Option (List Expr)) (ord : List (Nat × GraphIR.SortDir × GraphIR.NullsOrder))
-    (off : Nat) (lim : Option Nat)
-    (hrows : (evalFroms db S f1 [[]]).filter (fun lv => holdsAll db (S ++ [lv]) fl1) =
-             (evalFroms db S f2 [[]]).filter (fun lv => holdsAll db (S ++ [lv]) fl2)) :
-    evalSelect db S (.mk d items f1 fl1 grp ord off lim) =
-    evalSelect db S (.mk d items f2 fl2 grp ord off lim) := by
-  unfold evalSelect
-  simp only [hrows]
-
 private theorem recPushdown_aux (db : Tables α) :
     ∀ n,
     (∀ q : Select, sizeOf q ≤ n → ∀ S : Stack α,
@@ -1198,7 +1187,8 @@ private theorem recPushdown_aux (db : Tables α) :
         have hpush := pushRecFroms_sound db S (fromsRecPushdown S.length froms) 0 [[]] filter
           (fun lv hlv => by simp at hlv; subst hlv; rfl)
         have hfroms := ihF froms (by simp at hsz; omega) S [[]]
-        exact evalSelect_mk_congr db S d items _ froms _ filter grp ord off lim (by rw [← hpush, hfroms])
+        exact evalSelect_mk_congr db S S d items items _ froms _ filter grp grp ord off lim
+          (by rw [← hpush, hfroms]) (fun _ => rfl) (fun _ => rfl)
     · intro i hsz S cur
       cases i with
       | derived q =>
