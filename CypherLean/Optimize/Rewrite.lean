@@ -133,10 +133,6 @@ private theorem evalItems_identity (db : Tables α) (r : OutRow α) (nd : (r.map
       exact congrArg (· :: xs) (Prod.ext rfl (lookupCell_mem nd (h a (by simp))))
   exact aux r (fun _ => id)
 
-omit [DecidableEq α] in
-private theorem orderRows_nil_eq (rows : List (OutRow α)) : orderRows [] rows = rows :=
-  sortBy_never rows
-
 /-- **Soundness of top-level SQL rewrites (`rewritesTo_sound`):**
 Every derivation `RewritesTo q₁ q₂` preserves `evalQuery` row-for-row. -/
 theorem rewritesTo_sound {q₁ q₂ : Select} (h : RewritesTo q₁ q₂)
@@ -180,7 +176,7 @@ theorem rewritesTo_sound {q₁ q₂ : Select} (h : RewritesTo q₁ q₂)
         funext fun lv => heq db ([] ++ [lv])
       rw [hf]
   | dropIdentityDerived inner names _ hnd hrows =>
-    simp only [evalQuery, evalSelect, evalFroms, evalItem, holdsAll, window, orderRows_nil_eq,
+    simp only [evalQuery, evalSelect, evalFroms, evalItem, holdsAll, window, orderRows_nil,
       Bool.false_eq_true, if_false, List.drop_zero, List.flatMap_cons, List.flatMap_nil,
       List.append_nil, List.nil_append, List.map_map, Function.comp_def,
       List.filter_eq_self.mpr (fun _ _ => rfl)]

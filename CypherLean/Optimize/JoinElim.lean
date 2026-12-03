@@ -24,6 +24,8 @@ namespace CypherLean.Sql
 
 open CypherLean
 
+set_option linter.unusedSectionVars false
+
 /-! ## Checking that position `(lvl, j)` is only read via `pkCols` -/
 
 mutual
@@ -1073,34 +1075,6 @@ theorem joinElim_outputNames (m : Mapping) (q : Query) :
 
 section
 variable {α : Type} [Scalar α] [DecidableEq α]
-
-private theorem evalFroms_append (db : Tables α) (S : Stack α) :
-    ∀ (fs1 fs2 : List From) (acc : List (Level α)),
-      evalFroms db S (fs1 ++ fs2) acc = evalFroms db S fs2 (evalFroms db S fs1 acc)
-  | [], _, _ => rfl
-  | .item i :: rest, fs2, acc => by
-    simp only [List.cons_append, evalFroms]
-    exact evalFroms_append db S rest fs2 _
-  | .leftJoin is on :: rest, fs2, acc => by
-    simp only [List.cons_append, evalFroms]
-    exact evalFroms_append db S rest fs2 _
-
-private theorem evalFroms_flatMap (db : Tables α) (S : Stack α) :
-    ∀ (fs : List From) (acc : List (Level α)),
-      evalFroms db S fs acc = acc.flatMap (fun lv => evalFroms db S fs [lv])
-  | [], acc => by simp [evalFroms]
-  | .item i :: rest, acc => by
-    simp only [evalFroms]
-    rw [evalFroms_flatMap db S rest, List.flatMap_assoc]
-    congr 1; funext lv
-    rw [evalFroms_flatMap db S rest]
-    simp [evalFroms]
-  | .leftJoin is on :: rest, acc => by
-    simp only [evalFroms]
-    rw [evalFroms_flatMap db S rest, List.flatMap_assoc]
-    congr 1; funext lv
-    rw [evalFroms_flatMap db S rest]
-    simp [evalFroms]
 
 private theorem evalFroms_prefix_ext (db : Tables α) (S : Stack α) :
     ∀ (fs : List From) (acc : List (Level α)),

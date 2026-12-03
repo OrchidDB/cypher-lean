@@ -304,6 +304,72 @@ theorem holdsAll_eq_evalValues (db : Tables α) (S : Stack α) :
 
 def evalQuery (db : Tables α) (q : Query) : List (OutRow α) := evalSelect db [] q
 
+omit [DecidableEq α] in
+theorem orderRows_nil (rows : List (OutRow α)) : orderRows [] rows = rows :=
+  sortBy_never rows
+
+theorem evalFroms_append (db : Tables α) (S : Stack α) :
+    ∀ (fs gs : List From) (acc : List (Level α)),
+      evalFroms db S (fs ++ gs) acc = evalFroms db S gs (evalFroms db S fs acc)
+  | [], _, _ => rfl
+  | .item _ :: rest, gs, acc => by simp only [List.cons_append, evalFroms]; exact evalFroms_append db S rest gs _
+  | .leftJoin _ _ :: rest, gs, acc => by simp only [List.cons_append, evalFroms]; exact evalFroms_append db S rest gs _
+
+theorem crossItems_flatMap (db : Tables α) (S : Stack α) :
+    ∀ (is : List Item) (acc : List (Level α)),
+      crossItems db S is acc = acc.flatMap fun lv => crossItems db S is [lv]
+  | [], acc => by simp [crossItems]
+  | i :: rest, acc => by
+    simp only [crossItems]
+    rw [crossItems_flatMap db S rest, List.flatMap_assoc]
+    exact congrArg List.flatten (List.map_congr_left fun lv _ => by rw [crossItems_flatMap db S rest]; simp)
+
+theorem evalFroms_flatMap (db : Tables α) (S : Stack α) :
+    ∀ (fs : List From) (acc : List (Level α)),
+      evalFroms db S fs acc = acc.flatMap fun lv => evalFroms db S fs [lv]
+  | [], acc => by simp [evalFroms]
+  | .item i :: rest, acc => by
+    simp only [evalFroms]
+    rw [evalFroms_flatMap db S rest, List.flatMap_assoc]
+    exact congrArg List.flatten (List.map_congr_left fun lv _ => by rw [evalFroms_flatMap db S rest (List.flatMap _ [lv])]; simp)
+  | .leftJoin is on :: rest, acc => by
+    simp only [evalFroms]
+    rw [evalFroms_flatMap db S rest, List.flatMap_assoc]
+    exact congrArg List.flatten (List.map_congr_left fun lv _ => by rw [evalFroms_flatMap db S rest (List.flatMap _ [lv])]; simp)
+
+theorem holdsAll_append (db : Tables α) (T : Stack α) (cs ds : List Expr) :
+    holdsAll db T (cs ++ ds) = (holdsAll db T cs && holdsAll db T ds) := by
+  induction cs with
+  | nil => simp [holdsAll]
+  | cons c cs ih => simp [holdsAll, ih, Bool.and_assoc]
+
+theorem evalItems_map_fst (db : Tables α) (T : Stack α) (g : List (Level α)) :
+    ∀ its : List (Expr × String), (evalItems db T g its).map Prod.fst = its.map Prod.snd
+  | [] => rfl
+  | (_, _) :: rest => by simp [evalItems, evalItems_map_fst db T g rest]
+
+omit [Scalar α] [DecidableEq α] in
+theorem lookupCell_append_eq (xs ys : OutRow α) (nm : String)
+    (h : ∀ p ∈ xs, p.1 ≠ nm) : lookupCell (xs ++ ys) nm = lookupCell ys nm := by
+  unfold lookupCell
+  rw [List.find?_append, List.find?_eq_none.mpr (fun x hx => by simpa using h x hx)]
+  rfl
+
+omit [Scalar α] [DecidableEq α] in
+theorem lookupCell_nodup_mem :
+    ∀ {xs : OutRow α} {nm : String} {v : Option α},
+      (xs.map Prod.fst).Nodup → (nm, v) ∈ xs → lookupCell xs nm = v
+  | [], _, _, _, h => by cases h
+  | (k, w) :: rest, nm, v, hnd, hmem => by
+    simp only [List.map_cons, List.nodup_cons] at hnd
+    rcases List.mem_cons.mp hmem with h | h
+    · cases h; simp [lookupCell]
+    · have hne : k ≠ nm := fun heq => hnd.1 (heq ▸ List.mem_map.mpr ⟨(nm, v), h, rfl⟩)
+      simp only [lookupCell, List.find?_cons]
+      have hbeq : (k == nm) = false := by simp [hne]
+      rw [hbeq]
+      exact lookupCell_nodup_mem hnd.2 h
+
 end
 
 end CypherLean.Sql

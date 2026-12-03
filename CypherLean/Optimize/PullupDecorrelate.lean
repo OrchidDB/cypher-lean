@@ -375,21 +375,6 @@ def pullupDecorrelate (q : Query) : Query := q.pullup 0
 section Sound
 variable {α : Type} [Scalar α] [DecidableEq α]
 
-private theorem findSome?_some_p {β γ : Type} {f : β → Option γ} {y : γ} :
-    ∀ {xs : List β}, xs.findSome? f = some y → ∃ x ∈ xs, f x = some y
-  | [], h => by simp at h
-  | x :: xs, h => by
-    simp only [List.findSome?_cons] at h
-    cases hx : f x with
-    | none =>
-      rw [hx] at h
-      obtain ⟨z, hz, hfz⟩ := findSome?_some_p h
-      exact ⟨z, List.mem_cons_of_mem _ hz, hfz⟩
-    | some v =>
-      rw [hx] at h
-      cases h
-      exact ⟨x, List.mem_cons_self .., hx⟩
-
 /-! ### Row / stack agreement outside `forbidden` column names at `(lvl, p)` -/
 
 /-- Two rows that agree on every column not in `forbidden`. -/
@@ -433,17 +418,6 @@ private theorem StackAgree.dropLast_append {lvl p : Nat} {forb : List String} {S
     rw [hd1, hd2]
     exact ⟨pre, (s :: ss).dropLast ++ [lv], a, b, hl, by simp [List.append_assoc], by simp [List.append_assoc], hab⟩
 
-private theorem getElem?_mid_ne_p {β : Type} (pre suf : List β) (x y : β) (q : Nat) (h : q ≠ pre.length) :
-    (pre ++ [x] ++ suf)[q]? = (pre ++ [y] ++ suf)[q]? := by
-  by_cases hq : q < pre.length
-  · rw [List.append_assoc, List.append_assoc, List.getElem?_append_left hq, List.getElem?_append_left hq]
-  · have hle : pre.length ≤ q := Nat.le_of_not_lt hq
-    rw [List.append_assoc, List.append_assoc, List.getElem?_append_right hle, List.getElem?_append_right hle]
-    have hne : q - pre.length ≠ 0 := by omega
-    cases hk : q - pre.length with
-    | zero => exact absurd hk hne
-    | succ k => simp [List.cons_append]
-
 private theorem lookupCol_stackAgree {lvl p : Nat} {forb : List String} {S1 S2 : Stack α}
     (h : StackAgree lvl p forb S1 S2) (l q : Nat) (c : String)
     (hok : (!(l == lvl && q == p && forb.contains c)) = true) :
@@ -463,8 +437,8 @@ private theorem lookupCol_stackAgree {lvl p : Nat} {forb : List String} {S1 S2 :
       simp only [Nat.sub_self, List.cons_append, List.getElem?_cons_zero]
       simp only [beq_self_eq_true, Bool.true_and] at hok
       exact (hrow c hok).symm
-    · rw [getElem?_mid_ne_p preL sufL rn ro q (by omega)]
-  · rw [getElem?_mid_ne_p preS sufS b a l (by omega)]
+    · rw [getElem?_mid_ne preL sufL rn ro q (by omega)]
+  · rw [getElem?_mid_ne preS sufS b a l (by omega)]
 
 private theorem StackAgree.dropLast_eq {lvl p : Nat} {forb : List String} {S1 S2 : Stack α}
     (h : StackAgree lvl p forb S1 S2) (hlv : S1.length = lvl + 1) :
@@ -909,33 +883,6 @@ private theorem splitLocalCorr_spec (db : Tables α) (S : Stack α) (lvl p : Nat
       rw [ih.2]
       cases isTrue (evalExpr db S [] c) <;> simp
 
-private theorem mem_uniqueBy_id {β : Type} [DecidableEq β] {x : β} :
-    ∀ {xs : List β}, x ∈ xs → x ∈ uniqueBy id xs
-  | [], h => by cases h
-  | a :: rest, h => by
-    simp only [uniqueBy]
-    split
-    · rename_i hany
-      rcases List.mem_cons.mp h with rfl | hmem
-      · obtain ⟨y, hy, heq⟩ := List.any_eq_true.mp hany
-        have : y = x := by simpa using heq
-        subst this; exact mem_uniqueBy_id hy
-      · exact mem_uniqueBy_id hmem
-    · rcases List.mem_cons.mp h with rfl | hmem
-      · exact List.mem_cons_self ..
-      · exact List.mem_cons_of_mem _ (mem_uniqueBy_id hmem)
-
-private theorem mem_of_mem_uniqueBy_id {β : Type} [DecidableEq β] {x : β} :
-    ∀ {xs : List β}, x ∈ uniqueBy id xs → x ∈ xs
-  | [], h => by cases h
-  | a :: rest, h => by
-    simp only [uniqueBy] at h
-    split at h
-    · exact List.mem_cons_of_mem _ (mem_of_mem_uniqueBy_id h)
-    · rcases List.mem_cons.mp h with rfl | hm
-      · exact List.mem_cons_self ..
-      · exact List.mem_cons_of_mem _ (mem_of_mem_uniqueBy_id hm)
-
 private theorem findLiftAlias_some_of_mem {refs : List (Nat × String)} {aliases : List String}
     (hlen : aliases.length = refs.length) (hnd : refs.Nodup) {q : Nat} {c : String}
     (hmem : (q, c) ∈ refs) :
@@ -960,41 +907,6 @@ private theorem findLiftAlias_some_of_mem {refs : List (Nat × String)} {aliases
         obtain ⟨a', hfa, hma⟩ := ih (by simpa using hlen) (List.nodup_cons.mp hnd).2 hmem'
         exact ⟨a', hfa, List.mem_cons_of_mem _ hma⟩
 
-private theorem uniqueBy_id_nodup {β : Type} [DecidableEq β] :
-    ∀ xs : List β, (uniqueBy id xs).Nodup
-  | [] => .nil
-  | a :: rest => by
-    simp only [uniqueBy]
-    split
-    · exact uniqueBy_id_nodup rest
-    · rename_i hno
-      rw [List.nodup_cons]
-      refine ⟨fun hm => ?_, uniqueBy_id_nodup rest⟩
-      have hin := mem_of_mem_uniqueBy_id hm
-      have hany : (rest.any fun y => decide (id y = id a)) = true :=
-        List.any_eq_true.mpr ⟨a, hin, by simp⟩
-      exact hno hany
-
-private theorem lookupCell_append_eq {α : Type} (xs ys : OutRow α) (nm : String)
-    (h : ∀ p ∈ xs, p.1 ≠ nm) : lookupCell (xs ++ ys) nm = lookupCell ys nm := by
-  unfold lookupCell
-  rw [List.find?_append, List.find?_eq_none.mpr (fun x hx => by simpa using h x hx)]
-  rfl
-
-private theorem lookupCell_nodup_mem {α : Type} :
-    ∀ {xs : OutRow α} {nm : String} {v : Option α},
-      (xs.map Prod.fst).Nodup → (nm, v) ∈ xs → lookupCell xs nm = v
-  | [], _, _, _, h => by cases h
-  | (k, w) :: rest, nm, v, hnd, hmem => by
-    simp only [List.map_cons, List.nodup_cons] at hnd
-    rcases List.mem_cons.mp hmem with h | h
-    · cases h; simp [lookupCell]
-    · have hne : k ≠ nm := fun heq => hnd.1 (heq ▸ List.mem_map.mpr ⟨(nm, v), h, rfl⟩)
-      simp only [lookupCell, List.find?_cons]
-      have hbeq : (k == nm) = false := by simp [hne]
-      rw [hbeq]
-      exact lookupCell_nodup_mem hnd.2 h
-
 private theorem evalItems_liftItems (db : Tables α) (T : Stack α) (g : List (Level α)) (lvl : Nat) :
     ∀ pairs : List ((Nat × String) × String),
       evalItems db T g (liftItems lvl pairs) =
@@ -1003,11 +915,6 @@ private theorem evalItems_liftItems (db : Tables α) (T : Stack α) (g : List (L
   | _ :: rest => by
     simp only [liftItems, List.map_cons, evalItems, evalExpr]
     exact congrArg (_ :: ·) (evalItems_liftItems db T g lvl rest)
-
-private theorem evalItems_map_fst (db : Tables α) (T : Stack α) (g : List (Level α)) :
-    ∀ its : List (Expr × String), (evalItems db T g its).map Prod.fst = its.map Prod.snd
-  | [] => rfl
-  | (_, _) :: rest => by simp [evalItems, evalItems_map_fst db T g rest]
 
 private def LiftP (db : Tables α) (S : Stack α) (lv : Level α) (c : Level α) (r : Row α)
     (ext : Level α) (pairs : List ((Nat × String) × String)) (n : Nat) : Prop :=
@@ -1174,35 +1081,11 @@ private theorem holdsAll_liftInner (db : Tables α) (S : Stack α) (lv c : Level
 
 /-! ### Commuting `evalFroms` with a prefix-determined filter -/
 
-private theorem evalFroms_nil_acc (db : Tables α) (S : Stack α) :
-    ∀ fs : List From, evalFroms db S fs [] = []
-  | [] => rfl
-  | .item _ :: rest => by simp [evalFroms, evalFroms_nil_acc db S rest]
-  | .leftJoin _ _ :: rest => by simp [evalFroms, evalFroms_nil_acc db S rest]
-
-private theorem evalFroms_append_acc (db : Tables α) (S : Stack α) :
-    ∀ (fs : List From) (xs ys : List (Level α)),
-      evalFroms db S fs (xs ++ ys) = evalFroms db S fs xs ++ evalFroms db S fs ys
-  | [], _, _ => rfl
-  | .item i :: rest, xs, ys => by
-    simp only [evalFroms, List.flatMap_append]
-    exact evalFroms_append_acc db S rest _ _
-  | .leftJoin is on :: rest, xs, ys => by
-    simp only [evalFroms, List.flatMap_append]
-    exact evalFroms_append_acc db S rest _ _
-
-private theorem evalFroms_flatMap_single (db : Tables α) (S : Stack α) (fs : List From) :
-    ∀ xs : List (Level α), evalFroms db S fs xs = xs.flatMap fun x => evalFroms db S fs [x]
-  | [] => evalFroms_nil_acc db S fs
-  | x :: xs => by
-    have : x :: xs = [x] ++ xs := rfl
-    rw [this, evalFroms_append_acc, List.flatMap_append, List.flatMap_singleton, evalFroms_flatMap_single db S fs xs]
-
 theorem evalFroms_filter_comm (db : Tables α) (S : Stack α) (R : List From)
     (p : Level α → Bool) (xs : List (Level α))
     (hinv : ∀ x ∈ xs, ∀ ext, p (x ++ ext) = p x) :
     evalFroms db S R (xs.filter p) = (evalFroms db S R xs).filter p := by
-  rw [evalFroms_flatMap_single db S R (xs.filter p), evalFroms_flatMap_single db S R xs]
+  rw [evalFroms_flatMap db S R (xs.filter p), evalFroms_flatMap db S R xs]
   induction xs with
   | nil => rfl
   | cons x rest ih =>
@@ -1223,13 +1106,6 @@ theorem evalFroms_filter_comm (db : Tables α) (S : Stack α) (R : List From)
         exact hx
     rw [hpx, ← hrest]
     cases p x <;> simp
-
-private theorem holdsAll_append_p (db : Tables α) (T : Stack α) :
-    ∀ fs gs : List Expr, holdsAll db T (fs ++ gs) = (holdsAll db T fs && holdsAll db T gs)
-  | [], _ => by simp [holdsAll]
-  | e :: rest, gs => by simp [holdsAll, holdsAll_append_p db T rest gs, Bool.and_assoc]
-
-private theorem orderRows_nil_p (rows : List (OutRow α)) : orderRows [] rows = rows := sortBy_never rows
 
 theorem holdsAll_agree (db : Tables α) (S : Stack α) {p : Nat} {forb : List String}
     {es : List Expr} (hnc : exprsNoColNames S.length p forb es = true)
@@ -1375,7 +1251,7 @@ theorem evalSelect_from_mid_agree (db : Tables α) (S : Stack α)
       rw [List.filter_filter]
       apply List.filter_congr
       intro cur _
-      rw [holdsAll_append_p, Bool.and_comm]
+      rw [holdsAll_append, Bool.and_comm]
     rw [hff]
     exact Forall2.filter (p := fun cur => holdsAll db (S ++ [cur]) filter)
       (q := fun cur => holdsAll db (S ++ [cur]) filter)
@@ -1539,7 +1415,7 @@ theorem evalSelect_pullupStep (db : Tables α) (S : Stack α)
         ((evalFroms db (S ++ [lv]) qFroms [[]]).filter fun c => holdsAll db (S ++ [lv, c]) locals).map fun c =>
           lookupCell (evalItems db (S ++ [lv, c]) [c] qItems ++
             pairs.map fun pr => (pr.2, lookupCol (S ++ [lv, c]) (S.length + 1) pr.1.1 pr.1.2)) := by
-      simp only [evalItem, qDer, ← hshift, evalSelect, window, orderRows_nil_p, List.drop_zero,
+      simp only [evalItem, qDer, ← hshift, evalSelect, window, orderRows_nil, List.drop_zero,
         Bool.false_eq_true, if_false, List.map_map, Function.comp_def, hss]
       apply List.map_congr_left
       intro c _
@@ -1547,7 +1423,7 @@ theorem evalSelect_pullupStep (db : Tables α) (S : Stack α)
     have hevLat : evalItem db S lv (.lateral (.mk false qItems qFroms qConds none [] 0 none)) =
         ((evalFroms db (S ++ [lv]) qFroms [[]]).filter fun c => holdsAll db (S ++ [lv, c]) qConds).map fun c =>
           lookupCell (evalItems db (S ++ [lv, c]) [c] qItems) := by
-      simp only [evalItem, evalSelect, window, orderRows_nil_p, List.drop_zero,
+      simp only [evalItem, evalSelect, window, orderRows_nil, List.drop_zero,
         Bool.false_eq_true, if_false, List.map_map, Function.comp_def, hss]
     rw [hevLat, hevDer, List.map_map, List.map_map, List.filter_map]
     let keptLoc := (evalFroms db (S ++ [lv]) qFroms [[]]).filter fun c => holdsAll db (S ++ [lv, c]) locals
@@ -1568,7 +1444,7 @@ theorem evalSelect_pullupStep (db : Tables α) (S : Stack α)
             pairs.map fun pr => (pr.2, lookupCol (S ++ [lv, c]) (S.length + 1) pr.1.1 pr.1.2)) a =
           lookupCol (S ++ [lv, c]) (S.length + 1) qi ci := by
       intro c qi ci hmem
-      have hmr : (qi, ci) ∈ refs := mem_uniqueBy_id hmem
+      have hmr : (qi, ci) ∈ refs := mem_uniqueBy_id.mpr hmem
       obtain ⟨a, hfa, hmp⟩ := findLiftAlias_some_of_mem hal_len hrefs_nd hmr
       refine ⟨a, hfa, ?_⟩
       have ha_mem : a ∈ aliases := (List.of_mem_zip hmp).2
@@ -1781,7 +1657,7 @@ theorem evalSelect_pullupStep (db : Tables α) (S : Stack α)
       rw [List.filter_filter]
       apply List.filter_congr
       intro cur _
-      rw [holdsAll_append_p, Bool.and_comm]
+      rw [holdsAll_append, Bool.and_comm]
     rw [hff]
     exact Forall2.filter (p := fun cur => holdsAll db (S ++ [cur]) filter)
       (q := fun cur => holdsAll db (S ++ [cur]) filter)
@@ -1913,7 +1789,7 @@ theorem pullupStep_sound (db : Tables α) (S : Stack α) :
   | .unionAll .., _, h => by simp [pullupStep] at h
   | .mk d items froms filter grp ord off lim, q', h => by
     simp only [pullupStep] at h
-    obtain ⟨⟨L, i, R⟩, hmem, htry⟩ := findSome?_some_p h
+    obtain ⟨⟨L, i, R⟩, hmem, htry⟩ := findSome?_some h
     rw [itemSplits_spec hmem]
     exact tryPullupSplit_sound db S htry
 
@@ -1922,7 +1798,7 @@ theorem pullupStep_outputNames {lvl : Nat} :
   | .unionAll .., _, h => by simp [pullupStep] at h
   | .mk d items froms filter grp ord off lim, q', h => by
     simp only [pullupStep] at h
-    obtain ⟨⟨L, i, R⟩, _, htry⟩ := findSome?_some_p h
+    obtain ⟨⟨L, i, R⟩, _, htry⟩ := findSome?_some h
     exact tryPullupSplit_outputNames htry
 
 theorem pullupIter_sound (db : Tables α) (S : Stack α) : ∀ (n : Nat) (q : Select),

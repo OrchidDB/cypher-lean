@@ -281,12 +281,6 @@ private theorem evalKeyFilters_const (db : Tables α) (lv : Level α) :
       exact (hconst (sizeOf e)).1 e (Nat.le_refl _) h.1
     rw [he, evalKeyFilters_const db lv rest h.2]
 
-private theorem holdsAll_append_m (db : Tables α) (S : Stack α) (xs ys : List Expr) :
-    holdsAll db S (xs ++ ys) = (holdsAll db S xs && holdsAll db S ys) := by
-  induction xs with
-  | nil => simp [holdsAll]
-  | cons x r ih => simp [holdsAll, ih, Bool.and_assoc]
-
 private theorem holdsAll_noPosFrom_m (db : Tables α) (lv ext : Level α) :
     ∀ (es : List Expr), (∀ e ∈ es, e.noPosFrom 0 lv.length = true) →
       holdsAll db [lv ++ ext] es = holdsAll db [lv] es
@@ -391,23 +385,6 @@ private theorem tagMk_rowAgree (n : Nat) (sk : List (Option α)) (row : Row α) 
       rw [hceq]; simp only [mkKeyNames]; exact List.mem_map.mpr ⟨k, hmem, rfl⟩
     have hc' : (mkKeyNames n).contains c = true := List.elem_eq_true_of_mem hmem_mk
     rw [hc'] at hc; cases hc
-
-private theorem uniqueBy_id_mem {β : Type} [DecidableEq β] (xs : List β) (x : β) :
-    x ∈ uniqueBy id xs ↔ x ∈ xs :=
-  mem_uniqueBy_id
-
-private theorem uniqueBy_id_nodup {β : Type} [DecidableEq β] :
-    ∀ xs : List β, (uniqueBy id xs).Nodup
-  | [] => List.nodup_nil
-  | y :: ys => by
-    simp only [uniqueBy]
-    split
-    · exact uniqueBy_id_nodup ys
-    · rename_i h
-      refine List.nodup_cons.mpr ⟨?_, uniqueBy_id_nodup ys⟩
-      intro hy
-      have hy' : y ∈ ys := (mem_uniqueBy_id (l := ys)).mp hy
-      exact h (List.any_eq_true.mpr ⟨y, hy', decide_eq_true rfl⟩)
 
 private theorem evalValues_length (db : Tables α) (S : Stack α) (es : List Expr) :
     (evalValues db S [] es).length = es.length := by
@@ -784,14 +761,14 @@ private theorem magicSetsStep_sound (db : Tables α) (q : Select) :
               rw [hsk_map]
               refine ⟨uniqueBy_id_nodup _, ?_, ?_⟩
               · intro sk' hmem
-                have hmem' := (uniqueBy_id_mem _ sk').mp hmem
+                have hmem' := mem_uniqueBy_id.mp hmem
                 obtain ⟨lv, _, rfl⟩ := List.mem_map.mp hmem'
                 exact evalValues_length db [lv] sk
               · intro lv hlv hpf hnn
-                rw [uniqueBy_id_mem]
+                rw [mem_uniqueBy_id]
                 apply List.mem_map.mpr
                 refine ⟨lv, List.mem_filter.mpr ⟨hlv, ?_⟩, rfl⟩
-                rw [holdsAll_append_m, hpf, Bool.true_and]
+                rw [holdsAll_append, hpf, Bool.true_and]
                 exact (holdsAll_isNotNull_iff db [lv] sk).mpr hnn
             -- Now prove the main `Forall2 (LevAgree pos aliases)` on the filtered `pre ++ [.item ...]` rows!
             have hpre_len : ∀ lv ∈ evalFroms db [] pre [[]], lv.length = pos :=
@@ -826,7 +803,7 @@ private theorem magicSetsStep_sound (db : Tables α) (q : Select) :
                   have h2 : (((evalItem db [] lv iDer).map fun row => lv ++ [row]).filter fun cur => holdsAll db [cur] (preFilter ++ lifted)) = [] := by
                     rw [List.filter_eq_nil_iff]; intro cur hcur
                     obtain ⟨row, _, rfl⟩ := List.mem_map.mp hcur
-                    simp [holdsAll_append_m, hpf_inv, hpf]
+                    simp [holdsAll_append, hpf_inv, hpf]
                   rw [h1, h2]; exact .nil
                 | true =>
                   have h1 : (((evalItem db [] lv iLat).map fun row => lv ++ [row]).filter fun cur => holdsAll db [cur] preFilter) =
@@ -838,7 +815,7 @@ private theorem magicSetsStep_sound (db : Tables α) (q : Select) :
                       ((evalItem db [] lv iDer).filter fun row => holdsAll db [lv ++ [row]] lifted).map fun row => lv ++ [row] := by
                     rw [List.filter_map]
                     congr 1; congr 1; funext row
-                    simp only [Function.comp_def, holdsAll_append_m, hpf_inv, hpf, Bool.true_and]
+                    simp only [Function.comp_def, holdsAll_append, hpf_inv, hpf, Bool.true_and]
                   rw [h1, h2]
                   -- Now compare `evalItem db [] lv iLat` vs `(evalItem db [] lv iDer).filter (holdsAll lifted)`.
                   cases hnn : (evalValues db [lv] [] sk).any Option.isNone with
@@ -977,7 +954,7 @@ private theorem magicSetsStep_sound (db : Tables α) (q : Select) :
                   ((evalFroms db [] (pre ++ [.item iDer] ++ tail) [[]]).filter (fun cur => holdsAll db [cur] (preFilter ++ lifted))).filter
                     (fun cur => holdsAll db [cur] filter) := by
                 rw [List.filter_filter]; apply List.filter_congr; intro cur _
-                simp only [holdsAll_append_m]
+                simp only [holdsAll_append]
                 cases hf' : holdsAll db [cur] filter with
                 | false => simp
                 | true => simp [hpreFilter_kept cur hf']

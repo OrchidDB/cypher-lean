@@ -97,6 +97,44 @@ theorem mem_uniqueBy_id [DecidableEq β] {x : β} : ∀ {l : List β}, x ∈ uni
         · exact hx
     · simp [mem_uniqueBy_id]
 
+theorem uniqueBy_id_nodup [DecidableEq β] : ∀ l : List β, (uniqueBy id l).Nodup
+  | [] => .nil
+  | x :: xs => by
+    simp only [uniqueBy]
+    split
+    · exact uniqueBy_id_nodup xs
+    · rename_i h
+      refine List.nodup_cons.mpr ⟨fun hx => h ?_, uniqueBy_id_nodup xs⟩
+      simp only [List.any_eq_true, id, decide_eq_true_eq]
+      exact ⟨x, mem_uniqueBy_id.mp hx, rfl⟩
+
+theorem findSome?_some {β γ : Type} {f : β → Option γ} {y : γ} :
+    ∀ {xs : List β}, xs.findSome? f = some y → ∃ x ∈ xs, f x = some y
+  | [], h => by simp at h
+  | x :: xs, h => by
+    simp only [List.findSome?_cons] at h
+    cases hf : f x with
+    | none =>
+      rw [hf] at h
+      obtain ⟨z, hz, hfz⟩ := findSome?_some h
+      exact ⟨z, List.mem_cons_of_mem _ hz, hfz⟩
+    | some z =>
+      rw [hf] at h
+      cases h
+      exact ⟨x, List.mem_cons_self .., hf⟩
+
+theorem getElem?_mid_ne {β : Type} (pre suf : List β) (x y : β) (q : Nat) (h : q ≠ pre.length) :
+    (pre ++ [x] ++ suf)[q]? = (pre ++ [y] ++ suf)[q]? := by
+  by_cases hlt : q < pre.length
+  · rw [List.append_assoc, List.append_assoc,
+      List.getElem?_append_left hlt, List.getElem?_append_left hlt]
+  · have hle : pre.length ≤ q := by omega
+    rw [List.append_assoc, List.append_assoc,
+      List.getElem?_append_right hle, List.getElem?_append_right hle]
+    cases hd : q - pre.length with
+    | zero => omega
+    | succ m => rfl
+
 /-- `Forall2 R xs ys`: the lists have the same length and related elements
 at each position. -/
 inductive Forall2 (R : β → γ → Prop) : List β → List γ → Prop where

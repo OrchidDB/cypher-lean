@@ -65,17 +65,6 @@ where
       simp only [levelsBelowArms, Bool.and_eq_true] at he ⊢
       exact ⟨⟨levelsBelow_mono c h he.1.1, levelsBelow_mono v h he.1.2⟩, armsMono rest h he.2⟩
 
-theorem uniqueBy_id_nodup [DecidableEq β] : ∀ l : List β, (uniqueBy id l).Nodup
-  | [] => .nil
-  | x :: xs => by
-    simp only [uniqueBy]
-    split
-    · exact uniqueBy_id_nodup xs
-    · rename_i h
-      refine List.nodup_cons.mpr ⟨fun hx => h ?_, uniqueBy_id_nodup xs⟩
-      simp only [List.any_eq_true, id, decide_eq_true_eq]
-      exact ⟨x, mem_uniqueBy_id.mp hx, rfl⟩
-
 theorem string_append_left_cancel (p a b : String) (h : p ++ a = p ++ b) : a = b := by
   have := congrArg String.data h
   simp only [String.data_append] at this
@@ -432,7 +421,7 @@ theorem row_var (hu : (relList m).filter (okRel m s snm.label) = [.table em])
     (hmx : s.length.max = some mx) (hzero : s.length.min = 0 → snm = tnm)
     (hrep : ((nearFarLabels s.dir (.table em)).1 = (nearFarLabels s.dir (.table em)).2 ∧
       near.length = tnm.key.length) ∨ mx ≤ 1)
-    (hsrc : ctxSlot F.ctx s.source = some (.node sl sp snm spre)) (hsl : sl ≤ S.length)
+    (hsrc : ctxSlot F.ctx s.source = some (.node sl sp snm spre)) (_hsl : sl ≤ S.length)
     (hFsc : F.ctx.all (fun p => p.2.scoped S.length lv.length) = true)
     (hprior : historyEdges F.ctx s.history = .ok prior)
     (hpb : (prior.all fun p => p.2.all (·.levelsBelow (S.length + 1))) = true)
@@ -573,7 +562,7 @@ private theorem usedIds_contains_eq {s : ExpandSpec} {nl : String} {em : EdgeMap
     (hu : (relList m).filter (okRel m s nl) = [.table em])
     {er : Row α} (hem : em ∈ m.edges) (her : er ∈ db em.table)
     {used : List (GEdge α)} {usedIds : List (List (Option α))}
-    (hrel : ∀ e ∈ used, ∃ r, EdgeFrom m db r e)
+    (_hrel : ∀ e ∈ used, ∃ r, EdgeFrom m db r e)
     (hids : ∀ id, id ∈ usedIds ↔ ∃ e ∈ used, EdgeFrom m db (.table em) e ∧ e.id = id) :
     usedIds.contains (em.id.map er) = used.contains (edgeOf em er) := by
   have he : EdgeFrom m db (.table em) (edgeOf em er) := ⟨hem, er, her, rfl⟩
@@ -739,7 +728,7 @@ theorem row_var_unbounded {s : ExpandSpec} {em : EdgeMapping} {near far : List S
     (hsk : snm.key ≠ [] ∧ snm.key.length = near.length)
     (hmx : s.length.max = none) (hzero : s.length.min = 0 → snm = tnm)
     (hrep : (nearFarLabels s.dir (.table em)).1 = (nearFarLabels s.dir (.table em)).2)
-    (hsrc : ctxSlot F.ctx s.source = some (.node sl sp snm spre)) (hsl : sl ≤ S.length)
+    (hsrc : ctxSlot F.ctx s.source = some (.node sl sp snm spre)) (_hsl : sl ≤ S.length)
     (hFsc : F.ctx.all (fun p => p.2.scoped S.length lv.length) = true)
     (hprior : historyEdges F.ctx s.history = .ok prior)
     (hag : Agrees m db F.ctx g (S ++ [lv])) (hcl : Closed F.ctx g) :

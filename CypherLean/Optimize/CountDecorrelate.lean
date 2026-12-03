@@ -239,17 +239,6 @@ private theorem LevRel.append_right {p : Nat} {name : String} {a b : Level α}
   obtain ⟨pre, suf, ro, rn, hl, rfl, rfl, hc⟩ := h
   exact ⟨pre, suf ++ ext, ro, rn, hl, by simp [List.append_assoc], by simp [List.append_assoc], hc⟩
 
-private theorem getElem?_mid_ne {β : Type} (pre suf : List β) (x y : β) (q : Nat) (h : q ≠ pre.length) :
-    (pre ++ [x] ++ suf)[q]? = (pre ++ [y] ++ suf)[q]? := by
-  by_cases hq : q < pre.length
-  · rw [List.append_assoc, List.append_assoc, List.getElem?_append_left hq, List.getElem?_append_left hq]
-  · have hle : pre.length ≤ q := Nat.le_of_not_lt hq
-    rw [List.append_assoc, List.append_assoc, List.getElem?_append_right hle, List.getElem?_append_right hle]
-    have hne : q - pre.length ≠ 0 := by omega
-    cases hk : q - pre.length with
-    | zero => exact absurd hk hne
-    | succ k => simp [List.cons_append]
-
 private theorem lookupCol_rel {p : Nat} {name : String} {a b : Level α} (h : LevRel p name a b)
     (l q : Nat) (c : String) (hne : ¬ (l = 0 ∧ q = p)) :
     lookupCol [b] l q c = lookupCol [a] l q c := by
@@ -1083,8 +1072,6 @@ end
 section Sound
 variable {α : Type} [Scalar α] [DecidableEq α]
 
-private theorem orderRows_nil₀ (rows : List (OutRow α)) : orderRows [] rows = rows := sortBy_never rows
-
 def eqTrue : Option α → Option α → Bool
   | some x, some y => decide (x = y)
   | _, _ => false
@@ -1207,12 +1194,6 @@ private theorem groupBy_filter_key {β δ : Type} [DecidableEq δ] (k : β → �
           · simp [h]
         simp [hK, hsame]
 
-private theorem lookupCell_append_none (pre rest : OutRow α) (n : String) (h : ∀ x ∈ pre, x.1 ≠ n) :
-    lookupCell (pre ++ rest) n = lookupCell rest n := by
-  unfold lookupCell
-  rw [List.find?_append, List.find?_eq_none.mpr (fun x hx => by simpa using h x hx)]
-  rfl
-
 private theorem lookupCell_cons_self (n : String) (v : Option α) (rest : OutRow α) :
     lookupCell ((n, v) :: rest) n = v := by
   simp [lookupCell]
@@ -1230,7 +1211,7 @@ private theorem zip_lookup (f : Corr → Option α → Bool) (h : Corr → Optio
     have hkn : kn ∉ kns := (List.nodup_cons.mp hnd).1
     have hhead : lookupCell (pre ++ (kn, h t) :: ((rest.zip kns).map fun pr => (pr.2, h pr.1)) ++ tail) kn =
         h t := by
-      rw [List.append_assoc, lookupCell_append_none pre _ kn
+      rw [List.append_assoc, lookupCell_append_eq pre _ kn
         (fun x hx hx' => hpre x hx (hx' ▸ List.mem_cons_self ..))]
       exact lookupCell_cons_self kn (h t) _
     have hrest := zip_lookup f h tail rest kns (pre ++ [(kn, h t)])
@@ -1249,7 +1230,7 @@ private theorem evalItem_countLateral (db : Tables α) (lv : Level α) (name v :
       [lookupCell [(name, some (Scalar.ofNat
         ((evalFroms db [lv] F [[]]).filter fun c => holdsAll db ([lv] ++ [c]) conds).length))]] := by
   simp [countLateral, evalItem, evalSelect, evalFroms, evalItems, evalExpr, holdsAll, window,
-    orderRows_nil₀, lookupCol, lookupCell]
+    orderRows_nil, lookupCol, lookupCell]
 
 private theorem evalItems_keyItems (db : Tables α) (T : Stack α) (g : List (Level α)) :
     ∀ (corr : List Corr) (kns : List String),
@@ -1312,7 +1293,7 @@ private theorem evalSelect_groupedCount (db : Tables α) (lv : Level α) (name :
     | cons t ts => exact ⟨t, ts, rfl⟩
   have hkey : (fun c => evalKeys db ([lv] ++ [c]) ((t :: ts).map Corr.innerE)) = fun c => keyOf lv c (t :: ts) := by
     funext c; rw [evalKeys_innerE]; rfl
-  simp only [groupedCount, keyItems, evalSelect, List.map_cons, window, orderRows_nil₀, List.drop_zero,
+  simp only [groupedCount, keyItems, evalSelect, List.map_cons, window, orderRows_nil, List.drop_zero,
     Bool.false_eq_true, if_false]
   have hkey' : (fun c => evalKeys db ([lv] ++ [c]) (t.innerE :: ts.map Corr.innerE)) =
       fun c => keyOf lv c (t :: ts) := hkey
@@ -1420,7 +1401,7 @@ private theorem count_row (db : Tables α) (name v : String) (F : List From) (co
     exact hpred g
   have hname : ∀ g, lookupCell (rowOf g) name = some (Scalar.ofNat g.length) := by
     intro g
-    rw [lookupCell_append_none _ _ name]
+    rw [lookupCell_append_eq _ _ name]
     · exact lookupCell_cons_self name _ []
     · intro x hx hxn
       obtain ⟨pr, hpr, rfl⟩ := List.mem_map.mp hx
@@ -1589,21 +1570,6 @@ theorem evalSelect_countRewrite (db : Tables α) (d : Bool) (items : List (Expr 
     | cons hab hrest =>
       simp only [Function.comp_def, List.headD_cons, List.nil_append]
       exact (evalItems_substCnt db hab (.cons hab hrest) items hitems).symm
-
-private theorem findSome?_some {β γ : Type} {f : β → Option γ} {y : γ} :
-    ∀ {xs : List β}, xs.findSome? f = some y → ∃ x ∈ xs, f x = some y
-  | [], h => by simp at h
-  | x :: xs, h => by
-    simp only [List.findSome?_cons] at h
-    cases hx : f x with
-    | none =>
-      rw [hx] at h
-      obtain ⟨z, hz, hfz⟩ := findSome?_some h
-      exact ⟨z, List.mem_cons_of_mem _ hz, hfz⟩
-    | some v =>
-      rw [hx] at h
-      cases h
-      exact ⟨x, List.mem_cons_self .., hx⟩
 
 theorem tryCountSplit_sound (db : Tables α) {d items filter grp ord off lim L i R q'}
     (h : tryCountSplit d items filter grp ord off lim L i R = some q') :

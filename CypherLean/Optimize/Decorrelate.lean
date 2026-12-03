@@ -632,25 +632,6 @@ theorem evalItem_lateral_to_derived (db : Tables α) (S : Stack α) (lv : Level 
   have h := evalSelect_shiftDown db q S [] lv hno
   simpa using congrArg (List.map lookupCell) h
 
-private theorem insertBy_false {β : Type} (x : β) :
-    ∀ acc : List β, insertBy (fun _ _ => false) x acc = acc ++ [x]
-  | [] => rfl
-  | a :: as => by simp [insertBy, insertBy_false x as]
-
-private theorem foldl_append_singleton {β : Type} :
-    ∀ (rows acc : List β), rows.foldl (fun a x => insertBy (fun _ _ => false) x a) acc = acc ++ rows
-  | [], acc => by simp
-  | r :: rs, acc => by
-    rw [List.foldl_cons, insertBy_false, foldl_append_singleton rs (acc ++ [r]),
-      List.append_assoc, List.singleton_append]
-
-private theorem orderRows_nil' (rows : List (OutRow α)) : orderRows [] rows = rows := by
-  unfold orderRows
-  have h : (fun (_ _ : OutRow α) => cmpKeys (α := α) [] [] [] == Ordering.lt) =
-      fun _ _ => false := rfl
-  simp only [List.map_nil, h, sortBy]
-  simpa using foldl_append_singleton rows []
-
 /-- **Theorem 2 (Correlated Filter-Pull-Up Decorrelation):**
 For a correlated `CROSS JOIN LATERAL (SELECT items FROM R_froms WHERE R_local ++ R_corr)`
 with `distinct = false`, `groupBy = none`, `orderBy = []`, `offset = 0`, `limit = none`,
@@ -697,9 +678,9 @@ theorem evalFroms_lateral_filter_pullup (db : Tables α) (S : Stack α)
     have h := evalSelect_shiftDown db (Select.mk false items R_froms R_local none [] 0 none) S [] lv
       (by simp [Select.noLevel, optExprsNoLevel, hitems, hfroms, hlocal])
     simpa using h
-  simp only [evalItem, qLat, evalSelect, orderRows_nil', window, List.drop_zero, Bool.false_eq_true, ↓reduceIte]
+  simp only [evalItem, qLat, evalSelect, orderRows_nil, window, List.drop_zero, Bool.false_eq_true, ↓reduceIte]
   rw [← hbase]
-  simp only [evalSelect, orderRows_nil', window, List.drop_zero, Bool.false_eq_true, ↓reduceIte,
+  simp only [evalSelect, orderRows_nil, window, List.drop_zero, Bool.false_eq_true, ↓reduceIte,
     List.map_map, Function.comp_def, List.filter_map]
   rw [List.filter_filter, List.filter_filter]
   congr 1
