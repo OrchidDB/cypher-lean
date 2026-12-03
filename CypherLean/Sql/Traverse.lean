@@ -85,8 +85,15 @@ end Helpers
 
 /-! ## 1. Generic column predicate (`allCols`) and column rewriter (`mapCols`) -/
 
+/-- Advance depth only when `stop` is active (`some _`); when `stop = none`, depth stays `0`
+definitionally across every nested `Select` and `LATERAL`. -/
+abbrev nextDepth (stop : Option Nat) (d : Nat) : Nat :=
+  match stop with
+  | none => 0
+  | some _ => d + 1
+
 mutual
-def Expr.allCols (stop : Nat → Bool) (p : Nat → Nat → String → Bool) (d : Nat) : Expr → Bool
+def Expr.allCols (stop : Option Nat) (p : Nat → Nat → String → Bool) (d : Nat) : Expr → Bool
   | .col l pos c => p l pos c
   | .lit _ | .countStar => true
   | .cmp _ a b | .arith _ a b | .and a b | .or a b | .strPred _ a b =>
@@ -96,71 +103,95 @@ def Expr.allCols (stop : Nat → Bool) (p : Nat → Nat → String → Bool) (d 
   | .array xs | .fn _ xs => exprsAllCols stop p d xs
   | .exists q | .sub q => q.allCols stop p d
 
-def armsAllCols (stop : Nat → Bool) (p : Nat → Nat → String → Bool) (d : Nat) :
+def armsAllCols (stop : Option Nat) (p : Nat → Nat → String → Bool) (d : Nat) :
     List (Expr × Expr) → Bool
   | [] => true
   | (c, v) :: rest => c.allCols stop p d && v.allCols stop p d && armsAllCols stop p d rest
 
-def exprsAllCols (stop : Nat → Bool) (p : Nat → Nat → String → Bool) (d : Nat) : List Expr → Bool
+def exprsAllCols (stop : Option Nat) (p : Nat → Nat → String → Bool) (d : Nat) : List Expr → Bool
   | [] => true
   | e :: rest => e.allCols stop p d && exprsAllCols stop p d rest
 
-def exprListsAllCols (stop : Nat → Bool) (p : Nat → Nat → String → Bool) (d : Nat) :
+def exprListsAllCols (stop : Option Nat) (p : Nat → Nat → String → Bool) (d : Nat) :
     List (List Expr) → Bool
   | [] => true
   | xs :: rest => exprsAllCols stop p d xs && exprListsAllCols stop p d rest
 
-def namedExprsAllCols (stop : Nat → Bool) (p : Nat → Nat → String → Bool) (d : Nat) :
+def namedExprsAllCols (stop : Option Nat) (p : Nat → Nat → String → Bool) (d : Nat) :
     List (String × Expr) → Bool
   | [] => true
   | (_, e) :: rest => e.allCols stop p d && namedExprsAllCols stop p d rest
 
-def keyFiltersAllCols (stop : Nat → Bool) (p : Nat → Nat → String → Bool) (d : Nat) :
+def keyFiltersAllCols (stop : Option Nat) (p : Nat → Nat → String → Bool) (d : Nat) :
     List (Nat × Expr) → Bool
   | [] => true
   | (_, e) :: rest => e.allCols stop p d && keyFiltersAllCols stop p d rest
 
-def itemsAllCols (stop : Nat → Bool) (p : Nat → Nat → String → Bool) (d : Nat) :
+def itemsAllCols (stop : Option Nat) (p : Nat → Nat → String → Bool) (d : Nat) :
     List (Expr × String) → Bool
   | [] => true
   | (e, _) :: rest => e.allCols stop p d && itemsAllCols stop p d rest
 
-def Item.allCols (stop : Nat → Bool) (p : Nat → Nat → String → Bool) (d : Nat) : Item → Bool
+def Item.allCols (stop : Option Nat) (p : Nat → Nat → String → Bool) (d : Nat) : Item → Bool
   | .table _ => true
-  | .derived q => stop d || q.allCols stop p d
-  | .lateral q => q.allCols stop p (d + 1)
-  | .unnest e => e.allCols stop p (d + 1)
+  | .derived q => (stop == some d) || q.allCols stop p d
+  | .lateral q => q.allCols stop p (nextDepth stop d)
+  | .unnest e => e.allCols stop p (nextDepth stop d)
   | .recTrail _ _ _ _ _ _ _ _ sk sc prior kf =>
-    exprsAllCols stop p (d + 1) sk && namedExprsAllCols stop p (d + 1) sc &&
-    exprListsAllCols stop p (d + 1) prior && keyFiltersAllCols stop p (d + 1) kf
+    exprsAllCols stop p (nextDepth stop d) sk && namedExprsAllCols stop p (nextDepth stop d) sc &&
+    exprListsAllCols stop p (nextDepth stop d) prior && keyFiltersAllCols stop p (nextDepth stop d) kf
   | .magicRecTrail seed _ _ _ _ _ _ _ _ kf =>
-    stop d || (seed.allCols stop p d && keyFiltersAllCols stop p d kf)
+    (stop == some d) || (seed.allCols stop p d && keyFiltersAllCols stop p d kf)
 
-def itemListAllCols (stop : Nat → Bool) (p : Nat → Nat → String → Bool) (d : Nat) :
+def itemListAllCols (stop : Option Nat) (p : Nat → Nat → String → Bool) (d : Nat) :
     List Item → Bool
   | [] => true
   | i :: rest => i.allCols stop p d && itemListAllCols stop p d rest
 
-def fromsAllCols (stop : Nat → Bool) (p : Nat → Nat → String → Bool) (d : Nat) : List From → Bool
+def fromsAllCols (stop : Option Nat) (p : Nat → Nat → String → Bool) (d : Nat) : List From → Bool
   | [] => true
   | .item i :: rest => i.allCols stop p d && fromsAllCols stop p d rest
   | .leftJoin is on :: rest =>
-    itemListAllCols stop p d is && on.allCols stop p (d + 1) && fromsAllCols stop p d rest
+    itemListAllCols stop p d is && on.allCols stop p (nextDepth stop d) && fromsAllCols stop p d rest
 
-def optExprsAllCols (stop : Nat → Bool) (p : Nat → Nat → String → Bool) (d : Nat) :
+def optExprsAllCols (stop : Option Nat) (p : Nat → Nat → String → Bool) (d : Nat) :
     Option (List Expr) → Bool
   | none => true
   | some ks => exprsAllCols stop p d ks
 
-def Select.allCols (stop : Nat → Bool) (p : Nat → Nat → String → Bool) (d : Nat) : Select → Bool
+def Select.allCols (stop : Option Nat) (p : Nat → Nat → String → Bool) (d : Nat) : Select → Bool
   | .mk _ items froms filter grp _ _ _ =>
-    stop d || (itemsAllCols stop p (d + 1) items && fromsAllCols stop p d froms &&
-      exprsAllCols stop p (d + 1) filter && optExprsAllCols stop p (d + 1) grp)
+    (stop == some d) || (itemsAllCols stop p (nextDepth stop d) items && fromsAllCols stop p d froms &&
+      exprsAllCols stop p (nextDepth stop d) filter && optExprsAllCols stop p (nextDepth stop d) grp)
   | .unionAll _ a b => a.allCols stop p d && b.allCols stop p d
 end
 
+@[simp] theorem Expr.allCols_col (stop : Option Nat) (p : Nat → Nat → String → Bool) (d l pos : Nat) (c : String) :
+    (Expr.col l pos c).allCols stop p d = p l pos c := rfl
+@[simp] theorem Expr.allCols_countStar (stop : Option Nat) (p : Nat → Nat → String → Bool) (d : Nat) :
+    Expr.countStar.allCols stop p d = true := rfl
+@[simp] theorem exprsAllCols_nil (stop : Option Nat) (p : Nat → Nat → String → Bool) (d : Nat) :
+    exprsAllCols stop p d [] = true := rfl
+@[simp] theorem exprsAllCols_cons (stop : Option Nat) (p : Nat → Nat → String → Bool) (d : Nat) (e : Expr) (rest : List Expr) :
+    exprsAllCols stop p d (e :: rest) = (e.allCols stop p d && exprsAllCols stop p d rest) := rfl
+@[simp] theorem itemsAllCols_nil (stop : Option Nat) (p : Nat → Nat → String → Bool) (d : Nat) :
+    itemsAllCols stop p d [] = true := rfl
+@[simp] theorem itemsAllCols_cons (stop : Option Nat) (p : Nat → Nat → String → Bool) (d : Nat) (e : Expr) (n : String) (rest : List (Expr × String)) :
+    itemsAllCols stop p d ((e, n) :: rest) = (e.allCols stop p d && itemsAllCols stop p d rest) := rfl
+@[simp] theorem optExprsAllCols_none (stop : Option Nat) (p : Nat → Nat → String → Bool) (d : Nat) :
+    optExprsAllCols stop p d none = true := rfl
+@[simp] theorem optExprsAllCols_some (stop : Option Nat) (p : Nat → Nat → String → Bool) (d : Nat) (ks : List Expr) :
+    optExprsAllCols stop p d (some ks) = exprsAllCols stop p d ks := rfl
+@[simp] theorem Select.allCols_mk_none (p : Nat → Nat → String → Bool) (d : Nat) (dis : Bool)
+    (items : List (Expr × String)) (froms : List From) (filter : List Expr)
+    (grp : Option (List Expr)) (ord : List (Nat × GraphIR.SortDir × GraphIR.NullsOrder))
+    (off : Nat) (lim : Option Nat) :
+    (Select.mk dis items froms filter grp ord off lim).allCols none p d =
+      (itemsAllCols none p 0 items && fromsAllCols none p d froms &&
+        exprsAllCols none p 0 filter && optExprsAllCols none p 0 grp) := rfl
+
 mutual
-def Expr.mapCols (stop : Nat → Bool) (f : Nat → Nat → String → Expr) (d : Nat) : Expr → Expr
+def Expr.mapCols (stop : Option Nat) (f : Nat → Nat → String → Expr) (d : Nat) : Expr → Expr
   | .col l pos c => f l pos c
   | .lit v => .lit v
   | .countStar => .countStar
@@ -181,93 +212,93 @@ def Expr.mapCols (stop : Nat → Bool) (f : Nat → Nat → String → Expr) (d 
   | .exists q => .exists (q.mapCols stop f d)
   | .sub q => .sub (q.mapCols stop f d)
 
-def armsMapCols (stop : Nat → Bool) (f : Nat → Nat → String → Expr) (d : Nat) :
+def armsMapCols (stop : Option Nat) (f : Nat → Nat → String → Expr) (d : Nat) :
     List (Expr × Expr) → List (Expr × Expr)
   | [] => []
   | (c, v) :: rest => (c.mapCols stop f d, v.mapCols stop f d) :: armsMapCols stop f d rest
 
-def exprsMapCols (stop : Nat → Bool) (f : Nat → Nat → String → Expr) (d : Nat) :
+def exprsMapCols (stop : Option Nat) (f : Nat → Nat → String → Expr) (d : Nat) :
     List Expr → List Expr
   | [] => []
   | e :: rest => e.mapCols stop f d :: exprsMapCols stop f d rest
 
-def exprListsMapCols (stop : Nat → Bool) (f : Nat → Nat → String → Expr) (d : Nat) :
+def exprListsMapCols (stop : Option Nat) (f : Nat → Nat → String → Expr) (d : Nat) :
     List (List Expr) → List (List Expr)
   | [] => []
   | xs :: rest => exprsMapCols stop f d xs :: exprListsMapCols stop f d rest
 
-def namedExprsMapCols (stop : Nat → Bool) (f : Nat → Nat → String → Expr) (d : Nat) :
+def namedExprsMapCols (stop : Option Nat) (f : Nat → Nat → String → Expr) (d : Nat) :
     List (String × Expr) → List (String × Expr)
   | [] => []
   | (n, e) :: rest => (n, e.mapCols stop f d) :: namedExprsMapCols stop f d rest
 
-def keyFiltersMapCols (stop : Nat → Bool) (f : Nat → Nat → String → Expr) (d : Nat) :
+def keyFiltersMapCols (stop : Option Nat) (f : Nat → Nat → String → Expr) (d : Nat) :
     List (Nat × Expr) → List (Nat × Expr)
   | [] => []
   | (idx, e) :: rest => (idx, e.mapCols stop f d) :: keyFiltersMapCols stop f d rest
 
-def itemsMapCols (stop : Nat → Bool) (f : Nat → Nat → String → Expr) (d : Nat) :
+def itemsMapCols (stop : Option Nat) (f : Nat → Nat → String → Expr) (d : Nat) :
     List (Expr × String) → List (Expr × String)
   | [] => []
   | (e, n) :: rest => (e.mapCols stop f d, n) :: itemsMapCols stop f d rest
 
-def Item.mapCols (stop : Nat → Bool) (f : Nat → Nat → String → Expr) (d : Nat) : Item → Item
+def Item.mapCols (stop : Option Nat) (f : Nat → Nat → String → Expr) (d : Nat) : Item → Item
   | .table n => .table n
-  | .derived q => if stop d then .derived q else .derived (q.mapCols stop f d)
-  | .lateral q => .lateral (q.mapCols stop f (d + 1))
-  | .unnest e => .unnest (e.mapCols stop f (d + 1))
+  | .derived q => if stop == some d then .derived q else .derived (q.mapCols stop f d)
+  | .lateral q => .lateral (q.mapCols stop f (nextDepth stop d))
+  | .unnest e => .unnest (e.mapCols stop f (nextDepth stop d))
   | .recTrail et near far eid tt tk tc md sk sc prior kf =>
     .recTrail et near far eid tt tk tc md
-      (exprsMapCols stop f (d + 1) sk) (namedExprsMapCols stop f (d + 1) sc)
-      (exprListsMapCols stop f (d + 1) prior) (keyFiltersMapCols stop f (d + 1) kf)
+      (exprsMapCols stop f (nextDepth stop d) sk) (namedExprsMapCols stop f (nextDepth stop d) sc)
+      (exprListsMapCols stop f (nextDepth stop d) prior) (keyFiltersMapCols stop f (nextDepth stop d) kf)
   | .magicRecTrail seed et near far eid tt tk tc md kf =>
-    if stop d then .magicRecTrail seed et near far eid tt tk tc md kf
+    if stop == some d then .magicRecTrail seed et near far eid tt tk tc md kf
     else .magicRecTrail (seed.mapCols stop f d) et near far eid tt tk tc md
       (keyFiltersMapCols stop f d kf)
 
-def itemListMapCols (stop : Nat → Bool) (f : Nat → Nat → String → Expr) (d : Nat) :
+def itemListMapCols (stop : Option Nat) (f : Nat → Nat → String → Expr) (d : Nat) :
     List Item → List Item
   | [] => []
   | i :: rest => i.mapCols stop f d :: itemListMapCols stop f d rest
 
-def fromsMapCols (stop : Nat → Bool) (f : Nat → Nat → String → Expr) (d : Nat) :
+def fromsMapCols (stop : Option Nat) (f : Nat → Nat → String → Expr) (d : Nat) :
     List From → List From
   | [] => []
   | .item i :: rest => .item (i.mapCols stop f d) :: fromsMapCols stop f d rest
   | .leftJoin is on :: rest =>
-    .leftJoin (itemListMapCols stop f d is) (on.mapCols stop f (d + 1)) :: fromsMapCols stop f d rest
+    .leftJoin (itemListMapCols stop f d is) (on.mapCols stop f (nextDepth stop d)) :: fromsMapCols stop f d rest
 
-def optExprsMapCols (stop : Nat → Bool) (f : Nat → Nat → String → Expr) (d : Nat) :
+def optExprsMapCols (stop : Option Nat) (f : Nat → Nat → String → Expr) (d : Nat) :
     Option (List Expr) → Option (List Expr)
   | none => none
   | some ks => some (exprsMapCols stop f d ks)
 
-def Select.mapCols (stop : Nat → Bool) (f : Nat → Nat → String → Expr) (d : Nat) : Select → Select
+def Select.mapCols (stop : Option Nat) (f : Nat → Nat → String → Expr) (d : Nat) : Select → Select
   | .mk dis items froms filter grp ord off lim =>
-    if stop d then .mk dis items froms filter grp ord off lim
-    else .mk dis (itemsMapCols stop f (d + 1) items) (fromsMapCols stop f d froms)
-      (exprsMapCols stop f (d + 1) filter) (optExprsMapCols stop f (d + 1) grp) ord off lim
+    if stop == some d then .mk dis items froms filter grp ord off lim
+    else .mk dis (itemsMapCols stop f (nextDepth stop d) items) (fromsMapCols stop f d froms)
+      (exprsMapCols stop f (nextDepth stop d) filter) (optExprsMapCols stop f (nextDepth stop d) grp) ord off lim
   | .unionAll names a b => .unionAll names (a.mapCols stop f d) (b.mapCols stop f d)
 end
 
-theorem itemsMapCols_names (stop : Nat → Bool) (f : Nat → Nat → String → Expr) (d : Nat) :
+theorem itemsMapCols_names (stop : Option Nat) (f : Nat → Nat → String → Expr) (d : Nat) :
     ∀ its : List (Expr × String), (itemsMapCols stop f d its).map Prod.snd = its.map Prod.snd
   | [] => rfl
   | (_, _) :: rest => by simp [itemsMapCols, itemsMapCols_names stop f d rest]
 
-theorem itemListMapCols_length (stop : Nat → Bool) (f : Nat → Nat → String → Expr) (d : Nat) :
+theorem itemListMapCols_length (stop : Option Nat) (f : Nat → Nat → String → Expr) (d : Nat) :
     ∀ is : List Item, (itemListMapCols stop f d is).length = is.length
   | [] => rfl
   | _ :: rest => by simp [itemListMapCols, itemListMapCols_length stop f d rest]
 
-theorem itemListMapCols_map_nullRow {α : Type} (stop : Nat → Bool)
+theorem itemListMapCols_map_nullRow {α : Type} (stop : Option Nat)
     (f : Nat → Nat → String → Expr) (d : Nat) :
     ∀ is : List Item, (itemListMapCols stop f d is).map (fun _ => nullRow (α := α)) =
       is.map (fun _ => nullRow (α := α))
   | [] => rfl
   | _ :: rest => by simp [itemListMapCols, itemListMapCols_map_nullRow stop f d rest]
 
-theorem Select.mapCols_outputNames (stop : Nat → Bool) (f : Nat → Nat → String → Expr) (d : Nat) :
+theorem Select.mapCols_outputNames (stop : Option Nat) (f : Nat → Nat → String → Expr) (d : Nat) :
     ∀ q : Select, (q.mapCols stop f d).outputNames = q.outputNames
   | .mk .. => by
     unfold Select.mapCols
@@ -275,7 +306,7 @@ theorem Select.mapCols_outputNames (stop : Nat → Bool) (f : Nat → Nat → St
   | .unionAll .. => by simp [Select.mapCols, Select.outputNames]
 
 mutual
-theorem Expr.mapCols_id (stop : Nat → Bool) (d : Nat) : ∀ e : Expr, e.mapCols stop Expr.col d = e
+theorem Expr.mapCols_id (stop : Option Nat) (d : Nat) : ∀ e : Expr, e.mapCols stop Expr.col d = e
   | .col .. | .lit _ | .countStar => rfl
   | .cmp _ a b | .arith _ a b | .and a b | .or a b | .strPred _ a b => by
     simp [Expr.mapCols, a.mapCols_id stop d, b.mapCols_id stop d]
@@ -285,69 +316,69 @@ theorem Expr.mapCols_id (stop : Nat → Bool) (d : Nat) : ∀ e : Expr, e.mapCol
   | .array xs | .fn _ xs => by simp [Expr.mapCols, exprsMapCols_id stop d xs]
   | .exists q | .sub q => by simp [Expr.mapCols, q.mapCols_id stop d]
 
-theorem armsMapCols_id (stop : Nat → Bool) (d : Nat) :
+theorem armsMapCols_id (stop : Option Nat) (d : Nat) :
     ∀ arms : List (Expr × Expr), armsMapCols stop Expr.col d arms = arms
   | [] => rfl
   | (c, v) :: rest => by simp [armsMapCols, c.mapCols_id stop d, v.mapCols_id stop d, armsMapCols_id stop d rest]
 
-theorem exprsMapCols_id (stop : Nat → Bool) (d : Nat) :
+theorem exprsMapCols_id (stop : Option Nat) (d : Nat) :
     ∀ xs : List Expr, exprsMapCols stop Expr.col d xs = xs
   | [] => rfl
   | e :: rest => by simp [exprsMapCols, e.mapCols_id stop d, exprsMapCols_id stop d rest]
 
-theorem exprListsMapCols_id (stop : Nat → Bool) (d : Nat) :
+theorem exprListsMapCols_id (stop : Option Nat) (d : Nat) :
     ∀ xss : List (List Expr), exprListsMapCols stop Expr.col d xss = xss
   | [] => rfl
   | xs :: rest => by simp [exprListsMapCols, exprsMapCols_id stop d xs, exprListsMapCols_id stop d rest]
 
-theorem namedExprsMapCols_id (stop : Nat → Bool) (d : Nat) :
+theorem namedExprsMapCols_id (stop : Option Nat) (d : Nat) :
     ∀ xs : List (String × Expr), namedExprsMapCols stop Expr.col d xs = xs
   | [] => rfl
   | (_, e) :: rest => by simp [namedExprsMapCols, e.mapCols_id stop d, namedExprsMapCols_id stop d rest]
 
-theorem keyFiltersMapCols_id (stop : Nat → Bool) (d : Nat) :
+theorem keyFiltersMapCols_id (stop : Option Nat) (d : Nat) :
     ∀ kf : List (Nat × Expr), keyFiltersMapCols stop Expr.col d kf = kf
   | [] => rfl
   | (_, e) :: rest => by simp [keyFiltersMapCols, e.mapCols_id stop d, keyFiltersMapCols_id stop d rest]
 
-theorem itemsMapCols_id (stop : Nat → Bool) (d : Nat) :
+theorem itemsMapCols_id (stop : Option Nat) (d : Nat) :
     ∀ its : List (Expr × String), itemsMapCols stop Expr.col d its = its
   | [] => rfl
   | (e, _) :: rest => by simp [itemsMapCols, e.mapCols_id stop d, itemsMapCols_id stop d rest]
 
-theorem Item.mapCols_id (stop : Nat → Bool) (d : Nat) : ∀ i : Item, i.mapCols stop Expr.col d = i
+theorem Item.mapCols_id (stop : Option Nat) (d : Nat) : ∀ i : Item, i.mapCols stop Expr.col d = i
   | .table _ => rfl
   | .derived q => by simp [Item.mapCols, q.mapCols_id stop d]
-  | .lateral q => by simp [Item.mapCols, q.mapCols_id stop (d + 1)]
-  | .unnest e => by simp [Item.mapCols, e.mapCols_id stop (d + 1)]
+  | .lateral q => by simp [Item.mapCols, q.mapCols_id stop (nextDepth stop d)]
+  | .unnest e => by simp [Item.mapCols, e.mapCols_id stop (nextDepth stop d)]
   | .recTrail _ _ _ _ _ _ _ _ sk sc prior kf => by
-    simp [Item.mapCols, exprsMapCols_id stop (d + 1) sk, namedExprsMapCols_id stop (d + 1) sc,
-      exprListsMapCols_id stop (d + 1) prior, keyFiltersMapCols_id stop (d + 1) kf]
+    simp [Item.mapCols, exprsMapCols_id stop (nextDepth stop d) sk, namedExprsMapCols_id stop (nextDepth stop d) sc,
+      exprListsMapCols_id stop (nextDepth stop d) prior, keyFiltersMapCols_id stop (nextDepth stop d) kf]
   | .magicRecTrail seed _ _ _ _ _ _ _ _ kf => by
     simp [Item.mapCols, seed.mapCols_id stop d, keyFiltersMapCols_id stop d kf]
 
-theorem itemListMapCols_id (stop : Nat → Bool) (d : Nat) :
+theorem itemListMapCols_id (stop : Option Nat) (d : Nat) :
     ∀ is : List Item, itemListMapCols stop Expr.col d is = is
   | [] => rfl
   | i :: rest => by simp [itemListMapCols, i.mapCols_id stop d, itemListMapCols_id stop d rest]
 
-theorem fromsMapCols_id (stop : Nat → Bool) (d : Nat) :
+theorem fromsMapCols_id (stop : Option Nat) (d : Nat) :
     ∀ fs : List From, fromsMapCols stop Expr.col d fs = fs
   | [] => rfl
   | .item i :: rest => by simp [fromsMapCols, i.mapCols_id stop d, fromsMapCols_id stop d rest]
   | .leftJoin is on :: rest => by
-    simp [fromsMapCols, itemListMapCols_id stop d is, on.mapCols_id stop (d + 1), fromsMapCols_id stop d rest]
+    simp [fromsMapCols, itemListMapCols_id stop d is, on.mapCols_id stop (nextDepth stop d), fromsMapCols_id stop d rest]
 
-theorem optExprsMapCols_id (stop : Nat → Bool) (d : Nat) :
+theorem optExprsMapCols_id (stop : Option Nat) (d : Nat) :
     ∀ opt : Option (List Expr), optExprsMapCols stop Expr.col d opt = opt
   | none => rfl
   | some ks => by simp [optExprsMapCols, exprsMapCols_id stop d ks]
 
-theorem Select.mapCols_id (stop : Nat → Bool) (d : Nat) :
+theorem Select.mapCols_id (stop : Option Nat) (d : Nat) :
     ∀ q : Select, q.mapCols stop Expr.col d = q
   | .mk _ items froms filter grp _ _ _ => by
-    simp [Select.mapCols, itemsMapCols_id stop (d + 1) items, fromsMapCols_id stop d froms,
-      exprsMapCols_id stop (d + 1) filter, optExprsMapCols_id stop (d + 1) grp]
+    simp [Select.mapCols, itemsMapCols_id stop (nextDepth stop d) items, fromsMapCols_id stop d froms,
+      exprsMapCols_id stop (nextDepth stop d) filter, optExprsMapCols_id stop (nextDepth stop d) grp]
   | .unionAll _ a b => by simp [Select.mapCols, a.mapCols_id stop d, b.mapCols_id stop d]
 end
 
@@ -357,10 +388,10 @@ section MapColsSound
 variable {α : Type} [Scalar α] [DecidableEq α]
 
 /-- Hypotheses relating stacks `S1` (original) and `S2` (mapped) under `mapCols`. -/
-structure MapColsSpec (db : Tables α) (stop : Nat → Bool) (p : Nat → Nat → String → Bool)
+structure MapColsSpec (db : Tables α) (stop : Option Nat) (p : Nat → Nat → String → Bool)
     (f : Nat → Nat → String → Expr) (R : Nat → Stack α → Stack α → Prop) : Prop where
-  push : ∀ d S1 S2 lv, R d S1 S2 → R (d + 1) (S1 ++ [lv]) (S2 ++ [lv])
-  onStop : ∀ d S1 S2, R d S1 S2 → stop d = true → S1 = S2
+  push : ∀ d S1 S2 lv, R d S1 S2 → (stop == some d) ≠ true → R (nextDepth stop d) (S1 ++ [lv]) (S2 ++ [lv])
+  onStop : ∀ d S1 S2, R d S1 S2 → (stop == some d) = true → S1 = S2
   onCol : ∀ d S1 S2 grp1 grp2 l pos c,
     R d S1 S2 →
     Forall2 (fun l1 l2 => R d (S1.dropLast ++ [l1]) (S2.dropLast ++ [l2])) grp1 grp2 →
@@ -368,7 +399,7 @@ structure MapColsSpec (db : Tables α) (stop : Nat → Bool) (p : Nat → Nat �
     evalExpr db S2 grp2 (f l pos c) = lookupCol S1 l pos c
 
 mutual
-theorem evalExpr_mapCols {db : Tables α} {stop : Nat → Bool} {p : Nat → Nat → String → Bool}
+theorem evalExpr_mapCols {db : Tables α} {stop : Option Nat} {p : Nat → Nat → String → Bool}
     {f : Nat → Nat → String → Expr} {R : Nat → Stack α → Stack α → Prop}
     (hs : MapColsSpec db stop p f R) {d : Nat} {S1 S2 : Stack α} {grp1 grp2 : List (Level α)}
     (hR : R d S1 S2)
@@ -409,7 +440,7 @@ theorem evalExpr_mapCols {db : Tables α} {stop : Nat → Bool} {p : Nat → Nat
     simp only [Expr.allCols] at h
     simp only [Expr.mapCols, evalExpr, evalSelect_mapCols hs hR q h]
 
-theorem evalArms_mapCols {db : Tables α} {stop : Nat → Bool} {p : Nat → Nat → String → Bool}
+theorem evalArms_mapCols {db : Tables α} {stop : Option Nat} {p : Nat → Nat → String → Bool}
     {f : Nat → Nat → String → Expr} {R : Nat → Stack α → Stack α → Prop}
     (hs : MapColsSpec db stop p f R) {d : Nat} {S1 S2 : Stack α} {grp1 grp2 : List (Level α)}
     (hR : R d S1 S2)
@@ -423,7 +454,7 @@ theorem evalArms_mapCols {db : Tables α} {stop : Nat → Bool} {p : Nat → Nat
       evalExpr_mapCols hs hR hgrp c h.1.1, evalExpr_mapCols hs hR hgrp v h.1.2,
       evalArms_mapCols hs hR hgrp rest h.2]
 
-theorem evalValues_mapCols {db : Tables α} {stop : Nat → Bool} {p : Nat → Nat → String → Bool}
+theorem evalValues_mapCols {db : Tables α} {stop : Option Nat} {p : Nat → Nat → String → Bool}
     {f : Nat → Nat → String → Expr} {R : Nat → Stack α → Stack α → Prop}
     (hs : MapColsSpec db stop p f R) {d : Nat} {S1 S2 : Stack α} {grp1 grp2 : List (Level α)}
     (hR : R d S1 S2)
@@ -436,7 +467,7 @@ theorem evalValues_mapCols {db : Tables α} {stop : Nat → Bool} {p : Nat → N
     simp only [exprsMapCols, evalValues,
       evalExpr_mapCols hs hR hgrp e h.1, evalValues_mapCols hs hR hgrp rest h.2]
 
-theorem evalValueLists_mapCols {db : Tables α} {stop : Nat → Bool} {p : Nat → Nat → String → Bool}
+theorem evalValueLists_mapCols {db : Tables α} {stop : Option Nat} {p : Nat → Nat → String → Bool}
     {f : Nat → Nat → String → Expr} {R : Nat → Stack α → Stack α → Prop}
     (hs : MapColsSpec db stop p f R) {d : Nat} {S1 S2 : Stack α} {grp1 grp2 : List (Level α)}
     (hR : R d S1 S2)
@@ -449,7 +480,7 @@ theorem evalValueLists_mapCols {db : Tables α} {stop : Nat → Bool} {p : Nat �
     simp only [exprListsMapCols, evalValueLists,
       evalValues_mapCols hs hR hgrp xs h.1, evalValueLists_mapCols hs hR hgrp rest h.2]
 
-theorem evalNamedExprs_mapCols {db : Tables α} {stop : Nat → Bool} {p : Nat → Nat → String → Bool}
+theorem evalNamedExprs_mapCols {db : Tables α} {stop : Option Nat} {p : Nat → Nat → String → Bool}
     {f : Nat → Nat → String → Expr} {R : Nat → Stack α → Stack α → Prop}
     (hs : MapColsSpec db stop p f R) {d : Nat} {S1 S2 : Stack α} {grp1 grp2 : List (Level α)}
     (hR : R d S1 S2)
@@ -462,7 +493,7 @@ theorem evalNamedExprs_mapCols {db : Tables α} {stop : Nat → Bool} {p : Nat �
     simp only [namedExprsMapCols, evalNamedExprs,
       evalExpr_mapCols hs hR hgrp e h.1, evalNamedExprs_mapCols hs hR hgrp rest h.2]
 
-theorem evalKeyFilters_mapCols {db : Tables α} {stop : Nat → Bool} {p : Nat → Nat → String → Bool}
+theorem evalKeyFilters_mapCols {db : Tables α} {stop : Option Nat} {p : Nat → Nat → String → Bool}
     {f : Nat → Nat → String → Expr} {R : Nat → Stack α → Stack α → Prop}
     (hs : MapColsSpec db stop p f R) {d : Nat} {S1 S2 : Stack α} {grp1 grp2 : List (Level α)}
     (hR : R d S1 S2)
@@ -475,7 +506,7 @@ theorem evalKeyFilters_mapCols {db : Tables α} {stop : Nat → Bool} {p : Nat �
     simp only [keyFiltersMapCols, evalKeyFilters,
       evalExpr_mapCols hs hR hgrp e h.1, evalKeyFilters_mapCols hs hR hgrp rest h.2]
 
-theorem evalItems_mapCols {db : Tables α} {stop : Nat → Bool} {p : Nat → Nat → String → Bool}
+theorem evalItems_mapCols {db : Tables α} {stop : Option Nat} {p : Nat → Nat → String → Bool}
     {f : Nat → Nat → String → Expr} {R : Nat → Stack α → Stack α → Prop}
     (hs : MapColsSpec db stop p f R) {d : Nat} {S1 S2 : Stack α} {grp1 grp2 : List (Level α)}
     (hR : R d S1 S2)
@@ -488,17 +519,17 @@ theorem evalItems_mapCols {db : Tables α} {stop : Nat → Bool} {p : Nat → Na
     simp only [itemsMapCols, evalItems,
       evalExpr_mapCols hs hR hgrp e h.1, evalItems_mapCols hs hR hgrp rest h.2]
 
-theorem evalItem_mapCols {db : Tables α} {stop : Nat → Bool} {p : Nat → Nat → String → Bool}
+theorem evalItem_mapCols {db : Tables α} {stop : Option Nat} {p : Nat → Nat → String → Bool}
     {f : Nat → Nat → String → Expr} {R : Nat → Stack α → Stack α → Prop}
     (hs : MapColsSpec db stop p f R) {d : Nat} {S1 S2 : Stack α} {lv1 lv2 : Level α}
-    (hR : R d S1 S2) (hSlv : R (d + 1) (S1 ++ [lv1]) (S2 ++ [lv2])) :
+    (hR : R d S1 S2) (hSlv : R (nextDepth stop d) (S1 ++ [lv1]) (S2 ++ [lv2])) :
     ∀ it : Item, it.allCols stop p d = true →
       evalItem db S2 lv2 (it.mapCols stop f d) = evalItem db S1 lv1 it
   | .table _, _ => rfl
   | .derived q, h => by
     simp only [Item.allCols, Bool.or_eq_true] at h
     simp only [Item.mapCols]
-    by_cases hst : stop d = true
+    by_cases hst : (stop == some d) = true
     · rw [if_pos hst, hs.onStop d S1 S2 hR hst]; rfl
     · rw [if_neg hst]
       have hq : q.allCols stop p d = true := by rcases h with h | h; exact absurd h hst; exact h
@@ -519,7 +550,7 @@ theorem evalItem_mapCols {db : Tables α} {stop : Nat → Bool} {p : Nat → Nat
   | .magicRecTrail seed _ _ _ _ _ _ _ _ kf, h => by
     simp only [Item.allCols, Bool.or_eq_true, Bool.and_eq_true] at h
     simp only [Item.mapCols]
-    by_cases hst : stop d = true
+    by_cases hst : (stop == some d) = true
     · rw [if_pos hst, hs.onStop d S1 S2 hR hst]; rfl
     · rw [if_neg hst]
       have h' : seed.allCols stop p d = true ∧ keyFiltersAllCols stop p d kf = true := by
@@ -527,9 +558,9 @@ theorem evalItem_mapCols {db : Tables α} {stop : Nat → Bool} {p : Nat → Nat
       simp only [evalItem, evalSelect_mapCols hs hR seed h'.1,
         evalKeyFilters_mapCols hs hR .nil kf h'.2]
 
-theorem crossItems_mapCols {db : Tables α} {stop : Nat → Bool} {p : Nat → Nat → String → Bool}
+theorem crossItems_mapCols {db : Tables α} {stop : Option Nat} {p : Nat → Nat → String → Bool}
     {f : Nat → Nat → String → Expr} {R : Nat → Stack α → Stack α → Prop}
-    (hs : MapColsSpec db stop p f R) {d : Nat} {S1 S2 : Stack α} (hR : R d S1 S2) :
+    (hs : MapColsSpec db stop p f R) {d : Nat} {S1 S2 : Stack α} (hR : R d S1 S2) (hns : (stop == some d) ≠ true) :
     ∀ (is : List Item) (acc : List (Level α)), itemListAllCols stop p d is = true →
       crossItems db S2 (itemListMapCols stop f d is) acc = crossItems db S1 is acc
   | [], _, _ => rfl
@@ -539,13 +570,13 @@ theorem crossItems_mapCols {db : Tables α} {stop : Nat → Bool} {p : Nat → N
     have hstep : (acc.flatMap fun lv => (evalItem db S2 lv (i.mapCols stop f d)).map fun row => lv ++ [row]) =
         (acc.flatMap fun lv => (evalItem db S1 lv i).map fun row => lv ++ [row]) := by
       congr 1; funext lv
-      rw [evalItem_mapCols hs hR (hs.push d S1 S2 lv hR) i h.1]
+      rw [evalItem_mapCols hs hR (hs.push d S1 S2 lv hR hns) i h.1]
     rw [hstep]
-    exact crossItems_mapCols hs hR rest _ h.2
+    exact crossItems_mapCols hs hR hns rest _ h.2
 
-theorem evalFroms_mapCols {db : Tables α} {stop : Nat → Bool} {p : Nat → Nat → String → Bool}
+theorem evalFroms_mapCols {db : Tables α} {stop : Option Nat} {p : Nat → Nat → String → Bool}
     {f : Nat → Nat → String → Expr} {R : Nat → Stack α → Stack α → Prop}
-    (hs : MapColsSpec db stop p f R) {d : Nat} {S1 S2 : Stack α} (hR : R d S1 S2) :
+    (hs : MapColsSpec db stop p f R) {d : Nat} {S1 S2 : Stack α} (hR : R d S1 S2) (hns : (stop == some d) ≠ true) :
     ∀ (fs : List From) (acc : List (Level α)), fromsAllCols stop p d fs = true →
       evalFroms db S2 (fromsMapCols stop f d fs) acc = evalFroms db S1 fs acc
   | [], _, _ => rfl
@@ -555,31 +586,31 @@ theorem evalFroms_mapCols {db : Tables α} {stop : Nat → Bool} {p : Nat → Na
     have hstep : (acc.flatMap fun lv => (evalItem db S2 lv (i.mapCols stop f d)).map fun row => lv ++ [row]) =
         (acc.flatMap fun lv => (evalItem db S1 lv i).map fun row => lv ++ [row]) := by
       congr 1; funext lv
-      rw [evalItem_mapCols hs hR (hs.push d S1 S2 lv hR) i h.1]
+      rw [evalItem_mapCols hs hR (hs.push d S1 S2 lv hR hns) i h.1]
     rw [hstep]
-    exact evalFroms_mapCols hs hR rest _ h.2
+    exact evalFroms_mapCols hs hR hns rest _ h.2
   | .leftJoin is on :: rest, acc, h => by
     simp only [fromsAllCols, Bool.and_eq_true] at h
     simp only [fromsMapCols, evalFroms]
     have hstep : (acc.flatMap fun lv =>
           let ms := (crossItems db S2 (itemListMapCols stop f d is) [lv]).filter fun lv' =>
-            isTrue (evalExpr db (S2 ++ [lv']) [] (on.mapCols stop f (d + 1)))
+            isTrue (evalExpr db (S2 ++ [lv']) [] (on.mapCols stop f (nextDepth stop d)))
           if ms.isEmpty then [lv ++ (itemListMapCols stop f d is).map fun _ => nullRow] else ms) =
         (acc.flatMap fun lv =>
           let ms := (crossItems db S1 is [lv]).filter fun lv' => isTrue (evalExpr db (S1 ++ [lv']) [] on)
           if ms.isEmpty then [lv ++ is.map fun _ => nullRow] else ms) := by
       congr 1; funext lv
-      rw [crossItems_mapCols hs hR is [lv] h.1.1, itemListMapCols_map_nullRow]
+      rw [crossItems_mapCols hs hR hns is [lv] h.1.1, itemListMapCols_map_nullRow]
       have hfilt : ((crossItems db S1 is [lv]).filter fun lv' =>
-            isTrue (evalExpr db (S2 ++ [lv']) [] (on.mapCols stop f (d + 1)))) =
+            isTrue (evalExpr db (S2 ++ [lv']) [] (on.mapCols stop f (nextDepth stop d)))) =
           ((crossItems db S1 is [lv]).filter fun lv' => isTrue (evalExpr db (S1 ++ [lv']) [] on)) :=
         List.filter_congr fun lv' _ =>
-          congrArg isTrue (evalExpr_mapCols hs (hs.push d S1 S2 lv' hR) .nil on h.1.2)
+          congrArg isTrue (evalExpr_mapCols hs (hs.push d S1 S2 lv' hR hns) .nil on h.1.2)
       rw [hfilt]
     rw [hstep]
-    exact evalFroms_mapCols hs hR rest _ h.2
+    exact evalFroms_mapCols hs hR hns rest _ h.2
 
-theorem evalSelect_mapCols {db : Tables α} {stop : Nat → Bool} {p : Nat → Nat → String → Bool}
+theorem evalSelect_mapCols {db : Tables α} {stop : Option Nat} {p : Nat → Nat → String → Bool}
     {f : Nat → Nat → String → Expr} {R : Nat → Stack α → Stack α → Prop}
     (hs : MapColsSpec db stop p f R) {d : Nat} {S1 S2 : Stack α} (hR : R d S1 S2) :
     ∀ q : Select, q.allCols stop p d = true →
@@ -587,17 +618,17 @@ theorem evalSelect_mapCols {db : Tables α} {stop : Nat → Bool} {p : Nat → N
   | .mk dis items froms filter grp ord off lim, h => by
     simp only [Select.allCols, Bool.or_eq_true, Bool.and_eq_true] at h
     simp only [Select.mapCols]
-    by_cases hst : stop d = true
+    by_cases hst : (stop == some d) = true
     · rw [if_pos hst, hs.onStop d S1 S2 hR hst]
     · rw [if_neg hst]
-      have h' : ((itemsAllCols stop p (d + 1) items = true ∧ fromsAllCols stop p d froms = true) ∧
-          exprsAllCols stop p (d + 1) filter = true) ∧ optExprsAllCols stop p (d + 1) grp = true := by
+      have h' : ((itemsAllCols stop p (nextDepth stop d) items = true ∧ fromsAllCols stop p d froms = true) ∧
+          exprsAllCols stop p (nextDepth stop d) filter = true) ∧ optExprsAllCols stop p (nextDepth stop d) grp = true := by
         rcases h with h | h; exact absurd h hst; exact h
       refine evalSelect_mk_congr db S2 S1 dis _ _ _ _ _ _ _ _ ord off lim ?_ ?_ ?_
-      · rw [evalFroms_mapCols hs hR froms [[]] h'.1.1.2]
+      · rw [evalFroms_mapCols hs hR hst froms [[]] h'.1.1.2]
         apply List.filter_congr; intro cur _
         rw [holdsAll_eq_evalValues, holdsAll_eq_evalValues,
-          evalValues_mapCols hs (hs.push d S1 S2 cur hR) .nil filter h'.1.2]
+          evalValues_mapCols hs (hs.push d S1 S2 cur hR hst) .nil filter h'.1.2]
       · intro kept
         cases grp with
         | none => rfl
@@ -607,18 +638,18 @@ theorem evalSelect_mapCols {db : Tables α} {stop : Nat → Bool} {p : Nat → N
           | cons k ks' =>
             simp only [optExprsAllCols] at h'
             simp only [optExprsMapCols, exprsMapCols]
-            have hkeys : (fun cur => evalKeys db (S2 ++ [cur]) (k.mapCols stop f (d + 1) :: exprsMapCols stop f (d + 1) ks')) =
+            have hkeys : (fun cur => evalKeys db (S2 ++ [cur]) (k.mapCols stop f (nextDepth stop d) :: exprsMapCols stop f (nextDepth stop d) ks')) =
                 (fun cur => evalKeys db (S1 ++ [cur]) (k :: ks')) := by
               funext cur
               rw [evalKeys_eq_evalValues, evalKeys_eq_evalValues]
-              exact evalValues_mapCols hs (hs.push d S1 S2 cur hR) .nil (k :: ks') h'.2
+              exact evalValues_mapCols hs (hs.push d S1 S2 cur hR hst) .nil (k :: ks') h'.2
             rw [hkeys]
       · intro pr
-        have hgrp : Forall2 (fun l1 l2 => R (d + 1) ((S1 ++ [pr.1]).dropLast ++ [l1]) ((S2 ++ [pr.1]).dropLast ++ [l2])) pr.2 pr.2 :=
+        have hgrp : Forall2 (fun l1 l2 => R (nextDepth stop d) ((S1 ++ [pr.1]).dropLast ++ [l1]) ((S2 ++ [pr.1]).dropLast ++ [l2])) pr.2 pr.2 :=
           forall2_refl pr.2 fun lv _ => by
             simp only [List.dropLast_concat]
-            exact hs.push d S1 S2 lv hR
-        exact evalItems_mapCols hs (hs.push d S1 S2 pr.1 hR) hgrp items h'.1.1.1
+            exact hs.push d S1 S2 lv hR hst
+        exact evalItems_mapCols hs (hs.push d S1 S2 pr.1 hR hst) hgrp items h'.1.1.1
   | .unionAll names a b, h => by
     simp only [Select.allCols, Bool.and_eq_true] at h
     simp only [Select.mapCols, evalSelect,
@@ -626,10 +657,10 @@ theorem evalSelect_mapCols {db : Tables α} {stop : Nat → Bool} {p : Nat → N
 end
 
 /-- Convenience corollary for pure stack-agreement framing (`f := Expr.col`). -/
-theorem evalExpr_allCols_congr {db : Tables α} {stop : Nat → Bool} {p : Nat → Nat → String → Bool}
+theorem evalExpr_allCols_congr {db : Tables α} {stop : Option Nat} {p : Nat → Nat → String → Bool}
     {R : Nat → Stack α → Stack α → Prop}
-    (hpush : ∀ d S1 S2 lv, R d S1 S2 → R (d + 1) (S1 ++ [lv]) (S2 ++ [lv]))
-    (hstop : ∀ d S1 S2, R d S1 S2 → stop d = true → S1 = S2)
+    (hpush : ∀ d S1 S2 lv, R d S1 S2 → R (nextDepth stop d) (S1 ++ [lv]) (S2 ++ [lv]))
+    (hstop : ∀ d S1 S2, R d S1 S2 → (stop == some d) = true → S1 = S2)
     (hcol : ∀ d S1 S2 l pos c, R d S1 S2 → p l pos c = true → lookupCol S2 l pos c = lookupCol S1 l pos c)
     {d : Nat} {S1 S2 : Stack α} {grp1 grp2 : List (Level α)}
     (hR : R d S1 S2)
@@ -637,38 +668,38 @@ theorem evalExpr_allCols_congr {db : Tables α} {stop : Nat → Bool} {p : Nat �
     (e : Expr) (h : e.allCols stop p d = true) :
     evalExpr db S2 grp2 e = evalExpr db S1 grp1 e := by
   have hs : MapColsSpec db stop p Expr.col R :=
-    ⟨hpush, hstop, fun d S1 S2 _ _ l pos c hR _ hp => hcol d S1 S2 l pos c hR hp⟩
+    ⟨fun d S1 S2 lv hR _ => hpush d S1 S2 lv hR, hstop, fun d S1 S2 _ _ l pos c hR _ hp => hcol d S1 S2 l pos c hR hp⟩
   simpa only [e.mapCols_id stop d] using evalExpr_mapCols hs hR hgrp e h
 
-theorem evalSelect_allCols_congr {db : Tables α} {stop : Nat → Bool} {p : Nat → Nat → String → Bool}
+theorem evalSelect_allCols_congr {db : Tables α} {stop : Option Nat} {p : Nat → Nat → String → Bool}
     {R : Nat → Stack α → Stack α → Prop}
-    (hpush : ∀ d S1 S2 lv, R d S1 S2 → R (d + 1) (S1 ++ [lv]) (S2 ++ [lv]))
-    (hstop : ∀ d S1 S2, R d S1 S2 → stop d = true → S1 = S2)
+    (hpush : ∀ d S1 S2 lv, R d S1 S2 → R (nextDepth stop d) (S1 ++ [lv]) (S2 ++ [lv]))
+    (hstop : ∀ d S1 S2, R d S1 S2 → (stop == some d) = true → S1 = S2)
     (hcol : ∀ d S1 S2 l pos c, R d S1 S2 → p l pos c = true → lookupCol S2 l pos c = lookupCol S1 l pos c)
     {d : Nat} {S1 S2 : Stack α} (hR : R d S1 S2)
     (q : Select) (h : q.allCols stop p d = true) :
     evalSelect db S2 q = evalSelect db S1 q := by
   have hs : MapColsSpec db stop p Expr.col R :=
-    ⟨hpush, hstop, fun d S1 S2 _ _ l pos c hR _ hp => hcol d S1 S2 l pos c hR hp⟩
+    ⟨fun d S1 S2 lv hR _ => hpush d S1 S2 lv hR, hstop, fun d S1 S2 _ _ l pos c hR _ hp => hcol d S1 S2 l pos c hR hp⟩
   simpa only [q.mapCols_id stop d] using evalSelect_mapCols hs hR q h
 
-theorem evalItem_allCols_congr {db : Tables α} {stop : Nat → Bool} {p : Nat → Nat → String → Bool}
+theorem evalItem_allCols_congr {db : Tables α} {stop : Option Nat} {p : Nat → Nat → String → Bool}
     {R : Nat → Stack α → Stack α → Prop}
-    (hpush : ∀ d S1 S2 lv, R d S1 S2 → R (d + 1) (S1 ++ [lv]) (S2 ++ [lv]))
-    (hstop : ∀ d S1 S2, R d S1 S2 → stop d = true → S1 = S2)
+    (hpush : ∀ d S1 S2 lv, R d S1 S2 → R (nextDepth stop d) (S1 ++ [lv]) (S2 ++ [lv]))
+    (hstop : ∀ d S1 S2, R d S1 S2 → (stop == some d) = true → S1 = S2)
     (hcol : ∀ d S1 S2 l pos c, R d S1 S2 → p l pos c = true → lookupCol S2 l pos c = lookupCol S1 l pos c)
     {d : Nat} {S1 S2 : Stack α} {lv1 lv2 : Level α}
-    (hR : R d S1 S2) (hSlv : R (d + 1) (S1 ++ [lv1]) (S2 ++ [lv2]))
+    (hR : R d S1 S2) (hSlv : R (nextDepth stop d) (S1 ++ [lv1]) (S2 ++ [lv2]))
     (it : Item) (h : it.allCols stop p d = true) :
     evalItem db S2 lv2 it = evalItem db S1 lv1 it := by
   have hs : MapColsSpec db stop p Expr.col R :=
-    ⟨hpush, hstop, fun d S1 S2 _ _ l pos c hR _ hp => hcol d S1 S2 l pos c hR hp⟩
+    ⟨fun d S1 S2 lv hR _ => hpush d S1 S2 lv hR, hstop, fun d S1 S2 _ _ l pos c hR _ hp => hcol d S1 S2 l pos c hR hp⟩
   simpa only [it.mapCols_id stop d] using evalItem_mapCols hs hR hSlv it h
 
-theorem evalItems_allCols_congr {db : Tables α} {stop : Nat → Bool} {p : Nat → Nat → String → Bool}
+theorem evalItems_allCols_congr {db : Tables α} {stop : Option Nat} {p : Nat → Nat → String → Bool}
     {R : Nat → Stack α → Stack α → Prop}
-    (hpush : ∀ d S1 S2 lv, R d S1 S2 → R (d + 1) (S1 ++ [lv]) (S2 ++ [lv]))
-    (hstop : ∀ d S1 S2, R d S1 S2 → stop d = true → S1 = S2)
+    (hpush : ∀ d S1 S2 lv, R d S1 S2 → R (nextDepth stop d) (S1 ++ [lv]) (S2 ++ [lv]))
+    (hstop : ∀ d S1 S2, R d S1 S2 → (stop == some d) = true → S1 = S2)
     (hcol : ∀ d S1 S2 l pos c, R d S1 S2 → p l pos c = true → lookupCol S2 l pos c = lookupCol S1 l pos c)
     {d : Nat} {S1 S2 : Stack α} {grp1 grp2 : List (Level α)}
     (hR : R d S1 S2)
@@ -676,13 +707,13 @@ theorem evalItems_allCols_congr {db : Tables α} {stop : Nat → Bool} {p : Nat 
     (its : List (Expr × String)) (h : itemsAllCols stop p d its = true) :
     evalItems db S2 grp2 its = evalItems db S1 grp1 its := by
   have hs : MapColsSpec db stop p Expr.col R :=
-    ⟨hpush, hstop, fun d S1 S2 _ _ l pos c hR _ hp => hcol d S1 S2 l pos c hR hp⟩
+    ⟨fun d S1 S2 lv hR _ => hpush d S1 S2 lv hR, hstop, fun d S1 S2 _ _ l pos c hR _ hp => hcol d S1 S2 l pos c hR hp⟩
   simpa only [itemsMapCols_id stop d its] using evalItems_mapCols hs hR hgrp its h
 
-theorem evalValues_allCols_congr {db : Tables α} {stop : Nat → Bool} {p : Nat → Nat → String → Bool}
+theorem evalValues_allCols_congr {db : Tables α} {stop : Option Nat} {p : Nat → Nat → String → Bool}
     {R : Nat → Stack α → Stack α → Prop}
-    (hpush : ∀ d S1 S2 lv, R d S1 S2 → R (d + 1) (S1 ++ [lv]) (S2 ++ [lv]))
-    (hstop : ∀ d S1 S2, R d S1 S2 → stop d = true → S1 = S2)
+    (hpush : ∀ d S1 S2 lv, R d S1 S2 → R (nextDepth stop d) (S1 ++ [lv]) (S2 ++ [lv]))
+    (hstop : ∀ d S1 S2, R d S1 S2 → (stop == some d) = true → S1 = S2)
     (hcol : ∀ d S1 S2 l pos c, R d S1 S2 → p l pos c = true → lookupCol S2 l pos c = lookupCol S1 l pos c)
     {d : Nat} {S1 S2 : Stack α} {grp1 grp2 : List (Level α)}
     (hR : R d S1 S2)
@@ -690,7 +721,7 @@ theorem evalValues_allCols_congr {db : Tables α} {stop : Nat → Bool} {p : Nat
     (xs : List Expr) (h : exprsAllCols stop p d xs = true) :
     evalValues db S2 grp2 xs = evalValues db S1 grp1 xs := by
   have hs : MapColsSpec db stop p Expr.col R :=
-    ⟨hpush, hstop, fun d S1 S2 _ _ l pos c hR _ hp => hcol d S1 S2 l pos c hR hp⟩
+    ⟨fun d S1 S2 lv hR _ => hpush d S1 S2 lv hR, hstop, fun d S1 S2 _ _ l pos c hR _ hp => hcol d S1 S2 l pos c hR hp⟩
   simpa only [exprsMapCols_id stop d xs] using evalValues_mapCols hs hR hgrp xs h
 
 end MapColsSound

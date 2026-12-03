@@ -142,26 +142,14 @@ def magicSetsIter : Nat → Select → Select
   | 0, q => q
   | n + 1, q => magicSetsIter n (magicSetsStep q)
 
-/- Top-level Magic Sets decorrelation pass (recurses into `.unionAll` branches and
+private def magicSetsSelect : Select → Select
+  | q@(.mk _ _ froms _ _ _ _ _) => magicSetsIter froms.length q
+  | q => q
+
+/-- Top-level Magic Sets decorrelation pass (recurses into `.unionAll` branches and
 top-level `.derived` subqueries). -/
-mutual
-def magicSets : Query → Query
-  | .unionAll names a b => .unionAll names (magicSets a) (magicSets b)
-  | .mk d items froms filter grp ord off lim =>
-    let froms' := magicSetsFroms froms
-    magicSetsIter froms'.length (.mk d items froms' filter grp ord off lim)
-
-def magicSetsFroms : List From → List From
-  | [] => []
-  | .item (.derived q) :: rest => .item (.derived (magicSets q)) :: magicSetsFroms rest
-  | .item i :: rest => .item i :: magicSetsFroms rest
-  | .leftJoin is on :: rest => .leftJoin (magicSetsItems is) on :: magicSetsFroms rest
-
-def magicSetsItems : List Item → List Item
-  | [] => []
-  | .derived q :: rest => .derived (magicSets q) :: magicSetsItems rest
-  | i :: rest => i :: magicSetsItems rest
-end
+def magicSets (q : Query) : Query :=
+  q.transformDerived magicSetsSelect
 
 /-! ## Soundness Proof (`magicSets_sound`) -/
 
@@ -979,79 +967,14 @@ private theorem magicSetsIter_sound (db : Tables α) :
     simp only [magicSetsIter]
     rw [magicSetsIter_sound db n (magicSetsStep q), magicSetsStep_sound db q]
 
-private theorem magicSetsItems_map_nullRow :
-    ∀ is : List Item, (magicSetsItems is).map (fun _ => (nullRow : Row α)) = is.map (fun _ => nullRow)
-  | [] => rfl
-  | .derived _ :: rest => by simp [magicSetsItems, magicSetsItems_map_nullRow rest]
-  | .table _ :: rest => by simp [magicSetsItems, magicSetsItems_map_nullRow rest]
-  | .lateral _ :: rest => by simp [magicSetsItems, magicSetsItems_map_nullRow rest]
-  | .unnest _ :: rest => by simp [magicSetsItems, magicSetsItems_map_nullRow rest]
-  | .recTrail .. :: rest => by simp [magicSetsItems, magicSetsItems_map_nullRow rest]
-  | .magicRecTrail .. :: rest => by simp [magicSetsItems, magicSetsItems_map_nullRow rest]
-
-private theorem magicSets_aux (db : Tables α) :
-    ∀ n,
-    (∀ q : Query, sizeOf q ≤ n → evalSelect db [] (magicSets q) = evalSelect db [] q) ∧
-    (∀ fs : List From, sizeOf fs ≤ n → ∀ acc : List (Level α),
-      evalFroms db [] (magicSetsFroms fs) acc = evalFroms db [] fs acc) ∧
-    (∀ is : List Item, sizeOf is ≤ n → ∀ acc : List (Level α),
-      crossItems db [] (magicSetsItems is) acc = crossItems db [] is acc)
-  | 0 => ⟨fun q h => by cases q <;> simp at h,
-          fun fs h => by cases fs <;> simp at h,
-          fun is h => by cases is <;> simp at h⟩
-  | n + 1 => by
-    obtain ⟨ihQ, ihF, ihI⟩ := magicSets_aux db n
-    refine ⟨?_, ?_, ?_⟩
-    · intro q hsz
-      cases q with
-      | unionAll names a b =>
-        simp only [magicSets, evalSelect]
-        rw [ihQ a (by simp at hsz; omega), ihQ b (by simp at hsz; omega)]
-      | mk d items froms filter grp ord off lim =>
-        simp only [magicSets]
-        rw [magicSetsIter_sound db]
-        have hfroms := ihF froms (by simp at hsz; omega) [[]]
-        unfold evalSelect
-        simp only [hfroms]
-    · intro fs hsz acc
-      cases fs with
-      | nil => rfl
-      | cons f rest =>
-        cases f with
-        | item i =>
-          cases i with
-          | derived q =>
-            simp only [magicSetsFroms, evalFroms]
-            rw [ihF rest (by simp at hsz; omega)]
-            congr 1; apply flatMap_congr'; intro lv _
-            simp only [evalItem, ihQ q (by simp at hsz; omega)]
-          | table _ | lateral _ | unnest _ | recTrail _ _ _ _ _ _ _ _ _ _ _ _ | magicRecTrail _ _ _ _ _ _ _ _ _ _ =>
-            simp only [magicSetsFroms, evalFroms]
-            exact ihF rest (by simp at hsz; omega) _
-        | leftJoin is on =>
-          simp only [magicSetsFroms, evalFroms]
-          rw [ihF rest (by simp at hsz; omega)]
-          congr 1; apply flatMap_congr'; intro lv _
-          rw [ihI is (by simp at hsz; omega) [lv], magicSetsItems_map_nullRow]
-    · intro is hsz acc
-      cases is with
-      | nil => rfl
-      | cons i rest =>
-        cases i with
-        | derived q =>
-          simp only [magicSetsItems, crossItems]
-          rw [ihI rest (by simp at hsz; omega)]
-          congr 1; apply flatMap_congr'; intro lv _
-          simp only [evalItem, ihQ q (by simp at hsz; omega)]
-        | table _ | lateral _ | unnest _ | recTrail _ _ _ _ _ _ _ _ _ _ _ _ | magicRecTrail _ _ _ _ _ _ _ _ _ _ =>
-          simp only [magicSetsItems, crossItems]
-          exact ihI rest (by simp at hsz; omega) _
-
 /-- **`magicSets_sound`**: set-at-a-time Magic Sets decorrelation for `WITH RECURSIVE`
 is exact (same rows, multiplicities, NULLs, and order on every database). -/
 theorem magicSets_sound (db : Tables α) (q : Query) :
     evalQuery db (magicSets q) = evalQuery db q :=
-  (magicSets_aux db (sizeOf q)).1 q (Nat.le_refl _)
+  evalSelect_transformDerived (onSelect := magicSetsSelect) (fun q => by
+    cases q with
+    | mk _ _ froms _ _ _ _ _ => exact magicSetsIter_sound db froms.length _
+    | unionAll _ _ _ => rfl) q
 
 private theorem magicSetsStep_outputNames : ∀ q : Select, (magicSetsStep q).outputNames = q.outputNames
   | .unionAll .. => rfl
@@ -1065,9 +988,11 @@ private theorem magicSetsIter_outputNames : ∀ n q, (magicSetsIter n q).outputN
     simp only [magicSetsIter]
     rw [magicSetsIter_outputNames n, magicSetsStep_outputNames]
 
-theorem magicSets_outputNames : ∀ q : Query, (magicSets q).outputNames = q.outputNames
-  | .unionAll .. => rfl
-  | .mk .. => by simp only [magicSets]; rw [magicSetsIter_outputNames]; rfl
+theorem magicSets_outputNames (q : Query) : (magicSets q).outputNames = q.outputNames :=
+  q.transformDerived_outputNames magicSetsSelect fun q => by
+    cases q with
+    | mk _ _ froms _ _ _ _ _ => exact magicSetsIter_outputNames froms.length _
+    | unionAll _ _ _ => rfl
 
 end Soundness
 

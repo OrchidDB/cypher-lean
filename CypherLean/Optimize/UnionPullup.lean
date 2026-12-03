@@ -38,7 +38,6 @@ namespace CypherLean.Sql
 open CypherLean
 
 set_option linter.unusedSectionVars false
-set_option maxHeartbeats 800000
 
 /-- Recognize `outer.(lvl, qo, co) = inner.(lvl + 1, qi, ci)` (either side first),
 with `qo < p`. -/
@@ -144,25 +143,13 @@ def unionPullupIter (lvl : Nat) : Nat → Select → Select
     | some q' => unionPullupIter lvl n q'
     | none => q
 
-mutual
-def unionPullupFroms : List From → List From
-  | [] => []
-  | .item (.derived q) :: rest => .item (.derived (unionPullup q)) :: unionPullupFroms rest
-  | .item i :: rest => .item i :: unionPullupFroms rest
-  | .leftJoin is on :: rest => .leftJoin (unionPullupItems is) on :: unionPullupFroms rest
-
-def unionPullupItems : List Item → List Item
-  | [] => []
-  | .derived q :: rest => .derived (unionPullup q) :: unionPullupItems rest
-  | i :: rest => i :: unionPullupItems rest
+private def unionPullupSelect : Select → Select
+  | q@(.mk _ _ froms _ _ _ _ _) => unionPullupIter 0 froms.length q
+  | q => q
 
 /-- Top-level `UNION ALL` `LATERAL` decorrelation pass (recurses into `.derived` and `.unionAll`). -/
-def unionPullup : Query → Query
-  | .unionAll names a b => .unionAll names (unionPullup a) (unionPullup b)
-  | .mk d items froms filter grp ord off lim =>
-    let q' := Select.mk d items (unionPullupFroms froms) filter grp ord off lim
-    unionPullupIter 0 froms.length q'
-end
+def unionPullup (q : Query) : Query :=
+  q.transformDerived unionPullupSelect
 
 /-! ## Soundness -/
 
@@ -249,7 +236,8 @@ private theorem itemsNoLevel_unionKeyItems (lvl : Nat) :
   | _ :: _, [] => rfl
   | _ :: rest, _ :: als => by
     have hne : (lvl + 1 != lvl) = true := by simp
-    simp only [unionKeyItems, List.zip_cons_cons, List.map_cons, itemsNoLevel, Expr.noLevel, hne, Bool.true_and]
+    simp only [unionKeyItems, List.zip_cons_cons, List.map_cons, itemsNoLevel, itemsAllCols_cons,
+      Expr.allCols_col, noLevelPred, hne, Bool.true_and]
     exact itemsNoLevel_unionKeyItems lvl rest als
 
 private theorem itemsNoLevel_append_u {lvl : Nat} :
@@ -257,8 +245,8 @@ private theorem itemsNoLevel_append_u {lvl : Nat} :
       itemsNoLevel lvl xs = true → itemsNoLevel lvl ys = true → itemsNoLevel lvl (xs ++ ys) = true
   | [], _, _, hy => hy
   | (_, _) :: rest, ys, hx, hy => by
-    simp only [itemsNoLevel, Bool.and_eq_true] at hx
-    simp only [List.cons_append, itemsNoLevel, hx.1, itemsNoLevel_append_u rest ys hx.2 hy, Bool.and_self]
+    simp only [itemsNoLevel, itemsAllCols_cons, Bool.and_eq_true] at hx
+    simp only [List.cons_append, itemsNoLevel, itemsAllCols_cons, hx.1, itemsNoLevel_append_u rest ys hx.2 hy, Bool.and_self]
 
 private theorem evalItems_unionKeyItems (db : Tables α) (T : Stack α) (g : List (Level α)) (lvl : Nat) :
     ∀ (ics : List (Nat × String)) (als : List String),
@@ -400,7 +388,7 @@ private theorem rewriteUnionTree_spec (db : Tables α) (S : Stack α) (lv : Leve
             rw [hlen_al, ← heqs_keys, List.length_map]
           have hno : (Select.mk false (qItems ++ unionKeyItems S.length (eqs.map Prod.snd) aliases)
               qFroms locals none [] 0 none).noLevel S.length = true := by
-            simp only [Select.noLevel, optExprsNoLevel, hF, hloc_no,
+            simp only [Select.noLevel, Select.allCols_mk_none, optExprsAllCols_none, hF, hloc_no,
               itemsNoLevel_append_u _ _ hQI (itemsNoLevel_unionKeyItems S.length _ _), Bool.and_self]
           have hss : ∀ c : Level α, S ++ [lv] ++ [c] = S ++ [lv, c] := fun c => by simp [List.append_assoc]
           refine ⟨hno, ?_, ?_⟩
@@ -542,7 +530,7 @@ private theorem rewriteUnionTree_spec (db : Tables α) (S : Stack α) (lv : Leve
             rw [hrelabel_split rN hlen hdrop, h1]
             have hlt : (names.zip ((rN.take names.length).map Prod.snd)).length = names.length := by simp [hlen]
             rw [List.take_append_of_le_length (by omega), List.take_of_length_le (Nat.le_of_eq hlt)]
-        refine ⟨by simp [Select.noLevel, hnoA, hnoB], ?_, ?_⟩
+        refine ⟨by simp [Select.noLevel, Select.allCols, hnoA, hnoB], ?_, ?_⟩
         · intro row hrow
           simp only [evalSelect, List.mem_append, List.mem_map] at hrow
           rcases hrow with ⟨r, hr, rfl⟩ | ⟨r, hr, rfl⟩
@@ -707,122 +695,19 @@ theorem unionPullupIter_outputNames (lvl : Nat) : ∀ (n : Nat) (q : Select),
     | none => rfl
     | some q' => rw [unionPullupIter_outputNames lvl n q', unionPullupStep_outputNames h]
 
-private theorem unionPullupItems_map_nullRow :
-    ∀ is : List Item, (unionPullupItems is).map (fun _ => nullRow (α := α)) =
-      is.map (fun _ => nullRow (α := α))
-  | [] => rfl
-  | .derived _ :: rest => by simp [unionPullupItems, unionPullupItems_map_nullRow rest]
-  | .table _ :: rest => by simp [unionPullupItems, unionPullupItems_map_nullRow rest]
-  | .lateral _ :: rest => by simp [unionPullupItems, unionPullupItems_map_nullRow rest]
-  | .unnest _ :: rest => by simp [unionPullupItems, unionPullupItems_map_nullRow rest]
-  | .recTrail .. :: rest => by simp [unionPullupItems, unionPullupItems_map_nullRow rest]
-  | .magicRecTrail .. :: rest => by simp [unionPullupItems, unionPullupItems_map_nullRow rest]
-
-private def UnionPullP (db : Tables α) (n : Nat) : Prop :=
-  (∀ q : Select, sizeOf q ≤ n → evalSelect db [] (unionPullup q) = evalSelect db [] q) ∧
-  (∀ (fs : List From) (acc : List (Level α)), sizeOf fs ≤ n →
-    evalFroms db [] (unionPullupFroms fs) acc = evalFroms db [] fs acc) ∧
-  (∀ (is : List Item) (acc : List (Level α)), sizeOf is ≤ n →
-    crossItems db [] (unionPullupItems is) acc = crossItems db [] is acc)
-
-private theorem unionPullup_aux (db : Tables α) : ∀ n, UnionPullP db n := fun n =>
-  Nat.strongRecOn (motive := UnionPullP db) n fun n ih => by
-    have ihQ := fun {m} (hm : m < n) => (ih m hm).1
-    have ihF := fun {m} (hm : m < n) => (ih m hm).2.1
-    have ihI := fun {m} (hm : m < n) => (ih m hm).2.2
-    refine ⟨?_, ?_, ?_⟩
-    · intro q hsz
-      cases q with
-      | unionAll names a b =>
-        simp only [unionPullup, evalSelect,
-          ihQ (by simp at hsz; omega) a (Nat.le_refl _),
-          ihQ (by simp at hsz; omega) b (Nat.le_refl _)]
-      | mk d items froms filter grp ord off lim =>
-        simp only [unionPullup]
-        have hiter := unionPullupIter_sound db [] froms.length
-          (Select.mk d items (unionPullupFroms froms) filter grp ord off lim)
-        simp only [List.length_nil] at hiter
-        rw [hiter]
-        apply evalSelect_mk_congr db [] [] d items items (unionPullupFroms froms) froms
-          filter filter grp grp ord off lim
-        · rw [ihF (by simp at hsz; omega) froms [[]] (Nat.le_refl _)]
-        · intro _; rfl
-        · intro _; rfl
-    · intro fs acc hsz
-      cases fs with
-      | nil => rfl
-      | cons f rest =>
-        cases f with
-        | item i =>
-          cases i with
-          | derived q =>
-            simp only [unionPullupFroms, evalFroms]
-            rw [ihF (by simp at hsz; omega) rest _ (Nat.le_refl _)]
-            congr 1
-            apply flatMap_congr'
-            intro lv _
-            simp only [evalItem, ihQ (by simp at hsz; omega) q (Nat.le_refl _)]
-          | table _ =>
-            simp only [unionPullupFroms, evalFroms]
-            exact ihF (by simp at hsz; omega) rest _ (Nat.le_refl _)
-          | lateral _ =>
-            simp only [unionPullupFroms, evalFroms]
-            exact ihF (by simp at hsz; omega) rest _ (Nat.le_refl _)
-          | unnest _ =>
-            simp only [unionPullupFroms, evalFroms]
-            exact ihF (by simp at hsz; omega) rest _ (Nat.le_refl _)
-          | recTrail _ _ _ _ _ _ _ _ _ _ _ _ =>
-            simp only [unionPullupFroms, evalFroms]
-            exact ihF (by simp at hsz; omega) rest _ (Nat.le_refl _)
-          | magicRecTrail _ _ _ _ _ _ _ _ _ _ =>
-            simp only [unionPullupFroms, evalFroms]
-            exact ihF (by simp at hsz; omega) rest _ (Nat.le_refl _)
-        | leftJoin is on =>
-          simp only [unionPullupFroms, evalFroms]
-          rw [ihF (by simp at hsz; omega) rest _ (Nat.le_refl _)]
-          congr 1
-          apply flatMap_congr'
-          intro lv _
-          rw [ihI (by simp at hsz; omega) is [lv] (Nat.le_refl _), unionPullupItems_map_nullRow]
-    · intro is acc hsz
-      cases is with
-      | nil => rfl
-      | cons i rest =>
-        cases i with
-        | derived q =>
-          simp only [unionPullupItems, crossItems]
-          rw [ihI (by simp at hsz; omega) rest _ (Nat.le_refl _)]
-          congr 1
-          apply flatMap_congr'
-          intro lv _
-          simp only [evalItem, ihQ (by simp at hsz; omega) q (Nat.le_refl _)]
-        | table _ =>
-          simp only [unionPullupItems, crossItems]
-          exact ihI (by simp at hsz; omega) rest _ (Nat.le_refl _)
-        | lateral _ =>
-          simp only [unionPullupItems, crossItems]
-          exact ihI (by simp at hsz; omega) rest _ (Nat.le_refl _)
-        | unnest _ =>
-          simp only [unionPullupItems, crossItems]
-          exact ihI (by simp at hsz; omega) rest _ (Nat.le_refl _)
-        | recTrail _ _ _ _ _ _ _ _ _ _ _ _ =>
-          simp only [unionPullupItems, crossItems]
-          exact ihI (by simp at hsz; omega) rest _ (Nat.le_refl _)
-        | magicRecTrail _ _ _ _ _ _ _ _ _ _ =>
-          simp only [unionPullupItems, crossItems]
-          exact ihI (by simp at hsz; omega) rest _ (Nat.le_refl _)
-
 /-- **`unionPullup_sound`**: `UNION ALL` `LATERAL` decorrelation is exact on every database. -/
 theorem unionPullup_sound (db : Tables α) (q : Query) :
     evalQuery db (unionPullup q) = evalQuery db q :=
-  (unionPullup_aux db (sizeOf q)).1 q (Nat.le_refl _)
+  evalSelect_transformDerived (onSelect := unionPullupSelect) (fun q => by
+    cases q with
+    | mk _ _ froms _ _ _ _ _ => exact unionPullupIter_sound db [] froms.length _
+    | unionAll _ _ _ => rfl) q
 
-theorem unionPullup_outputNames : ∀ q : Query, (unionPullup q).outputNames = q.outputNames
-  | .unionAll .. => rfl
-  | .mk d items froms filter grp ord off lim => by
-    simp only [unionPullup]
-    rw [unionPullupIter_outputNames]
-    rfl
+theorem unionPullup_outputNames (q : Query) : (unionPullup q).outputNames = q.outputNames :=
+  q.transformDerived_outputNames unionPullupSelect fun q => by
+    cases q with
+    | mk _ _ froms _ _ _ _ _ => exact unionPullupIter_outputNames 0 froms.length _
+    | unionAll _ _ _ => rfl
 
 end Sound
 

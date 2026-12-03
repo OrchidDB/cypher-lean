@@ -35,21 +35,6 @@ namespace CypherLean.Sql
 
 open CypherLean
 
-/-! ## Output names are untouched by decorrelation -/
-
-private theorem itemsDecorrelate_names (lvl : Nat) :
-    ∀ its : List (Expr × String), (itemsDecorrelate lvl its).map Prod.snd = its.map Prod.snd
-  | [] => rfl
-  | (_, _) :: rest => by simp [itemsDecorrelate, itemsDecorrelate_names lvl rest]
-
-theorem Select.decorrelate_outputNames (lvl : Nat) :
-    ∀ q : Select, (q.decorrelate lvl).outputNames = q.outputNames
-  | .mk .. => by simp [Select.decorrelate, Select.outputNames, itemsDecorrelate_names]
-  | .unionAll .. => by simp [Select.decorrelate, Select.outputNames]
-
-theorem decorrelateSql_outputNames (q : Query) : (decorrelateSql q).outputNames = q.outputNames :=
-  Select.decorrelate_outputNames 0 q
-
 /-! ## Decorrelation with a re-checked output contract -/
 
 /-- All verified LATERAL decorrelation, filtered outer-to-inner join conversion,
