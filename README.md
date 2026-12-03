@@ -466,6 +466,59 @@ PGHOST=127.0.0.1 PGPORT=15439 PGUSER=postgres PGDATABASE=orchid PGPASSWORD=orchi
 The mapped probe uses PostgreSQL to provision fixture tables and independently
 check their contents. All Cypher queries go through Trino.
 
+Use `tools/native_function_tck.py` to check native SQL separately. It runs the
+pinned read scenarios that need no graph schema, fixture, or registered procedure
+through OrchidDB's Rust SQL compiler with optional constant folding disabled.
+The report retains generated SQL, compile rejections, execution errors, and
+result mismatches. SQLite's mapped type checks run through the graph probe and
+its SQLite integration tests.
+
+```bash
+cargo build --manifest-path ../orchiddb/Cargo.toml --locked --features duckdb \
+  --example cypher_corpus_probe
+python3 tools/native_function_tck.py --probe ../orchiddb/target/debug/examples/cypher_corpus_probe \
+  --database duckdb --out target/cypher-native-functions-duckdb.json
+```
+
+The PostgreSQL run uses `psycopg` and `GRAPH_PG_URL`. The Trino run uses
+`ORCHIDDB_TEST_TRINO_URL`.
+
+Lean also emits native SQL itself. `cypher-lean --emit sql --dialect duckdb|trino`
+(or `(dialect "duckdb")` in a `--compile-request`) renders through
+[`CypherLean/Sql/Portable.lean`](CypherLean/Sql/Portable.lean), which covers a
+declared profile and rejects everything else with `unsupported in <engine>`.
+PostgreSQL uses the same renderer when exact temporal transport is off and the
+query is inside the profile, and its full renderer shares the date lowering.
+
+Temporal values are exact integers, built by
+[`CypherLean/Sql/NativeTemporal.lean`](CypherLean/Sql/NativeTemporal.lean): a date is
+a `DATE` built from its day count, a local time is a BIGINT of nanoseconds since
+midnight, and a local datetime is a day count plus a nanosecond of the day. Calendar
+arithmetic is integer SQL, constructors check their components and raise
+`InvalidArgumentValue` instead of rolling over, and no engine type limits
+precision. Query results return local times and local datetimes as Lean wire
+values, such as `{"$localtime": "12:31:14.645876123"}`, in the engine's JSON type.
+
+`tools/lean_native_tck.py` runs the same graph-independent cases as Lean-emitted
+SQL with exact temporal transport off, so no Lean folding takes place. Renderer
+rejections are counted as `compile-rejected`. `tools/lean_temporal_profile.py`
+checks a declared temporal profile against the Lean evaluator, over stored typed
+columns read through a mapped graph:
+[`tests/fixtures/date-profile.json`](tests/fixtures/date-profile.json) for dates and
+[`tests/fixtures/localtime-profile.json`](tests/fixtures/localtime-profile.json) for
+local times and local datetimes, including every truncation unit and adjustment.
+
+```bash
+python3 tools/lean_native_tck.py --database duckdb --out target/lean-native-duckdb.json
+python3 tools/lean_temporal_profile.py --database trino \
+  --fixture tests/fixtures/localtime-profile.json --out target/lean-localtime-profile-trino.json
+```
+
+Native dates cover each engine's `DATE` range. Lean accepts years up to
+±999,999,999, and those values raise an engine error. Calendar text passed to
+`date()`, `localtime()`, or `localdatetime()` is parsed by Lean when it is a literal.
+`date(toString(d))` lowers to `d`. Other computed text is left to evaluation.
+
 The mapped PostgreSQL compiler can traverse relationships across physical tables and return named paths, including zero-hop paths. PostgreSQL tracks visited relationship identities and preserves segment direction and order for `nodes(p)` and `relationships(p)`. Node, relationship, and path identities are carried through lists, aggregates, `DISTINCT`, and `UNION`, then removed from the returned JSONB. `ORDER BY` can use projected aggregates and, with an ungrouped projection, bindings from the input scope. The compiler theorem covers `compileOptimized`, and the PostgreSQL corpus exercises the additional mapped result path. [Mapped result compiler](CypherLean/MappedResults.lean)
 
 The probe requests exact temporal transport. Lean folds closed temporal expressions and carries their nanoseconds, offsets, and zone names into PostgreSQL. The probe uses the same JSONB representation for stored temporal properties. PostgreSQL compares and sorts exact instants and offsets, and evaluates duration arithmetic over the stored values. The result projection removes internal ordering keys. Clock calls stay in PostgreSQL. [Temporal result transport](CypherLean/TemporalResults.lean)

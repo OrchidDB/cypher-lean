@@ -33,6 +33,11 @@ def compileOptimized (req : Request) : Except String Sql.Query := do
   let q ← compile req
   pure (Sql.optimizeFor req.mapping q)
 
+/-- Optimized SQL IR for a renderer that checks its input itself. -/
+def compileOptimizedUnchecked (req : Request) : Except String Sql.Query := do
+  let q ← lowerPlanUnchecked req.mapping req.plan
+  pure (Sql.optimizeFor req.mapping q)
+
 /-- End-to-end verified Graph IR → Optimized SQL IR theorem. -/
 theorem compileOptimized_verified {req : Request} {q' : Sql.Query}
     (h : compileOptimized req = .ok q') :

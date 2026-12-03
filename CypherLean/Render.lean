@@ -1,6 +1,7 @@
 import CypherLean.ExactTemporalSql
 import CypherLean.Optimize.InnerJoin
 import CypherLean.Cypher.Temporal
+import CypherLean.Sql.Portable
 
 namespace CypherLean.Sql
 
@@ -173,24 +174,11 @@ private def fieldOr (fields : Fields) (k ty default : String) : String :=
 private def extracted (base : Option String) (field ty default : String) : String :=
   base.map (fun b => s!"EXTRACT({field} FROM {b})::{ty}") |>.getD default
 
-private def mapDate (fields : Fields) : String :=
+/-- Shared with the DuckDB and Trino renderers: see `NativeTemporal.dateFromFields`. -/
+private def mapDate (fields : Fields) : Except String String :=
   let base := (fields.lookup "date" <|> fields.lookup "datetime").map (cast · "DATE")
-  let yearField := if (fields.lookup "week").isSome then "ISOYEAR" else "YEAR"
-  let y := fieldOr fields "year" "INT" (extracted base yearField "INT" "1")
-  if let some w := fields.lookup "week" then
-    let jan4 := s!"MAKE_DATE({y}, 1, 4)"
-    let dow := fieldOr fields "dayOfWeek" "INT" (extracted base "ISODOW" "INT" "1")
-    s!"({jan4} - (EXTRACT(ISODOW FROM {jan4})::INT - 1) + ({cast w "INT"} - 1) * 7 + ({dow} - 1))"
-  else if let some od := fields.lookup "ordinalDay" then
-    s!"(MAKE_DATE({y}, 1, 1) + ({cast od "INT"} - 1))"
-  else if let some q := fields.lookup "quarter" then
-    let day := base.map (fun b => s!"({b} - DATE_TRUNC('quarter', {b})::DATE + 1)::INT") |>.getD "1"
-    let day := fieldOr fields "dayOfQuarter" "INT" day
-    s!"(MAKE_DATE({y}, ({cast q "INT"} - 1) * 3 + 1, 1) + ({day} - 1))"
-  else
-    let m := fieldOr fields "month" "INT" (extracted base "MONTH" "INT" "1")
-    let d := fieldOr fields "day" "INT" (extracted base "DAY" "INT" "1")
-    s!"MAKE_DATE({y}, {m}, {d})"
+  let components := fields.filter fun (k, _) => k != "date" && NativeTemporal.dateKeys.contains k
+  NativeTemporal.dateFromFields .postgres (components.map fun (k, v) => (k, cast v "BIGINT")) base
 
 private def mapSeconds (fields : Fields) : String :=
   let whole := fieldOr fields "second" "DOUBLE PRECISION" "0.0"
@@ -210,18 +198,18 @@ private def mapTime (fields : Fields) : String :=
 private def temporalMap (name : String) (fields : Fields) : Except String String :=
   let tz := fun d => fieldOr fields "timezone" "TEXT" d
   match name with
-  | "date" => pure (mapDate fields)
+  | "date" => mapDate fields
   | "localtime" => pure (mapTime fields)
   | "time" => pure s!"(({mapTime fields})::TEXT || {tz "'+00:00'"})::TIMETZ"
-  | "localdatetime" => pure s!"({mapDate fields} + {mapTime fields})"
+  | "localdatetime" => do pure s!"({← mapDate fields} + {mapTime fields})"
   | "datetime" =>
     if let some s := fields.lookup "epochSeconds" then
       let ns := fieldOr fields "nanosecond" "DOUBLE PRECISION" "0"
       pure s!"TO_TIMESTAMP({cast s "DOUBLE PRECISION"} + {ns} / 1000000000.0)"
     else if let some ms := fields.lookup "epochMillis" then
       pure s!"TO_TIMESTAMP({cast ms "DOUBLE PRECISION"} / 1000.0)"
-    else
-      let stamp := s!"({mapDate fields} + {mapTime fields})"
+    else do
+      let stamp := s!"({← mapDate fields} + {mapTime fields})"
       let zone := tz "'UTC'"
       pure s!"(SELECT CASE WHEN _tz ~ '^[+-][0-9]' THEN _stamp AT TIME ZONE _tz::INTERVAL ELSE _stamp AT TIME ZONE _tz END FROM (SELECT {stamp} AS _stamp, {zone} AS _tz OFFSET 0) AS _z)"
   | "duration" =>
@@ -333,7 +321,8 @@ private def propertySql (obj key : String) (ty : OutputType) (keyName : Option S
   else if !ty.isTemporal then plain else
     match keyName with
     | some k =>
-      match temporalProperty k with
+      let component := if ty == .date then NativeTemporal.dateComponent .postgres k "_o" else temporalProperty k
+      match component with
       | some sql => s!"(SELECT to_jsonb({sql}) FROM (SELECT {obj} AS _o OFFSET 0) AS _p)"
       | none => "NULL::JSONB"
     | none => "NULL::JSONB"
@@ -343,8 +332,8 @@ open CypherLean.Cypher.Temporal in
 private def temporalLiteral (name text : String) : Option String := do
   let family := (name.splitOn ".")[1]?.getD ""
   let (ty, _) ← temporalType family
+  if name == "cypher_temporal.date" then return NativeTemporal.dateLiteral .postgres (← parseDateStr text)
   let normalized ← match name with
-    | "cypher_temporal.date" => (parseDateStr text).map formatDate
     | "cypher_temporal.localtime" => (parseLocalTimeStr text).map formatLocalTime
     | "cypher_temporal.time" => (parseTimeStr text).map formatTime
     | "cypher_temporal.localdatetime" => (parseLocalDateTimeStr text).map formatLocalDateTime
@@ -410,6 +399,7 @@ private def renderFunction (m : Mapping) (name : String) (args : List String)
   | "substring", [a,b,c] =>
     pure (call "SUBSTRING" [a, int s!"GREATEST(0, {b}) + 1", int s!"GREATEST(0, {c})"])
   | "cypher_convert.tostring", [a] =>
+    if ty == .date then return NativeTemporal.formatDate .postgres a
     let text := "COALESCE(_v ->> '$date', _v ->> '$time', _v ->> '$localtime', " ++
       "_v ->> '$datetime', _v ->> '$localdatetime', _v ->> '$duration', _v #>> '{}')"
     pure (checkedConversion a ty .text ["string", "number", "boolean"] text true)

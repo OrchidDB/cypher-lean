@@ -134,7 +134,22 @@ private def regressions : IO Unit := do
     require ((optional.splitOn "FROM\n  (VALUES (1))").length == 2)
       "standalone OPTIONAL MATCH requires a one-row left input"
     let q ← compileText mapping "RETURN date({year: 2024, month: 2, day: 29}) AS d"
-    require ((q.splitOn "MAKE_DATE").length == 2) "expected a date constructor"
+    require ((q.splitOn "DATE '1970-01-01' + ").length == 2 && (q.splitOn "CypherError:InvalidArgumentValue").length == 2)
+      "expected the shared, checked date constructor"
+    for dialect in [Sql.Dialect.duckdb, .trino] do
+      let ast ← parseWire "UNWIND [2024] AS y RETURN date({year: y, week: 9, dayOfWeek: 4}).dayOfQuarter AS d"
+      let plan ← elaborateCypher mapping ast
+      let sql ← Sql.renderPortable dialect mapping (← compileOptimized ⟨plan, mapping⟩)
+      require ((sql.splitOn "CypherError:InvalidArgumentValue").length == 2)
+        s!"expected a checked {dialect.name} week date"
+      let ast ← parseWire "UNWIND [12] AS h RETURN localtime.truncate('microsecond', localtime({hour: h, minute: 31, second: 14, nanosecond: 645876123})) AS t"
+      let sql ← Sql.renderPortable dialect mapping (← compileOptimized ⟨← elaborateCypher mapping ast, mapping⟩)
+      require ((sql.splitOn "$localtime").length == 2 && (sql.splitOn "645876123").length > 1)
+        s!"expected an exact {dialect.name} local time carried as nanoseconds"
+      let rejected := Sql.renderPortable dialect mapping
+        (← compileOptimized ⟨← elaborateCypher mapping (← parseWire "UNWIND [1] AS x RETURN duration({days: x}) AS u"), mapping⟩)
+      require (match rejected with | .error e => e.startsWith "unsupported in" | .ok _ => false)
+        s!"{dialect.name} rendered a function outside its declared profile"
     let plan ← elaborateCypher mapping (← parseWire "MATCH (n) RETURN DISTINCT n ORDER BY n.name")
     let mapped ← compileMappedResults ⟨plan, mapping⟩
     let sql ← Sql.renderPostgres mapping mapped

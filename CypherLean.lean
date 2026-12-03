@@ -8,6 +8,8 @@ import CypherLean.Compile
 import CypherLean.Frontend
 import CypherLean.SExpr
 import CypherLean.Render
+import CypherLean.Sql.Values
+import CypherLean.Sql.Portable
 import CypherLean.Cypher.Parser
 import CypherLean.Proof.Scope
 import CypherLean.Proof.Frag
