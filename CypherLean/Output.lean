@@ -144,6 +144,34 @@ private def matchDeclaredArgs : List OutputType → List Ty → Bool
   | t :: ts, ty :: tys => (t == OutputType.ofTy ty || t == .nullLit) && matchDeclaredArgs ts tys
   | _, _ => false
 
+private def temporalOutputType : String → Option OutputType
+  | "date" => some .date
+  | "time" => some .timetz
+  | "localtime" => some .time
+  | "datetime" => some .timestamptz
+  | "localdatetime" => some .timestamp
+  | "duration" => some .duration
+  | _ => none
+
+private def temporalReturnType (name : String) (arity : Nat) : Option OutputType :=
+  match name.toLower.splitOn "." with
+  | ["cypher_temporal", family] => do
+    guard (if family == "duration" then arity == 1 else decide (arity ≤ 1))
+    temporalOutputType family
+  | ["cypher_temporal", family, method] => do
+    let supported : Bool := match family, method with
+      | "duration", "between" | "duration", "inmonths"
+      | "duration", "indays" | "duration", "inseconds" => arity == 2
+      | "duration", _ => false
+      | "datetime", "fromepoch" => arity == 1 || arity == 2
+      | "datetime", "fromepochmillis" => arity == 1
+      | _, "truncate" => arity == 2 || arity == 3
+      | _, "transaction" | _, "statement" | _, "realtime" => decide (arity ≤ 1)
+      | _, _ => false
+    guard supported
+    temporalOutputType family
+  | _ => none
+
 private def fnReturnType (m : Mapping) (name : String) (ts : List OutputType) : Option OutputType :=
   match name, ts with
   | "pi", [] | "e", [] | "rand", [] => some .double
@@ -209,26 +237,9 @@ private def fnReturnType (m : Mapping) (name : String) (ts : List OutputType) : 
     | .nullLit => some .nullLit
     | _ => none
   | "cypher_in", _ => none
-  | "cypher_temporal.date", _ | "cypher_temporal.date.truncate", _
-  | "cypher_temporal.date.transaction", _ | "cypher_temporal.date.statement", _
-  | "cypher_temporal.date.realtime", _ => some .date
-  | "cypher_temporal.time", _ | "cypher_temporal.time.truncate", _
-  | "cypher_temporal.time.transaction", _ | "cypher_temporal.time.statement", _
-  | "cypher_temporal.time.realtime", _ => some .timetz
-  | "cypher_temporal.localtime", _ | "cypher_temporal.localtime.truncate", _
-  | "cypher_temporal.localtime.transaction", _ | "cypher_temporal.localtime.statement", _
-  | "cypher_temporal.localtime.realtime", _ => some .time
-  | "cypher_temporal.datetime", _ | "cypher_temporal.datetime.fromepoch", _
-  | "cypher_temporal.datetime.fromepochmillis", _ | "cypher_temporal.datetime.truncate", _
-  | "cypher_temporal.datetime.transaction", _ | "cypher_temporal.datetime.statement", _
-  | "cypher_temporal.datetime.realtime", _ => some .timestamptz
-  | "cypher_temporal.localdatetime", _ | "cypher_temporal.localdatetime.truncate", _
-  | "cypher_temporal.localdatetime.transaction", _ | "cypher_temporal.localdatetime.statement", _
-  | "cypher_temporal.localdatetime.realtime", _ => some .timestamp
-  | "cypher_temporal.duration", _ | "cypher_temporal.duration.between", _
-  | "cypher_temporal.duration.inmonths", _ | "cypher_temporal.duration.indays", _
-  | "cypher_temporal.duration.inseconds", _ => some .duration
   | _, _ => do
+    if name.toLower.startsWith "cypher_temporal." then
+      return ← temporalReturnType name ts.length
     let f ← lookupUnique m.functions (fun d => d.name.toLower == name && d.argTypes.length == ts.length)
     guard (validSqlFnName f.sqlName && matchDeclaredArgs ts f.argTypes)
     return OutputType.ofTy f.returnType

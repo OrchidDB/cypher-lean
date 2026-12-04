@@ -140,6 +140,13 @@ private def regressions : IO Unit := do
     let separateSql ← compileCypher mapping separate
     require ((Sql.evalQuery db separateSql).length == 1)
       "core MATCH carried relationship exclusions across clauses"
+    let temporal (args : List Sql.Expr) : Sql.Query :=
+      .mk false [(.fn "cypher_temporal.date" args, "d")] [] [] none [] 0 none
+    let dateText : Sql.Expr := .lit (.string "2024-02-29")
+    require (!(Sql.checkOutput mapping (temporal [dateText, dateText])).isOk)
+      "output checker accepted a date constructor arity that PostgreSQL cannot render"
+    Sql.checkOutput mapping (temporal [dateText])
+    let _ ← Sql.renderPostgres mapping (temporal [dateText])
     let functionMapping : Mapping := {
       nodes := [], edges := [], computed := []
       tables := [⟨"f", [⟨"arg", .int64, false⟩]⟩]
