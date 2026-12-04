@@ -1104,8 +1104,8 @@ theorem elaborate_optHop_eq (p e : String) (ls1 ls2 : List String) (rv : Option 
     simp only [elabMatchParts, elabPatternPart, hself, ↓reduceIte, elabPropMapFilters,
       List.foldl_nil, hchain, bind, Except.bind, pure, Except.pure]
     cases rv <;> rfl
-  simp only [optHopQuery, elaborate, elabClauses, elabUnions, elabClause,
-    elabProjection, hnoAgg, Bool.false_eq_true, if_false, List.nil_append, List.append_nil,
+  simp only [optHopQuery, elaborate, elabClauses, elabUnions, elabClause, matchHistoryName_node, matchHistoryName_hop,
+    Option.isSome_none, elabProjection, hnoAgg, Bool.false_eq_true, if_false, List.nil_append, List.append_nil,
     List.isEmpty_nil, if_true, bind_ok, pure_ok, Except.ok.injEq] at helab
   obtain ⟨root0, ⟨⟨n1, sc1, f1⟩, hm1, hrest1⟩, root1, hr1, rfl⟩ := helab
   cases hr1
@@ -1113,8 +1113,7 @@ theorem elaborate_optHop_eq (p e : String) (ls1 ls2 : List String) (rv : Option 
       [.mk none (.mk (.mk (some p) ls1 none) [])] =
       .ok (.graphNodeScan "default" p (elabLabels ls1), [p]) := by
     simp [elabMatchParts, elabPatternPart, elabChain, elabPropMapFilters, bind, Except.bind, pure, Except.pure]
-  have hlen1 : ([PatternPart.mk none (.mk (.mk (some p) ls1 none) [])].length > 1) = false := by simp
-  simp only [hlen1, Bool.false_eq_true, ↓reduceIte, hm1_parts, bind_ok, Except.ok.injEq, Prod.mk.injEq] at hm1
+  simp only [Bool.false_eq_true, ↓reduceIte, hm1_parts, bind_ok, Except.ok.injEq, Prod.mk.injEq] at hm1
   have hf1 : f1 = false ∧ sc1 = [p] ∧
       (match pred1 with
         | none => Except.ok (GraphIR.Node.graphNodeScan "default" p (elabLabels ls1))
@@ -1698,13 +1697,12 @@ theorem elaborate_optNode_eq (p e : String) (ls1 ls2 : List String)
         [p, e]) := by
     simp [elabMatchParts, elabPatternPart, hnotc_e, hep, elabChain, elabPropMapFilters,
       bind, Except.bind, pure, Except.pure]
-  have hlen1 : ([PatternPart.mk none (.mk (.mk (some p) ls1 none) [])].length > 1) = false := by simp
-  simp only [optNodeQuery, elaborate, elabClauses, elabUnions, elabClause,
-    elabProjection, hnoAgg, Bool.false_eq_true, if_false, List.nil_append, List.append_nil,
+  simp only [optNodeQuery, elaborate, elabClauses, elabUnions, elabClause, matchHistoryName_node, matchHistoryName_hop,
+    Option.isSome_none, elabProjection, hnoAgg, Bool.false_eq_true, if_false, List.nil_append, List.append_nil,
     List.isEmpty_nil, if_true, bind_ok, pure_ok, Except.ok.injEq] at helab
   obtain ⟨root0, ⟨⟨n1, sc1, f1⟩, hm1, hrest1⟩, root1, hr1, rfl⟩ := helab
   cases hr1
-  simp only [hlen1, Bool.false_eq_true, ↓reduceIte, hm1_parts, bind_ok, Except.ok.injEq, Prod.mk.injEq] at hm1
+  simp only [Bool.false_eq_true, ↓reduceIte, hm1_parts, bind_ok, Except.ok.injEq, Prod.mk.injEq] at hm1
   have hf1 : f1 = false ∧ sc1 = [p] ∧
       (match pred1 with
         | none => Except.ok (GraphIR.Node.graphNodeScan "default" p (elabLabels ls1))
@@ -2760,13 +2758,13 @@ theorem elaboration_correct_match_agg_return
       [.mk none (.mk (.mk (some v) ls none) [])] =
       .ok (.graphNodeScan "default" v (elabLabels ls), [v]) := by
     simp [elabMatchParts, elabPatternPart, elabChain, elabPropMapFilters, bind, Except.bind, pure, Except.pure]
-  have hlen1 : ([PatternPart.mk none (.mk (.mk (some v) ls none) [])].length > 1) = false := by simp
-  simp only [elaborate, elabClauses, elabUnions, elabClause, elabProjection, hhasAgg,
+  simp only [elaborate, elabClauses, elabUnions, elabClause, matchHistoryName_node,
+    matchHistoryName_hop, Option.isSome_none, elabProjection, hhasAgg,
     ↓reduceIte, Bool.false_eq_true, if_false, List.nil_append, List.append_nil, List.isEmpty_nil,
     bind_ok, pure_ok, Except.ok.injEq] at helab
   obtain ⟨root0, ⟨⟨n1, sc1, f1⟩, hm1, hrest1⟩, root1, hr1, rfl⟩ := helab
   cases hr1
-  simp only [hlen1, Bool.false_eq_true, ↓reduceIte, hm1_parts, bind_ok, Except.ok.injEq, Prod.mk.injEq] at hm1
+  simp only [Bool.false_eq_true, ↓reduceIte, hm1_parts, bind_ok, Except.ok.injEq, Prod.mk.injEq] at hm1
   have hf1 : f1 = false ∧
       (match pred with
         | none => Except.ok (GraphIR.Node.graphNodeScan "default" v (elabLabels ls))
@@ -2887,13 +2885,12 @@ theorem elaboration_correct_optional_hop_count
       [.mk none (.mk (.mk (some p) ls1 none) [])] =
       .ok (.graphNodeScan "default" p (elabLabels ls1), [p]) := by
     simp [elabMatchParts, elabPatternPart, elabChain, elabPropMapFilters, bind, Except.bind, pure, Except.pure]
-  have hlen1 : ([PatternPart.mk none (.mk (.mk (some p) ls1 none) [])].length > 1) = false := by simp
-  simp only [optHopQuery, elaborate, elabClauses, elabUnions, elabClause,
-    elabProjection, hhasAgg, ↓reduceIte, Bool.false_eq_true, if_false, List.nil_append, List.append_nil,
+  simp only [optHopQuery, elaborate, elabClauses, elabUnions, elabClause, matchHistoryName_node, matchHistoryName_hop,
+    Option.isSome_none, elabProjection, hhasAgg, ↓reduceIte, Bool.false_eq_true, if_false, List.nil_append, List.append_nil,
     List.isEmpty_nil, bind_ok, pure_ok, Except.ok.injEq] at helab
   obtain ⟨root0, ⟨⟨n1, sc1, f1⟩, hm1, hrest1⟩, root1, hr1, rfl⟩ := helab
   cases hr1
-  simp only [hlen1, Bool.false_eq_true, ↓reduceIte, hm1_parts, bind_ok, Except.ok.injEq, Prod.mk.injEq] at hm1
+  simp only [Bool.false_eq_true, ↓reduceIte, hm1_parts, bind_ok, Except.ok.injEq, Prod.mk.injEq] at hm1
   have hf1 : f1 = false ∧ sc1 = [p] ∧
       (match pred1 with
         | none => Except.ok (GraphIR.Node.graphNodeScan "default" p (elabLabels ls1))
@@ -3065,13 +3062,13 @@ theorem elaboration_correct_match_distinct_return
       [.mk none (.mk (.mk (some v) ls none) [])] =
       .ok (.graphNodeScan "default" v (elabLabels ls), [v]) := by
     simp [elabMatchParts, elabPatternPart, elabChain, elabPropMapFilters, bind, Except.bind, pure, Except.pure]
-  have hlen1 : ([PatternPart.mk none (.mk (.mk (some v) ls none) [])].length > 1) = false := by simp
-  simp only [elaborate, elabClauses, elabUnions, elabClause, elabProjection, hnoAgg,
+  simp only [elaborate, elabClauses, elabUnions, elabClause, matchHistoryName_node,
+    matchHistoryName_hop, Option.isSome_none, elabProjection, hnoAgg,
     ↓reduceIte, Bool.false_eq_true, if_false, List.nil_append, List.append_nil, List.isEmpty_nil,
     elabConstNat, bind_ok, pure_ok, Except.ok.injEq] at helab
   obtain ⟨root0, ⟨⟨n1, sc1, f1⟩, hm1, hrest1⟩, root1, hr1, rfl⟩ := helab
   cases hr1
-  simp only [hlen1, Bool.false_eq_true, ↓reduceIte, hm1_parts, bind_ok, Except.ok.injEq, Prod.mk.injEq] at hm1
+  simp only [Bool.false_eq_true, ↓reduceIte, hm1_parts, bind_ok, Except.ok.injEq, Prod.mk.injEq] at hm1
   have hf1 : f1 = false ∧
       (match pred with
         | none => Except.ok (GraphIR.Node.graphNodeScan "default" v (elabLabels ls))

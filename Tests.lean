@@ -120,6 +120,26 @@ private def regressions : IO Unit := do
   let text ← IO.FS.readFile "examples/mapping.sexp"
   IO.ofExcept do
     let mapping : Mapping ← SExpr.decode text >>= fromWire?
+    let db : Tables Elaborate.CypherScalar := fun table =>
+      let row (columns : List (String × Elaborate.CypherScalar)) : Row Elaborate.CypherScalar :=
+        fun column => columns.lookup column
+      match table with
+      | "people" => [row [("tenant", .int 1), ("id", .int 2), ("display_name", .string "P")]]
+      | "employees" => [row [("tenant", .int 1), ("id", .int 3), ("display_name", .string "E")]]
+      | "links" => [row [("tenant", .int 1), ("person_id", .int 2), ("employee_id", .int 3)]]
+      | _ => []
+    let trail ← parseWire
+      "MATCH (p:Person)-[:KNOWS]->(e:Employee)<-[:KNOWS]-(q:Person) RETURN p.id AS id"
+      >>= Cypher.Wire.query
+    let trailSql ← compileCypher mapping trail
+    require (Sql.evalQuery db trailSql).isEmpty
+      "multi-hop core MATCH reused a relationship within one trail"
+    let separate ← parseWire
+      "MATCH (p:Person)-[:KNOWS]->(e:Employee) MATCH (e)<-[:KNOWS]-(q:Person) RETURN q.id AS id"
+      >>= Cypher.Wire.query
+    let separateSql ← compileCypher mapping separate
+    require ((Sql.evalQuery db separateSql).length == 1)
+      "core MATCH carried relationship exclusions across clauses"
     let functionMapping : Mapping := {
       nodes := [], edges := [], computed := []
       tables := [⟨"f", [⟨"arg", .int64, false⟩]⟩]

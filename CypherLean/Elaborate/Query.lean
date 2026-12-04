@@ -189,18 +189,71 @@ def elabProjection (scope : List String) (acc : GraphIR.Node) (proj : Cypher.Pro
       | s, l => .graphSlice (s.getD 0) l none afterOrder
     .ok (afterSlice, outFields)
 
+/-- Relationship uniqueness is local to a MATCH and spans its pattern parts. -/
+def matchHistoryName (scope : List String) (parts : List PatternPart) : Option String :=
+  let hopCount := (parts.map fun | .mk _ (.mk _ chain) => chain.length).sum
+  if hopCount > 1 then
+    let names := scope ++ parts.flatMap PatternPart.vars
+    let maxLength := names.foldl (fun n name => max n name.length) 0
+    some ("__hist" ++ String.mk (List.replicate maxLength '_'))
+  else none
+
+theorem matchHistoryName_fresh {scope : List String} {parts : List PatternPart} {name : String}
+    (h : matchHistoryName scope parts = some name) :
+    name ∉ scope ++ parts.flatMap PatternPart.vars := by
+  unfold matchHistoryName at h
+  dsimp only at h
+  split at h
+  · cases h
+    have hseed : ∀ (names : List String) (n : Nat),
+        n ≤ names.foldl (fun k nm => max k nm.length) n := by
+      intro names
+      induction names with
+      | nil => intro; simp
+      | cons x xs ih =>
+        intro n
+        exact Nat.le_trans (Nat.le_max_left _ _) (ih (max n x.length))
+    have hlength : ∀ (names : List String) (n : Nat) (name : String), name ∈ names →
+        name.length ≤ names.foldl (fun k nm => max k nm.length) n := by
+      intro names
+      induction names with
+      | nil => simp
+      | cons x xs ih =>
+        intro n nm hm
+        rcases List.mem_cons.mp hm with rfl | hm
+        · exact Nat.le_trans (Nat.le_max_right _ _) (hseed xs _)
+        · exact ih _ _ hm
+    intro hm
+    have hle := hlength _ 0 _ hm
+    have hrep (n : Nat) : (String.mk (List.replicate n '_')).length = n :=
+      List.length_replicate
+    rw [String.length_append, hrep] at hle
+    change 6 + _ ≤ _ at hle
+    omega
+  · contradiction
+
+@[simp] theorem matchHistoryName_node (scope : List String) (path : Option String) (start : NodePat) :
+    matchHistoryName scope [.mk path (.mk start [])] = none := rfl
+
+@[simp] theorem matchHistoryName_hop (scope : List String) (path : Option String)
+    (start : NodePat) (hop : RelPat × NodePat) :
+    matchHistoryName scope [.mk path (.mk start [hop])] = none := rfl
+
 def elabClause (scope : List String) (acc : GraphIR.Node) :
     Cypher.Clause → Except String (GraphIR.Node × List String × Bool)
   | .match false parts pred => do
-    let histVar := if parts.length > 1 then some "__hist" else none
+    let histVar := matchHistoryName scope parts
     let (n1, scope') ← elabMatchParts histVar scope acc parts
     let n2 ← match pred with
       | none => .ok n1
       | some p => do .ok (.graphFilter (← elabExpr p) n1)
+    let n2 := if histVar.isSome then
+      .graphProject .replaceScope (scope'.map fun v => ⟨v, .binding v⟩) .propagateError n2
+      else n2
     .ok (n2, scope', false)
   | .match true parts pred => do
     let fresh := (parts.flatMap PatternPart.vars).filter (!scope.contains ·)
-    let (rhs0, _) ← elabMatchParts none scope (.graphCorrelate scope) parts
+    let (rhs0, _) ← elabMatchParts (matchHistoryName scope parts) scope (.graphCorrelate scope) parts
     let rhs ← match pred with
       | none => .ok rhs0
       | some p => do .ok (.graphFilter (← elabExpr p) rhs0)
@@ -612,7 +665,7 @@ theorem elaborate_match_where_return_eq
         (match sk, lim with
           | none, none => .graphProject .replaceScope gitems .propagateError n2
           | s, l => .graphSlice (s.getD 0) l none (.graphProject .replaceScope gitems .propagateError n2))⟩ := by
-  simp only [elaborate, elabClauses, elabUnions, elabClause, elabMatchParts, elabPatternPart,
+  simp only [elaborate, elabClauses, elabUnions, elabClause, matchHistoryName_node, matchHistoryName_hop, Option.isSome_none, elabMatchParts, elabPatternPart,
     elabChain, elabPropMapFilters, elabProjection, hnoAgg, Bool.false_eq_true, if_false,
     List.nil_append, List.append_nil, List.isEmpty_nil, if_true, bind_ok, pure_ok,
     List.contains_nil, List.foldl_nil, Except.ok.injEq] at helab

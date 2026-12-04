@@ -711,7 +711,8 @@ theorem compileCypher_complete_node_where_return_order
       have hproj := elabProjection_order_complete [a] baseNode distinct items order skip limit
         gitems sk lim hnoAgg hgitems hsk hlim
       simp only [Elaborate.elaborate, Elaborate.elabClauses, Elaborate.elabUnions,
-        Elaborate.elabClause, Elaborate.elabMatchParts, Elaborate.elabPatternPart,
+        Elaborate.elabClause, matchHistoryName_node,
+        matchHistoryName_hop, Option.isSome_none, Elaborate.elabMatchParts, Elaborate.elabPatternPart,
         Elaborate.elabChain, Elaborate.elabPropMapFilters, Elaborate.elabLabels,
         List.length_cons, List.length_nil, Nat.lt_irrefl, List.contains_nil,
         Bool.false_eq_true, if_false, List.nil_append, List.foldl_nil,
@@ -739,7 +740,8 @@ theorem compileCypher_complete_node_where_return_order
       have hproj := elabProjection_order_complete [a] baseNode distinct items order skip limit
         gitems sk lim hnoAgg hgitems hsk hlim
       simp only [Elaborate.elaborate, Elaborate.elabClauses, Elaborate.elabUnions,
-        Elaborate.elabClause, Elaborate.elabMatchParts, Elaborate.elabPatternPart,
+        Elaborate.elabClause, matchHistoryName_node,
+        matchHistoryName_hop, Option.isSome_none, Elaborate.elabMatchParts, Elaborate.elabPatternPart,
         Elaborate.elabChain, Elaborate.elabPropMapFilters, Elaborate.elabLabels,
         List.length_cons, List.length_nil, Nat.lt_irrefl, List.contains_nil,
         Bool.false_eq_true, if_false, List.nil_append, List.foldl_nil, hgp,
@@ -1115,7 +1117,8 @@ theorem compileCypher_complete_hop_where_return
       have hproj := elabProjection_plain_complete [a, b] hopNode distinct items skip limit
         gitems sk lim hnoAgg hgitems hsk hlim
       simp only [Elaborate.elaborate, hopQueryExt, Elaborate.elabClauses, Elaborate.elabUnions,
-        Elaborate.elabClause, Elaborate.elabMatchParts, Elaborate.elabPatternPart,
+        Elaborate.elabClause, matchHistoryName_node,
+        matchHistoryName_hop, Option.isSome_none, Elaborate.elabMatchParts, Elaborate.elabPatternPart,
         Elaborate.elabChain, Elaborate.elabPropMapFilters, Elaborate.elabLabels,
         Elaborate.elabRelTypes, Elaborate.elabDir, Elaborate.elabLength,
         List.length_cons, List.length_nil, Nat.lt_irrefl, List.contains_nil,
@@ -1142,7 +1145,8 @@ theorem compileCypher_complete_hop_where_return
       have hproj := elabProjection_plain_complete [a, b] baseNode distinct items skip limit
         gitems sk lim hnoAgg hgitems hsk hlim
       simp only [Elaborate.elaborate, hopQueryExt, Elaborate.elabClauses, Elaborate.elabUnions,
-        Elaborate.elabClause, Elaborate.elabMatchParts, Elaborate.elabPatternPart,
+        Elaborate.elabClause, matchHistoryName_node,
+        matchHistoryName_hop, Option.isSome_none, Elaborate.elabMatchParts, Elaborate.elabPatternPart,
         Elaborate.elabChain, Elaborate.elabPropMapFilters, Elaborate.elabLabels,
         Elaborate.elabRelTypes, Elaborate.elabDir, Elaborate.elabLength,
         List.length_cons, List.length_nil, Nat.lt_irrefl, List.contains_nil,
@@ -1269,7 +1273,8 @@ theorem compileCypher_complete_optional_hop
         Cypher.PatternPart.vars).filter (![a].contains ·)) = [b] := by
       simp [Cypher.PatternPart.vars, Cypher.NodePat.var?, Cypher.RelPat.var?, hba, hok.b_ne_a]
     simp only [Elaborate.elaborate, optionalHopQuery, Elaborate.elabClauses, Elaborate.elabUnions,
-      Elaborate.elabClause, Elaborate.elabMatchParts, Elaborate.elabPatternPart,
+      Elaborate.elabClause, matchHistoryName_node,
+        matchHistoryName_hop, Option.isSome_none, Elaborate.elabMatchParts, Elaborate.elabPatternPart,
       Elaborate.elabChain, Elaborate.elabPropMapFilters, Elaborate.elabLabels,
       Elaborate.elabRelTypes, Elaborate.elabDir, Elaborate.elabLength,
       List.length_cons, List.length_nil, Nat.lt_irrefl, List.contains_nil,
