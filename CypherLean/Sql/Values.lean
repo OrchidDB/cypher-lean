@@ -123,24 +123,26 @@ def structType (d : Dialect) (fields : List (String × String)) : String := d.op
 /-- The SQL type of a value of type `t`. -/
 partial def sqlType (d : Dialect) : VTy → P String
   | .null | .text => pure (if d == .clickhouse then "Nullable(String)" else textType d)
-  | .bool => pure (if d == .clickhouse then "Nullable(Bool)" else "BOOLEAN")
-  | .int | .localtime => pure (if d == .clickhouse then "Nullable(Int64)" else "BIGINT")
+  | .bool => pure (if d == .clickhouse then "Nullable(Bool)" else if d == .mysql then "UNSIGNED" else "BOOLEAN")
+  | .int | .localtime => pure (if d == .clickhouse then "Nullable(Int64)" else if d == .mysql then "SIGNED" else "BIGINT")
   | .float => pure (if d == .clickhouse then "Nullable(Float64)" else doubleType d)
   | .date => pure (if d == .clickhouse then "Nullable(Date32)" else "DATE")
-  | .localdatetime | .time | .datetime | .duration => pure (arrayType d "BIGINT")
+  | .localdatetime | .time | .datetime | .duration =>
+    if d == .mysql then unsupported d "compound temporal value" else pure (arrayType d "BIGINT")
   | .list e => do
+    if d == .mysql then unsupported d "list value"
     if d == .postgres && !e.flat then unsupported d s!"list of {e.name}"
     if d == .clickhouse && !e.flat then
       unsupported d s!"array of {e.name} (nullable compound elements are not representable)"
     pure (arrayType d (← sqlType d e))
   | .map fs => do
-    if d == .postgres then unsupported d "map value"
+    if d == .postgres || d == .mysql then unsupported d "map value"
     if d == .clickhouse && fs.any (fun (_, t) => !t.flat) then
       unsupported d "map with compound-valued fields"
     if fs.isEmpty then return structType d [("e", "BOOLEAN")]
     pure (structType d (← fs.zipIdx.mapM fun ((_, t), i) => do pure (s!"f{i}", ← sqlType d t)))
   | .union alts => do
-    if d == .postgres then unsupported d "value of mixed types"
+    if d == .postgres || d == .mysql then unsupported d "value of mixed types"
     if d == .clickhouse then unsupported d "value of mixed types (nullable tuple carrier required)"
     let fields ← alts.zipIdx.mapM fun (t, i) => do pure (s!"u{i}", ← sqlType d t)
     pure (structType d (("t", "BIGINT") :: fields))
@@ -153,6 +155,7 @@ def arraySql (d : Dialect) (items : List String) : String := arrayLiteral d (com
 
 /-- An array of already typed items, typed even when empty. -/
 def arrayOf (d : Dialect) (elem : VTy) (items : List String) : P String := do
+  if d == .mysql then unsupported d "list value"
   if items.isEmpty then pure (cast (arrayLiteral d "") (arrayType d (← sqlType d elem)))
   else pure (arrayLiteral d (comma items))
 
@@ -177,6 +180,7 @@ private def pgArray (a query : String) : String :=
 def transformOf (d : Dialect) (a v body : String) : P String :=
   match d with
   | .clickhouse => pure s!"arrayMap({v} -> {body}, {a})"
+  | .mysql => unsupported d "list transform"
   | .duckdb => pure s!"list_transform({a}, lambda {v}: {body})"
   | .trino | .spark => pure s!"transform({a}, {v} -> {body})"
   | .postgres => pure (pgArray a s!"SELECT {body} FROM unnest({a}) WITH ORDINALITY AS \"_u{v}\"({v}, _o) ORDER BY _o")
@@ -184,6 +188,7 @@ def transformOf (d : Dialect) (a v body : String) : P String :=
 def filterOf (d : Dialect) (a v body : String) : P String :=
   match d with
   | .clickhouse => pure s!"arrayFilter({v} -> {body}, {a})"
+  | .mysql => unsupported d "list filter"
   | .duckdb => pure s!"list_filter({a}, lambda {v}: {body})"
   | .trino | .spark => pure s!"filter({a}, {v} -> {body})"
   | .postgres =>
@@ -192,6 +197,7 @@ def filterOf (d : Dialect) (a v body : String) : P String :=
 /-- `body` over the pairs of equally long arrays `a` and `b`. -/
 def zipWithOf (d : Dialect) (a b p q body : String) : P String := do
   match d with
+  | .mysql => unsupported d "list zip"
   | .duckdb =>
     let i ← fresh "_i"
     pure s!"list_transform({a}, lambda {p}, {i}: {bind d q (elementAt d b i) body})"
@@ -202,13 +208,22 @@ def zipWithOf (d : Dialect) (a b p q body : String) : P String := do
 
 def concatOf (d : Dialect) (a b : String) : String := d.ops.array.concat a b
 
-def joinOf (d : Dialect) (a sep : String) : String := d.ops.array.join a sep
+def joinOf (d : Dialect) (a sep : String) : P String := do
+  match d.ops.array.join with
+  | some render => pure (render a sep)
+  | none => unsupported d "list join"
 
 /-- Elements `start ..< start + count` (1-based) of `a`. -/
-def sliceOf (d : Dialect) (a start count : String) : String := d.ops.array.slice a start count
+def sliceOf (d : Dialect) (a start count : String) : P String := do
+  match d.ops.array.slice with
+  | some render => pure (render a start count)
+  | none => unsupported d "list slice"
 
 /-- Indices `1 .. size(a)`, empty for an empty or null array. -/
-def indicesOf (d : Dialect) (a : String) : String := d.ops.array.indices (lenOf d) a
+def indicesOf (d : Dialect) (a : String) : P String := do
+  match d.ops.array.indices with
+  | some render => pure (render (lenOf d) a)
+  | none => unsupported d "list indices"
 
 def isNaN (d : Dialect) (x : String) : String := d.ops.array.isNaN x
 
@@ -310,6 +325,7 @@ def failAs (d : Dialect) (code : String) (t : VTy) : P String := do
   match d with
   | .spark => pure (cast s!"raise_error({message})" ty)
   | .clickhouse => unsupported d "runtime error expression (ClickHouse eagerly evaluates lambda branches)"
+  | .mysql => unsupported d "runtime Cypher error"
   | .duckdb => pure (cast s!"error({message})" ty)
   | .trino => pure (cast s!"fail({message})" ty)
   | .postgres =>
@@ -402,8 +418,9 @@ partial def cmp3 (d : Dialect) (x y : Typed) : P String := do
     let common := s!"LEAST({lenOf d x.sql}, {lenOf d y.sql})"
     let p ← fresh
     let q ← fresh
-    let steps ← zipWithOf d (sliceOf d x.sql "1" common) (sliceOf d y.sql "1" common) p q
-      s!"COALESCE({← cmp3 d ⟨p, a⟩ ⟨q, b⟩}, 2)"
+    let xs ← sliceOf d x.sql "1" common
+    let ys ← sliceOf d y.sql "1" common
+    let steps ← zipWithOf d xs ys p q s!"COALESCE({← cmp3 d ⟨p, a⟩ ⟨q, b⟩}, 2)"
     let c ← fresh
     let decided ← filterOf d steps c s!"{c} <> 0"
     let first := elementAt d decided "1"
@@ -580,7 +597,7 @@ partial def toJson (d : Dialect) (x : Typed) : P String := do
     let number := match d with
       | .trino => s!"json_format(CAST({x.sql} AS JSON))"
       | .clickhouse => s!"toJSONString({x.sql})"
-      | .duckdb | .spark => text d x.sql
+      | .duckdb | .spark | .mysql => text d x.sql
       -- PostgreSQL writes integral doubles without a point; the wire needs a float.
       | .postgres => bind d "_ft" (text d x.sql) "CASE WHEN _ft ~ '[.eE]' THEN _ft ELSE _ft || '.0' END"
     pure (s!"(CASE WHEN {x.sql} IS NULL THEN 'null' WHEN {isNaN d x.sql} THEN '\{\"$float\":\"NaN\"}' " ++
@@ -591,6 +608,7 @@ partial def toJson (d : Dialect) (x : Typed) : P String := do
     | .spark => pure (orNull s!"substring(to_json(array({x.sql})), 2, length(to_json(array({x.sql}))) - 2)")
     | .trino => pure (orNull s!"json_format(CAST({x.sql} AS JSON))")
     | .clickhouse => pure (orNull s!"toJSONString({x.sql})")
+    | .mysql => unsupported d "JSON serialization"
     | .duckdb => pure (orNull s!"CAST(to_json({x.sql}) AS VARCHAR)")
     | .postgres => pure (orNull s!"CAST(to_jsonb({x.sql}) AS TEXT)")
   | .date => pure (orNull (tagged "$date" (formatDate d x.sql)))
@@ -607,12 +625,14 @@ partial def toJson (d : Dialect) (x : Typed) : P String := do
       | .spark => pure (orNull s!"to_json({x.sql})")
       | .trino => pure (orNull s!"json_format(CAST({x.sql} AS JSON))")
       | .clickhouse => pure (orNull s!"toJSONString({x.sql})")
+      | .mysql => unsupported d "JSON serialization"
       | .duckdb => pure (orNull s!"CAST(to_json({x.sql}) AS VARCHAR)")
       | .postgres => pure (orNull s!"CAST(to_jsonb({x.sql}) AS TEXT)")
     else share d x fun x => do
     let v ← fresh
     let items ← transformOf d x.sql v (← toJson d ⟨v, e⟩)
-    pure (orNull s!"('[' || {joinOf d items "','"} || ']')")
+    let joined ← joinOf d items "','"
+    pure (orNull s!"('[' || {joined} || ']')")
   | .map fs =>
     match d, trinoNamedRow x.ty with
     | .trino, some named =>
@@ -630,6 +650,7 @@ partial def toJson (d : Dialect) (x : Typed) : P String := do
 /-- A value in the engine's JSON type. -/
 def asJson (d : Dialect) (json : String) : String :=
   match d with
+  | .mysql => cast json "JSON"
   | .postgres => cast json "JSONB"
   | .duckdb => cast json "JSON"
   | .trino => s!"json_parse({json})"

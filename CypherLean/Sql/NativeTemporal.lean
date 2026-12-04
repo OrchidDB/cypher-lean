@@ -5,24 +5,27 @@ import CypherLean.Cypher.Temporal
 # Native SQL for Cypher dates and local times
 
 SQL text for the Cypher `date`, `localtime`, and `localdatetime` families on
-PostgreSQL, DuckDB, and Trino. Every value is exact integer data:
+PostgreSQL, DuckDB, and Trino, plus low-level MySQL calendar primitives. The
+restricted MySQL renderer currently supports validated date literals and mapped
+DATE columns only. Temporal representations avoid precision loss:
 
 * a date is the engine's `DATE`, built from a day count since 1970-01-01;
 * a local time is a BIGINT count of nanoseconds since midnight;
 * a local datetime is two BIGINTs, its day count and its nanosecond of the day.
 
-Integer arithmetic does the calendar work (the civil algorithm behind
-`Temporal.dateToEpochDays`). The engines contribute only `DATE` conversion and
-`EXTRACT`, so no engine type limits precision. Constructors check their
-components, against the engine's own reading of a built date where needed,
-and raise `InvalidArgumentValue` instead of rolling over.
+The PostgreSQL, DuckDB, and Trino constructors use integer arithmetic for
+calendar work (the civil algorithm behind `Temporal.dateToEpochDays`); those
+engines contribute `DATE` conversion and extraction. Constructors check their
+components against the engine's reading of a built date where needed and raise
+`InvalidArgumentValue` instead of rolling over. MySQL exposes low-level calendar
+SQL helpers but does not enable those checked constructors in its scalar profile.
 -/
 
 namespace CypherLean.Sql
 
 /-- SQL engines with a native renderer. -/
 inductive Dialect where
-  | postgres | duckdb | trino | spark | clickhouse
+  | postgres | duckdb | trino | spark | clickhouse | mysql
   deriving DecidableEq, Repr
 
 /-- Array syntax is isolated from the rest of the renderer so engines can
@@ -31,9 +34,10 @@ structure ArrayOps where
   length : String → String
   elementAt : String → String → String
   concat : String → String → String
-  join : String → String → String
-  slice : String → String → String → String
-  indices : (String → String) → String → String
+  /-- None when the dialect has no faithful scalar-expression implementation. -/
+  join : Option (String → String → String)
+  slice : Option (String → String → String → String)
+  indices : Option ((String → String) → String → String)
   isNaN : String → String
   isInf : String → String
 
@@ -56,19 +60,20 @@ def ofString? : String → Option Dialect
   | "trino" => some .trino
   | "spark" | "sparksql" => some .spark
   | "clickhouse" => some .clickhouse
+  | "mysql" => some .mysql
   | _ => none
 
 def name : Dialect → String
   | .postgres => "PostgreSQL" | .duckdb => "DuckDB" | .trino => "Trino"
-  | .spark => "Spark SQL" | .clickhouse => "ClickHouse"
+  | .spark => "Spark SQL" | .clickhouse => "ClickHouse" | .mysql => "MySQL"
 
 private def pgArray : ArrayOps := {
   length := fun a => s!"CARDINALITY({a})",
   elementAt := fun a i => s!"({a})[{i}]",
   concat := fun a b => s!"({a} || {b})",
-  join := fun a sep => s!"array_to_string({a}, {sep})",
-  slice := fun a start count => s!"({a})[{start}:({start}) + ({count}) - 1]",
-  indices := fun len a => s!"ARRAY(SELECT generate_series(1, {len a}))",
+  join := some fun a sep => s!"array_to_string({a}, {sep})",
+  slice := some fun a start count => s!"({a})[{start}:({start}) + ({count}) - 1]",
+  indices := some fun len a => s!"ARRAY(SELECT generate_series(1, {len a}))",
   isNaN := fun x => s!"({x} = CAST('NaN' AS DOUBLE PRECISION))",
   isInf := fun x => s!"({x} IN (CAST('Infinity' AS DOUBLE PRECISION), CAST('-Infinity' AS DOUBLE PRECISION)))"
 }
@@ -77,9 +82,9 @@ private def duckArray : ArrayOps := {
   length := fun a => s!"len({a})",
   elementAt := fun a i => s!"list_extract({a}, {i})",
   concat := fun a b => s!"list_concat({a}, {b})",
-  join := fun a sep => s!"array_to_string({a}, {sep})",
-  slice := fun a start count => s!"list_slice({a}, {start}, ({start}) + ({count}) - 1)",
-  indices := fun len a => s!"range(1, COALESCE({len a}, 0) + 1)",
+  join := some fun a sep => s!"array_to_string({a}, {sep})",
+  slice := some fun a start count => s!"list_slice({a}, {start}, ({start}) + ({count}) - 1)",
+  indices := some fun len a => s!"range(1, COALESCE({len a}, 0) + 1)",
   isNaN := fun x => s!"isnan({x})",
   isInf := fun x => s!"isinf({x})"
 }
@@ -88,9 +93,9 @@ private def trinoArray : ArrayOps := {
   length := fun a => s!"cardinality({a})",
   elementAt := fun a i => s!"element_at({a}, {i})",
   concat := fun a b => s!"concat({a}, {b})",
-  join := fun a sep => s!"array_join({a}, {sep})",
-  slice := fun a start count => s!"slice({a}, {start}, {count})",
-  indices := fun len a => s!"(CASE WHEN {len a} > 0 THEN sequence(1, {len a}) ELSE CAST(ARRAY[] AS ARRAY(BIGINT)) END)",
+  join := some fun a sep => s!"array_join({a}, {sep})",
+  slice := some fun a start count => s!"slice({a}, {start}, {count})",
+  indices := some fun len a => s!"(CASE WHEN {len a} > 0 THEN sequence(1, {len a}) ELSE CAST(ARRAY[] AS ARRAY(BIGINT)) END)",
   isNaN := fun x => s!"is_nan({x})",
   isInf := fun x => s!"is_infinite({x})"
 }
@@ -105,9 +110,9 @@ private def sparkArray : ArrayOps := {
   length := fun a => s!"(CASE WHEN {a} IS NULL THEN NULL ELSE size({a}) END)",
   elementAt := fun a i => s!"try_element_at({a}, TRY_CAST({i} AS INT))",
   concat := fun a b => s!"concat({a}, {b})",
-  join := fun a sep => s!"array_join({a}, {sep})",
-  slice := fun a start count => s!"slice({a}, CAST({start} AS INT), CAST({count} AS INT))",
-  indices := fun len a => s!"(CASE WHEN {len a} > 0 THEN sequence(CAST(1 AS BIGINT), CAST({len a} AS BIGINT)) ELSE CAST(array() AS ARRAY<BIGINT>) END)",
+  join := some fun a sep => s!"array_join({a}, {sep})",
+  slice := some fun a start count => s!"slice({a}, CAST({start} AS INT), CAST({count} AS INT))",
+  indices := some fun len a => s!"(CASE WHEN {len a} > 0 THEN sequence(CAST(1 AS BIGINT), CAST({len a} AS BIGINT)) ELSE CAST(array() AS ARRAY<BIGINT>) END)",
   isNaN := fun x => s!"isnan({x})",
   isInf := fun x => s!"(abs({x}) = CAST('Infinity' AS DOUBLE))"
 }
@@ -119,9 +124,9 @@ private def clickArray : ArrayOps := {
     let size := s!"CAST(length({a}) AS Int64)"
     s!"if({index} = 0 OR {index} > {size} OR {index} < -{size}, NULL, arrayElement({a}, {index}))",
   concat := fun a b => s!"arrayConcat({a}, {b})",
-  join := fun a sep => s!"arrayStringConcat({a}, {sep})",
-  slice := fun a start count => s!"arraySlice({a}, {start}, {count})",
-  indices := fun _ a => s!"arrayEnumerate({a})",
+  join := some fun a sep => s!"arrayStringConcat({a}, {sep})",
+  slice := some fun a start count => s!"arraySlice({a}, {start}, {count})",
+  indices := some fun _ a => s!"arrayEnumerate({a})",
   isNaN := fun x => s!"isNaN({x})",
   isInf := fun x => s!"isInfinite({x})"
 }
@@ -139,6 +144,23 @@ def ops : Dialect → DialectOps
       arrayType := fun elem => s!"Array({elem})",
       structType := fun fields => s!"Tuple({String.intercalate ", " (fields.map fun (n, t) => s!"{n} {t}")})",
       field := fun s name => s!"tupleElement({s}, '{name}')", array := clickArray }
+  | .mysql => {
+      integerDivision := fun a b => s!"({a} DIV {b})", textType := "CHAR", doubleType := "DOUBLE",
+      bindAll := fun bindings body =>
+        let columns := String.intercalate ", " (bindings.map fun (n, v) => s!"{v} AS {n}")
+        s!"(SELECT {body} FROM LATERAL (SELECT {columns}) AS _binding)",
+      arrayType := fun _ => "JSON",
+      structType := fun _ => "JSON",
+      field := fun s name => s!"JSON_EXTRACT({s}, '$.{name}')",
+      array := {
+        length := fun a => s!"JSON_LENGTH({a})",
+        elementAt := fun a i => s!"JSON_EXTRACT({a}, CONCAT('$[', ({i}) - 1, ']'))",
+        concat := fun a b => s!"JSON_MERGE_PRESERVE({a}, {b})",
+        -- Higher-order list operations are rejected by the MySQL profile.
+        -- JSON-backed lists are not part of this profile; reject operations that
+        -- cannot be represented by these scalar expression helpers.
+        join := none, slice := none, indices := none,
+        isNaN := fun _ => "FALSE", isInf := fun _ => "FALSE" } }
   | .postgres => {
       integerDivision := fun a b => s!"({a} / {b})", textType := "TEXT", doubleType := "DOUBLE PRECISION",
       bindAll := fun bindings body =>
@@ -199,12 +221,13 @@ def bigint (n : Int) : String := cast (toString n) "BIGINT"
 /-- SQL type of one physical part of a value of type `t`. Local times and both
 parts of a local datetime are BIGINT. -/
 def typeName (d : Dialect) : OutputType → M String
-  | .int64 | .time | .timestamp => pure "BIGINT"
+  | .int64 | .time | .timestamp => pure (if d == .mysql then "SIGNED" else "BIGINT")
   | .double => pure d.ops.doubleType
-  | .boolean => pure "BOOLEAN"
+  | .boolean => pure (if d == .mysql then "UNSIGNED" else "BOOLEAN")
   | .text | .nullLit => pure d.ops.textType
   | .date => pure (if d == .clickhouse then "Date32" else "DATE")
   | .array elem => do
+    if d == .mysql then unsupported d "SQL array"
     match elem with
     | .time | .timestamp => unsupported d "list of local times"
     -- PostgreSQL arrays are multidimensional: a list of lists would flatten.
@@ -223,6 +246,7 @@ def fail (d : Dialect) (code : String) (ty : OutputType) : M String := do
   match d with
   | .spark => pure (cast s!"raise_error({message})" t)
   | .clickhouse => unsupported d "runtime error expression (ClickHouse eagerly evaluates lambda branches)"
+  | .mysql => unsupported d "runtime Cypher error"
   | .duckdb => pure (cast s!"error({message})" t)
   | .trino => pure (cast s!"fail({message})" t)
   | .postgres =>
@@ -268,6 +292,7 @@ def civilDays (d : Dialect) (y m day : String) : String :=
 def epochPlus (d : Dialect) (n : String) : String :=
   match d with
   | .clickhouse => s!"addDays(toDate32('1970-01-01'), {n})"
+  | .mysql => s!"DATE_ADD(DATE '1970-01-01', INTERVAL ({n}) DAY)"
   | .trino => s!"date_add('day', {n}, DATE '1970-01-01')"
   | _ => s!"(DATE '1970-01-01' + CAST({n} AS INTEGER))"
 
@@ -276,6 +301,7 @@ def epochDays (d : Dialect) (date : String) : String :=
   if d == .postgres then s!"CAST(({date}) - DATE '1970-01-01' AS BIGINT)"
   else if d == .spark then s!"CAST(datediff({date}, DATE '1970-01-01') AS BIGINT)"
   else if d == .clickhouse then s!"dateDiff('day', toDate32('1970-01-01'), {date})"
+  else if d == .mysql then s!"DATEDIFF({date}, DATE '1970-01-01')"
   else s!"date_diff('day', DATE '1970-01-01', {date})"
 
 inductive Part where
@@ -307,6 +333,11 @@ def extract (d : Dialect) (p : Part) (date : String) : String :=
     else s!"CAST(EXTRACT({partName d p} FROM {date}) AS BIGINT)"
   match d, p with
   | .postgres, .year | .postgres, .weekYear => bind d "_e" field "CASE WHEN _e < 0 THEN _e + 1 ELSE _e END"
+  | .mysql, .ordinalDay => s!"DAYOFYEAR({date})"
+  | .mysql, .week => s!"WEEK({date}, 3)"
+  | .mysql, .weekYear => s!"(YEARWEEK({date}, 3) DIV 100)"
+  | .mysql, .dayOfWeek => s!"(WEEKDAY({date}) + 1)"
+  | .mysql, _ => s!"EXTRACT({partName d p} FROM {date})"
   | _, _ => field
 
 def civilDate (d : Dialect) (y m day : String) : String := epochPlus d (civilDays d y m day)
@@ -411,6 +442,7 @@ def dateLiteral (d : Dialect) (value : CypherDate) : String :=
 
 /-- Cypher's ISO text for a `DATE`, as `Temporal.formatDate` writes it. -/
 def formatDate (d : Dialect) (date : String) : String :=
+  if d == .mysql then s!"DATE_FORMAT({date}, '%Y-%m-%d')" else
   let pad := fun n s => s!"lpad({text d s}, {n}, '0')"
   let y := extract d .year "_f"
   let year := s!"CASE WHEN {y} < 0 THEN '-' || {pad 4 s!"-{y}"} WHEN {y} > 9999 THEN '+' || {text d y} " ++
@@ -578,6 +610,7 @@ def ofTimestamp (d : Dialect) (ts : String) : String × String :=
   let utc := if d == .clickhouse then s!"toTimeZone({ts}, 'UTC')" else ts
   let day := cast utc (if d == .clickhouse then "Date32" else "DATE")
   let nanos := match d with
+    | .mysql => s!"(TIME_TO_SEC(TIME({ts})) * 1000000000)"
     | .postgres =>
       s!"CAST(EXTRACT(EPOCH FROM ({ts} - CAST({day} AS TIMESTAMP))) * 1000000000 AS BIGINT)"
     | .spark => s!"(timestampdiff(MICROSECOND, CAST({day} AS TIMESTAMP_NTZ), CAST({ts} AS TIMESTAMP_NTZ)) * 1000)"
@@ -594,6 +627,7 @@ def ofTimestamp (d : Dialect) (ts : String) : String × String :=
 def wireJson (d : Dialect) (tag text : String) : String :=
   let s := s!"('\{\"{tag}\":\"' || {text} || '\"}')"
   match d with
+  | .mysql => s!"JSON_OBJECT({quote tag}, {text})"
   | .postgres => cast s "JSONB"
   | .duckdb => cast s "JSON"
   | .trino => s!"json_parse({s})"

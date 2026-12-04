@@ -424,10 +424,11 @@ private def regressions : IO Unit := do
     let q ← compileText mapping "RETURN date({year: 2024, month: 2, day: 29}) AS d"
     require ((q.splitOn "DATE '1970-01-01' + ").length == 2 && (q.splitOn "CypherError:InvalidArgumentValue").length == 2)
       "expected the shared, checked date constructor"
+
     let ch := Sql.Dialect.clickhouse
     require (ch.ops.integerDivision "a" "b" == "intDiv(a, b)" &&
       ((ch.ops.array.elementAt "a" "i").splitOn "arrayElement(a, CAST((i) AS Int64))").length > 1 &&
-      ch.ops.array.slice "a" "1" "2" == "arraySlice(a, 1, 2)" &&
+      (ch.ops.array.slice.getD (fun _ _ _ => "") "a" "1" "2") == "arraySlice(a, 1, 2)" &&
       ch.ops.structType [("x", "Int64")] == "Tuple(x Int64)" &&
       ch.ops.field "s" "x" == "tupleElement(s, 'x')")
       "ClickHouse native primitives changed"
@@ -481,6 +482,61 @@ private def regressions : IO Unit := do
       "ClickHouse rendered range with eager runtime error checks"
     require (← rejectsCh "UNWIND [0] AS i RETURN [1, 2][i..2] AS xs")
       "ClickHouse rendered a slice with nullable dynamic bounds"
+
+
+    require (Sql.Dialect.ofString? "mysql" == some .mysql && Sql.Dialect.mysql.name == "MySQL")
+      "MySQL dialect parsing/name"
+    let opError (op : Sql.Portable.P String) := (op.run false).run' 0
+    require ((match opError (Sql.Portable.joinOf .mysql "[]" ",") with | .error e => e.startsWith "unsupported in MySQL" | .ok _ => false) &&
+      (match opError (Sql.Portable.sliceOf .mysql "[]" "1" "1") with | .error e => e.startsWith "unsupported in MySQL" | .ok _ => false) &&
+      (match opError (Sql.Portable.indicesOf .mysql "[]") with | .error e => e.startsWith "unsupported in MySQL" | .ok _ => false))
+      "MySQL JSON array helpers must reject unsupported list operations instead of emitting placeholder SQL"
+    let mysql (query : String) := do
+      let plan ← elaborateCypher mapping (← parseWire query)
+      Sql.renderPortable .mysql mapping (← compileChosenUnchecked ⟨plan, mapping⟩)
+    let sql ← mysql "MATCH (p:Person) RETURN p.id AS id ORDER BY id DESC SKIP 1 LIMIT 2"
+    require (sql.contains '`' && (sql.splitOn "LIMIT 2 OFFSET 1").length == 2 &&
+      !(sql.splitOn "IS NULL").tail.isEmpty && (sql.splitOn "NULLS FIRST").length == 1 &&
+      (sql.splitOn "ARRAY").length == 1)
+      "MySQL identifiers, explicit null ordering and paging"
+    let sql ← mysql "RETURN 1 + 2 AS n, 'hello' AS s, date('2024-02-29') AS d"
+    require ((sql.splitOn "AS SIGNED").length == 3 && (sql.splitOn "USING utf8mb4").length == 2 &&
+      (sql.splitOn "DATE '2024-02-29'").length > 1 && (sql.splitOn "JSON_OBJECT('$date'").length == 2 &&
+      (sql.splitOn "ARRAY").length == 1)
+      "MySQL scalar literals, arithmetic and date literal"
+    let sql ← mysql "RETURN true OR false AS b, CASE WHEN true THEN 1 ELSE 2 END AS c"
+    require ((sql.splitOn " OR ").length == 2 && (sql.splitOn "CASE WHEN").length == 2)
+      "MySQL boolean OR/CASE"
+    let sql ← mysql "MATCH (p:Person) RETURN count(*) AS n"
+    require ((sql.splitOn "COUNT(*)").length == 2) "MySQL COUNT"
+    let sql ← mysql "RETURN 'a' + 'b' AS s, size('é') AS n"
+    require ((sql.splitOn "CONCAT(").length == 2 && (sql.splitOn "CHAR_LENGTH(").length == 2)
+      "MySQL concatenation and Unicode length"
+    let sql ← mysql "RETURN 'é' AS s, 'a ' = 'a' AS same"
+    require ((sql.splitOn "CHAR(195, 169 USING utf8mb4)").length == 2 &&
+      (sql.splitOn "CAST(").length > 2 && (sql.splitOn "AS BINARY)").length == 3)
+      "MySQL UTF-8 byte literals and binary text equality"
+    let sql ← mysql "RETURN 'a\\'b\\\\c' AS s"
+    require ((sql.splitOn "CHAR(97, 39, 98, 92, 99 USING utf8mb4)").length == 2 &&
+      (sql.splitOn "a'b").length == 1)
+      "MySQL string literals must not depend on SQL backslash-escape modes"
+    let q : Sql.Query := .mk false [(.lit (.int 1), "a`b")] [] [] none [] 3 none
+    let sql ← Sql.renderPortable .mysql mapping q
+    require ((sql.splitOn "`a``b`").length == 2 &&
+      (sql.splitOn "LIMIT 18446744073709551615 OFFSET 3").length == 2)
+      "MySQL escaped identifier and offset without limit"
+    for query in ["RETURN [1, 2] AS xs", "UNWIND [1, 2] AS x RETURN x",
+      "RETURN localdatetime('2024-01-01T12:00:00') AS t",
+      "RETURN date('0001-01-01') AS d", "RETURN date('2024-02-29').year AS y",
+      "RETURN 1 / 0 AS n", "MATCH (p:Person) RETURN DISTINCT p.name AS name",
+      "MATCH (p:Person) RETURN collect(p.id) AS ids",
+      "MATCH (p:Person) WITH p.id AS id ORDER BY id RETURN id"] do
+      require (match mysql query with | .error e => (e.splitOn "unsupported in MySQL").length > 1 | .ok _ => false)
+        s!"MySQL must explicitly reject unsupported query: {query}"
+    require (Sql.NativeTemporal.epochPlus .mysql "2" == "DATE_ADD(DATE '1970-01-01', INTERVAL (2) DAY)" &&
+      Sql.NativeTemporal.epochDays .mysql "d" == "DATEDIFF(d, DATE '1970-01-01')" &&
+      Sql.NativeTemporal.extract .mysql .week "d" == "WEEK(d, 3)")
+      "MySQL native calendar primitives"
     for dialect in [Sql.Dialect.duckdb, .trino, .spark] do
 
       let ast ← parseWire "UNWIND [2024] AS y RETURN date({year: y, week: 9, dayOfWeek: 4}).dayOfQuarter AS d"
