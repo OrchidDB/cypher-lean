@@ -356,6 +356,32 @@ private def statisticsRegressions : IO Unit := do
     let badHistogram : Statistics := { tables := [{ name := "people", columns := [descending] }] }
     require (!(badHistogram.validate m).isOk) "a descending histogram was accepted"
 
+
+private def sqliteRegressions : IO Unit := do
+  let mappingText ← IO.FS.readFile "examples/mapping.sexp"
+  let trailsText ← IO.FS.readFile "tests/fixtures/trails.sexp"
+  IO.ofExcept do
+    require (Sql.Dialect.ofString? "sqlite" == some .sqlite && Sql.Dialect.ofString? "sqlite3" == some .sqlite &&
+      Sql.Dialect.name .sqlite == "SQLite") "SQLite dialect aliases/name are missing"
+    let mapping : Mapping ← SExpr.decode mappingText >>= fromWire?
+    let trails : Mapping ← SExpr.decode trailsText >>= fromWire?
+    let ast ← parseWire "MATCH (a:Person) WHERE EXISTS { MATCH (a)-[:FOLLOWS*]->(b:Person) WHERE b.id = 4 } RETURN a.id AS id"
+    let plan ← elaborateCypher trails ast
+    let sql ← Sql.renderPortable .sqlite trails (← compileOptimized ⟨plan, trails⟩) false
+    require ((sql.splitOn "WITH RECURSIVE \"__reach\"").length > 1 &&
+      (sql.splitOn "json_each(").length > 1)
+      "SQLite failed to render deduplicated recursive reachability"
+    let ast ← parseWire "RETURN 'abc' STARTS WITH 'a' AS starts, 'abc' CONTAINS 'b' AS contains"
+    let plan ← elaborateCypher mapping ast
+    let sql ← Sql.renderPortable .sqlite mapping (← compileOptimized ⟨plan, mapping⟩) false
+    require ((sql.splitOn "instr(").length > 1 &&
+      (sql.splitOn "starts_with(").length == 1 && (sql.splitOn "strpos(").length == 1)
+      "SQLite emitted non-native string predicate syntax"
+
+
+
+set_option maxRecDepth 2048 in
+
 private def regressions : IO Unit := do
   let text ← IO.FS.readFile "examples/mapping.sexp"
   IO.ofExcept do
@@ -423,7 +449,121 @@ private def regressions : IO Unit := do
     let q ← compileText mapping "RETURN date({year: 2024, month: 2, day: 29}) AS d"
     require ((q.splitOn "DATE '1970-01-01' + ").length == 2 && (q.splitOn "CypherError:InvalidArgumentValue").length == 2)
       "expected the shared, checked date constructor"
-    for dialect in [Sql.Dialect.duckdb, .trino] do
+
+    let ch := Sql.Dialect.clickhouse
+    require (ch.ops.integerDivision "a" "b" == "intDiv(a, b)" &&
+      ((ch.ops.array.elementAt "a" "i").splitOn "arrayElement(a, CAST((i) AS Int64))").length > 1 &&
+      (ch.ops.array.slice.getD (fun _ _ _ => "") "a" "1" "2") == "arraySlice(a, 1, 2)" &&
+      ch.ops.structType [("x", "Int64")] == "Tuple(x Int64)" &&
+      ch.ops.field "s" "x" == "tupleElement(s, 'x')")
+      "ClickHouse native primitives changed"
+    let runCh := fun (p : Sql.Portable.P String) => (p.run false).run' 0
+    require ((← runCh (Sql.Portable.transformOf ch "a" "x" "x + 1")) == "arrayMap(x -> x + 1, a)" &&
+      (← runCh (Sql.Portable.filterOf ch "a" "x" "x > 0")) == "arrayFilter(x -> x > 0, a)" &&
+      (← runCh (Sql.Portable.zipWithOf ch "a" "b" "x" "y" "x + y")) == "arrayMap((x, y) -> x + y, a, b)")
+      "ClickHouse lambda rendering changed"
+    require (!(runCh (Sql.Portable.typedNull ch (.list .int))).isOk &&
+      !(runCh (Sql.Portable.sqlType ch (.list (.map [("x", .int)])))).isOk &&
+      !(runCh (Sql.Portable.sqlType ch (.union [.int, .text]))).isOk)
+      "ClickHouse accepted an unrepresentable nullable compound type"
+    require (Sql.Dialect.ofString? "clickhouse" == some .clickhouse)
+      "ClickHouse dialect parsing failed"
+    require (Sql.Dialect.clickhouse.name == "ClickHouse" &&
+      !Sql.Dialect.clickhouse.supportsRecursiveCTE)
+      "ClickHouse native profile capabilities changed"
+    for (query, fragment) in [
+      ("RETURN [1, 2] AS xs", "[CAST(1 AS BIGINT), CAST(2 AS BIGINT)]"),
+      ("RETURN {x: 1} AS m", "tuple("),
+      ("RETURN split('a,b', ',') AS xs", "splitByString(',', 'a,b')"),
+      ("RETURN rand() AS r", "randCanonical()"),
+      ("RETURN date('2024-02-29') AS d", "toDate32('2024-02-29')"),
+      ("RETURN localdatetime('2024-02-29T12:30:00') AS t", "$localdatetime"),
+      ("RETURN substring('héllo', 1, 2) AS s", "substringUTF8"),
+      ("RETURN 'abc' CONTAINS 'b' AS yes", "positionUTF8"),
+      ("RETURN reverse('héllo') AS s", "reverseUTF8"),
+      ("RETURN [x IN [1, 2] | x + 1] AS xs", "arrayMap(")] do
+      let plan ← elaborateCypher mapping (← parseWire query)
+      let sql ← Sql.renderPortable .clickhouse mapping (← compileOptimized ⟨plan, mapping⟩) false
+      require ((sql.splitOn fragment).length > 1) s!"missing ClickHouse SQL {fragment}: {sql}"
+      require ((sql.splitOn "ARRAY[").length == 1 && (sql.splitOn "UNNEST(").length == 1)
+        s!"non-ClickHouse array syntax: {sql}"
+    let rejectsCh := fun (query : String) => do
+      let plan ← elaborateCypher mapping (← parseWire query)
+      let result := Sql.renderPortable .clickhouse mapping (← compileOptimized ⟨plan, mapping⟩) false
+      pure (match result with | .error e => e.startsWith "unsupported in ClickHouse:" | .ok _ => false)
+    require (← rejectsCh "RETURN localdatetime(null) AS t")
+      "ClickHouse rendered a nullable localdatetime array"
+    require (← rejectsCh "UNWIND [2024] AS y RETURN date({year: y, month: 2, day: 29}) AS d")
+      "ClickHouse emitted a checked dynamic date constructor inside an eager lambda"
+    require (← rejectsCh "UNWIND [12] AS h RETURN localtime({hour: h}) AS t")
+      "ClickHouse emitted a checked dynamic localtime constructor inside an eager lambda"
+    require (← rejectsCh "RETURN [{x: 1}] AS xs")
+      "ClickHouse rendered an array with compound elements"
+    require (← rejectsCh "RETURN date('1800-01-01') AS d")
+      "ClickHouse rendered a date outside its Date32 profile range"
+    require (← rejectsCh "RETURN 1 / 2 AS quotient")
+      "ClickHouse rendered integer division with an eager runtime error arm"
+    require (← rejectsCh "RETURN range(1, 3) AS xs")
+      "ClickHouse rendered range with eager runtime error checks"
+    require (← rejectsCh "UNWIND [0] AS i RETURN [1, 2][i..2] AS xs")
+      "ClickHouse rendered a slice with nullable dynamic bounds"
+
+
+    require (Sql.Dialect.ofString? "mysql" == some .mysql && Sql.Dialect.mysql.name == "MySQL")
+      "MySQL dialect parsing/name"
+    let opError (op : Sql.Portable.P String) := (op.run false).run' 0
+    require ((match opError (Sql.Portable.joinOf .mysql "[]" ",") with | .error e => e.startsWith "unsupported in MySQL" | .ok _ => false) &&
+      (match opError (Sql.Portable.sliceOf .mysql "[]" "1" "1") with | .error e => e.startsWith "unsupported in MySQL" | .ok _ => false) &&
+      (match opError (Sql.Portable.indicesOf .mysql "[]") with | .error e => e.startsWith "unsupported in MySQL" | .ok _ => false))
+      "MySQL JSON array helpers must reject unsupported list operations instead of emitting placeholder SQL"
+    let mysql (query : String) := do
+      let plan ← elaborateCypher mapping (← parseWire query)
+      Sql.renderPortable .mysql mapping (← compileChosenUnchecked ⟨plan, mapping⟩)
+    let sql ← mysql "MATCH (p:Person) RETURN p.id AS id ORDER BY id DESC SKIP 1 LIMIT 2"
+    require (sql.contains '`' && (sql.splitOn "LIMIT 2 OFFSET 1").length == 2 &&
+      !(sql.splitOn "IS NULL").tail.isEmpty && (sql.splitOn "NULLS FIRST").length == 1 &&
+      (sql.splitOn "ARRAY").length == 1)
+      "MySQL identifiers, explicit null ordering and paging"
+    let sql ← mysql "RETURN 1 + 2 AS n, 'hello' AS s, date('2024-02-29') AS d"
+    require ((sql.splitOn "AS SIGNED").length == 3 && (sql.splitOn "USING utf8mb4").length == 2 &&
+      (sql.splitOn "DATE '2024-02-29'").length > 1 && (sql.splitOn "JSON_OBJECT('$date'").length == 2 &&
+      (sql.splitOn "ARRAY").length == 1)
+      "MySQL scalar literals, arithmetic and date literal"
+    let sql ← mysql "RETURN true OR false AS b, CASE WHEN true THEN 1 ELSE 2 END AS c"
+    require ((sql.splitOn " OR ").length == 2 && (sql.splitOn "CASE WHEN").length == 2)
+      "MySQL boolean OR/CASE"
+    let sql ← mysql "MATCH (p:Person) RETURN count(*) AS n"
+    require ((sql.splitOn "COUNT(*)").length == 2) "MySQL COUNT"
+    let sql ← mysql "RETURN 'a' + 'b' AS s, size('é') AS n"
+    require ((sql.splitOn "CONCAT(").length == 2 && (sql.splitOn "CHAR_LENGTH(").length == 2)
+      "MySQL concatenation and Unicode length"
+    let sql ← mysql "RETURN 'é' AS s, 'a ' = 'a' AS same"
+    require ((sql.splitOn "CHAR(195, 169 USING utf8mb4)").length == 2 &&
+      (sql.splitOn "CAST(").length > 2 && (sql.splitOn "AS BINARY)").length == 3)
+      "MySQL UTF-8 byte literals and binary text equality"
+    let sql ← mysql "RETURN 'a\\'b\\\\c' AS s"
+    require ((sql.splitOn "CHAR(97, 39, 98, 92, 99 USING utf8mb4)").length == 2 &&
+      (sql.splitOn "a'b").length == 1)
+      "MySQL string literals must not depend on SQL backslash-escape modes"
+    let q : Sql.Query := .mk false [(.lit (.int 1), "a`b")] [] [] none [] 3 none
+    let sql ← Sql.renderPortable .mysql mapping q
+    require ((sql.splitOn "`a``b`").length == 2 &&
+      (sql.splitOn "LIMIT 18446744073709551615 OFFSET 3").length == 2)
+      "MySQL escaped identifier and offset without limit"
+    for query in ["RETURN [1, 2] AS xs", "UNWIND [1, 2] AS x RETURN x",
+      "RETURN localdatetime('2024-01-01T12:00:00') AS t",
+      "RETURN date('0001-01-01') AS d", "RETURN date('2024-02-29').year AS y",
+      "RETURN 1 / 0 AS n", "MATCH (p:Person) RETURN DISTINCT p.name AS name",
+      "MATCH (p:Person) RETURN collect(p.id) AS ids",
+      "MATCH (p:Person) WITH p.id AS id ORDER BY id RETURN id"] do
+      require (match mysql query with | .error e => (e.splitOn "unsupported in MySQL").length > 1 | .ok _ => false)
+        s!"MySQL must explicitly reject unsupported query: {query}"
+    require (Sql.NativeTemporal.epochPlus .mysql "2" == "DATE_ADD(DATE '1970-01-01', INTERVAL (2) DAY)" &&
+      Sql.NativeTemporal.epochDays .mysql "d" == "DATEDIFF(d, DATE '1970-01-01')" &&
+      Sql.NativeTemporal.extract .mysql .week "d" == "WEEK(d, 3)")
+      "MySQL native calendar primitives"
+    for dialect in [Sql.Dialect.duckdb, .trino, .spark] do
+
       let ast ← parseWire "UNWIND [2024] AS y RETURN date({year: y, week: 9, dayOfWeek: 4}).dayOfQuarter AS d"
       let plan ← elaborateCypher mapping ast
       let sql ← Sql.renderPortable dialect mapping (← compileOptimized ⟨plan, mapping⟩)
@@ -437,6 +577,42 @@ private def regressions : IO Unit := do
         (← compileOptimized ⟨← elaborateCypher mapping (← parseWire "UNWIND [1] AS x RETURN duration({days: x}) AS u"), mapping⟩)
       require (match rejected with | .error e => e.startsWith "unsupported in" | .ok _ => false)
         s!"{dialect.name} rendered a function outside its declared profile"
+    require (Sql.Dialect.ofString? "spark" == some .spark &&
+      Sql.Dialect.ofString? "sparksql" == some .spark && Sql.Dialect.spark.name == "Spark SQL")
+      "Spark dialect parsing/name"
+    require (!Sql.Dialect.spark.supportsRecursiveCTE && Sql.Dialect.duckdb.supportsRecursiveCTE)
+      "Spark recursive CTE capability"
+    let recursive : Sql.Query := .mk false [(.lit (.int 1), "x")]
+      [.item (.reach "links" ["person_id"] ["employee_id"] "people" ["id"] [.lit (.int 1)])]
+      [] none [] 0 none
+    require (match Sql.renderPortable .spark mapping recursive with
+      | .error e => (e.splitOn "recursive CTE").length > 1
+      | .ok _ => false) "Spark must reject recursive CTEs before emitting SQL"
+    require ((← Sql.NativeTemporal.typeName .spark (.array .text)) == "ARRAY<STRING>")
+      "Spark array type syntax"
+    require (Sql.Dialect.spark.finishSql "SELECT 'a''b\\c', \"a`b\"" == "SELECT 'a\\'b\\\\c', `a``b`")
+      "Spark quoted tokens must preserve values and escape identifiers"
+    let spark := fun (query : String) => do
+      let ast ← parseWire query
+      Sql.renderPortable .spark mapping (← compileOptimized ⟨← elaborateCypher mapping ast, mapping⟩) false
+    for query in [
+        "UNWIND [1, 2, 3] AS x RETURN collect(x) AS xs",
+        "RETURN [x IN [1, 2] WHERE x > 1 | x + 1] AS xs",
+        "RETURN {a: [1, 2], b: 'hello'} AS m",
+        "UNWIND [2024] AS y RETURN date({year: y, month: 2, day: 29}) AS d",
+        "UNWIND [12] AS h RETURN localdatetime({year: 2024, hour: h, nanosecond: 1}) AS t",
+        "RETURN split('a.b.', '.') AS xs, 'abc' STARTS WITH 'a' AS a, 'abc' CONTAINS 'b' AS b",
+        "RETURN range(3, 1, -1) AS xs, [1, 2][-1] AS last",
+        "RETURN toInteger('1.5') AS i, 1.5 % 1.0 AS r"] do
+      let sql ← spark query
+      for forbidden in ["ARRAY[", "UNNEST(", "struct_pack(", "AS VARCHAR", "starts_with(", "strpos("] do
+        require ((sql.splitOn forbidden).length == 1) s!"Spark emitted {forbidden} in {query}"
+    let collected ← spark "UNWIND [3, 1, 2] AS x RETURN collect(x) AS xs"
+    require ((collected.splitOn "collect_list(named_struct").length > 1 &&
+      (collected.splitOn "array_sort(").length > 1) "Spark collect must preserve input order"
+    let checked ← spark "UNWIND [0] AS x RETURN 1 / x AS y"
+    require ((checked.splitOn "raise_error('CypherError:DivisionByZero')").length > 1)
+      "Spark typed errors"
     let plan ← elaborateCypher mapping (← parseWire "MATCH (n) RETURN DISTINCT n ORDER BY n.name")
     let mapped ← compileMappedResults ⟨plan, mapping⟩
     let sql ← Sql.renderPostgres mapping mapped
@@ -662,6 +838,7 @@ def main : IO Unit := do
   let mut compiled := 0
   for fixture in compiler do
     if ← checkCompile fixture then compiled := compiled + 1
+  sqliteRegressions
   regressions
   reachRegressions
   shapeRegressions

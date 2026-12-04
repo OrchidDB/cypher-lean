@@ -5,25 +5,53 @@ import CypherLean.Cypher.Temporal
 # Native SQL for Cypher dates and local times
 
 SQL text for the Cypher `date`, `localtime`, and `localdatetime` families on
-PostgreSQL, DuckDB, and Trino. Every value is exact integer data:
+PostgreSQL, DuckDB, and Trino, plus low-level MySQL calendar primitives and SQLite.
+The restricted MySQL renderer currently supports validated date literals and mapped
+DATE columns only. Temporal representations avoid precision loss:
 
-* a date is the engine's `DATE`, built from a day count since 1970-01-01;
+* a date is the engine's `DATE` (or canonical TEXT on SQLite), built from a day count since 1970-01-01;
 * a local time is a BIGINT count of nanoseconds since midnight;
 * a local datetime is two BIGINTs, its day count and its nanosecond of the day.
 
-Integer arithmetic does the calendar work (the civil algorithm behind
-`Temporal.dateToEpochDays`). The engines contribute only `DATE` conversion and
-`EXTRACT`, so no engine type limits precision. Constructors check their
-components, against the engine's own reading of a built date where needed,
-and raise `InvalidArgumentValue` instead of rolling over.
+The PostgreSQL, DuckDB, and Trino constructors use integer arithmetic for
+calendar work (the civil algorithm behind `Temporal.dateToEpochDays`); those
+engines contribute `DATE` conversion and extraction. Constructors check their
+components against the engine's reading of a built date where needed and raise
+`InvalidArgumentValue` instead of rolling over. MySQL exposes low-level calendar
+SQL helpers but does not enable those checked constructors in its scalar profile.
+SQLite uses registered `cypher_epoch_*` and `cypher_date_part` helpers for its TEXT dates.
 -/
 
 namespace CypherLean.Sql
 
 /-- SQL engines with a native renderer. -/
 inductive Dialect where
-  | postgres | duckdb | trino
+  | postgres | duckdb | trino | spark | clickhouse | mysql | sqlite
   deriving DecidableEq, Repr
+
+/-- Array syntax is isolated from the rest of the renderer so engines can
+replace native arrays with a different representation without touching callers. -/
+structure ArrayOps where
+  length : String → String
+  elementAt : String → String → String
+  concat : String → String → String
+  /-- None when the dialect has no faithful scalar-expression implementation. -/
+  join : Option (String → String → String)
+  slice : Option (String → String → String → String)
+  indices : Option ((String → String) → String → String)
+  isNaN : String → String
+  isInf : String → String
+
+/-- SQL syntax choices shared by native SQL subsystems. -/
+structure DialectOps where
+  integerDivision : String → String → String
+  textType : String
+  doubleType : String
+  bindAll : List (String × String) → String → String
+  arrayType : String → String
+  structType : List (String × String) → String
+  field : String → String → String
+  array : ArrayOps
 
 namespace Dialect
 
@@ -31,10 +59,165 @@ def ofString? : String → Option Dialect
   | "postgres" | "postgresql" => some .postgres
   | "duckdb" => some .duckdb
   | "trino" => some .trino
+  | "spark" | "sparksql" => some .spark
+  | "clickhouse" => some .clickhouse
+  | "mysql" => some .mysql
+  | "sqlite" | "sqlite3" => some .sqlite
   | _ => none
 
 def name : Dialect → String
   | .postgres => "PostgreSQL" | .duckdb => "DuckDB" | .trino => "Trino"
+  | .spark => "Spark SQL" | .clickhouse => "ClickHouse" | .mysql => "MySQL" | .sqlite => "SQLite"
+
+private def pgArray : ArrayOps := {
+  length := fun a => s!"CARDINALITY({a})",
+  elementAt := fun a i => s!"({a})[{i}]",
+  concat := fun a b => s!"({a} || {b})",
+  join := some fun a sep => s!"array_to_string({a}, {sep})",
+  slice := some fun a start count => s!"({a})[{start}:({start}) + ({count}) - 1]",
+  indices := some fun len a => s!"ARRAY(SELECT generate_series(1, {len a}))",
+  isNaN := fun x => s!"({x} = CAST('NaN' AS DOUBLE PRECISION))",
+  isInf := fun x => s!"({x} IN (CAST('Infinity' AS DOUBLE PRECISION), CAST('-Infinity' AS DOUBLE PRECISION)))"
+}
+
+private def duckArray : ArrayOps := {
+  length := fun a => s!"len({a})",
+  elementAt := fun a i => s!"list_extract({a}, {i})",
+  concat := fun a b => s!"list_concat({a}, {b})",
+  join := some fun a sep => s!"array_to_string({a}, {sep})",
+  slice := some fun a start count => s!"list_slice({a}, {start}, ({start}) + ({count}) - 1)",
+  indices := some fun len a => s!"range(1, COALESCE({len a}, 0) + 1)",
+  isNaN := fun x => s!"isnan({x})",
+  isInf := fun x => s!"isinf({x})"
+}
+
+private def trinoArray : ArrayOps := {
+  length := fun a => s!"cardinality({a})",
+  elementAt := fun a i => s!"element_at({a}, {i})",
+  concat := fun a b => s!"concat({a}, {b})",
+  join := some fun a sep => s!"array_join({a}, {sep})",
+  slice := some fun a start count => s!"slice({a}, {start}, {count})",
+  indices := some fun len a => s!"(CASE WHEN {len a} > 0 THEN sequence(1, {len a}) ELSE CAST(ARRAY[] AS ARRAY(BIGINT)) END)",
+  isNaN := fun x => s!"is_nan({x})",
+  isInf := fun x => s!"is_infinite({x})"
+}
+
+/-- Recursive CTE capability of the supported SQL profile. Spark, Trino, and
+this ClickHouse profile do not enable recursive CTEs. -/
+def supportsRecursiveCTE : Dialect → Bool
+  | .spark | .clickhouse | .trino => false
+  | _ => true
+
+private def sparkArray : ArrayOps := {
+  length := fun a => s!"(CASE WHEN {a} IS NULL THEN NULL ELSE size({a}) END)",
+  elementAt := fun a i => s!"try_element_at({a}, TRY_CAST({i} AS INT))",
+  concat := fun a b => s!"concat({a}, {b})",
+  join := some fun a sep => s!"array_join({a}, {sep})",
+  slice := some fun a start count => s!"slice({a}, CAST({start} AS INT), CAST({count} AS INT))",
+  indices := some fun len a => s!"(CASE WHEN {len a} > 0 THEN sequence(CAST(1 AS BIGINT), CAST({len a} AS BIGINT)) ELSE CAST(array() AS ARRAY<BIGINT>) END)",
+  isNaN := fun x => s!"isnan({x})",
+  isInf := fun x => s!"(abs({x}) = CAST('Infinity' AS DOUBLE))"
+}
+
+private def clickArray : ArrayOps := {
+  length := fun a => s!"length({a})",
+  elementAt := fun a i =>
+    let index := s!"CAST(({i}) AS Int64)"
+    let size := s!"CAST(length({a}) AS Int64)"
+    s!"if({index} = 0 OR {index} > {size} OR {index} < -{size}, NULL, arrayElement({a}, {index}))",
+  concat := fun a b => s!"arrayConcat({a}, {b})",
+  join := some fun a sep => s!"arrayStringConcat({a}, {sep})",
+  slice := some fun a start count => s!"arraySlice({a}, {start}, {count})",
+  indices := some fun _ a => s!"arrayEnumerate({a})",
+  isNaN := fun x => s!"isNaN({x})",
+  isInf := fun x => s!"isInfinite({x})"
+}
+
+private def sqliteArray : ArrayOps := {
+  length := fun a => s!"json_array_length({a})",
+  elementAt := fun a i => s!"cypher_list_at({a}, {i})",
+  concat := fun a b => s!"cypher_list_concat({a}, {b})",
+  join := some fun a sep => s!"cypher_list_join({a}, {sep})",
+  slice := some fun a start count => s!"cypher_list_slice({a}, {start}, {count})",
+  indices := some fun len a => s!"cypher_range(1, COALESCE({len a}, 0), 1)",
+  isNaN := fun _ => "FALSE",
+  isInf := fun x => s!"(abs({x}) = 1e999)"
+}
+
+def ops : Dialect → DialectOps
+  | .spark => {
+      integerDivision := fun a b => s!"({a} DIV {b})", textType := "STRING", doubleType := "DOUBLE",
+      bindAll := fun bindings body => bindings.foldr (fun (n, v) inner => s!"element_at(transform(array({v}), {n} -> {inner}), 1)") body,
+      arrayType := fun elem => s!"ARRAY<{elem}>",
+      structType := fun fields => s!"STRUCT<{String.intercalate ", " (fields.map fun (n, t) => s!"{n}: {t}")}>",
+      field := fun s name => s!"({s}).{name}", array := sparkArray }
+  | .clickhouse => {
+      integerDivision := fun a b => s!"intDiv({a}, {b})", textType := "String", doubleType := "Float64",
+      bindAll := fun bindings body => bindings.foldr (fun (n, v) inner => s!"arrayMap({n} -> {inner}, [{v}])[1]") body,
+      arrayType := fun elem => s!"Array({elem})",
+      structType := fun fields => s!"Tuple({String.intercalate ", " (fields.map fun (n, t) => s!"{n} {t}")})",
+      field := fun s name => s!"tupleElement({s}, '{name}')", array := clickArray }
+  | .mysql => {
+      integerDivision := fun a b => s!"({a} DIV {b})", textType := "CHAR", doubleType := "DOUBLE",
+      bindAll := fun bindings body =>
+        let columns := String.intercalate ", " (bindings.map fun (n, v) => s!"{v} AS {n}")
+        s!"(SELECT {body} FROM LATERAL (SELECT {columns}) AS _binding)",
+      arrayType := fun _ => "JSON", structType := fun _ => "JSON",
+      field := fun s name => s!"JSON_EXTRACT({s}, '$.{name}')",
+      array := {
+        length := fun a => s!"JSON_LENGTH({a})",
+        elementAt := fun a i => s!"JSON_EXTRACT({a}, CONCAT('$[', ({i}) - 1, ']'))",
+        concat := fun a b => s!"JSON_MERGE_PRESERVE({a}, {b})",
+        join := none, slice := none, indices := none,
+        isNaN := fun _ => "FALSE", isInf := fun _ => "FALSE" } }
+  | .sqlite => {
+      integerDivision := fun a b => s!"CAST(({a}) / ({b}) AS INTEGER)", textType := "TEXT", doubleType := "REAL",
+      bindAll := fun bindings body => bindings.foldr (fun (n, v) inner => s!"(SELECT {inner} FROM (SELECT {v} AS {n}))") body,
+      arrayType := fun _ => "TEXT", structType := fun _ => "TEXT",
+      field := fun s name => s!"json_extract({s}, '$.{name}')", array := sqliteArray }
+  | .postgres => {
+      integerDivision := fun a b => s!"({a} / {b})", textType := "TEXT", doubleType := "DOUBLE PRECISION",
+      bindAll := fun bindings body =>
+        let columns := String.intercalate ", " (bindings.map fun (n, v) => s!"{v} AS {n}")
+        let rel := (bindings.head?.map (·.1)).getD "_b"
+        s!"(SELECT {body} FROM (SELECT {columns}) AS {rel}_)" ,
+      arrayType := fun elem => elem ++ "[]",
+      structType := fun fields => s!"STRUCT({String.intercalate ", " (fields.map fun (n, t) => s!"{n} {t}")})",
+      field := fun s name => s!"struct_extract({s}, '{name}')", array := pgArray }
+  | .duckdb => {
+      integerDivision := fun a b => s!"({a} // {b})", textType := "VARCHAR", doubleType := "DOUBLE",
+      bindAll := fun bindings body => bindings.foldr (fun (n, v) inner => s!"list_transform([{v}], lambda {n}: {inner})[1]") body,
+      arrayType := fun elem => elem ++ "[]",
+      structType := fun fields => s!"STRUCT({String.intercalate ", " (fields.map fun (n, t) => s!"{n} {t}")})",
+      field := fun s name => s!"struct_extract({s}, '{name}')", array := duckArray }
+  | .trino => {
+      integerDivision := fun a b => s!"({a} / {b})", textType := "VARCHAR", doubleType := "DOUBLE",
+      bindAll := fun bindings body => bindings.foldr (fun (n, v) inner => s!"transform(ARRAY[{v}], {n} -> {inner})[1]") body,
+      arrayType := fun elem => s!"ARRAY({elem})",
+      structType := fun fields => s!"ROW({String.intercalate ", " (fields.map fun (n, t) => s!"{n} {t}")})",
+      field := fun s name => s!"({s}).{name}", array := trinoArray }
+
+/-- Translate SQL-standard quoted tokens to Spark's default parser syntax.
+Only quoted tokens are touched: quotes/backslashes inside values are not identifiers. -/
+private def sparkTokens : List Char → Nat → List Char
+  | [], _ => []
+  | '\'' :: '\'' :: cs, 1 => '\\' :: '\'' :: sparkTokens cs 1
+  | '"' :: '"' :: cs, 2 => '"' :: sparkTokens cs 2
+  | c :: cs, mode =>
+    if mode == 1 then
+      if c == '\'' then c :: sparkTokens cs 0
+      else if c == '\\' then '\\' :: '\\' :: sparkTokens cs 1
+      else c :: sparkTokens cs 1
+    else if mode == 2 then
+      if c == '"' then '`' :: sparkTokens cs 0
+      else if c == '`' then '`' :: '`' :: sparkTokens cs 2
+      else c :: sparkTokens cs 2
+    else if c == '\'' then c :: sparkTokens cs 1
+    else if c == '"' then '`' :: sparkTokens cs 2
+    else c :: sparkTokens cs 0
+
+def finishSql (d : Dialect) (sql : String) : String :=
+  if d == .spark then String.mk (sparkTokens sql.toList 0) else sql
 
 end Dialect
 
@@ -52,21 +235,22 @@ def bigint (n : Int) : String := cast (toString n) "BIGINT"
 /-- SQL type of one physical part of a value of type `t`. Local times and both
 parts of a local datetime are BIGINT. -/
 def typeName (d : Dialect) : OutputType → M String
-  | .int64 | .time | .timestamp => pure "BIGINT"
-  | .double => pure (if d == .postgres then "DOUBLE PRECISION" else "DOUBLE")
-  | .boolean => pure "BOOLEAN"
-  | .text | .nullLit => pure (if d == .postgres then "TEXT" else "VARCHAR")
-  | .date => pure "DATE"
+  | .int64 | .time | .timestamp => pure (if d == .mysql then "SIGNED" else "BIGINT")
+  | .double => pure d.ops.doubleType
+  | .boolean => pure (if d == .mysql then "UNSIGNED" else "BOOLEAN")
+  | .text | .nullLit => pure d.ops.textType
+  | .date => pure (if d == .clickhouse then "Date32" else if d == .sqlite then "TEXT" else "DATE")
   | .array elem => do
+    if d == .mysql then unsupported d "SQL array"
     match elem with
     | .time | .timestamp => unsupported d "list of local times"
     -- PostgreSQL arrays are multidimensional: a list of lists would flatten.
     | .array _ => if d == .postgres then unsupported d "nested list" else do
       let e ← typeName d elem
-      pure (if d == .trino then s!"ARRAY({e})" else e ++ "[]")
+      pure (d.ops.arrayType e)
     | _ =>
       let e ← typeName d elem
-      pure (if d == .trino then s!"ARRAY({e})" else e ++ "[]")
+      pure (d.ops.arrayType e)
   | t => unsupported d s!"SQL type {repr t}"
 
 /-- Raise a Cypher runtime error when the row reaches this expression. -/
@@ -74,6 +258,10 @@ def fail (d : Dialect) (code : String) (ty : OutputType) : M String := do
   let message := quote ("CypherError:" ++ code)
   let t ← typeName d ty
   match d with
+  | .spark => pure (cast s!"raise_error({message})" t)
+  | .clickhouse => unsupported d "runtime error expression (ClickHouse eagerly evaluates lambda branches)"
+  | .mysql => unsupported d "runtime Cypher error"
+  | .sqlite => pure s!"cypher_fail({message})"
   | .duckdb => pure (cast s!"error({message})" t)
   | .trino => pure (cast s!"fail({message})" t)
   | .postgres =>
@@ -81,13 +269,12 @@ def fail (d : Dialect) (code : String) (ty : OutputType) : M String := do
 
 def invalid (d : Dialect) (ty : OutputType) : M String := fail d "InvalidArgumentValue" ty
 
-def text (d : Dialect) (s : String) : String := cast s (if d == .postgres then "TEXT" else "VARCHAR")
+def text (d : Dialect) (s : String) : String := cast s d.ops.textType
 
 /-! ## Integer primitives -/
 
 /-- Exact division of BIGINT operands, truncating toward zero. -/
-def tdiv (d : Dialect) (a b : String) : String :=
-  if d == .duckdb then s!"({a} // {b})" else s!"({a} / {b})"
+def tdiv (d : Dialect) (a b : String) : String := d.ops.integerDivision a b
 
 /-- Remainder in `[0, b)` for a positive constant `b`. -/
 def fmod (a b : String) : String := s!"((({a}) % {b} + {b}) % {b})"
@@ -100,13 +287,7 @@ these names from an enclosing binding. PostgreSQL binds with a one-row scalar
 subquery. DuckDB and Trino bind each value as a lambda parameter: Trino cannot
 plan nested correlated subqueries, and DuckDB allows no subquery inside a lambda. -/
 def bindAll (d : Dialect) (bindings : List (String × String)) (body : String) : String :=
-  match d with
-  | .trino => bindings.foldr (fun (n, v) inner => s!"transform(ARRAY[{v}], {n} -> {inner})[1]") body
-  | .duckdb => bindings.foldr (fun (n, v) inner => s!"list_transform([{v}], lambda {n}: {inner})[1]") body
-  | .postgres =>
-    let columns := String.intercalate ", " (bindings.map fun (n, v) => s!"{v} AS {n}")
-    let rel := (bindings.head?.map (·.1)).getD "_b"
-    s!"(SELECT {body} FROM (SELECT {columns}) AS {rel}_)"
+  d.ops.bindAll bindings body
 
 def bind (d : Dialect) (name value body : String) : String := bindAll d [(name, value)] body
 
@@ -125,12 +306,19 @@ def civilDays (d : Dialect) (y m day : String) : String :=
 /-- The `DATE` that is `n` days after 1970-01-01. -/
 def epochPlus (d : Dialect) (n : String) : String :=
   match d with
+  | .clickhouse => s!"addDays(toDate32('1970-01-01'), {n})"
+  | .mysql => s!"DATE_ADD(DATE '1970-01-01', INTERVAL ({n}) DAY)"
+  | .sqlite => s!"cypher_epoch_date({n})"
   | .trino => s!"date_add('day', {n}, DATE '1970-01-01')"
   | _ => s!"(DATE '1970-01-01' + CAST({n} AS INTEGER))"
 
 /-- Days since 1970-01-01 of a `DATE`. -/
 def epochDays (d : Dialect) (date : String) : String :=
-  if d == .postgres then s!"CAST(({date}) - DATE '1970-01-01' AS BIGINT)"
+  if d == .sqlite then s!"cypher_epoch_days({date})"
+  else if d == .postgres then s!"CAST(({date}) - DATE '1970-01-01' AS BIGINT)"
+  else if d == .spark then s!"CAST(datediff({date}, DATE '1970-01-01') AS BIGINT)"
+  else if d == .clickhouse then s!"dateDiff('day', toDate32('1970-01-01'), {date})"
+  else if d == .mysql then s!"DATEDIFF({date}, DATE '1970-01-01')"
   else s!"date_diff('day', DATE '1970-01-01', {date})"
 
 inductive Part where
@@ -145,9 +333,29 @@ private def partName (d : Dialect) : Part → String
 /-- An ISO calendar field of a `DATE` as BIGINT, with astronomical year numbering.
 PostgreSQL numbers the year before 1 as -1, so its negative years shift by one. -/
 def extract (d : Dialect) (p : Part) (date : String) : String :=
-  let field := s!"CAST(EXTRACT({partName d p} FROM {date}) AS BIGINT)"
+  let field := if d == .sqlite then s!"cypher_date_part('{partName d p}', {date})"
+    else if d == .spark then
+      let value := match p with
+        | .ordinalDay => s!"dayofyear({date})"
+        | .week => s!"weekofyear({date})"
+        | .weekYear => s!"year(date_add({date}, 3 - weekday({date})))"
+        | .dayOfWeek => s!"(weekday({date}) + 1)"
+        | _ => s!"EXTRACT({partName d p} FROM {date})"
+      cast value "BIGINT"
+    else if d == .clickhouse then
+      let fn := match p with
+        | .year => "toYear" | .month => "toMonth" | .day => "toDayOfMonth"
+        | .quarter => "toQuarter" | .ordinalDay => "toDayOfYear" | .week => "toISOWeek"
+        | .weekYear => "toISOYear" | .dayOfWeek => "toDayOfWeek"
+      s!"toInt64({fn}({date}))"
+    else s!"CAST(EXTRACT({partName d p} FROM {date}) AS BIGINT)"
   match d, p with
   | .postgres, .year | .postgres, .weekYear => bind d "_e" field "CASE WHEN _e < 0 THEN _e + 1 ELSE _e END"
+  | .mysql, .ordinalDay => s!"DAYOFYEAR({date})"
+  | .mysql, .week => s!"WEEK({date}, 3)"
+  | .mysql, .weekYear => s!"(YEARWEEK({date}, 3) DIV 100)"
+  | .mysql, .dayOfWeek => s!"(WEEKDAY({date}) + 1)"
+  | .mysql, _ => s!"EXTRACT({partName d p} FROM {date})"
   | _, _ => field
 
 def civilDate (d : Dialect) (y m day : String) : String := epochPlus d (civilDays d y m day)
@@ -246,17 +454,20 @@ def truncateDate (d : Dialect) (unit date : String) : Option String :=
 open CypherLean.Cypher in
 /-- A date literal: an ISO `DATE` literal for years 1 through 9999, and a day count otherwise. -/
 def dateLiteral (d : Dialect) (value : CypherDate) : String :=
-  if 1 ≤ value.year && value.year ≤ 9999 then s!"DATE {quote (Temporal.formatDate value)}"
+  if d == .clickhouse then s!"toDate32({quote (Temporal.formatDate value)})"
+  else if d == .sqlite then quote (Temporal.formatDate value)
+  else if 1 ≤ value.year && value.year ≤ 9999 then s!"DATE {quote (Temporal.formatDate value)}"
   else epochPlus d (toString (Temporal.dateToEpochDays value))
 
 /-- Cypher's ISO text for a `DATE`, as `Temporal.formatDate` writes it. -/
 def formatDate (d : Dialect) (date : String) : String :=
+  if d == .mysql then s!"DATE_FORMAT({date}, '%Y-%m-%d')"
+  else if d == .sqlite then date else
   let pad := fun n s => s!"lpad({text d s}, {n}, '0')"
   let y := extract d .year "_f"
   let year := s!"CASE WHEN {y} < 0 THEN '-' || {pad 4 s!"-{y}"} WHEN {y} > 9999 THEN '+' || {text d y} " ++
     s!"ELSE {pad 4 y} END"
-  bind d "_f" date (s!"CASE WHEN _f IS NULL THEN NULL ELSE {year} || '-' || " ++
-    s!"{pad 2 (extract d .month "_f")} || '-' || {pad 2 (extract d .day "_f")} END")
+  bind d "_f" date (s!"CASE WHEN _f IS NULL THEN NULL ELSE {year} || '-' || {pad 2 (extract d .month "_f")} || '-' || {pad 2 (extract d .day "_f")} END")
 
 /-! ## Local times: BIGINT nanoseconds since midnight -/
 
@@ -337,13 +548,20 @@ def truncateTime (d : Dialect) (unit t : String) : Option String :=
 
 def isTimeUnit (unit : String) : Bool := Cypher.Temporal.isTimeUnit unit
 
+def partAt (d : Dialect) (a : String) (i : Nat) : String :=
+  if d == .spark then d.ops.array.elementAt a (toString i) else s!"({a})[{i}]"
+
+private def trimZeros (d : Dialect) (x : String) : String :=
+  if d == .spark || d == .clickhouse then s!"trim(TRAILING '0' FROM {x})" else s!"rtrim({x}, '0')"
+
 /-- Cypher's text for a local time, as `Temporal.formatLocalTime`. -/
 def formatTime (d : Dialect) (t : String) : String :=
+  if d == .sqlite then s!"cypher_format_time({t})" else
   let pad := fun n s => s!"lpad({text d s}, {n}, '0')"
   let part := fun k => (timeComponent d k "_lt").getD "0"
   bind d "_lt" t (s!"CASE WHEN _lt IS NULL THEN NULL ELSE {pad 2 (part "hour")} || ':' || {pad 2 (part "minute")} || " ++
     s!"CASE WHEN _lt % {nsMinute} = 0 THEN '' ELSE ':' || {pad 2 (part "second")} || " ++
-    s!"CASE WHEN _lt % {nsSecond} = 0 THEN '' ELSE '.' || rtrim({pad 9 (part "nanosecond")}, '0') END END END")
+    s!"CASE WHEN _lt % {nsSecond} = 0 THEN '' ELSE '.' || {trimZeros d (pad 9 (part "nanosecond"))} END END END")
 
 /-- Cypher's text for a local datetime given its day count and nanosecond of the day. -/
 def formatStamp (d : Dialect) (days nanos : String) : String :=
@@ -366,7 +584,8 @@ def zoneId : Option String → Option Nat
   | none => some 0
   | some z => (zones.idxOf? z).map (· + 1)
 
-private def pad (d : Dialect) (n : Nat) (s : String) : String := s!"lpad({text d s}, {n}, '0')"
+private def pad (d : Dialect) (n : Nat) (s : String) : String :=
+  if d == .sqlite then s!"printf('%0{n}d', {s})" else s!"lpad({text d s}, {n}, '0')"
 
 /-- `Temporal.formatOffset` of BIGINT offset seconds. -/
 def formatOffset (d : Dialect) (off : String) : String :=
@@ -382,36 +601,45 @@ def zoneName (z : String) : String :=
 
 /-- `Temporal.formatTime` of a time array. -/
 def formatZonedTime (d : Dialect) (t : String) : String :=
-  bind d "_zt" t s!"CASE WHEN _zt IS NULL THEN NULL ELSE {formatTime d "(_zt)[1]"} || {formatOffset d "(_zt)[2]"} END"
+  if d == .sqlite then s!"cypher_format_zoned_time({t})" else
+  bind d "_zt" t s!"CASE WHEN _zt IS NULL THEN NULL ELSE {formatTime d (partAt d "_zt" 1)} || {formatOffset d (partAt d "_zt" 2)} END"
 
 /-- `Temporal.formatDateTime` of a datetime array. -/
 def formatDateTime (d : Dialect) (t : String) : String :=
-  bind d "_zd" t (s!"CASE WHEN _zd IS NULL THEN NULL ELSE {formatStamp d "(_zd)[1]" "(_zd)[2]"} || " ++
-    s!"{formatOffset d "(_zd)[3]"} || COALESCE('[' || {zoneName "(_zd)[4]"} || ']', '') END")
+  if d == .sqlite then s!"cypher_format_datetime({t})" else
+  bind d "_zd" t (s!"CASE WHEN _zd IS NULL THEN NULL ELSE {formatStamp d (partAt d "_zd" 1) (partAt d "_zd" 2)} || " ++
+    s!"{formatOffset d (partAt d "_zd" 3)} || COALESCE('[' || {zoneName (partAt d "_zd" 4)} || ']', '') END")
 
 /-- `Temporal.formatDuration` of a duration array. -/
 def formatDuration (d : Dialect) (v : String) : String :=
+  if d == .sqlite then s!"cypher_format_duration({v})" else
   let tmod := fun (a b : String) => s!"({a} % {b})"
   let unit := fun (n sfx : String) => s!"(CASE WHEN {n} = 0 THEN '' ELSE {text d n} || '{sfx}' END)"
   -- whole seconds and nanoseconds, both truncated toward zero
-  let body := bindAll d [("_ts", "CASE WHEN (_du)[3] < 0 AND (_du)[4] > 0 THEN (_du)[3] + 1 ELSE (_du)[3] END"),
-      ("_tn", s!"CASE WHEN (_du)[3] < 0 AND (_du)[4] > 0 THEN (_du)[4] - {nsSecond} ELSE (_du)[4] END")]
+  let p := partAt d "_du"
+  let body := bindAll d [("_ts", s!"CASE WHEN {p 3} < 0 AND {p 4} > 0 THEN {p 3} + 1 ELSE {p 3} END"),
+      ("_tn", s!"CASE WHEN {p 3} < 0 AND {p 4} > 0 THEN {p 4} - {nsSecond} ELSE {p 4} END")]
     (bindAll d [("_sh", tdiv d "_ts" "3600"), ("_sm", tdiv d (tmod "_ts" "3600") "60"), ("_ss", tmod "_ts" "60")]
-      (s!"{unit (tdiv d "(_du)[1]" "12") "Y"} || {unit (tmod "(_du)[1]" "12") "M"} || {unit "(_du)[2]" "D"} || " ++
+      (s!"{unit (tdiv d (p 1) "12") "Y"} || {unit (tmod (p 1) "12") "M"} || {unit (p 2) "D"} || " ++
        s!"(CASE WHEN _sh = 0 AND _sm = 0 AND _ss = 0 AND _tn = 0 THEN '' ELSE 'T' || {unit "_sh" "H"} || {unit "_sm" "M"} || " ++
        s!"(CASE WHEN _ss = 0 AND _tn = 0 THEN '' WHEN _tn = 0 THEN {text d "_ss"} || 'S' " ++
        s!"ELSE (CASE WHEN _ts < 0 OR _tn < 0 THEN '-' ELSE '' END) || {text d "abs(_ss)"} || '.' || " ++
-       s!"rtrim({pad d 9 "abs(_tn)"}, '0') || 'S' END) END)"))
+       s!"{trimZeros d (pad d 9 "abs(_tn)")} || 'S' END) END)"))
   bind d "_du" v s!"CASE WHEN _du IS NULL THEN NULL ELSE COALESCE('P' || NULLIF({body}, ''), 'PT0S') END"
 
 /-! ## Stored timestamps -/
 
 /-- The day count and nanosecond of the day of an engine `TIMESTAMP` column. -/
 def ofTimestamp (d : Dialect) (ts : String) : String × String :=
-  let day := cast ts "DATE"
+  let utc := if d == .clickhouse then s!"toTimeZone({ts}, 'UTC')" else ts
+  let day := if d == .sqlite then s!"substr({ts}, 1, 10)" else cast utc (if d == .clickhouse then "Date32" else "DATE")
   let nanos := match d with
+    | .mysql => s!"(TIME_TO_SEC(TIME({ts})) * 1000000000)"
+    | .sqlite => s!"cypher_timestamp_nanos({ts})"
     | .postgres =>
       s!"CAST(EXTRACT(EPOCH FROM ({ts} - CAST({day} AS TIMESTAMP))) * 1000000000 AS BIGINT)"
+    | .spark => s!"(timestampdiff(MICROSECOND, CAST({day} AS TIMESTAMP_NTZ), CAST({ts} AS TIMESTAMP_NTZ)) * 1000)"
+    | .clickhouse => s!"(toUnixTimestamp64Nano(toDateTime64({utc}, 9, 'UTC')) - toUnixTimestamp64Nano(toDateTime64({day}, 9, 'UTC')))"
     | .duckdb => s!"((epoch_us({ts}) - epoch_us(CAST({day} AS TIMESTAMP))) * 1000)"
     | .trino =>
       s!"((hour({ts}) * 3600 + minute({ts}) * 60 + second({ts})) * {nsSecond} + " ++
@@ -424,9 +652,12 @@ def ofTimestamp (d : Dialect) (ts : String) : String × String :=
 def wireJson (d : Dialect) (tag text : String) : String :=
   let s := s!"('\{\"{tag}\":\"' || {text} || '\"}')"
   match d with
+  | .mysql => s!"JSON_OBJECT({quote tag}, {text})"
   | .postgres => cast s "JSONB"
   | .duckdb => cast s "JSON"
   | .trino => s!"json_parse({s})"
+  | .spark | .clickhouse => s
+  | .sqlite => s!"json({s})"
 
 end NativeTemporal
 end CypherLean.Sql
