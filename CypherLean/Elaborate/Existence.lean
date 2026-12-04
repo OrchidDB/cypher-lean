@@ -72,6 +72,49 @@ theorem evalExists_anonymousNode (E : Env) (r : Cypher.Row) (labels : List Strin
   change Except.ok (!(List.filter (fun _ => true) (ns.map fun _ => (r, ([] : List Nat)))).isEmpty) =
     Except.ok (!ns.isEmpty)
   cases ns <;> rfl
+/-- Inside EXISTS, a single mandatory MATCH without a predicate has the
+same result as the pattern shorthand. -/
+theorem evalExists_match_query (E : Env) (r : Cypher.Row) (parts : List PatternPart) :
+    evalExists (m := Result) E r (.query (.mk [.match false parts none] [])) =
+      evalExists (m := Result) E r (.pattern parts none) := by
+  have hclause : evalClause (m := Result) E [r] (.match false parts none) =
+      (do let ms ← matchParts E r [] parts
+          let kept ← ms.filterM fun _ => Except.ok true
+          pure (kept.map Prod.fst)) := by
+    change (([r].mapM fun row => do
+      let ms ← matchParts E row [] parts
+      let kept ← ms.filterM fun _ => Except.ok true
+      if false && kept.isEmpty then
+        let fresh := (parts.flatMap PatternPart.vars).filter (!row.has ·)
+        pure [fresh.foldl (fun (rr : Cypher.Row) x => rr.bindV x .null) row]
+      else pure (kept.map Prod.fst)) >>= fun out => pure out.flatten) = _
+    simp only [Bool.false_and, Bool.false_eq_true, if_false, List.mapM_cons, List.mapM_nil]
+    cases hm : matchParts (m := Result) E r [] parts with
+    | error err => rfl
+    | ok ms =>
+      cases hf : ms.filterM (fun _ => (Except.ok true : Result Bool)) <;>
+        simp [hm, hf, bind, Except.bind, pure, Except.pure]
+  have hquery : evalQuery (m := Result) E [r] (.mk [.match false parts none] []) =
+      evalClause E [r] (.match false parts none) := by
+    change ((evalClause E [r] (.match false parts none) >>= fun rs => Except.ok rs) >>=
+      fun rs => Except.ok rs) = _
+    cases evalClause (m := Result) E [r] (.match false parts none) <;> rfl
+  change (do
+    let rs ← evalQuery (m := Result) E [r] (.mk [.match false parts none] [])
+    pure (!rs.isEmpty)) = (do
+    let ms ← matchParts E r [] parts
+    let kept ← ms.filterM fun _ => Except.ok true
+    pure (!kept.isEmpty))
+  rw [hquery, hclause]
+  cases hm : matchParts (m := Result) E r [] parts with
+  | error err => rfl
+  | ok ms =>
+    cases hf : ms.filterM (fun _ => (Except.ok true : Result Bool)) with
+    | error e => simp [hm, hf, bind, Except.bind, pure, Except.pure]
+    | ok kept =>
+      simp [hm, hf, bind, Except.bind, pure, Except.pure]
+      cases kept <;> rfl
+
 /-- A Graph IR scan with a fresh local binding preserves the existence test
 of an anonymous Cypher node pattern. -/
 theorem anonymousNodeScan_exists (G : PGraph CypherScalar) (params : List (String × Cypher.Value))
@@ -188,5 +231,21 @@ theorem anonymousExists_semi_correct
   · cases hasMatch
     · exact .nil
     · exact hrows
+
+/-- The same semi-join implements a query-bodied EXISTS containing one
+anonymous node MATCH. -/
+theorem anonymousMatchExists_semi_correct
+    (G : PGraph CypherScalar) (params : List (String × Cypher.Value)) (procs : Procs)
+    (labels : List String) (localName : String)
+    {left : Node} {seed : BRow CypherScalar} {rows : List Cypher.Row} {grows : List (BRow CypherScalar)}
+    (hleft : eval G left seed = some grows) (hrows : Forall2 (RowRel G) rows grows)
+    {kept : List Cypher.Row}
+    (hcypher : rows.filterM (fun r : Cypher.Row => evalExists (m := Result)
+      ⟨embedGraph G, params, procs⟩ r
+        (.query (.mk [.match false [.mk none (.mk (.mk none labels none) [])] none] []))) = .ok kept) :
+    ∃ gkept, eval G (.graphApply .semi [] [] .null left (anonymousNodeScan localName labels)) seed =
+      some gkept ∧ Forall2 (RowRel G) kept gkept := by
+  simp only [evalExists_match_query] at hcypher
+  exact anonymousExists_semi_correct G params procs labels localName hleft hrows hcypher
 
 end CypherLean.Elaborate

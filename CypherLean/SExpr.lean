@@ -19,18 +19,19 @@ private def hexChar (n : Nat) : Char := Char.ofNat ((if n < 10 then '0'.toNat el
 private def bareKey (s : String) : Bool :=
   !s.isEmpty && s.toList.all (fun c => c.isAlphanum || c == '_' || c == '-' || c == '$')
 
+private def escapeChar (c : Char) : List Char :=
+  match c with
+  | '"' => ['\\', '"']
+  | '\\' => ['\\', '\\']
+  | '\n' => ['\\', 'n']
+  | '\r' => ['\\', 'r']
+  | '\t' => ['\\', 't']
+  | _ =>
+    if c.toNat < 32 then ['\\', 'u', '0', '0', hexChar (c.toNat / 16), hexChar (c.toNat % 16)]
+    else [c]
+
 private def quote (s : String) : String :=
-  let escaped := s.toList.foldl (fun acc c =>
-    match c with
-    | '"' => acc ++ "\\\""
-    | '\\' => acc ++ "\\\\"
-    | '\n' => acc ++ "\\n"
-    | '\r' => acc ++ "\\r"
-    | '\t' => acc ++ "\\t"
-    | _ =>
-      if c.toNat < 32 then acc ++ "\\u00" |>.push (hexChar (c.toNat / 16)) |>.push (hexChar (c.toNat % 16))
-      else acc.push c) "\""
-  escaped.push '"'
+  String.mk ('"' :: s.toList.flatMap escapeChar ++ ['"'])
 
 private def key (s : String) : String := if bareKey s then s else quote s
 
@@ -87,14 +88,28 @@ private def whitespace : Nat → Parser Unit
         whitespace fuel
     | none => pure ()
 
-private def unicode : Parser Char := do
-  let mut n := 0
-  for _ in [:4] do
+private def hexValue : Nat → Nat → Parser Nat
+  | 0, n => pure n
+  | k + 1, n => do
     let some d := (← peek).bind hexDigit | fail "invalid Unicode escape"
     advance
-    n := n * 16 + d
+    hexValue k (n * 16 + d)
+
+private def unicode : Parser Char := do
+  let n ← hexValue 4 0
   if 0xd800 ≤ n && n ≤ 0xdfff then fail "Unicode surrogate must be written as a Unicode scalar"
   pure (Char.ofNat n)
+
+private def escapedChar (c : Char) : Parser Char :=
+  match c with
+  | '"' | '\\' => pure c
+  | 'n' => pure '\n'
+  | 'r' => pure '\r'
+  | 't' => pure '\t'
+  | 'b' => pure (Char.ofNat 8)
+  | 'f' => pure (Char.ofNat 12)
+  | 'u' => unicode
+  | _ => fail "unknown string escape"
 
 private def stringBody : Nat → String → Parser String
   | 0, _ => fail "unterminated string"
@@ -106,15 +121,7 @@ private def stringBody : Nat → String → Parser String
     | '\\' =>
       let some escaped ← peek | fail "unterminated escape"
       advance
-      let decoded ← match escaped with
-        | '"' | '\\' => pure escaped
-        | 'n' => pure '\n'
-        | 'r' => pure '\r'
-        | 't' => pure '\t'
-        | 'b' => pure (Char.ofNat 8)
-        | 'f' => pure (Char.ofNat 12)
-        | 'u' => unicode
-        | _ => fail "unknown string escape"
+      let decoded ← escapedChar escaped
       stringBody fuel (acc.push decoded)
     | _ =>
       if c.toNat < 32 then fail "unescaped control character in string"
@@ -230,91 +237,155 @@ private theorem parser_peek_run (s : Array Char) (i : Nat) :
 private theorem parser_advance_run (s : Array Char) (i : Nat) :
     advance s i = .ok ((), i + 1) := rfl
 
-/-- Characters emitted verbatim inside a quoted wire string. -/
-def UnescapedChar (c : Char) : Prop :=
-  c ≠ '"' ∧ c ≠ '\\' ∧ c ≠ '\n' ∧ c ≠ '\r' ∧ c ≠ '\t' ∧ ¬ c.toNat < 32
+private theorem peek_of_drop {input : Array Char} {i : Nat} {c : Char} {cs : List Char}
+    (h : input.toList.drop i = c :: cs) : input[i]? = some c := by
+  have hh := congrArg (fun l : List Char => l[0]?) h
+  change (input.toList.drop i)[0]? = _ at hh
+  rwa [List.getElem?_drop, Nat.add_zero, Array.getElem?_toList] at hh
 
-private theorem stringBody_plain {input : Array Char} :
-    ∀ (xs : List Char) (i : Nat) (acc : String),
-      (∀ c ∈ xs, UnescapedChar c) →
-      input.toList.drop i = xs ++ ['"'] →
-      stringBody (xs.length + 1) acc input i =
-        .ok (acc ++ String.mk xs, i + xs.length + 1) := by
+private theorem drop_next {xs : List Char} {i : Nat} {c : Char} {cs : List Char}
+    (h : xs.drop i = c :: cs) : xs.drop (i + 1) = cs := by
+  simp only [← List.drop_drop, h, List.drop_succ_cons, List.drop_zero]
+
+private theorem hexValue_drop {input : Array Char} :
+    ∀ (ds : List (Char × Nat)) (i n : Nat) (tail : List Char),
+      (∀ x ∈ ds, hexDigit x.1 = some x.2) →
+      input.toList.drop i = ds.map Prod.fst ++ tail →
+      hexValue ds.length n input i =
+        .ok (ds.foldl (fun a x => a * 16 + x.2) n, i + ds.length) := by
+  intro ds
+  induction ds with
+  | nil => intros; simp [hexValue, parser_pure_run]
+  | cons d ds ih =>
+    intro i n tail hd h
+    have hi : input[i]? = some d.1 := peek_of_drop h
+    have hnext : input.toList.drop (i + 1) = ds.map Prod.fst ++ tail := drop_next h
+    have hrest := ih (i + 1) (n * 16 + d.2) tail
+      (fun x hx => hd x (List.mem_cons_of_mem _ hx)) hnext
+    simp only [List.length_cons, hexValue, parser_bind_run, parser_peek_run, hi,
+      except_ok_bind_run, Option.some_bind, hd d (List.mem_cons_self ..),
+      parser_advance_run, hrest, List.foldl_cons]
+    congr 2
+    omega
+
+private theorem hexDigit_hexChar (n : Nat) (h : n < 16) :
+    hexDigit (hexChar n) = some n := by
+  exact (show ∀ x : Fin 16, hexDigit (hexChar x.val) = some x.val from by decide) ⟨n, h⟩
+
+private theorem unicode_control {input : Array Char} {i : Nat} (c : Char) (hc : c.toNat < 32)
+    {tail : List Char}
+    (h : input.toList.drop i = ['0', '0', hexChar (c.toNat / 16), hexChar (c.toNat % 16)] ++ tail) :
+    unicode input i = .ok (c, i + 4) := by
+  let ds := [('0', 0), ('0', 0), (hexChar (c.toNat / 16), c.toNat / 16),
+    (hexChar (c.toNat % 16), c.toNat % 16)]
+  have hd : ∀ x ∈ ds, hexDigit x.1 = some x.2 := by
+    intro x hx
+    simp only [ds, List.mem_cons, List.not_mem_nil, or_false] at hx
+    rcases hx with rfl | rfl | rfl | rfl
+    · rfl
+    · rfl
+    · apply hexDigit_hexChar; omega
+    · apply hexDigit_hexChar; omega
+  have hr := hexValue_drop ds i 0 tail hd h
+  change hexValue 4 0 input i = .ok
+    (ds.foldl (fun a x => a * 16 + x.2) 0, i + 4) at hr
+  have hn : ds.foldl (fun a x => a * 16 + x.2) 0 = c.toNat := by
+    simp only [ds, List.foldl_cons, List.foldl_nil, Nat.zero_mul, Nat.zero_add]
+    omega
+  have hs : ¬ 0xd800 ≤ c.toNat := by omega
+  simp [unicode, parser_bind_run, hr, hn, except_ok_bind_run, hs, parser_pure_run]
+
+private theorem stringBody_escaped {input : Array Char} :
+    ∀ (xs : List Char) (i extra : Nat) (acc : String),
+      input.toList.drop i = xs.flatMap escapeChar ++ ['"'] →
+      stringBody ((xs.flatMap escapeChar).length + 1 + extra) acc input i =
+        .ok (acc ++ String.mk xs, i + (xs.flatMap escapeChar).length + 1) := by
   intro xs
   induction xs with
   | nil =>
-    intro i acc _ h
-    have hi : input[i]? = some '"' := by
-      have hh := congrArg (fun l : List Char => l[0]?) h
-      change (input.toList.drop i)[0]? = _ at hh
-      rw [List.getElem?_drop, Nat.add_zero, Array.getElem?_toList] at hh
-      exact hh
-    simp only [stringBody, List.length_nil, parser_bind_run, parser_peek_run, hi, except_ok_bind_run,
-      parser_advance_run, parser_pure_run, Nat.add_zero]
-    simp
+    intro i extra acc h
+    have hi := peek_of_drop h
+    rw [show (([] : List Char).flatMap escapeChar).length + 1 + extra = extra + 1 by simp; omega]
+    simp [stringBody, parser_bind_run, parser_peek_run, hi, except_ok_bind_run,
+      parser_advance_run, parser_pure_run]
   | cons c xs ih =>
-    intro i acc hplain h
-    have hi : input[i]? = some c := by
-      have hh := congrArg (fun l : List Char => l[0]?) h
-      change (input.toList.drop i)[0]? = _ at hh
-      rw [List.getElem?_drop, Nat.add_zero, Array.getElem?_toList] at hh
-      exact hh
-    have hnext : input.toList.drop (i + 1) = xs ++ ['"'] := by
-      simp only [← List.drop_drop, h, List.cons_append, List.drop_succ_cons, List.drop_zero]
-    obtain ⟨hq, hb, hn, hr, ht, hc⟩ := hplain c (List.mem_cons_self ..)
-    have hrest := ih (i + 1) (acc.push c) (fun a ha => hplain a (List.mem_cons_of_mem _ ha)) hnext
-    rw [List.length_cons, stringBody]
-    simp only [parser_bind_run, parser_peek_run, hi, except_ok_bind_run,
-      parser_advance_run, parser_pure_run, if_neg hc, hrest]
-    congr 2
-    · apply String.ext
+    intro i extra acc h
+    let tail := xs.flatMap escapeChar ++ ['"']
+    let n := (xs.flatMap escapeChar).length
+    have hrem : input.toList.drop i = escapeChar c ++ tail := by
+      simpa [tail, List.append_assoc] using h
+    have hend : acc.push c ++ String.mk xs = acc ++ String.mk (c :: xs) := by
+      apply String.ext
       simp [String.push, String.append, List.append_assoc]
-    · omega
+    let fuel := (escapeChar c).length + n + extra
+    have hf : (List.flatMap escapeChar (c :: xs)).length + 1 + extra = fuel + 1 := by
+      simp only [List.flatMap_cons, List.length_append, fuel, n]
+      omega
+    rw [hf, stringBody]
+    have hrest (len : Nat) (hlen : (escapeChar c).length = len) (hpos : 1 ≤ len)
+        (hs : input.toList.drop (i + len) = tail) :
+        stringBody fuel (acc.push c) input (i + len) =
+          .ok (acc ++ String.mk (c :: xs), i + (List.flatMap escapeChar (c :: xs)).length + 1) := by
+      have hfu : fuel = n + 1 + (len - 1 + extra) := by
+        dsimp [fuel]
+        omega
+      rw [hfu, ih (i + len) (len - 1 + extra) _ hs, hend]
+      simp only [List.flatMap_cons, List.length_append, hlen, n]
+      congr 2
+      omega
+    have simple (escape : Char) (hc : escapeChar c = ['\\', escape])
+        (hd : escapedChar escape = pure c) :
+        ((do
+          let some escaped ← peek | fail "unterminated escape"
+          advance
+          let decoded ← escapedChar escaped
+          stringBody fuel (acc.push decoded) : Parser String) input (i + 1)) =
+          .ok (acc ++ String.mk (c :: xs), i + (List.flatMap escapeChar (c :: xs)).length + 1) := by
+      rw [hc] at hrem
+      have h1 := drop_next hrem
+      have h2 : input.toList.drop (i + 2) = tail := drop_next h1
+      simp only [parser_bind_run, parser_peek_run, except_ok_bind_run, parser_advance_run,
+        peek_of_drop h1, hd, parser_pure_run]
+      exact hrest 2 (by rw [hc]; rfl) (by decide) h2
+    unfold escapeChar at hrem
+    split at hrem
+    · simp only [parser_bind_run, parser_peek_run, peek_of_drop hrem, except_ok_bind_run, parser_advance_run]
+      exact simple '"' rfl rfl
+    · simp only [parser_bind_run, parser_peek_run, peek_of_drop hrem, except_ok_bind_run, parser_advance_run]
+      exact simple '\\' rfl rfl
+    · simp only [parser_bind_run, parser_peek_run, peek_of_drop hrem, except_ok_bind_run, parser_advance_run]
+      exact simple 'n' rfl rfl
+    · simp only [parser_bind_run, parser_peek_run, peek_of_drop hrem, except_ok_bind_run, parser_advance_run]
+      exact simple 'r' rfl rfl
+    · simp only [parser_bind_run, parser_peek_run, peek_of_drop hrem, except_ok_bind_run, parser_advance_run]
+      exact simple 't' rfl rfl
+    next hq hb hn hr ht =>
+      split at hrem
+      next hc =>
+        have h0 := peek_of_drop hrem
+        have h1 := drop_next hrem
+        have h2 := drop_next h1
+        have h6 : input.toList.drop (i + 6) = tail := drop_next (drop_next (drop_next (drop_next h2)))
+        simp only [parser_bind_run, parser_peek_run, h0, except_ok_bind_run, parser_advance_run,
+          peek_of_drop h1, show escapedChar 'u' = unicode from rfl, unicode_control c hc h2]
+        exact hrest 6 (by simp [escapeChar, hq, hb, hn, hr, ht, hc]) (by decide) h6
+      next hc =>
+        have h0 := peek_of_drop hrem
+        have h1 := drop_next hrem
+        simp only [parser_bind_run, parser_peek_run, h0, except_ok_bind_run, parser_advance_run,
+          if_neg hc]
+        exact hrest 1 (by simp [escapeChar, hq, hb, hn, hr, ht, hc]) (by decide) h1
 
-
-private theorem quote_plain {s : String} (h : ∀ c ∈ s.toList, UnescapedChar c) :
-    quote s = String.mk ('"' :: s.toList ++ ['"']) := by
-  have fold : ∀ (xs : List Char) (acc : String), (∀ c ∈ xs, UnescapedChar c) →
-      xs.foldl (fun acc c =>
-        match c with
-        | '"' => acc ++ "\\\""
-        | '\\' => acc ++ "\\\\"
-        | '\n' => acc ++ "\\n"
-        | '\r' => acc ++ "\\r"
-        | '\t' => acc ++ "\\t"
-        | _ =>
-          if c.toNat < 32 then acc ++ "\\u00" |>.push (hexChar (c.toNat / 16)) |>.push (hexChar (c.toNat % 16))
-          else acc.push c) acc = acc ++ String.mk xs := by
-    intro xs
-    induction xs with
-    | nil => intro acc _; simp
-    | cons c xs ih =>
-      intro acc h
-      obtain ⟨hq, hb, hn, hr, ht, hc⟩ := h c (List.mem_cons_self ..)
-      rw [List.foldl_cons]
-      split
-      · contradiction
-      · contradiction
-      · contradiction
-      · contradiction
-      · contradiction
-      · rw [if_neg hc, ih _ (fun x hx => h x (List.mem_cons_of_mem _ hx))]
-        apply String.ext
-        simp [String.push, String.append, List.append_assoc]
-  unfold quote
-  rw [fold _ _ h]
-  rfl
-
-/-- Plain strings of arbitrary length round-trip through the text codec. -/
-theorem decode_encode_plain_string (s : String) (h : ∀ c ∈ s.toList, UnescapedChar c) :
+/-- Every Unicode string round-trips through the wire text codec. -/
+@[simp] theorem decode_encode_string (s : String) :
     decode (encode (.str s)) = .ok (.str s) := by
-  rw [show encode (.str s) = String.mk ('"' :: s.toList ++ ['"']) by
-    simp [encode, encodeInto, quote_plain h]]
-  let input := ('"' :: s.toList ++ ['"']).toArray
+  let xs := s.toList.flatMap escapeChar
+  rw [show encode (.str s) = String.mk ('"' :: xs ++ ['"']) by simp [encode, encodeInto, quote, xs]]
+  let input := ('"' :: xs ++ ['"']).toArray
   have hi : input[0]? = some '"' := by simp [input]
-  have hn : input.size = s.length + 2 := by simp [input, String.length] <;> omega
-  have hs : input.toList.drop 1 = s.toList ++ ['"'] := rfl
-  have hbody := stringBody_plain s.toList 1 "" h hs
+  have hn : input.size = xs.length + 2 := by simp [input] <;> omega
+  have hs : input.toList.drop 1 = xs ++ ['"'] := rfl
+  have hbody := stringBody_escaped s.toList 1 0 "" hs
   have hm (i : Nat) : remaining input i = .ok (input.size - i, i) := rfl
   have hw (n : Nat) : whitespace n input 0 = .ok ((), 0) := by
     cases n with
@@ -325,12 +396,15 @@ theorem decode_encode_plain_string (s : String) (h : ∀ c ∈ s.toList, Unescap
   have he : eat '"' input 0 = .ok (true, 1) := by
     simp only [eat, parser_bind_run, parser_peek_run, hi, except_ok_bind_run, beq_self_eq_true,
       if_true, parser_advance_run, parser_pure_run]
-  have hn' : input.size - 1 = s.toList.length + 1 := by rw [hn]; simp [String.length]
+  have hn' : input.size - 1 = xs.length + 1 := by omega
   have hv : value (input.size + 1) input 0 = .ok (.str s, input.size) := by
     rw [value]
     simp only [parser_bind_run, parser_pure_run, except_ok_bind_run, hm, Nat.sub_zero, hw, he,
       if_true, hn', hbody]
-    simp [input, String.length] <;> omega
+    simp only [xs, Nat.add_zero] at hbody ⊢
+    rw [hbody]
+    simp only [except_ok_bind_run, parser_pure_run, String.empty_append, Except.ok.injEq, Prod.mk.injEq]
+    exact ⟨by cases s; rfl, by change 1 + xs.length + 1 = input.size; omega⟩
   have hp : peek input input.size = .ok (none, input.size) := by
     simp [parser_peek_run, Array.getElem?_eq_none_iff]
   have hmEnd : remaining input input.size = .ok (0, input.size) := by rw [hm, Nat.sub_self]
@@ -341,6 +415,12 @@ theorem decode_encode_plain_string (s : String) (h : ∀ c ∈ s.toList, Unescap
     pure j : Parser WireValue) input 0).map Prod.fst = _
   simp only [parser_bind_run, parser_pure_run, except_ok_bind_run, hv, hmEnd, whitespace, hp,
     Option.isNone_none, if_true, Except.map]
+
+def UnescapedChar (c : Char) : Prop :=
+  c ≠ '"' ∧ c ≠ '\\' ∧ c ≠ '\n' ∧ c ≠ '\r' ∧ c ≠ '\t' ∧ ¬ c.toNat < 32
+
+theorem decode_encode_plain_string (s : String) (_ : ∀ c ∈ s.toList, UnescapedChar c) :
+    decode (encode (.str s)) = .ok (.str s) := decode_encode_string s
 
 @[simp] theorem decode_encode_null : decode (encode .null) = .ok .null := rfl
 

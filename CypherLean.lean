@@ -70,6 +70,7 @@ import CypherLean.Optimize.Pipeline
 import CypherLean.Proof.EndToEnd
 import CypherLean.Proof.Completeness
 import CypherLean.Elaborate.MoreClauses
+import CypherLean.Elaborate.Order
 import CypherLean.Proof.CompletenessWide
 import CypherLean.Proof.SchemaConstraints
 import CypherLean.Proof.TemporalLaws

@@ -551,6 +551,10 @@ private partial def existsPlan (scope : List String) (j : WireValue) :
     return (plan, captures)
   let body ← liftM (Wire.field j "body")
   if let some query := Wire.opt body "query" then
+    if captures.isEmpty then
+      if let .ok (.mk [.match false [.mk none (.mk (.mk none labels none) [])] none] []) :=
+          Wire.query query then
+        return (anonymousNodeScan (← fresh) labels, [])
     let prepared ← prepare query
     let .mk clauses [] ← liftM (Wire.query prepared)
       | throw "UNION in an EXISTS predicate is unsupported"

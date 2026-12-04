@@ -526,34 +526,6 @@ private theorem Forall2.uniqueBy_eq {R : β → γ → Prop} {f₁ : β → κ} 
     · exact Forall2.uniqueBy_eq hf htail
     · exact .cons hxy (Forall2.uniqueBy_eq hf htail)
 
-private theorem Forall2.insertBy_eq {R : β → γ → Prop} {lt₁ : β → β → Bool} {lt₂ : γ → γ → Bool}
-    (hlt : ∀ a₁ a₂ b₁ b₂, R a₁ a₂ → R b₁ b₂ → lt₁ a₁ b₁ = lt₂ a₂ b₂)
-    {x₁ : β} {x₂ : γ} (hx : R x₁ x₂) :
-    ∀ {xs : List β} {ys : List γ}, Forall2 R xs ys →
-      Forall2 R (insertBy lt₁ x₁ xs) (insertBy lt₂ x₂ ys)
-  | _, _, .nil => .cons hx .nil
-  | _, _, .cons hxy htail => by
-    simp only [insertBy, hlt _ _ _ _ hx hxy]
-    split
-    · exact .cons hx (.cons hxy htail)
-    · exact .cons hxy (Forall2.insertBy_eq hlt hx htail)
-
-private theorem Forall2.sortBy_eq {R : β → γ → Prop} {lt₁ : β → β → Bool} {lt₂ : γ → γ → Bool}
-    (hlt : ∀ a₁ a₂ b₁ b₂, R a₁ a₂ → R b₁ b₂ → lt₁ a₁ b₁ = lt₂ a₂ b₂)
-    {xs : List β} {ys : List γ} (h : Forall2 R xs ys) :
-    Forall2 R (sortBy lt₁ xs) (sortBy lt₂ ys) := by
-  have aux : ∀ {xs : List β} {ys : List γ} {acc₁ : List β} {acc₂ : List γ},
-      Forall2 R xs ys → Forall2 R acc₁ acc₂ →
-      Forall2 R (xs.foldl (fun a x => insertBy lt₁ x a) acc₁)
-        (ys.foldl (fun a x => insertBy lt₂ x a) acc₂) := by
-    intro xs ys acc₁ acc₂ hxy hacc
-    induction hxy generalizing acc₁ acc₂ with
-    | nil => exact hacc
-    | cons h1 _ ih =>
-      simp only [List.foldl_cons]
-      exact ih (Forall2.insertBy_eq hlt h1 hacc)
-  exact aux h .nil
-
 private theorem Forall2.drop_eq {R : β → γ → Prop} :
     ∀ (n : Nat) {xs : List β} {ys : List γ}, Forall2 R xs ys → Forall2 R (xs.drop n) (ys.drop n)
   | 0, _, _, h => h
