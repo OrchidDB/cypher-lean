@@ -182,40 +182,32 @@ Statistics choose only among plans that have already been proved to return the s
 
 **Magic seeding.** `magicSets` takes a `MagicChooser` and `magicSets_sound` holds for every one. Seeding pays for the `FROM` prefix twice and runs the recursion once per distinct source key. Per-row recursion runs it once per prefix row, but stops early under a `LIMIT` without `DISTINCT`, `GROUP BY` or `ORDER BY`. The estimate multiplies table rows by the selectivity of each prefix conjunct: `frequent` and `distinct` for equality with a literal, `histogram` for ranges, the larger `distinct` for column equality, and `nulls` for `IS NOT NULL`. Seed counts are the distinct source keys among the prefix rows.
 
-**Join order.** `JoinOrder.lean` reorders the base tables of an ungrouped `SELECT` by adjacent swaps, rewriting every column reference, including those in nested subqueries, to the table's new position. `preRows_swapsSelect` proves the rows before `ORDER BY`, `OFFSET` and `LIMIT` are a permutation of the original rows, with the same duplicate counts. Inside `EXISTS`, only whether a row exists matters, so `joinOrderExists_sound` preserves `evalQuery` exactly and the reorder runs inside `optimizeWith`. The outermost `SELECT` is reordered by `compileChosen`. `compileChosen_verified` states that the result is what the `compileOptimized` query returns from some permutation of its rows before sorting. That is the openCypher contract: without `ORDER BY` row order is unspecified, and with it ties may come in any order. `Statistics.joinChoice` orders tables greedily. It starts with the table that keeps the fewest rows after its own predicates, then adds the table with the smallest estimated join, so cross products come last. PostgreSQL reorders up to `join_collapse_limit` (8) relations itself, so the written order matters for longer patterns. Aggregates wrap their joins in a grouped subquery, which is not reordered yet.
+**Join elimination and join order.** Under `ValidDb` and `RefIntegrity`, `JoinElim.lean` removes any endpoint node table whose non-key columns are never read and rewrites key references onto the relationship table's foreign key columns, dropping the eliminated non-NULL PK–FK equality conjuncts. For self-looping relationships (such as `Person -[:KNOWS]-> Person`), `findFkEdges` considers both source and target key pairings so every intermediate vertex in a multi-hop chain is eliminated. `OuterToInner.lean` descends bottom-up into subqueries and flattens promoted `ON` conjunctions so filtered `OPTIONAL MATCH` joins expose their PK–FK equalities to `JoinElim` as well.
 
-**Why the written order matters on PostgreSQL.** PostgreSQL searches for the best join order only among the first `join_collapse_limit` relations of an explicit join list. The default limit is 8. Beyond it, PostgreSQL keeps the joins in the order they are written. Each node and relationship in a Cypher pattern becomes one relation, so a four-hop pattern already has nine:
+`JoinOrder.lean` reorders base tables by adjacent swaps, rewriting every column reference, including those in nested subqueries, to the table's new position. `preRows_swapsSelect` proves the rows before `ORDER BY`, `OFFSET` and `LIMIT` are a permutation of the original rows, with the same duplicate counts — covering ungrouped `SELECT`s as well as `GROUP BY` queries whose projections depend only on grouping keys and `COUNT` (`COUNT(*)`, `COUNT(e)`, `COUNT(DISTINCT e)`). Under global `COUNT` aggregates (`GROUP BY ()`), `joinOrderCount_sound` and `joinElimCount_sound` preserve `evalQuery` identically and run inside `optimizeWith`, alongside `joinOrderExists_sound`. At the top of a query (including directly inside a derived-table projection wrapper such as `MappedResults.publicRows` or lowered `graphAggregate`), `chooseTopPlan` (`joinElimTop` followed by `joinOrderTop`) first eliminates any leading unused vertex (`j < i`) and then orders the remaining base tables using `Statistics.joinChoice`. `compileChosen_verified` and `compileChosen_observable` prove this preserves the openCypher contract: without `ORDER BY` row order is unspecified, and with it ties may come in any order. `compileMappedResults` runs the same certified optimizer against `OutputContext.forPostgres` (`optimizeWithContext`) plus `chooseTopPlan`, so whole-node returns (`RETURN a`) receive the same vertex elimination and backward join ordering as scalar projections.
+
+**Why join elimination and written order matter on PostgreSQL.** PostgreSQL searches for the best join order only among the first `join_collapse_limit` relations of an explicit join list (default 8); beyond that, PostgreSQL keeps joins in the written order. Naively, each node and relationship in a four-hop Cypher pattern becomes one relation (9 relations):
 
 ```cypher
-MATCH (a:Person)-[:FOLLOWS]->(b:Person)-[:FOLLOWS]->(c:Person)
-      -[:FOLLOWS]->(d:Person)-[:WORKS_AT]->(e:Company)
-WHERE e.name = 'C7'
-RETURN a.id AS a, d.id AS d
+MATCH (a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person)
+      -[:KNOWS]->(d:Person)-[:WORKS_AT]->(e:Company)
+WHERE e.id = 42
+RETURN a.id AS id, a.name AS name
 ```
 
-Without statistics the SQL joins in pattern order, starting from every person, and the selective company filter applies only at the ninth relation:
+With PK–FK join elimination (`JoinElim.lean`), `b`, `c`, `d`, and `e` are all eliminated — leaving 5 relations (already below `join_collapse_limit = 8`) — and with `--statistics`, `joinChoice` starts at `works_at` (`dst = 42`) and walks backward while preserving all three Cypher relationship-uniqueness constraints in `INNER JOIN ... ON` (`InnerJoin.lean`, shared by both `Render.lean` and `Portable.lean`):
 
 ```sql
-FROM people AS t0_0
-  CROSS JOIN follows AS t0_1 CROSS JOIN people AS t0_2
-  CROSS JOIN follows AS t0_3 CROSS JOIN people AS t0_4
-  CROSS JOIN follows AS t0_5 CROSS JOIN people AS t0_6
-  CROSS JOIN jobs AS t0_7 CROSS JOIN companies AS t0_8
-WHERE ... AND t0_8.name = 'C7'
+FROM
+  "works_at" AS "t0_0"
+  INNER JOIN "knows" AS "t0_1" ON ("t0_1"."dst" = "t0_0"."src")
+  INNER JOIN "knows" AS "t0_2" ON ("t0_2"."dst" = "t0_1"."src") AND (NOT ("t0_1"."id" = "t0_2"."id"))
+  INNER JOIN "knows" AS "t0_3" ON ("t0_3"."dst" = "t0_2"."src") AND (NOT ("t0_2"."id" = "t0_3"."id")) AND (NOT ("t0_1"."id" = "t0_3"."id"))
+  INNER JOIN "person" AS "t0_4" ON ("t0_4"."id" = "t0_3"."src")
+WHERE ("t0_0"."dst" = CAST(42 AS BIGINT))
 ```
 
-With `--statistics`, `joinChoice` starts from the one matching company and walks back along the pattern:
-
-```sql
-FROM companies AS t0_0
-  CROSS JOIN jobs AS t0_1 CROSS JOIN people AS t0_2
-  CROSS JOIN follows AS t0_3 CROSS JOIN people AS t0_4
-  CROSS JOIN follows AS t0_5 CROSS JOIN people AS t0_6
-  CROSS JOIN follows AS t0_7 CROSS JOIN people AS t0_8
-WHERE ... AND t0_0.name = 'C7'
-```
-
-The SQL above is abbreviated: the join conditions in `WHERE` and the column list of each table are left out. On 100,000 people and a million `FOLLOWS` edges, the first plan took 4.4 s and the second 0.14 s, with the same 102,075 rows. Raising `join_collapse_limit` lets PostgreSQL search further itself, but planning time grows exponentially with the number of relations. For patterns of up to three hops (seven relations), PostgreSQL reorders the joins itself, and the written order changes nothing.
+When only key columns or `count(*)` are returned (e.g., `RETURN a.id AS a, count(*) AS n` or `RETURN count(*) AS n`), `joinElimTop` / `joinElimCount` eliminates the leading `person` table as well, reducing the 9-way pattern to 4 edge tables (`works_at` + 3 × `knows`) ordered backward from `works_at`. When a non-key column of `e` is filtered (`WHERE e.name = 'C7'`), `companies` stays as a 6th (or 5th, when `a` reads only `a.id`) relation and `joinChoice` starts from `companies`: on 100,000 people and a million `FOLLOWS` edges, walking backward from the selective company ran in 0.14 s vs 4.4 s in forward pattern order (102,075 identical rows).
 
 **Which result orders a client can observe.** `OrderContract.lean` proves what a client can rely on when two plans differ only in row order before sorting. Assume `Scalar.order` is a total preorder (`Scalar.OrderLaws`). Then sorting two permutations of the same rows gives rows with equal sort keys at every position (`orderRows_perm_ties`), and `OFFSET`/`LIMIT` keep that (`window_ties`). Without `LIMIT` and `OFFSET`, both sides return the same rows with the same duplicate counts. When equal sort keys force equal rows, for example because the keys include a unique column, both sides return the same list (`orderRows_perm_eq`). `compileChosen_observable` applies this to the compiled query. `Scalar.OrderLaws` is a hypothesis rather than a theorem for the production scalar type, because ordering mixes integers and IEEE floats, whose operations Lean treats as opaque.
 

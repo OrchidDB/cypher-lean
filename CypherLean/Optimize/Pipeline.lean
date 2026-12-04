@@ -116,7 +116,491 @@ theorem ResultContract_joinElimChecked {m : Mapping} {q : Query} (h : ResultCont
     ResultContract m (joinElimChecked m q) :=
   ResultContract_checkedQuery h
 
+def checkedQueryCtx (ctx : OutputContext) (original candidate : Query) : Query :=
+  match checkOutput ctx candidate with
+  | .ok () => candidate
+  | .error _ => original
+
+theorem checkedQueryCtx_preserves {ctx : OutputContext} {q candidate : Query} (f : Query → β)
+    (h : f candidate = f q) : f (checkedQueryCtx ctx q candidate) = f q := by
+  unfold checkedQueryCtx
+  split
+  · exact h
+  · rfl
+
+theorem checkOutput_checkedQueryCtx {ctx : OutputContext} {q candidate : Query}
+    (h : checkOutput ctx q = .ok ()) : checkOutput ctx (checkedQueryCtx ctx q candidate) = .ok () := by
+  unfold checkedQueryCtx
+  split
+  · assumption
+  · exact h
+
+/-! ## Leading-node PK-FK join elimination (`j < i`) under permutation semantics -/
+
+/-- Find a base-table node at position `j` that can be eliminated using a later
+FK edge table at position `i > j`. -/
+def findLeadingElim (m : Mapping) (lvl : Nat) (items : List (Expr × String))
+    (ts : List String) (filter : List Expr) (gb : Option (List Expr)) : Option (Nat × Nat) :=
+  (ts.zipIdx).findSome? fun (nodeTbl, j) =>
+    (ts.zipIdx).findSome? fun (edgeTbl, i) =>
+      if j < i &&
+         (findFkEdges m edgeTbl nodeTbl).any fun pairs =>
+           let pks := pairs.map Prod.fst
+           hasAllKeyEqs lvl i j filter pairs &&
+           onlyKeyOutItems lvl j (lvl + 1) pks items &&
+           onlyKeyExprs lvl j (lvl + 1) pks filter &&
+           onlyKeyOptExprs lvl j (lvl + 1) pks gb then
+        some (j, i)
+      else none
+
+/-- Adjacent swaps that move position `j` immediately past position `i` (`j < i`). -/
+def moveAfterSwaps (j i : Nat) : List Nat :=
+  (List.range (i - j)).map (j + ·)
+
+/-- Eliminate one leading unused node table in a global `COUNT` `SELECT` by moving
+it after its FK edge and running `elimSelectLoop`. -/
+def joinElimCountStep (m : Mapping) (lvl : Nat) : Select → Option Select
+  | q@(.mk _ items froms filter (some []) _ _ _) =>
+    if itemsPermSafeAgg items then
+      match baseTables froms with
+      | some ts =>
+        match findLeadingElim m lvl items ts filter (some []) with
+        | some (j, i) =>
+          let moved := swapsCountSelect lvl (moveAfterSwaps j i) q
+          some (elimSelectLoop m lvl ts.length moved)
+        | none => none
+      | none => none
+    else none
+  | _ => none
+
+def joinElimCountLoop (m : Mapping) (lvl : Nat) : Nat → Select → Select
+  | 0, q => q
+  | n + 1, q =>
+    match joinElimCountStep m lvl q with
+    | some q' => joinElimCountLoop m lvl n q'
+    | none => q
+
+def joinElimCountOnSelect (m : Mapping) (lvl : Nat) : Select → Select
+  | q@(.mk _ _ froms _ _ _ _ _) => joinElimCountLoop m lvl froms.length q
+  | q => q
+
+/-- Bottom-up leading-node PK-FK join elimination under global `COUNT` aggregates. -/
+def joinElimCount (m : Mapping) (q : Query) : Query :=
+  q.transformBottomUp (fun _ it => it) (joinElimCountOnSelect m) 0
+
+private theorem joinElimCountStep_outputNames (m : Mapping) (lvl : Nat) {q q' : Select}
+    (h : joinElimCountStep m lvl q = some q') : q'.outputNames = q.outputNames := by
+  unfold joinElimCountStep at h
+  split at h
+  · split at h
+    · split at h
+      · split at h
+        · cases h
+          rw [elimSelectLoop_outputNames, swapsCountSelect_outputNames]
+        · cases h
+      · cases h
+    · cases h
+  · cases h
+
+private theorem joinElimCountLoop_outputNames (m : Mapping) (lvl : Nat) :
+    ∀ (n : Nat) (q : Select), (joinElimCountLoop m lvl n q).outputNames = q.outputNames
+  | 0, _ => rfl
+  | n + 1, q => by
+    unfold joinElimCountLoop
+    cases h : joinElimCountStep m lvl q with
+    | none => rfl
+    | some q' => rw [joinElimCountLoop_outputNames m lvl n q', joinElimCountStep_outputNames m lvl h]
+
+theorem joinElimCount_outputNames (m : Mapping) (q : Query) :
+    (joinElimCount m q).outputNames = q.outputNames :=
+  Select.transformBottomUp_outputNames _ _ (fun lvl q => by
+    cases q with
+    | mk _ _ froms _ _ _ _ _ => exact joinElimCountLoop_outputNames m lvl froms.length _
+    | unionAll _ _ _ => rfl) 0 q
+
+private theorem joinElimCountStep_sound {α : Type} [Scalar α] [DecidableEq α]
+    {m : Mapping} {db : Tables α} (hv : ValidDb m db) (href : RefIntegrity m db)
+    {S : Stack α} {q q' : Select} (h : joinElimCountStep m S.length q = some q') :
+    evalSelect db S q' = evalSelect db S q := by
+  unfold joinElimCountStep at h
+  split at h
+  · split at h
+    · split at h
+      · split at h
+        · cases h
+          rw [elimSelectLoop_sound hv href, evalSelect_swapsCountSelect]
+        · cases h
+      · cases h
+    · cases h
+  · cases h
+
+private theorem joinElimCountLoop_sound {α : Type} [Scalar α] [DecidableEq α]
+    {m : Mapping} {db : Tables α} (hv : ValidDb m db) (href : RefIntegrity m db) :
+    ∀ (n : Nat) (S : Stack α) (q : Select),
+      evalSelect db S (joinElimCountLoop m S.length n q) = evalSelect db S q
+  | 0, _, _ => rfl
+  | n + 1, S, q => by
+    unfold joinElimCountLoop
+    cases h : joinElimCountStep m S.length q with
+    | none => rfl
+    | some q' =>
+      rw [joinElimCountLoop_sound hv href n S q', joinElimCountStep_sound hv href h]
+
+theorem joinElimCount_sound {α : Type} [Scalar α] [DecidableEq α]
+    {m : Mapping} {db : Tables α} (hv : ValidDb m db) (href : RefIntegrity m db) (q : Query) :
+    evalQuery db (joinElimCount m q) = evalQuery db q :=
+  evalSelect_transformBottomUp (fun _ _ _ => rfl) (fun S q => by
+    cases q with
+    | mk _ _ froms _ _ _ _ _ => exact joinElimCountLoop_sound hv href froms.length S _
+    | unionAll _ _ _ => rfl) [] q
+
+/-- Eliminate one leading unused node table in a top-level `SELECT` (ungrouped or
+`GROUP BY ks` with count-only aggregates). -/
+def joinElimTopStep (m : Mapping) : Select → Option Select
+  | q@(.mk _ items froms filter none _ _ _) =>
+    match baseTables froms with
+    | some ts =>
+      match findLeadingElim m 0 items ts filter none with
+      | some (j, i) =>
+        let moved := swapsSelect 0 (moveAfterSwaps j i) q
+        some (elimSelectLoop m 0 ts.length moved)
+      | none => none
+    | none => none
+  | q@(.mk _ items froms filter (some (k :: ks)) _ _ _) =>
+    if itemsPermSafeGrouped (k :: ks) items then
+      match baseTables froms with
+      | some ts =>
+        match findLeadingElim m 0 items ts filter (some (k :: ks)) with
+        | some (j, i) =>
+          let moved := swapsSelect 0 (moveAfterSwaps j i) q
+          some (elimSelectLoop m 0 ts.length moved)
+        | none => none
+      | none => none
+    else none
+  | _ => none
+
+def joinElimTopLoop (m : Mapping) : Nat → Select → Select
+  | 0, q => q
+  | n + 1, q =>
+    match joinElimTopStep m q with
+    | some q' => joinElimTopLoop m n q'
+    | none => q
+
+def joinElimTopSelect (m : Mapping) : Select → Select
+  | q@(.mk _ _ froms _ _ _ _ _) => joinElimTopLoop m froms.length q
+  | q => q
+
+/-- Top-level leading-node PK-FK join elimination, directly or inside an outer
+derived-table projection wrapper (matching `joinOrderTop`). -/
+def joinElimTop (m : Mapping) : Query → Query
+  | q@(.mk d items [.item (.derived inner)] filter none ord off lim) =>
+    match inner with
+    | .mk _ _ _ _ _ [] 0 none =>
+      .mk d items [.item (.derived (joinElimTopSelect m inner))] filter none ord off lim
+    | _ => q
+  | q => joinElimTopSelect m q
+
+private theorem joinElimTopStep_outputNames (m : Mapping) {q q' : Select}
+    (h : joinElimTopStep m q = some q') : q'.outputNames = q.outputNames := by
+  unfold joinElimTopStep at h
+  split at h
+  · split at h
+    · split at h
+      · cases h
+        rw [elimSelectLoop_outputNames, swapsSelect_outputNames]
+      · cases h
+    · cases h
+  · split at h
+    · split at h
+      · split at h
+        · cases h
+          rw [elimSelectLoop_outputNames, swapsSelect_outputNames]
+        · cases h
+      · cases h
+    · cases h
+  · cases h
+
+private theorem joinElimTopLoop_outputNames (m : Mapping) :
+    ∀ (n : Nat) (q : Select), (joinElimTopLoop m n q).outputNames = q.outputNames
+  | 0, _ => rfl
+  | n + 1, q => by
+    unfold joinElimTopLoop
+    cases h : joinElimTopStep m q with
+    | none => rfl
+    | some q' => rw [joinElimTopLoop_outputNames m n q', joinElimTopStep_outputNames m h]
+
+theorem joinElimTop_outputNames (m : Mapping) (q : Query) :
+    (joinElimTop m q).outputNames = q.outputNames := by
+  unfold joinElimTop
+  split
+  · split <;> rfl
+  · cases q with
+    | unionAll _ _ _ => rfl
+    | mk _ _ froms _ _ _ _ _ => exact joinElimTopLoop_outputNames m froms.length _
+
+private theorem swapsSelect_mk (lvl : Nat) :
+    ∀ (is : List Nat) (d : Bool) (items : List (Expr × String)) (froms : List From)
+      (filter : List Expr) (grp : Option (List Expr))
+      (ord : List (Nat × GraphIR.SortDir × GraphIR.NullsOrder))
+      (off : Nat) (lim : Option Nat),
+      ∃ items' froms' filter' grp',
+        swapsSelect lvl is (.mk d items froms filter grp ord off lim) =
+          .mk d items' froms' filter' grp' ord off lim
+  | [], _, items, froms, filter, grp, _, _, _ => ⟨items, froms, filter, grp, rfl⟩
+  | i :: is, d, items, froms, filter, grp, ord, off, lim => by
+    have h1 : ∃ items₁ froms₁ filter₁ grp₁,
+        swapSelect lvl i (.mk d items froms filter grp ord off lim) =
+          .mk d items₁ froms₁ filter₁ grp₁ ord off lim := by
+      cases grp with
+      | none =>
+        simp only [swapSelect]
+        split
+        · split
+          · exact ⟨_, _, _, _, rfl⟩
+          · exact ⟨_, _, _, _, rfl⟩
+        · exact ⟨_, _, _, _, rfl⟩
+      | some ks =>
+        cases ks with
+        | nil => exact ⟨_, _, _, _, rfl⟩
+        | cons k rest =>
+          simp only [swapSelect]
+          split
+          · split
+            · exact ⟨_, _, _, _, rfl⟩
+            · exact ⟨_, _, _, _, rfl⟩
+          · exact ⟨_, _, _, _, rfl⟩
+    obtain ⟨items₁, froms₁, filter₁, grp₁, hstep⟩ := h1
+    rw [swapsSelect, hstep]
+    exact swapsSelect_mk lvl is d items₁ froms₁ filter₁ grp₁ ord off lim
+
+private theorem elimSelectLoop_preRows {α : Type} [Scalar α] [DecidableEq α]
+    {m : Mapping} {db : Tables α} (hv : ValidDb m db) (href : RefIntegrity m db)
+    (n : Nat) (d : Bool) (items : List (Expr × String)) (froms : List From)
+    (filter : List Expr) (grp : Option (List Expr))
+    (ord : List (Nat × GraphIR.SortDir × GraphIR.NullsOrder)) (off : Nat) (lim : Option Nat) :
+    preRows db [] (elimSelectLoop m 0 n (.mk d items froms filter grp ord off lim)) =
+      preRows db [] (.mk d items froms filter grp ord off lim) ∧
+    ∀ rows : List (OutRow α),
+      finishRows (elimSelectLoop m 0 n (.mk d items froms filter grp ord off lim)) rows =
+      finishRows (.mk d items froms filter grp ord off lim) rows := by
+  obtain ⟨items', froms', filter', grp', hloop, heq⟩ :=
+    elimSelectLoop_mk hv href n [] d items froms filter grp ord off lim
+  simp only [List.length_nil] at hloop
+  rw [hloop]
+  refine ⟨?_, fun _ => rfl⟩
+  dsimp only at heq
+  simp only [preRows]
+  cases grp' with
+  | none =>
+    cases grp with
+    | none => simp only [heq]
+    | some ks => cases ks <;> simp only [heq]
+  | some ks' =>
+    cases ks' with
+    | nil =>
+      cases grp with
+      | none => simp only [heq]
+      | some ks => cases ks <;> simp only [heq]
+    | cons _ _ =>
+      cases grp with
+      | none => simp only [heq]
+      | some ks => cases ks <;> simp only [heq]
+
+private theorem joinElimTopStep_preRows {α : Type} [Scalar α] [DecidableEq α]
+    {m : Mapping} {db : Tables α} (hv : ValidDb m db) (href : RefIntegrity m db)
+    {q q' : Select} (h : joinElimTopStep m q = some q') :
+    (preRows db [] q').Perm (preRows db [] q) ∧
+      ∀ rows : List (OutRow α), finishRows q' rows = finishRows q rows := by
+  unfold joinElimTopStep at h
+  split at h
+  · rename_i d items froms filter ord off lim
+    split at h
+    · rename_i ts _
+      split at h
+      · rename_i j i _
+        cases h
+        obtain ⟨items₁, froms₁, filter₁, grp₁, hmoved⟩ :=
+          swapsSelect_mk 0 (moveAfterSwaps j i) d items froms filter none ord off lim
+        have hpre_moved := preRows_swapsSelect db [] (moveAfterSwaps j i)
+          (.mk d items froms filter none ord off lim)
+        simp only [List.length_nil] at hpre_moved
+        rw [hmoved] at hpre_moved ⊢
+        obtain ⟨hpre_elim, hfin_elim⟩ :=
+          elimSelectLoop_preRows hv href ts.length d items₁ froms₁ filter₁ grp₁ ord off lim
+        exact ⟨hpre_elim ▸ hpre_moved, hfin_elim⟩
+      · cases h
+    · cases h
+  · rename_i d items froms filter k ks ord off lim
+    split at h
+    · split at h
+      · rename_i ts _
+        split at h
+        · rename_i j i _
+          cases h
+          obtain ⟨items₁, froms₁, filter₁, grp₁, hmoved⟩ :=
+            swapsSelect_mk 0 (moveAfterSwaps j i) d items froms filter (some (k :: ks)) ord off lim
+          have hpre_moved := preRows_swapsSelect db [] (moveAfterSwaps j i)
+            (.mk d items froms filter (some (k :: ks)) ord off lim)
+          simp only [List.length_nil] at hpre_moved
+          rw [hmoved] at hpre_moved ⊢
+          obtain ⟨hpre_elim, hfin_elim⟩ :=
+            elimSelectLoop_preRows hv href ts.length d items₁ froms₁ filter₁ grp₁ ord off lim
+          exact ⟨hpre_elim ▸ hpre_moved, hfin_elim⟩
+        · cases h
+      · cases h
+    · cases h
+  · cases h
+
+private theorem joinElimTopLoop_preRows {α : Type} [Scalar α] [DecidableEq α]
+    {m : Mapping} {db : Tables α} (hv : ValidDb m db) (href : RefIntegrity m db) :
+    ∀ (n : Nat) (q : Select),
+      (preRows db [] (joinElimTopLoop m n q)).Perm (preRows db [] q) ∧
+      ∀ rows : List (OutRow α), finishRows (joinElimTopLoop m n q) rows = finishRows q rows
+  | 0, _ => ⟨.refl _, fun _ => rfl⟩
+  | n + 1, q => by
+    unfold joinElimTopLoop
+    cases h : joinElimTopStep m q with
+    | none => exact ⟨.refl _, fun _ => rfl⟩
+    | some q' =>
+      obtain ⟨hp1, hf1⟩ := joinElimTopStep_preRows hv href h
+      obtain ⟨hp2, hf2⟩ := joinElimTopLoop_preRows hv href n q'
+      exact ⟨hp2.trans hp1, fun rows => (hf2 rows).trans (hf1 rows)⟩
+
+private theorem joinElimTopSelect_preRows {α : Type} [Scalar α] [DecidableEq α]
+    {m : Mapping} {db : Tables α} (hv : ValidDb m db) (href : RefIntegrity m db) (q : Select) :
+    (preRows db [] (joinElimTopSelect m q)).Perm (preRows db [] q) ∧
+      ∀ rows : List (OutRow α), finishRows (joinElimTopSelect m q) rows = finishRows q rows := by
+  cases q with
+  | unionAll _ _ _ => exact ⟨.refl _, fun _ => rfl⟩
+  | mk _ _ froms _ _ _ _ _ => exact joinElimTopLoop_preRows hv href froms.length _
+
+private theorem preRows_derived_perm_top {α : Type} [Scalar α] [DecidableEq α] (db : Tables α)
+    (d : Bool) (items : List (Expr × String)) (filter : List Expr)
+    (ord : List (Nat × GraphIR.SortDir × GraphIR.NullsOrder)) (off : Nat) (lim : Option Nat)
+    {inner₁ inner₂ : Select}
+    (hp : (evalSelect db [] inner₁).Perm (evalSelect db [] inner₂)) :
+    (preRows db [] (.mk d items [.item (.derived inner₁)] filter none ord off lim)).Perm
+      (preRows db [] (.mk d items [.item (.derived inner₂)] filter none ord off lim)) := by
+  simp only [preRows, evalFroms, evalItem, List.flatMap_singleton, List.nil_append, List.map_map]
+  have hf : ((evalSelect db [] inner₁).map fun r => [lookupCell r]).Perm
+      ((evalSelect db [] inner₂).map fun r => [lookupCell r]) := hp.map _
+  have hkept := hf.filter (fun lv => holdsAll db [lv] filter)
+  have hout := hkept.map (fun lv => evalItems db [lv] [lv] items)
+  cases d
+  · exact hout
+  · exact uniqueBy_id_perm hout
+
+/-- **`joinElimTop_preRows`**: leading-node PK-FK join elimination at the top level
+preserves `preRows` up to permutation and keeps `finishRows` unchanged. -/
+theorem joinElimTop_preRows {α : Type} [Scalar α] [DecidableEq α]
+    {m : Mapping} {db : Tables α} (hv : ValidDb m db) (href : RefIntegrity m db) (q : Query) :
+    (preRows db [] (joinElimTop m q)).Perm (preRows db [] q) ∧
+      ∀ rows : List (OutRow α), finishRows (joinElimTop m q) rows = finishRows q rows := by
+  unfold joinElimTop
+  split
+  · rename_i d items inner filter ord off lim
+    split
+    · rename_i id iitems ifroms ifilter igrp _
+      let inner0 : Select := .mk id iitems ifroms ifilter igrp [] 0 none
+      let inner1 : Select := joinElimTopSelect m inner0
+      obtain ⟨hpi, hfi⟩ := joinElimTopSelect_preRows hv href inner0
+      have hinner : (evalSelect db [] inner1).Perm (evalSelect db [] inner0) := by
+        rw [← finishRows_preRows db [] inner1, ← finishRows_preRows db [] inner0, hfi]
+        simp only [inner0, finishRows, window, List.drop_zero, orderRows_nil]
+        exact hpi
+      exact ⟨preRows_derived_perm_top db d items filter ord off lim hinner, fun _ => rfl⟩
+    · exact ⟨.refl _, fun _ => rfl⟩
+  · exact joinElimTopSelect_preRows hv href q
+
+/-- Combined top-level pass: eliminate leading unused vertices (`j < i`), then
+reorder the remaining base tables according to `choose`. -/
+def chooseTopPlan (m : Mapping) (choose : JoinChooser) (q : Query) : Query :=
+  joinOrderTop choose (joinElimTop m q)
+
+theorem chooseTopPlan_outputNames (m : Mapping) (choose : JoinChooser) (q : Query) :
+    (chooseTopPlan m choose q).outputNames = q.outputNames := by
+  rw [chooseTopPlan, joinOrderTop_outputNames, joinElimTop_outputNames]
+
+theorem chooseTopPlan_answers {α : Type} [Scalar α] [DecidableEq α]
+    {m : Mapping} {db : Tables α} (hv : ValidDb m db) (href : RefIntegrity m db)
+    (choose : JoinChooser) (q : Query) :
+    ∃ rows, rows.Perm (preRows db [] q) ∧ evalQuery db (chooseTopPlan m choose q) = finishRows q rows := by
+  obtain ⟨hp1, hf1⟩ := joinElimTop_preRows hv href q
+  obtain ⟨rows, hp2, heq⟩ := joinOrderTop_answers db choose (joinElimTop m q)
+  exact ⟨rows, hp2.trans hp1, by rw [chooseTopPlan, heq, hf1]⟩
+
+theorem chooseTopPlan_observes {α : Type} [Scalar α] [DecidableEq α]
+    (hl : Scalar.OrderLaws α) {m : Mapping} {db : Tables α}
+    (hv : ValidDb m db) (href : RefIntegrity m db)
+    (choose : JoinChooser) (q : Query) :
+    Observes q (evalQuery db (chooseTopPlan m choose q)) (evalQuery db q) := by
+  obtain ⟨rows, hp, heq⟩ := chooseTopPlan_answers hv href choose q
+  have horig : evalQuery db q = finishRows q (preRows db [] q) := (finishRows_preRows db [] q).symm
+  cases q with
+  | unionAll _ _ _ =>
+    simp only [Observes, chooseTopPlan, joinElimTop, joinElimTopSelect, joinOrderTop,
+      joinOrderSelect, swapsSelect_unionAll]
+  | mk d items froms filter grp ord off lim =>
+    simp only [Observes]
+    rw [heq, horig]
+    exact window_orderRows_observable hl ord off lim hp
+
 /-! ## The pipeline -/
+
+/-- Context-parameterized optimizer: runs the full certified SQL optimizer while
+checking candidates against `ctx` (using `OutputContext.forPostgres m` for mapped
+PostgreSQL queries, or `m` for the portable scalar fragment). -/
+def optimizeWithContext (ctx : OutputContext) (m : Mapping) (choice : PlanChoice) (q : Query) : Query :=
+  let r1 := checkedQueryCtx ctx q (recTrailReduceSql (unchainedTrails m) q)
+  let r2 := checkedQueryCtx ctx r1 (reachExists m r1)
+  let shaped := checkedQueryCtx ctx r2 (reachDirection m choice.reach r2)
+  let dec := checkedQueryCtx ctx shaped (decorrelateAll choice.magic shaped)
+  let je1 := checkedQueryCtx ctx dec (joinElim m dec)
+  let je2 := checkedQueryCtx ctx je1 (joinElimCount m je1)
+  let oe := checkedQueryCtx ctx je2 (optionalElimForMapping m je2)
+  let simplified := checkedQueryCtx ctx oe (optimizeSql oe)
+  let cnt := checkedQueryCtx ctx simplified (joinOrderCount choice.join simplified)
+  checkedQueryCtx ctx cnt (joinOrderExists choice.join cnt)
+
+theorem optimizeWithContext_correct {α : Type} [Scalar α] [DecidableEq α]
+    (ctx : OutputContext) (m : Mapping) (db : Tables α) (hv : ValidDb m db) (href : RefIntegrity m db)
+    (choice : PlanChoice) (q : Query) :
+    evalQuery db (optimizeWithContext ctx m choice q) = evalQuery db q := by
+  simp only [optimizeWithContext]
+  rw [checkedQueryCtx_preserves (evalQuery db) (joinOrderExists_sound db _ _),
+    checkedQueryCtx_preserves (evalQuery db) (joinOrderCount_sound db _ _),
+    checkedQueryCtx_preserves (evalQuery db) (optimization_correct db _),
+    checkedQueryCtx_preserves (evalQuery db) (optionalElimForMapping_sound hv _),
+    checkedQueryCtx_preserves (evalQuery db) (joinElimCount_sound hv href _),
+    checkedQueryCtx_preserves (evalQuery db) (joinElim_sound hv href _),
+    checkedQueryCtx_preserves (evalQuery db) (decorrelateAll_sound db _ _),
+    checkedQueryCtx_preserves (evalQuery db) (reachDirection_sound hv href _ _),
+    checkedQueryCtx_preserves (evalQuery db) (reachExists_sound hv _),
+    checkedQueryCtx_preserves (evalQuery db)
+      (recTrailReduceSql_sound (hasNonChainable_of_validDb hv) _)]
+
+theorem optimizeWithContext_outputNames (ctx : OutputContext) (m : Mapping) (choice : PlanChoice)
+    (q : Query) : (optimizeWithContext ctx m choice q).outputNames = q.outputNames := by
+  simp only [optimizeWithContext]
+  rw [checkedQueryCtx_preserves Select.outputNames (joinOrderExists_outputNames _ _),
+    checkedQueryCtx_preserves Select.outputNames (joinOrderCount_outputNames _ _),
+    checkedQueryCtx_preserves Select.outputNames (optimizeSql_outputNames _),
+    checkedQueryCtx_preserves Select.outputNames (optionalElimForMapping_outputNames _ _),
+    checkedQueryCtx_preserves Select.outputNames (joinElimCount_outputNames _ _),
+    checkedQueryCtx_preserves Select.outputNames (joinElim_outputNames _ _),
+    checkedQueryCtx_preserves Select.outputNames (decorrelateAll_outputNames _ _),
+    checkedQueryCtx_preserves Select.outputNames (reachDirection_outputNames _ _ _),
+    checkedQueryCtx_preserves Select.outputNames (reachExists_outputNames _ _),
+    checkedQueryCtx_preserves Select.outputNames (recTrailReduceSql_outputNames _ _)]
+
+theorem checkOutput_optimizeWithContext {ctx : OutputContext} {m : Mapping} {choice : PlanChoice}
+    {q : Query} (h : checkOutput ctx q = .ok ()) :
+    checkOutput ctx (optimizeWithContext ctx m choice q) = .ok () := by
+  simp only [optimizeWithContext]
+  exact checkOutput_checkedQueryCtx (checkOutput_checkedQueryCtx (checkOutput_checkedQueryCtx
+    (checkOutput_checkedQueryCtx (checkOutput_checkedQueryCtx (checkOutput_checkedQueryCtx
+      (checkOutput_checkedQueryCtx (checkOutput_checkedQueryCtx (checkOutput_checkedQueryCtx
+        (checkOutput_checkedQueryCtx h)))))))))
 
 /-- Decorrelate joins, eliminate redundant joins, reduce degenerate trails, and
 simplify filters. `choice` picks among plans already proved equivalent, so it
@@ -125,8 +609,10 @@ def optimizeWith (m : Mapping) (choice : PlanChoice) (q : Query) : Query :=
   let shaped := reachDirectionChecked m choice.reach
     (reachExistsChecked m (recTrailReduceChecked m (unchainedTrails m) q))
   let joins := joinElimChecked m (decorrelateChecked m choice.magic shaped)
+  let joins := checkedQuery m joins (joinElimCount m joins)
   let simplified := optimizeSql (optionalElimChecked m joins)
-  checkedQuery m simplified (joinOrderExists choice.join simplified)
+  let ordered := checkedQuery m simplified (joinOrderCount choice.join simplified)
+  checkedQuery m ordered (joinOrderExists choice.join ordered)
 
 /-- **`optimizeWith_correct`**: the full SQL optimizer preserves rows, multiplicities
 and order on every valid database satisfying referential integrity, whatever
@@ -135,28 +621,37 @@ theorem optimizeWith_correct {α : Type} [Scalar α] [DecidableEq α]
     (m : Mapping) (db : Tables α) (hv : ValidDb m db) (href : RefIntegrity m db)
     (choice : PlanChoice) (q : Query) :
     evalQuery db (optimizeWith m choice q) = evalQuery db q := by
-  rw [optimizeWith, checkedQuery_preserves (evalQuery db) (joinOrderExists_sound db _ _),
+  rw [optimizeWith,
+    checkedQuery_preserves (evalQuery db) (joinOrderExists_sound db _ _),
+    checkedQuery_preserves (evalQuery db) (joinOrderCount_sound db _ _),
     optimization_correct,
-    optionalElimChecked_correct m db hv, joinElimChecked_correct m db hv href,
+    optionalElimChecked_correct m db hv,
+    checkedQuery_preserves (evalQuery db) (joinElimCount_sound hv href _),
+    joinElimChecked_correct m db hv href,
     decorrelateChecked_correct, reachDirectionChecked_correct m db hv href,
     reachExistsChecked_correct m db hv,
     recTrailReduceChecked_correct m db _ (hasNonChainable_of_validDb hv)]
 
 theorem optimizeWith_outputNames (m : Mapping) (choice : PlanChoice) (q : Query) :
     (optimizeWith m choice q).outputNames = q.outputNames := by
-  rw [optimizeWith, checkedQuery_preserves Select.outputNames (joinOrderExists_outputNames _ _),
+  rw [optimizeWith,
+    checkedQuery_preserves Select.outputNames (joinOrderExists_outputNames _ _),
+    checkedQuery_preserves Select.outputNames (joinOrderCount_outputNames _ _),
     optimizeSql_outputNames,
-    optionalElimChecked_outputNames, joinElimChecked_outputNames, decorrelateChecked_outputNames,
+    optionalElimChecked_outputNames,
+    checkedQuery_preserves Select.outputNames (joinElimCount_outputNames _ _),
+    joinElimChecked_outputNames, decorrelateChecked_outputNames,
     reachDirectionChecked_outputNames, reachExistsChecked_outputNames,
     recTrailReduceChecked_outputNames]
 
 theorem ResultContract_optimizeWith {m : Mapping} {choice : PlanChoice} {q : Query}
     (h : ResultContract m q) : ResultContract m (optimizeWith m choice q) := by
   simp only [optimizeWith]
-  exact ResultContract_checkedQuery (ResultContract_optimize (ResultContract_optionalElimChecked
-    (ResultContract_joinElimChecked (ResultContract_decorrelateChecked
-      (ResultContract_reachDirectionChecked (ResultContract_reachExistsChecked
-        (ResultContract_recTrailReduceChecked h)))))))
+  exact ResultContract_checkedQuery (ResultContract_checkedQuery (ResultContract_optimize
+    (ResultContract_optionalElimChecked (ResultContract_checkedQuery
+      (ResultContract_joinElimChecked (ResultContract_decorrelateChecked
+        (ResultContract_reachDirectionChecked (ResultContract_reachExistsChecked
+          (ResultContract_recTrailReduceChecked h)))))))))
 
 /-- The optimizer without statistics: reachability runs forward and every
 eligible trail is seeded set-at-a-time. -/

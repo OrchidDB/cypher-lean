@@ -274,6 +274,73 @@ private def statisticsRegressions : IO Unit := do
     let ePlain ← compileChosen ⟨← elaborateCypher m (← parseWire existsQuery), m⟩
     let eJoined ← compileChosen ⟨← elaborateCypher m (← parseWire existsQuery), m⟩ (joinStats.planChoice m)
     require (Sql.evalQuery jobDb ePlain == Sql.evalQuery jobDb eJoined) "a reordered EXISTS changed the answer"
+    -- Four-hop self-loop chain: PK-FK elimination drops all intermediate vertices
+    -- (and the target company when only its key is read), drops tautological key
+    -- equalities, and reorders backward from the selective relationship.
+    let fourHop := "MATCH (a:Person)-[:FOLLOWS]->(b:Person)-[:FOLLOWS]->(c:Person)-[:FOLLOWS]->(d:Person)-[:WORKS_AT]->(e:Company) WHERE e.id = 1 RETURN a.id AS a, a.name AS name"
+    let fourHopPlan ← elaborateCypher m (← parseWire fourHop)
+    let fourHopRaw ← lowerPlan m fourHopPlan
+    let fourHopOpt ← compileChosen ⟨fourHopPlan, m⟩ (joinStats.planChoice m)
+    let fourHopSql ← Sql.renderPortable .postgres m fourHopOpt
+    require ((fourHopSql.splitOn "\"companies\"").length == 1)
+      "four-hop join elimination kept redundant company table"
+    require ((fourHopSql.splitOn "\"people\"").length == 2)
+      "four-hop self-loop join elimination kept intermediate people tables"
+    require ((fourHopSql.splitOn "INNER JOIN ").length == 5)
+      "portable renderer did not place four-hop predicates into INNER JOIN ON"
+    require ((fourHopSql.splitOn "FROM\n  \"jobs\" AS \"t0_0\"").length == 2)
+      "four-hop join ordering did not start from selective jobs table"
+    require ((rowsOf fourHopOpt).Perm (rowsOf fourHopRaw))
+      "four-hop optimized query returned different rows"
+    -- Mapped whole-node return receives the same elimination and join ordering.
+    let fourHopNode := "MATCH (a:Person)-[:FOLLOWS]->(b:Person)-[:FOLLOWS]->(c:Person)-[:FOLLOWS]->(d:Person)-[:WORKS_AT]->(e:Company) WHERE e.id = 1 RETURN a"
+    let fourHopNodeSql ← Sql.renderPostgres m
+      (← compileMappedResults ⟨← elaborateCypher m (← parseWire fourHopNode), m⟩ (joinStats.planChoice m))
+    require ((fourHopNodeSql.splitOn "\"companies\"").length == 1 &&
+      (fourHopNodeSql.splitOn "\"people\"").length == 2 &&
+      (fourHopNodeSql.splitOn "FROM\n  \"jobs\" AS \"t0_0\"").length == 2)
+      "mapped whole-node return did not eliminate intermediate vertices and reorder joins"
+    -- Global COUNT and GROUP BY + COUNT eliminate all five vertices (leaving 4 edge tables) and reorder backward.
+    let fourHopCount := "MATCH (a:Person)-[:FOLLOWS]->(b:Person)-[:FOLLOWS]->(c:Person)-[:FOLLOWS]->(d:Person)-[:WORKS_AT]->(e:Company) WHERE e.id = 1 RETURN count(*) AS n"
+    let countPlan ← elaborateCypher m (← parseWire fourHopCount)
+    let countRaw ← lowerPlan m countPlan
+    let countOpt ← compileChosen ⟨countPlan, m⟩ (joinStats.planChoice m)
+    let countSql ← Sql.renderPortable .postgres m countOpt
+    require ((countSql.splitOn "\"people\"").length == 1 && (countSql.splitOn "\"companies\"").length == 1 &&
+      (countSql.splitOn "FROM\n  \"jobs\" AS \"t0_0\"").length == 2)
+      "four-hop count(*) kept redundant vertex tables or failed to reorder backward"
+    require (Sql.evalQuery jobDb countOpt == Sql.evalQuery jobDb countRaw)
+      "four-hop count(*) changed exact result"
+    let fourHopGroup := "MATCH (a:Person)-[:FOLLOWS]->(b:Person)-[:FOLLOWS]->(c:Person)-[:FOLLOWS]->(d:Person)-[:WORKS_AT]->(e:Company) WHERE e.id = 1 RETURN a.id AS a, count(*) AS n"
+    let groupPlan ← elaborateCypher m (← parseWire fourHopGroup)
+    let groupRaw ← lowerPlan m groupPlan
+    let groupOpt ← compileChosen ⟨groupPlan, m⟩ (joinStats.planChoice m)
+    let groupSql ← Sql.renderPortable .postgres m groupOpt
+    require ((groupSql.splitOn "\"people\"").length == 1 && (groupSql.splitOn "\"companies\"").length == 1 &&
+      (groupSql.splitOn "FROM\n  \"jobs\" AS \"t0_0\"").length == 2)
+      "four-hop grouped count(*) kept redundant vertex tables or failed to reorder backward"
+    require ((rowsOf groupOpt).Perm (rowsOf groupRaw))
+      "four-hop grouped count(*) returned different rows"
+    -- Leading unused vertex is eliminated even without statistics.
+    let leadQuery := "MATCH (a:Person)-[:FOLLOWS]->(b:Person) WHERE a.id = 1 RETURN b.name AS name"
+    let leadPlan ← elaborateCypher m (← parseWire leadQuery)
+    let leadRaw ← lowerPlan m leadPlan
+    let leadOpt ← compileChosen ⟨leadPlan, m⟩
+    let leadSql ← Sql.renderPortable .postgres m leadOpt
+    require ((leadSql.splitOn "\"people\"").length == 2 && (leadSql.splitOn "\"follows\"").length == 2)
+      "leading unused vertex was not eliminated"
+    require ((rowsOf leadOpt).Perm (rowsOf leadRaw) && !(rowsOf leadOpt).isEmpty)
+      "leading vertex elimination changed result rows"
+    -- Filtered OPTIONAL MATCH converts bottom-up and flattens ON so JoinElim drops the endpoint table.
+    let optFilt := "MATCH (a:Person) OPTIONAL MATCH (a)-[:WORKS_AT]->(c:Company) WITH a, c WHERE c.id = 1 RETURN a.name AS name"
+    let optPlan ← elaborateCypher m (← parseWire optFilt)
+    let optRaw ← lowerPlan m optPlan
+    let optOpt ← compileChosen ⟨optPlan, m⟩ (joinStats.planChoice m)
+    let optSql ← Sql.renderPortable .postgres m optOpt
+    require ((optSql.splitOn "LEFT OUTER JOIN").length == 1 && (optSql.splitOn "\"companies\"").length == 1)
+      "filtered OPTIONAL MATCH did not convert to inner join and eliminate company table"
+    require ((rowsOf optOpt).Perm (rowsOf optRaw) && !(rowsOf optOpt).isEmpty)
+      "filtered OPTIONAL MATCH optimization changed result rows"
     let unknown : Statistics := { tables := [{ name := "missing" }] }
     require (!(unknown.validate m).isOk) "statistics for an unknown table were accepted"
     let descending : ColumnStats := { name := "id", histogram := [.num 5, .num 1] }

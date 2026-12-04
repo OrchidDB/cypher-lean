@@ -50,8 +50,14 @@ def rejectsNullAt (lvl lo hi : Nat) : Expr → Bool
   | .or a b => rejectsNullAt lvl lo hi a && rejectsNullAt lvl lo hi b
   | _ => false
 
+/-- Flatten nested conjunctions so promoted `ON` predicates expose individual
+PK-FK equalities to downstream passes such as `joinElim`. -/
+def splitAnd : Expr → List Expr
+  | .and a b => splitAnd a ++ splitAnd b
+  | e => [e]
+
 /-- Rewrite eligible `LEFT JOIN`s in `froms` to inner joins, collecting their
-`ON` conditions into the returned extra filter list. -/
+flattened `ON` conditions into the returned extra filter list. -/
 def rewriteLeftJoins (lvl pos : Nat) (filter : List Expr) :
     List From → List From × List Expr
   | [] => ([], [])
@@ -62,21 +68,21 @@ def rewriteLeftJoins (lvl pos : Nat) (filter : List Expr) :
     let hi := pos + is.length
     let (fs', cs') := rewriteLeftJoins lvl hi filter rest
     if filter.any (rejectsNullAt lvl pos hi) && on.scoped lvl hi lvl then
-      (is.map .item ++ fs', on :: cs')
+      (is.map .item ++ fs', splitAnd on ++ cs')
     else
       (.leftJoin is on :: fs', cs')
 
-/-- Apply filtered outer-join to inner-join conversion to a `Select`. -/
+/-- Apply filtered outer-join to inner-join conversion to one `Select`. -/
 def outerToInnerSelect (lvl : Nat) : Select → Select
   | .mk d items froms filter grp ord off lim =>
     let (froms', extra) := rewriteLeftJoins lvl 0 filter froms
     .mk d items froms' (extra ++ filter) grp ord off lim
-  | .unionAll names a b =>
-    .unionAll names (outerToInnerSelect lvl a) (outerToInnerSelect lvl b)
+  | q@(.unionAll ..) => q
 
-/-- Top-level filtered outer-join to inner-join pass. -/
+/-- Bottom-up filtered outer-join to inner-join pass across the whole query,
+including derived tables, `LATERAL` subqueries, `EXISTS`, and `UNION ALL`. -/
 def outerToInner (q : Query) : Query :=
-  outerToInnerSelect 0 q
+  q.transformBottomUp (fun _ it => it) outerToInnerSelect 0
 
 theorem outerToInnerSelect_outputNames (lvl : Nat) :
     ∀ q : Select, (outerToInnerSelect lvl q).outputNames = q.outputNames
@@ -85,7 +91,7 @@ theorem outerToInnerSelect_outputNames (lvl : Nat) :
 
 theorem outerToInner_outputNames (q : Query) :
     (outerToInner q).outputNames = q.outputNames :=
-  outerToInnerSelect_outputNames 0 q
+  Select.transformBottomUp_outputNames _ _ outerToInnerSelect_outputNames 0 q
 
 /-! ## Semantic soundness proof -/
 
@@ -233,6 +239,25 @@ private theorem filter_eq_nil_of_all_false {p : β → Bool} :
     simp only [List.filter_cons, h x (List.mem_cons_self ..), Bool.false_eq_true, ↓reduceIte]
     exact filter_eq_nil_of_all_false (fun y hy => h y (List.mem_cons_of_mem _ hy))
 
+private theorem holdsAll_splitAnd (db : Tables α) (S : Stack α) :
+    ∀ e : Expr, holdsAll db S (splitAnd e) = isTrue (evalExpr db S [] e)
+  | .and a b => by
+    rw [splitAnd, holdsAll_append, holdsAll_splitAnd db S a, holdsAll_splitAnd db S b]
+    simp only [evalExpr, isTrue, andCell, boolCell, truthOf]
+    cases (evalExpr db S [] a).bind Scalar.truth with
+    | none =>
+      cases (evalExpr db S [] b).bind Scalar.truth with
+      | none => rfl
+      | some y => cases y <;> simp [and3, Scalar.truth_ofBool]
+    | some x =>
+      cases x <;> cases (evalExpr db S [] b).bind Scalar.truth with
+      | none => simp [and3, Scalar.truth_ofBool]
+      | some y => cases y <;> simp [and3, Scalar.truth_ofBool]
+  | .col _ _ _ | .lit _ | .cmp _ _ _ | .arith _ _ _ | .or _ _ | .not _
+  | .isNull _ | .isNotNull _ | .caseWhen _ _ | .size _ | .abs _ | .strPred _ _ _
+  | .fn _ _ | .countStar | .agg _ _ | .exists _ | .sub _ | .array _ => by
+    simp [splitAnd, holdsAll]
+
 private theorem rewriteLeftJoins_sound (db : Tables α) (S : Stack α) (filter : List Expr) :
     ∀ (froms : List From) (pos : Nat) (acc : List (Level α)),
       (∀ lv ∈ acc, lv.length = pos) →
@@ -277,21 +302,21 @@ private theorem rewriteLeftJoins_sound (db : Tables α) (S : Stack α) (filter :
       have hrec : ∀ (batch : List (Level α)),
           (∀ lv' ∈ batch, lv'.length = pos + is.length) →
           (evalFroms db S rwRes.1 batch).filter
-            (fun lv'' => holdsAll db (S ++ [lv'']) ((on :: rwRes.2) ++ filter)) =
+            (fun lv'' => holdsAll db (S ++ [lv'']) ((splitAnd on ++ rwRes.2) ++ filter)) =
           ((evalFroms db S rest batch).filter (fun lv'' => holdsAll db (S ++ [lv'']) filter)).filter
             (fun lv'' => isTrue (evalExpr db (S ++ [lv'']) [] on)) := by
         intro batch hbatch
         have hstep := hih batch hbatch
         have hfilt_eq :
             (evalFroms db S rwRes.1 batch).filter
-              (fun lv'' => holdsAll db (S ++ [lv'']) ((on :: rwRes.2) ++ filter)) =
+              (fun lv'' => holdsAll db (S ++ [lv'']) ((splitAnd on ++ rwRes.2) ++ filter)) =
             ((evalFroms db S rwRes.1 batch).filter
               (fun lv'' => holdsAll db (S ++ [lv'']) (rwRes.2 ++ filter))).filter
               (fun lv'' => isTrue (evalExpr db (S ++ [lv'']) [] on)) := by
           rw [List.filter_filter]
           apply List.filter_congr
           intro lv'' _
-          simp only [List.cons_append, holdsAll, Bool.and_comm]
+          rw [List.append_assoc, holdsAll_append, holdsAll_splitAnd, Bool.and_comm]
         rw [hfilt_eq, hstep]
       have hcross_len : ∀ lv' ∈ crossItems db S is [lv], lv'.length = pos + is.length := by
         intro lv' hlv'
@@ -367,15 +392,14 @@ theorem outerToInnerSelect_sound (db : Tables α) (S : Stack α) :
       simp at hlv; subst hlv; rfl)
     dsimp only at h
     exact evalSelect_mk_congr db S S d items items _ froms _ filter grp grp ord off lim h (fun _ => rfl) (fun _ => rfl)
-  | .unionAll names a b => by
-    simp only [outerToInnerSelect, evalSelect,
-      outerToInnerSelect_sound db S a, outerToInnerSelect_sound db S b]
+  | .unionAll _ _ _ => rfl
 
 /-- **`outerToInner_sound`**: converting filtered outer joins to inner joins
-preserves `evalQuery db` (exact rows, multiplicities, and order) on every database. -/
+preserves `evalQuery db` (exact rows, multiplicities, and order) on every database,
+at the top level and inside every subquery. -/
 theorem outerToInner_sound (db : Tables α) (q : Query) :
     evalQuery db (outerToInner q) = evalQuery db q :=
-  outerToInnerSelect_sound db [] q
+  evalSelect_transformBottomUp (fun _ _ _ => rfl) (outerToInnerSelect_sound db) [] q
 
 end Soundness
 

@@ -636,12 +636,16 @@ private def selectedProjection (req : Request) : Except String Sql.Query :=
   | .error reason => scalarProjection req <|> throw reason
 
 /-- Compile the mapped PostgreSQL projection when the certified scalar path
-cannot represent a graph-valued return or a heterogeneous table scan. -/
+cannot represent a graph-valued return or a heterogeneous table scan. Runs the
+full certified optimizer against `OutputContext.forPostgres` and applies
+leading-node join elimination and statistics-driven join ordering. -/
 def compileMappedResults (req : Request) (choice : Sql.PlanChoice := {}) :
     Except String Sql.Query := do
   ensure (policySupported req.plan.policy) "mapped results require the Cypher row-set policy"
   let sql ← selectedProjection req
-  pure (Sql.optimizeWith req.mapping choice sql)
+  let ctx := Sql.OutputContext.forPostgres req.mapping
+  let opt := Sql.optimizeWithContext ctx req.mapping choice sql
+  pure (Sql.checkedQueryCtx ctx opt (Sql.chooseTopPlan req.mapping choice.join opt))
 
 private theorem mappedRows_declaredNames (m : Mapping) :
     ∀ {root : Node} {fields : List String} {sql : Sql.Query},
@@ -674,7 +678,8 @@ theorem compileMappedResults_outputNames {req : Request} {choice : Sql.PlanChoic
   obtain ⟨_, _, lowered, h, hsql⟩ := h
   subst sql
   unfold selectedProjection at h
-  rw [Sql.optimizeWith_outputNames]
+  rw [Sql.checkedQueryCtx_preserves Sql.Select.outputNames (Sql.chooseTopPlan_outputNames _ _ _),
+    Sql.optimizeWithContext_outputNames]
   cases hm : mappedProjection req with
   | ok q =>
     rw [hm] at h
@@ -697,5 +702,35 @@ theorem compileMappedResults_outputNames {req : Request} {choice : Sql.PlanChoic
       obtain ⟨hn, he⟩ := lowerQuery_declaredNames _ _ _ hq
       rw [he]
       exact hn
+
+/-- Every successful mapped compilation satisfies the PostgreSQL output contract. -/
+theorem compileMappedResults_checkOutput {req : Request} {choice : Sql.PlanChoice}
+    {sql : Sql.Query} (h : compileMappedResults req choice = .ok sql) :
+    Sql.checkOutput (Sql.OutputContext.forPostgres req.mapping) sql = .ok () := by
+  simp only [compileMappedResults, bind_ok, pure_ok] at h
+  obtain ⟨_, _, lowered, h, hsql⟩ := h
+  subst sql
+  have hlowered : Sql.checkOutput (Sql.OutputContext.forPostgres req.mapping) lowered = .ok () := by
+    unfold selectedProjection at h
+    cases hm : mappedProjection req with
+    | ok q =>
+      rw [hm] at h
+      change Except.ok q = Except.ok lowered at h
+      cases h
+      simp only [mappedProjection, bind_ok, pure_ok] at hm
+      obtain ⟨⟨fields, rows⟩, _, _, hchk, rfl⟩ := hm
+      exact hchk
+    | error e =>
+      rw [hm] at h
+      cases hs : scalarProjection req with
+      | error err => rw [hs] at h; cases h
+      | ok q =>
+        rw [hs] at h
+        change Except.ok q = Except.ok lowered at h
+        cases h
+        simp only [scalarProjection, bind_ok, pure_ok] at hs
+        obtain ⟨⟨fields, q⟩, _, _, hchk, rfl⟩ := hs
+        exact hchk
+  exact Sql.checkOutput_checkedQueryCtx (Sql.checkOutput_optimizeWithContext hlowered)
 
 end CypherLean

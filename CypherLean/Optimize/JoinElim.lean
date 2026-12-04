@@ -341,20 +341,27 @@ def isKeyEqExpr (lvl i j : Nat) (pk fk : String) : Expr → Bool
 def hasAllKeyEqs (lvl i j : Nat) (filter : List Expr) (pairs : List (String × String)) : Bool :=
   pairs.all fun p => filter.any (isKeyEqExpr lvl i j p.1 p.2)
 
-def findFkEdge (m : Mapping) (edgeTbl nodeTbl : String) : Option (List (String × String)) :=
-  if !decide (m.nodes.map (·.label)).Nodup then none
+/-- True when `e` is one of the PK-FK equality conjuncts connecting `(lvl, i)` and `(lvl, j)`
+that becomes a non-NULL tautology once `(lvl, j)` is eliminated. -/
+def isElimKeyEq (lvl i j : Nat) (pairs : List (String × String)) (e : Expr) : Bool :=
+  pairs.any fun p => isKeyEqExpr lvl i j p.1 p.2 e
+
+/-- All PK-FK key pairings `(pk, fk)` between `edgeTbl` and `nodeTbl` declared in `m`.
+For self-looping relationships (`sourceLabel == targetLabel`), both source and target
+key pairings are returned. -/
+def findFkEdges (m : Mapping) (edgeTbl nodeTbl : String) : List (List (String × String)) :=
+  if !decide (m.nodes.map (·.label)).Nodup then []
   else
-    m.nodes.findSome? fun nm =>
+    m.nodes.flatMap fun nm =>
       if nm.table == nodeTbl && !nm.key.isEmpty then
-        m.edges.findSome? fun em =>
+        m.edges.flatMap fun em =>
           if em.table == edgeTbl then
-            if nm.label == em.sourceLabel && nm.key.length == em.sourceKey.length then
-              some (nm.key.zip em.sourceKey)
-            else if nm.label == em.targetLabel && nm.key.length == em.targetKey.length then
-              some (nm.key.zip em.targetKey)
-            else none
-          else none
-      else none
+            (if nm.label == em.sourceLabel && nm.key.length == em.sourceKey.length then
+              [nm.key.zip em.sourceKey] else []) ++
+            (if nm.label == em.targetLabel && nm.key.length == em.targetKey.length then
+              [nm.key.zip em.targetKey] else [])
+          else []
+      else []
 
 def tablePositions : Nat → List From → List (Nat × String)
   | _, [] => []
@@ -372,8 +379,7 @@ def findElimSplit (m : Mapping) (lvl : Nat)
   | pre, .item (.table nodeTbl) :: post =>
     let j := fromsWidth pre
     let hit := (tablePositions 0 pre).findSome? fun (i, edgeTbl) =>
-      match findFkEdge m edgeTbl nodeTbl with
-      | some pairs =>
+      (findFkEdges m edgeTbl nodeTbl).findSome? fun pairs =>
         let pks := pairs.map Prod.fst
         if hasAllKeyEqs lvl i j filter pairs &&
            onlyKeyOutItems lvl j (lvl + 1) pks items &&
@@ -382,7 +388,6 @@ def findElimSplit (m : Mapping) (lvl : Nat)
            onlyKeyOptExprs lvl j (lvl + 1) pks gb then
           some (i, pairs, pre, post)
         else none
-      | none => none
     match hit with
     | some res => some res
     | none => findElimSplit m lvl items filter gb (pre ++ [.item (.table nodeTbl)]) post
@@ -394,10 +399,11 @@ def elimSelectStep (m : Mapping) (lvl : Nat) : Select → Option Select
     match findElimSplit m lvl items filter gb [] froms with
     | some (i, pairs, pre, post) =>
       let j := fromsWidth pre
+      let filter' := filter.filter fun e => !isElimKeyEq lvl i j pairs e
       some (.mk dis
         (remapOutItems lvl j i (lvl + 1) pairs items)
         (pre ++ remapFroms lvl j i lvl pairs post)
-        (remapExprs lvl j i (lvl + 1) pairs filter)
+        (remapExprs lvl j i (lvl + 1) pairs filter')
         (remapOptExprs lvl j i (lvl + 1) pairs gb)
         ob off lim)
     | none => none
@@ -435,7 +441,7 @@ private theorem elimSelectStep_outputNames (m : Mapping) (lvl : Nat) :
       simp [Select.outputNames, itemsMapCols_names]
   | .unionAll .., _, h => by simp [elimSelectStep] at h
 
-private theorem elimSelectLoop_outputNames (m : Mapping) (lvl : Nat) :
+theorem elimSelectLoop_outputNames (m : Mapping) (lvl : Nat) :
     ∀ (n : Nat) (q : Select), (elimSelectLoop m lvl n q).outputNames = q.outputNames
   | 0, _ => rfl
   | n + 1, q => by
@@ -501,39 +507,39 @@ private theorem evalFroms_tablePositions (db : Tables α) (S : Stack α) :
     have ⟨hlt, hget⟩ := evalFroms_tablePositions db S rest (pos + is.length) _ hacc' i t hmem
     exact ⟨by simp [fromsWidth, width, From.width] at hlt ⊢; omega, by simpa [evalFroms] using hget⟩
 
-private theorem findFkEdge_spec {m : Mapping} {edgeTbl nodeTbl : String}
-    {pairs : List (String × String)} (h : findFkEdge m edgeTbl nodeTbl = some pairs) :
+private theorem findFkEdges_spec {m : Mapping} {edgeTbl nodeTbl : String}
+    {pairs : List (String × String)} (h : pairs ∈ findFkEdges m edgeTbl nodeTbl) :
     (m.nodes.map (·.label)).Nodup ∧
     ∃ nm ∈ m.nodes, ∃ em ∈ m.edges,
       nm.table = nodeTbl ∧ em.table = edgeTbl ∧ nm.key ≠ [] ∧
       ((nm.label = em.sourceLabel ∧ nm.key.length = em.sourceKey.length ∧ pairs = nm.key.zip em.sourceKey) ∨
        (nm.label = em.targetLabel ∧ nm.key.length = em.targetKey.length ∧ pairs = nm.key.zip em.targetKey)) := by
-  unfold findFkEdge at h
+  unfold findFkEdges at h
   by_cases hnd : (m.nodes.map (·.label)).Nodup
-  · simp only [hnd, decide_true, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
-    rw [List.findSome?_eq_some_iff] at h
-    obtain ⟨_, nm, _, hnm_eq, hnm, _⟩ := h
-    have hnm_mem : nm ∈ m.nodes := by rw [hnm_eq]; simp
+  · simp only [hnd, decide_true, Bool.not_true, Bool.false_eq_true, ↓reduceIte, List.mem_flatMap] at h
+    obtain ⟨nm, hnm_mem, hnm⟩ := h
     split at hnm
     · rename_i htbl
       simp only [Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true', List.isEmpty_eq_false_iff] at htbl
-      rw [List.findSome?_eq_some_iff] at hnm
-      obtain ⟨_, em, _, hem_eq, hem, _⟩ := hnm
-      have hem_mem : em ∈ m.edges := by rw [hem_eq]; simp
+      rw [List.mem_flatMap] at hnm
+      obtain ⟨em, hem_mem, hem⟩ := hnm
       split at hem
       · rename_i hetbl
         simp only [beq_iff_eq] at hetbl
-        split at hem
-        · rename_i hsrc
-          simp only [Bool.and_eq_true, beq_iff_eq] at hsrc
-          simp only [Option.some.injEq] at hem
-          exact ⟨hnd, nm, hnm_mem, em, hem_mem, htbl.1, hetbl, htbl.2, Or.inl ⟨hsrc.1, hsrc.2, hem.symm⟩⟩
-        · split at hem
+        rw [List.mem_append] at hem
+        rcases hem with h1 | h2
+        · split at h1
+          · rename_i hsrc
+            simp only [Bool.and_eq_true, beq_iff_eq] at hsrc
+            simp only [List.mem_singleton] at h1
+            exact ⟨hnd, nm, hnm_mem, em, hem_mem, htbl.1, hetbl, htbl.2, Or.inl ⟨hsrc.1, hsrc.2, h1⟩⟩
+          · cases h1
+        · split at h2
           · rename_i htgt
             simp only [Bool.and_eq_true, beq_iff_eq] at htgt
-            simp only [Option.some.injEq] at hem
-            exact ⟨hnd, nm, hnm_mem, em, hem_mem, htbl.1, hetbl, htbl.2, Or.inr ⟨htgt.1, htgt.2, hem.symm⟩⟩
-          · cases hem
+            simp only [List.mem_singleton] at h2
+            exact ⟨hnd, nm, hnm_mem, em, hem_mem, htbl.1, hetbl, htbl.2, Or.inr ⟨htgt.1, htgt.2, h2⟩⟩
+          · cases h2
       · cases hem
     · cases hnm
   · simp [hnd] at h
@@ -612,7 +618,7 @@ private theorem findElimSplit_spec {m : Mapping} {lvl : Nat}
       ∃ edgeTbl nodeTbl,
         pre0 ++ rest = pre ++ [.item (.table nodeTbl)] ++ post ∧
         (i, edgeTbl) ∈ tablePositions 0 pre ∧
-        findFkEdge m edgeTbl nodeTbl = some pairs ∧
+        pairs ∈ findFkEdges m edgeTbl nodeTbl ∧
         hasAllKeyEqs lvl i (fromsWidth pre) filter pairs = true ∧
         onlyKeyOutItems lvl (fromsWidth pre) (lvl + 1) (pairs.map Prod.fst) items = true ∧
         onlyKeyFroms lvl (fromsWidth pre) lvl (pairs.map Prod.fst) post = true ∧
@@ -632,34 +638,32 @@ private theorem findElimSplit_spec {m : Mapping} {lvl : Nat}
       | table nodeTbl =>
         simp only [findElimSplit] at h
         cases hhit : ((tablePositions 0 pre0).findSome? fun x =>
-          match findFkEdge m x.2 nodeTbl with
-          | some pairs =>
+          (findFkEdges m x.2 nodeTbl).findSome? fun pairs =>
             if hasAllKeyEqs lvl x.1 (fromsWidth pre0) filter pairs &&
                onlyKeyOutItems lvl (fromsWidth pre0) (lvl + 1) (pairs.map Prod.fst) items &&
                onlyKeyFroms lvl (fromsWidth pre0) lvl (pairs.map Prod.fst) post0 &&
                onlyKeyExprs lvl (fromsWidth pre0) (lvl + 1) (pairs.map Prod.fst) filter &&
                onlyKeyOptExprs lvl (fromsWidth pre0) (lvl + 1) (pairs.map Prod.fst) gb then
               some (x.1, pairs, pre0, post0)
-            else none
-          | none => none) with
+            else none) with
         | some res =>
           simp only [hhit, Option.some.injEq] at h
           subst h
           rw [List.findSome?_eq_some_iff] at hhit
           obtain ⟨_, ⟨i', edgeTbl⟩, _, hpos_eq, hmatch, _⟩ := hhit
           have hpos_mem : (i', edgeTbl) ∈ tablePositions 0 pre0 := by rw [hpos_eq]; simp
-          dsimp only at hmatch
-          split at hmatch
-          · rename_i pairs' hfk
-            split at hmatch
-            · rename_i hcond
-              simp only [Option.some.injEq, Prod.mk.injEq] at hmatch
-              obtain ⟨rfl, rfl, rfl, rfl⟩ := hmatch
-              simp only [Bool.and_eq_true] at hcond
-              exact ⟨edgeTbl, nodeTbl, by simp, hpos_mem, hfk,
-                hcond.1.1.1.1, hcond.1.1.1.2, hcond.1.1.2, hcond.1.2, hcond.2⟩
-            · cases hmatch
-          · cases hmatch
+          rw [List.findSome?_eq_some_iff] at hmatch
+          obtain ⟨_, pairs', _, hfk_eq, hpair_match, _⟩ := hmatch
+          have hfk_mem : pairs' ∈ findFkEdges m edgeTbl nodeTbl := by rw [hfk_eq]; simp
+          dsimp only at hpair_match
+          split at hpair_match
+          · rename_i hcond
+            simp only [Option.some.injEq, Prod.mk.injEq] at hpair_match
+            obtain ⟨rfl, rfl, rfl, rfl⟩ := hpair_match
+            simp only [Bool.and_eq_true] at hcond
+            exact ⟨edgeTbl, nodeTbl, by simp, hpos_mem, hfk_mem,
+              hcond.1.1.1.1, hcond.1.1.1.2, hcond.1.1.2, hcond.1.2, hcond.2⟩
+          · cases hpair_match
         | none =>
           simp only [hhit] at h
           have := ih h; simpa [List.append_assoc] using this
@@ -870,11 +874,26 @@ private theorem remapPost_eval (db : Tables α) (lvl j i : Nat) (pairs : List (S
     (evalFroms db S fs [pre ++ [nr]]).map (fun r => r.drop (pre ++ [nr]).length) := by
   simpa using remapPost_eval_aux db lvl j i pairs S pre nr er hS hpre hij her hkv fs [] hok
 
-private theorem elimSelectStep_sound {m : Mapping} {db : Tables α}
+private theorem elimSelectStep_spec {m : Mapping} {db : Tables α}
     (hv : ValidDb m db) (href : RefIntegrity m db) :
     ∀ {S : Stack α} {q q' : Select},
       elimSelectStep m S.length q = some q' →
-      evalSelect db S q' = evalSelect db S q := by
+      evalSelect db S q' = evalSelect db S q ∧
+      ∀ d items froms filter grp ord off lim, q = .mk d items froms filter grp ord off lim →
+        ∃ items' froms' filter' grp',
+          q' = .mk d items' froms' filter' grp' ord off lim ∧
+          let kept1 := (evalFroms db S froms [[]]).filter fun lv => holdsAll db (S ++ [lv]) filter
+          let kept2 := (evalFroms db S froms' [[]]).filter fun lv => holdsAll db (S ++ [lv]) filter'
+          let groups1 : List (Level α × List (Level α)) := match grp with
+            | none => kept1.map fun lv => (lv, [lv])
+            | some [] => [(kept1.headD [], kept1)]
+            | some ks => (groupBy (fun lv => evalKeys db (S ++ [lv]) ks) kept1).map fun g => (g.headD [], g)
+          let groups2 : List (Level α × List (Level α)) := match grp' with
+            | none => kept2.map fun lv => (lv, [lv])
+            | some [] => [(kept2.headD [], kept2)]
+            | some ks => (groupBy (fun lv => evalKeys db (S ++ [lv]) ks) kept2).map fun g => (g.headD [], g)
+          groups2.map (fun p => evalItems db (S ++ [p.1]) p.2 items') =
+          groups1.map (fun p => evalItems db (S ++ [p.1]) p.2 items) := by
   intro S q q' hstep
   cases q with
   | unionAll _ _ _ => simp [elimSelectStep] at hstep
@@ -890,9 +909,25 @@ private theorem elimSelectStep_sound {m : Mapping} {db : Tables α}
         findElimSplit_spec hsplit
       simp only [List.nil_append] at hfroms_eq
       subst hfroms_eq
-      obtain ⟨hnd, nm, hnm, em, hem, hntbl, hetbl, _, hdir⟩ := findFkEdge_spec hfk
+      obtain ⟨hnd, nm, hnm, em, hem, hntbl, hetbl, _, hdir⟩ := findFkEdges_spec hfk
       let lvl := S.length
       let j := fromsWidth pre
+      let filter' := filter.filter fun e => !isElimKeyEq lvl i j pairs e
+      have hok_filt' : onlyKeyExprs lvl j (lvl + 1) (pairs.map Prod.fst) filter' = true := by
+        have hsub : ∀ es : List Expr,
+            onlyKeyExprs lvl j (lvl + 1) (pairs.map Prod.fst) es = true →
+            onlyKeyExprs lvl j (lvl + 1) (pairs.map Prod.fst) (es.filter fun e => !isElimKeyEq lvl i j pairs e) = true := by
+          intro es; induction es with
+          | nil => intro _; rfl
+          | cons e rest ih =>
+            intro h
+            simp only [onlyKeyExprs, exprsAllCols_cons, Bool.and_eq_true] at h
+            simp only [List.filter_cons]
+            split
+            · simp only [onlyKeyExprs, exprsAllCols_cons, Bool.and_eq_true]
+              exact ⟨h.1, ih h.2⟩
+            · exact ih h.2
+        exact hsub filter hok_filt
       have ⟨hij, hpre_er⟩ := evalFroms_tablePositions db S pre 0 [[]] (by simp) i edgeTbl hpos
       simp only [Nat.zero_add] at hij
       -- For every pre-row lv_pre ∈ evalFroms db S pre [[]], there is a unique matching nr0 ∈ db nodeTbl
@@ -900,7 +935,7 @@ private theorem elimSelectStep_sound {m : Mapping} {db : Tables α}
           ((evalFroms db S (pre ++ [.item (.table nodeTbl)] ++ post) [[]]).filter
             fun lv => holdsAll db (S ++ [lv]) filter)
           ((evalFroms db S (pre ++ remapFroms lvl j i lvl pairs post) [[]]).filter
-            fun lv => holdsAll db (S ++ [lv]) (remapExprs lvl j i (lvl + 1) pairs filter)) := by
+            fun lv => holdsAll db (S ++ [lv]) (remapExprs lvl j i (lvl + 1) pairs filter')) := by
         rw [evalFroms_append, evalFroms_append, evalFroms_append,
             evalFroms_flatMap db S post,
             evalFroms_flatMap db S (remapFroms lvl j i lvl pairs post)]
@@ -919,7 +954,7 @@ private theorem elimSelectStep_sound {m : Mapping} {db : Tables α}
                   (evalFroms db S post [x]).filter fun lv => holdsAll db (S ++ [lv]) filter)
               (pres.flatMap fun lv_pre =>
                 (evalFroms db S (remapFroms lvl j i lvl pairs post) [lv_pre]).filter fun lv =>
-                  holdsAll db (S ++ [lv]) (remapExprs lvl j i (lvl + 1) pairs filter)) := by
+                  holdsAll db (S ++ [lv]) (remapExprs lvl j i (lvl + 1) pairs filter')) := by
           intro pres hpres
           induction pres with
           | nil => exact Forall2.nil
@@ -942,15 +977,17 @@ private theorem elimSelectStep_sound {m : Mapping} {db : Tables α}
                 subst heq
                 exact ⟨em.targetKey, hlen, hp, nr0, hnr0, hkeq⟩
             obtain ⟨nr0, hnr0_mem, hnr0_keq⟩ := hnr0_ex
-            have hkv : ∀ pk fk, (pk, fk) ∈ pairs → nr0 pk = er fk := by
+            have hkv_some : ∀ pk fk, (pk, fk) ∈ pairs → ∃ v, nr0 pk = some v ∧ er fk = some v := by
               rw [hpairs_eq]
-              have hkeq := (keyEq_eq_iff _ _).mp hnr0_keq
+              have ⟨hmap_eq, hsome_all⟩ := (keyEq_eq_iff _ _).mp hnr0_keq
               have hzip : ∀ (ks fks : List String), ks.length = fks.length →
-                  ks.map nr0 = fks.map er → ∀ pk fk, (pk, fk) ∈ ks.zip fks → nr0 pk = er fk := by
+                  ks.map nr0 = fks.map er →
+                  (∀ c ∈ ks.map nr0, c.isSome = true) →
+                  ∀ pk fk, (pk, fk) ∈ ks.zip fks → ∃ v, nr0 pk = some v ∧ er fk = some v := by
                 intro ks; induction ks with
-                | nil => intro fks _ _ _ _ h; cases h
+                | nil => intro fks _ _ _ _ _ h; cases h
                 | cons k ks ihz =>
-                  intro fks hlf hm pk fk hmem
+                  intro fks hlf hm hs pk fk hmem
                   cases fks with
                   | nil => cases hlf
                   | cons f fs =>
@@ -958,9 +995,14 @@ private theorem elimSelectStep_sound {m : Mapping} {db : Tables α}
                     simp only [List.map_cons, List.cons.injEq] at hm
                     simp only [List.zip_cons_cons, List.mem_cons, Prod.mk.injEq] at hmem
                     rcases hmem with ⟨rfl, rfl⟩ | hmem
-                    · exact hm.1
-                    · exact ihz fs hlf hm.2 pk fk hmem
-              exact hzip nm.key fkCols hlen_fk hkeq.1
+                    · have hk_some : (nr0 pk).isSome = true := hs (nr0 pk) (by simp)
+                      cases hv0 : nr0 pk with
+                      | none => simp [hv0] at hk_some
+                      | some v => exact ⟨v, rfl, hm.1.symm.trans hv0⟩
+                    · exact ihz fs hlf hm.2 (fun c hc => hs c (by simp [hc])) pk fk hmem
+              exact hzip nm.key fkCols hlen_fk hmap_eq hsome_all
+            have hkv : ∀ pk fk, (pk, fk) ∈ pairs → nr0 pk = er fk := fun pk fk h => by
+              obtain ⟨v, h1, h2⟩ := hkv_some pk fk h; rw [h1, h2]
             -- Show only nr = nr0 survives `holdsAll ... filter` in `(db nodeTbl).flatMap`
             have hpw_nm := (hv.1 nm hnm).2
             rw [← hntbl]
@@ -1059,26 +1101,79 @@ private theorem elimSelectStep_sound {m : Mapping} {db : Tables α}
                 obtain ⟨a, ha, ext, rfl, _⟩ := evalFroms_prefix_acc db S (remapFroms lvl j i lvl pairs post) _ y hy
                 simp only [List.mem_singleton] at ha; subst ha
                 exact ⟨ext, rfl⟩
-            -- Filter preserves Forall2 when predicates agree
+            -- Filter preserves Forall2 when predicates agree (dropping eliminated non-NULL PK=FK equalities)
+            have hdrop_keyEq : ∀ (a : Level α),
+                (∃ ext, a = lv_pre ++ [nr0] ++ ext) →
+                holdsAll db (S ++ [a]) filter' = holdsAll db (S ++ [a]) filter := by
+              intro a ⟨ext, ha⟩
+              subst ha
+              have hgetS : (S ++ [lv_pre ++ [nr0] ++ ext])[lvl]? = some (lv_pre ++ [nr0] ++ ext) := by
+                simp [lvl]
+              have hi_a : (lv_pre ++ [nr0] ++ ext)[i]? = some er := by
+                rw [List.append_assoc, List.getElem?_append_left (by omega)]; exact her_get
+              have hj_a : (lv_pre ++ [nr0] ++ ext)[j]? = some nr0 := by
+                rw [List.append_assoc, List.getElem?_append_right (by omega), show j - lv_pre.length = 0 by omega]
+                simp
+              have helim_true : ∀ e, isElimKeyEq lvl i j pairs e = true →
+                  isTrue (evalExpr db (S ++ [lv_pre ++ [nr0] ++ ext]) [] e) = true := by
+                intro e he
+                simp only [isElimKeyEq, List.any_eq_true] at he
+                obtain ⟨⟨pk, fk⟩, hmem_p, heq_e⟩ := he
+                obtain ⟨v, hnr_v, her_v⟩ := hkv_some pk fk hmem_p
+                cases e with
+                | cmp op e1 e2 =>
+                  cases op with
+                  | eq =>
+                    cases e1 with
+                    | col l1 p1 c1 =>
+                      cases e2 with
+                      | col l2 p2 c2 =>
+                        simp only [isKeyEqExpr, Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq] at heq_e
+                        simp only [evalExpr, lookupCol]
+                        rcases heq_e with ⟨⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩ | ⟨⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩
+                        · simp only [hgetS, hi_a, hj_a, her_v, hnr_v]
+                          exact (isTrue_cmpCell_eq_iff _ _).mpr ⟨v, rfl, rfl⟩
+                        · simp only [hgetS, hi_a, hj_a, her_v, hnr_v]
+                          exact (isTrue_cmpCell_eq_iff _ _).mpr ⟨v, rfl, rfl⟩
+                      | _ => simp [isKeyEqExpr] at heq_e
+                    | _ => simp [isKeyEqExpr] at heq_e
+                  | _ => simp [isKeyEqExpr] at heq_e
+                | _ => simp [isKeyEqExpr] at heq_e
+              have haux_filt : ∀ es : List Expr,
+                  holdsAll db (S ++ [lv_pre ++ [nr0] ++ ext]) (es.filter fun e => !isElimKeyEq lvl i j pairs e) =
+                  holdsAll db (S ++ [lv_pre ++ [nr0] ++ ext]) es := by
+                intro es; induction es with
+                | nil => rfl
+                | cons e rest ih =>
+                  simp only [List.filter_cons, holdsAll]
+                  cases he : isElimKeyEq lvl i j pairs e with
+                  | false => simp only [Bool.not_false, ↓reduceIte, holdsAll, ih]
+                  | true => simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, helim_true e he, Bool.true_and, ih]
+              exact haux_filt filter
             have hfilt_for : ∀ {l1 l2 : List (Level α)},
+                (∀ x ∈ l1, ∃ ext, x = lv_pre ++ [nr0] ++ ext) →
                 Forall2 (fun lv1 lv2 => StackRemap lvl j i pairs (S ++ [lv1]) (S ++ [lv2])) l1 l2 →
                 Forall2 (fun lv1 lv2 => StackRemap lvl j i pairs (S ++ [lv1]) (S ++ [lv2]))
                   (l1.filter fun lv => holdsAll db (S ++ [lv]) filter)
-                  (l2.filter fun lv => holdsAll db (S ++ [lv]) (remapExprs lvl j i (lvl + 1) pairs filter)) := by
-              intro l1 l2 hrel
+                  (l2.filter fun lv => holdsAll db (S ++ [lv]) (remapExprs lvl j i (lvl + 1) pairs filter')) := by
+              intro l1 l2 hl1 hrel
               induction hrel with
               | nil => exact Forall2.nil
               | @cons a b _ _ h1 _ ihf =>
-                have heq_f : holdsAll db (S ++ [b]) (remapExprs lvl j i (lvl + 1) pairs filter) =
+                have heq_f : holdsAll db (S ++ [b]) (remapExprs lvl j i (lvl + 1) pairs filter') =
                     holdsAll db (S ++ [a]) filter := by
                   have hRa : RemapRel lvl j i pairs (lvl + 1) (S ++ [a]) (S ++ [b]) :=
                     ⟨by simp [lvl], by omega, fun h => by omega, fun _ => h1⟩
-                  rw [holdsAll_eq_evalValues, holdsAll_eq_evalValues,
-                    evalValues_mapCols (remap_spec db lvl j i pairs) hRa Forall2.nil filter hok_filt]
+                  rw [holdsAll_eq_evalValues,
+                    evalValues_mapCols (remap_spec db lvl j i pairs) hRa Forall2.nil filter' hok_filt',
+                    ← holdsAll_eq_evalValues, hdrop_keyEq a (hl1 a (List.mem_cons_self ..))]
                 rw [List.filter_cons, List.filter_cons, heq_f]
-                cases holdsAll db (S ++ [a]) filter <;> simp [ihf]
-                exact Forall2.cons h1 ihf
-            exact hfilt_for hrel_post
+                have ih := ihf (fun x hx => hl1 x (List.mem_cons_of_mem _ hx))
+                cases holdsAll db (S ++ [a]) filter <;> simp [ih]
+                exact Forall2.cons h1 ih
+            exact hfilt_for (fun x hx => by
+              obtain ⟨a, ha, ext, rfl, _⟩ := evalFroms_prefix_acc db S post _ x hx
+              simp only [List.mem_singleton] at ha; subst ha; exact ⟨ext, rfl⟩) hrel_post
         apply hgo
         intro lv_pre hlv
         obtain ⟨a, ha, ext, rfl, hlen⟩ := evalFroms_prefix_acc db S pre [[]] lv_pre hlv
@@ -1087,12 +1182,11 @@ private theorem elimSelectStep_sound {m : Mapping} {db : Tables α}
         obtain ⟨er, her, hget⟩ := hpre_er ext hlv
         rw [← hetbl] at her
         exact ⟨hlen, er, her, hget⟩
-      -- Now finish evalSelect using hkept_rel!
-      unfold evalSelect
+      -- Now finish evalSelect (and ungrouped pre-sort rows) using hkept_rel!
       let kept1 := (evalFroms db S (pre ++ [.item (.table nodeTbl)] ++ post) [[]]).filter
         fun lv => holdsAll db (S ++ [lv]) filter
       let kept2 := (evalFroms db S (pre ++ remapFroms lvl j i lvl pairs post) [[]]).filter
-        fun lv => holdsAll db (S ++ [lv]) (remapExprs lvl j i (lvl + 1) pairs filter)
+        fun lv => holdsAll db (S ++ [lv]) (remapExprs lvl j i (lvl + 1) pairs filter')
       have hout_eq : ∀ {gs1 gs2 : List (Level α × List (Level α))},
           Forall2 (fun p1 p2 =>
             StackRemap lvl j i pairs (S ++ [p1.1]) (S ++ [p2.1]) ∧
@@ -1129,7 +1223,6 @@ private theorem elimSelectStep_sound {m : Mapping} {db : Tables α}
         | cons h1 _ => exact h1
       cases gb with
       | none =>
-        simp only [optExprsMapCols]
         have hmk_none : ∀ {l1 l2 : List (Level α)},
             Forall2 (fun lv1 lv2 => StackRemap lvl j i pairs (S ++ [lv1]) (S ++ [lv2])) l1 l2 →
             Forall2 (fun p1 p2 =>
@@ -1139,19 +1232,27 @@ private theorem elimSelectStep_sound {m : Mapping} {db : Tables α}
           intro l1 l2 h; induction h with
           | nil => exact Forall2.nil
           | cons h1 _ ih => exact Forall2.cons ⟨h1, Forall2.cons h1 Forall2.nil⟩ ih
-        rw [hout_eq (hmk_none hkept_rel)]
+        have hpre := hout_eq (hmk_none hkept_rel)
+        refine ⟨?_, ?_⟩
+        · unfold evalSelect; simp only [optExprsMapCols]; rw [hpre]
+        · intro d' items' froms' filter'' grp' ord' off' lim' hq
+          cases hq
+          exact ⟨_, _, _, none, rfl, hpre⟩
       | some ks =>
         cases ks with
         | nil =>
-          simp only [optExprsMapCols, exprsMapCols]
           have hgs : Forall2 (fun p1 p2 =>
               StackRemap lvl j i pairs (S ++ [p1.1]) (S ++ [p2.1]) ∧
               Forall2 (fun lv1 lv2 => StackRemap lvl j i pairs (S ++ [lv1]) (S ++ [lv2])) p1.2 p2.2)
               [(kept1.headD [], kept1)] [(kept2.headD [], kept2)] :=
             Forall2.cons ⟨hheadD_for hkept_rel, hkept_rel⟩ Forall2.nil
-          rw [hout_eq hgs]
+          have hpre := hout_eq hgs
+          refine ⟨?_, ?_⟩
+          · unfold evalSelect; simp only [optExprsMapCols, exprsMapCols]; rw [hpre]
+          · intro d' items' froms' filter'' grp' ord' off' lim' hq
+            cases hq
+            exact ⟨_, _, _, some [], rfl, hpre⟩
         | cons k rest =>
-          simp only [optExprsMapCols, exprsMapCols]
           have hkey_eq : ∀ lv1 lv2,
               StackRemap lvl j i pairs (S ++ [lv1]) (S ++ [lv2]) →
               evalKeys db (S ++ [lv2]) (remapExpr lvl j i (lvl + 1) pairs k :: remapExprs lvl j i (lvl + 1) pairs rest) =
@@ -1173,9 +1274,21 @@ private theorem elimSelectStep_sound {m : Mapping} {db : Tables α}
             intro g1 g2 h; induction h with
             | nil => exact Forall2.nil
             | cons h1 _ ih => exact Forall2.cons ⟨hheadD_for h1, h1⟩ ih
-          rw [hout_eq (hmk_some hgb_for)]
+          have hpre := hout_eq (hmk_some hgb_for)
+          refine ⟨?_, ?_⟩
+          · unfold evalSelect; simp only [optExprsMapCols, exprsMapCols]; rw [hpre]
+          · intro d' items' froms' filter'' grp' ord' off' lim' hq
+            cases hq
+            exact ⟨_, _, _, some (remapExpr lvl j i (lvl + 1) pairs k :: remapExprs lvl j i (lvl + 1) pairs rest),
+              rfl, hpre⟩
 
-private theorem elimSelectLoop_sound {m : Mapping} {db : Tables α}
+theorem elimSelectStep_sound {m : Mapping} {db : Tables α}
+    (hv : ValidDb m db) (href : RefIntegrity m db) {S : Stack α} {q q' : Select}
+    (h : elimSelectStep m S.length q = some q') :
+    evalSelect db S q' = evalSelect db S q :=
+  (elimSelectStep_spec hv href h).1
+
+theorem elimSelectLoop_sound {m : Mapping} {db : Tables α}
     (hv : ValidDb m db) (href : RefIntegrity m db) :
     ∀ (n : Nat) (S : Stack α) (q : Select),
       evalSelect db S (elimSelectLoop m S.length n q) = evalSelect db S q
@@ -1186,6 +1299,38 @@ private theorem elimSelectLoop_sound {m : Mapping} {db : Tables α}
     | none => rfl
     | some q' =>
       rw [elimSelectLoop_sound hv href n S q', elimSelectStep_sound hv href h]
+
+theorem elimSelectLoop_mk {m : Mapping} {db : Tables α}
+    (hv : ValidDb m db) (href : RefIntegrity m db) :
+    ∀ (n : Nat) (S : Stack α) (d : Bool) (items : List (Expr × String))
+      (froms : List From) (filter : List Expr) (grp : Option (List Expr))
+      (ord : List (Nat × GraphIR.SortDir × GraphIR.NullsOrder)) (off : Nat) (lim : Option Nat),
+      ∃ items' froms' filter' grp',
+        elimSelectLoop m S.length n (.mk d items froms filter grp ord off lim) =
+          .mk d items' froms' filter' grp' ord off lim ∧
+        let kept1 := (evalFroms db S froms [[]]).filter fun lv => holdsAll db (S ++ [lv]) filter
+        let kept2 := (evalFroms db S froms' [[]]).filter fun lv => holdsAll db (S ++ [lv]) filter'
+        let groups1 : List (Level α × List (Level α)) := match grp with
+          | none => kept1.map fun lv => (lv, [lv])
+          | some [] => [(kept1.headD [], kept1)]
+          | some ks => (groupBy (fun lv => evalKeys db (S ++ [lv]) ks) kept1).map fun g => (g.headD [], g)
+        let groups2 : List (Level α × List (Level α)) := match grp' with
+          | none => kept2.map fun lv => (lv, [lv])
+          | some [] => [(kept2.headD [], kept2)]
+          | some ks => (groupBy (fun lv => evalKeys db (S ++ [lv]) ks) kept2).map fun g => (g.headD [], g)
+        groups2.map (fun p => evalItems db (S ++ [p.1]) p.2 items') =
+        groups1.map (fun p => evalItems db (S ++ [p.1]) p.2 items)
+  | 0, _, _, items, froms, filter, grp, _, _, _ => ⟨items, froms, filter, grp, rfl, rfl⟩
+  | n + 1, S, d, items, froms, filter, grp, ord, off, lim => by
+    unfold elimSelectLoop
+    cases h : elimSelectStep m S.length (.mk d items froms filter grp ord off lim) with
+    | none => exact ⟨items, froms, filter, grp, rfl, rfl⟩
+    | some q' =>
+      obtain ⟨items₁, froms₁, filter₁, grp₁, rfl, heq₁⟩ :=
+        (elimSelectStep_spec hv href h).2 d items froms filter grp ord off lim rfl
+      obtain ⟨items₂, froms₂, filter₂, grp₂, hloop, heq₂⟩ :=
+        elimSelectLoop_mk hv href n S d items₁ froms₁ filter₁ grp₁ ord off lim
+      exact ⟨items₂, froms₂, filter₂, grp₂, hloop, heq₂.trans heq₁⟩
 
 /-! ## Soundness of recursive descent `joinElim` -/
 

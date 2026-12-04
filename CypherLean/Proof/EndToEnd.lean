@@ -82,38 +82,39 @@ theorem compileOptimized_verified {req : Request} {choice : Sql.PlanChoice} {q' 
     rw [optimizeWith_correct req.mapping db hv href choice q]
     exact heval db hv
 
-/-- `compileOptimized`, then join the outermost base tables in the order
-`choice.join` asks for. -/
+/-- `compileOptimized`, then eliminate any leading unused node joins (`j < i`) and
+join the remaining outermost base tables in the order `choice.join` asks for. -/
 def compileChosen (req : Request) (choice : Sql.PlanChoice := {}) : Except String Sql.Query := do
   let q ← compileOptimized req choice
-  pure (Sql.checkedQuery req.mapping q (Sql.joinOrderTop choice.join q))
+  pure (Sql.checkedQuery req.mapping q (Sql.chooseTopPlan req.mapping choice.join q))
 
-/-- `compileOptimizedUnchecked` with the outermost join order of `choice`. -/
+/-- `compileOptimizedUnchecked` with leading-node elimination and the outermost join order of `choice`. -/
 def compileChosenUnchecked (req : Request) (choice : Sql.PlanChoice := {}) :
     Except String Sql.Query := do
   let q ← compileOptimizedUnchecked req choice
-  pure (Sql.joinOrderTop choice.join q)
+  pure (Sql.chooseTopPlan req.mapping choice.join q)
 
 /-- **`compileChosen_verified`**: the compiled query is a `compileOptimized` result
-`q` (so `compileOptimized_verified` gives its exact meaning) with its outermost
-joins reordered. On every database the reordered query returns what `q`
-returns from some permutation of `q`'s rows before sorting: the same rows with
-the same duplicate counts, ordered by the same `ORDER BY`, with ties possibly in
-another order. -/
+`q` (so `compileOptimized_verified` gives its exact meaning) with leading unused
+endpoint joins eliminated and its outermost joins reordered. On every valid database
+satisfying referential integrity, the compiled query returns what `q` returns from
+some permutation of `q`'s rows before sorting: the same rows with the same duplicate
+counts, ordered by the same `ORDER BY`, with ties possibly in another order. -/
 theorem compileChosen_verified {req : Request} {choice : Sql.PlanChoice} {q' : Sql.Query}
     (h : compileChosen req choice = .ok q') :
     ∃ q, compileOptimized req choice = .ok q ∧ Sql.ResultContract req.mapping q' ∧
       q'.outputNames = q.outputNames ∧
       ∀ {α} [Scalar α] [DecidableEq α] (db : Tables α),
+        ValidDb req.mapping db → RefIntegrity req.mapping db →
         ∃ rows, rows.Perm (Sql.preRows db [] q) ∧ Sql.evalQuery db q' = Sql.finishRows q rows := by
   simp only [compileChosen, bind_ok, pure_ok] at h
   obtain ⟨q, hq, rfl⟩ := h
   refine ⟨q, hq, Sql.ResultContract_checkedQuery (compileOptimized_verified hq).1, ?_, ?_⟩
-  · exact Sql.checkedQuery_preserves Sql.Select.outputNames (Sql.joinOrderTop_outputNames _ q)
-  · intro α _ _ db
+  · exact Sql.checkedQuery_preserves Sql.Select.outputNames (Sql.chooseTopPlan_outputNames _ _ q)
+  · intro α _ _ db hv href
     unfold Sql.checkedQuery
     split
-    · exact Sql.joinOrderTop_answers db choice.join q
+    · exact Sql.chooseTopPlan_answers hv href choice.join q
     · exact ⟨_, List.Perm.refl _, (Sql.finishRows_preRows db [] q).symm⟩
 
 /-- **`compileChosen_observable`**: a client cannot tell the compiled query from
@@ -121,19 +122,20 @@ the `compileOptimized` query `q`, whose meaning `compileOptimized_verified` give
 exactly. Without `LIMIT` and `OFFSET` they return the same rows with the same
 duplicate counts; in every case they hold rows with equal sort keys at every
 position; and when equal sort keys force equal rows they return the same list
-(`Sql.joinOrderTop_observable`). This assumes `Scalar.order` is a total preorder
+(`Sql.chooseTopPlan_observes`). This assumes `Scalar.order` is a total preorder
 (`Scalar.OrderLaws`), as `ORDER BY` requires. -/
 theorem compileChosen_observable {req : Request} {choice : Sql.PlanChoice} {q' : Sql.Query}
     (h : compileChosen req choice = .ok q') :
     ∃ q, compileOptimized req choice = .ok q ∧
       ∀ {α} [Scalar α] [DecidableEq α], Scalar.OrderLaws α → ∀ db : Tables α,
+        ValidDb req.mapping db → RefIntegrity req.mapping db →
         Sql.Observes q (Sql.evalQuery db q') (Sql.evalQuery db q) := by
   simp only [compileChosen, bind_ok, pure_ok] at h
   obtain ⟨q, hq, rfl⟩ := h
-  refine ⟨q, hq, fun hl db => ?_⟩
+  refine ⟨q, hq, fun hl db hv href => ?_⟩
   unfold Sql.checkedQuery
   split
-  · exact Sql.joinOrderTop_observes hl db choice.join q
+  · exact Sql.chooseTopPlan_observes hl hv href choice.join q
   · exact Sql.Observes.refl hl q _
 
 /-- Full end-to-end Cypher AST → Graph IR → SQL IR → Optimized SQL IR compiler. -/

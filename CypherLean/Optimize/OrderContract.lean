@@ -346,11 +346,12 @@ variable {α : Type} [Scalar α] [DecidableEq α]
 
 /-- **`joinOrderTop_observable`**: the query with its outermost joins reordered is
 observably the same as the original, and equal to it when equal sort keys force
-equal rows. A grouped query or a `UNION ALL` is never reordered. -/
+equal rows. -/
 theorem joinOrderTop_observable (hl : Scalar.OrderLaws α) (db : Tables α) (choose : JoinChooser)
     (d : Bool) (items : List (Expr × String)) (froms : List From) (filter : List Expr)
-    (ord : List (Nat × SortDir × NullsOrder)) (off : Nat) (lim : Option Nat) :
-    let q : Query := .mk d items froms filter none ord off lim
+    (grp : Option (List Expr)) (ord : List (Nat × SortDir × NullsOrder))
+    (off : Nat) (lim : Option Nat) :
+    let q : Query := .mk d items froms filter grp ord off lim
     Observable ord off lim (evalQuery db (joinOrderTop choose q)) (evalQuery db q) ∧
       ((∀ x ∈ preRows db [] q, ∀ y ∈ preRows db [] q, Ties ord x y → x = y) →
         evalQuery db (joinOrderTop choose q) = evalQuery db q) := by
@@ -362,13 +363,13 @@ theorem joinOrderTop_observable (hl : Scalar.OrderLaws α) (db : Tables α) (cho
   exact window_orderRows_eq hl ord off lim hp
     (fun x hx y hy => hk x (hp.mem_iff.mp hx) y (hp.mem_iff.mp hy))
 
-/-- What a client can tell apart in the results of `q`: for an ungrouped
-`SELECT`, the observable contract of its `ORDER BY`, `OFFSET` and `LIMIT`;
-otherwise the exact list. -/
+/-- What a client can tell apart in the results of `q`: for a `SELECT`, the
+observable contract of its `ORDER BY`, `OFFSET` and `LIMIT`; for `UNION ALL`,
+the exact list. -/
 def Observes (q : Query) (a b : List (OutRow α)) : Prop :=
   match q with
-  | .mk _ _ _ _ none ord off lim => Observable ord off lim a b
-  | _ => a = b
+  | .mk _ _ _ _ _ ord off lim => Observable ord off lim a b
+  | .unionAll .. => a = b
 
 theorem Forall2.refl_ties (hl : Scalar.OrderLaws α) (keys : List (Nat × SortDir × NullsOrder)) :
     ∀ l : List (OutRow α), Forall2 (Ties keys) l l
@@ -387,14 +388,9 @@ theorem joinOrderTop_observes (hl : Scalar.OrderLaws α) (db : Tables α) (choos
     (q : Query) : Observes q (evalQuery db (joinOrderTop choose q)) (evalQuery db q) := by
   cases q with
   | unionAll names a b =>
-    show evalQuery db (swapsSelect 0 _ _) = _
-    rw [swapsSelect_unionAll]
+    simp only [Observes, joinOrderTop, joinOrderSelect, swapsSelect_unionAll]
   | mk d items froms filter grp ord off lim =>
-    cases grp with
-    | some ks =>
-      show evalQuery db (swapsSelect 0 _ _) = _
-      rw [swapsSelect_grouped]
-    | none => exact (joinOrderTop_observable hl db choose d items froms filter ord off lim).1
+    exact (joinOrderTop_observable hl db choose d items froms filter grp ord off lim).1
 
 end Sql
 

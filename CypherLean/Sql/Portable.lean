@@ -1,6 +1,7 @@
 import CypherLean.Mapping
 import CypherLean.Sql.Values
 import CypherLean.Cypher.Functions
+import CypherLean.Optimize.InnerJoin
 
 /-!
 # Native SQL for a declared profile
@@ -1136,13 +1137,16 @@ partial def renderSelect (d : Dialect) (m : Mapping) (outer : Stack) (want : Opt
             | .date => pure .date | .timestamp => pure .localdatetime
             | ty => unsupported d s!"column type {repr ty}"
           pure (c.name, ty)
-        let exprs := cols.map fun (n, ty) =>
-          if ty == .localdatetime then
-            -- A stored TIMESTAMP becomes a day count and a nanosecond of the day.
-            let (days, nanos) := ofTimestamp d (ident n)
-            s!"CASE WHEN {ident n} IS NULL THEN NULL ELSE ARRAY[{days}, {nanos}] END AS {ident n}"
-          else ident n
-        fromSql := fromSql ++ [s!"(SELECT {comma exprs} FROM {ident n}) AS {a}"]
+        let relSql := if cols.any (·.2 == .localdatetime) then
+            let exprs := cols.map fun (n, ty) =>
+              if ty == .localdatetime then
+                -- A stored TIMESTAMP becomes a day count and a nanosecond of the day.
+                let (days, nanos) := ofTimestamp d (ident n)
+                s!"CASE WHEN {ident n} IS NULL THEN NULL ELSE ARRAY[{days}, {nanos}] END AS {ident n}"
+              else ident n
+            s!"(SELECT {comma exprs} FROM {ident n}) AS {a}"
+          else s!"{ident n} AS {a}"
+        fromSql := fromSql ++ [relSql]
         level := level ++ [cols.map fun (n, t) => (n, ⟨s!"{a}.{ident n}", t⟩)]
       | .recTrail .. | .magicRecTrail .. => unsupported d "variable-length trail"
       | .reach .. => unsupported d "recursive reachability"
@@ -1160,7 +1164,24 @@ partial def renderSelect (d : Dialect) (m : Mapping) (outer : Stack) (want : Opt
     let projection ← (typed.zip types).mapM fun ((x, n), t) => do
       let _ ← sqlType d t
       pure s!"{← coerce d x t} AS {ident n}"
-    let wheres ← filters.mapM (predicate d m .none stack)
+    let canPlaceJoins := froms.all fun
+      | .item (.table _) | .item (.derived _) => true
+      | _ => false
+    let (fromClause, wheres) ← if canPlaceJoins && !fromSql.isEmpty then do
+        let (joins, whereExprs) := planJoinPredicates lvl froms filters
+        let mut clause := ""
+        for ((rel, (_, onExprs)), idx) in (fromSql.zip joins).zipIdx do
+          if idx == 0 then clause := "\nFROM\n  " ++ rel
+          else if onExprs.isEmpty then clause := clause ++ "\n  CROSS JOIN " ++ rel
+          else
+            let onSql ← onExprs.mapM (predicate d m .none stack)
+            clause := clause ++ s!"\n  INNER JOIN {rel} ON {String.intercalate " AND " onSql}"
+        let wheres ← whereExprs.mapM (predicate d m .none stack)
+        pure (clause, wheres)
+      else do
+        let clause := if fromSql.isEmpty then "" else "\nFROM\n  " ++ String.intercalate "\n  CROSS JOIN " fromSql
+        let wheres ← filters.mapM (predicate d m .none stack)
+        pure (clause, wheres)
     let groupKeys := items.zipIdx.filter (!hasAgg ·.1.1) |>.map (·.2 + 1)
     let groupSql ← match group with
       | some (k :: ks) =>
@@ -1172,7 +1193,7 @@ partial def renderSelect (d : Dialect) (m : Mapping) (outer : Stack) (want : Opt
     let rowOrd := if aggregated then s!"min({ord})" else ord
     let names := items.map (·.2)
     let core := s!"SELECT\n  {String.intercalate ",\n  " projection},\n  {rowOrd} AS {ordCol}" ++
-      (if fromSql.isEmpty then "" else "\nFROM\n  " ++ String.intercalate "\n  CROSS JOIN " fromSql) ++
+      fromClause ++
       (if wheres.isEmpty then "" else "\nWHERE " ++ String.intercalate " AND " wheres) ++ groupSql
     let cols := names.zip types
     -- DISTINCT keeps the first row of each set of equal rows.
