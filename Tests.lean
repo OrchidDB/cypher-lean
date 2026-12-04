@@ -629,6 +629,16 @@ def optimizationRegressions : IO Unit := do
       s!"Top-K pushdown did not push LIMIT 2 into both UNION ALL branches:\n{topKSql}"
     require (Sql.evalQuery db topKPushed == Sql.evalQuery db topKWrapped)
       "Top-K pushdown into UNION ALL changed result rows"
+    -- Pattern comprehension decorrelation:
+    let compQuery := "MATCH (a:Person) RETURN a.name AS person, [(a)-[:FOLLOWS]->(b:Person) | b.name] AS friends"
+    let compPlan ← elaborateCypher m (← parseWire compQuery)
+    let compRaw ← lowerPlan m compPlan
+    let compOpt ← compileChosen ⟨compPlan, m⟩
+    let compSql ← Sql.renderPostgres m compOpt
+    require ((compSql.splitOn "LEFT OUTER JOIN").length >= 2 && (compSql.splitOn "GROUP BY").length >= 2)
+      s!"pattern comprehension was not decorrelated into grouped LEFT JOIN:\n{compSql}"
+    require ((rowsOf compOpt).Perm (rowsOf compRaw) && !(rowsOf compOpt).isEmpty)
+      "decorrelated pattern comprehension returned different rows"
 
 def main : IO Unit := do
   let parser ← fixtures "tests/golden/parser.jsonl"

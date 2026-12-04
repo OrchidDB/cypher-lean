@@ -60,6 +60,7 @@ import CypherLean.Optimize.ConstProp
 import CypherLean.Optimize.RecTrailReduce
 import CypherLean.Optimize.Decorrelate
 import CypherLean.Optimize.CountDecorrelate
+import CypherLean.Optimize.SubqueryDecorrelate
 import CypherLean.Optimize.PullupDecorrelate
 import CypherLean.Optimize.UnionPullup
 import CypherLean.Optimize.RecPushdown

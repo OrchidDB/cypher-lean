@@ -447,7 +447,7 @@ def eqTrue : Option α → Option α → Bool
   | some x, some y => decide (x = y)
   | _, _ => false
 
-private theorem isTrue_cmp_eq (a b : Option α) : isTrue (cmpCell .eq a b) = eqTrue a b := by
+theorem isTrue_cmp_eq (a b : Option α) : isTrue (cmpCell .eq a b) = eqTrue a b := by
   cases a <;> cases b <;> simp [cmpCell, cmpVal, eqTrue, isTrue, truthOf, Scalar.truth_ofBool]
 
 private theorem corrEq_spec {p : Nat} {c : Expr} {t : Corr} (h : corrEq p c = some t) :
@@ -465,7 +465,7 @@ private theorem corrEq_spec {p : Nat} {c : Expr} {t : Corr} (h : corrEq p c = so
     · cases h
   · cases h
 
-private theorem splitConds_spec {p : Nat} : ∀ {conds : List Expr} {locals : List Expr} {corr : List Corr},
+theorem splitConds_spec {p : Nat} : ∀ {conds : List Expr} {locals : List Expr} {corr : List Corr},
     splitConds p conds = some (locals, corr) →
     exprsNoLevel 0 locals = true ∧ (∀ t ∈ corr, t.qo < p) ∧
     ∀ (db : Tables α) (T : Stack α), holdsAll db T conds =
@@ -514,7 +514,7 @@ private theorem eqTrue_step (a b : Option α) (A : Bool) (G F : List (Option α)
         simp [eqTrue, hxy, hyx]
 
 /-- A conjunction of equalities holds iff every value is present and they agree. -/
-private theorem all_eqTrue {β : Type} (xs : List β) (f g : β → Option α) :
+theorem all_eqTrue {β : Type} (xs : List β) (f g : β → Option α) :
     xs.all (fun t => eqTrue (f t) (g t)) =
       (xs.all (fun t => (f t).isSome) && decide (xs.map g = xs.map f)) := by
   induction xs with
@@ -523,7 +523,7 @@ private theorem all_eqTrue {β : Type} (xs : List β) (f g : β → Option α) :
     simp only [List.all_cons, List.map_cons, ih]
     exact eqTrue_step _ _ _ _ _
 
-private theorem groupBy_filter_key {β δ : Type} [DecidableEq δ] (k : β → δ) (K : δ) (d : β) :
+theorem groupBy_filter_key {β δ : Type} [DecidableEq δ] (k : β → δ) (K : δ) (d : β) :
     ∀ (n : Nat) (xs : List β), xs.length ≤ n →
     (groupBy k xs).filter (fun g => decide (k (g.headD d) = K)) =
       if (xs.filter (fun x => decide (k x = K))).isEmpty then []
@@ -566,7 +566,7 @@ private theorem lookupCell_cons_self (n : String) (v : Option α) (rest : OutRow
     lookupCell ((n, v) :: rest) n = v := by
   simp [lookupCell]
 
-private theorem zip_lookup (f : Corr → Option α → Bool) (h : Corr → Option α) (tail : OutRow α) :
+theorem zip_lookup (f : Corr → Option α → Bool) (h : Corr → Option α) (tail : OutRow α) :
     ∀ (corr : List Corr) (kns : List String) (pre : OutRow α),
       (∀ x ∈ pre, x.1 ∉ kns) → kns.Nodup → kns.length = corr.length →
       (corr.zip kns).all (fun pr => f pr.1
@@ -600,7 +600,7 @@ private theorem evalItem_countLateral (db : Tables α) (lv : Level α) (name v :
   simp [countLateral, evalItem, evalSelect, evalFroms, evalItems, evalExpr, holdsAll, window,
     orderRows_nil, lookupCol, lookupCell]
 
-private theorem evalItems_keyItems (db : Tables α) (T : Stack α) (g : List (Level α)) :
+theorem evalItems_keyItems (db : Tables α) (T : Stack α) (g : List (Level α)) :
     ∀ (corr : List Corr) (kns : List String),
       evalItems db T g ((corr.zip kns).map fun pr => (pr.1.innerE, pr.2)) =
         (corr.zip kns).map fun pr => (pr.2, lookupCol T 1 pr.1.qi pr.1.ci)
@@ -611,12 +611,12 @@ private theorem evalItems_keyItems (db : Tables α) (T : Stack α) (g : List (Le
     rw [evalItems_keyItems db T g rest kns]
     simp [Corr.innerE, evalExpr]
 
-private theorem evalKeys_innerE (db : Tables α) (T : Stack α) :
+theorem evalKeys_innerE (db : Tables α) (T : Stack α) :
     ∀ corr : List Corr, evalKeys db T (corr.map Corr.innerE) = corr.map fun t => lookupCol T 1 t.qi t.ci
   | [] => rfl
   | t :: rest => by simp [evalKeys, Corr.innerE, evalExpr, evalKeys_innerE db T rest]
 
-private theorem itemsNoLevel_keyItems (name : String) :
+theorem itemsNoLevel_keyItems (name : String) :
     ∀ (corr : List Corr) (kns : List String),
       itemsNoLevel 0 (((corr.zip kns).map fun pr => (pr.1.innerE, pr.2)) ++ [(.countStar, name)]) = true
   | [], _ => rfl
@@ -627,7 +627,7 @@ private theorem itemsNoLevel_keyItems (name : String) :
     simp only [List.zip_cons_cons, List.map_cons, List.cons_append, itemsAllCols_cons, ih]
     rfl
 
-private theorem exprsNoLevel_innerE : ∀ corr : List Corr, exprsNoLevel 0 (corr.map Corr.innerE) = true
+theorem exprsNoLevel_innerE : ∀ corr : List Corr, exprsNoLevel 0 (corr.map Corr.innerE) = true
   | [] => rfl
   | t :: rest => by simp [Corr.innerE, noLevelPred, exprsNoLevel_innerE rest]
 
@@ -680,7 +680,7 @@ private theorem lookupCol_snoc_self (lv : Level α) (r : Row α) (c : String) :
     lookupCol [lv ++ [r]] 0 lv.length c = r c := by
   simp [lookupCol]
 
-private theorem joinOn_eval (db : Tables α) (lv : Level α) (r : Row α) (corr : List Corr)
+theorem joinOn_eval (db : Tables α) (lv : Level α) (r : Row α) (corr : List Corr)
     (hq : ∀ t ∈ corr, t.qo < lv.length) :
     isTrue (evalExpr db [lv ++ [r]] [] (joinOn lv.length corr)) =
       (corr.zip (keyNames corr.length)).all fun pr => eqTrue (lookupCol [lv] 0 pr.1.qo pr.1.co) (r pr.2) := by
