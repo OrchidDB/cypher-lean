@@ -424,7 +424,65 @@ private def regressions : IO Unit := do
     let q ← compileText mapping "RETURN date({year: 2024, month: 2, day: 29}) AS d"
     require ((q.splitOn "DATE '1970-01-01' + ").length == 2 && (q.splitOn "CypherError:InvalidArgumentValue").length == 2)
       "expected the shared, checked date constructor"
+    let ch := Sql.Dialect.clickhouse
+    require (ch.ops.integerDivision "a" "b" == "intDiv(a, b)" &&
+      ((ch.ops.array.elementAt "a" "i").splitOn "arrayElement(a, CAST((i) AS Int64))").length > 1 &&
+      ch.ops.array.slice "a" "1" "2" == "arraySlice(a, 1, 2)" &&
+      ch.ops.structType [("x", "Int64")] == "Tuple(x Int64)" &&
+      ch.ops.field "s" "x" == "tupleElement(s, 'x')")
+      "ClickHouse native primitives changed"
+    let runCh := fun (p : Sql.Portable.P String) => (p.run false).run' 0
+    require ((← runCh (Sql.Portable.transformOf ch "a" "x" "x + 1")) == "arrayMap(x -> x + 1, a)" &&
+      (← runCh (Sql.Portable.filterOf ch "a" "x" "x > 0")) == "arrayFilter(x -> x > 0, a)" &&
+      (← runCh (Sql.Portable.zipWithOf ch "a" "b" "x" "y" "x + y")) == "arrayMap((x, y) -> x + y, a, b)")
+      "ClickHouse lambda rendering changed"
+    require (!(runCh (Sql.Portable.typedNull ch (.list .int))).isOk &&
+      !(runCh (Sql.Portable.sqlType ch (.list (.map [("x", .int)])))).isOk &&
+      !(runCh (Sql.Portable.sqlType ch (.union [.int, .text]))).isOk)
+      "ClickHouse accepted an unrepresentable nullable compound type"
+    require (Sql.Dialect.ofString? "clickhouse" == some .clickhouse)
+      "ClickHouse dialect parsing failed"
+    require (Sql.Dialect.clickhouse.name == "ClickHouse" &&
+      !Sql.Dialect.clickhouse.supportsRecursiveCTE)
+      "ClickHouse native profile capabilities changed"
+    for (query, fragment) in [
+      ("RETURN [1, 2] AS xs", "[CAST(1 AS BIGINT), CAST(2 AS BIGINT)]"),
+      ("RETURN {x: 1} AS m", "tuple("),
+      ("RETURN split('a,b', ',') AS xs", "splitByString(',', 'a,b')"),
+      ("RETURN rand() AS r", "randCanonical()"),
+      ("RETURN date('2024-02-29') AS d", "toDate32('2024-02-29')"),
+      ("RETURN localdatetime('2024-02-29T12:30:00') AS t", "$localdatetime"),
+      ("RETURN substring('héllo', 1, 2) AS s", "substringUTF8"),
+      ("RETURN 'abc' CONTAINS 'b' AS yes", "positionUTF8"),
+      ("RETURN reverse('héllo') AS s", "reverseUTF8"),
+      ("RETURN [x IN [1, 2] | x + 1] AS xs", "arrayMap(")] do
+      let plan ← elaborateCypher mapping (← parseWire query)
+      let sql ← Sql.renderPortable .clickhouse mapping (← compileOptimized ⟨plan, mapping⟩) false
+      require ((sql.splitOn fragment).length > 1) s!"missing ClickHouse SQL {fragment}: {sql}"
+      require ((sql.splitOn "ARRAY[").length == 1 && (sql.splitOn "UNNEST(").length == 1)
+        s!"non-ClickHouse array syntax: {sql}"
+    let rejectsCh := fun (query : String) => do
+      let plan ← elaborateCypher mapping (← parseWire query)
+      let result := Sql.renderPortable .clickhouse mapping (← compileOptimized ⟨plan, mapping⟩) false
+      pure (match result with | .error e => e.startsWith "unsupported in ClickHouse:" | .ok _ => false)
+    require (← rejectsCh "RETURN localdatetime(null) AS t")
+      "ClickHouse rendered a nullable localdatetime array"
+    require (← rejectsCh "UNWIND [2024] AS y RETURN date({year: y, month: 2, day: 29}) AS d")
+      "ClickHouse emitted a checked dynamic date constructor inside an eager lambda"
+    require (← rejectsCh "UNWIND [12] AS h RETURN localtime({hour: h}) AS t")
+      "ClickHouse emitted a checked dynamic localtime constructor inside an eager lambda"
+    require (← rejectsCh "RETURN [{x: 1}] AS xs")
+      "ClickHouse rendered an array with compound elements"
+    require (← rejectsCh "RETURN date('1800-01-01') AS d")
+      "ClickHouse rendered a date outside its Date32 profile range"
+    require (← rejectsCh "RETURN 1 / 2 AS quotient")
+      "ClickHouse rendered integer division with an eager runtime error arm"
+    require (← rejectsCh "RETURN range(1, 3) AS xs")
+      "ClickHouse rendered range with eager runtime error checks"
+    require (← rejectsCh "UNWIND [0] AS i RETURN [1, 2][i..2] AS xs")
+      "ClickHouse rendered a slice with nullable dynamic bounds"
     for dialect in [Sql.Dialect.duckdb, .trino, .spark] do
+
       let ast ← parseWire "UNWIND [2024] AS y RETURN date({year: y, week: 9, dayOfWeek: 4}).dayOfQuarter AS d"
       let plan ← elaborateCypher mapping ast
       let sql ← Sql.renderPortable dialect mapping (← compileOptimized ⟨plan, mapping⟩)
