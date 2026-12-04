@@ -3387,4 +3387,61 @@ theorem end_to_end_with_return
   exact plainReturn_correct G params procs hgrows hrel returnItems none none
     hreturnPlain hreturnNames hreturnItems hritems rfl rfl hr
 
+/-- On a standalone scalar projection, ORDER BY preserves the single projected row. -/
+theorem end_to_end_return_order
+    (m : Mapping) (db : Tables CypherScalar) (hv : ValidDb m db) (href : RefIntegrity m db)
+    (params : List (String × Value)) (procs : Procs)
+    (items : List Cypher.Item) (key : String) (dir : Cypher.SortDir)
+    (hnoAgg : itemsAgg items = false)
+    (hnd : (items.map fun | .mk _ n _ => n).Nodup)
+    (hitems : ∀ it ∈ items, CoreExpr (graphOf m db)
+      ⟨embedGraph (graphOf m db), params, procs⟩ [] emptyRow it.expr)
+    {sql : Sql.Query} {rows : List Cypher.Row}
+    (hcomp : compileCypher m (.mk [.return (.mk false false items [(.var key, dir)] none none)] []) = .ok sql)
+    (hrun : Cypher.run ⟨embedGraph (graphOf m db), params, procs⟩
+      (.mk [.return (.mk false false items [(.var key, dir)] none none)] []) = .ok rows) :
+    Sql.ResultContract m sql ∧
+      Forall2 (OutRowRel (graphOf m db)) rows ((Sql.evalQuery db sql).map outS) := by
+  obtain ⟨plan, helab⟩ := exists_elaboration_of_compileCypher hcomp
+  refine end_to_end m db hv href params procs _ helab hcomp (fun hr => ?_) hrun
+  let project : Cypher.Item → Except String ProjectionItem :=
+    fun | .mk e name _ => do pure ⟨name, ← elabExpr e⟩
+  have hshape : ∃ gs, items.mapM project = .ok gs ∧
+      plan = ⟨cypherPolicy, .graphReturn (gs.map ProjectionItem.alias) .rowSet
+        (.graphSort [⟨.binding key, elabSortDir dir, .last⟩]
+          (.graphProject .replaceScope gs .propagateError .graphOneRow))⟩ := by
+    have hp : elabProjection [] .graphOneRow (.mk false false items [(.var key, dir)] none none) =
+        (items.mapM project >>= fun gs =>
+          .ok (.graphSort [⟨.binding key, elabSortDir dir, .last⟩]
+            (.graphProject .replaceScope gs .propagateError .graphOneRow), gs.map ProjectionItem.alias)) := by
+      simp only [elabProjection, hnoAgg, Bool.false_eq_true, if_false, List.nil_append,
+        List.isEmpty_cons, List.mapM_cons, List.mapM_nil, elabExpr, elabConstNat,
+        bind, Except.bind, pure, Except.pure, project]
+      rfl
+    simp only [elaborate, elabClauses, elabUnions, elabClause, hp] at helab
+    cases he : items.mapM project with
+    | error e => simp [he, bind, Except.bind] at helab
+    | ok gs =>
+      simp [he, bind, Except.bind, pure, Except.pure] at helab
+      exact ⟨gs, rfl, helab.symm⟩
+  obtain ⟨gs, hgs, rfl⟩ := hshape
+  let G := graphOf m db
+  let E : Env := ⟨embedGraph G, params, procs⟩
+  change (evalClause E [[]] (.return (.mk false false items [(.var key, dir)] none none)) >>=
+    fun rs => Except.ok rs) >>= (fun rs => Except.ok rs) = .ok rows at hr
+  simp only [bind_ok, Except.ok.injEq] at hr
+  obtain ⟨_, ⟨_, hr, rfl⟩, rfl⟩ := hr
+  change (evalProjection E [[]] (.mk false false items [(.var key, dir)] none none) >>=
+    fun ps => Except.ok (ps.map Prod.fst)) = _ at hr
+  rw [evalProjection_order_single _ _ _ _ _ hnoAgg] at hr
+  simp only [bind_ok, pure_ok, Except.ok.injEq, List.map_cons, List.map_nil] at hr
+  obtain ⟨_, ⟨out, heval, _, _, rfl⟩, rfl⟩ := hr
+  obtain ⟨fs, hfs⟩ := projItems_denote items hgs
+  have hemp : RowRel G [] emptyRow := fun _ _ h => by cases h
+  have hgnd : (gs.map ProjectionItem.alias).Nodup := projItems_aliases items hgs ▸ hnd
+  have ho := evalItems_rowRel hemp items gs fs out hgs hfs (fun it hi => hitems it hi) heval hgnd
+  refine ⟨_, ?_, Forall2.cons ho .nil⟩
+  simp [run, policySupported, cypherPolicy, runQuery, runReturn, eval, hfs,
+    denoteSortKeys, denote, CypherLean.sortKeys, sortBy, insertBy, List.map_map, Function.comp_def]
+
 end CypherLean.Elaborate

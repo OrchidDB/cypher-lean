@@ -28,6 +28,10 @@ def elabLabels : List String → LabelExpr
   | [] => .any
   | ls => .allOf ls
 
+/-- A label scan whose binding stays local to an existential subquery. -/
+def anonymousNodeScan (name : String) (labels : List String) : GraphIR.Node :=
+  .graphNodeScan "default" name (elabLabels labels)
+
 def elabRelTypes : List String → LabelExpr
   | [] => .any
   | ts => .anyOf ts

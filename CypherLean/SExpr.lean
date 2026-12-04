@@ -215,4 +215,136 @@ def decode (text : String) : Except String WireValue := do
     pure j
   return (← readValue chars 0).1
 
+private theorem except_ok_bind_run (v : α) (f : α → Except String β) :
+    (Except.ok v >>= f) = f v := rfl
+
+private theorem parser_bind_run (p : Parser α) (f : α → Parser β) (s : Array Char) (i : Nat) :
+    (p >>= f) s i = (p s i >>= fun (x, j) => f x s j) := rfl
+
+private theorem parser_pure_run (v : α) (s : Array Char) (i : Nat) :
+    (pure v : Parser α) s i = .ok (v, i) := rfl
+
+private theorem parser_peek_run (s : Array Char) (i : Nat) :
+    peek s i = .ok (s[i]?, i) := rfl
+
+private theorem parser_advance_run (s : Array Char) (i : Nat) :
+    advance s i = .ok ((), i + 1) := rfl
+
+/-- Characters emitted verbatim inside a quoted wire string. -/
+def UnescapedChar (c : Char) : Prop :=
+  c ≠ '"' ∧ c ≠ '\\' ∧ c ≠ '\n' ∧ c ≠ '\r' ∧ c ≠ '\t' ∧ ¬ c.toNat < 32
+
+private theorem stringBody_plain {input : Array Char} :
+    ∀ (xs : List Char) (i : Nat) (acc : String),
+      (∀ c ∈ xs, UnescapedChar c) →
+      input.toList.drop i = xs ++ ['"'] →
+      stringBody (xs.length + 1) acc input i =
+        .ok (acc ++ String.mk xs, i + xs.length + 1) := by
+  intro xs
+  induction xs with
+  | nil =>
+    intro i acc _ h
+    have hi : input[i]? = some '"' := by
+      have hh := congrArg (fun l : List Char => l[0]?) h
+      change (input.toList.drop i)[0]? = _ at hh
+      rw [List.getElem?_drop, Nat.add_zero, Array.getElem?_toList] at hh
+      exact hh
+    simp only [stringBody, List.length_nil, parser_bind_run, parser_peek_run, hi, except_ok_bind_run,
+      parser_advance_run, parser_pure_run, Nat.add_zero]
+    simp
+  | cons c xs ih =>
+    intro i acc hplain h
+    have hi : input[i]? = some c := by
+      have hh := congrArg (fun l : List Char => l[0]?) h
+      change (input.toList.drop i)[0]? = _ at hh
+      rw [List.getElem?_drop, Nat.add_zero, Array.getElem?_toList] at hh
+      exact hh
+    have hnext : input.toList.drop (i + 1) = xs ++ ['"'] := by
+      simp only [← List.drop_drop, h, List.cons_append, List.drop_succ_cons, List.drop_zero]
+    obtain ⟨hq, hb, hn, hr, ht, hc⟩ := hplain c (List.mem_cons_self ..)
+    have hrest := ih (i + 1) (acc.push c) (fun a ha => hplain a (List.mem_cons_of_mem _ ha)) hnext
+    rw [List.length_cons, stringBody]
+    simp only [parser_bind_run, parser_peek_run, hi, except_ok_bind_run,
+      parser_advance_run, parser_pure_run, if_neg hc, hrest]
+    congr 2
+    · apply String.ext
+      simp [String.push, String.append, List.append_assoc]
+    · omega
+
+
+private theorem quote_plain {s : String} (h : ∀ c ∈ s.toList, UnescapedChar c) :
+    quote s = String.mk ('"' :: s.toList ++ ['"']) := by
+  have fold : ∀ (xs : List Char) (acc : String), (∀ c ∈ xs, UnescapedChar c) →
+      xs.foldl (fun acc c =>
+        match c with
+        | '"' => acc ++ "\\\""
+        | '\\' => acc ++ "\\\\"
+        | '\n' => acc ++ "\\n"
+        | '\r' => acc ++ "\\r"
+        | '\t' => acc ++ "\\t"
+        | _ =>
+          if c.toNat < 32 then acc ++ "\\u00" |>.push (hexChar (c.toNat / 16)) |>.push (hexChar (c.toNat % 16))
+          else acc.push c) acc = acc ++ String.mk xs := by
+    intro xs
+    induction xs with
+    | nil => intro acc _; simp
+    | cons c xs ih =>
+      intro acc h
+      obtain ⟨hq, hb, hn, hr, ht, hc⟩ := h c (List.mem_cons_self ..)
+      rw [List.foldl_cons]
+      split
+      · contradiction
+      · contradiction
+      · contradiction
+      · contradiction
+      · contradiction
+      · rw [if_neg hc, ih _ (fun x hx => h x (List.mem_cons_of_mem _ hx))]
+        apply String.ext
+        simp [String.push, String.append, List.append_assoc]
+  unfold quote
+  rw [fold _ _ h]
+  rfl
+
+/-- Plain strings of arbitrary length round-trip through the text codec. -/
+theorem decode_encode_plain_string (s : String) (h : ∀ c ∈ s.toList, UnescapedChar c) :
+    decode (encode (.str s)) = .ok (.str s) := by
+  rw [show encode (.str s) = String.mk ('"' :: s.toList ++ ['"']) by
+    simp [encode, encodeInto, quote_plain h]]
+  let input := ('"' :: s.toList ++ ['"']).toArray
+  have hi : input[0]? = some '"' := by simp [input]
+  have hn : input.size = s.length + 2 := by simp [input, String.length] <;> omega
+  have hs : input.toList.drop 1 = s.toList ++ ['"'] := rfl
+  have hbody := stringBody_plain s.toList 1 "" h hs
+  have hm (i : Nat) : remaining input i = .ok (input.size - i, i) := rfl
+  have hw (n : Nat) : whitespace n input 0 = .ok ((), 0) := by
+    cases n with
+    | zero => rfl
+    | succ n =>
+      simp only [whitespace, parser_bind_run, parser_peek_run, hi, except_ok_bind_run,
+        show Char.isWhitespace '"' = false from rfl, Bool.false_eq_true, if_false, parser_pure_run]
+  have he : eat '"' input 0 = .ok (true, 1) := by
+    simp only [eat, parser_bind_run, parser_peek_run, hi, except_ok_bind_run, beq_self_eq_true,
+      if_true, parser_advance_run, parser_pure_run]
+  have hn' : input.size - 1 = s.toList.length + 1 := by rw [hn]; simp [String.length]
+  have hv : value (input.size + 1) input 0 = .ok (.str s, input.size) := by
+    rw [value]
+    simp only [parser_bind_run, parser_pure_run, except_ok_bind_run, hm, Nat.sub_zero, hw, he,
+      if_true, hn', hbody]
+    simp [input, String.length] <;> omega
+  have hp : peek input input.size = .ok (none, input.size) := by
+    simp [parser_peek_run, Array.getElem?_eq_none_iff]
+  have hmEnd : remaining input input.size = .ok (0, input.size) := by rw [hm, Nat.sub_self]
+  change ((do
+    let j ← value (input.size + 1)
+    whitespace (← remaining)
+    unless (← peek).isNone do fail "unexpected trailing input"
+    pure j : Parser WireValue) input 0).map Prod.fst = _
+  simp only [parser_bind_run, parser_pure_run, except_ok_bind_run, hv, hmEnd, whitespace, hp,
+    Option.isNone_none, if_true, Except.map]
+
+@[simp] theorem decode_encode_null : decode (encode .null) = .ok .null := rfl
+
+@[simp] theorem decode_encode_bool (b : Bool) : decode (encode (.bool b)) = .ok (.bool b) := by
+  cases b <;> rfl
+
 end CypherLean.SExpr

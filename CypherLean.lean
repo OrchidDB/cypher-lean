@@ -45,6 +45,7 @@ import CypherLean.Cypher.Run
 import CypherLean.Elaborate.Embed
 import CypherLean.Elaborate.Expr
 import CypherLean.Elaborate.Query
+import CypherLean.Elaborate.Existence
 import CypherLean.Elaborate.Clauses
 import CypherLean.Proof.WellFormed
 import CypherLean.Elaborate.Hop

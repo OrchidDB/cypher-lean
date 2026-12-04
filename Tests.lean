@@ -120,6 +120,26 @@ private def regressions : IO Unit := do
   let text ← IO.FS.readFile "examples/mapping.sexp"
   IO.ofExcept do
     let mapping : Mapping ← SExpr.decode text >>= fromWire?
+    let functionMapping : Mapping := {
+      nodes := [], edges := [], computed := []
+      tables := [⟨"f", [⟨"arg", .int64, false⟩]⟩]
+      tableFunctions := [⟨"f", "f", [⟨"arg", none, none, false⟩]⟩] }
+    let inner (filters : List Sql.Expr) : Sql.Query :=
+      .mk false [(.col 1 0 "arg", "x")] [.item (.table "f")] filters none [] 0 none
+    let lateral (q : Sql.Query) : Sql.Query :=
+      .mk false [(.lit (.int 1), "x")] [.item (.lateral q)] [] none [] 0 none
+    let missing := inner []
+    require (!(Sql.checkOutput functionMapping (lateral missing)).isOk)
+      "nested lateral table function accepted a missing required argument"
+    let valid := lateral (inner [.cmp .eq (.col 1 0 "arg") (.lit (.int 9))])
+    Sql.checkOutput functionMapping valid
+    let rendered ← Sql.renderPostgres functionMapping valid
+    require ((rendered.splitOn "\"f\"(9)").length > 1)
+      "nested table function lost its bound argument"
+    let existsMissing : Sql.Query :=
+      .mk false [(.exists missing, "x")] [] [] none [] 0 none
+    require (!(Sql.checkOutput functionMapping existsMissing).isOk)
+      "EXISTS accepted a nested table function with a missing required argument"
     let plan ← elaborateCypher mapping (← parseWire
       "MATCH (p:Person)-[:KNOWS]->(e:Employee) RETURN e.name AS name")
     let encodedPlan := toWire plan

@@ -651,7 +651,7 @@ theorem compileCypher_complete_node_where_return
       erw [hproj]
       rfl
     have htf : Sql.checkTableFnFroms m 0 [] 0 [.item (.table nm.table)] = .ok () := by
-      simp [Sql.checkTableFnFroms, Sql.checkTableFnItem, hok.no_table_fns,
+      simp [Sql.checkTableFnFroms, Sql.checkTableFnItems, Sql.checkTableFnItem, hok.no_table_fns,
         bind, Except.bind, pure, Except.pure]
     obtain ⟨sql, hlower⟩ := lowerPlan_return_complete m baseNode
       ⟨[.item (.table nm.table)], [], [(a, .node 0 0 nm "")]⟩
@@ -681,7 +681,7 @@ theorem compileCypher_complete_node_where_return
     have hconds : Sql.checkExprs m [sLevel] true [sp] = some () :=
       checkExprs_singleton_bool m [sLevel] sp hspTy
     have htf : Sql.checkTableFnFroms m 0 [sp] 0 [.item (.table nm.table)] = .ok () := by
-      simp [Sql.checkTableFnFroms, Sql.checkTableFnItem, hok.no_table_fns,
+      simp [Sql.checkTableFnFroms, Sql.checkTableFnItems, Sql.checkTableFnItem, hok.no_table_fns,
         bind, Except.bind, pure, Except.pure]
     obtain ⟨sql, hlower⟩ := lowerPlan_return_complete m baseNode
       ⟨[.item (.table nm.table)], [sp], [(a, .node 0 0 nm "")]⟩
@@ -1262,7 +1262,7 @@ theorem compileCypher_complete_optional_hop
   have htf : Sql.checkTableFnFroms m 0 [] 0
       [.item (.table snm.table), .leftJoin [.table em.table, .table tnm.table] (conjE hopConds)] =
       .ok () := by
-    simp [Sql.checkTableFnFroms, Sql.checkTableFnItem, hok.no_table_fns,
+    simp [Sql.checkTableFnFroms, Sql.checkTableFnItems, Sql.checkTableFnItem, hok.no_table_fns,
       bind, Except.bind, pure, Except.pure]
   have hnd : (gitems.map ProjectionItem.alias).Nodup := by
     rw [haliases]; exact hok.aliases_nodup
@@ -1534,7 +1534,7 @@ theorem compileCypher_complete_countStar (m : Mapping) (alias : String)
       ensure [alias].Nodup _
       Sql.checkTableFnFroms m 0 [] 0 [.item (.derived inner)]
       ensure (outer.outputSchema m []).isSome _) = _
-    simp [Sql.checkTableFnFroms, Sql.checkTableFnItem, h, hs', ensure, bind, Except.bind, pure, Except.pure]
+    simp [Sql.checkTableFnFroms, Sql.checkTableFnItem, Sql.checkTableFnSelect, inner, h, hs', ensure, bind, Except.bind, pure, Except.pure]
   refine ⟨Sql.optimizeFor m outer, ?_⟩
   have hcheck' : Sql.checkOutput m (.mk false [(.col 0 0 alias, alias)]
     [.item (.derived (.mk false [(.countStar, alias)] [] [] (some []) [] 0 none))] [] none [] 0 none) = .ok () := hcheck
@@ -1778,7 +1778,16 @@ theorem compileCypher_complete_unwind_return
       some [[(v, t.resolved)]] := by
     simpa [List.map] using fromColumns_lateral_singleton m (unwindQuery v false slits) [(v, t)] htSchema
   have htf : Sql.checkTableFnFroms m 0 [] 0 [.item (.lateral (unwindQuery v false slits))] = .ok () := by
-    simp [Sql.checkTableFnFroms, Sql.checkTableFnItem, bind, Except.bind, pure, Except.pure]
+    have h : ∀ xs, Sql.checkTableFnSelect m 1 (unwindQuery v false xs) = .ok () := by
+      intro xs
+      induction xs with
+      | nil => rfl
+      | cons x xs ih =>
+        cases xs with
+        | nil => rfl
+        | cons y ys => simpa [unwindQuery, Sql.checkTableFnSelect, Sql.checkTableFnFroms,
+            bind, Except.bind, pure, Except.pure] using ih
+    simp [Sql.checkTableFnFroms, Sql.checkTableFnItem, h, bind, Except.bind, pure, Except.pure]
   have hnd : (gitems.map ProjectionItem.alias).Nodup := by
     rw [haliases]; exact hok.aliases_nodup
   have hvalid : ∀ nm' ∈ gitems.map ProjectionItem.alias, Sql.validOutputName nm' = true := by

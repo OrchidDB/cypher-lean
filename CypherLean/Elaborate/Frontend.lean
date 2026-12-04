@@ -559,6 +559,10 @@ private partial def existsPlan (scope : List String) (j : WireValue) :
     let (result, _) ← rewriteNode captures node
     return (result, captures)
   let parts ← liftM (Wire.arr body "pattern")
+  if captures.isEmpty && (Wire.opt body "pred").isNone then
+    if let [part] := parts.toList then
+      if let .ok (.mk none (.mk (.mk none labels none) [])) := Wire.part part then
+        return (anonymousNodeScan (← fresh) labels, [])
   let (node, sc) ← patternPlan captures seed parts.toList
   return (← wireFilter sc node (Wire.opt body "pred"), captures)
 

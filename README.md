@@ -81,6 +81,10 @@ The prepared core frontend has an exact plan equality theorem, and `frontend_end
 The clause proofs cover optional node and hop matches, grouping with COUNT, plain WITH followed by RETURN, and DISTINCT up to row permutation. Completeness includes typed WHERE predicates, optional hops, DISTINCT, constant SKIP and LIMIT, standalone COUNT(*), and literal projections ordered by return aliases. [Clause proofs](CypherLean/Elaborate/MoreClauses.lean) · [Completeness proofs](CypherLean/Proof/CompletenessWide.lean)
 
 
+Standalone ORDER BY preserves the single projected row. For the frontend's anonymous node-pattern EXISTS case, Lean proves that the local binding preserves matched node IDs and that the generated semi-join retains exactly the rows accepted by the Cypher predicate. Scalar IN uses the same three-valued membership operation in both evaluators. [Ordering proof](CypherLean/Elaborate/MoreClauses.lean) · [Existence proofs](CypherLean/Elaborate/Existence.lean) · [Membership proof](CypherLean/Elaborate/Embed.lean)
+
+The output checker validates required table-function arguments inside nested FROM items, EXISTS predicates, and scalar subqueries. The S-expression codec round-trips booleans, null, and strings whose characters need no escaping. [Output checker](CypherLean/Output.lean) · [Codec proofs](CypherLean/SExpr.lean)
+
 ### 1. Graph IR → SQL IR lowering (`CypherLean/Proof/Output.lean`, `CypherLean/Proof/Plan.lean`)
 
 Every accepted Graph IR plan lowers to a SQL query whose evaluation over any database `db` satisfying the mapping's key discipline (`ValidDb m db`) matches the Graph IR evaluator over the mapped property graph (`graphOf m db`) — row for row, with identical multiplicities and order — and satisfies a static `ResultContract`:

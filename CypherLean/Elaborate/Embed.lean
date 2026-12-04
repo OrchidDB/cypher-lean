@@ -199,9 +199,16 @@ instance : Scalar CypherScalar where
     | _, _ => none
   evalFn name args :=
     let vals := args.map ofCypherScalarOpt
-    let result := match name, vals with
-      | "property", [value, .string key] => propOf emptyGraph value key
-      | _, _ => callFn emptyGraph name vals
+    let result := match name with
+      | "cypher_in" =>
+        match vals with
+        | [needle, haystack] => inListValue needle haystack
+        | _ => callFn emptyGraph name vals
+      | "property" =>
+        match vals with
+        | [value, .string key] => propOf emptyGraph value key
+        | _ => callFn emptyGraph name vals
+      | _ => callFn emptyGraph name vals
     match result with
     | .ok v => toCypherScalar? v
     | .error _ => none
@@ -229,6 +236,50 @@ def embedEdge (nodes : List (GNode CypherScalar)) (j : Nat) (e : GEdge CypherSca
 def mapIdxFrom {β γ : Type} (f : Nat → β → γ) : Nat → List β → List γ
   | _, [] => []
   | i, x :: xs => f i x :: mapIdxFrom f (i + 1) xs
+
+/-- The frontend's `cypher_in` call denotes the same three-valued result as
+Cypher membership for related scalar cells. -/
+theorem evalFn_cypher_in (needle haystack : Option CypherScalar) :
+    ofCypherScalarOpt (Scalar.evalFn "cypher_in" [needle, haystack]) =
+      (inListValue (m := Result) (ofCypherScalarOpt needle) (ofCypherScalarOpt haystack)).toOption.getD .null := by
+  cases haystack with
+  | none => simp [Scalar.evalFn, instScalarCypherScalar, inListValue, ofCypherScalarOpt,
+      toCypherScalar?, pure, Except.pure, Except.toOption]
+  | some haystack =>
+    cases haystack with
+    | arr xs =>
+      change ofCypherScalarOpt (toCypherScalar? (Value.ofTruth
+          (Value.listMembership (ofCypherScalarOpt needle) (ofCypherScalarOptList xs)))) =
+        Value.ofTruth (Value.listMembership (ofCypherScalarOpt needle) (ofCypherScalarOptList xs))
+      rcases Value.listMembership (ofCypherScalarOpt needle) (ofCypherScalarOptList xs) with _ | b
+      · simp [Value.ofTruth, toCypherScalar?, ofCypherScalarOpt]
+      · cases b <;> simp [Value.ofTruth, toCypherScalar?, ofCypherScalarOpt, ofCypherScalar]
+    | _ => rfl
+
+private theorem callKind_cypher_in : callKind "cypher_in" 2 = some (.fn "cypher_in") := by
+  have h : "cypher_in".toLower = "cypher_in" := by
+    unfold String.toLower String.map
+    iterate 10 (rw [String.mapAux]; split <;> first | rfl | dsimp only)
+    rename_i h
+    exact False.elim (h (by rfl))
+  simp [callKind, h, cmpOfCall]
+
+/-- The Graph IR emitted for scalar IN uses Cypher's three-valued membership. -/
+theorem denote_cypher_in {a b : GraphIR.Expr} {fa fb : Den CypherScalar}
+    (ha : denote a = some fa) (hb : denote b = some fb) :
+    ∃ f : Den CypherScalar, denote (.call "cypher_in" [a, b]) = some f ∧
+      ∀ r, ofCypherScalarOpt (cellOf (f r)) =
+        (inListValue (m := Result) (ofCypherScalarOpt (cellOf (fa r)))
+          (ofCypherScalarOpt (cellOf (fb r)))).toOption.getD .null := by
+  let f : Den CypherScalar := fun r =>
+    ofCell (Scalar.evalFn "cypher_in" [cellOf (fa r), cellOf (fb r)])
+  refine ⟨f, ?_, ?_⟩
+  · simp [denote, denoteAll, ha, hb, callKind_cypher_in, f, bind, Option.bind, pure, Option.pure_def]
+  · intro r
+    rw [show cellOf (f r) = Scalar.evalFn "cypher_in" [cellOf (fa r), cellOf (fb r)] by
+      unfold f
+      cases (Scalar.evalFn "cypher_in" [cellOf (fa r), cellOf (fb r)] : Option CypherScalar) <;> rfl]
+    exact evalFn_cypher_in _ _
 
 /-- Canonical embedding of a mapped `PGraph` into openCypher's `Graph`. -/
 def embedGraph (G : PGraph CypherScalar) : Cypher.Graph :=

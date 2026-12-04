@@ -114,6 +114,36 @@ def steps (G : Graph) (ok : RelRec → Bool) (dir : Direction) (cur : Nat) (used
   G.rels.flatMap fun e =>
     if ok e && !used.contains e.id then (stepOver dir cur e).map (e.id, ·) else []
 
+/-- An undirected step is a bag union of outgoing and incoming steps.
+A loop is included on the outgoing side only. -/
+theorem steps_both_perm (G : Graph) (ok : RelRec → Bool) (cur : Nat) (used : List Nat) :
+    (steps G ok .both cur used).Perm
+      (steps G ok .right cur used ++
+        steps G (fun e => ok e && e.src != cur) .left cur used) := by
+  let outgoing := fun e : RelRec =>
+    if ok e && !used.contains e.id then (stepOver .right cur e).map (e.id, ·) else []
+  let incoming := fun e : RelRec =>
+    if (ok e && e.src != cur) && !used.contains e.id then
+      (stepOver .left cur e).map (e.id, ·) else []
+  have hstep (e : RelRec) :
+      (if ok e && !used.contains e.id then (stepOver .both cur e).map (e.id, ·) else []) =
+        outgoing e ++ incoming e := by
+    cases ho : ok e <;> by_cases hu : e.id ∈ used <;>
+      by_cases hs : e.src = cur <;> by_cases hd : e.dst = cur <;>
+      simp [outgoing, incoming, stepOver, ho, hu, hs, hd, bne]
+  change (G.rels.flatMap _).Perm (G.rels.flatMap outgoing ++ G.rels.flatMap incoming)
+  rw [show (G.rels.flatMap _) =
+      G.rels.flatMap (fun e => outgoing e ++ incoming e) from
+        congrArg (fun f => G.rels.flatMap f) (funext hstep)]
+  induction G.rels with
+  | nil => exact .nil
+  | cons e rest ih =>
+    simp only [List.flatMap_cons]
+    apply List.Perm.trans (ih.append_left (outgoing e ++ incoming e))
+    simpa only [List.append_assoc] using
+      (((List.perm_append_comm : (incoming e ++ rest.flatMap outgoing).Perm (rest.flatMap outgoing ++ incoming e))).append_right
+        (rest.flatMap incoming)).append_left (outgoing e)
+
 /-- Trails of length at most `fuel` from `cur`: steps, end node, used relationships. -/
 def trails (G : Graph) (ok : RelRec → Bool) (dir : Direction) :
     Nat → Nat → List Nat → List (List (Nat × Nat) × Nat × List Nat)
@@ -233,6 +263,14 @@ def applyWindow (sk : Nat) (lim : Option Nat) (rows : List (Row × Row × Option
   let w := match lim with | some n => w.take n | none => w
   w.map fun p => (p.1, p.2.1)
 
+/-- Cypher membership over a list or a null list. -/
+def inListValue {m : Type → Type} [Monad m] [MonadExceptOf Err m]
+    (needle haystack : Value) : m Value :=
+  match haystack with
+  | .null => pure .null
+  | .list xs => pure (ofTruth (listMembership needle xs))
+  | v => throw s!"IN expects a list, got {v.typeName}"
+
 /-! ## Evaluation -/
 
 /-- Effects used by the evaluator. The denotation rejects random draws unless
@@ -329,10 +367,8 @@ def evalE (E : Env) (grp : Option (List Row)) (r : Row) : Expr → m Value
   | .arith op a b => do ofResult (arith op (← evalE E grp r a) (← evalE E grp r b))
   | .inList a b => do
     let x ← evalE E grp r a
-    match ← evalE E grp r b with
-    | .null => return .null
-    | .list ys => return ofTruth (listMembership x ys)
-    | v => throw s!"IN expects a list, got {v.typeName}"
+    let xs ← evalE E grp r b
+    inListValue x xs
   | .strPred op a b => do
     let x ← evalE E grp r a
     let y ← evalE E grp r b
@@ -701,6 +737,23 @@ theorem evalProjection_plain (E : Env) (t : List Row) (items : List Item)
   rw [evalProjection, hnoAgg]
   simp only [Bool.false_eq_true, if_false, List.nil_append, applyDistinct,
     bind, Except.bind, pure, Except.pure]
+
+/-- A singleton projection still evaluates its sort key before returning the row. -/
+theorem evalProjection_order_single (E : Env) (r : Row) (items : List Item)
+    (key : Expr) (dir : SortDir) (hnoAgg : itemsAgg items = false) :
+    evalProjection E [r] (.mk false false items [(key, dir)] none none) =
+      (do
+        let out ← evalItems E none r items
+        let _ ← sortKeys E none (out ++ r) [(key, dir)]
+        pure [(out, r)]) := by
+  rw [evalProjection, hnoAgg]
+  simp only [Bool.false_eq_true, if_false, List.nil_append, applyDistinct,
+    List.mapM_cons, List.mapM_nil, evalSkip, evalLimit, applyWindow]
+  cases hi : evalItems E none r items with
+  | error e => simp [hi, bind, Except.bind, pure, Except.pure]
+  | ok out =>
+    cases hs : sortKeys E none (out ++ r) [(key, dir)] <;>
+      simp [hi, hs, bind, Except.bind, pure, Except.pure]
 
 /-- The result of a query: its rows, each with the columns in `RETURN` order. -/
 def run (E : Env) (q : Query) : Result (List Row) := evalQuery E [[]] q
