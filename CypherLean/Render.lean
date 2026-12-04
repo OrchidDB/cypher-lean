@@ -7,11 +7,48 @@ namespace CypherLean.Sql
 
 open GraphIR
 
-private def ident (s : String) : String := "\"" ++ s.replace "\"" "\"\"" ++ "\""
+private def escapeQuoted (quote : Char) (backslash : Bool) (chars : List Char) : List Char :=
+  chars.flatMap fun c => if c = quote ∨ (backslash = true ∧ c = '\\') then [c, c] else [c]
+
+/-- A PostgreSQL quoted body whose delimiter and escape characters occur in pairs. -/
+inductive QuotedBody (quote : Char) (backslash : Bool) : List Char → Prop
+  | nil : QuotedBody quote backslash []
+  | copy {c rest} : c ≠ quote → (backslash = true → c ≠ '\\') →
+      QuotedBody quote backslash rest → QuotedBody quote backslash (c :: rest)
+  | escape {c rest} : (c = quote ∨ (backslash = true ∧ c = '\\')) →
+      QuotedBody quote backslash rest → QuotedBody quote backslash (c :: c :: rest)
+
+private theorem escapeQuoted_body (quote : Char) (backslash : Bool) (chars : List Char) :
+    QuotedBody quote backslash (escapeQuoted quote backslash chars) := by
+  induction chars with
+  | nil => exact .nil
+  | cons c rest ih =>
+    by_cases h : c = quote ∨ (backslash = true ∧ c = '\\')
+    · simpa [escapeQuoted, h] using QuotedBody.escape h ih
+    · have hq : c ≠ quote := fun hc => h (.inl hc)
+      have hb : backslash = true → c ≠ '\\' := fun ht hc => h (.inr ⟨ht, hc⟩)
+      simpa only [escapeQuoted, List.flatMap_cons, if_neg h, List.singleton_append] using QuotedBody.copy hq hb ih
+
+private def ident (s : String) : String :=
+  String.mk ('"' :: escapeQuoted '"' false s.toList ++ ['"'])
+
 private def literal (s : String) : String :=
-  let quoted := s.replace "'" "''"
-  if s.contains '\\' then "E'" ++ quoted.replace "\\" "\\\\" ++ "'"
-  else "'" ++ quoted ++ "'"
+  let escape := s.contains '\\'
+  let quoted := String.mk ('\'' :: escapeQuoted '\'' escape s.toList ++ ['\''])
+  if escape then "E" ++ quoted else quoted
+
+theorem ident_escaped (s : String) :
+    ∃ body, ident s = String.mk ('"' :: body ++ ['"']) ∧ QuotedBody '"' false body :=
+  ⟨_, rfl, escapeQuoted_body _ _ _⟩
+
+theorem literal_escaped (s : String) :
+    ∃ body, literal s =
+      (if s.contains '\\' then "E" else "") ++ String.mk ('\'' :: body ++ ['\'']) ∧
+      QuotedBody '\'' (s.contains '\\') body := by
+  refine ⟨_, ?_, escapeQuoted_body _ _ s.toList⟩
+  unfold literal
+  split <;> simp_all
+
 private def qualified (s : String) : String :=
   String.intercalate "." ((s.splitOn ".").map ident)
 private def alias (lvl pos : Nat) : String := ident s!"t{lvl}_{pos}"
@@ -1039,7 +1076,19 @@ private partial def renderSelect (m : Mapping) (outer : TypeStack) (q : Select) 
 end
 
 /-- Render checked SQL IR into PostgreSQL text. -/
-def renderPostgres (m : Mapping) (q : Select) : Except String String :=
-  renderSelect m [] q
+def renderPostgres (m : Mapping) (q : Select) : Except String String := do
+  let text ← renderSelect m [] q
+  if text.contains '\x00' then throw "PostgreSQL SQL text cannot contain NUL"
+  pure text
+
+theorem renderPostgres_no_nul {m : Mapping} {q : Select} {text : String}
+    (h : renderPostgres m q = .ok text) : text.contains '\x00' = false := by
+  simp only [renderPostgres, bind_ok] at h
+  obtain ⟨rendered, _, h⟩ := h
+  split at h
+  · cases h
+  · rename_i hfree
+    cases h
+    exact Bool.eq_false_iff.mpr hfree
 
 end CypherLean.Sql

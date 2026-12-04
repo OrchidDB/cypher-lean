@@ -582,6 +582,12 @@ def checkOutput (m : OutputContext) : Select → Except String Unit
     ensure ((mergeOutputs (left.map Prod.snd) (right.map Prod.snd)).isSome)
       "UNION sides must have compatible column types at every position"
 
+theorem singletonColumn_outputType (m : OutputContext) (name : String) (ty : OutputType)
+    (h : validOutputName name = true) :
+    (Expr.col 0 0 name).outputType m [[[(name, ty)]]] = some ty := by
+  delta Expr.outputType
+  simp [lookupUnique, h, guard, bind, Option.bind, pure, Option.pure_def]
+
 private def physicalSchema (t : Table) : OutputSchema :=
   t.columns.map fun col => (col.name, OutputType.ofTy col.type)
 

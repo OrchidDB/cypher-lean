@@ -68,6 +68,12 @@ import CypherLean.Optimize.HistoryElide
 import CypherLean.Optimize.Pipeline
 import CypherLean.Proof.EndToEnd
 import CypherLean.Proof.Completeness
+import CypherLean.Elaborate.MoreClauses
+import CypherLean.Proof.CompletenessWide
+import CypherLean.Proof.SchemaConstraints
+import CypherLean.Proof.TemporalLaws
+import CypherLean.Proof.ValueLaws
+import CypherLean.MappedResults
 
 /-!
 # What is proved

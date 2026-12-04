@@ -34,7 +34,8 @@ private def quote (s : String) : String :=
 
 private def key (s : String) : String := if bareKey s then s else quote s
 
-private partial def encodeInto (j : WireValue) (out : String) : String :=
+mutual
+private def encodeInto (j : WireValue) (out : String) : String :=
   match j with
   | .null => out ++ "null"
   | .bool b => out ++ toString b
@@ -42,10 +43,18 @@ private partial def encodeInto (j : WireValue) (out : String) : String :=
     if n.exponent == 0 then out ++ toString n.mantissa
     else out ++ s!"{n.mantissa}e-{n.exponent}"
   | .str s => out ++ quote s
-  | .arr xs => (xs.foldl (fun acc x => encodeInto x (acc.push ' ')) (out ++ "(list")).push ')'
-  | .obj fs =>
-    ((WireValue.foldFields fs) (fun acc k v => (encodeInto v (acc ++ " (" ++ key k ++ " ")).push ')')
-      (out ++ "(map")).push ')'
+  | .arr ⟨xs⟩ => (encodeElements xs (out ++ "(list")).push ')'
+  | .obj fs => (encodeEntries fs (out ++ "(map")).push ')'
+
+private def encodeElements : List WireValue → String → String
+  | [], out => out
+  | v :: vs, out => encodeElements vs (encodeInto v (out.push ' '))
+
+private def encodeEntries : List (String × WireValue) → String → String
+  | [], out => out
+  | (name, v) :: rest, out =>
+    encodeEntries rest ((encodeInto v (out ++ " (" ++ key name ++ " ")).push ')')
+end
 
 def encode (j : WireValue) : String := encodeInto j ""
 
@@ -68,13 +77,15 @@ private def eat (c : Char) : Parser Bool := do
 private def expect (c : Char) : Parser Unit := do
   unless ← eat c do fail s!"expected '{c}'"
 
-private partial def whitespace : Parser Unit := do
-  match ← peek with
-  | some c =>
-    if c.isWhitespace then
-      advance
-      whitespace
-  | none => pure ()
+private def whitespace : Nat → Parser Unit
+  | 0 => pure ()
+  | fuel + 1 => do
+    match ← peek with
+    | some c =>
+      if c.isWhitespace then
+        advance
+        whitespace fuel
+    | none => pure ()
 
 private def unicode : Parser Char := do
   let mut n := 0
@@ -85,36 +96,40 @@ private def unicode : Parser Char := do
   if 0xd800 ≤ n && n ≤ 0xdfff then fail "Unicode surrogate must be written as a Unicode scalar"
   pure (Char.ofNat n)
 
-private partial def stringBody (acc : String := "") : Parser String := do
-  let some c ← peek | fail "unterminated string"
-  advance
-  match c with
-  | '"' => pure acc
-  | '\\' =>
-    let some escaped ← peek | fail "unterminated escape"
+private def stringBody : Nat → String → Parser String
+  | 0, _ => fail "unterminated string"
+  | fuel + 1, acc => do
+    let some c ← peek | fail "unterminated string"
     advance
-    let decoded ← match escaped with
-      | '"' | '\\' => pure escaped
-      | 'n' => pure '\n'
-      | 'r' => pure '\r'
-      | 't' => pure '\t'
-      | 'b' => pure (Char.ofNat 8)
-      | 'f' => pure (Char.ofNat 12)
-      | 'u' => unicode
-      | _ => fail "unknown string escape"
-    stringBody (acc.push decoded)
-  | _ =>
-    if c.toNat < 32 then fail "unescaped control character in string"
-    stringBody (acc.push c)
-
-private partial def atom (acc : String := "") : Parser String := do
-  match ← peek with
-  | some c =>
-    if !c.isWhitespace && c != '(' && c != ')' && c != '"' then
+    match c with
+    | '"' => pure acc
+    | '\\' =>
+      let some escaped ← peek | fail "unterminated escape"
       advance
-      atom (acc.push c)
-    else pure acc
-  | none => pure acc
+      let decoded ← match escaped with
+        | '"' | '\\' => pure escaped
+        | 'n' => pure '\n'
+        | 'r' => pure '\r'
+        | 't' => pure '\t'
+        | 'b' => pure (Char.ofNat 8)
+        | 'f' => pure (Char.ofNat 12)
+        | 'u' => unicode
+        | _ => fail "unknown string escape"
+      stringBody fuel (acc.push decoded)
+    | _ =>
+      if c.toNat < 32 then fail "unescaped control character in string"
+      stringBody fuel (acc.push c)
+
+private def atom : Nat → String → Parser String
+  | 0, acc => pure acc
+  | fuel + 1, acc => do
+    match ← peek with
+    | some c =>
+      if !c.isWhitespace && c != '(' && c != ')' && c != '"' then
+        advance
+        atom fuel (acc.push c)
+      else pure acc
+    | none => pure acc
 
 private def digits (s : String) : Option Nat :=
   if s.isEmpty || !s.toList.all Char.isDigit then none else s.toNat?
@@ -142,52 +157,62 @@ def number (text : String) : Option WireNumber := do
   if places ≥ 0 then some ⟨value, places.toNat⟩
   else some ⟨value * Int.ofNat (10 ^ (-places).toNat), 0⟩
 
+private def remaining : Parser Nat := do
+  pure ((← read).size - (← get))
+
 mutual
-private partial def value : Parser WireValue := do
-  whitespace
-  if ← eat '"' then return .str (← stringBody)
-  if ← eat '(' then
-    whitespace
-    match ← atom with
-    | "map" => return WireValue.mkObj (← entries [])
-    | "list" => return .arr (← elements #[])
-    | _ => fail "expected 'map' or 'list'"
-  match ← atom with
-  | "true" => pure (.bool true)
-  | "false" => pure (.bool false)
-  | "null" => pure .null
-  | text =>
-    let some n := number text | fail "expected a value"
-    pure (.num n)
+private def value : Nat → Parser WireValue
+  | 0 => fail "expected a value"
+  | fuel + 1 => do
+    whitespace (← remaining)
+    if ← eat '"' then return .str (← stringBody (← remaining) "")
+    if ← eat '(' then
+      whitespace (← remaining)
+      match ← atom (← remaining) "" with
+      | "map" => return WireValue.mkObj (← entries fuel [])
+      | "list" => return .arr (← elements fuel #[])
+      | _ => fail "expected 'map' or 'list'"
+    match ← atom (← remaining) "" with
+    | "true" => pure (.bool true)
+    | "false" => pure (.bool false)
+    | "null" => pure .null
+    | text =>
+      let some n := number text | fail "expected a value"
+      pure (.num n)
 
-private partial def entries (acc : List (String × WireValue)) : Parser (List (String × WireValue)) := do
-  whitespace
-  if ← eat ')' then return acc.reverse
-  expect '('
-  whitespace
-  let name ← if ← eat '"' then stringBody else do
-    let s ← atom
-    unless bareKey s do fail "expected a map key"
-    pure s
-  if acc.any (·.1 == name) then fail s!"duplicate map key {name}"
-  let v ← value
-  whitespace
-  expect ')'
-  entries ((name, v) :: acc)
+private def entries : Nat → List (String × WireValue) → Parser (List (String × WireValue))
+  | 0, _ => fail "expected a map entry"
+  | fuel + 1, acc => do
+    whitespace (← remaining)
+    if ← eat ')' then return acc.reverse
+    expect '('
+    whitespace (← remaining)
+    let name ← if ← eat '"' then stringBody (← remaining) "" else do
+      let s ← atom (← remaining) ""
+      unless bareKey s do fail "expected a map key"
+      pure s
+    if acc.any (·.1 == name) then fail s!"duplicate map key {name}"
+    let v ← value fuel
+    whitespace (← remaining)
+    expect ')'
+    entries fuel ((name, v) :: acc)
 
-private partial def elements (acc : Array WireValue) : Parser (Array WireValue) := do
-  whitespace
-  if ← eat ')' then return acc
-  let v ← value
-  elements (acc.push v)
+private def elements : Nat → Array WireValue → Parser (Array WireValue)
+  | 0, _ => fail "expected a list element"
+  | fuel + 1, acc => do
+    whitespace (← remaining)
+    if ← eat ')' then return acc
+    let v ← value fuel
+    elements fuel (acc.push v)
 end
 
 def decode (text : String) : Except String WireValue := do
+  let chars := text.toList.toArray
   let readValue : Parser WireValue := do
-    let j ← value
-    whitespace
+    let j ← value (chars.size + 1)
+    whitespace (← remaining)
     unless (← peek).isNone do fail "unexpected trailing input"
     pure j
-  return (← readValue text.toList.toArray 0).1
+  return (← readValue chars 0).1
 
 end CypherLean.SExpr

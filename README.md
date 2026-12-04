@@ -76,6 +76,11 @@ The CLI is a Lean executable. The proof suite uses Lean 4.19.0 with zero externa
 
 ## What is proved
 
+The prepared core frontend has an exact plan equality theorem, and `frontend_end_to_end` composes that equality with the CLI's optimized compiler under an elaboration correctness hypothesis. `ElaborationResultRel` relates successful rows and runtime failure between Cypher and Graph IR. [Frontend theorems](CypherLean/Frontend.lean)
+
+The clause proofs cover optional node and hop matches, grouping with COUNT, plain WITH followed by RETURN, and DISTINCT up to row permutation. Completeness includes typed WHERE predicates, optional hops, DISTINCT, constant SKIP and LIMIT, standalone COUNT(*), and literal projections ordered by return aliases. [Clause proofs](CypherLean/Elaborate/MoreClauses.lean) · [Completeness proofs](CypherLean/Proof/CompletenessWide.lean)
+
+
 ### 1. Graph IR → SQL IR lowering (`CypherLean/Proof/Output.lean`, `CypherLean/Proof/Plan.lean`)
 
 Every accepted Graph IR plan lowers to a SQL query whose evaluation over any database `db` satisfying the mapping's key discipline (`ValidDb m db`) matches the Graph IR evaluator over the mapped property graph (`graphOf m db`) — row for row, with identical multiplicities and order — and satisfies a static `ResultContract`:
@@ -103,7 +108,9 @@ Unbounded variable-length trails (`*`, `*min..`) that can chain lower to `Sql.It
 
 `RewritesTo` is an inductive equivalence relation on `Sql.Select`. The filter simplifier returns a query paired with its soundness derivation (`optimize : (q : Select) → { q' : Select // RewritesTo q q' }`).
 
-Every query the compiler emits goes through `optimizeFor m` (`CypherLean/Optimize/Pipeline.lean`). It decorrelates `LATERAL` joins (see below), then simplifies filters. `compileOptimized_verified` and `end_to_end` are stated over its output:
+The compiler decorrelates `LATERAL` joins, eliminates redundant PK-FK joins and unused `LEFT JOIN`s with unique matches, reduces degenerate recursive trails, and simplifies filters. Before lowering, `compileOptimized` also tries eliding histories for disjoint relationship types. [SQL pipeline](CypherLean/Optimize/Pipeline.lean) · [Executable passes](CypherLean/Optimize/Passes.lean)
+
+`compileOptimized_verified` and `end_to_end` are stated over the optimized SQL.
 
 ```lean
 theorem optimizeFor_correct {α : Type} [Scalar α] [DecidableEq α]

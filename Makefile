@@ -15,7 +15,7 @@ build:
 release: build
 
 proofs:
-	$(LAKE) build CypherLean
+	$(LAKE) build CypherLean CypherLean.Proof.GremlinSparqlLaws
 
 test: build
 	$(LAKE_ENV) $(LAKE) exe cypher-tests

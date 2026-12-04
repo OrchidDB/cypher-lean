@@ -1,3 +1,4 @@
+import CypherLean.Optimize.Passes
 import CypherLean.Optimize.Rewrite
 import CypherLean.Optimize.Decorrelate
 import CypherLean.Optimize.CountDecorrelate
@@ -25,9 +26,11 @@ import CypherLean.Optimize.ExistsSemijoin
      proved exact by `decorrelateSql_sound`).
    The result is kept only when it passes the proved output checker `checkOutput m`, so
    the static `ResultContract` is re-established by `checkOutput_sound` rather than assumed;
-2. `optimizeSql`: the derivation-emitting filter simplifier (`optimization_correct`).
+2. `joinElimChecked` and `optionalElimChecked` remove redundant joins using mapping keys;
+3. `recTrailReduceChecked` reduces degenerate recursive trails;
+4. `optimizeSql`: the derivation-emitting filter simplifier (`optimization_correct`).
 
-All steps preserve rows, multiplicities and order on every database, the declared
+All steps preserve rows, multiplicities and order on valid databases satisfying referential integrity, the declared
 output column names, and `ResultContract m`.
 -/
 
@@ -50,25 +53,6 @@ theorem decorrelateAll_sound {α : Type} [Scalar α] [DecidableEq α] (db : Tabl
 theorem decorrelateAll_outputNames (q : Query) : (decorrelateAll q).outputNames = q.outputNames := by
   rw [decorrelateAll, existsSemijoin_outputNames, outerToInner_outputNames, magicSets_outputNames, decorrelateSql_outputNames, recPushdown_outputNames, unionPullup_outputNames,
     pullupDecorrelate_outputNames, countDecorrelate_outputNames]
-
-private def checkedQuery (m : Mapping) (original candidate : Query) : Query :=
-  match checkOutput m candidate with
-  | .ok () => candidate
-  | .error _ => original
-
-private theorem checkedQuery_preserves {m : Mapping} {q candidate : Query} (f : Query → β)
-    (h : f candidate = f q) : f (checkedQuery m q candidate) = f q := by
-  unfold checkedQuery
-  split
-  · exact h
-  · rfl
-
-private theorem ResultContract_checkedQuery {m : Mapping} {q candidate : Query}
-    (h : ResultContract m q) : ResultContract m (checkedQuery m q candidate) := by
-  unfold checkedQuery
-  split
-  · exact checkOutput_sound _ (by assumption)
-  · exact h
 
 /-- Decorrelate, keeping the result only when it passes the output checker. -/
 def decorrelateChecked (m : Mapping) (q : Query) : Query :=
@@ -106,23 +90,29 @@ theorem ResultContract_joinElimChecked {m : Mapping} {q : Query} (h : ResultCont
 
 /-! ## The pipeline -/
 
-/-- Decorrelate `LATERAL` joins, eliminate redundant PK-FK joins, then simplify filters. -/
+/-- Decorrelate joins, eliminate redundant joins, reduce degenerate trails, and simplify filters. -/
 def optimizeFor (m : Mapping) (q : Query) : Query :=
-  optimizeSql (joinElimChecked m (decorrelateChecked m q))
+  let joins := joinElimChecked m (decorrelateChecked m q)
+  optimizeSql (recTrailReduceChecked m [] (optionalElimChecked m joins))
 
 /-- **`optimizeFor_correct`**: the full SQL optimizer preserves rows, multiplicities
 and order on every valid database satisfying referential integrity. -/
 theorem optimizeFor_correct {α : Type} [Scalar α] [DecidableEq α]
     (m : Mapping) (db : Tables α) (hv : ValidDb m db) (href : RefIntegrity m db) (q : Query) :
     evalQuery db (optimizeFor m q) = evalQuery db q := by
-  rw [optimizeFor, optimization_correct, joinElimChecked_correct m db hv href, decorrelateChecked_correct]
+  rw [optimizeFor, optimization_correct,
+    recTrailReduceChecked_correct m db [] (hasNonChainable_nil db),
+    optionalElimChecked_correct m db hv, joinElimChecked_correct m db hv href,
+    decorrelateChecked_correct]
 
 theorem optimizeFor_outputNames (m : Mapping) (q : Query) :
     (optimizeFor m q).outputNames = q.outputNames := by
-  rw [optimizeFor, optimizeSql_outputNames, joinElimChecked_outputNames, decorrelateChecked_outputNames]
+  rw [optimizeFor, optimizeSql_outputNames, recTrailReduceChecked_outputNames,
+    optionalElimChecked_outputNames, joinElimChecked_outputNames, decorrelateChecked_outputNames]
 
 theorem ResultContract_optimizeFor {m : Mapping} {q : Query} (h : ResultContract m q) :
     ResultContract m (optimizeFor m q) :=
-  ResultContract_optimize (ResultContract_joinElimChecked (ResultContract_decorrelateChecked h))
+  ResultContract_optimize (ResultContract_recTrailReduceChecked
+    (ResultContract_optionalElimChecked (ResultContract_joinElimChecked (ResultContract_decorrelateChecked h))))
 
 end CypherLean.Sql

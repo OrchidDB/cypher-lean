@@ -669,6 +669,21 @@ def evalQuery (E : Env) (input : List Row) : Query → m (List Row)
 
 end
 
+/-- A grouped function call evaluates each argument list in its source row. -/
+theorem evalE_groupFunction (E : Env) (r : Row) (rows : List Row)
+    (name : String) (distinct : Bool) (args : List Expr)
+    (h : isAggregateName name.toLower = true) :
+    evalE E (some rows) r (.fn name distinct args) = (do
+      let argss ← rows.mapM fun row => evalEs E none row args
+      ofResult (aggregate name.toLower distinct argss)) := by
+  change (if isAggregateName name.toLower then (do
+      let argss ← rows.mapM fun row => evalEs E none row args
+      ofResult (aggregate name.toLower distinct argss))
+    else if name.toLower == "rand" && args.isEmpty then EvalEffects.randomValue
+    else do ofResult (callFn E.G name.toLower (← evalEs E (some rows) r args))) = _
+  rw [if_pos h]
+
+
 end
 
 /-- Simplification of `evalProjection` for non-aggregating, non-star,
