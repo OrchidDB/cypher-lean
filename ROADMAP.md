@@ -115,8 +115,13 @@ list operations, and mappings with dependent tables and table functions.
   permutations of each other, not equal. So `elaboration_correct` for `*min..max`
   should relate them with `List.Perm`, and the end-to-end theorem holds under
   the observable-order contract (`Sql.Observes`) rather than as list equality.
-  No Cypher-side trail lemma exists yet; start with `trails` ≈ `walksFrom`
-  stratified by length over `embedGraph`.
+  `Elaborate/Trail.lean` proves the core: `trails_correspond` (Cypher trails
+  for `*lo..hi`, reordered, match the walks `expandVar` uses one to one) and
+  `matchVarHop_row` (one directed variable-length hop from a bound node: Cypher
+  rows, reordered, relate row by row to `expandVar`'s rows). Next: carry the
+  permutation through `WHERE` and `RETURN` into a query-level
+  `elaboration_correct` for `MATCH (a)-[:R*lo..hi]->(b)`, then undirected hops
+  (`walksFromBoth`).
 - **Widen the compile-success guarantee** beyond `compileCypher_complete_hop`
   to the same clauses as they gain `end_to_end` theorems.
 
