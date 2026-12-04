@@ -128,13 +128,18 @@ partial def sqlType (d : Dialect) : VTy → P String
   | .localdatetime | .time | .datetime | .duration => pure (arrayType d "BIGINT")
   | .list e => do
     if d == .postgres && !e.flat then unsupported d s!"list of {e.name}"
+    if d == .clickhouse && !e.flat then
+      unsupported d s!"array of {e.name} (nullable compound elements are not representable)"
     pure (arrayType d (← sqlType d e))
   | .map fs => do
     if d == .postgres then unsupported d "map value"
+    if d == .clickhouse && fs.any (fun (_, t) => !t.flat) then
+      unsupported d "map with compound-valued fields"
     if fs.isEmpty then return structType d [("e", "BOOLEAN")]
     pure (structType d (← fs.zipIdx.mapM fun ((_, t), i) => do pure (s!"f{i}", ← sqlType d t)))
   | .union alts => do
     if d == .postgres then unsupported d "value of mixed types"
+    if d == .clickhouse then unsupported d "value of mixed types (nullable tuple carrier required)"
     let fields ← alts.zipIdx.mapM fun (t, i) => do pure (s!"u{i}", ← sqlType d t)
     pure (structType d (("t", "BIGINT") :: fields))
 
@@ -255,7 +260,7 @@ partial def coerce (d : Dialect) (x : Typed) (to : VTy) : P String := do
   | .map fa, .map fb => share d x fun x => do
     let fields ← (fa.zip fb).zipIdx.mapM fun (((_, ta), (_, tb)), i) => do
       pure (s!"f{i}", ← coerce d ⟨field d x.sql s!"f{i}", ta⟩ tb, ← sqlType d tb)
-    pure (nullGuard [x.sql] (structOf d fields))
+    pure (if d == .clickhouse then structOf d fields else nullGuard [x.sql] (structOf d fields))
   | .union xs, .union alts => share d x fun x => do
     let mut arms := ""
     for (t, i) in xs.zipIdx do
@@ -298,7 +303,7 @@ def failAs (d : Dialect) (code : String) (t : VTy) : P String := do
   let message := quote ("CypherError:" ++ code)
   let ty ← sqlType d t
   match d with
-  | .clickhouse => pure (cast s!"throwIf(1, {message})" ty)
+  | .clickhouse => unsupported d "runtime error expression (ClickHouse eagerly evaluates lambda branches)"
   | .duckdb => pure (cast s!"error({message})" ty)
   | .trino => pure (cast s!"fail({message})" ty)
   | .postgres =>
@@ -455,7 +460,7 @@ private def defaultOf (d : Dialect) : VTy → P String
   | .int | .localtime => pure (bigint 0)
   | .float => pure (cast "0" (doubleType d))
   | .text => pure "''"
-  | .date => pure "DATE '1970-01-01'"
+  | .date => pure (if d == .clickhouse then "toDate32('1970-01-01')" else "DATE '1970-01-01'")
   | .localdatetime | .time => pure (cast (arrayLiteral d "0, 0") (arrayType d "BIGINT"))
   | .datetime | .duration => pure (cast (arrayLiteral d "0, 0, 0, 0") (arrayType d "BIGINT"))
   | t => unsupported d s!"ordering over {t.name}"

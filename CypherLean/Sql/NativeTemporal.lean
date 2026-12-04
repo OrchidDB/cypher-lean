@@ -102,7 +102,10 @@ def supportsRecursiveCTE : Dialect → Bool
 
 private def clickArray : ArrayOps := {
   length := fun a => s!"length({a})",
-  elementAt := fun a i => s!"arrayElementOrNull({a}, {i})",
+  elementAt := fun a i =>
+    let index := s!"CAST(({i}) AS Int64)"
+    let size := s!"CAST(length({a}) AS Int64)"
+    s!"if({index} = 0 OR {index} > {size} OR {index} < -{size}, NULL, arrayElement({a}, {index}))",
   concat := fun a b => s!"arrayConcat({a}, {b})",
   join := fun a sep => s!"arrayStringConcat({a}, {sep})",
   slice := fun a start count => s!"arraySlice({a}, {start}, {count})",
@@ -178,7 +181,7 @@ def fail (d : Dialect) (code : String) (ty : OutputType) : M String := do
   let message := quote ("CypherError:" ++ code)
   let t ← typeName d ty
   match d with
-  | .clickhouse => pure (cast s!"throwIf(1, {message})" t)
+  | .clickhouse => unsupported d "runtime error expression (ClickHouse eagerly evaluates lambda branches)"
   | .duckdb => pure (cast s!"error({message})" t)
   | .trino => pure (cast s!"fail({message})" t)
   | .postgres =>
@@ -230,6 +233,7 @@ def epochPlus (d : Dialect) (n : String) : String :=
 /-- Days since 1970-01-01 of a `DATE`. -/
 def epochDays (d : Dialect) (date : String) : String :=
   if d == .postgres then s!"CAST(({date}) - DATE '1970-01-01' AS BIGINT)"
+  else if d == .clickhouse then s!"dateDiff('day', toDate32('1970-01-01'), {date})"
   else s!"date_diff('day', DATE '1970-01-01', {date})"
 
 inductive Part where
@@ -443,13 +447,16 @@ def truncateTime (d : Dialect) (unit t : String) : Option String :=
 
 def isTimeUnit (unit : String) : Bool := Cypher.Temporal.isTimeUnit unit
 
+private def trimTrailingZeros (d : Dialect) (s : String) : String :=
+  if d == .clickhouse then s!"trim(TRAILING '0' FROM {s})" else s!"rtrim({s}, '0')"
+
 /-- Cypher's text for a local time, as `Temporal.formatLocalTime`. -/
 def formatTime (d : Dialect) (t : String) : String :=
   let pad := fun n s => s!"lpad({text d s}, {n}, '0')"
   let part := fun k => (timeComponent d k "_lt").getD "0"
   bind d "_lt" t (s!"CASE WHEN _lt IS NULL THEN NULL ELSE {pad 2 (part "hour")} || ':' || {pad 2 (part "minute")} || " ++
     s!"CASE WHEN _lt % {nsMinute} = 0 THEN '' ELSE ':' || {pad 2 (part "second")} || " ++
-    s!"CASE WHEN _lt % {nsSecond} = 0 THEN '' ELSE '.' || rtrim({pad 9 (part "nanosecond")}, '0') END END END")
+    s!"CASE WHEN _lt % {nsSecond} = 0 THEN '' ELSE '.' || {trimTrailingZeros d (pad 9 (part "nanosecond"))} END END END")
 
 /-- Cypher's text for a local datetime given its day count and nanosecond of the day. -/
 def formatStamp (d : Dialect) (days nanos : String) : String :=
@@ -507,18 +514,19 @@ def formatDuration (d : Dialect) (v : String) : String :=
        s!"(CASE WHEN _sh = 0 AND _sm = 0 AND _ss = 0 AND _tn = 0 THEN '' ELSE 'T' || {unit "_sh" "H"} || {unit "_sm" "M"} || " ++
        s!"(CASE WHEN _ss = 0 AND _tn = 0 THEN '' WHEN _tn = 0 THEN {text d "_ss"} || 'S' " ++
        s!"ELSE (CASE WHEN _ts < 0 OR _tn < 0 THEN '-' ELSE '' END) || {text d "abs(_ss)"} || '.' || " ++
-       s!"rtrim({pad d 9 "abs(_tn)"}, '0') || 'S' END) END)"))
+       s!"{trimTrailingZeros d (pad d 9 "abs(_tn)")} || 'S' END) END)"))
   bind d "_du" v s!"CASE WHEN _du IS NULL THEN NULL ELSE COALESCE('P' || NULLIF({body}, ''), 'PT0S') END"
 
 /-! ## Stored timestamps -/
 
 /-- The day count and nanosecond of the day of an engine `TIMESTAMP` column. -/
 def ofTimestamp (d : Dialect) (ts : String) : String × String :=
-  let day := cast ts (if d == .clickhouse then "Date32" else "DATE")
+  let utc := if d == .clickhouse then s!"toTimeZone({ts}, 'UTC')" else ts
+  let day := cast utc (if d == .clickhouse then "Date32" else "DATE")
   let nanos := match d with
     | .postgres =>
       s!"CAST(EXTRACT(EPOCH FROM ({ts} - CAST({day} AS TIMESTAMP))) * 1000000000 AS BIGINT)"
-    | .clickhouse => s!"(toUnixTimestamp64Nano(toDateTime64({ts}, 9, 'UTC')) - toUnixTimestamp64Nano(toDateTime64({day}, 9, 'UTC')))"
+    | .clickhouse => s!"(toUnixTimestamp64Nano(toDateTime64({utc}, 9, 'UTC')) - toUnixTimestamp64Nano(toDateTime64({day}, 9, 'UTC')))"
     | .duckdb => s!"((epoch_us({ts}) - epoch_us(CAST({day} AS TIMESTAMP))) * 1000)"
     | .trino =>
       s!"((hour({ts}) * 3600 + minute({ts}) * 60 + second({ts})) * {nsSecond} + " ++
