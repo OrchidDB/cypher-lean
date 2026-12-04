@@ -63,6 +63,7 @@ Decisions (2026-11-27):
   - `ExistsSemijoin.lean` (`existsSemijoin_sound`): first-witness `EXISTS` evaluation (`LIMIT 1`, drops redundant `DISTINCT` / `ORDER BY`)
   - `SchemaShapes.lean`: edge mappings may declare `acyclic` and `unchained` relationship tables, which `ValidDb` and the DDL checker enforce. `hasNonChainable_of_validDb` lets `recTrailReduceSql` run on `unchained` tables, and `recTrailStep_eq_noHist_of_acyclic` and `recTrailStepNoHist_long_nil` justify the PostgreSQL renderer dropping trail history on `acyclic` tables
   - `ReachExists.lean` (`reachExists_sound`): an `EXISTS` subquery over an unbounded trail that reads only the trail's target key becomes deduplicated reachability (`Sql.Item.reach`, `WITH RECURSIVE ... UNION`) on valid databases. Built on `exists_trail_iff_reachable`, with edge-id uniqueness taken from `ValidDb`. A variable-length hop to a bound node, as in `WHERE (a)-[:R*]->(b)`, elaborates to a fresh endpoint plus an identity filter, so it reaches this pass
+  - `OrderContract.lean` (`orderRows_perm_ties`, `orderRows_perm_eq`, `compileChosen_observable`): sorting permutations of the same rows agrees up to ties at every position, with the same rows and duplicate counts when nothing is cut off, and exactly when sort keys determine rows
   - `JoinOrder.lean` (`joinOrderExists_sound`, `joinOrderTop_answers`, `compileChosen_verified`): base tables join in any order. Inside `EXISTS` the answer is exact; at the top the rows before sorting are a permutation of the original's
   - `ReachDirection.lean` (`reachDirection_sound`): a reachability `EXISTS` with both endpoints bound can run backward from the target. The proof holds for every direction chooser, and `magicSets_sound` for every seeding chooser, so `Statistics.planChoice` (`Optimize/Cost.lean`) picks both from estimates without affecting results
   - `Rewrite.lean` (`optimization_correct`): derivation-emitting filter simplifier
@@ -134,11 +135,11 @@ multiplicities, required order, and `ResultContract`.
   PostgreSQL TCK failures (currently 1 `pg_err` and 20 `pg_diff`), then
   address temporal precision/timezone alignment where PostgreSQL's microsecond
   timestamps differ from openCypher's nanosecond spec.
-- **Prove which result orders a client can observe:** for an unordered query,
-  compare bags (`List.Perm`) so every duplicate counts. For `ORDER BY`,
-  characterize permitted permutations within ties and prove that when sort keys
-  determine a unique order, `SKIP` and `LIMIT` select the same sequence on both
-  sides.
+- **Prove `Scalar.OrderLaws` for the production scalar:** the observable-order
+  contract (`OrderContract.lean`, `compileChosen_observable`) holds for any
+  scalar whose `order` is a total preorder. Discharging that for
+  `CypherScalar` needs a model of IEEE comparison, including integer–float
+  comparison, that Lean can reason about.
 - **Connect mapped keys to SQL DDL constraints:** model primary keys, `NOT NULL`
   endpoint columns, unique indexes, and composite foreign keys so they directly
   imply the `ValidDb`, `RefIntegrity`, and cardinality hypotheses (including
@@ -154,9 +155,9 @@ multiplicities, required order, and `ResultContract`.
 
 ## Open questions
 - **Result order:** the spec fixes graph iteration order and a stable `ORDER BY`,
-  and current theorems state exact list equality. If an elaboration or
-  optimization step must reorder outside `ORDER BY`, relax those theorems to
-  `List.Perm`.
+  and most theorems state exact list equality. Join order at the top of a query
+  is the first step stated under the observable contract (`Sql.Observes`)
+  instead.
 - **Procedures (`CALL`):** semantics are parameterized by a procedure
   environment; decide which read-only procedures (if any) should lower to SQL
   table functions.

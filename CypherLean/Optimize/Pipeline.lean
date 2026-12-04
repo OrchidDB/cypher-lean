@@ -12,6 +12,7 @@ import CypherLean.Optimize.ReachExists
 import CypherLean.Optimize.SchemaShapes
 import CypherLean.Optimize.ReachDirection
 import CypherLean.Optimize.JoinOrder
+import CypherLean.Optimize.OrderContract
 
 /-!
 # The certified SQL optimization pipeline
