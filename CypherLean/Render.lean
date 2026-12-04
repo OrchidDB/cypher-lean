@@ -1,5 +1,6 @@
 import CypherLean.ExactTemporalSql
 import CypherLean.Optimize.InnerJoin
+import CypherLean.Optimize.LateMaterialize
 import CypherLean.Cypher.Temporal
 import CypherLean.Sql.Portable
 
@@ -703,25 +704,74 @@ private def recTrail (t : Trail) (anchor : String) (magicKeys : List String)
     s!"  WHERE {condition}\n)\n" ++
     s!"SELECT {comma (cols.map ident)} FROM \"__rec\" WHERE \"_depth\" >= {t.minDepth}"
 
+/-- Late-materialized recursive trail (`Sql.recTrailStep_eq_lateMat`): carries only
+key columns through `WITH RECURSIVE` (no `targetTable` join on intermediate hops)
+and joins `targetTable` once outside for `_depth >= minDepth`. -/
+private def recTrailLateMat (t : Trail) (anchor : String) (magicKeys : List String)
+    (prior : List (List String)) (filters : List (Nat × String)) (history : Bool := true) : String :=
+  let keyCols := t.targetKey.map ("t." ++ ·)
+  let cteCols := magicKeys ++ keyCols
+  let edge := ident "_e"
+  let target := ident "_t"
+  let recursive := ident "_r"
+  let visited := column recursive "_visited"
+  let eid := "to_jsonb(ARRAY[" ++ comma (t.edgeId.map (fun c => cast (column edge c) "TEXT")) ++ "])::TEXT"
+  let project := magicKeys.map (column recursive) ++ t.far.map (column edge)
+  let near := conjunction (equalColumns recursive keyCols edge t.near)
+  let keyConditions := filters.filterMap fun (i, v) =>
+    t.near[i]?.map fun c => s!"{column edge c} = ({v})"
+  let exclusions := prior.filterMap fun ids =>
+    let eqs := t.edgeId.zipWith (fun c v => s!"{column edge c} = ({v})") ids
+    if eqs.isEmpty then none else some s!"NOT ({conjunction eqs})"
+  let conditions := (if history then [s!"NOT (({eid}) = ANY({visited}))"] else []) ++
+    keyConditions ++ exclusions
+  let condition := if conditions.isEmpty then "TRUE" else conjunction conditions
+  let visitedCol := if history then "\"_visited\", " else ""
+  let visitedNext := if history then s!"{visited} || ({eid}), " else ""
+  let outSelect :=
+    if t.targetCols == t.targetKey && t.minDepth >= 1 then
+      s!"SELECT {comma (cteCols.map ident)} FROM \"__rec\" WHERE \"_depth\" >= {t.minDepth}"
+    else
+      let outCols := magicKeys.map (column recursive) ++
+        t.targetCols.map fun c => s!"{column target c} AS {ident ("t." ++ c)}"
+      let on := conjunction (equalColumns recursive keyCols target t.targetKey)
+      s!"SELECT {comma outCols} FROM \"__rec\" AS {recursive} INNER JOIN {ident t.targetTable} AS {target} ON {on} WHERE {column recursive "_depth"} >= {t.minDepth}"
+  s!"WITH RECURSIVE \"__rec\" (\"_depth\", {visitedCol}{comma (cteCols.map ident)}) AS (\n" ++
+    s!"  {anchor}\n  UNION ALL\n" ++
+    s!"  SELECT {column recursive "_depth"} + 1, {visitedNext}{comma project}\n" ++
+    s!"  FROM \"__rec\" AS {recursive}\n" ++
+    s!"  INNER JOIN {ident t.edgeTable} AS {edge} ON {near}\n" ++
+    s!"  WHERE {condition}\n)\n" ++
+    outSelect
+
 /-- Distinct keys reachable from `keys` in one or more steps. `UNION` removes
-repeated keys, so the recursion ends once no new key is reached. -/
+repeated keys, so the recursion ends once no new key is reached. When `edgeOnly`
+is true (`Sql.evalReach_eq_edgeOnly`), `targetTable` is not joined at all. -/
 private def reach (et : String) (near far : List String) (tt : String) (tk : List String)
-    (keys : List String) : String :=
+    (keys : List String) (edgeOnly : Bool := false) : String :=
   let edge := ident "_e"
   let target := ident "_t"
   let recursive := ident "_r"
   let cols := comma (tk.map fun c => ident ("t." ++ c))
-  let project := comma (tk.map (column target))
-  let far := conjunction (equalColumns edge far target tk)
   let start := conjunction (near.zipWith (fun c k => s!"{column edge c} = ({k})") keys)
   let step := conjunction (equalColumns recursive (tk.map ("t." ++ ·)) edge near)
-  s!"WITH RECURSIVE \"__reach\" ({cols}) AS (\n" ++
-    s!"  SELECT {project}\n  FROM {ident et} AS {edge}\n" ++
-    s!"  INNER JOIN {ident tt} AS {target} ON {far}\n  WHERE {start}\n  UNION\n" ++
-    s!"  SELECT {project}\n  FROM \"__reach\" AS {recursive}\n" ++
-    s!"  INNER JOIN {ident et} AS {edge} ON {step}\n" ++
-    s!"  INNER JOIN {ident tt} AS {target} ON {far}\n)\n" ++
-    s!"SELECT {cols} FROM \"__reach\""
+  if edgeOnly then
+    let project := comma (far.map (column edge))
+    s!"WITH RECURSIVE \"__reach\" ({cols}) AS (\n" ++
+      s!"  SELECT {project}\n  FROM {ident et} AS {edge}\n  WHERE {start}\n  UNION\n" ++
+      s!"  SELECT {project}\n  FROM \"__reach\" AS {recursive}\n" ++
+      s!"  INNER JOIN {ident et} AS {edge} ON {step}\n)\n" ++
+      s!"SELECT {cols} FROM \"__reach\""
+  else
+    let project := comma (tk.map (column target))
+    let farEq := conjunction (equalColumns edge far target tk)
+    s!"WITH RECURSIVE \"__reach\" ({cols}) AS (\n" ++
+      s!"  SELECT {project}\n  FROM {ident et} AS {edge}\n" ++
+      s!"  INNER JOIN {ident tt} AS {target} ON {farEq}\n  WHERE {start}\n  UNION\n" ++
+      s!"  SELECT {project}\n  FROM \"__reach\" AS {recursive}\n" ++
+      s!"  INNER JOIN {ident et} AS {edge} ON {step}\n" ++
+      s!"  INNER JOIN {ident tt} AS {target} ON {farEq}\n)\n" ++
+      s!"SELECT {cols} FROM \"__reach\""
 
 private def fnUsesNumeric : AggFn → Bool
   | .sum | .avg => true
@@ -1013,28 +1063,39 @@ private partial def renderItem (m : Mapping) (s : TypeStack) (pos : Nat)
       let keys ← sk.mapM render
       let filters ← kf.mapM fun (i,v) => do pure (i, ← render v)
       let prior ← prior.mapM (·.mapM render)
-      let cols ← sc.mapM fun (n,e) => do pure s!"{← render e} AS {ident n}"
       let where_ := conjunction (anchorConditions keys filters)
       let history := !(prior.isEmpty && m.acyclicTrail et near far eid)
       let visited := if history then "ARRAY[]::TEXT[] AS \"_visited\", " else ""
-      let anchor := s!"SELECT 0 AS \"_depth\", {visited}{comma cols} WHERE {where_}"
-      pure ("LATERAL " ++ paren (recTrail ⟨et, near, far, eid, tt, tk, tc, depth⟩ anchor [] prior filters history))
+      if lateMatTrail m et near far tt tk && depth >= 1 then
+        let keyCols := tk.zipWith (fun k v => s!"{v} AS {ident ("t." ++ k)}") keys
+        let anchor := s!"SELECT 0 AS \"_depth\", {visited}{comma keyCols} WHERE {where_}"
+        pure ("LATERAL " ++ paren (recTrailLateMat ⟨et, near, far, eid, tt, tk, tc, depth⟩ anchor [] prior filters history))
+      else
+        let cols ← sc.mapM fun (n,e) => do pure s!"{← render e} AS {ident n}"
+        let anchor := s!"SELECT 0 AS \"_depth\", {visited}{comma cols} WHERE {where_}"
+        pure ("LATERAL " ++ paren (recTrail ⟨et, near, far, eid, tt, tk, tc, depth⟩ anchor [] prior filters history))
     | .magicRecTrail seed et near far eid tt tk tc depth kf =>
       let seed ← renderSelect m s.dropLast seed
       let filters ← kf.mapM fun (i,v) => do pure (i, ← render v)
       let keys := (List.range tk.length).map fun i => s!"__mk{i}"
       let mk := ident "_m"
-      let target := ident "_t"
-      let anchorCols := keys.map (column mk) ++ tc.map (column target)
       let anchorKeys := keys.map (column mk)
       let where_ := conjunction (anchorConditions anchorKeys filters)
-      let on := conjunction (equalColumns mk keys target tk)
       let history := !m.acyclicTrail et near far eid
       let visited := if history then "ARRAY[]::TEXT[] AS \"_visited\", " else ""
-      let anchor := s!"SELECT 0 AS \"_depth\", {visited}{comma anchorCols} FROM ({seed}) AS {mk} INNER JOIN {ident tt} AS {target} ON {on} WHERE {where_}"
-      pure (paren (recTrail ⟨et, near, far, eid, tt, tk, tc, depth⟩ anchor keys [] filters history))
+      if lateMatTrail m et near far tt tk then
+        let anchorCols := anchorKeys ++ anchorKeys
+        let anchor := s!"SELECT 0 AS \"_depth\", {visited}{comma anchorCols} FROM ({seed}) AS {mk} WHERE {where_}"
+        pure (paren (recTrailLateMat ⟨et, near, far, eid, tt, tk, tc, depth⟩ anchor keys [] filters history))
+      else
+        let target := ident "_t"
+        let anchorCols := keys.map (column mk) ++ tc.map (column target)
+        let on := conjunction (equalColumns mk keys target tk)
+        let anchor := s!"SELECT 0 AS \"_depth\", {visited}{comma anchorCols} FROM ({seed}) AS {mk} INNER JOIN {ident tt} AS {target} ON {on} WHERE {where_}"
+        pure (paren (recTrail ⟨et, near, far, eid, tt, tk, tc, depth⟩ anchor keys [] filters history))
     | .reach et near far tt tk sk =>
-      pure ("LATERAL " ++ paren (reach et near far tt tk (← sk.mapM render)))
+      let edgeOnly := lateMatTrail m et near far tt tk
+      pure ("LATERAL " ++ paren (reach et near far tt tk (← sk.mapM render) edgeOnly))
   pure s!"{relation} AS {a}"
 
 private partial def renderSelect (m : Mapping) (outer : TypeStack) (q : Select) :

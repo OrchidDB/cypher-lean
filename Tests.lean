@@ -639,6 +639,20 @@ def optimizationRegressions : IO Unit := do
       s!"pattern comprehension was not decorrelated into grouped LEFT JOIN:\n{compSql}"
     require ((rowsOf compOpt).Perm (rowsOf compRaw) && !(rowsOf compOpt).isEmpty)
       "decorrelated pattern comprehension returned different rows"
+    -- Late materialization out of WITH RECURSIVE loops:
+    let lateTrailQuery := "MATCH (a:Person)-[:FOLLOWS*1..]->(b:Person) WHERE a.id = 1 RETURN b.name AS name"
+    let lateTrailOpt ← compileChosen ⟨← elaborateCypher m (← parseWire lateTrailQuery), m⟩
+    let lateTrailSql ← Sql.renderPostgres m lateTrailOpt
+    let unionPart := (lateTrailSql.splitOn "UNION ALL").getD 1 ""
+    let recBody := (unionPart.splitOn ")").getD 0 ""
+    require ((recBody.splitOn "\"people\"").length == 1)
+      s!"WITH RECURSIVE step still joined people inside loop:\n{lateTrailSql}"
+    let lateReachQuery := "MATCH (a:Person), (b:Person) WHERE (a)-[:FOLLOWS*]->(b) RETURN a.id AS a, b.id AS b"
+    let lateReachOpt ← compileChosen ⟨← elaborateCypher m (← parseWire lateReachQuery), m⟩
+    let lateReachSql ← Sql.renderPostgres m lateReachOpt
+    let reachPart := (lateReachSql.splitOn "WITH RECURSIVE").getD 1 ""
+    require ((reachPart.splitOn "\"people\"").length == 1)
+      s!"reach CTE still joined people table:\n{lateReachSql}"
 
 def main : IO Unit := do
   let parser ← fixtures "tests/golden/parser.jsonl"

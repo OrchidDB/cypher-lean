@@ -73,6 +73,7 @@ import CypherLean.Optimize.OuterToInner
 import CypherLean.Optimize.ExistsSemijoin
 import CypherLean.Optimize.OptionalElim
 import CypherLean.Optimize.HistoryElide
+import CypherLean.Optimize.LateMaterialize
 import CypherLean.Optimize.Pipeline
 import CypherLean.Proof.EndToEnd
 import CypherLean.Proof.Completeness
