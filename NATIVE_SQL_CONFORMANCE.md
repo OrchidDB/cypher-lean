@@ -57,11 +57,15 @@ Remaining before this pass closes:
 - Compare diagnostic codes. Lean gives no code for invalid date components today, so the profile checks only that a runtime error occurs.
 - Parse computed calendar text natively, or keep routing it to evaluation. Literal text is parsed by Lean, and `date(toString(d))` lowers to `d`.
 - Decide on years outside each engine's `DATE` range. Lean allows ±999,999,999.
-- Extend the profile to SQLite storage and the remaining items in the table above.
+- Extend the date audit to SQLite stored columns and cover the remaining items in the table above; the initial SQLite native profile is recorded in the newer status below.
 
 ### Status, 2026-12-03
 
 The local time, zoned temporal, and duration work and the current audit numbers are in [NATIVE_SQL_HANDOFF.md](NATIVE_SQL_HANDOFF.md).
+
+### SQLite native dialect, 2026-12-04
+
+Lean now accepts `sqlite`/`sqlite3` as a native SQL dialect. SQLite uses JSON1-backed JSON TEXT for compound values and an explicit per-connection helper/collation contract. It supports JSON list operations, date/localtime/localdatetime profile operations, and recursive key reachability for `EXISTS`; full path/trail recursion remains unsupported. `SQLITE_NATIVE.md` documents the exact SQL functions, physical representations, limits, and commands. The executable reference harness in `tools/sqlite_native_test.py` passed 37 SQLite 3.45.3 checks, including live SQL execution and a cyclic recursive-reachability fixture. This is a smoke/profile check, not a run of the 2,415-case native catalog, and must not be compared with the PostgreSQL/DuckDB/Trino audit totals above.
 
 ## Passes after dates
 

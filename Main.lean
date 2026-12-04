@@ -284,7 +284,7 @@ private def fixtureRequest (input : String) : Except String String := do
     ("dst", toWire e.dst), ("properties", props e.props)]
   return (fixtureJson (WireValue.mkObj [("nodes", toWire nodes), ("edges", toWire edges)])).compress
 
-private def usage := "usage: cypher-lean MAPPING.sexp [--emit ast|explain|graph|ir|sql] [--dialect postgres|duckdb|trino|mysql|spark|clickhouse] [--no-fold] [--params SEXP] [--statistics STATS.sexp] < query.cypher\n       cypher-lean --compile-request < request.sexp"
+private def usage := "usage: cypher-lean MAPPING.sexp [--emit ast|explain|graph|ir|sql] [--dialect postgres|duckdb|trino|mysql|sqlite|spark|clickhouse] [--no-fold] [--params SEXP] [--statistics STATS.sexp] < query.cypher\n       cypher-lean --compile-request < request.sexp"
 
 private def report (r : Except String String) : IO UInt32 := do
   match r with
