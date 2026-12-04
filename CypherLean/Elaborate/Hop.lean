@@ -179,7 +179,7 @@ private theorem relOk_embedEdge (G : PGraph CypherScalar) (rtypes : List String)
   | cons t ts =>
     simp only [List.isEmpty_cons, Bool.false_or, elabRelTypes, labelMatch]
 
-private theorem matchNode_target_filter (G : PGraph CypherScalar) (hu : G.UniqueNodeKeys)
+theorem matchNode_target_filter (G : PGraph CypherScalar) (hu : G.UniqueNodeKeys)
     (E : Env) (hG : E.G = embedGraph G) (r1 : Cypher.Row) (gr1 : BRow CypherScalar)
     (hrel1 : RowRel G r1 gr1) (b : String) (hfresh : r1.lookup b = none)
     (ls2 : List String) (farLbl : String) (farKey : List (Option CypherScalar)) :

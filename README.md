@@ -24,6 +24,7 @@ import CypherLean
 #print axioms CypherLean.compileChosen_verified
 #print axioms CypherLean.compileChosen_observable
 #print axioms CypherLean.SExpr.decode_encode
+#print axioms CypherLean.Elaborate.matchVarHop_row
 #print axioms CypherLean.compileOptimized_verified
 #print axioms CypherLean.end_to_end
 #print axioms CypherLean.end_to_end_match_hop_where_return
@@ -84,6 +85,8 @@ The prepared core frontend has an exact plan equality theorem, and `frontend_end
 
 The clause proofs cover optional node and hop matches, grouping with COUNT, plain WITH followed by RETURN, and DISTINCT up to row permutation. Completeness includes typed WHERE predicates, optional hops, DISTINCT, constant SKIP and LIMIT, standalone COUNT(*), and literal projections ordered by return aliases. [Clause proofs](CypherLean/Elaborate/MoreClauses.lean) · [Completeness proofs](CypherLean/Proof/CompletenessWide.lean)
 
+
+Variable-length hops correspond up to order: Cypher lists trails depth-first, while Graph IR groups them by length. `trails_correspond` proves that, after reordering, the Cypher trails for `*lo..hi` match Graph IR's walks one to one, relationship by relationship. `matchVarHop_row` lifts this to the rows of one directed variable-length hop from a bound node, on well-formed graphs with no duplicate edges. [Trail proofs](CypherLean/Elaborate/Trail.lean)
 
 Standalone ORDER BY preserves the single projected row. For the frontend's anonymous node-pattern EXISTS case, Lean proves that the local binding preserves matched node IDs and that the generated semi-join retains exactly the rows accepted by the Cypher predicate. Scalar IN uses the same three-valued membership operation in both evaluators. [Ordering proof](CypherLean/Elaborate/MoreClauses.lean) · [Existence proofs](CypherLean/Elaborate/Existence.lean) · [Membership proof](CypherLean/Elaborate/Embed.lean)
 
@@ -180,6 +183,39 @@ Statistics choose only among plans that have already been proved to return the s
 **Magic seeding.** `magicSets` takes a `MagicChooser` and `magicSets_sound` holds for every one. Seeding pays for the `FROM` prefix twice and runs the recursion once per distinct source key. Per-row recursion runs it once per prefix row, but stops early under a `LIMIT` without `DISTINCT`, `GROUP BY` or `ORDER BY`. The estimate multiplies table rows by the selectivity of each prefix conjunct: `frequent` and `distinct` for equality with a literal, `histogram` for ranges, the larger `distinct` for column equality, and `nulls` for `IS NOT NULL`. Seed counts are the distinct source keys among the prefix rows.
 
 **Join order.** `JoinOrder.lean` reorders the base tables of an ungrouped `SELECT` by adjacent swaps, rewriting every column reference, including those in nested subqueries, to the table's new position. `preRows_swapsSelect` proves the rows before `ORDER BY`, `OFFSET` and `LIMIT` are a permutation of the original rows, with the same duplicate counts. Inside `EXISTS`, only whether a row exists matters, so `joinOrderExists_sound` preserves `evalQuery` exactly and the reorder runs inside `optimizeWith`. The outermost `SELECT` is reordered by `compileChosen`. `compileChosen_verified` states that the result is what the `compileOptimized` query returns from some permutation of its rows before sorting. That is the openCypher contract: without `ORDER BY` row order is unspecified, and with it ties may come in any order. `Statistics.joinChoice` orders tables greedily. It starts with the table that keeps the fewest rows after its own predicates, then adds the table with the smallest estimated join, so cross products come last. PostgreSQL reorders up to `join_collapse_limit` (8) relations itself, so the written order matters for longer patterns. Aggregates wrap their joins in a grouped subquery, which is not reordered yet.
+
+**Why the written order matters on PostgreSQL.** PostgreSQL searches for the best join order only among the first `join_collapse_limit` relations of an explicit join list. The default limit is 8. Beyond it, PostgreSQL keeps the joins in the order they are written. Each node and relationship in a Cypher pattern becomes one relation, so a four-hop pattern already has nine:
+
+```cypher
+MATCH (a:Person)-[:FOLLOWS]->(b:Person)-[:FOLLOWS]->(c:Person)
+      -[:FOLLOWS]->(d:Person)-[:WORKS_AT]->(e:Company)
+WHERE e.name = 'C7'
+RETURN a.id AS a, d.id AS d
+```
+
+Without statistics the SQL joins in pattern order, starting from every person, and the selective company filter applies only at the ninth relation:
+
+```sql
+FROM people AS t0_0
+  CROSS JOIN follows AS t0_1 CROSS JOIN people AS t0_2
+  CROSS JOIN follows AS t0_3 CROSS JOIN people AS t0_4
+  CROSS JOIN follows AS t0_5 CROSS JOIN people AS t0_6
+  CROSS JOIN jobs AS t0_7 CROSS JOIN companies AS t0_8
+WHERE ... AND t0_8.name = 'C7'
+```
+
+With `--statistics`, `joinChoice` starts from the one matching company and walks back along the pattern:
+
+```sql
+FROM companies AS t0_0
+  CROSS JOIN jobs AS t0_1 CROSS JOIN people AS t0_2
+  CROSS JOIN follows AS t0_3 CROSS JOIN people AS t0_4
+  CROSS JOIN follows AS t0_5 CROSS JOIN people AS t0_6
+  CROSS JOIN follows AS t0_7 CROSS JOIN people AS t0_8
+WHERE ... AND t0_0.name = 'C7'
+```
+
+The SQL above is abbreviated: the join conditions in `WHERE` and the column list of each table are left out. On 100,000 people and a million `FOLLOWS` edges, the first plan took 4.4 s and the second 0.14 s, with the same 102,075 rows. Raising `join_collapse_limit` lets PostgreSQL search further itself, but planning time grows exponentially with the number of relations. For patterns of up to three hops (seven relations), PostgreSQL reorders the joins itself, and the written order changes nothing.
 
 **Which result orders a client can observe.** `OrderContract.lean` proves what a client can rely on when two plans differ only in row order before sorting. Assume `Scalar.order` is a total preorder (`Scalar.OrderLaws`). Then sorting two permutations of the same rows gives rows with equal sort keys at every position (`orderRows_perm_ties`), and `OFFSET`/`LIMIT` keep that (`window_ties`). Without `LIMIT` and `OFFSET`, both sides return the same rows with the same duplicate counts. When equal sort keys force equal rows, for example because the keys include a unique column, both sides return the same list (`orderRows_perm_eq`). `compileChosen_observable` applies this to the compiled query. `Scalar.OrderLaws` is a hypothesis rather than a theorem for the production scalar type, because ordering mixes integers and IEEE floats, whose operations Lean treats as opaque.
 

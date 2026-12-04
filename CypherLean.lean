@@ -51,6 +51,7 @@ import CypherLean.Elaborate.Existence
 import CypherLean.Elaborate.Clauses
 import CypherLean.Proof.WellFormed
 import CypherLean.Elaborate.Hop
+import CypherLean.Elaborate.Trail
 import CypherLean.Proof.Recursive
 import CypherLean.Proof.ArrayMembership
 import CypherLean.Proof.SplitTrail
