@@ -67,6 +67,7 @@ import CypherLean.Optimize.MagicSets
 import CypherLean.Optimize.InnerJoin
 import CypherLean.Optimize.JoinElim
 import CypherLean.Optimize.LeftJoinElim
+import CypherLean.Optimize.DistinctTopK
 import CypherLean.Optimize.OuterToInner
 import CypherLean.Optimize.ExistsSemijoin
 import CypherLean.Optimize.OptionalElim

@@ -104,17 +104,17 @@ theorem compileChosen_verified {req : Request} {choice : Sql.PlanChoice} {q' : S
     (h : compileChosen req choice = .ok q') :
     ∃ q, compileOptimized req choice = .ok q ∧ Sql.ResultContract req.mapping q' ∧
       q'.outputNames = q.outputNames ∧
-      ∀ {α} [Scalar α] [DecidableEq α] (db : Tables α),
+      ∀ {α} [Scalar α] [DecidableEq α], Scalar.OrderLaws α → ∀ (db : Tables α),
         ValidDb req.mapping db → RefIntegrity req.mapping db →
         ∃ rows, rows.Perm (Sql.preRows db [] q) ∧ Sql.evalQuery db q' = Sql.finishRows q rows := by
   simp only [compileChosen, bind_ok, pure_ok] at h
   obtain ⟨q, hq, rfl⟩ := h
   refine ⟨q, hq, Sql.ResultContract_checkedQuery (compileOptimized_verified hq).1, ?_, ?_⟩
   · exact Sql.checkedQuery_preserves Sql.Select.outputNames (Sql.chooseTopPlan_outputNames _ _ q)
-  · intro α _ _ db hv href
+  · intro α _ _ hl db hv href
     unfold Sql.checkedQuery
     split
-    · exact Sql.chooseTopPlan_answers hv href choice.join q
+    · exact Sql.chooseTopPlan_answers hl hv href choice.join q
     · exact ⟨_, List.Perm.refl _, (Sql.finishRows_preRows db [] q).symm⟩
 
 /-- **`compileChosen_observable`**: a client cannot tell the compiled query from

@@ -15,6 +15,7 @@ import CypherLean.Optimize.SchemaShapes
 import CypherLean.Optimize.ReachDirection
 import CypherLean.Optimize.JoinOrder
 import CypherLean.Optimize.OrderContract
+import CypherLean.Optimize.DistinctTopK
 
 /-!
 # The certified SQL optimization pipeline
@@ -514,29 +515,40 @@ theorem joinElimTop_preRows {α : Type} [Scalar α] [DecidableEq α]
     · exact ⟨.refl _, fun _ => rfl⟩
   · exact joinElimTopSelect_preRows hv href q
 
-/-- Combined top-level pass: eliminate leading unused vertices (`j < i`), then
-reorder the remaining base tables according to `choose`. -/
+/-- Combined top-level pass: push Top-K (`ORDER BY ... LIMIT`) into `UNION ALL`
+derived tables, or eliminate leading unused vertices (`j < i`) and reorder the
+remaining base tables according to `choose`. -/
 def chooseTopPlan (m : Mapping) (choose : JoinChooser) (q : Query) : Query :=
-  joinOrderTop choose (joinElimTop m q)
+  match q with
+  | .mk false _ [.item (.derived (.unionAll _ _ _))] [] none (_ :: _) _ (some _) =>
+    unionTopK q
+  | _ => joinOrderTop choose (joinElimTop m q)
 
 theorem chooseTopPlan_outputNames (m : Mapping) (choose : JoinChooser) (q : Query) :
     (chooseTopPlan m choose q).outputNames = q.outputNames := by
-  rw [chooseTopPlan, joinOrderTop_outputNames, joinElimTop_outputNames]
+  unfold chooseTopPlan
+  split
+  · exact unionTopK_outputNames _
+  · rw [joinOrderTop_outputNames, joinElimTop_outputNames]
 
 theorem chooseTopPlan_answers {α : Type} [Scalar α] [DecidableEq α]
-    {m : Mapping} {db : Tables α} (hv : ValidDb m db) (href : RefIntegrity m db)
+    (hl : Scalar.OrderLaws α) {m : Mapping} {db : Tables α}
+    (hv : ValidDb m db) (href : RefIntegrity m db)
     (choose : JoinChooser) (q : Query) :
     ∃ rows, rows.Perm (preRows db [] q) ∧ evalQuery db (chooseTopPlan m choose q) = finishRows q rows := by
-  obtain ⟨hp1, hf1⟩ := joinElimTop_preRows hv href q
-  obtain ⟨rows, hp2, heq⟩ := joinOrderTop_answers db choose (joinElimTop m q)
-  exact ⟨rows, hp2.trans hp1, by rw [chooseTopPlan, heq, hf1]⟩
+  unfold chooseTopPlan
+  split
+  · exact unionTopK_answers hl db _
+  · obtain ⟨hp1, hf1⟩ := joinElimTop_preRows hv href q
+    obtain ⟨rows, hp2, heq⟩ := joinOrderTop_answers db choose (joinElimTop m q)
+    exact ⟨rows, hp2.trans hp1, by rw [heq, hf1]⟩
 
 theorem chooseTopPlan_observes {α : Type} [Scalar α] [DecidableEq α]
     (hl : Scalar.OrderLaws α) {m : Mapping} {db : Tables α}
     (hv : ValidDb m db) (href : RefIntegrity m db)
     (choose : JoinChooser) (q : Query) :
     Observes q (evalQuery db (chooseTopPlan m choose q)) (evalQuery db q) := by
-  obtain ⟨rows, hp, heq⟩ := chooseTopPlan_answers hv href choose q
+  obtain ⟨rows, hp, heq⟩ := chooseTopPlan_answers hl hv href choose q
   have horig : evalQuery db q = finishRows q (preRows db [] q) := (finishRows_preRows db [] q).symm
   cases q with
   | unionAll _ _ _ =>
@@ -562,7 +574,8 @@ def optimizeWithContext (ctx : OutputContext) (m : Mapping) (choice : PlanChoice
   let je1b := checkedQueryCtx ctx je1a (selfJoinElim m je1a)
   let je2 := checkedQueryCtx ctx je1b (joinElimCount m je1b)
   let oe := checkedQueryCtx ctx je2 (optionalElimForMapping m je2)
-  let cp := checkedQueryCtx ctx oe (constProp oe)
+  let de := checkedQueryCtx ctx oe (distinctElim m oe)
+  let cp := checkedQueryCtx ctx de (constProp de)
   let simplified := checkedQueryCtx ctx cp (optimizeSql cp)
   let cnt := checkedQueryCtx ctx simplified (joinOrderCount choice.join simplified)
   checkedQueryCtx ctx cnt (joinOrderExists choice.join cnt)
@@ -576,6 +589,7 @@ theorem optimizeWithContext_correct {α : Type} [Scalar α] [DecidableEq α]
     checkedQueryCtx_preserves (evalQuery db) (joinOrderCount_sound db _ _),
     checkedQueryCtx_preserves (evalQuery db) (optimization_correct db _),
     checkedQueryCtx_preserves (evalQuery db) (constProp_sound db _),
+    checkedQueryCtx_preserves (evalQuery db) (distinctElim_sound hv _),
     checkedQueryCtx_preserves (evalQuery db) (optionalElimForMapping_sound hv _),
     checkedQueryCtx_preserves (evalQuery db) (joinElimCount_sound hv href _),
     checkedQueryCtx_preserves (evalQuery db) (selfJoinElim_sound hv _),
@@ -594,6 +608,7 @@ theorem optimizeWithContext_outputNames (ctx : OutputContext) (m : Mapping) (cho
     checkedQueryCtx_preserves Select.outputNames (joinOrderCount_outputNames _ _),
     checkedQueryCtx_preserves Select.outputNames (optimizeSql_outputNames _),
     checkedQueryCtx_preserves Select.outputNames (constProp_outputNames _),
+    checkedQueryCtx_preserves Select.outputNames (distinctElim_outputNames _ _),
     checkedQueryCtx_preserves Select.outputNames (optionalElimForMapping_outputNames _ _),
     checkedQueryCtx_preserves Select.outputNames (joinElimCount_outputNames _ _),
     checkedQueryCtx_preserves Select.outputNames (selfJoinElim_outputNames _ _),
@@ -612,7 +627,7 @@ theorem checkOutput_optimizeWithContext {ctx : OutputContext} {m : Mapping} {cho
     (checkOutput_checkedQueryCtx (checkOutput_checkedQueryCtx (checkOutput_checkedQueryCtx
       (checkOutput_checkedQueryCtx (checkOutput_checkedQueryCtx (checkOutput_checkedQueryCtx
         (checkOutput_checkedQueryCtx (checkOutput_checkedQueryCtx (checkOutput_checkedQueryCtx
-          (checkOutput_checkedQueryCtx h))))))))))))
+          (checkOutput_checkedQueryCtx (checkOutput_checkedQueryCtx h)))))))))))))
 
 /-- Decorrelate joins, eliminate redundant joins, reduce degenerate trails, and
 simplify filters. `choice` picks among plans already proved equivalent, so it
@@ -625,7 +640,8 @@ def optimizeWith (m : Mapping) (choice : PlanChoice) (q : Query) : Query :=
   let joins := checkedQuery m joins (selfJoinElim m joins)
   let joins := checkedQuery m joins (joinElimCount m joins)
   let oe := optionalElimChecked m joins
-  let cp := checkedQuery m oe (constProp oe)
+  let de := checkedQuery m oe (distinctElim m oe)
+  let cp := checkedQuery m de (constProp de)
   let simplified := optimizeSql cp
   let ordered := checkedQuery m simplified (joinOrderCount choice.join simplified)
   checkedQuery m ordered (joinOrderExists choice.join ordered)
@@ -642,6 +658,7 @@ theorem optimizeWith_correct {α : Type} [Scalar α] [DecidableEq α]
     checkedQuery_preserves (evalQuery db) (joinOrderCount_sound db _ _),
     optimization_correct,
     checkedQuery_preserves (evalQuery db) (constProp_sound db _),
+    checkedQuery_preserves (evalQuery db) (distinctElim_sound hv _),
     optionalElimChecked_correct m db hv,
     checkedQuery_preserves (evalQuery db) (joinElimCount_sound hv href _),
     checkedQuery_preserves (evalQuery db) (selfJoinElim_sound hv _),
@@ -658,6 +675,7 @@ theorem optimizeWith_outputNames (m : Mapping) (choice : PlanChoice) (q : Query)
     checkedQuery_preserves Select.outputNames (joinOrderCount_outputNames _ _),
     optimizeSql_outputNames,
     checkedQuery_preserves Select.outputNames (constProp_outputNames _),
+    checkedQuery_preserves Select.outputNames (distinctElim_outputNames _ _),
     optionalElimChecked_outputNames,
     checkedQuery_preserves Select.outputNames (joinElimCount_outputNames _ _),
     checkedQuery_preserves Select.outputNames (selfJoinElim_outputNames _ _),
@@ -670,10 +688,11 @@ theorem ResultContract_optimizeWith {m : Mapping} {choice : PlanChoice} {q : Que
     (h : ResultContract m q) : ResultContract m (optimizeWith m choice q) := by
   simp only [optimizeWith]
   exact ResultContract_checkedQuery (ResultContract_checkedQuery (ResultContract_optimize
-    (ResultContract_checkedQuery (ResultContract_optionalElimChecked (ResultContract_checkedQuery
-      (ResultContract_checkedQuery (ResultContract_checkedQuery (ResultContract_joinElimChecked
-        (ResultContract_decorrelateChecked (ResultContract_reachDirectionChecked
-          (ResultContract_reachExistsChecked (ResultContract_recTrailReduceChecked h))))))))))))
+    (ResultContract_checkedQuery (ResultContract_checkedQuery (ResultContract_optionalElimChecked
+      (ResultContract_checkedQuery (ResultContract_checkedQuery (ResultContract_checkedQuery
+        (ResultContract_joinElimChecked (ResultContract_decorrelateChecked
+          (ResultContract_reachDirectionChecked (ResultContract_reachExistsChecked
+            (ResultContract_recTrailReduceChecked h)))))))))))))
 
 /-- The optimizer without statistics: reachability runs forward and every
 eligible trail is seeded set-at-a-time. -/

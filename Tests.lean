@@ -607,6 +607,28 @@ def optimizationRegressions : IO Unit := do
       s!"PK self-join elimination kept duplicate people scan:\n{selfJoinSql}"
     require ((rowsOf selfJoinOpt).Perm (rowsOf selfJoinRaw) && !(rowsOf selfJoinOpt).isEmpty)
       "PK self-join elimination changed result rows"
+    -- Redundant DISTINCT elimination:
+    let distQuery := "MATCH (a:Person) RETURN DISTINCT a.id AS id, a.tenant AS tenant, a.name AS name"
+    let distPlan ← elaborateCypher m (← parseWire distQuery)
+    let distRaw ← lowerPlan m distPlan
+    let distOpt ← compileChosen ⟨distPlan, m⟩
+    let distSql ← Sql.renderPostgres m distOpt
+    require ((distSql.splitOn "DISTINCT").length == 1)
+      s!"redundant DISTINCT on node PK scan was not eliminated:\n{distSql}"
+    require ((rowsOf distOpt).Perm (rowsOf distRaw) && !(rowsOf distOpt).isEmpty)
+      "redundant DISTINCT elimination changed result rows"
+    -- Top-K pushdown into UNION ALL:
+    let topKQuery := "MATCH (a:Person) RETURN a.id AS id, a.name AS name UNION ALL MATCH (b:Person) RETURN b.id AS id, b.name AS name"
+    let topKInner ← compileChosen ⟨← elaborateCypher m (← parseWire topKQuery), m⟩
+    let topKWrapped : Sql.Query :=
+      .mk false [(.col 0 0 "id", "id"), (.col 0 0 "name", "name")]
+        [.item (.derived topKInner)] [] none [(0, .desc, .last)] 0 (some 2)
+    let topKPushed := Sql.unionTopK topKWrapped
+    let topKSql ← Sql.renderPostgres m topKPushed
+    require ((topKSql.splitOn "LIMIT 2").length >= 4)
+      s!"Top-K pushdown did not push LIMIT 2 into both UNION ALL branches:\n{topKSql}"
+    require (Sql.evalQuery db topKPushed == Sql.evalQuery db topKWrapped)
+      "Top-K pushdown into UNION ALL changed result rows"
 
 def main : IO Unit := do
   let parser ← fixtures "tests/golden/parser.jsonl"
