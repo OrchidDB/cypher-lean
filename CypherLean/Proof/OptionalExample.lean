@@ -49,7 +49,7 @@ theorem two_unmatched :
   decide +kernel
 
 theorem valid : ValidDb mapping db := by
-  simp only [ValidDb, mapping, person, knows, db, List.mem_cons, List.mem_singleton, forall_eq_or_imp,
+  simp only [ValidDb, EdgeShape, mapping, person, knows, db, List.mem_cons, List.mem_singleton, forall_eq_or_imp,
     forall_eq, List.not_mem_nil, List.pairwise_cons, List.Pairwise.nil, List.map_cons, List.map_nil,
     if_true, if_false]
   simp (config := {decide := true}) [personRow, knowsRow]

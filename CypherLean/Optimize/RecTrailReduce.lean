@@ -186,11 +186,18 @@ theorem evalRecTrail_eq_bounded (edges targets : List (Row α)) (near far edgeId
     rw [htail, List.append_nil]
     rfl
 
+/-- No trail continues past its first step: no target row reached by an edge has a
+key that starts another edge. This holds whenever target keys never match edge
+sources, and also when no edge ends where another one starts. -/
+def Chainless (edges targets : List (Row α)) (near far targetKey : List String) : Prop :=
+  ∀ er ∈ edges, ∀ tr ∈ targets, keyEq (far.map er) (targetKey.map tr) = true →
+    ∀ er' ∈ edges, keyEq (targetKey.map tr) (near.map er') = false
+
 /-- **Theorem 2 (Non-Chainable / Disjoint-Endpoint Elimination):**
 If no target row's key can match any edge's `near` key (e.g., bipartite/disjoint-label schema
 such as `Person -[:WORKS_AT]-> Company`), then no trail of length `k ≥ 2` can exist. -/
 theorem recTrailStep_nonchainable_ge2 (edges targets : List (Row α)) (near far edgeId targetKey : List String)
-    (hdisj : ∀ tr ∈ targets, ∀ er ∈ edges, keyEq (targetKey.map tr) (near.map er) = false) :
+    (hdisj : Chainless edges targets near far targetKey) :
     ∀ (k : Nat) (curKey : List (Option α)) (usedIds : List (List (Option α))),
       2 ≤ k →
       recTrailStep edges targets near far edgeId targetKey k curKey usedIds = []
@@ -199,7 +206,7 @@ theorem recTrailStep_nonchainable_ge2 (edges targets : List (Row α)) (near far 
   | 2, curKey, usedIds, _ => by
     simp only [recTrailStep]
     apply flatMap_eq_nil_of_all
-    intro e1 _
+    intro e1 he1
     by_cases hcond : (keyEq curKey (near.map e1) && !usedIds.contains (edgeId.map e1)) = true
     · rw [if_pos hcond]
       apply flatMap_eq_nil_of_all
@@ -207,7 +214,7 @@ theorem recTrailStep_nonchainable_ge2 (edges targets : List (Row α)) (near far 
       have htrm : tr ∈ targets := (List.mem_filter.mp htr).1
       apply flatMap_eq_nil_of_all
       intro e2 he2
-      rw [hdisj tr htrm e2 he2, Bool.false_and]
+      rw [hdisj e1 he1 tr htrm (List.mem_filter.mp htr).2 e2 he2, Bool.false_and]
       rfl
     · rw [if_neg hcond]
   | k + 3, curKey, usedIds, _ => by
@@ -227,7 +234,7 @@ theorem recTrailStep_nonchainable_ge2 (edges targets : List (Row α)) (near far 
 theorem evalRecTrail_nonchainable_one (edges targets : List (Row α)) (near far edgeId targetKey : List String)
     (srcKey : List (Option α)) (srcCols : OutRow α) (priorIds : List (List (Option α)))
     (hsrc : (srcKey.any Option.isNone || srcKey.isEmpty) = false)
-    (hdisj : ∀ tr ∈ targets, ∀ er ∈ edges, keyEq (targetKey.map tr) (near.map er) = false) :
+    (hdisj : Chainless edges targets near far targetKey) :
     evalRecTrail edges targets near far edgeId targetKey 1 srcKey srcCols priorIds =
       recTrailStep edges targets near far edgeId targetKey 1 srcKey priorIds := by
   unfold evalRecTrail
@@ -257,7 +264,7 @@ theorem evalRecTrail_nonchainable_one (edges targets : List (Row α)) (near far 
 /-- When endpoints are non-chainable and `minDepth ≥ 2`, `WITH RECURSIVE` reduces identically to `[]`. -/
 theorem evalRecTrail_nonchainable_ge2 (edges targets : List (Row α)) (near far edgeId targetKey : List String)
     (minDepth : Nat) (srcKey : List (Option α)) (srcCols : OutRow α) (priorIds : List (List (Option α)))
-    (hdisj : ∀ tr ∈ targets, ∀ er ∈ edges, keyEq (targetKey.map tr) (near.map er) = false)
+    (hdisj : Chainless edges targets near far targetKey)
     (hmin : 2 ≤ minDepth) :
     evalRecTrail edges targets near far edgeId targetKey minDepth srcKey srcCols priorIds = [] := by
   unfold evalRecTrail
@@ -335,7 +342,7 @@ def recTrailStepNoHist (edges targets : List (Row α)) (near far targetKey : Lis
       else []
 
 /-- **Theorem 4a (DAG History Elision per step):**
-On a directed acyclic graph witnessed by a rank function `rank : List (Option α) → Nat`
+On a directed acyclic graph witnessed by a rank function `rank : List (Option α) → Int`
 that strictly increases across every edge (`rank (near.map er) < rank (far.map er)`),
 if every edge ID in `usedIds` belongs to an edge whose target rank is `≤ rank curKey`,
 then removing the visited-edge array and membership check produces the **exact same**
@@ -343,7 +350,7 @@ list of rows (preserving `UNION ALL` order and multiplicity for parallel edges a
 distinct routes). -/
 theorem recTrailStep_eq_noHist_of_dag (edges targets : List (Row α))
     (near far edgeId targetKey : List String)
-    (rank : List (Option α) → Nat)
+    (rank : List (Option α) → Int)
     (hrankEq : ∀ a b, keyEq a b = true → rank a = rank b)
     (hinc : ∀ er ∈ edges, rank (near.map er) < rank (far.map er))
     (hIdRank : ∀ er₁ ∈ edges, ∀ er₂ ∈ edges,
@@ -412,7 +419,7 @@ When `priorIds = []` on a ranked DAG, `evalRecTrail` agrees identically with the
 history-free `UNION ALL` traversal for every `minDepth`. -/
 theorem evalRecTrail_eq_noHist_of_dag (edges targets : List (Row α))
     (near far edgeId targetKey : List String)
-    (rank : List (Option α) → Nat)
+    (rank : List (Option α) → Int)
     (hrankEq : ∀ a b, keyEq a b = true → rank a = rank b)
     (hinc : ∀ er ∈ edges, rank (near.map er) < rank (far.map er))
     (hIdRank : ∀ er₁ ∈ edges, ∀ er₂ ∈ edges,
@@ -437,28 +444,6 @@ theorem evalRecTrail_eq_noHist_of_dag (edges targets : List (Row α))
         hrankEq hinc hIdRank (k' + 1) srcKey [] (fun _ h => by cases h)
 
 /-! ## Theorem 5: Reachability for Recursive `EXISTS { MATCH (a)-[:R*1..]->(b) }` -/
-
-/-- One step of deduplicated (`UNION`) key-only reachability: given a frontier of
-reached node keys, compute all 1-hop successor target keys and deduplicate. -/
-def reachStep (edges targets : List (Row α)) (near far targetKey : List String)
-    (frontier : List (List (Option α))) : List (List (Option α)) :=
-  uniqueBy id (frontier ++ frontier.flatMap fun curKey =>
-    edges.flatMap fun er =>
-      if keyEq curKey (near.map er) then
-        (targets.filter fun tr => keyEq (far.map er) (targetKey.map tr)).map (targetKey.map)
-      else [])
-
-/-- Deduplicated (`UNION`) reachability seeded with the 1-hop neighbors of `srcKey`,
-iterated `n` times. Starting one hop out handles `a = b` cycles faithfully. -/
-def reachFromN (edges targets : List (Row α)) (near far targetKey : List String)
-    (srcKey : List (Option α)) : Nat → List (List (Option α))
-  | 0 =>
-    uniqueBy id (edges.flatMap fun er =>
-      if keyEq srcKey (near.map er) then
-        (targets.filter fun tr => keyEq (far.map er) (targetKey.map tr)).map (targetKey.map)
-      else [])
-  | n + 1 => reachStep edges targets near far targetKey
-      (reachFromN edges targets near far targetKey srcKey n)
 
 /-- A walk of length `k ≥ 1` (without edge-distinctness) from `srcKey` to `dstKey`. -/
 inductive Walk (edges targets : List (Row α)) (near far targetKey : List String) :

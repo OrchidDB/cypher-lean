@@ -8,6 +8,8 @@ import CypherLean.Compile
 import CypherLean.Frontend
 import CypherLean.SExpr
 import CypherLean.Render
+import CypherLean.Sql.Values
+import CypherLean.Sql.Portable
 import CypherLean.Cypher.Parser
 import CypherLean.Proof.Scope
 import CypherLean.Proof.Frag
@@ -43,6 +45,7 @@ import CypherLean.Cypher.Run
 import CypherLean.Elaborate.Embed
 import CypherLean.Elaborate.Expr
 import CypherLean.Elaborate.Query
+import CypherLean.Elaborate.Existence
 import CypherLean.Elaborate.Clauses
 import CypherLean.Proof.WellFormed
 import CypherLean.Elaborate.Hop
@@ -66,6 +69,13 @@ import CypherLean.Optimize.HistoryElide
 import CypherLean.Optimize.Pipeline
 import CypherLean.Proof.EndToEnd
 import CypherLean.Proof.Completeness
+import CypherLean.Elaborate.MoreClauses
+import CypherLean.Elaborate.Order
+import CypherLean.Proof.CompletenessWide
+import CypherLean.Proof.SchemaConstraints
+import CypherLean.Proof.TemporalLaws
+import CypherLean.Proof.ValueLaws
+import CypherLean.MappedResults
 
 /-!
 # What is proved

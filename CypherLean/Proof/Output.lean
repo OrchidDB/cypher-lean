@@ -199,7 +199,7 @@ private theorem returnItemNames (ctx : Ctx) : ∀ (fields : List String) (items 
     obtain ⟨_, _, rfl⟩ := hi
     simp [returnItemNames ctx fs rest hrest]
 
-private theorem lowerQuery_declaredNames {m : Mapping} : ∀ n fields q,
+theorem lowerQuery_declaredNames {m : Mapping} : ∀ n fields q,
     lowerQuery m n = .ok (fields, q) → n.resultNames = some fields ∧ q.outputNames = fields := by
   intro n
   induction n using lowerQuery.induct with

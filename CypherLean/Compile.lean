@@ -93,6 +93,15 @@ partial def Item.wireWithJoins (opts : WireOptions) (stack : TypeStack) : Item â
       ("minDepth", toWire minD),
       ("keyFilters", WireValue.arr (kf.map fun p => WireValue.mkObj [("index", toWire p.1), ("expr", p.2.wireWithJoins opts stack)]).toArray)
     ])]
+  | .reach et near far tt tk sk =>
+    WireValue.mkObj [("reach", WireValue.mkObj [
+      ("edgeTable", toWire et),
+      ("near", toWire near),
+      ("far", toWire far),
+      ("targetTable", toWire tt),
+      ("targetKey", toWire tk),
+      ("srcKey", WireValue.arr (sk.map (Expr.wireWithJoins opts stack)).toArray)
+    ])]
 
 partial def From.wireWithJoins (opts : WireOptions) (stack : TypeStack) : From â†’ WireValue
   | .item i => WireValue.mkObj [("item", i.wireWithJoins opts stack)]

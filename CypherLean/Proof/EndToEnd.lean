@@ -28,9 +28,39 @@ namespace CypherLean
 
 open Sql GraphIR Elaborate
 
+private def lowerWithHistoryElision (req : Request) : Except String Sql.Query :=
+  compile { req with plan := Optimize.elideDisjointHistory req.plan } <|> compile req
+
+private theorem lowerWithHistoryElision_verified {req : Request} {q : Sql.Query}
+    (h : lowerWithHistoryElision req = .ok q) :
+    ResultContract req.mapping q ∧ req.plan.root.resultNames = some q.outputNames ∧
+      ∀ {α} [Scalar α] [DecidableEq α] (db : Tables α), ValidDb req.mapping db →
+        run (graphOf req.mapping db) req.plan = some ((evalQuery db q).map outS) := by
+  unfold lowerWithHistoryElision at h
+  cases hc : compile { req with plan := Optimize.elideDisjointHistory req.plan } with
+  | error e =>
+    rw [hc] at h
+    exact compile_verified h
+  | ok sql =>
+    rw [hc] at h
+    change Except.ok sql = Except.ok q at h
+    cases h
+    obtain ⟨contract, names, eval⟩ := compile_verified hc
+    refine ⟨contract, ?_, ?_⟩
+    · simpa only [Optimize.elideDisjointHistory_resultNames] using names
+    · intro α _ _ db hv
+      rw [← Optimize.elideDisjointHistory_sound (graphOf req.mapping db) req.plan]
+      exact eval db hv
+
 /-- Lower a Graph IR request and run the certified SQL optimizer. -/
 def compileOptimized (req : Request) : Except String Sql.Query := do
-  let q ← compile req
+  let q ← lowerWithHistoryElision req
+  pure (Sql.optimizeFor req.mapping q)
+
+/-- Optimized SQL IR for a renderer that checks its input itself. -/
+def compileOptimizedUnchecked (req : Request) : Except String Sql.Query := do
+  let q ← lowerPlanUnchecked req.mapping (Optimize.elideDisjointHistory req.plan) <|>
+    lowerPlanUnchecked req.mapping req.plan
   pure (Sql.optimizeFor req.mapping q)
 
 /-- End-to-end verified Graph IR → Optimized SQL IR theorem. -/
@@ -42,7 +72,7 @@ theorem compileOptimized_verified {req : Request} {q' : Sql.Query}
         run (graphOf req.mapping db) req.plan = some ((evalQuery db q').map outS) := by
   simp only [compileOptimized, bind_ok, pure_ok] at h
   obtain ⟨q, hq, rfl⟩ := h
-  obtain ⟨hc, hn, heval⟩ := compile_verified hq
+  obtain ⟨hc, hn, heval⟩ := lowerWithHistoryElision_verified hq
   refine ⟨ResultContract_optimizeFor hc, ?_, ?_⟩
   · rw [optimizeFor_outputNames]; exact hn
   · intro α _ _ db hv href
@@ -91,6 +121,34 @@ theorem end_to_end
   refine ⟨ResultContract_optimizeFor (lowerPlan_resultContract hlower), ?_⟩
   rw [optimizeFor_correct m db hv href sql]
   exact hrel
+
+/-- Relate the complete Cypher result to Graph IR's success or failure.
+Graph IR represents evaluation failure with `none`. -/
+def ElaborationResultRel (G : PGraph CypherScalar) :
+    Except String (List Cypher.Row) → Option (List (List (String × GVal CypherScalar))) → Prop
+  | .error _, none => True
+  | .ok rows, some grows => Forall2 (OutRowRel G) rows grows
+  | _, _ => False
+
+/-- Compose an elaboration proof that accounts for both successes and runtime failures.
+On a valid database, accepted SQL in the modeled fragment always produces rows. -/
+theorem end_to_end_result
+    (m : Mapping) (db : Tables CypherScalar) (hv : ValidDb m db) (href : RefIntegrity m db)
+    (params : List (String × Cypher.Value)) (procs : Cypher.Procs)
+    (q : Cypher.Query) {plan : GraphIR.Plan} {sql' : Sql.Query}
+    (helab : Elaborate.elaborate q = .ok plan)
+    (hcomp : compileCypher m q = .ok sql')
+    (helabCorrect : ElaborationResultRel (graphOf m db)
+      (Cypher.run ⟨embedGraph (graphOf m db), params, procs⟩ q)
+      (CypherLean.run (graphOf m db) plan)) :
+    ResultContract m sql' ∧ ElaborationResultRel (graphOf m db)
+      (Cypher.run ⟨embedGraph (graphOf m db), params, procs⟩ q)
+      (some ((evalQuery db sql').map outS)) := by
+  simp only [compileCypher, helab, bind_ok, pure_ok, Except.ok.injEq] at hcomp
+  obtain ⟨plan', rfl, sql, hlower, rfl⟩ := hcomp
+  refine ⟨ResultContract_optimizeFor (lowerPlan_resultContract hlower), ?_⟩
+  rw [optimizeFor_correct m db hv href sql, ← lowerPlan_correct hv plan sql hlower]
+  exact helabCorrect
 
 /-- **Concrete End-to-End Theorem for `MATCH (v:L) [WHERE p] RETURN items [SKIP s] [LIMIT l]`:**
 Composes `elaboration_correct_match_where_return`, `lowerPlan_correct`, and

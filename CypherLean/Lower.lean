@@ -1205,6 +1205,13 @@ def lowerQuery (m : Mapping) : Node → Except String (List String × Sql.Query)
     pure (fields, q)
   | _ => .error "expected a RowSet GraphReturn or positional UNION"
 
+/-- `lowerPlan` without the PostgreSQL output check, for renderers that type and
+check the SQL IR themselves (`Sql.renderPortable`). -/
+def lowerPlanUnchecked (m : Mapping) (p : Plan) : Except String Sql.Query := do
+  ensure (policySupported p.policy) "the plan policy must be Cypher row-set bag semantics"
+  let (_, q) ← lowerQuery m p.root
+  pure q
+
 def lowerPlan (m : Mapping) (p : Plan) : Except String Sql.Query := do
   ensure (policySupported p.policy) "the plan policy must be Cypher row-set bag semantics"
   let (_, q) ← lowerQuery m p.root

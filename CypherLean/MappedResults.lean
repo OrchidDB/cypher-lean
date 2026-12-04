@@ -619,22 +619,82 @@ private def publicRows (fields : List String) (rows : Sql.Query) : Sql.Query :=
     | _ => rows
   .mk false visible [.item (.derived rows)] [] none [] 0 none
 
+private def mappedProjection (req : Request) : Except String Sql.Query := do
+  let (fields, rows) ← mappedRows req.mapping req.plan.root
+  let sql := publicRows fields rows
+  Sql.checkOutput (Sql.OutputContext.forPostgres req.mapping) sql
+  pure sql
+
+private def scalarProjection (req : Request) : Except String Sql.Query := do
+  let (_, sql) ← lowerQuery req.mapping req.plan.root
+  Sql.checkOutput (Sql.OutputContext.forPostgres req.mapping) sql
+  pure sql
+
+private def selectedProjection (req : Request) : Except String Sql.Query :=
+  match mappedProjection req with
+  | .ok sql => .ok sql
+  | .error reason => scalarProjection req <|> throw reason
+
 /-- Compile the mapped PostgreSQL projection when the certified scalar path
 cannot represent a graph-valued return or a heterogeneous table scan. -/
 def compileMappedResults (req : Request) : Except String Sql.Query := do
   ensure (policySupported req.plan.policy) "mapped results require the Cypher row-set policy"
-  let ctx := Sql.OutputContext.forPostgres req.mapping
-  let result := do
-    let (fields, rows) ← mappedRows req.mapping req.plan.root
-    let sql := publicRows fields rows
-    Sql.checkOutput ctx sql
-    pure sql
-  let sql ← match result with
-    | .ok sql => pure sql
-    | .error reason => (do
-      let (_, sql) ← lowerQuery req.mapping req.plan.root
-      Sql.checkOutput ctx sql
-      pure sql) <|> throw reason
+  let sql ← selectedProjection req
   pure (Sql.optimizeFor req.mapping sql)
+
+private theorem mappedRows_declaredNames (m : Mapping) :
+    ∀ {root : Node} {fields : List String} {sql : Sql.Query},
+      mappedRows m root = .ok (fields, sql) → root.resultNames = some fields
+  | .graphUnion _ .byPosition left _, _, _, h => by
+    simp only [mappedRows, bind_ok] at h
+    obtain ⟨⟨_, _⟩, hleft, _, _, h⟩ := h
+    simp only [bind_ok, pure_ok, Prod.mk.injEq] at h
+    obtain ⟨_, _, _, _, _, _⟩ := h
+    have hn := mappedRows_declaredNames m (root := left) hleft
+    simp_all only [GraphIR.Node.resultNames]
+  | .graphReturn _ .rowSet _, _, _, h => by
+    simp only [mappedRows, bind_ok, pure_ok, Prod.mk.injEq] at h
+    obtain ⟨_, _, rfl, _⟩ := h
+    rfl
+  | .graphNodeScan .., _, _, h | .graphOneRow, _, _, h | .graphCorrelate .., _, _, h
+  | .graphExpand .., _, _, h | .graphFilter .., _, _, h | .graphProject .., _, _, h
+  | .graphApply .., _, _, h | .graphDistinct .., _, _, h | .graphSort .., _, _, h
+  | .graphSlice .., _, _, h | .graphAggregate .., _, _, h | .graphCollect .., _, _, h
+  | .graphUnwind .., _, _, h | .graphQuantifier .., _, _, h
+  | .graphUnion _ .byVariableName _ _, _, _, h | .graphReturn _ .boolean _, _, _, h
+  | .graphReturn _ .rdfGraph _, _, _, h | .graphReturn _ .traverserStream _, _, _, h => by
+    simp [mappedRows] at h
+
+/-- Every successful mapped compilation exposes exactly the declared result columns. -/
+theorem compileMappedResults_outputNames {req : Request} {sql : Sql.Query}
+    (h : compileMappedResults req = .ok sql) :
+    req.plan.root.resultNames = some sql.outputNames := by
+  simp only [compileMappedResults, bind_ok, pure_ok] at h
+  obtain ⟨_, _, lowered, h, hsql⟩ := h
+  subst sql
+  unfold selectedProjection at h
+  rw [Sql.optimizeFor_outputNames]
+  cases hm : mappedProjection req with
+  | ok q =>
+    rw [hm] at h
+    change Except.ok q = Except.ok lowered at h
+    cases h
+    simp only [mappedProjection, bind_ok, pure_ok] at hm
+    obtain ⟨⟨fields, rows⟩, hrows, _, _, rfl⟩ := hm
+    simpa [publicRows, Sql.Select.outputNames, Function.comp_def] using
+      mappedRows_declaredNames req.mapping hrows
+  | error e =>
+    rw [hm] at h
+    cases hs : scalarProjection req with
+    | error err => rw [hs] at h; cases h
+    | ok q =>
+      rw [hs] at h
+      change Except.ok q = Except.ok lowered at h
+      cases h
+      simp only [scalarProjection, bind_ok, pure_ok] at hs
+      obtain ⟨⟨fields, q⟩, hq, _, _, rfl⟩ := hs
+      obtain ⟨hn, he⟩ := lowerQuery_declaredNames _ _ _ hq
+      rw [he]
+      exact hn
 
 end CypherLean

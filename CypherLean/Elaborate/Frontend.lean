@@ -183,14 +183,6 @@ private def runtimeMatch (scope : List String) (input : Node) (parts : List Cyph
         [⟨binding, .call "cypher_path_start" [.binding source]⟩] .propagateError node, sc ++ [binding])
     | _, _ => pure (materializeHops path ranged node, sc ++ path.toList)) (input, scope)
 
-private def runtimeSortNulls : Node → Node
-  | .graphReturn fields mode input => .graphReturn fields mode (runtimeSortNulls input)
-  | .graphSlice offset limit tail input => .graphSlice offset limit tail (runtimeSortNulls input)
-  | .graphFilter pred input => .graphFilter pred (runtimeSortNulls input)
-  | .graphSort keys input =>
-    .graphSort (keys.map fun k => { k with nulls := if k.dir == .desc then .first else .last }) input
-  | node => node
-
 private def runtimeWindow (name : String) (skip : Option Cypher.Expr) :
     Except String (Option Cypher.Expr × Option GraphIR.Expr) := do
   if (elabConstNat name skip).isOk then return (skip, none)
@@ -305,7 +297,7 @@ private def runtimeClause (scope : List String) (input : Node) (last : Bool) (cl
           let visible := fields.map fun name => ProjectionItem.mk name (.binding name)
           .graphProject .replaceScope visible .propagateError (.graphFilter pred carried)
         else node
-      | _ => runtimeSortNulls node
+      | _ => node
     pure (if volatile then stageVolatileProjection node else node, fields, returned)
   | _ => liftM (elabClause scope input clause)
 
@@ -551,6 +543,10 @@ private partial def existsPlan (scope : List String) (j : WireValue) :
     return (plan, captures)
   let body ← liftM (Wire.field j "body")
   if let some query := Wire.opt body "query" then
+    if captures.isEmpty then
+      if let .ok (.mk [.match false [.mk none (.mk (.mk none labels none) [])] none] []) :=
+          Wire.query query then
+        return (anonymousNodeScan (← fresh) labels, [])
     let prepared ← prepare query
     let .mk clauses [] ← liftM (Wire.query prepared)
       | throw "UNION in an EXISTS predicate is unsupported"
@@ -559,6 +555,10 @@ private partial def existsPlan (scope : List String) (j : WireValue) :
     let (result, _) ← rewriteNode captures node
     return (result, captures)
   let parts ← liftM (Wire.arr body "pattern")
+  if captures.isEmpty && (Wire.opt body "pred").isNone then
+    if let [part] := parts.toList then
+      if let .ok (.mk none (.mk (.mk none labels none) [])) := Wire.part part then
+        return (anonymousNodeScan (← fresh) labels, [])
   let (node, sc) ← patternPlan captures seed parts.toList
   return (← wireFilter sc node (Wire.opt body "pred"), captures)
 
@@ -785,20 +785,73 @@ private def normalizeProjections (ast : WireValue) : ElabM WireValue := do
     pure (.arr #[mode, ← normalize clauses])
   pure ((ast.setObjVal! "first" first).setObjVal! "rest" (.arr rest))
 
+private def staticProjection : Cypher.Projection → Bool
+  | .mk _ _ _ _ skip limit =>
+    (elabConstNat "SKIP" skip).isOk && (elabConstNat "LIMIT" limit).isOk
+
+private def coreProjectionClause : Cypher.Clause → Bool
+  | .unwind .. => true
+  | .with proj none | .return proj => staticProjection proj
+  | _ => false
+
+private def coreBranch : List Cypher.Clause → Bool
+  | .match optional [.mk none (.mk _ chain)] _ :: rest =>
+    (if optional then chain.isEmpty else chain.length ≤ 1) &&
+    chain.all (fun (rel, _) => match rel with | .mk _ _ range _ _ => range.isNone) &&
+    rest.all coreProjectionClause
+  | clauses => clauses.all coreProjectionClause
+
+/-- Clause forms shared by the core elaborator and the frontend after preparation. -/
+def frontendCoreQuery : Cypher.Query → Bool
+  | .mk first rest => coreBranch first && rest.all (coreBranch ∘ Prod.snd)
+
+private def prepareFrontend (ast : WireValue) : ElabM Cypher.Query := do
+  let prepared ← prepare (← normalizeProjections (desugarPercentile ast))
+  liftM (Wire.query prepared)
+
+/-- The prepared AST can use the core elaborator when no hidden bindings or
+relational placeholders were introduced and the clauses are in its shared fragment. -/
+def frontendCoreAst (ast : WireValue) (procedures : List Cypher.TableProc := [])
+    (params : List (String × Cypher.Value) := []) : Except String (Option Cypher.Query) := do
+  let (q, state) ← prepareFrontend ast { used := strings ast, procedures, params }
+  pure (if state.expressions.isEmpty && state.hidden.isEmpty && frontendCoreQuery q then some q else none)
+
 /-- Elaborate Cypher AST JSON using the checked core and the runtime clause extensions. -/
 def elaborateFrontend (ast : WireValue) (procedures : List Cypher.TableProc := [])
     (params : List (String × Cypher.Value) := []) : Except String Plan := do
-  let action : ElabM Plan := do
-    let prepared ← prepare (← normalizeProjections (desugarPercentile ast))
-    let .mk first rest ← liftM (Wire.query prepared)
-    let mut root ← runtimeClauses first .graphOneRow [] true
-    for (all, clauses) in rest do
-      let right ← runtimeClauses clauses .graphOneRow [] true
-      root := .graphUnion all .byPosition root right
-    if !(← get).expressions.isEmpty then
-      let (rewritten, _) ← rewriteNode [] root
-      root := rewritten
-    pure ⟨cypherPolicy, root⟩
-  return (← action { used := strings ast, procedures, params }).1
+  let initial : Names := { used := strings ast, procedures, params }
+  let (q, state) ← prepareFrontend ast initial
+  if state.expressions.isEmpty && state.hidden.isEmpty && frontendCoreQuery q then
+    elaborate q
+  else
+    let action : ElabM Plan := do
+      let .mk first rest := q
+      let mut root ← runtimeClauses first .graphOneRow [] true
+      for (all, clauses) in rest do
+        let right ← runtimeClauses clauses .graphOneRow [] true
+        root := .graphUnion all .byPosition root right
+      if !(← get).expressions.isEmpty then
+        let (rewritten, _) ← rewriteNode [] root
+        root := rewritten
+      pure ⟨cypherPolicy, root⟩
+    return (← action state).1
+
+theorem elaborateFrontend_eq_elaborate {ast : WireValue}
+    {procedures : List Cypher.TableProc} {params : List (String × Cypher.Value)}
+    {q : Cypher.Query} (h : frontendCoreAst ast procedures params = .ok (some q)) :
+    elaborateFrontend ast procedures params = elaborate q := by
+  unfold frontendCoreAst at h
+  unfold elaborateFrontend
+  generalize hp : prepareFrontend ast { used := strings ast, procedures, params } = prepared at h
+  cases prepared with
+  | error e => cases h
+  | ok result =>
+    obtain ⟨decoded, state⟩ := result
+    by_cases hcore : (state.expressions.isEmpty && state.hidden.isEmpty && frontendCoreQuery decoded) = true
+    · simp only [bind, Except.bind, hcore, ↓reduceIte, pure, Except.pure,
+        Except.ok.injEq, Option.some.injEq] at h
+      subst decoded
+      simp [bind, Except.bind, hp, hcore]
+    · simp [bind, Except.bind, pure, Except.pure, hcore] at h
 
 end CypherLean.Elaborate

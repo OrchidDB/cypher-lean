@@ -101,7 +101,7 @@ instance : Scalar Val where
   nullableList_inj _ _ h := by cases h; rfl
 
 def person : NodeMapping := ⟨"Person", "person", ["id"], [("name", "name")], none⟩
-def knows : EdgeMapping := ⟨"KNOWS", "knows", "Person", "Person", ["src"], ["dst"], ["kid"], []⟩
+def knows : EdgeMapping := ⟨"KNOWS", "knows", "Person", "Person", ["src"], ["dst"], ["kid"], [], false, false⟩
 
 def mapping : Mapping :=
   ⟨[person], [knows], [],

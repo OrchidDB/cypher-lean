@@ -1,5 +1,6 @@
 import CypherLean.Frontend
 import CypherLean.Render
+import CypherLean.Sql.Portable
 import CypherLean.MappedResults
 import CypherLean.TemporalResults
 import CypherLean.Cypher.Parser
@@ -74,7 +75,10 @@ private structure CliOptions where
   params : WireValue := WireValue.mkObj []
   reportStage : Bool := false
   exactTemporalResults : Bool := false
+  /-- Let Lean fold closed temporal expressions into constants in native SQL. -/
+  fold : Bool := true
   procedures : List Cypher.TableProc := []
+  dialect : Sql.Dialect := .postgres
 
 private def options : List String → CliOptions → Except String CliOptions
   | [], opts => pure opts
@@ -90,6 +94,11 @@ private def options : List String → CliOptions → Except String CliOptions
     let .obj fields := parsed | throw "--params must be a (map ...) expression"
     let params := (WireValue.foldFields fields) (fun acc k v => acc.setObjVal! k v) opts.params
     options rest { opts with params }
+  | "--dialect" :: name :: rest, opts => do
+    let some dialect := Sql.Dialect.ofString? name | throw s!"unknown SQL dialect {name}"
+    options rest { opts with dialect }
+  | "--no-fold" :: rest, opts => options rest { opts with fold := false }
+  | ["--dialect"], _ => throw "missing value for --dialect"
   | ["--emit"], _ => throw "missing value for --emit"
   | ["--params"], _ => throw "missing value for --params"
   | arg :: _, _ => throw s!"unknown argument {arg}"
@@ -139,6 +148,28 @@ private def compileAst (opts : CliOptions) (m : Mapping) (ast : WireValue) : Exc
   if opts.emit == .graph then return SExpr.encode (toWire plan)
   if opts.emit == .explain then return reprStr plan.root
   let request : Request := ⟨plan, m⟩
+  -- Native SQL: the first lowering whose IR the portable renderer accepts.
+  let portable (d : Sql.Dialect) : Except String String := do
+    let render := fun sql => (Sql.renderPortable d m sql opts.fold).mapError (context "render")
+    let lowerings := [compileOptimizedUnchecked request, compileMappedResults request]
+    -- Report the first render refusal, else the last lowering error (as `<|>` did).
+    let mut refused := none
+    let mut lowerError := "no lowering"
+    for lowered in lowerings do
+      match lowered with
+      | .error e => lowerError := context "lowering" e
+      | .ok sql =>
+        match render sql with
+        | .ok text => return text
+        | .error e => if refused.isNone then refused := some e
+    throw (refused.getD lowerError)
+  -- Without exact temporal transport, PostgreSQL also uses the shared renderer for
+  -- queries inside its profile, so no temporal value is folded by Lean.
+  if opts.emit == .sql && opts.dialect == .postgres && !opts.exactTemporalResults then
+    if let .ok sql := portable .postgres then
+      return sql
+  if opts.emit == .sql && opts.dialect != .postgres then
+    return ← portable opts.dialect
   let useExactCarrier := opts.exactTemporalResults && (loweredAst != bound ||
     m.hasJsonColumns)
   let lowered := if opts.emit == .sql && useExactCarrier then
@@ -190,7 +221,7 @@ private def validateRequest (input : String) : Except String String := do
 private def compileRequest (input : String) : Except String String := do
   let request ← SExpr.decode input
   let source ← Wire.str request "query"
-  let ast ← (Cypher.parseWire source).mapError ("parse: " ++ ·)
+  let ast ← (Cypher.parseWireDiagnostic source).mapError fun e => s!"parse: {e.code}: {e.message}"
   let mapping : Mapping ← (request.getObjValAs? _ "mapping").mapError ("mapping: " ++ ·)
   let params := (Wire.opt request "params").getD (WireValue.mkObj [])
   let .obj _ := params | throw "parameters: expected a (map ...) expression"
@@ -198,7 +229,16 @@ private def compileRequest (input : String) : Except String String := do
     | some value => value.getBool?
     | none => pure false
   let procedures ← requestProcedures request
-  compileAst { emit := .sql, params, reportStage := true, exactTemporalResults, procedures } mapping ast
+  let dialect ← match Wire.opt request "dialect" with
+    | some value => do
+      let name ← value.getStr?
+      (Sql.Dialect.ofString? name).getDM (throw s!"dialect: unknown SQL dialect {name}")
+    | none => pure .postgres
+  let fold ← match Wire.opt request "fold" with
+    | some value => (value.getBool?).mapError (s!"fold: {·}")
+    | none => pure true
+  compileAst { emit := .sql, params, reportStage := true, exactTemporalResults, procedures, dialect, fold }
+    mapping ast
 
 private partial def fixtureJson (value : WireValue) : Json :=
   match value with
@@ -232,7 +272,7 @@ private def fixtureRequest (input : String) : Except String String := do
     ("dst", toWire e.dst), ("properties", props e.props)]
   return (fixtureJson (WireValue.mkObj [("nodes", toWire nodes), ("edges", toWire edges)])).compress
 
-private def usage := "usage: cypher-lean MAPPING.sexp [--emit ast|explain|graph|ir|sql] [--params SEXP] < query.cypher\n       cypher-lean --compile-request < request.sexp"
+private def usage := "usage: cypher-lean MAPPING.sexp [--emit ast|explain|graph|ir|sql] [--dialect postgres|duckdb|trino] [--no-fold] [--params SEXP] < query.cypher\n       cypher-lean --compile-request < request.sexp"
 
 private def report (r : Except String String) : IO UInt32 := do
   match r with

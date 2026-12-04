@@ -187,7 +187,8 @@ theorem compileCypher_complete_hop
       erw [hgitems]
       rfl
     simp only [Elaborate.elaborate, hopQuery, Elaborate.elabClauses, Elaborate.elabUnions,
-      Elaborate.elabClause, Elaborate.elabMatchParts, Elaborate.elabPatternPart,
+      Elaborate.elabClause, matchHistoryName_node,
+        matchHistoryName_hop, Option.isSome_none, Elaborate.elabMatchParts, Elaborate.elabPatternPart,
       Elaborate.elabChain, Elaborate.elabPropMapFilters, Elaborate.elabLabels,
       Elaborate.elabRelTypes, Elaborate.elabDir, Elaborate.elabLength,
       List.length_cons, List.length_nil, Nat.lt_irrefl,

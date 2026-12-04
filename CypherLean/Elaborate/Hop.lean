@@ -80,15 +80,13 @@ theorem elaborate_hop_eq (a b : String) (ls1 ls2 : List String) (rv : Option Str
         ([a] ++ [b]) ++ match rv with | some r => if [a].contains r then [] else [r] | none => []) := by
     cases rv <;> simp [elabChain, elabPropMapFilters, elabLength, hnotc, hba, hopExpandSpec,
       bind, Except.bind, pure, Except.pure]
-  simp only [hopQuery, elaborate, elabClauses, elabUnions, elabClause, elabMatchParts,
+  simp only [hopQuery, elaborate, elabClauses, elabUnions, elabClause, matchHistoryName_node, matchHistoryName_hop, Option.isSome_none, elabMatchParts,
     elabPatternPart, elabPropMapFilters, elabProjection, hnoAgg,
     Bool.false_eq_true, if_false, List.nil_append, List.append_nil, List.isEmpty_nil, if_true,
     bind_ok, pure_ok, List.contains_nil, List.foldl_nil, Except.ok.injEq] at helab
   obtain ⟨root0, ⟨⟨n2, sc2, f2⟩, ⟨⟨n1, sc1⟩, ⟨⟨n0, sc0⟩, ⟨v', hv', fs', hfs', hch⟩, h1⟩, hm⟩, hrest⟩, root1, hr1, rfl⟩ := helab
   cases hv'; cases hfs'; cases hr1
-  have hlen1 : ([PatternPart.mk none (PatternElem.mk (NodePat.mk (some a) ls1 none)
-      [(RelPat.mk rv rtypes none dir none, NodePat.mk (some b) ls2 none)])].length > 1) = false := by simp
-  simp only [hlen1, Bool.false_eq_true, ↓reduceIte, List.foldl_nil, hchain_eq, Except.ok.injEq, Prod.mk.injEq] at hch
+  simp only [Bool.false_eq_true, ↓reduceIte, List.foldl_nil, hchain_eq, Except.ok.injEq, Prod.mk.injEq] at hch
   obtain ⟨rfl, rfl⟩ := hch
   cases h1
   have hf2 : f2 = false ∧ (match pred with
@@ -776,5 +774,90 @@ theorem elaboration_correct_match_hop_where_return
   | some s =>
     refine ⟨_, ?_, hwinRel⟩
     simp [CypherLean.run, policySupported, cypherPolicy, runQuery, runReturn, eval, hfs, hgrs1]; rfl
+
+/-- A successful history-tracking hop appends a previously unused edge.
+The target binding must be distinct from the hidden history binding. -/
+theorem expandRow_records_fresh_edge {G : PGraph α} [DecidableEq α] {s : ExpandSpec}
+    {r r' : BRow α} {history : String} (hhistory : s.history = some history)
+    (htarget : s.target ≠ history) (hrow : r' ∈ expandRow G s r) :
+    ∃ e ∈ G.edges, e ∉ historyOf r s.history ∧
+      historyOf r' s.history = historyOf r s.history ++ [e] := by
+  unfold expandRow at hrow
+  split at hrow <;> try contradiction
+  obtain ⟨e, he, hm⟩ := List.mem_flatMap.mp hrow
+  dsimp only at hm
+  split at hm
+  next hcond =>
+    have hnew : e ∉ historyOf r s.history := by
+      simp only [Bool.and_eq_true, Bool.not_eq_true', List.contains_eq_mem, decide_eq_false_iff_not] at hcond
+      exact hcond.2
+    refine ⟨e, he, hnew, ?_⟩
+    simp only [hhistory] at hm ⊢
+    by_cases hmode : s.targetMode = .existing
+    · rw [if_pos hmode] at hm
+      split at hm <;> try contradiction
+      split at hm <;> try contradiction
+      simp only [List.mem_singleton] at hm
+      subst r'
+      simp [historyOf, setB]
+    · rw [if_neg hmode] at hm
+      obtain ⟨_, _, rfl⟩ := List.mem_map.mp hm
+      have hne : history ≠ s.target := Ne.symm htarget
+      simp [historyOf, setB, hne]
+  · contradiction
+
+/-- A sequence of hops sharing a hidden history binding maintains trail
+uniqueness on every output row. -/
+theorem expandRow_chain_history_nodup {G : PGraph α} [DecidableEq α]
+    (history : String) (steps : List ExpandSpec)
+    (hs : ∀ s ∈ steps, s.history = some history ∧ s.target ≠ history)
+    (rows : List (BRow α)) (hrows : ∀ r ∈ rows, (historyOf r (some history)).Nodup)
+    {r : BRow α}
+    (hr : r ∈ steps.foldl (fun rs s => rs.flatMap (expandRow G s)) rows) :
+    (historyOf r (some history)).Nodup := by
+  induction steps generalizing rows with
+  | nil => exact hrows r hr
+  | cons s tail ih =>
+    apply ih (fun t ht => hs t (List.mem_cons_of_mem _ ht)) _ _ hr
+    intro next hn
+    obtain ⟨prev, hp, hstep⟩ := List.mem_flatMap.mp hn
+    obtain ⟨hhistory, htarget⟩ := hs s (List.mem_cons_self ..)
+    obtain ⟨e, _, hfresh, hnew⟩ := expandRow_records_fresh_edge hhistory htarget hstep
+    rw [hhistory] at hfresh hnew
+    rw [hnew, List.Nodup, List.pairwise_append]
+    refine ⟨hrows prev hp, by simp, ?_⟩
+    intro a ha b hb heq
+    obtain rfl := List.mem_singleton.mp hb
+    exact hfresh (heq ▸ ha)
+
+/-- When every edge is already in the relationship history, no hop is possible. -/
+theorem expandRow_no_unused_edge {G : PGraph α} [DecidableEq α] {s : ExpandSpec}
+    {r : BRow α} (h : ∀ e ∈ G.edges, e ∈ historyOf r s.history) :
+    expandRow G s r = [] := by
+  unfold expandRow
+  split
+  · rw [List.flatMap_eq_nil_iff]
+    intro e he
+    simp [h e he]
+  · rfl
+
+/-- A pair of directed hops tracking the same history cannot use the sole
+relationship of a graph twice, even when the second hop reverses direction. -/
+theorem expandRow_two_hops_one_edge {G : PGraph α} [DecidableEq α] {e : GEdge α}
+    (hedges : G.edges = [e]) (s t : ExpandSpec) (r : BRow α) (history : String)
+    (hs : s.history = some history) (ht : t.history = some history)
+    (hne : s.target ≠ history) :
+    (expandRow G s r).flatMap (expandRow G t) = [] := by
+  rw [List.flatMap_eq_nil_iff]
+  intro next hnext
+  obtain ⟨edge, he, _, hh⟩ := expandRow_records_fresh_edge hs hne hnext
+  simp only [hedges, List.mem_singleton] at he
+  subst edge
+  apply expandRow_no_unused_edge
+  intro edge he
+  simp only [hedges, List.mem_singleton] at he
+  subst edge
+  rw [ht, ← hs, hh]
+  simp
 
 end CypherLean.Elaborate

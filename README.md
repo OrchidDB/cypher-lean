@@ -76,6 +76,15 @@ The CLI is a Lean executable. The proof suite uses Lean 4.19.0 with zero externa
 
 ## What is proved
 
+The prepared core frontend has an exact plan equality theorem, and `frontend_end_to_end` composes that equality with the CLI's optimized compiler under an elaboration correctness hypothesis. `ElaborationResultRel` relates successful rows and runtime failure between Cypher and Graph IR. [Frontend theorems](CypherLean/Frontend.lean)
+
+The clause proofs cover optional node and hop matches, grouping with COUNT, plain WITH followed by RETURN, and DISTINCT up to row permutation. Completeness includes typed WHERE predicates, optional hops, DISTINCT, constant SKIP and LIMIT, standalone COUNT(*), and literal projections ordered by return aliases. [Clause proofs](CypherLean/Elaborate/MoreClauses.lean) · [Completeness proofs](CypherLean/Proof/CompletenessWide.lean)
+
+
+Standalone ORDER BY preserves the single projected row. For the frontend's anonymous node-pattern EXISTS case, Lean proves that the local binding preserves matched node IDs and that the generated semi-join retains exactly the rows accepted by the Cypher predicate. Scalar IN uses the same three-valued membership operation in both evaluators. [Ordering proof](CypherLean/Elaborate/MoreClauses.lean) · [Existence proofs](CypherLean/Elaborate/Existence.lean) · [Membership proof](CypherLean/Elaborate/Embed.lean)
+
+The output checker validates required table-function arguments inside nested FROM items, EXISTS predicates, and scalar subqueries. The S-expression codec round-trips booleans, null, and strings whose characters need no escaping. [Output checker](CypherLean/Output.lean) · [Codec proofs](CypherLean/SExpr.lean)
+
 ### 1. Graph IR → SQL IR lowering (`CypherLean/Proof/Output.lean`, `CypherLean/Proof/Plan.lean`)
 
 Every accepted Graph IR plan lowers to a SQL query whose evaluation over any database `db` satisfying the mapping's key discipline (`ValidDb m db`) matches the Graph IR evaluator over the mapped property graph (`graphOf m db`) — row for row, with identical multiplicities and order — and satisfies a static `ResultContract`:
@@ -103,7 +112,9 @@ Unbounded variable-length trails (`*`, `*min..`) that can chain lower to `Sql.It
 
 `RewritesTo` is an inductive equivalence relation on `Sql.Select`. The filter simplifier returns a query paired with its soundness derivation (`optimize : (q : Select) → { q' : Select // RewritesTo q q' }`).
 
-Every query the compiler emits goes through `optimizeFor m` (`CypherLean/Optimize/Pipeline.lean`). It decorrelates `LATERAL` joins (see below), then simplifies filters. `compileOptimized_verified` and `end_to_end` are stated over its output:
+The compiler decorrelates `LATERAL` joins, eliminates redundant PK-FK joins and unused `LEFT JOIN`s with unique matches, reduces degenerate recursive trails, and simplifies filters. Before lowering, `compileOptimized` also tries eliding histories for disjoint relationship types. [SQL pipeline](CypherLean/Optimize/Pipeline.lean) · [Executable passes](CypherLean/Optimize/Passes.lean)
+
+`compileOptimized_verified` and `end_to_end` are stated over the optimized SQL.
 
 ```lean
 theorem optimizeFor_correct {α : Type} [Scalar α] [DecidableEq α]
@@ -119,6 +130,15 @@ theorem ResultContract_optimizeFor {m : Mapping} {q : Query} (h : ResultContract
 1. **Trail Finiteness & Cardinality Bound (`recTrailStep_gt_avail`, `evalRecTrail_eq_bounded`)**: Because trails forbid reusing any edge ID (`!usedIds.contains eid`), any trail has length `≤ availEdges ≤ edges.length`. For any known bound `B ≥ edges.length`, `evalRecTrail` is provably identical to the finite non-recursive union of depths `minDepth..B`.
 2. **Disjoint-Endpoint / Non-Chainable Elimination (`recTrailStep_nonchainable_ge2`, `evalRecTrail_nonchainable_one`, `evalRecTrail_nonchainable_ge2`)**: Whenever no target row's key can match any edge's source key, no trail of length `≥ 2` exists — so `minDepth = 1` reduces identically to a **single non-recursive 1-hop join**, and `minDepth ≥ 2` reduces identically to the **empty relation `[]`**.
 3. **Bounded-Depth Acyclic DAG Reduction (`recTrailStep_dag_rank_nil`)**: Whenever a rank function strictly increases across every edge and is bounded above by `B`, no trail exceeds length `B - rank curKey`, reducing `WITH RECURSIVE` identically to a non-recursive union up to depth `B`.
+
+#### Declared relationship shapes and recursive `EXISTS`
+
+An edge mapping can declare two shapes of its relationship table, `(acyclic true)` and `(unchained true)`. `ValidDb` requires every declared shape to hold, and `checkValidDbDdl` requires the matching `acyclic` or `unchained` DDL constraint. SQL cannot state either one as a single-row `CHECK`, so a trigger or the application enforces it.
+
+- `unchained`: no relationship ends where another one starts. `recTrailReduceSql` then replaces `[:R*1..]` with a one-hop join and `[:R*2..]` with an empty table, in either direction. `hasNonChainable_of_validDb` supplies its hypothesis to `optimizeFor_correct`.
+- `acyclic`: the table has a topological order, so no trail can revisit a relationship. The PostgreSQL renderer drops the visited-relationship array from `WITH RECURSIVE` for these trails. `recTrailStep_eq_noHist_of_acyclic` proves that the recursion without history yields the same rows, and `recTrailStepNoHist_long_nil` that it terminates. On a layered graph with 5.6 million paths from one node, PostgreSQL counted them in 6.8 s instead of 16.8 s.
+
+`reachExists` (`CypherLean/Optimize/ReachExists.lean`) answers `WHERE (a)-[:R*]->(b)` and `EXISTS { MATCH (a)-[:R*]->(b) }` by deduplicated reachability (`Sql.Item.reach`, `WITH RECURSIVE ... UNION`) instead of enumerating trails. It needs no declaration: on every valid database, an edge id determines its row, and `reachExists_sound` follows from `exists_trail_iff_reachable`. On a complete graph with 5 nodes, the reachability query took 0.15 s, and the trail query did not finish within 60 s.
 
 #### Inner join predicate placement
 
@@ -465,6 +485,59 @@ PGHOST=127.0.0.1 PGPORT=15439 PGUSER=postgres PGDATABASE=orchid PGPASSWORD=orchi
 
 The mapped probe uses PostgreSQL to provision fixture tables and independently
 check their contents. All Cypher queries go through Trino.
+
+Use `tools/native_function_tck.py` to check native SQL separately. It runs the
+pinned read scenarios that need no graph schema, fixture, or registered procedure
+through OrchidDB's Rust SQL compiler with optional constant folding disabled.
+The report retains generated SQL, compile rejections, execution errors, and
+result mismatches. SQLite's mapped type checks run through the graph probe and
+its SQLite integration tests.
+
+```bash
+cargo build --manifest-path ../orchiddb/Cargo.toml --locked --features duckdb \
+  --example cypher_corpus_probe
+python3 tools/native_function_tck.py --probe ../orchiddb/target/debug/examples/cypher_corpus_probe \
+  --database duckdb --out target/cypher-native-functions-duckdb.json
+```
+
+The PostgreSQL run uses `psycopg` and `GRAPH_PG_URL`. The Trino run uses
+`ORCHIDDB_TEST_TRINO_URL`.
+
+Lean also emits native SQL itself. `cypher-lean --emit sql --dialect duckdb|trino`
+(or `(dialect "duckdb")` in a `--compile-request`) renders through
+[`CypherLean/Sql/Portable.lean`](CypherLean/Sql/Portable.lean), which covers a
+declared profile and rejects everything else with `unsupported in <engine>`.
+PostgreSQL uses the same renderer when exact temporal transport is off and the
+query is inside the profile, and its full renderer shares the date lowering.
+
+Temporal values are exact integers, built by
+[`CypherLean/Sql/NativeTemporal.lean`](CypherLean/Sql/NativeTemporal.lean): a date is
+a `DATE` built from its day count, a local time is a BIGINT of nanoseconds since
+midnight, and a local datetime is a day count plus a nanosecond of the day. Calendar
+arithmetic is integer SQL, constructors check their components and raise
+`InvalidArgumentValue` instead of rolling over, and no engine type limits
+precision. Query results return local times and local datetimes as Lean wire
+values, such as `{"$localtime": "12:31:14.645876123"}`, in the engine's JSON type.
+
+`tools/lean_native_tck.py` runs the same graph-independent cases as Lean-emitted
+SQL with exact temporal transport off, so no Lean folding takes place. Renderer
+rejections are counted as `compile-rejected`. `tools/lean_temporal_profile.py`
+checks a declared temporal profile against the Lean evaluator, over stored typed
+columns read through a mapped graph:
+[`tests/fixtures/date-profile.json`](tests/fixtures/date-profile.json) for dates and
+[`tests/fixtures/localtime-profile.json`](tests/fixtures/localtime-profile.json) for
+local times and local datetimes, including every truncation unit and adjustment.
+
+```bash
+python3 tools/lean_native_tck.py --database duckdb --out target/lean-native-duckdb.json
+python3 tools/lean_temporal_profile.py --database trino \
+  --fixture tests/fixtures/localtime-profile.json --out target/lean-localtime-profile-trino.json
+```
+
+Native dates cover each engine's `DATE` range. Lean accepts years up to
+±999,999,999, and those values raise an engine error. Calendar text passed to
+`date()`, `localtime()`, or `localdatetime()` is parsed by Lean when it is a literal.
+`date(toString(d))` lowers to `d`. Other computed text is left to evaluation.
 
 The mapped PostgreSQL compiler can traverse relationships across physical tables and return named paths, including zero-hop paths. PostgreSQL tracks visited relationship identities and preserves segment direction and order for `nodes(p)` and `relationships(p)`. Node, relationship, and path identities are carried through lists, aggregates, `DISTINCT`, and `UNION`, then removed from the returned JSONB. `ORDER BY` can use projected aggregates and, with an ungrouped projection, bindings from the input scope. The compiler theorem covers `compileOptimized`, and the PostgreSQL corpus exercises the additional mapped result path. [Mapped result compiler](CypherLean/MappedResults.lean)
 

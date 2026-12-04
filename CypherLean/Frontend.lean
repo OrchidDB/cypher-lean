@@ -24,15 +24,54 @@ private partial def checkFunctions (m : Mapping) (ast : WireValue) : WireValue :
     else checked
   | _ => ast
 
+private def checkFrontendAst (m : Mapping) (ast : WireValue)
+    (procedures : List Cypher.TableProc) (params : List (String × Cypher.Value)) :
+    Except String Unit := do
+  let q ← Cypher.Wire.query (checkFunctions m ast)
+  let signatures : Cypher.ProcSigs := fun name =>
+    (procedures.find? (·.name.toLower == name)).map fun p => (p.inputs, p.inputTypes, p.outputs)
+  let _ ← Cypher.checkWithParams signatures (params.map Prod.fst) q
+  pure ()
+
 /-- Validate and elaborate the same AST wire format used by the CLI and spec runner. -/
 def elaborateCypher (m : Mapping) (ast : WireValue) (procedures : List Cypher.TableProc := [])
     (params : List (String × Cypher.Value) := []) (checkAst : Option WireValue := none) :
     Except String GraphIR.Plan := do
-  let q ← Cypher.Wire.query (checkFunctions m (checkAst.getD ast))
-  let signatures : Cypher.ProcSigs := fun name =>
-    (procedures.find? (·.name.toLower == name)).map fun p => (p.inputs, p.inputTypes, p.outputs)
-  let _ ← Cypher.checkWithParams signatures (params.map Prod.fst) q
+  checkFrontendAst m (checkAst.getD ast) procedures params
   Elaborate.elaborateFrontend ast procedures params
+
+/-- A successful CLI frontend elaboration in the shared fragment is exactly
+the core elaboration of the prepared query. -/
+theorem elaborateCypher_core {m : Mapping} {ast : WireValue} {procedures : List Cypher.TableProc}
+    {params : List (String × Cypher.Value)} {checkAst : Option WireValue}
+    {query : Cypher.Query} {plan : GraphIR.Plan}
+    (hcore : Elaborate.frontendCoreAst ast procedures params = .ok (some query))
+    (h : elaborateCypher m ast procedures params checkAst = .ok plan) :
+    Elaborate.elaborate query = .ok plan := by
+  simp only [elaborateCypher, bind_ok] at h
+  obtain ⟨_, _, h⟩ := h
+  rwa [Elaborate.elaborateFrontend_eq_elaborate hcore] at h
+
+/-- Compose checked frontend elaboration with the compiler used by the CLI. -/
+theorem frontend_end_to_end
+    {m : Mapping} {ast : WireValue} {procedures : List Cypher.TableProc}
+    {params : List (String × Cypher.Value)} {checkAst : Option WireValue}
+    {query : Cypher.Query} {plan : GraphIR.Plan} {sql : Sql.Query}
+    (db : Tables Elaborate.CypherScalar) (hv : ValidDb m db) (href : RefIntegrity m db)
+    (procs : Cypher.Procs)
+    (hcore : Elaborate.frontendCoreAst ast procedures params = .ok (some query))
+    (helab : elaborateCypher m ast procedures params checkAst = .ok plan)
+    (hcomp : compileOptimized ⟨plan, m⟩ = .ok sql)
+    (hcorrect : Elaborate.elaborate query = .ok plan →
+      ElaborationResultRel (graphOf m db)
+        (Cypher.run ⟨Elaborate.embedGraph (graphOf m db), params, procs⟩ query)
+        (run (graphOf m db) plan)) :
+    Sql.ResultContract m sql ∧ plan.root.resultNames = some sql.outputNames ∧
+      ElaborationResultRel (graphOf m db)
+        (Cypher.run ⟨Elaborate.embedGraph (graphOf m db), params, procs⟩ query)
+        (some ((Sql.evalQuery db sql).map outS)) := by
+  obtain ⟨contract, names, hrun⟩ := compileOptimized_verified hcomp
+  exact ⟨contract, names, hrun db hv href ▸ hcorrect (elaborateCypher_core hcore helab)⟩
 
 def compileCypherResponse (value : WireValue) : Except String WireValue := do
   let ast ← Cypher.Wire.field value "query"

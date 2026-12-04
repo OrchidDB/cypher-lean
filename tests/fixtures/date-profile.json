@@ -1,0 +1,104 @@
+{
+  "description": "Declared native date profile: stored SQL DATE values read through a mapped graph, checked against the Lean evaluator.",
+  "table": "lean_date_events",
+  "label": "Event",
+  "rows": [
+    [
+      1,
+      "2000-02-29"
+    ],
+    [
+      2,
+      "1900-03-01"
+    ],
+    [
+      3,
+      "2004-12-31"
+    ],
+    [
+      4,
+      "2005-01-01"
+    ],
+    [
+      5,
+      "2005-01-03"
+    ],
+    [
+      6,
+      "2008-12-29"
+    ],
+    [
+      7,
+      "2010-01-03"
+    ],
+    [
+      8,
+      "1999-12-31"
+    ],
+    [
+      9,
+      "2015-07-21"
+    ],
+    [
+      10,
+      "1970-01-01"
+    ],
+    [
+      11,
+      "1969-12-31"
+    ],
+    [
+      12,
+      null
+    ],
+    [
+      13,
+      "1600-03-01"
+    ],
+    [
+      14,
+      "2012-03-31"
+    ],
+    [
+      15,
+      "2016-12-31"
+    ]
+  ],
+  "queries": {
+    "components": "MATCH (e:Event) RETURN e.id AS id, e.day.year AS year, e.day.month AS month, e.day.day AS day, e.day.quarter AS quarter, e.day.ordinalDay AS ordinalDay, e.day.week AS week, e.day.weekYear AS weekYear, e.day.dayOfWeek AS dayOfWeek, e.day.weekDay AS weekDay, e.day.dayOfQuarter AS dayOfQuarter ORDER BY id",
+    "identity-and-text": "MATCH (e:Event) RETURN e.id AS id, date(e.day) AS d, toString(e.day) AS s, date(toString(e.day)) = e.day AS roundTrip ORDER BY id",
+    "rebuild-from-stored": "MATCH (e:Event) RETURN e.id AS id, date({date: e.day, day: 1}) AS monthStart, date({date: e.day, ordinalDay: 1}) AS yearStart, date({date: e.day, quarter: 1}) AS firstQuarter, date({date: e.day, dayOfWeek: 7}) AS isoSunday, date({date: e.day, week: 1}) AS firstWeek, date({date: e.day, dayOfQuarter: 1}) AS quarterStart ORDER BY id",
+    "compare-lt": "MATCH (e:Event) WHERE e.day < date('2000-02-29') RETURN e.id AS id ORDER BY id",
+    "compare-le": "MATCH (e:Event) WHERE e.day <= date('2000-02-29') RETURN e.id AS id ORDER BY id",
+    "compare-gt": "MATCH (e:Event) WHERE e.day > date('2000-02-29') RETURN e.id AS id ORDER BY id",
+    "compare-ge": "MATCH (e:Event) WHERE e.day >= date('2000-02-29') RETURN e.id AS id ORDER BY id",
+    "compare-eq": "MATCH (e:Event) WHERE e.day = date('2000-02-29') RETURN e.id AS id ORDER BY id",
+    "compare-ne": "MATCH (e:Event) WHERE e.day <> date('2000-02-29') RETURN e.id AS id ORDER BY id",
+    "compare-week-date": "MATCH (e:Event) WHERE e.day >= date({year: 2005, week: 1}) RETURN e.id AS id ORDER BY id",
+    "compare-reversed": "MATCH (e:Event) WHERE date({year: 2000, ordinalDay: 60}) > e.day RETURN e.id AS id ORDER BY id",
+    "compare-stored": "MATCH (a:Event), (b:Event) WHERE a.id = 1 AND a.day < b.day RETURN b.id AS id ORDER BY id",
+    "compare-stored-eq": "MATCH (a:Event), (b:Event) WHERE a.day = b.day RETURN a.id AS a, b.id AS b ORDER BY a, b",
+    "compare-projected": "MATCH (e:Event) RETURN e.id AS id, e.day < date('2000-01-01') AS lt, e.day = date('2000-02-29') AS eq, e.day >= date('2005-01-01') AS ge ORDER BY id",
+    "order-asc": "MATCH (e:Event) RETURN e.id AS id, e.day AS day ORDER BY e.day",
+    "order-desc": "MATCH (e:Event) RETURN e.id AS id, e.day AS day ORDER BY e.day DESC",
+    "page-asc": "MATCH (e:Event) RETURN e.id AS id ORDER BY e.day SKIP 3 LIMIT 4",
+    "page-desc": "MATCH (e:Event) RETURN e.id AS id ORDER BY e.day DESC SKIP 1 LIMIT 3",
+    "page-filtered": "MATCH (e:Event) WHERE e.day >= date('1970-01-01') RETURN e.id AS id, e.day.week AS week ORDER BY e.day DESC SKIP 2 LIMIT 3",
+    "construct-calendar": "RETURN date({year: 2000, month: 2, day: 29}) AS leap, date({year: 1900, month: 2, day: 28}) AS century, date({year: 1984, month: 10}) AS monthOnly, date({year: 1984}) AS yearOnly, date({month: 3}) AS defaultYear",
+    "construct-week": "RETURN date({year: 2004, week: 53, dayOfWeek: 6}) AS w53, date({year: 2009, week: 1}) AS w1, date({year: 2009, week: 53, dayOfWeek: 7}) AS w53sun, date({year: 2015, week: 53}) AS w53b",
+    "construct-ordinal-quarter": "RETURN date({year: 2016, ordinalDay: 366}) AS o366, date({year: 1900, ordinalDay: 60}) AS o60, date({year: 2012, quarter: 1, dayOfQuarter: 91}) AS q1, date({year: 2015, quarter: 4, dayOfQuarter: 92}) AS q4",
+    "construct-null-components": "RETURN date(null) AS n, date({year: null, month: 3, day: 2}) AS nullYear, date({date: null, day: 9}) AS nullBase",
+    "construct-literals": "RETURN date('2015-07-21') AS calendar, date('20150721') AS compact, date('2015-W30-2') AS week, date('2015202') AS ordinal, date('2015-Q3-03') AS quarter, date('2015') AS year",
+    "extended-years": "RETURN date('+10000-01-01') AS future, toString(date({year: 12345, month: 6, day: 7})) AS futureText, date({year: 10000, week: 1}) AS futureWeek",
+    "negative-years": "RETURN date('-0001-03-01') AS bc, toString(date({year: -44, month: 3, day: 15})) AS idesText, date({year: 0, month: 1, day: 1}).year AS yearZero, date({year: -44, month: 3, day: 15}).weekYear AS idesWeekYear, date({year: 0, month: 1, day: 2}).weekYear AS yearZeroWeekYear",
+    "invalid-calendar": "RETURN date({year: 2015, month: 2, day: 29}) AS d",
+    "invalid-month": "RETURN date({year: 2015, month: 13, day: 1}) AS d",
+    "invalid-week": "RETURN date({year: 2016, week: 53}) AS d",
+    "invalid-day-of-week": "RETURN date({year: 2016, week: 1, dayOfWeek: 8}) AS d",
+    "invalid-ordinal": "RETURN date({year: 2015, ordinalDay: 366}) AS d",
+    "invalid-quarter-day": "RETURN date({year: 2015, quarter: 1, dayOfQuarter: 91}) AS d",
+    "invalid-literal": "RETURN date('2015-02-30') AS d",
+    "invalid-conflict": "RETURN date({year: 2015, month: 2, week: 3}) AS d",
+    "invalid-from-stored": "MATCH (e:Event) WHERE e.id = 1 RETURN date({date: e.day, year: 2001}) AS d"
+  }
+}

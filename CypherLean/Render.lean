@@ -1,16 +1,77 @@
 import CypherLean.ExactTemporalSql
 import CypherLean.Optimize.InnerJoin
 import CypherLean.Cypher.Temporal
+import CypherLean.Sql.Portable
 
 namespace CypherLean.Sql
 
 open GraphIR
 
-private def ident (s : String) : String := "\"" ++ s.replace "\"" "\"\"" ++ "\""
+private def escapeQuoted (quote : Char) (backslash : Bool) (chars : List Char) : List Char :=
+  chars.flatMap fun c => if c = quote ∨ (backslash = true ∧ c = '\\') then [c, c] else [c]
+
+/-- A PostgreSQL quoted body whose delimiter and escape characters occur in pairs. -/
+inductive QuotedBody (quote : Char) (backslash : Bool) : List Char → Prop
+  | nil : QuotedBody quote backslash []
+  | copy {c rest} : c ≠ quote → (backslash = true → c ≠ '\\') →
+      QuotedBody quote backslash rest → QuotedBody quote backslash (c :: rest)
+  | escape {c rest} : (c = quote ∨ (backslash = true ∧ c = '\\')) →
+      QuotedBody quote backslash rest → QuotedBody quote backslash (c :: c :: rest)
+
+private theorem escapeQuoted_body (quote : Char) (backslash : Bool) (chars : List Char) :
+    QuotedBody quote backslash (escapeQuoted quote backslash chars) := by
+  induction chars with
+  | nil => exact .nil
+  | cons c rest ih =>
+    by_cases h : c = quote ∨ (backslash = true ∧ c = '\\')
+    · simpa [escapeQuoted, h] using QuotedBody.escape h ih
+    · have hq : c ≠ quote := fun hc => h (.inl hc)
+      have hb : backslash = true → c ≠ '\\' := fun ht hc => h (.inr ⟨ht, hc⟩)
+      simpa only [escapeQuoted, List.flatMap_cons, if_neg h, List.singleton_append] using QuotedBody.copy hq hb ih
+
+private def ident (s : String) : String :=
+  String.mk ('"' :: escapeQuoted '"' false s.toList ++ ['"'])
+
 private def literal (s : String) : String :=
-  let quoted := s.replace "'" "''"
-  if s.contains '\\' then "E'" ++ quoted.replace "\\" "\\\\" ++ "'"
-  else "'" ++ quoted ++ "'"
+  let escape := s.contains '\\'
+  let quoted := String.mk ('\'' :: escapeQuoted '\'' escape s.toList ++ ['\''])
+  if escape then "E" ++ quoted else quoted
+
+theorem ident_escaped (s : String) :
+    ∃ body, ident s = String.mk ('"' :: body ++ ['"']) ∧ QuotedBody '"' false body :=
+  ⟨_, rfl, escapeQuoted_body _ _ _⟩
+
+theorem literal_escaped (s : String) :
+    ∃ body, literal s =
+      (if s.contains '\\' then "E" else "") ++ String.mk ('\'' :: body ++ ['\'']) ∧
+      QuotedBody '\'' (s.contains '\\') body := by
+  refine ⟨_, ?_, escapeQuoted_body _ _ s.toList⟩
+  unfold literal
+  split <;> simp_all
+
+private theorem mem_escapeQuoted (quote : Char) (backslash : Bool) (x : Char) (chars : List Char) :
+    x ∈ escapeQuoted quote backslash chars ↔ x ∈ chars := by
+  induction chars with
+  | nil => simp [escapeQuoted]
+  | cons c cs ih =>
+    change x ∈ (if c = quote ∨ (backslash = true ∧ c = '\\') then [c, c] else [c]) ++
+      escapeQuoted quote backslash cs ↔ x ∈ c :: cs
+    rw [List.mem_append, ih]
+    split <;> simp
+
+/-- Escaping preserves the absence of NUL in identifier names. -/
+theorem ident_no_nul (s : String) (h : '\x00' ∉ s.toList) :
+    '\x00' ∉ (ident s).toList := by
+  change '\x00' ∉ '"' :: escapeQuoted '"' false s.toList ++ ['"']
+  simpa [mem_escapeQuoted] using h
+
+/-- Escaping preserves the absence of NUL in text, including escape strings. -/
+theorem literal_no_nul (s : String) (h : '\x00' ∉ s.toList) :
+    '\x00' ∉ (literal s).toList := by
+  unfold literal
+  by_cases he : s.contains '\\' = true <;>
+    simp [he, String.append, String.toList, mem_escapeQuoted] <;> exact h
+
 private def qualified (s : String) : String :=
   String.intercalate "." ((s.splitOn ".").map ident)
 private def alias (lvl pos : Nat) : String := ident s!"t{lvl}_{pos}"
@@ -173,24 +234,11 @@ private def fieldOr (fields : Fields) (k ty default : String) : String :=
 private def extracted (base : Option String) (field ty default : String) : String :=
   base.map (fun b => s!"EXTRACT({field} FROM {b})::{ty}") |>.getD default
 
-private def mapDate (fields : Fields) : String :=
+/-- Shared with the DuckDB and Trino renderers: see `NativeTemporal.dateFromFields`. -/
+private def mapDate (fields : Fields) : Except String String :=
   let base := (fields.lookup "date" <|> fields.lookup "datetime").map (cast · "DATE")
-  let yearField := if (fields.lookup "week").isSome then "ISOYEAR" else "YEAR"
-  let y := fieldOr fields "year" "INT" (extracted base yearField "INT" "1")
-  if let some w := fields.lookup "week" then
-    let jan4 := s!"MAKE_DATE({y}, 1, 4)"
-    let dow := fieldOr fields "dayOfWeek" "INT" (extracted base "ISODOW" "INT" "1")
-    s!"({jan4} - (EXTRACT(ISODOW FROM {jan4})::INT - 1) + ({cast w "INT"} - 1) * 7 + ({dow} - 1))"
-  else if let some od := fields.lookup "ordinalDay" then
-    s!"(MAKE_DATE({y}, 1, 1) + ({cast od "INT"} - 1))"
-  else if let some q := fields.lookup "quarter" then
-    let day := base.map (fun b => s!"({b} - DATE_TRUNC('quarter', {b})::DATE + 1)::INT") |>.getD "1"
-    let day := fieldOr fields "dayOfQuarter" "INT" day
-    s!"(MAKE_DATE({y}, ({cast q "INT"} - 1) * 3 + 1, 1) + ({day} - 1))"
-  else
-    let m := fieldOr fields "month" "INT" (extracted base "MONTH" "INT" "1")
-    let d := fieldOr fields "day" "INT" (extracted base "DAY" "INT" "1")
-    s!"MAKE_DATE({y}, {m}, {d})"
+  let components := fields.filter fun (k, _) => k != "date" && NativeTemporal.dateKeys.contains k
+  NativeTemporal.dateFromFields .postgres (components.map fun (k, v) => (k, cast v "BIGINT")) base
 
 private def mapSeconds (fields : Fields) : String :=
   let whole := fieldOr fields "second" "DOUBLE PRECISION" "0.0"
@@ -210,18 +258,18 @@ private def mapTime (fields : Fields) : String :=
 private def temporalMap (name : String) (fields : Fields) : Except String String :=
   let tz := fun d => fieldOr fields "timezone" "TEXT" d
   match name with
-  | "date" => pure (mapDate fields)
+  | "date" => mapDate fields
   | "localtime" => pure (mapTime fields)
   | "time" => pure s!"(({mapTime fields})::TEXT || {tz "'+00:00'"})::TIMETZ"
-  | "localdatetime" => pure s!"({mapDate fields} + {mapTime fields})"
+  | "localdatetime" => do pure s!"({← mapDate fields} + {mapTime fields})"
   | "datetime" =>
     if let some s := fields.lookup "epochSeconds" then
       let ns := fieldOr fields "nanosecond" "DOUBLE PRECISION" "0"
       pure s!"TO_TIMESTAMP({cast s "DOUBLE PRECISION"} + {ns} / 1000000000.0)"
     else if let some ms := fields.lookup "epochMillis" then
       pure s!"TO_TIMESTAMP({cast ms "DOUBLE PRECISION"} / 1000.0)"
-    else
-      let stamp := s!"({mapDate fields} + {mapTime fields})"
+    else do
+      let stamp := s!"({← mapDate fields} + {mapTime fields})"
       let zone := tz "'UTC'"
       pure s!"(SELECT CASE WHEN _tz ~ '^[+-][0-9]' THEN _stamp AT TIME ZONE _tz::INTERVAL ELSE _stamp AT TIME ZONE _tz END FROM (SELECT {stamp} AS _stamp, {zone} AS _tz OFFSET 0) AS _z)"
   | "duration" =>
@@ -333,7 +381,8 @@ private def propertySql (obj key : String) (ty : OutputType) (keyName : Option S
   else if !ty.isTemporal then plain else
     match keyName with
     | some k =>
-      match temporalProperty k with
+      let component := if ty == .date then NativeTemporal.dateComponent .postgres k "_o" else temporalProperty k
+      match component with
       | some sql => s!"(SELECT to_jsonb({sql}) FROM (SELECT {obj} AS _o OFFSET 0) AS _p)"
       | none => "NULL::JSONB"
     | none => "NULL::JSONB"
@@ -343,8 +392,8 @@ open CypherLean.Cypher.Temporal in
 private def temporalLiteral (name text : String) : Option String := do
   let family := (name.splitOn ".")[1]?.getD ""
   let (ty, _) ← temporalType family
+  if name == "cypher_temporal.date" then return NativeTemporal.dateLiteral .postgres (← parseDateStr text)
   let normalized ← match name with
-    | "cypher_temporal.date" => (parseDateStr text).map formatDate
     | "cypher_temporal.localtime" => (parseLocalTimeStr text).map formatLocalTime
     | "cypher_temporal.time" => (parseTimeStr text).map formatTime
     | "cypher_temporal.localdatetime" => (parseLocalDateTimeStr text).map formatLocalDateTime
@@ -410,6 +459,7 @@ private def renderFunction (m : Mapping) (name : String) (args : List String)
   | "substring", [a,b,c] =>
     pure (call "SUBSTRING" [a, int s!"GREATEST(0, {b}) + 1", int s!"GREATEST(0, {c})"])
   | "cypher_convert.tostring", [a] =>
+    if ty == .date then return NativeTemporal.formatDate .postgres a
     let text := "COALESCE(_v ->> '$date', _v ->> '$time', _v ->> '$localtime', " ++
       "_v ->> '$datetime', _v ->> '$localdatetime', _v ->> '$duration', _v #>> '{}')"
     pure (checkedConversion a ty .text ["string", "number", "boolean"] text true)
@@ -618,8 +668,12 @@ private def anchorConditions (keys : List String) (filters : List (Nat × String
   (if keys.isEmpty then ["FALSE"] else keys.map (fun k => s!"({k}) IS NOT NULL")) ++
   filters.filterMap (fun (i, rhs) => keys[i]?.map fun k => s!"({k}) = ({rhs})")
 
+/-- `history` keeps the visited-relationship array that stops a trail from reusing
+a relationship. Over a table declared `acyclic` no trail can revisit one, so the
+plain recursion computes the same rows and terminates
+(`Sql.recTrailStep_eq_noHist_of_acyclic`, `Sql.recTrailStepNoHist_long_nil`). -/
 private def recTrail (t : Trail) (anchor : String) (magicKeys : List String)
-    (prior : List (List String)) (filters : List (Nat × String)) : String :=
+    (prior : List (List String)) (filters : List (Nat × String)) (history : Bool := true) : String :=
   let cols := magicKeys ++ t.targetCols.map ("t." ++ ·)
   let edge := ident "_e"
   let target := ident "_t"
@@ -635,15 +689,39 @@ private def recTrail (t : Trail) (anchor : String) (magicKeys : List String)
   let exclusions := prior.filterMap fun ids =>
     let eqs := t.edgeId.zipWith (fun c v => s!"{column edge c} = ({v})") ids
     if eqs.isEmpty then none else some s!"NOT ({conjunction eqs})"
-  let conditions := [s!"NOT (({eid}) = ANY({visited}))"] ++ keyConditions ++ exclusions
-  s!"WITH RECURSIVE \"__rec\" (\"_depth\", \"_visited\", {comma (cols.map ident)}) AS (\n" ++
+  let conditions := (if history then [s!"NOT (({eid}) = ANY({visited}))"] else []) ++
+    keyConditions ++ exclusions
+  let condition := if conditions.isEmpty then "TRUE" else conjunction conditions
+  let visitedCol := if history then "\"_visited\", " else ""
+  let visitedNext := if history then s!"{visited} || ({eid}), " else ""
+  s!"WITH RECURSIVE \"__rec\" (\"_depth\", {visitedCol}{comma (cols.map ident)}) AS (\n" ++
     s!"  {anchor}\n  UNION ALL\n" ++
-    s!"  SELECT {column recursive "_depth"} + 1, {visited} || ({eid}), {comma project}\n" ++
+    s!"  SELECT {column recursive "_depth"} + 1, {visitedNext}{comma project}\n" ++
     s!"  FROM \"__rec\" AS {recursive}\n" ++
     s!"  INNER JOIN {ident t.edgeTable} AS {edge} ON {near}\n" ++
     s!"  INNER JOIN {ident t.targetTable} AS {target} ON {far}\n" ++
-    s!"  WHERE {conjunction conditions}\n)\n" ++
+    s!"  WHERE {condition}\n)\n" ++
     s!"SELECT {comma (cols.map ident)} FROM \"__rec\" WHERE \"_depth\" >= {t.minDepth}"
+
+/-- Distinct keys reachable from `keys` in one or more steps. `UNION` removes
+repeated keys, so the recursion ends once no new key is reached. -/
+private def reach (et : String) (near far : List String) (tt : String) (tk : List String)
+    (keys : List String) : String :=
+  let edge := ident "_e"
+  let target := ident "_t"
+  let recursive := ident "_r"
+  let cols := comma (tk.map fun c => ident ("t." ++ c))
+  let project := comma (tk.map (column target))
+  let far := conjunction (equalColumns edge far target tk)
+  let start := conjunction (near.zipWith (fun c k => s!"{column edge c} = ({k})") keys)
+  let step := conjunction (equalColumns recursive (tk.map ("t." ++ ·)) edge near)
+  s!"WITH RECURSIVE \"__reach\" ({cols}) AS (\n" ++
+    s!"  SELECT {project}\n  FROM {ident et} AS {edge}\n" ++
+    s!"  INNER JOIN {ident tt} AS {target} ON {far}\n  WHERE {start}\n  UNION\n" ++
+    s!"  SELECT {project}\n  FROM \"__reach\" AS {recursive}\n" ++
+    s!"  INNER JOIN {ident et} AS {edge} ON {step}\n" ++
+    s!"  INNER JOIN {ident tt} AS {target} ON {far}\n)\n" ++
+    s!"SELECT {cols} FROM \"__reach\""
 
 private def fnUsesNumeric : AggFn → Bool
   | .sum | .avg => true
@@ -670,6 +748,7 @@ private partial def itemUsesRandom : Item → Bool
       prior.any (·.any exprUsesRandom) || filters.any (exprUsesRandom ∘ Prod.snd)
   | .magicRecTrail seed _ _ _ _ _ _ _ _ filters =>
     queryUsesRandom seed || filters.any (exprUsesRandom ∘ Prod.snd)
+  | .reach _ _ _ _ _ keys => keys.any exprUsesRandom
   | .table _ => false
 
 private partial def queryUsesRandom : Select → Bool
@@ -936,8 +1015,10 @@ private partial def renderItem (m : Mapping) (s : TypeStack) (pos : Nat)
       let prior ← prior.mapM (·.mapM render)
       let cols ← sc.mapM fun (n,e) => do pure s!"{← render e} AS {ident n}"
       let where_ := conjunction (anchorConditions keys filters)
-      let anchor := s!"SELECT 0 AS \"_depth\", ARRAY[]::TEXT[] AS \"_visited\", {comma cols} WHERE {where_}"
-      pure ("LATERAL " ++ paren (recTrail ⟨et, near, far, eid, tt, tk, tc, depth⟩ anchor [] prior filters))
+      let history := !(prior.isEmpty && m.acyclicTrail et near far eid)
+      let visited := if history then "ARRAY[]::TEXT[] AS \"_visited\", " else ""
+      let anchor := s!"SELECT 0 AS \"_depth\", {visited}{comma cols} WHERE {where_}"
+      pure ("LATERAL " ++ paren (recTrail ⟨et, near, far, eid, tt, tk, tc, depth⟩ anchor [] prior filters history))
     | .magicRecTrail seed et near far eid tt tk tc depth kf =>
       let seed ← renderSelect m s.dropLast seed
       let filters ← kf.mapM fun (i,v) => do pure (i, ← render v)
@@ -948,8 +1029,12 @@ private partial def renderItem (m : Mapping) (s : TypeStack) (pos : Nat)
       let anchorKeys := keys.map (column mk)
       let where_ := conjunction (anchorConditions anchorKeys filters)
       let on := conjunction (equalColumns mk keys target tk)
-      let anchor := s!"SELECT 0 AS \"_depth\", ARRAY[]::TEXT[] AS \"_visited\", {comma anchorCols} FROM ({seed}) AS {mk} INNER JOIN {ident tt} AS {target} ON {on} WHERE {where_}"
-      pure (paren (recTrail ⟨et, near, far, eid, tt, tk, tc, depth⟩ anchor keys [] filters))
+      let history := !m.acyclicTrail et near far eid
+      let visited := if history then "ARRAY[]::TEXT[] AS \"_visited\", " else ""
+      let anchor := s!"SELECT 0 AS \"_depth\", {visited}{comma anchorCols} FROM ({seed}) AS {mk} INNER JOIN {ident tt} AS {target} ON {on} WHERE {where_}"
+      pure (paren (recTrail ⟨et, near, far, eid, tt, tk, tc, depth⟩ anchor keys [] filters history))
+    | .reach et near far tt tk sk =>
+      pure ("LATERAL " ++ paren (reach et near far tt tk (← sk.mapM render)))
   pure s!"{relation} AS {a}"
 
 private partial def renderSelect (m : Mapping) (outer : TypeStack) (q : Select) :
@@ -1049,7 +1134,19 @@ private partial def renderSelect (m : Mapping) (outer : TypeStack) (q : Select) 
 end
 
 /-- Render checked SQL IR into PostgreSQL text. -/
-def renderPostgres (m : Mapping) (q : Select) : Except String String :=
-  renderSelect m [] q
+def renderPostgres (m : Mapping) (q : Select) : Except String String := do
+  let text ← renderSelect m [] q
+  if text.contains '\x00' then throw "PostgreSQL SQL text cannot contain NUL"
+  pure text
+
+theorem renderPostgres_no_nul {m : Mapping} {q : Select} {text : String}
+    (h : renderPostgres m q = .ok text) : text.contains '\x00' = false := by
+  simp only [renderPostgres, bind_ok] at h
+  obtain ⟨rendered, _, h⟩ := h
+  split at h
+  · cases h
+  · rename_i hfree
+    cases h
+    exact Bool.eq_false_iff.mpr hfree
 
 end CypherLean.Sql

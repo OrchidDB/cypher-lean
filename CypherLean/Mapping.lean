@@ -69,10 +69,20 @@ structure EdgeMapping where
   targetKey : List String
   id : List String
   properties : List (String × String)
+  /-- Declared: following these relationships never returns to a node, so the
+  relationship table has a topological order (`EdgeShape`). -/
+  acyclic : Bool := false
+  /-- Declared: no relationship ends at a node where another one starts, so no
+  trail has more than one relationship (`EdgeShape`). -/
+  unchained : Bool := false
   deriving Repr, DecidableEq
 
 instance : FromWire EdgeMapping where
   fromWire? value := do
+    let flag (name : String) : Except String Bool :=
+      match value.getObjVal? name with
+      | .ok .null | .error _ => pure false
+      | .ok v => fromWire? v
     pure ⟨← value.getObjValAs? _ "relationship",
       ← value.getObjValAs? _ "table",
       ← value.getObjValAs? _ "sourceLabel",
@@ -80,7 +90,9 @@ instance : FromWire EdgeMapping where
       ← value.getObjValAs? _ "sourceKey",
       ← value.getObjValAs? _ "targetKey",
       ← value.getObjValAs? _ "id",
-      ← value.getObjValAs? _ "properties"⟩
+      ← value.getObjValAs? _ "properties",
+      ← flag "acyclic",
+      ← flag "unchained"⟩
 
 inductive Side where
   | source | target
@@ -518,11 +530,27 @@ def keyEq [DecidableEq α] (a b : List (Option α)) : Bool :=
     | (some x, some y) => decide (x = y)
     | _ => false
 
-/-- Primary-key discipline for the mapped tables. -/
+/-- The declared shape of a relationship table: an `unchained` table has no
+relationship whose target is another one's source, and an `acyclic` table has a
+topological order, a rank that strictly increases from source to target. -/
+def EdgeShape (em : EdgeMapping) (rows : List (Row α)) : Prop :=
+  (em.unchained = true → ∀ r₁ ∈ rows, ∀ r₂ ∈ rows,
+    (∀ x ∈ em.targetKey.map r₁, x.isSome) → em.targetKey.map r₁ ≠ em.sourceKey.map r₂) ∧
+  (em.acyclic = true → ∃ rank : List (Option α) → Int, ∀ r ∈ rows,
+    rank (em.sourceKey.map r) < rank (em.targetKey.map r))
+
+/-- A trail over `et` from `near` to `far` columns, with relationship ids `eid`,
+follows an edge mapping declared `acyclic` in either direction. -/
+def Mapping.acyclicTrail (m : Mapping) (et : String) (near far eid : List String) : Bool :=
+  m.edges.any fun em => em.acyclic && em.table == et && em.id == eid &&
+    ((near == em.sourceKey && far == em.targetKey) || (near == em.targetKey && far == em.sourceKey))
+
+/-- Primary-key discipline and the declared relationship shapes of the mapped tables. -/
 def ValidDb (m : Mapping) (db : Tables α) : Prop :=
   (∀ nm ∈ m.nodes, (∀ row ∈ db nm.table, ∀ c ∈ nm.key, (row c).isSome) ∧
     (db nm.table).Pairwise fun r s => nm.key.map r ≠ nm.key.map s) ∧
   (∀ em ∈ m.edges, (∀ row ∈ db em.table, ∀ c ∈ em.id, (row c).isSome) ∧
-    (db em.table).Pairwise fun r s => em.id.map r ≠ em.id.map s)
+    ((db em.table).Pairwise fun r s => em.id.map r ≠ em.id.map s) ∧
+    EdgeShape em (db em.table))
 
 end CypherLean
