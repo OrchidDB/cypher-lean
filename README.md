@@ -593,7 +593,11 @@ declared profile and rejects everything else with `unsupported in <engine>`.
 PostgreSQL uses the same renderer when exact temporal transport is off and the
 query is inside the profile, and its full renderer shares the date lowering.
 
-Temporal values are exact integers, built by
+MySQL 8.0.17+ is available via `--dialect mysql` (or `(dialect "mysql")`).
+It uses a narrower scalar SQL profile and explicitly rejects lists rather than
+emitting SQL arrays. See [the MySQL profile and limitations](MYSQL_NATIVE_SQL.md).
+
+For PostgreSQL, DuckDB and Trino, temporal values are exact integers, built by
 [`CypherLean/Sql/NativeTemporal.lean`](CypherLean/Sql/NativeTemporal.lean): a date is
 a `DATE` built from its day count, a local time is a BIGINT of nanoseconds since
 midnight, and a local datetime is a day count plus a nanosecond of the day. Calendar

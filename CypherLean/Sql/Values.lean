@@ -110,7 +110,7 @@ def ident (s : String) : String := "\"" ++ s.replace "\"" "\"\"" ++ "\""
 
 def arrayType (d : Dialect) (elem : String) : String := d.ops.arrayType elem
 
-def textType (d : Dialect) : String := if d == .postgres then "TEXT" else "VARCHAR"
+def textType (d : Dialect) : String := d.ops.textType
 def doubleType (d : Dialect) : String := if d == .postgres then "DOUBLE PRECISION" else "DOUBLE"
 
 def structType (d : Dialect) (fields : List (String × String)) : String := d.ops.structType fields
@@ -118,20 +118,22 @@ def structType (d : Dialect) (fields : List (String × String)) : String := d.op
 /-- The SQL type of a value of type `t`. -/
 partial def sqlType (d : Dialect) : VTy → P String
   | .null | .text => pure (textType d)
-  | .bool => pure "BOOLEAN"
-  | .int | .localtime => pure "BIGINT"
+  | .bool => pure (if d == .mysql then "UNSIGNED" else "BOOLEAN")
+  | .int | .localtime => pure (if d == .mysql then "SIGNED" else "BIGINT")
   | .float => pure (doubleType d)
   | .date => pure "DATE"
-  | .localdatetime | .time | .datetime | .duration => pure (arrayType d "BIGINT")
+  | .localdatetime | .time | .datetime | .duration =>
+    if d == .mysql then unsupported d "compound temporal value" else pure (arrayType d "BIGINT")
   | .list e => do
+    if d == .mysql then unsupported d "list value"
     if d == .postgres && !e.flat then unsupported d s!"list of {e.name}"
     pure (arrayType d (← sqlType d e))
   | .map fs => do
-    if d == .postgres then unsupported d "map value"
+    if d == .postgres || d == .mysql then unsupported d "map value"
     if fs.isEmpty then return structType d [("e", "BOOLEAN")]
     pure (structType d (← fs.zipIdx.mapM fun ((_, t), i) => do pure (s!"f{i}", ← sqlType d t)))
   | .union alts => do
-    if d == .postgres then unsupported d "value of mixed types"
+    if d == .postgres || d == .mysql then unsupported d "value of mixed types"
     let fields ← alts.zipIdx.mapM fun (t, i) => do pure (s!"u{i}", ← sqlType d t)
     pure (structType d (("t", "BIGINT") :: fields))
 
@@ -139,6 +141,7 @@ def typedNull (d : Dialect) (t : VTy) : P String := do pure (cast "NULL" (← sq
 
 /-- An array of already typed items, typed even when empty. -/
 def arrayOf (d : Dialect) (elem : VTy) (items : List String) : P String := do
+  if d == .mysql then unsupported d "list value"
   if items.isEmpty then pure (cast "ARRAY[]" (arrayType d (← sqlType d elem)))
   else pure s!"ARRAY[{comma items}]"
 
@@ -160,12 +163,14 @@ private def pgArray (a query : String) : String :=
 
 def transformOf (d : Dialect) (a v body : String) : P String :=
   match d with
+  | .mysql => unsupported d "list transform"
   | .duckdb => pure s!"list_transform({a}, lambda {v}: {body})"
   | .trino => pure s!"transform({a}, {v} -> {body})"
   | .postgres => pure (pgArray a s!"SELECT {body} FROM unnest({a}) WITH ORDINALITY AS \"_u{v}\"({v}, _o) ORDER BY _o")
 
 def filterOf (d : Dialect) (a v body : String) : P String :=
   match d with
+  | .mysql => unsupported d "list filter"
   | .duckdb => pure s!"list_filter({a}, lambda {v}: {body})"
   | .trino => pure s!"filter({a}, {v} -> {body})"
   | .postgres =>
@@ -174,6 +179,7 @@ def filterOf (d : Dialect) (a v body : String) : P String :=
 /-- `body` over the pairs of equally long arrays `a` and `b`. -/
 def zipWithOf (d : Dialect) (a b p q body : String) : P String := do
   match d with
+  | .mysql => unsupported d "list zip"
   | .duckdb =>
     let i ← fresh "_i"
     pure s!"list_transform({a}, lambda {p}, {i}: {bind d q (elementAt d b i) body})"
@@ -287,6 +293,7 @@ def failAs (d : Dialect) (code : String) (t : VTy) : P String := do
   let message := quote ("CypherError:" ++ code)
   let ty ← sqlType d t
   match d with
+  | .mysql => unsupported d "runtime Cypher error"
   | .duckdb => pure (cast s!"error({message})" ty)
   | .trino => pure (cast s!"fail({message})" ty)
   | .postgres =>
@@ -556,6 +563,7 @@ partial def toJson (d : Dialect) (x : Typed) : P String := do
   | .float => share d x fun x => do
     let number := match d with
       | .trino => s!"json_format(CAST({x.sql} AS JSON))"
+      | .mysql => text d x.sql
       | .duckdb => text d x.sql
       -- PostgreSQL writes integral doubles without a point; the wire needs a float.
       | .postgres => bind d "_ft" (text d x.sql) "CASE WHEN _ft ~ '[.eE]' THEN _ft ELSE _ft || '.0' END"
@@ -565,6 +573,7 @@ partial def toJson (d : Dialect) (x : Typed) : P String := do
   | .text =>
     match d with
     | .trino => pure (orNull s!"json_format(CAST({x.sql} AS JSON))")
+    | .mysql => unsupported d "JSON serialization"
     | .duckdb => pure (orNull s!"CAST(to_json({x.sql}) AS VARCHAR)")
     | .postgres => pure (orNull s!"CAST(to_jsonb({x.sql}) AS TEXT)")
   | .date => pure (orNull (tagged "$date" (formatDate d x.sql)))
@@ -579,6 +588,7 @@ partial def toJson (d : Dialect) (x : Typed) : P String := do
       -- The engine's JSON of nulls, booleans, integers, text, and lists of them is the wire form.
       match d with
       | .trino => pure (orNull s!"json_format(CAST({x.sql} AS JSON))")
+      | .mysql => unsupported d "JSON serialization"
       | .duckdb => pure (orNull s!"CAST(to_json({x.sql}) AS VARCHAR)")
       | .postgres => pure (orNull s!"CAST(to_jsonb({x.sql}) AS TEXT)")
     else share d x fun x => do
@@ -602,6 +612,7 @@ partial def toJson (d : Dialect) (x : Typed) : P String := do
 /-- A value in the engine's JSON type. -/
 def asJson (d : Dialect) (json : String) : String :=
   match d with
+  | .mysql => cast json "JSON"
   | .postgres => cast json "JSONB"
   | .duckdb => cast json "JSON"
   | .trino => s!"json_parse({json})"

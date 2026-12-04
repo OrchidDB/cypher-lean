@@ -22,7 +22,7 @@ namespace CypherLean.Sql
 
 /-- SQL engines with a native renderer. -/
 inductive Dialect where
-  | postgres | duckdb | trino
+  | postgres | duckdb | trino | mysql
   deriving DecidableEq, Repr
 
 /-- Array syntax is isolated from the rest of the renderer so engines can
@@ -54,10 +54,11 @@ def ofString? : String → Option Dialect
   | "postgres" | "postgresql" => some .postgres
   | "duckdb" => some .duckdb
   | "trino" => some .trino
+  | "mysql" => some .mysql
   | _ => none
 
 def name : Dialect → String
-  | .postgres => "PostgreSQL" | .duckdb => "DuckDB" | .trino => "Trino"
+  | .postgres => "PostgreSQL" | .duckdb => "DuckDB" | .trino => "Trino" | .mysql => "MySQL"
 
 private def pgArray : ArrayOps := {
   length := fun a => s!"CARDINALITY({a})",
@@ -93,6 +94,22 @@ private def trinoArray : ArrayOps := {
 }
 
 def ops : Dialect → DialectOps
+  | .mysql => {
+      integerDivision := fun a b => s!"({a} DIV {b})", textType := "CHAR", doubleType := "DOUBLE",
+      bindAll := fun bindings body =>
+        let columns := String.intercalate ", " (bindings.map fun (n, v) => s!"{v} AS {n}")
+        s!"(SELECT {body} FROM LATERAL (SELECT {columns}) AS _binding)",
+      arrayType := fun _ => "JSON",
+      structType := fun _ => "JSON",
+      field := fun s name => s!"JSON_EXTRACT({s}, '$.{name}')",
+      array := {
+        length := fun a => s!"JSON_LENGTH({a})",
+        elementAt := fun a i => s!"JSON_EXTRACT({a}, CONCAT('$[', ({i}) - 1, ']'))",
+        concat := fun a b => s!"JSON_MERGE_PRESERVE({a}, {b})",
+        -- Higher-order list operations are rejected by the MySQL profile.
+        join := fun _ _ => "NULL", slice := fun _ _ _ => "NULL",
+        indices := fun _ _ => "JSON_ARRAY()",
+        isNaN := fun _ => "FALSE", isInf := fun _ => "FALSE" } }
   | .postgres => {
       integerDivision := fun a b => s!"({a} / {b})", textType := "TEXT", doubleType := "DOUBLE PRECISION",
       bindAll := fun bindings body =>
@@ -131,12 +148,13 @@ def bigint (n : Int) : String := cast (toString n) "BIGINT"
 /-- SQL type of one physical part of a value of type `t`. Local times and both
 parts of a local datetime are BIGINT. -/
 def typeName (d : Dialect) : OutputType → M String
-  | .int64 | .time | .timestamp => pure "BIGINT"
+  | .int64 | .time | .timestamp => pure (if d == .mysql then "SIGNED" else "BIGINT")
   | .double => pure d.ops.doubleType
-  | .boolean => pure "BOOLEAN"
+  | .boolean => pure (if d == .mysql then "UNSIGNED" else "BOOLEAN")
   | .text | .nullLit => pure d.ops.textType
   | .date => pure "DATE"
   | .array elem => do
+    if d == .mysql then unsupported d "SQL array"
     match elem with
     | .time | .timestamp => unsupported d "list of local times"
     -- PostgreSQL arrays are multidimensional: a list of lists would flatten.
@@ -153,6 +171,7 @@ def fail (d : Dialect) (code : String) (ty : OutputType) : M String := do
   let message := quote ("CypherError:" ++ code)
   let t ← typeName d ty
   match d with
+  | .mysql => unsupported d "runtime Cypher error"
   | .duckdb => pure (cast s!"error({message})" t)
   | .trino => pure (cast s!"fail({message})" t)
   | .postgres =>
@@ -160,7 +179,7 @@ def fail (d : Dialect) (code : String) (ty : OutputType) : M String := do
 
 def invalid (d : Dialect) (ty : OutputType) : M String := fail d "InvalidArgumentValue" ty
 
-def text (d : Dialect) (s : String) : String := cast s (if d == .postgres then "TEXT" else "VARCHAR")
+def text (d : Dialect) (s : String) : String := cast s d.ops.textType
 
 /-! ## Integer primitives -/
 
@@ -197,12 +216,14 @@ def civilDays (d : Dialect) (y m day : String) : String :=
 /-- The `DATE` that is `n` days after 1970-01-01. -/
 def epochPlus (d : Dialect) (n : String) : String :=
   match d with
+  | .mysql => s!"DATE_ADD(DATE '1970-01-01', INTERVAL ({n}) DAY)"
   | .trino => s!"date_add('day', {n}, DATE '1970-01-01')"
   | _ => s!"(DATE '1970-01-01' + CAST({n} AS INTEGER))"
 
 /-- Days since 1970-01-01 of a `DATE`. -/
 def epochDays (d : Dialect) (date : String) : String :=
-  if d == .postgres then s!"CAST(({date}) - DATE '1970-01-01' AS BIGINT)"
+  if d == .mysql then s!"DATEDIFF({date}, DATE '1970-01-01')"
+  else if d == .postgres then s!"CAST(({date}) - DATE '1970-01-01' AS BIGINT)"
   else s!"date_diff('day', DATE '1970-01-01', {date})"
 
 inductive Part where
@@ -220,6 +241,11 @@ def extract (d : Dialect) (p : Part) (date : String) : String :=
   let field := s!"CAST(EXTRACT({partName d p} FROM {date}) AS BIGINT)"
   match d, p with
   | .postgres, .year | .postgres, .weekYear => bind d "_e" field "CASE WHEN _e < 0 THEN _e + 1 ELSE _e END"
+  | .mysql, .ordinalDay => s!"DAYOFYEAR({date})"
+  | .mysql, .week => s!"WEEK({date}, 3)"
+  | .mysql, .weekYear => s!"(YEARWEEK({date}, 3) DIV 100)"
+  | .mysql, .dayOfWeek => s!"(WEEKDAY({date}) + 1)"
+  | .mysql, _ => s!"EXTRACT({partName d p} FROM {date})"
   | _, _ => field
 
 def civilDate (d : Dialect) (y m day : String) : String := epochPlus d (civilDays d y m day)
@@ -323,6 +349,7 @@ def dateLiteral (d : Dialect) (value : CypherDate) : String :=
 
 /-- Cypher's ISO text for a `DATE`, as `Temporal.formatDate` writes it. -/
 def formatDate (d : Dialect) (date : String) : String :=
+  if d == .mysql then s!"DATE_FORMAT({date}, '%Y-%m-%d')" else
   let pad := fun n s => s!"lpad({text d s}, {n}, '0')"
   let y := extract d .year "_f"
   let year := s!"CASE WHEN {y} < 0 THEN '-' || {pad 4 s!"-{y}"} WHEN {y} > 9999 THEN '+' || {text d y} " ++
@@ -482,6 +509,7 @@ def formatDuration (d : Dialect) (v : String) : String :=
 def ofTimestamp (d : Dialect) (ts : String) : String × String :=
   let day := cast ts "DATE"
   let nanos := match d with
+    | .mysql => s!"(TIME_TO_SEC(TIME({ts})) * 1000000000)"
     | .postgres =>
       s!"CAST(EXTRACT(EPOCH FROM ({ts} - CAST({day} AS TIMESTAMP))) * 1000000000 AS BIGINT)"
     | .duckdb => s!"((epoch_us({ts}) - epoch_us(CAST({day} AS TIMESTAMP))) * 1000)"
@@ -496,6 +524,7 @@ def ofTimestamp (d : Dialect) (ts : String) : String × String :=
 def wireJson (d : Dialect) (tag text : String) : String :=
   let s := s!"('\{\"{tag}\":\"' || {text} || '\"}')"
   match d with
+  | .mysql => s!"JSON_OBJECT({quote tag}, {text})"
   | .postgres => cast s "JSONB"
   | .duckdb => cast s "JSON"
   | .trino => s!"json_parse({s})"

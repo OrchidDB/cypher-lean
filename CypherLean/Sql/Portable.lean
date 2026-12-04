@@ -266,6 +266,7 @@ private def floatText (d : Dialect) (f : String) : String :=
   let fixed := match d with
     | .duckdb => s!"printf('%.6f', {f})"
     | .trino => s!"format('%.6f', {f})"
+    | .mysql => s!"CAST(ROUND({f}, 6) AS CHAR)"
     | .postgres => s!"CAST(ROUND(CAST({f} AS NUMERIC), 6) AS TEXT)"
   let stripped := s!"regexp_replace({fixed}, '0+$', '')"
   let integral := if d == .duckdb then s!"CAST(CAST({f} AS HUGEINT) AS VARCHAR)" else s!"CAST(CAST({f} AS DECIMAL(38, 0)) AS VARCHAR)"
@@ -279,7 +280,7 @@ private def trimOf (d : Dialect) (fn x chars : String) : String :=
 /-- Whether text `t` matches the regular expression literal `pattern`. -/
 private def regexTest (d : Dialect) (t pattern : String) : String :=
   match d with
-  | .trino => s!"regexp_like({t}, {pattern})"
+  | .mysql | .trino => s!"regexp_like({t}, {pattern})"
   | .duckdb => s!"regexp_matches({t}, {pattern})"
   | .postgres => s!"({t} ~ {pattern})"
 
@@ -300,6 +301,7 @@ private def nullPlacement (dir : SortDir) : NullsOrder → String
 
 mutual
 partial def renderExpr (d : Dialect) (m : Mapping) (ctx : AggCtx) (s : Stack) (e : Expr) : P Typed := do
+  if d == .mysql then unsupported d "array-profile expression; use renderPortable"
   match (if (← read) then folded d e else none) with
   | some r => r
   | none => renderExpr' d m ctx s e
@@ -505,6 +507,7 @@ partial def aggregate (d : Dialect) (ctx : AggCtx) (f : AggFn) (x : Typed) : P T
       if !(x.ty.isNumber || native x.ty) then unsupported d s!"aggregate over {x.ty.name} in a list" else do
       let sql ← share d ⟨nonNull, .list x.ty⟩ fun vs => do
         let total := fun (zero : String) => match d with
+          | .mysql => "NULL"
           | .duckdb => s!"COALESCE(list_sum({vs.sql}), {zero})"
           | _ => s!"reduce({vs.sql}, {zero}, (_s, _x) -> _s + _x, _s -> _s)"
         match f, x.ty with
@@ -512,6 +515,7 @@ partial def aggregate (d : Dialect) (ctx : AggCtx) (f : AggFn) (x : Typed) : P T
         | .sum, .float => pure (total (cast "0" (doubleType d)))
         | .avg, _ =>
           let sum := match d with
+            | .mysql => "NULL"
             | .duckdb => s!"list_sum(list_transform({vs.sql}, lambda _a: CAST(_a AS DOUBLE)))"
             | _ => s!"reduce({vs.sql}, CAST(0 AS DOUBLE), (_s, _x) -> _s + CAST(_x AS DOUBLE), _s -> _s)"
           pure s!"(CASE WHEN {lenOf d vs.sql} = 0 THEN NULL ELSE {sum} / {lenOf d vs.sql} END)"
@@ -528,7 +532,7 @@ partial def distinctList (d : Dialect) (xs : Typed) : P String := do
     let v ← fresh
     let i ← fresh "_i"
     pure s!"list_filter({xs.sql}, lambda {v}, {i}: NOT list_contains(list_slice({xs.sql}, 1, {i} - 1), {v}))"
-  | .postgres => unsupported d "collect(DISTINCT ...)"
+  | .mysql | .postgres => unsupported d "collect(DISTINCT ...)"
 
 /-- A function call; `name` is lower-cased. -/
 partial def renderFn (d : Dialect) (m : Mapping) (ctx : AggCtx) (s : Stack) (name : String) (args : List Expr) :
@@ -575,6 +579,7 @@ partial def renderFn (d : Dialect) (m : Mapping) (ctx : AggCtx) (s : Stack) (nam
     let step := (xs[2]?.map (·.sql)).getD (bigint 1)
     let names := ["_ra", "_rb", "_rs"]
     let body := match d with
+      | .mysql => "NULL"
       | .duckdb => "generate_series(_ra, _rb, _rs)"
       | .trino => "CASE WHEN (_rs > 0 AND _ra > _rb) OR (_rs < 0 AND _ra < _rb) THEN CAST(ARRAY[] AS ARRAY(BIGINT)) ELSE sequence(_ra, _rb, _rs) END"
       | .postgres => "ARRAY(SELECT generate_series(_ra, _rb, _rs))"
@@ -623,6 +628,7 @@ partial def renderFn (d : Dialect) (m : Mapping) (ctx : AggCtx) (s : Stack) (nam
     | .text => pure ⟨s!"reverse({x.sql})", .text⟩
     | .list _ =>
       match d with
+      | .mysql => unsupported d "list reverse"
       | .duckdb => pure ⟨s!"list_reverse({x.sql})", x.ty⟩
       | .trino => pure ⟨s!"reverse({x.sql})", x.ty⟩
       | .postgres => do
@@ -675,7 +681,7 @@ partial def renderFn (d : Dialect) (m : Mapping) (ctx : AggCtx) (s : Stack) (nam
     let y ← render b
     if x.ty == .null || y.ty == .null then return ⟨← typedNull d (.list .text), .list .text⟩
     unless x.ty == .text && y.ty == .text do unsupported d "split over non-strings"
-    let fn := match d with | .duckdb => "string_split" | .trino => "split" | .postgres => "string_to_array"
+    let fn := match d with | .mysql => "" | .duckdb => "string_split" | .trino => "split" | .postgres => "string_to_array"
     pure ⟨s!"{fn}({x.sql}, {y.sql})", .list .text⟩
   | "pow", [a, b] => do arith d .pow (← render a) (← render b)
   | "atan2", [a, b] => do
@@ -1219,12 +1225,186 @@ partial def renderSelect (d : Dialect) (m : Mapping) (outer : Stack) (want : Opt
     pure ⟨sql, cols⟩
 end
 
+-- MySQL deliberately uses scalar relational SQL, not the array-valued ordinal
+-- machinery above. Unsupported expressions are rejected before rendering them.
+private def mysqlIdent (s : String) : String := "`" ++ s.replace "`" "``" ++ "`"
+
+private def mysqlText (s : String) : String :=
+  let bytes := s.toUTF8.toList.map (fun b => toString b.toNat)
+  if bytes.isEmpty then "''" else s!"CHAR({comma bytes} USING utf8mb4)"
+
+private def mysqlScalar (t : VTy) : P Unit := do
+  match t with
+  | .null | .bool | .int | .float | .text | .date => pure ()
+  | _ => unsupported .mysql s!"value of type {t.name}"
+
+private partial def mysqlExpr (s : Stack) : Expr → P Typed
+  | .lit (.int i) =>
+    if inBigint i then pure ⟨cast (toString i) "SIGNED", .int⟩
+    else unsupported .mysql "integer literal outside BIGINT"
+  | .lit (.string v) => pure ⟨mysqlText v, .text⟩
+  | .lit v => renderLit .mysql v
+  | .col l p c => do
+    let some x := lookupCol s l p c | throw s!"unknown column {c}"
+    mysqlScalar x.ty
+    pure x
+  | .cmp op a b => do
+    let x ← mysqlExpr s a
+    let y ← mysqlExpr s b
+    unless x.ty == y.ty || x.ty == .null || y.ty == .null do
+      unsupported .mysql "comparison of different types"
+    let operand := fun (v : Typed) => if v.ty == .text then s!"CAST({v.sql} AS BINARY)" else v.sql
+    pure ⟨s!"({operand x} {cmpToken op} {operand y})", .bool⟩
+  | .or a b => do
+    let x ← mysqlExpr s a
+    let y ← mysqlExpr s b
+    unless (x.ty == .bool || x.ty == .null) && (y.ty == .bool || y.ty == .null) do
+      unsupported .mysql "non-boolean predicate"
+    pure ⟨s!"({x.sql} OR {y.sql})", .bool⟩
+  | .and a b => do
+    let x ← mysqlExpr s a
+    let y ← mysqlExpr s b
+    unless (x.ty == .bool || x.ty == .null) && (y.ty == .bool || y.ty == .null) do
+      unsupported .mysql "non-boolean predicate"
+    pure ⟨s!"({x.sql} AND {y.sql})", .bool⟩
+  | .not a => do
+    let x ← mysqlExpr s a
+    unless x.ty == .bool || x.ty == .null do unsupported .mysql "non-boolean predicate"
+    pure ⟨s!"(NOT {x.sql})", .bool⟩
+  | .isNull a => do pure ⟨s!"({(← mysqlExpr s a).sql} IS NULL)", .bool⟩
+  | .isNotNull a => do pure ⟨s!"({(← mysqlExpr s a).sql} IS NOT NULL)", .bool⟩
+  | .arith op a b => do
+    let x ← mysqlExpr s a
+    let y ← mysqlExpr s b
+    if op == .add && x.ty == .text && y.ty == .text then
+      return ⟨s!"CONCAT({x.sql}, {y.sql})", .text⟩
+    unless x.ty == y.ty && x.ty.isNumber do unsupported .mysql "arithmetic of mixed or non-numeric types"
+    let token ← match op with
+      | .add => pure "+" | .sub => pure "-" | .mul => pure "*"
+      | _ => unsupported .mysql "division, remainder or exponentiation"
+    pure ⟨s!"({x.sql} {token} {y.sql})", x.ty⟩
+  | .caseWhen arms otherwise => do
+    let fallback ← mysqlExpr s otherwise
+    let rendered ← arms.mapM fun (c, v) => do
+      let condition ← mysqlExpr s c
+      unless condition.ty == .bool || condition.ty == .null do unsupported .mysql "non-boolean CASE"
+      pure (condition.sql, ← mysqlExpr s v)
+    let ty := rendered.foldl (fun t (_, v) => if t == .null then v.ty else t) fallback.ty
+    unless (fallback.ty == ty || fallback.ty == .null) && rendered.all (fun (_, v) => v.ty == ty || v.ty == .null) do
+      unsupported .mysql "CASE with mixed types"
+    pure ⟨s!"(CASE{String.join (rendered.map fun (c, v) => s!" WHEN {c} THEN {v.sql}")} ELSE {fallback.sql} END)", ty⟩
+  | .fn "cypher_temporal.date" [.lit (.string value)] => do
+    let some date := Cypher.Temporal.parseDateStr value | unsupported .mysql "invalid date literal"
+    unless 1000 ≤ date.year && date.year ≤ 9999 do unsupported .mysql "date outside MySQL range 1000..9999"
+    pure ⟨dateLiteral .mysql date, .date⟩
+  | .size a => do
+    let x ← mysqlExpr s a
+    unless x.ty == .text || x.ty == .null do unsupported .mysql "size of non-text value"
+    pure ⟨s!"CHAR_LENGTH({x.sql})", .int⟩
+  | .countStar => pure ⟨"COUNT(*)", .int⟩
+  | .agg f a => do
+    let x ← mysqlExpr s a
+    match f with
+    | .count => pure ⟨s!"COUNT({x.sql})", .int⟩
+    | .countDistinct =>
+      let v := if x.ty == .text then s!"CAST({x.sql} AS BINARY)" else x.sql
+      pure ⟨s!"COUNT(DISTINCT {v})", .int⟩
+    | .min | .max =>
+      if x.ty == .text then unsupported .mysql "text min/max collation"
+      else pure ⟨s!"{if f == .min then "MIN" else "MAX"}({x.sql})", x.ty⟩
+    | _ => unsupported .mysql "aggregate (including ordered collect)"
+  | .fn name [a] => do
+    let x ← mysqlExpr s a
+    match name.toLower with
+    | "lower" | "tolower" | "upper" | "toupper" =>
+      unless x.ty == .text || x.ty == .null do unsupported .mysql "string function on non-text"
+      let fn := if name.toLower == "lower" || name.toLower == "tolower" then "LOWER" else "UPPER"
+      pure ⟨s!"{fn}({x.sql})", .text⟩
+    | _ => unsupported .mysql s!"function {name}"
+  | .array _ => unsupported .mysql "list value (MySQL has no SQL arrays)"
+  | _ => unsupported .mysql "expression outside scalar profile"
+
+private partial def mysqlSelect (m : Mapping) (outer : Stack) (finalOutput : Bool := false) : Select → P Out
+  | .unionAll _ _ _ => unsupported .mysql "UNION ALL with stable row ordering"
+  | .mk distinct items froms filters group order offset limit => do
+    let mut level : Level := []
+    let mut sources : List String := []
+    for f in froms do
+      let a := mysqlIdent s!"t{outer.length}_{level.length}"
+      match f with
+      | .item (.table n) =>
+        if m.dependentTables.any (·.name == n) || m.tableFunctions.any (·.table == n) then
+          unsupported .mysql "derived table mapping"
+        let some table := m.tables.find? (·.name == n) | throw s!"unknown table {n}"
+        let cols ← table.columns.mapM fun c => do
+          let ty ← match c.type with
+            | .int64 => pure VTy.int | .double => pure .float | .text => pure .text
+            | .boolean => pure .bool | .date => pure .date
+            | _ => unsupported .mysql s!"column type {repr c.type}"
+          pure (c.name, Typed.mk s!"{a}.{mysqlIdent c.name}" ty)
+        level := level ++ [cols]
+        sources := sources ++ [s!"{mysqlIdent n} AS {a}"]
+      | .item (.derived q) =>
+        match q with
+        | .mk _ _ _ _ _ (_ :: _) _ _ =>
+          unsupported .mysql "ordered derived query (MySQL does not preserve its row order)"
+        | _ => pure ()
+        let o ← mysqlSelect m outer false q
+        sources := sources ++ [s!"({o.sql}) AS {a}"]
+        level := level ++ [o.cols.map fun (n, t) => (n, ⟨s!"{a}.{mysqlIdent n}", t⟩)]
+      | _ => unsupported .mysql "FROM item (UNWIND, lateral, optional or recursive match)"
+    let stack := outer ++ [level]
+    let typed ← items.mapM fun (e, n) => do pure (← mysqlExpr stack e, n)
+    if typed.isEmpty then unsupported .mysql "empty projection"
+    -- MySQL collations may fold case and trailing spaces. Do not silently use
+    -- those equivalence classes for Cypher grouping or DISTINCT.
+    if (distinct || group.isSome) && typed.any (fun (x, _) => x.ty == .text || (finalOutput && x.ty == .date)) then
+      unsupported .mysql "text/date DISTINCT or grouping"
+    let predicates ← filters.mapM fun e => do
+      let x ← mysqlExpr stack e
+      unless x.ty == .bool || x.ty == .null do unsupported .mysql "non-boolean WHERE"
+      pure x.sql
+    let keys := items.zipIdx.filter (!hasAgg ·.1.1) |>.map (·.2 + 1)
+    let groupSql ← match group with
+      | some (_ :: ks) =>
+        unless keys.length == ks.length + 1 do unsupported .mysql "grouping keys outside projection"
+        pure s!"\nGROUP BY {comma (keys.map toString)}"
+      | _ =>
+        if items.any (hasAgg ·.1) && !keys.isEmpty then unsupported .mysql "ungrouped projection"
+        pure ""
+    let mut ordering : List String := []
+    for (i, dir, nulls) in order do
+      let some (x, n) := typed[i]? | throw "ORDER BY outside projection"
+      let k := if x.ty == .date then x.sql else mysqlIdent n
+      let nullFirst : Bool := match nulls with
+        | .first => true | .last => false | .providerDefined => dir == .desc
+      ordering := ordering ++ [s!"({k} IS NULL) {if nullFirst then "DESC" else "ASC"}",
+        s!"{if x.ty == .text then s!"CAST({k} AS BINARY)" else k}{direction dir}"]
+    let projection := typed.map fun (x, n) =>
+      let value := if finalOutput && x.ty == .date then
+          s!"CASE WHEN {x.sql} IS NULL THEN NULL ELSE JSON_OBJECT('$date', DATE_FORMAT({x.sql}, '%Y-%m-%d')) END"
+        else x.sql
+      s!"{value} AS {mysqlIdent n}"
+    let sql := s!"SELECT {if distinct then "DISTINCT " else ""}{comma projection}" ++
+      (if sources.isEmpty then "" else "\nFROM " ++ String.intercalate " CROSS JOIN " sources) ++
+      (if predicates.isEmpty then "" else "\nWHERE " ++ String.intercalate " AND " predicates) ++ groupSql ++
+      (if ordering.isEmpty then "" else "\nORDER BY " ++ comma ordering) ++
+      (match limit with
+        | some n => s!"\nLIMIT {n}"
+        | none => if offset == 0 then "" else "\nLIMIT 18446744073709551615") ++
+      (if offset == 0 then "" else s!" OFFSET {offset}")
+    pure ⟨sql, typed.map fun (x, n) => (n, x.ty)⟩
+
+def renderMySQL (m : Mapping) (q : Select) : Except String String :=
+  (((do return (← mysqlSelect m [] true q).sql : P String).run false).run' 0)
+
 end Portable
 
 /-- Render checked SQL IR as native SQL for `d`, or explain why it is outside the profile.
 With `fold`, closed temporal expressions are evaluated by Lean and emitted as constants;
 without it, every temporal value is computed by the engine or the query is rejected. -/
 def renderPortable (d : Dialect) (m : Mapping) (q : Select) (fold : Bool := true) : Except String String := do
+  if d == .mysql then return ← Portable.renderMySQL m q
   let run : Portable.P String := do
     let o ← Portable.renderSelect d m [] none q
     let top := "\"_top\""
