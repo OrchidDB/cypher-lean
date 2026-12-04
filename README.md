@@ -586,15 +586,28 @@ python3 tools/native_function_tck.py --probe ../orchiddb/target/debug/examples/c
 The PostgreSQL run uses `psycopg` and `GRAPH_PG_URL`. The Trino run uses
 `ORCHIDDB_TEST_TRINO_URL`.
 
-Lean also emits native SQL itself. `cypher-lean --emit sql --dialect duckdb|trino|sqlite`
+Lean also emits native SQL itself. `cypher-lean --emit sql --dialect postgres|duckdb|trino|spark|clickhouse|mysql|sqlite`
 (`sqlite3` is an alias; compile requests accept `(dialect "sqlite")`) renders through
-[`CypherLean/Sql/Portable.lean`](CypherLean/Sql/Portable.lean), which covers a
-declared profile and rejects everything else with `unsupported in <engine>`.
+[`CypherLean/Sql/Portable.lean`](CypherLean/Sql/Portable.lean), which covers declared
+engine profiles and rejects out-of-profile constructs with `unsupported in <engine>`.
 PostgreSQL uses the same renderer when exact temporal transport is off and the
-query is inside the profile, and its full renderer shares the date lowering. SQLite uses JSON1-backed TEXT for lists, maps, and temporal tuples, plus registered scalar helpers and the `CYPHER_ORD` collation. It supports recursive key reachability for `EXISTS`, but not full recursive trail materialization. The exact SQLite and helper-function contract is in [`SQLITE_NATIVE.md`](SQLITE_NATIVE.md); run its live execution checks with `python3 tools/sqlite_native_test.py`.
+query is inside its profile, and its full renderer shares the date lowering.
 
-MySQL 8.0.17+ is available via `--dialect mysql` (or `(dialect "mysql")`).
-It uses a narrower scalar SQL profile and explicitly rejects lists rather than
+SparkSQL targets Spark 3.5+ and has a native profile for typed arrays/structs,
+scalar functions, and local temporal operations. Recursive CTE queries are
+rejected; see [`SPARK_SQL.md`](SPARK_SQL.md) and run its Docker smoke suite with
+`SPARK_DOCKER_IMAGE=apache/spark:3.5.8 python3 tools/spark_native_smoke.py`.
+ClickHouse support is experimental, targets a tested 24.8 server profile, and
+rejects semantics it cannot safely preserve; see [`CLICKHOUSE.md`](CLICKHOUSE.md).
+
+SQLite uses JSON1-backed TEXT for lists, maps, and temporal tuples, plus
+registered scalar helpers and the `CYPHER_ORD` collation. It supports recursive
+key reachability for `EXISTS`, but not full recursive trail materialization. The
+exact SQLite/helper contract is in [`SQLITE_NATIVE.md`](SQLITE_NATIVE.md); run its
+live checks with `python3 tools/sqlite_native_test.py`.
+
+MySQL 8.0.17+ is available via `--dialect mysql` (or `(dialect "mysql")`). It
+uses a narrower scalar SQL profile and explicitly rejects lists rather than
 emitting SQL arrays. See [the MySQL profile and limitations](MYSQL_NATIVE_SQL.md).
 
 For PostgreSQL, DuckDB and Trino, temporal values are exact integers, built by

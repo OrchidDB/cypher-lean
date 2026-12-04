@@ -67,6 +67,19 @@ The local time, zoned temporal, and duration work and the current audit numbers 
 
 Lean now accepts `sqlite`/`sqlite3` as a native SQL dialect. SQLite uses JSON1-backed JSON TEXT for compound values and an explicit per-connection helper/collation contract. It supports JSON list operations, date/localtime/localdatetime profile operations, and recursive key reachability for `EXISTS`; full path/trail recursion remains unsupported. `SQLITE_NATIVE.md` documents the exact SQL functions, physical representations, limits, and commands. The executable reference harness in `tools/sqlite_native_test.py` passed 37 SQLite 3.45.3 checks, including live SQL execution and a cyclic recursive-reachability fixture. This is a smoke/profile check, not a run of the 2,415-case native catalog, and must not be compared with the PostgreSQL/DuckDB/Trino audit totals above.
 
+### Additional native dialect profiles, 2026-12-04
+
+Lean now accepts `spark`/`sparksql`, `clickhouse`, and `mysql` dialects in addition to PostgreSQL, DuckDB, Trino, and SQLite. These are declared pushdown profiles, not claims of full-catalog native conformance:
+
+| Engine | Validation performed | Important profile limits |
+|---|---|---|
+| Spark SQL 3.5.8 | Docker smoke: 29 value cases and 2 runtime-error cases; live runner: `tools/spark_native_smoke.py` | Typed arrays/structs, scalar functions, and local temporal operations are covered; recursive CTEs and dynamic zoned/duration constructors are rejected. |
+| ClickHouse 24.8.14.39 | Docker smoke of generated SQL covering arrays, maps, strings, dates/local datetimes, aggregates, and joins | Experimental profile. Nullable compound values, checked runtime-error paths, recursive CTEs, and correlated UNWIND remain unsupported. See `CLICKHOUSE.md`. |
+| MySQL 8.4.13 | Docker execution of generated scalar SQL, paging/order, grouping/counts, date JSON output, booleans, Unicode, and `NO_BACKSLASH_ESCAPES` quoting | Restricted scalar profile; lists/maps and compound temporal operations are explicitly rejected. See `MYSQL_NATIVE_SQL.md`. |
+| SQLite 3.54.1 | 37 live execution checks via `tools/sqlite_native_test.py` | Requires JSON1 and documented per-connection helper/collation registration. Recursive support is limited to key reachability in `EXISTS`; full path/trail recursion is unsupported. See `SQLITE_NATIVE.md`. |
+
+These checks exercise representative profile behavior and do **not** run the 2,415-case native catalog audit. `tools/lean_native_tck.py`, `tools/lean_temporal_profile.py`, and `tools/native_function_tck.py` still provide the older PostgreSQL/DuckDB/Trino execution harnesses; use the engine-specific scripts and documented Docker smoke checks for these additional dialects until dedicated catalog adapters are added.
+
 ## Passes after dates
 
 1. **Local times and timestamps.** Check nanoseconds, negative epochs, day rollover, extraction, comparison, and truncation. A backend whose timestamp type loses precision needs an exact representation or evaluation path that preserves it.
