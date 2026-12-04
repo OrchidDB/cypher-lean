@@ -25,6 +25,29 @@ inductive Dialect where
   | postgres | duckdb | trino
   deriving DecidableEq, Repr
 
+/-- Array syntax is isolated from the rest of the renderer so engines can
+replace native arrays with a different representation without touching callers. -/
+structure ArrayOps where
+  length : String → String
+  elementAt : String → String → String
+  concat : String → String → String
+  join : String → String → String
+  slice : String → String → String → String
+  indices : (String → String) → String → String
+  isNaN : String → String
+  isInf : String → String
+
+/-- SQL syntax choices shared by native SQL subsystems. -/
+structure DialectOps where
+  integerDivision : String → String → String
+  textType : String
+  doubleType : String
+  bindAll : List (String × String) → String → String
+  arrayType : String → String
+  structType : List (String × String) → String
+  field : String → String → String
+  array : ArrayOps
+
 namespace Dialect
 
 def ofString? : String → Option Dialect
@@ -35,6 +58,62 @@ def ofString? : String → Option Dialect
 
 def name : Dialect → String
   | .postgres => "PostgreSQL" | .duckdb => "DuckDB" | .trino => "Trino"
+
+private def pgArray : ArrayOps := {
+  length := fun a => s!"CARDINALITY({a})",
+  elementAt := fun a i => s!"({a})[{i}]",
+  concat := fun a b => s!"({a} || {b})",
+  join := fun a sep => s!"array_to_string({a}, {sep})",
+  slice := fun a start count => s!"({a})[{start}:({start}) + ({count}) - 1]",
+  indices := fun len a => s!"ARRAY(SELECT generate_series(1, {len a}))",
+  isNaN := fun x => s!"({x} = CAST('NaN' AS DOUBLE PRECISION))",
+  isInf := fun x => s!"({x} IN (CAST('Infinity' AS DOUBLE PRECISION), CAST('-Infinity' AS DOUBLE PRECISION)))"
+}
+
+private def duckArray : ArrayOps := {
+  length := fun a => s!"len({a})",
+  elementAt := fun a i => s!"list_extract({a}, {i})",
+  concat := fun a b => s!"list_concat({a}, {b})",
+  join := fun a sep => s!"array_to_string({a}, {sep})",
+  slice := fun a start count => s!"list_slice({a}, {start}, ({start}) + ({count}) - 1)",
+  indices := fun len a => s!"range(1, COALESCE({len a}, 0) + 1)",
+  isNaN := fun x => s!"isnan({x})",
+  isInf := fun x => s!"isinf({x})"
+}
+
+private def trinoArray : ArrayOps := {
+  length := fun a => s!"cardinality({a})",
+  elementAt := fun a i => s!"element_at({a}, {i})",
+  concat := fun a b => s!"concat({a}, {b})",
+  join := fun a sep => s!"array_join({a}, {sep})",
+  slice := fun a start count => s!"slice({a}, {start}, {count})",
+  indices := fun len a => s!"(CASE WHEN {len a} > 0 THEN sequence(1, {len a}) ELSE CAST(ARRAY[] AS ARRAY(BIGINT)) END)",
+  isNaN := fun x => s!"is_nan({x})",
+  isInf := fun x => s!"is_infinite({x})"
+}
+
+def ops : Dialect → DialectOps
+  | .postgres => {
+      integerDivision := fun a b => s!"({a} / {b})", textType := "TEXT", doubleType := "DOUBLE PRECISION",
+      bindAll := fun bindings body =>
+        let columns := String.intercalate ", " (bindings.map fun (n, v) => s!"{v} AS {n}")
+        let rel := (bindings.head?.map (·.1)).getD "_b"
+        s!"(SELECT {body} FROM (SELECT {columns}) AS {rel}_)" ,
+      arrayType := fun elem => elem ++ "[]",
+      structType := fun fields => s!"STRUCT({String.intercalate ", " (fields.map fun (n, t) => s!"{n} {t}")})",
+      field := fun s name => s!"struct_extract({s}, '{name}')", array := pgArray }
+  | .duckdb => {
+      integerDivision := fun a b => s!"({a} // {b})", textType := "VARCHAR", doubleType := "DOUBLE",
+      bindAll := fun bindings body => bindings.foldr (fun (n, v) inner => s!"list_transform([{v}], lambda {n}: {inner})[1]") body,
+      arrayType := fun elem => elem ++ "[]",
+      structType := fun fields => s!"STRUCT({String.intercalate ", " (fields.map fun (n, t) => s!"{n} {t}")})",
+      field := fun s name => s!"struct_extract({s}, '{name}')", array := duckArray }
+  | .trino => {
+      integerDivision := fun a b => s!"({a} / {b})", textType := "VARCHAR", doubleType := "DOUBLE",
+      bindAll := fun bindings body => bindings.foldr (fun (n, v) inner => s!"transform(ARRAY[{v}], {n} -> {inner})[1]") body,
+      arrayType := fun elem => s!"ARRAY({elem})",
+      structType := fun fields => s!"ROW({String.intercalate ", " (fields.map fun (n, t) => s!"{n} {t}")})",
+      field := fun s name => s!"({s}).{name}", array := trinoArray }
 
 end Dialect
 
@@ -53,9 +132,9 @@ def bigint (n : Int) : String := cast (toString n) "BIGINT"
 parts of a local datetime are BIGINT. -/
 def typeName (d : Dialect) : OutputType → M String
   | .int64 | .time | .timestamp => pure "BIGINT"
-  | .double => pure (if d == .postgres then "DOUBLE PRECISION" else "DOUBLE")
+  | .double => pure d.ops.doubleType
   | .boolean => pure "BOOLEAN"
-  | .text | .nullLit => pure (if d == .postgres then "TEXT" else "VARCHAR")
+  | .text | .nullLit => pure d.ops.textType
   | .date => pure "DATE"
   | .array elem => do
     match elem with
@@ -63,10 +142,10 @@ def typeName (d : Dialect) : OutputType → M String
     -- PostgreSQL arrays are multidimensional: a list of lists would flatten.
     | .array _ => if d == .postgres then unsupported d "nested list" else do
       let e ← typeName d elem
-      pure (if d == .trino then s!"ARRAY({e})" else e ++ "[]")
+      pure (d.ops.arrayType e)
     | _ =>
       let e ← typeName d elem
-      pure (if d == .trino then s!"ARRAY({e})" else e ++ "[]")
+      pure (d.ops.arrayType e)
   | t => unsupported d s!"SQL type {repr t}"
 
 /-- Raise a Cypher runtime error when the row reaches this expression. -/
@@ -86,8 +165,7 @@ def text (d : Dialect) (s : String) : String := cast s (if d == .postgres then "
 /-! ## Integer primitives -/
 
 /-- Exact division of BIGINT operands, truncating toward zero. -/
-def tdiv (d : Dialect) (a b : String) : String :=
-  if d == .duckdb then s!"({a} // {b})" else s!"({a} / {b})"
+def tdiv (d : Dialect) (a b : String) : String := d.ops.integerDivision a b
 
 /-- Remainder in `[0, b)` for a positive constant `b`. -/
 def fmod (a b : String) : String := s!"((({a}) % {b} + {b}) % {b})"
@@ -100,13 +178,7 @@ these names from an enclosing binding. PostgreSQL binds with a one-row scalar
 subquery. DuckDB and Trino bind each value as a lambda parameter: Trino cannot
 plan nested correlated subqueries, and DuckDB allows no subquery inside a lambda. -/
 def bindAll (d : Dialect) (bindings : List (String × String)) (body : String) : String :=
-  match d with
-  | .trino => bindings.foldr (fun (n, v) inner => s!"transform(ARRAY[{v}], {n} -> {inner})[1]") body
-  | .duckdb => bindings.foldr (fun (n, v) inner => s!"list_transform([{v}], lambda {n}: {inner})[1]") body
-  | .postgres =>
-    let columns := String.intercalate ", " (bindings.map fun (n, v) => s!"{v} AS {n}")
-    let rel := (bindings.head?.map (·.1)).getD "_b"
-    s!"(SELECT {body} FROM (SELECT {columns}) AS {rel}_)"
+  d.ops.bindAll bindings body
 
 def bind (d : Dialect) (name value body : String) : String := bindAll d [(name, value)] body
 

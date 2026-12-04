@@ -108,15 +108,12 @@ end
 def comma := String.intercalate ", "
 def ident (s : String) : String := "\"" ++ s.replace "\"" "\"\"" ++ "\""
 
-def arrayType (d : Dialect) (elem : String) : String :=
-  if d == .trino then s!"ARRAY({elem})" else elem ++ "[]"
+def arrayType (d : Dialect) (elem : String) : String := d.ops.arrayType elem
 
 def textType (d : Dialect) : String := if d == .postgres then "TEXT" else "VARCHAR"
 def doubleType (d : Dialect) : String := if d == .postgres then "DOUBLE PRECISION" else "DOUBLE"
 
-def structType (d : Dialect) (fields : List (String × String)) : String :=
-  let inner := comma (fields.map fun (n, t) => s!"{n} {t}")
-  if d == .trino then s!"ROW({inner})" else s!"STRUCT({inner})"
+def structType (d : Dialect) (fields : List (String × String)) : String := d.ops.structType fields
 
 /-- The SQL type of a value of type `t`. -/
 partial def sqlType (d : Dialect) : VTy → P String
@@ -151,16 +148,11 @@ def structOf (d : Dialect) (fields : List (String × String × String)) : String
   | .trino => cast s!"ROW({comma (fields.map (·.2.1))})" (structType d (fields.map fun (n, _, t) => (n, t)))
   | _ => s!"struct_pack({comma (fields.map fun (n, v, t) => s!"{n} := {cast v t}")})"
 
-def field (d : Dialect) (s name : String) : String :=
-  if d == .trino then s!"({s}).{name}" else s!"struct_extract({s}, '{name}')"
+def field (d : Dialect) (s name : String) : String := d.ops.field s name
 
-def lenOf (d : Dialect) (a : String) : String :=
-  match d with
-  | .duckdb => s!"len({a})" | .trino => s!"cardinality({a})" | .postgres => s!"CARDINALITY({a})"
+def lenOf (d : Dialect) (a : String) : String := d.ops.array.length a
 
-def elementAt (d : Dialect) (a i : String) : String :=
-  match d with
-  | .duckdb => s!"list_extract({a}, {i})" | .trino => s!"element_at({a}, {i})" | .postgres => s!"({a})[{i}]"
+def elementAt (d : Dialect) (a i : String) : String := d.ops.array.elementAt a i
 
 /-- A PostgreSQL array of the rows of `query`, null when `a` is. -/
 private def pgArray (a query : String) : String :=
@@ -189,36 +181,19 @@ def zipWithOf (d : Dialect) (a b p q body : String) : P String := do
   | .postgres =>
     pure (pgArray a s!"SELECT {body} FROM unnest({a}, {b}) WITH ORDINALITY AS \"_u{p}\"({p}, {q}, _o) ORDER BY _o")
 
-def concatOf (d : Dialect) (a b : String) : String :=
-  match d with
-  | .duckdb => s!"list_concat({a}, {b})" | .trino => s!"concat({a}, {b})" | .postgres => s!"({a} || {b})"
+def concatOf (d : Dialect) (a b : String) : String := d.ops.array.concat a b
 
-def joinOf (d : Dialect) (a sep : String) : String :=
-  if d == .trino then s!"array_join({a}, {sep})" else s!"array_to_string({a}, {sep})"
+def joinOf (d : Dialect) (a sep : String) : String := d.ops.array.join a sep
 
 /-- Elements `start ..< start + count` (1-based) of `a`. -/
-def sliceOf (d : Dialect) (a start count : String) : String :=
-  match d with
-  | .duckdb => s!"list_slice({a}, {start}, ({start}) + ({count}) - 1)"
-  | .trino => s!"slice({a}, {start}, {count})"
-  | .postgres => s!"({a})[{start}:({start}) + ({count}) - 1]"
+def sliceOf (d : Dialect) (a start count : String) : String := d.ops.array.slice a start count
 
 /-- Indices `1 .. size(a)`, empty for an empty or null array. -/
-def indicesOf (d : Dialect) (a : String) : String :=
-  match d with
-  | .duckdb => s!"range(1, COALESCE({lenOf d a}, 0) + 1)"
-  | .trino => s!"(CASE WHEN {lenOf d a} > 0 THEN sequence(1, {lenOf d a}) ELSE CAST(ARRAY[] AS ARRAY(BIGINT)) END)"
-  | .postgres => s!"ARRAY(SELECT generate_series(1, {lenOf d a}))"
+def indicesOf (d : Dialect) (a : String) : String := d.ops.array.indices (lenOf d) a
 
-def isNaN (d : Dialect) (x : String) : String :=
-  match d with
-  | .duckdb => s!"isnan({x})" | .trino => s!"is_nan({x})"
-  | .postgres => s!"({x} = CAST('NaN' AS DOUBLE PRECISION))"
+def isNaN (d : Dialect) (x : String) : String := d.ops.array.isNaN x
 
-def isInf (d : Dialect) (x : String) : String :=
-  match d with
-  | .duckdb => s!"isinf({x})" | .trino => s!"is_infinite({x})"
-  | .postgres => s!"({x} IN (CAST('Infinity' AS DOUBLE PRECISION), CAST('-Infinity' AS DOUBLE PRECISION)))"
+def isInf (d : Dialect) (x : String) : String := d.ops.array.isInf x
 
 /-! ## Typed values -/
 
