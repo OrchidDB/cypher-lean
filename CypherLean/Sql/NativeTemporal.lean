@@ -22,7 +22,7 @@ namespace CypherLean.Sql
 
 /-- SQL engines with a native renderer. -/
 inductive Dialect where
-  | postgres | duckdb | trino
+  | postgres | duckdb | trino | spark
   deriving DecidableEq, Repr
 
 /-- Array syntax is isolated from the rest of the renderer so engines can
@@ -54,10 +54,11 @@ def ofString? : String → Option Dialect
   | "postgres" | "postgresql" => some .postgres
   | "duckdb" => some .duckdb
   | "trino" => some .trino
+  | "spark" | "sparksql" => some .spark
   | _ => none
 
 def name : Dialect → String
-  | .postgres => "PostgreSQL" | .duckdb => "DuckDB" | .trino => "Trino"
+  | .postgres => "PostgreSQL" | .duckdb => "DuckDB" | .trino => "Trino" | .spark => "Spark SQL"
 
 private def pgArray : ArrayOps := {
   length := fun a => s!"CARDINALITY({a})",
@@ -92,7 +93,29 @@ private def trinoArray : ArrayOps := {
   isInf := fun x => s!"is_infinite({x})"
 }
 
+/-- Apache Spark does not support recursive CTEs in the portable profile. -/
+def supportsRecursiveCTE : Dialect → Bool
+  | .spark => false
+  | _ => true
+
+private def sparkArray : ArrayOps := {
+  length := fun a => s!"(CASE WHEN {a} IS NULL THEN NULL ELSE size({a}) END)",
+  elementAt := fun a i => s!"try_element_at({a}, TRY_CAST({i} AS INT))",
+  concat := fun a b => s!"concat({a}, {b})",
+  join := fun a sep => s!"array_join({a}, {sep})",
+  slice := fun a start count => s!"slice({a}, CAST({start} AS INT), CAST({count} AS INT))",
+  indices := fun len a => s!"(CASE WHEN {len a} > 0 THEN sequence(CAST(1 AS BIGINT), CAST({len a} AS BIGINT)) ELSE CAST(array() AS ARRAY<BIGINT>) END)",
+  isNaN := fun x => s!"isnan({x})",
+  isInf := fun x => s!"(abs({x}) = CAST('Infinity' AS DOUBLE))"
+}
+
 def ops : Dialect → DialectOps
+  | .spark => {
+      integerDivision := fun a b => s!"({a} DIV {b})", textType := "STRING", doubleType := "DOUBLE",
+      bindAll := fun bindings body => bindings.foldr (fun (n, v) inner => s!"element_at(transform(array({v}), {n} -> {inner}), 1)") body,
+      arrayType := fun elem => s!"ARRAY<{elem}>",
+      structType := fun fields => s!"STRUCT<{String.intercalate ", " (fields.map fun (n, t) => s!"{n}: {t}")}>",
+      field := fun s name => s!"({s}).{name}", array := sparkArray }
   | .postgres => {
       integerDivision := fun a b => s!"({a} / {b})", textType := "TEXT", doubleType := "DOUBLE PRECISION",
       bindAll := fun bindings body =>
@@ -114,6 +137,28 @@ def ops : Dialect → DialectOps
       arrayType := fun elem => s!"ARRAY({elem})",
       structType := fun fields => s!"ROW({String.intercalate ", " (fields.map fun (n, t) => s!"{n} {t}")})",
       field := fun s name => s!"({s}).{name}", array := trinoArray }
+
+/-- Translate SQL-standard quoted tokens to Spark's default parser syntax.
+Only quoted tokens are touched: quotes/backslashes inside values are not identifiers. -/
+private def sparkTokens : List Char → Nat → List Char
+  | [], _ => []
+  | '\'' :: '\'' :: cs, 1 => '\\' :: '\'' :: sparkTokens cs 1
+  | '"' :: '"' :: cs, 2 => '"' :: sparkTokens cs 2
+  | c :: cs, mode =>
+    if mode == 1 then
+      if c == '\'' then c :: sparkTokens cs 0
+      else if c == '\\' then '\\' :: '\\' :: sparkTokens cs 1
+      else c :: sparkTokens cs 1
+    else if mode == 2 then
+      if c == '"' then '`' :: sparkTokens cs 0
+      else if c == '`' then '`' :: '`' :: sparkTokens cs 2
+      else c :: sparkTokens cs 2
+    else if c == '\'' then c :: sparkTokens cs 1
+    else if c == '"' then '`' :: sparkTokens cs 2
+    else c :: sparkTokens cs 0
+
+def finishSql (d : Dialect) (sql : String) : String :=
+  if d == .spark then String.mk (sparkTokens sql.toList 0) else sql
 
 end Dialect
 
@@ -153,6 +198,7 @@ def fail (d : Dialect) (code : String) (ty : OutputType) : M String := do
   let message := quote ("CypherError:" ++ code)
   let t ← typeName d ty
   match d with
+  | .spark => pure (cast s!"raise_error({message})" t)
   | .duckdb => pure (cast s!"error({message})" t)
   | .trino => pure (cast s!"fail({message})" t)
   | .postgres =>
@@ -160,7 +206,7 @@ def fail (d : Dialect) (code : String) (ty : OutputType) : M String := do
 
 def invalid (d : Dialect) (ty : OutputType) : M String := fail d "InvalidArgumentValue" ty
 
-def text (d : Dialect) (s : String) : String := cast s (if d == .postgres then "TEXT" else "VARCHAR")
+def text (d : Dialect) (s : String) : String := cast s d.ops.textType
 
 /-! ## Integer primitives -/
 
@@ -203,6 +249,7 @@ def epochPlus (d : Dialect) (n : String) : String :=
 /-- Days since 1970-01-01 of a `DATE`. -/
 def epochDays (d : Dialect) (date : String) : String :=
   if d == .postgres then s!"CAST(({date}) - DATE '1970-01-01' AS BIGINT)"
+  else if d == .spark then s!"CAST(datediff({date}, DATE '1970-01-01') AS BIGINT)"
   else s!"date_diff('day', DATE '1970-01-01', {date})"
 
 inductive Part where
@@ -217,7 +264,15 @@ private def partName (d : Dialect) : Part → String
 /-- An ISO calendar field of a `DATE` as BIGINT, with astronomical year numbering.
 PostgreSQL numbers the year before 1 as -1, so its negative years shift by one. -/
 def extract (d : Dialect) (p : Part) (date : String) : String :=
-  let field := s!"CAST(EXTRACT({partName d p} FROM {date}) AS BIGINT)"
+  let field := if d == .spark then
+      let value := match p with
+        | .ordinalDay => s!"dayofyear({date})"
+        | .week => s!"weekofyear({date})"
+        | .weekYear => s!"year(date_add({date}, 3 - weekday({date})))"
+        | .dayOfWeek => s!"(weekday({date}) + 1)"
+        | _ => s!"EXTRACT({partName d p} FROM {date})"
+      cast value "BIGINT"
+    else s!"CAST(EXTRACT({partName d p} FROM {date}) AS BIGINT)"
   match d, p with
   | .postgres, .year | .postgres, .weekYear => bind d "_e" field "CASE WHEN _e < 0 THEN _e + 1 ELSE _e END"
   | _, _ => field
@@ -409,13 +464,19 @@ def truncateTime (d : Dialect) (unit t : String) : Option String :=
 
 def isTimeUnit (unit : String) : Bool := Cypher.Temporal.isTimeUnit unit
 
+def partAt (d : Dialect) (a : String) (i : Nat) : String :=
+  if d == .spark then d.ops.array.elementAt a (toString i) else s!"({a})[{i}]"
+
+private def trimZeros (d : Dialect) (x : String) : String :=
+  if d == .spark then s!"trim(TRAILING '0' FROM {x})" else s!"rtrim({x}, '0')"
+
 /-- Cypher's text for a local time, as `Temporal.formatLocalTime`. -/
 def formatTime (d : Dialect) (t : String) : String :=
   let pad := fun n s => s!"lpad({text d s}, {n}, '0')"
   let part := fun k => (timeComponent d k "_lt").getD "0"
   bind d "_lt" t (s!"CASE WHEN _lt IS NULL THEN NULL ELSE {pad 2 (part "hour")} || ':' || {pad 2 (part "minute")} || " ++
     s!"CASE WHEN _lt % {nsMinute} = 0 THEN '' ELSE ':' || {pad 2 (part "second")} || " ++
-    s!"CASE WHEN _lt % {nsSecond} = 0 THEN '' ELSE '.' || rtrim({pad 9 (part "nanosecond")}, '0') END END END")
+    s!"CASE WHEN _lt % {nsSecond} = 0 THEN '' ELSE '.' || {trimZeros d (pad 9 (part "nanosecond"))} END END END")
 
 /-- Cypher's text for a local datetime given its day count and nanosecond of the day. -/
 def formatStamp (d : Dialect) (days nanos : String) : String :=
@@ -454,26 +515,27 @@ def zoneName (z : String) : String :=
 
 /-- `Temporal.formatTime` of a time array. -/
 def formatZonedTime (d : Dialect) (t : String) : String :=
-  bind d "_zt" t s!"CASE WHEN _zt IS NULL THEN NULL ELSE {formatTime d "(_zt)[1]"} || {formatOffset d "(_zt)[2]"} END"
+  bind d "_zt" t s!"CASE WHEN _zt IS NULL THEN NULL ELSE {formatTime d (partAt d "_zt" 1)} || {formatOffset d (partAt d "_zt" 2)} END"
 
 /-- `Temporal.formatDateTime` of a datetime array. -/
 def formatDateTime (d : Dialect) (t : String) : String :=
-  bind d "_zd" t (s!"CASE WHEN _zd IS NULL THEN NULL ELSE {formatStamp d "(_zd)[1]" "(_zd)[2]"} || " ++
-    s!"{formatOffset d "(_zd)[3]"} || COALESCE('[' || {zoneName "(_zd)[4]"} || ']', '') END")
+  bind d "_zd" t (s!"CASE WHEN _zd IS NULL THEN NULL ELSE {formatStamp d (partAt d "_zd" 1) (partAt d "_zd" 2)} || " ++
+    s!"{formatOffset d (partAt d "_zd" 3)} || COALESCE('[' || {zoneName (partAt d "_zd" 4)} || ']', '') END")
 
 /-- `Temporal.formatDuration` of a duration array. -/
 def formatDuration (d : Dialect) (v : String) : String :=
   let tmod := fun (a b : String) => s!"({a} % {b})"
   let unit := fun (n sfx : String) => s!"(CASE WHEN {n} = 0 THEN '' ELSE {text d n} || '{sfx}' END)"
   -- whole seconds and nanoseconds, both truncated toward zero
-  let body := bindAll d [("_ts", "CASE WHEN (_du)[3] < 0 AND (_du)[4] > 0 THEN (_du)[3] + 1 ELSE (_du)[3] END"),
-      ("_tn", s!"CASE WHEN (_du)[3] < 0 AND (_du)[4] > 0 THEN (_du)[4] - {nsSecond} ELSE (_du)[4] END")]
+  let p := partAt d "_du"
+  let body := bindAll d [("_ts", s!"CASE WHEN {p 3} < 0 AND {p 4} > 0 THEN {p 3} + 1 ELSE {p 3} END"),
+      ("_tn", s!"CASE WHEN {p 3} < 0 AND {p 4} > 0 THEN {p 4} - {nsSecond} ELSE {p 4} END")]
     (bindAll d [("_sh", tdiv d "_ts" "3600"), ("_sm", tdiv d (tmod "_ts" "3600") "60"), ("_ss", tmod "_ts" "60")]
-      (s!"{unit (tdiv d "(_du)[1]" "12") "Y"} || {unit (tmod "(_du)[1]" "12") "M"} || {unit "(_du)[2]" "D"} || " ++
+      (s!"{unit (tdiv d (p 1) "12") "Y"} || {unit (tmod (p 1) "12") "M"} || {unit (p 2) "D"} || " ++
        s!"(CASE WHEN _sh = 0 AND _sm = 0 AND _ss = 0 AND _tn = 0 THEN '' ELSE 'T' || {unit "_sh" "H"} || {unit "_sm" "M"} || " ++
        s!"(CASE WHEN _ss = 0 AND _tn = 0 THEN '' WHEN _tn = 0 THEN {text d "_ss"} || 'S' " ++
        s!"ELSE (CASE WHEN _ts < 0 OR _tn < 0 THEN '-' ELSE '' END) || {text d "abs(_ss)"} || '.' || " ++
-       s!"rtrim({pad d 9 "abs(_tn)"}, '0') || 'S' END) END)"))
+       s!"{trimZeros d (pad d 9 "abs(_tn)")} || 'S' END) END)"))
   bind d "_du" v s!"CASE WHEN _du IS NULL THEN NULL ELSE COALESCE('P' || NULLIF({body}, ''), 'PT0S') END"
 
 /-! ## Stored timestamps -/
@@ -484,6 +546,7 @@ def ofTimestamp (d : Dialect) (ts : String) : String × String :=
   let nanos := match d with
     | .postgres =>
       s!"CAST(EXTRACT(EPOCH FROM ({ts} - CAST({day} AS TIMESTAMP))) * 1000000000 AS BIGINT)"
+    | .spark => s!"(timestampdiff(MICROSECOND, CAST({day} AS TIMESTAMP_NTZ), CAST({ts} AS TIMESTAMP_NTZ)) * 1000)"
     | .duckdb => s!"((epoch_us({ts}) - epoch_us(CAST({day} AS TIMESTAMP))) * 1000)"
     | .trino =>
       s!"((hour({ts}) * 3600 + minute({ts}) * 60 + second({ts})) * {nsSecond} + " ++
@@ -499,6 +562,7 @@ def wireJson (d : Dialect) (tag text : String) : String :=
   | .postgres => cast s "JSONB"
   | .duckdb => cast s "JSON"
   | .trino => s!"json_parse({s})"
+  | .spark => s
 
 end NativeTemporal
 end CypherLean.Sql
