@@ -82,6 +82,40 @@ theorem compileOptimized_verified {req : Request} {choice : Sql.PlanChoice} {q' 
     rw [optimizeWith_correct req.mapping db hv href choice q]
     exact heval db hv
 
+/-- `compileOptimized`, then join the outermost base tables in the order
+`choice.join` asks for. -/
+def compileChosen (req : Request) (choice : Sql.PlanChoice := {}) : Except String Sql.Query := do
+  let q ← compileOptimized req choice
+  pure (Sql.checkedQuery req.mapping q (Sql.joinOrderTop choice.join q))
+
+/-- `compileOptimizedUnchecked` with the outermost join order of `choice`. -/
+def compileChosenUnchecked (req : Request) (choice : Sql.PlanChoice := {}) :
+    Except String Sql.Query := do
+  let q ← compileOptimizedUnchecked req choice
+  pure (Sql.joinOrderTop choice.join q)
+
+/-- **`compileChosen_verified`**: the compiled query is a `compileOptimized` result
+`q` (so `compileOptimized_verified` gives its exact meaning) with its outermost
+joins reordered. On every database the reordered query returns what `q`
+returns from some permutation of `q`'s rows before sorting: the same rows with
+the same duplicate counts, ordered by the same `ORDER BY`, with ties possibly in
+another order. -/
+theorem compileChosen_verified {req : Request} {choice : Sql.PlanChoice} {q' : Sql.Query}
+    (h : compileChosen req choice = .ok q') :
+    ∃ q, compileOptimized req choice = .ok q ∧ Sql.ResultContract req.mapping q' ∧
+      q'.outputNames = q.outputNames ∧
+      ∀ {α} [Scalar α] [DecidableEq α] (db : Tables α),
+        ∃ rows, rows.Perm (Sql.preRows db [] q) ∧ Sql.evalQuery db q' = Sql.finishRows q rows := by
+  simp only [compileChosen, bind_ok, pure_ok] at h
+  obtain ⟨q, hq, rfl⟩ := h
+  refine ⟨q, hq, Sql.ResultContract_checkedQuery (compileOptimized_verified hq).1, ?_, ?_⟩
+  · exact Sql.checkedQuery_preserves Sql.Select.outputNames (Sql.joinOrderTop_outputNames _ q)
+  · intro α _ _ db
+    unfold Sql.checkedQuery
+    split
+    · exact Sql.joinOrderTop_answers db choice.join q
+    · exact ⟨_, List.Perm.refl _, (Sql.finishRows_preRows db [] q).symm⟩
+
 /-- Full end-to-end Cypher AST → Graph IR → SQL IR → Optimized SQL IR compiler. -/
 def compileCypher (m : Mapping) (q : Cypher.Query) : Except String Sql.Query := do
   let plan ← Elaborate.elaborate q

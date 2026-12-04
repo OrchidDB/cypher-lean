@@ -11,6 +11,7 @@ import CypherLean.Optimize.ExistsSemijoin
 import CypherLean.Optimize.ReachExists
 import CypherLean.Optimize.SchemaShapes
 import CypherLean.Optimize.ReachDirection
+import CypherLean.Optimize.JoinOrder
 
 /-!
 # The certified SQL optimization pipeline
@@ -37,7 +38,11 @@ import CypherLean.Optimize.ReachDirection
    The result is kept only when it passes the proved output checker `checkOutput m`, so
    the static `ResultContract` is re-established by `checkOutput_sound` rather than assumed;
 2. `joinElimChecked` and `optionalElimChecked` remove redundant joins using mapping keys;
-4. `optimizeSql`: the derivation-emitting filter simplifier (`optimization_correct`).
+4. `optimizeSql`: the derivation-emitting filter simplifier (`optimization_correct`);
+5. `joinOrderExists`: base tables inside `EXISTS` subqueries join in the order
+   `choice.join` asks for (`joinOrderExists_sound`). The outermost `SELECT` is
+   reordered separately (`joinOrderTop`), because there only the multiset of
+   rows before sorting is preserved (`joinOrderTop_answers`).
 
 All steps preserve rows, multiplicities and order on valid databases satisfying referential integrity, the declared
 output column names, and `ResultContract m`.
@@ -57,6 +62,8 @@ structure PlanChoice where
   reach : ReachChooser := fun _ => false
   /-- Seed a recursive trail set-at-a-time instead of once per outer row. -/
   magic : MagicChooser := alwaysMagic
+  /-- The order to join the base tables of a `SELECT`. -/
+  join : JoinChooser := fun site => List.range site.tables.length
 
 /-- All verified LATERAL decorrelation, filtered outer-to-inner join conversion,
 and recursive predicate pushdown passes. -/
@@ -117,7 +124,8 @@ def optimizeWith (m : Mapping) (choice : PlanChoice) (q : Query) : Query :=
   let shaped := reachDirectionChecked m choice.reach
     (reachExistsChecked m (recTrailReduceChecked m (unchainedTrails m) q))
   let joins := joinElimChecked m (decorrelateChecked m choice.magic shaped)
-  optimizeSql (optionalElimChecked m joins)
+  let simplified := optimizeSql (optionalElimChecked m joins)
+  checkedQuery m simplified (joinOrderExists choice.join simplified)
 
 /-- **`optimizeWith_correct`**: the full SQL optimizer preserves rows, multiplicities
 and order on every valid database satisfying referential integrity, whatever
@@ -126,7 +134,8 @@ theorem optimizeWith_correct {α : Type} [Scalar α] [DecidableEq α]
     (m : Mapping) (db : Tables α) (hv : ValidDb m db) (href : RefIntegrity m db)
     (choice : PlanChoice) (q : Query) :
     evalQuery db (optimizeWith m choice q) = evalQuery db q := by
-  rw [optimizeWith, optimization_correct,
+  rw [optimizeWith, checkedQuery_preserves (evalQuery db) (joinOrderExists_sound db _ _),
+    optimization_correct,
     optionalElimChecked_correct m db hv, joinElimChecked_correct m db hv href,
     decorrelateChecked_correct, reachDirectionChecked_correct m db hv href,
     reachExistsChecked_correct m db hv,
@@ -134,16 +143,19 @@ theorem optimizeWith_correct {α : Type} [Scalar α] [DecidableEq α]
 
 theorem optimizeWith_outputNames (m : Mapping) (choice : PlanChoice) (q : Query) :
     (optimizeWith m choice q).outputNames = q.outputNames := by
-  rw [optimizeWith, optimizeSql_outputNames,
+  rw [optimizeWith, checkedQuery_preserves Select.outputNames (joinOrderExists_outputNames _ _),
+    optimizeSql_outputNames,
     optionalElimChecked_outputNames, joinElimChecked_outputNames, decorrelateChecked_outputNames,
     reachDirectionChecked_outputNames, reachExistsChecked_outputNames,
     recTrailReduceChecked_outputNames]
 
 theorem ResultContract_optimizeWith {m : Mapping} {choice : PlanChoice} {q : Query}
-    (h : ResultContract m q) : ResultContract m (optimizeWith m choice q) :=
-  ResultContract_optimize (ResultContract_optionalElimChecked (ResultContract_joinElimChecked
-    (ResultContract_decorrelateChecked (ResultContract_reachDirectionChecked
-      (ResultContract_reachExistsChecked (ResultContract_recTrailReduceChecked h))))))
+    (h : ResultContract m q) : ResultContract m (optimizeWith m choice q) := by
+  simp only [optimizeWith]
+  exact ResultContract_checkedQuery (ResultContract_optimize (ResultContract_optionalElimChecked
+    (ResultContract_joinElimChecked (ResultContract_decorrelateChecked
+      (ResultContract_reachDirectionChecked (ResultContract_reachExistsChecked
+        (ResultContract_recTrailReduceChecked h)))))))
 
 /-- The optimizer without statistics: reachability runs forward and every
 eligible trail is seeded set-at-a-time. -/

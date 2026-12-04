@@ -191,6 +191,7 @@ private def statisticsRegressions : IO Unit := do
   let trailsText ← IO.FS.readFile "tests/fixtures/trails.sexp"
   let statsText ← IO.FS.readFile "tests/fixtures/trails.stats.sexp"
   let hubText ← IO.FS.readFile "tests/fixtures/trails.hub.sexp"
+  let joinText ← IO.FS.readFile "tests/fixtures/trails.join.sexp"
   IO.ofExcept do
     let m : Mapping ← SExpr.decode trailsText >>= fromWire?
     let stats : Statistics ← SExpr.decode statsText >>= fromWire?
@@ -249,6 +250,30 @@ private def statisticsRegressions : IO Unit := do
     require (!magicWire perRow && magicWire seeded) "the LIMIT plans did not differ"
     require (Sql.evalQuery db perRow == Sql.evalQuery db seeded)
       "per-row recursion returned different rows than magic seeding"
+    -- Join order: a selective company filter starts the join. The rows stay the
+    -- same up to order, and an EXISTS keeps its exact answer.
+    let joinStats : Statistics ← SExpr.decode joinText >>= fromWire?
+    joinStats.validate m
+    let jobDb : Tables Elaborate.CypherScalar := fun table =>
+      let row (columns : List (String × Elaborate.CypherScalar)) : Row Elaborate.CypherScalar :=
+        fun column => columns.lookup column
+      match table with
+      | "companies" => [row [("id", .int 1), ("name", .string "Acme")], row [("id", .int 2), ("name", .string "Other")]]
+      | "jobs" => [row [("id", .int 1), ("tenant", .int 1), ("person_id", .int 2), ("company_id", .int 1)],
+          row [("id", .int 2), ("tenant", .int 1), ("person_id", .int 3), ("company_id", .int 2)],
+          row [("id", .int 3), ("tenant", .int 1), ("person_id", .int 1), ("company_id", .int 1)]]
+      | _ => db table
+    let chain := "MATCH (a:Person)-[:FOLLOWS]->(b:Person)-[:WORKS_AT]->(c:Company) WHERE c.name = 'Acme' RETURN a.id AS a, b.id AS b"
+    let plain ← compileChosen ⟨← elaborateCypher m (← parseWire chain), m⟩
+    let joined ← compileChosen ⟨← elaborateCypher m (← parseWire chain), m⟩ (joinStats.planChoice m)
+    require (wire plain != wire joined) "join statistics did not change the join order"
+    let rowsOf (q : Sql.Query) := (Sql.evalQuery jobDb q).map fun row => row.map (·.2)
+    require ((rowsOf plain).Perm (rowsOf joined) && !(rowsOf plain).isEmpty)
+      "reordered joins returned different rows"
+    let existsQuery := "MATCH (a:Person) WHERE EXISTS { MATCH (a)-[:FOLLOWS]->(b:Person)-[:WORKS_AT]->(c:Company) WHERE c.name = 'Acme' } RETURN a.id AS a"
+    let ePlain ← compileChosen ⟨← elaborateCypher m (← parseWire existsQuery), m⟩
+    let eJoined ← compileChosen ⟨← elaborateCypher m (← parseWire existsQuery), m⟩ (joinStats.planChoice m)
+    require (Sql.evalQuery jobDb ePlain == Sql.evalQuery jobDb eJoined) "a reordered EXISTS changed the answer"
     let unknown : Statistics := { tables := [{ name := "missing" }] }
     require (!(unknown.validate m).isOk) "statistics for an unknown table were accepted"
     let descending : ColumnStats := { name := "id", histogram := [.num 5, .num 1] }

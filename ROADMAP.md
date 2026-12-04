@@ -63,6 +63,7 @@ Decisions (2026-11-27):
   - `ExistsSemijoin.lean` (`existsSemijoin_sound`): first-witness `EXISTS` evaluation (`LIMIT 1`, drops redundant `DISTINCT` / `ORDER BY`)
   - `SchemaShapes.lean`: edge mappings may declare `acyclic` and `unchained` relationship tables, which `ValidDb` and the DDL checker enforce. `hasNonChainable_of_validDb` lets `recTrailReduceSql` run on `unchained` tables, and `recTrailStep_eq_noHist_of_acyclic` and `recTrailStepNoHist_long_nil` justify the PostgreSQL renderer dropping trail history on `acyclic` tables
   - `ReachExists.lean` (`reachExists_sound`): an `EXISTS` subquery over an unbounded trail that reads only the trail's target key becomes deduplicated reachability (`Sql.Item.reach`, `WITH RECURSIVE ... UNION`) on valid databases. Built on `exists_trail_iff_reachable`, with edge-id uniqueness taken from `ValidDb`. A variable-length hop to a bound node, as in `WHERE (a)-[:R*]->(b)`, elaborates to a fresh endpoint plus an identity filter, so it reaches this pass
+  - `JoinOrder.lean` (`joinOrderExists_sound`, `joinOrderTop_answers`, `compileChosen_verified`): base tables join in any order. Inside `EXISTS` the answer is exact; at the top the rows before sorting are a permutation of the original's
   - `ReachDirection.lean` (`reachDirection_sound`): a reachability `EXISTS` with both endpoints bound can run backward from the target. The proof holds for every direction chooser, and `magicSets_sound` for every seeding chooser, so `Statistics.planChoice` (`Optimize/Cost.lean`) picks both from estimates without affecting results
   - `Rewrite.lean` (`optimization_correct`): derivation-emitting filter simplifier
   - Plus `InnerJoin.lean` (inner join predicate placement during JSON serialization) and `RecTrailReduce.lean` (fixed-point reduction theorems: trail finiteness, disjoint-endpoint elimination, bounded-depth DAG reduction).
@@ -114,9 +115,10 @@ list operations, and mappings with dependent tables and table functions.
 Each rule joins `optimizeFor` once its proof preserves result rows,
 multiplicities, required order, and `ResultContract`.
 - **More statistics-driven choices:** each new choice joins `PlanChoice`,
-  which the soundness theorems quantify over. Candidates: join order among
-  inner joins where the result order is fixed by `ORDER BY` or discarded by
-  aggregation, and the order of conjuncts in recursive steps.
+  which the soundness theorems quantify over. Join order covers ungrouped
+  `SELECT`s over base tables (`JoinOrder.lean`). Next: joins under an aggregate
+  whose functions ignore input order (`count`), and joins next to `LATERAL`
+  items that do not read the moved tables.
 - **Wire the remaining proved rewrites into `optimizeFor`:** optional-branch
   elimination with DDL cardinality evidence (`OptionalElim.lean`). Derive
   `acyclic` from a `CHECK (source < target)` on an ordered key once `Scalar`
