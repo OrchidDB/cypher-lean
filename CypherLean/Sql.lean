@@ -66,6 +66,12 @@ inductive Item where
   | magicRecTrail (seed : Select) (edgeTable : String) (near far edgeId : List String)
       (targetTable : String) (targetKey targetCols : List String)
       (minDepth : Nat) (keyFilters : List (Nat × Expr))
+  /-- Deduplicated reachability (`WITH RECURSIVE ... UNION`): the distinct target keys
+  reachable from `srcKey` by one or more edges, as rows with columns `"t." ++ c` for
+  `c ∈ targetKey`. It carries no trail history, so the recursion stops once no new
+  key appears. `srcKey` sees the FROM positions to its left. -/
+  | reach (edgeTable : String) (near far : List String)
+      (targetTable : String) (targetKey : List String) (srcKey : List Expr)
 
 inductive From where
   | item (i : Item)
@@ -171,6 +177,40 @@ def evalRecTrailKeyFiltered (edges targets : List (Row α)) (near far edgeId tar
         | none => true
       evalRecTrail edges' targets' near far edgeId targetKey minDepth srcKey srcRow priorIds
 
+/-- One step of deduplicated (`UNION`) key-only reachability: given a frontier of
+reached node keys, compute all 1-hop successor target keys and deduplicate. -/
+def reachStep (edges targets : List (Row α)) (near far targetKey : List String)
+    (frontier : List (List (Option α))) : List (List (Option α)) :=
+  uniqueBy id (frontier ++ frontier.flatMap fun curKey =>
+    edges.flatMap fun er =>
+      if keyEq curKey (near.map er) then
+        (targets.filter fun tr => keyEq (far.map er) (targetKey.map tr)).map (targetKey.map)
+      else [])
+
+/-- Deduplicated (`UNION`) reachability seeded with the 1-hop neighbors of `srcKey`,
+iterated `n` times. Starting one hop out handles `a = b` cycles faithfully. -/
+def reachFromN (edges targets : List (Row α)) (near far targetKey : List String)
+    (srcKey : List (Option α)) : Nat → List (List (Option α))
+  | 0 =>
+    uniqueBy id (edges.flatMap fun er =>
+      if keyEq srcKey (near.map er) then
+        (targets.filter fun tr => keyEq (far.map er) (targetKey.map tr)).map (targetKey.map)
+      else [])
+  | n + 1 => reachStep edges targets near far targetKey
+      (reachFromN edges targets near far targetKey srcKey n)
+
+/-- A reached key as a row: column `"t." ++ c` holds the key component for `c`. -/
+def reachRow (targetKey : List String) (key : List (Option α)) : Row α :=
+  fun c => match (targetKey.zip key).find? (fun p => "t." ++ p.1 == c) with
+    | some p => p.2
+    | none => none
+
+/-- Distinct keys reachable from `srcKey` in one or more steps (`Item.reach`). -/
+def evalReach (edges targets : List (Row α)) (near far targetKey : List String)
+    (srcKey : List (Option α)) : List (Row α) :=
+  if srcKey.any Option.isNone || srcKey.isEmpty then []
+  else (reachFromN edges targets near far targetKey srcKey edges.length).map (reachRow targetKey)
+
 mutual
 /-- An expression on stack `S` (current level last). `grp` is the group of
 current-level rows that aggregates range over. -/
@@ -261,6 +301,8 @@ def evalItem (db : Tables α) (S : Stack α) (lv : Level α) : Item → List (Ro
           match (List.range tk.length).find? (fun i => c == "__mk" ++ toString i) with
           | some i => sk[i]?.join
           | none => row c
+  | .reach et near far tt tk sk =>
+    evalReach (db et) (db tt) near far tk (evalValues db (S ++ [lv]) [] sk)
 
 def crossItems (db : Tables α) (S : Stack α) : List Item → List (Level α) → List (Level α)
   | [], acc => acc

@@ -61,11 +61,12 @@ Decisions (2026-11-27):
   - `JoinElim.lean` (`joinElim_sound`): redundant PK–FK endpoint join elimination under `ValidDb` + `RefIntegrity`
   - `OuterToInner.lean` (`outerToInner_sound`): `LEFT JOIN` → inner join when a downstream `WHERE` predicate rejects null-padded rows
   - `ExistsSemijoin.lean` (`existsSemijoin_sound`): first-witness `EXISTS` evaluation (`LIMIT 1`, drops redundant `DISTINCT` / `ORDER BY`)
+  - `SchemaShapes.lean`: edge mappings may declare `acyclic` and `unchained` relationship tables, which `ValidDb` and the DDL checker enforce. `hasNonChainable_of_validDb` lets `recTrailReduceSql` run on `unchained` tables, and `recTrailStep_eq_noHist_of_acyclic` and `recTrailStepNoHist_long_nil` justify the PostgreSQL renderer dropping trail history on `acyclic` tables
+  - `ReachExists.lean` (`reachExists_sound`): an `EXISTS` subquery over an unbounded trail that reads only the trail's target key becomes deduplicated reachability (`Sql.Item.reach`, `WITH RECURSIVE ... UNION`) on valid databases. Built on `exists_trail_iff_reachable`, with edge-id uniqueness taken from `ValidDb`. A variable-length hop to a bound node, as in `WHERE (a)-[:R*]->(b)`, elaborates to a fresh endpoint plus an identity filter, so it reaches this pass
   - `Rewrite.lean` (`optimization_correct`): derivation-emitting filter simplifier
   - Plus `InnerJoin.lean` (inner join predicate placement during JSON serialization) and `RecTrailReduce.lean` (fixed-point reduction theorems: trail finiteness, disjoint-endpoint elimination, bounded-depth DAG reduction).
 - **Proved rewrites not yet wired into `optimizeFor`:**
   - `OptionalElim.lean`: `cardAtMostOne_of_uniqueKeys` (unique relationship source key + unique target key ⇒ at most one optional match) and `evalSelect_drop_unused_leftJoin` (drop an unread `LEFT JOIN` under that bound)
-  - `RecTrailReduce.lean`: `evalRecTrail_eq_noHist_of_dag` (omit visited-edge history when a rank strictly increases along edges) and `exists_trail_iff_reachable` (trail existence = `UNION`-deduplicated reachability)
   - `HistoryElide.lean`: `expandRow_elideHistory` / `expandRow_twoHop_elideHistory` justify omitting redundant history for disjoint explicit relationship types.
 - **Lean frontend in the CLI:** `CypherLean/Cypher/Parser.lean` parses query
   text and `CypherLean/Elaborate/Frontend.lean` builds the Graph IR plan.
@@ -111,11 +112,10 @@ list operations, and mappings with dependent tables and table functions.
 ### 3. Next verified SQL & graph optimizations
 Each rule joins `optimizeFor` once its proof preserves result rows,
 multiplicities, required order, and `ResultContract`.
-- **Wire the proved rewrites into `optimizeFor`:** optional-branch elimination
-  (`OptionalElim.lean`, with schema evidence for the cardinality bound),
-  history-free DAG trails, and `UNION`-deduplicated reachability for recursive
-  `EXISTS` (`RecTrailReduce.lean`). Each needs a syntactic pass plus a
-  checker that establishes its side conditions.
+- **Wire the remaining proved rewrites into `optimizeFor`:** optional-branch
+  elimination with DDL cardinality evidence (`OptionalElim.lean`). Derive
+  `acyclic` from a `CHECK (source < target)` on an ordered key once `Scalar`
+  states that its comparison is a strict order.
 
 | Candidate | Example rewrite | What to prove |
 |---|---|---|

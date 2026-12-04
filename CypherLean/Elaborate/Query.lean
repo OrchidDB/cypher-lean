@@ -74,11 +74,16 @@ def elabChain (histVar : Option String) (src : String) (scope : List String)
     let tgt ← match nv with
       | some v => .ok v
       | none => .error "anonymous target node in pattern: bind an explicit variable name"
-    let tgtMode := if scope.contains tgt then TargetMode.existing else TargetMode.bindNew
+    -- A variable-length hop to a bound node binds a fresh endpoint and keeps the
+    -- trails whose endpoint is that node, which the verified lowering supports.
+    let endpoint := if scope.contains tgt && elabLength rrange != ⟨1, some 1⟩ then
+      some ("  " ++ tgt) else none
+    let tgtMode := if scope.contains tgt && endpoint.isNone then TargetMode.existing
+      else TargetMode.bindNew
     let spec : ExpandSpec := {
       graph := "default"
       source := src
-      target := tgt
+      target := endpoint.getD tgt
       targetMode := tgtMode
       targetLabels := elabLabels nlabels
       relBinding := rv
@@ -92,7 +97,10 @@ def elabChain (histVar : Option String) (src : String) (scope : List String)
       pathMaterialization := .none
       pathUpdate := .none
     }
-    let n1 := GraphIR.Node.graphExpand spec acc
+    let n1 := match endpoint with
+      | some e => GraphIR.Node.graphFilter (.call "cypher_eq" [.binding e, .binding tgt])
+          (.graphExpand spec acc)
+      | none => GraphIR.Node.graphExpand spec acc
     let rFilters ← match rv with
       | some rname => elabPropMapFilters rname rprops
       | none => match rprops with | none => .ok [] | some _ => .error "bind a relationship variable to filter its properties"

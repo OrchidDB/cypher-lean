@@ -58,6 +58,13 @@ inductive DdlConstraint where
   | unique (table : String) (cols : List String)
   /-- Table-level (possibly composite) `FOREIGN KEY (cols) REFERENCES refTable (refCols)`. -/
   | foreignKey (table : String) (cols : List String) (refTable : String) (refCols : List String)
+  /-- A relationship table read as a graph from `source` to `target` columns has no
+  directed cycle. SQL cannot state this as a `CHECK`; it is enforced by a trigger or
+  by the application, or implied by a `CHECK (source < target)` on an ordered key. -/
+  | acyclic (table : String) (source target : List String)
+  /-- No row's `target` equals another row's `source`, so no path in the table has
+  more than one row. Like `acyclic`, it is enforced outside a single-row `CHECK`. -/
+  | unchained (table : String) (source target : List String)
   deriving Repr, DecidableEq
 
 /-- A SQL DDL schema represented as a list of declarative constraints. -/
@@ -76,6 +83,11 @@ def SatisfiesConstraint {α : Type} (db : Tables α) : DdlConstraint → Prop
     ∀ row ∈ db table,
       (∀ c ∈ cols, (row c).isSome = true) →
       ∃ refRow ∈ db refTable, refCols.map refRow = cols.map row
+  | .acyclic table source target =>
+    ∃ rank : List (Option α) → Int, ∀ row ∈ db table, rank (source.map row) < rank (target.map row)
+  | .unchained table source target =>
+    ∀ r₁ ∈ db table, ∀ r₂ ∈ db table,
+      (∀ x ∈ target.map r₁, x.isSome) → target.map r₁ ≠ source.map r₂
 
 /-- A database instance `db` satisfies a DDL schema `ddl` when it satisfies every
 constraint declared in `ddl`. -/
@@ -125,6 +137,12 @@ def checkValidDbDdl (m : Mapping) (ddl : SqlDdl) : Except String Unit :=
     .error "missing NOT NULL / UNIQUE (or PRIMARY KEY) DDL constraint for a node mapping key"
   else if !m.edges.all (fun em => ddlHasKey ddl em.table em.id) then
     .error "missing NOT NULL / UNIQUE (or PRIMARY KEY) DDL constraint for an edge mapping id"
+  else if !m.edges.all (fun em => !em.acyclic ||
+      ddl.contains (.acyclic em.table em.sourceKey em.targetKey)) then
+    .error "an edge mapping declared acyclic has no acyclic DDL constraint"
+  else if !m.edges.all (fun em => !em.unchained ||
+      ddl.contains (.unchained em.table em.sourceKey em.targetKey)) then
+    .error "an edge mapping declared unchained has no unchained DDL constraint"
   else .ok ()
 
 /-- Static check that `ddl` enforces non-NULL composite foreign-key referential integrity
@@ -217,7 +235,7 @@ theorem satisfiesDdl_notNull_of_ddlHasNotNull {α : Type}
     intro row hrow
     exact hsc.1 row hrow col hcol
   | unique _ _ => simp at hcPred
-  | foreignKey _ _ _ _ => simp at hcPred
+  | foreignKey _ _ _ _ | acyclic _ _ _ | unchained _ _ _ => simp at hcPred
 
 theorem satisfiesDdl_allNotNull_of_ddlAllNotNull {α : Type}
     {ddl : SqlDdl} {db : Tables α} {table : String} {cols : List String}
@@ -248,7 +266,7 @@ theorem satisfiesDdl_pairwise_of_ddlHasUniqueOn {α : Type}
       decide_eq_true_eq] at hcPred
     obtain ⟨rfl, hsub⟩ := hcPred
     exact hsc.imp fun hne => map_ne_of_subset hsub hne
-  | foreignKey _ _ _ _ => simp at hcPred
+  | foreignKey _ _ _ _ | acyclic _ _ _ | unchained _ _ _ => simp at hcPred
 
 /-- Any `ddlHasUniqueOn` witness in a satisfied DDL schema implies `Sql.UniqueKeyOn`. -/
 theorem satisfiesDdl_uniqueKeyOn_of_ddlHasUniqueOn {α : Type}
@@ -282,8 +300,12 @@ theorem satisfiesDdl_validDb {α : Type} {m : Mapping} {ddl : SqlDdl} {db : Tabl
   · cases hchk
   · split at hchk
     · cases hchk
-    · rename_i hnodes hedges
-      simp only [Bool.not_eq_true', Bool.not_eq_false, List.all_eq_true] at hnodes hedges
+    · split at hchk
+      · cases hchk
+      split at hchk
+      · cases hchk
+      rename_i hnodes hedges hacyc hunch
+      simp only [Bool.not_eq_true', Bool.not_eq_false, List.all_eq_true] at hnodes hedges hacyc hunch
       refine ⟨?_, ?_⟩
       · intro nm hnm
         have hk := hnodes nm hnm
@@ -295,8 +317,18 @@ theorem satisfiesDdl_validDb {α : Type} {m : Mapping} {ddl : SqlDdl} {db : Tabl
         have hk := hedges em hem
         unfold ddlHasKey at hk
         simp only [Bool.and_eq_true] at hk
-        exact ⟨satisfiesDdl_allNotNull_of_ddlAllNotNull hk.1 hsat,
-               satisfiesDdl_pairwise_of_ddlHasUniqueOn hk.2 hsat⟩
+        refine ⟨satisfiesDdl_allNotNull_of_ddlAllNotNull hk.1 hsat,
+               satisfiesDdl_pairwise_of_ddlHasUniqueOn hk.2 hsat, ?_, ?_⟩
+        · intro hu
+          have h := hunch em hem
+          rw [hu] at h
+          simp only [Bool.not_true, Bool.false_or, List.contains_iff_mem] at h
+          exact hsat _ h
+        · intro ha
+          have h := hacyc em hem
+          rw [ha] at h
+          simp only [Bool.not_true, Bool.false_or, List.contains_iff_mem] at h
+          exact hsat _ h
 
 private theorem satisfiesDdl_fk_of_ddlHasNonNullFk {α : Type} [DecidableEq α]
     {ddl : SqlDdl} {db : Tables α} {table : String} {cols : List String}
@@ -322,9 +354,7 @@ private theorem satisfiesDdl_fk_of_ddlHasNonNullFk {α : Type} [DecidableEq α]
     simp only [List.mem_map] at hv
     obtain ⟨col, hcol, rfl⟩ := hv
     exact hrow_nn col hcol
-  | notNull _ _ => simp at hcPred
-  | primaryKey _ _ => simp at hcPred
-  | unique _ _ => simp at hcPred
+  | notNull _ _ | primaryKey _ _ | unique _ _ | acyclic _ _ _ | unchained _ _ _ => simp at hcPred
 
 /-- **Soundness of `checkRefIntegrityDdl`:** if `ddl` passes `checkRefIntegrityDdl m ddl`
 and `db` satisfies `ddl`, then `db` satisfies `RefIntegrity m db`. -/

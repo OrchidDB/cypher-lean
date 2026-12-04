@@ -131,6 +131,15 @@ theorem ResultContract_optimizeFor {m : Mapping} {q : Query} (h : ResultContract
 2. **Disjoint-Endpoint / Non-Chainable Elimination (`recTrailStep_nonchainable_ge2`, `evalRecTrail_nonchainable_one`, `evalRecTrail_nonchainable_ge2`)**: Whenever no target row's key can match any edge's source key, no trail of length `≥ 2` exists — so `minDepth = 1` reduces identically to a **single non-recursive 1-hop join**, and `minDepth ≥ 2` reduces identically to the **empty relation `[]`**.
 3. **Bounded-Depth Acyclic DAG Reduction (`recTrailStep_dag_rank_nil`)**: Whenever a rank function strictly increases across every edge and is bounded above by `B`, no trail exceeds length `B - rank curKey`, reducing `WITH RECURSIVE` identically to a non-recursive union up to depth `B`.
 
+#### Declared relationship shapes and recursive `EXISTS`
+
+An edge mapping can declare two shapes of its relationship table, `(acyclic true)` and `(unchained true)`. `ValidDb` requires every declared shape to hold, and `checkValidDbDdl` requires the matching `acyclic` or `unchained` DDL constraint. SQL cannot state either one as a single-row `CHECK`, so a trigger or the application enforces it.
+
+- `unchained`: no relationship ends where another one starts. `recTrailReduceSql` then replaces `[:R*1..]` with a one-hop join and `[:R*2..]` with an empty table, in either direction. `hasNonChainable_of_validDb` supplies its hypothesis to `optimizeFor_correct`.
+- `acyclic`: the table has a topological order, so no trail can revisit a relationship. The PostgreSQL renderer drops the visited-relationship array from `WITH RECURSIVE` for these trails. `recTrailStep_eq_noHist_of_acyclic` proves that the recursion without history yields the same rows, and `recTrailStepNoHist_long_nil` that it terminates. On a layered graph with 5.6 million paths from one node, PostgreSQL counted them in 6.8 s instead of 16.8 s.
+
+`reachExists` (`CypherLean/Optimize/ReachExists.lean`) answers `WHERE (a)-[:R*]->(b)` and `EXISTS { MATCH (a)-[:R*]->(b) }` by deduplicated reachability (`Sql.Item.reach`, `WITH RECURSIVE ... UNION`) instead of enumerating trails. It needs no declaration: on every valid database, an edge id determines its row, and `reachExists_sound` follows from `exists_trail_iff_reachable`. On a complete graph with 5 nodes, the reachability query took 0.15 s, and the trail query did not finish within 60 s.
+
 #### Inner join predicate placement
 
 At SQL serialization, the compiler turns a cross join into `INNER JOIN ... ON` when a WHERE conjunct reads the new relation and an earlier relation and all referenced columns are in scope. Predicates that only filter one relation stay in WHERE. Existing `LEFT JOIN` conditions retain their null-extension semantics. The Lean theorem `planJoinPredicates_sound` proves equality of the filtered FROM rows, including their multiplicities and modeled order.

@@ -1145,6 +1145,7 @@ partial def renderSelect (d : Dialect) (m : Mapping) (outer : Stack) (want : Opt
         fromSql := fromSql ++ [s!"(SELECT {comma exprs} FROM {ident n}) AS {a}"]
         level := level ++ [cols.map fun (n, t) => (n, ⟨s!"{a}.{ident n}", t⟩)]
       | .recTrail .. | .magicRecTrail .. => unsupported d "variable-length trail"
+      | .reach .. => unsupported d "recursive reachability"
     let stack := outer ++ [level]
     let ord := match ords with
       | [] => emptyOrd d

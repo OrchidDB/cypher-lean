@@ -668,8 +668,12 @@ private def anchorConditions (keys : List String) (filters : List (Nat × String
   (if keys.isEmpty then ["FALSE"] else keys.map (fun k => s!"({k}) IS NOT NULL")) ++
   filters.filterMap (fun (i, rhs) => keys[i]?.map fun k => s!"({k}) = ({rhs})")
 
+/-- `history` keeps the visited-relationship array that stops a trail from reusing
+a relationship. Over a table declared `acyclic` no trail can revisit one, so the
+plain recursion computes the same rows and terminates
+(`Sql.recTrailStep_eq_noHist_of_acyclic`, `Sql.recTrailStepNoHist_long_nil`). -/
 private def recTrail (t : Trail) (anchor : String) (magicKeys : List String)
-    (prior : List (List String)) (filters : List (Nat × String)) : String :=
+    (prior : List (List String)) (filters : List (Nat × String)) (history : Bool := true) : String :=
   let cols := magicKeys ++ t.targetCols.map ("t." ++ ·)
   let edge := ident "_e"
   let target := ident "_t"
@@ -685,15 +689,39 @@ private def recTrail (t : Trail) (anchor : String) (magicKeys : List String)
   let exclusions := prior.filterMap fun ids =>
     let eqs := t.edgeId.zipWith (fun c v => s!"{column edge c} = ({v})") ids
     if eqs.isEmpty then none else some s!"NOT ({conjunction eqs})"
-  let conditions := [s!"NOT (({eid}) = ANY({visited}))"] ++ keyConditions ++ exclusions
-  s!"WITH RECURSIVE \"__rec\" (\"_depth\", \"_visited\", {comma (cols.map ident)}) AS (\n" ++
+  let conditions := (if history then [s!"NOT (({eid}) = ANY({visited}))"] else []) ++
+    keyConditions ++ exclusions
+  let condition := if conditions.isEmpty then "TRUE" else conjunction conditions
+  let visitedCol := if history then "\"_visited\", " else ""
+  let visitedNext := if history then s!"{visited} || ({eid}), " else ""
+  s!"WITH RECURSIVE \"__rec\" (\"_depth\", {visitedCol}{comma (cols.map ident)}) AS (\n" ++
     s!"  {anchor}\n  UNION ALL\n" ++
-    s!"  SELECT {column recursive "_depth"} + 1, {visited} || ({eid}), {comma project}\n" ++
+    s!"  SELECT {column recursive "_depth"} + 1, {visitedNext}{comma project}\n" ++
     s!"  FROM \"__rec\" AS {recursive}\n" ++
     s!"  INNER JOIN {ident t.edgeTable} AS {edge} ON {near}\n" ++
     s!"  INNER JOIN {ident t.targetTable} AS {target} ON {far}\n" ++
-    s!"  WHERE {conjunction conditions}\n)\n" ++
+    s!"  WHERE {condition}\n)\n" ++
     s!"SELECT {comma (cols.map ident)} FROM \"__rec\" WHERE \"_depth\" >= {t.minDepth}"
+
+/-- Distinct keys reachable from `keys` in one or more steps. `UNION` removes
+repeated keys, so the recursion ends once no new key is reached. -/
+private def reach (et : String) (near far : List String) (tt : String) (tk : List String)
+    (keys : List String) : String :=
+  let edge := ident "_e"
+  let target := ident "_t"
+  let recursive := ident "_r"
+  let cols := comma (tk.map fun c => ident ("t." ++ c))
+  let project := comma (tk.map (column target))
+  let far := conjunction (equalColumns edge far target tk)
+  let start := conjunction (near.zipWith (fun c k => s!"{column edge c} = ({k})") keys)
+  let step := conjunction (equalColumns recursive (tk.map ("t." ++ ·)) edge near)
+  s!"WITH RECURSIVE \"__reach\" ({cols}) AS (\n" ++
+    s!"  SELECT {project}\n  FROM {ident et} AS {edge}\n" ++
+    s!"  INNER JOIN {ident tt} AS {target} ON {far}\n  WHERE {start}\n  UNION\n" ++
+    s!"  SELECT {project}\n  FROM \"__reach\" AS {recursive}\n" ++
+    s!"  INNER JOIN {ident et} AS {edge} ON {step}\n" ++
+    s!"  INNER JOIN {ident tt} AS {target} ON {far}\n)\n" ++
+    s!"SELECT {cols} FROM \"__reach\""
 
 private def fnUsesNumeric : AggFn → Bool
   | .sum | .avg => true
@@ -720,6 +748,7 @@ private partial def itemUsesRandom : Item → Bool
       prior.any (·.any exprUsesRandom) || filters.any (exprUsesRandom ∘ Prod.snd)
   | .magicRecTrail seed _ _ _ _ _ _ _ _ filters =>
     queryUsesRandom seed || filters.any (exprUsesRandom ∘ Prod.snd)
+  | .reach _ _ _ _ _ keys => keys.any exprUsesRandom
   | .table _ => false
 
 private partial def queryUsesRandom : Select → Bool
@@ -986,8 +1015,10 @@ private partial def renderItem (m : Mapping) (s : TypeStack) (pos : Nat)
       let prior ← prior.mapM (·.mapM render)
       let cols ← sc.mapM fun (n,e) => do pure s!"{← render e} AS {ident n}"
       let where_ := conjunction (anchorConditions keys filters)
-      let anchor := s!"SELECT 0 AS \"_depth\", ARRAY[]::TEXT[] AS \"_visited\", {comma cols} WHERE {where_}"
-      pure ("LATERAL " ++ paren (recTrail ⟨et, near, far, eid, tt, tk, tc, depth⟩ anchor [] prior filters))
+      let history := !(prior.isEmpty && m.acyclicTrail et near far eid)
+      let visited := if history then "ARRAY[]::TEXT[] AS \"_visited\", " else ""
+      let anchor := s!"SELECT 0 AS \"_depth\", {visited}{comma cols} WHERE {where_}"
+      pure ("LATERAL " ++ paren (recTrail ⟨et, near, far, eid, tt, tk, tc, depth⟩ anchor [] prior filters history))
     | .magicRecTrail seed et near far eid tt tk tc depth kf =>
       let seed ← renderSelect m s.dropLast seed
       let filters ← kf.mapM fun (i,v) => do pure (i, ← render v)
@@ -998,8 +1029,12 @@ private partial def renderItem (m : Mapping) (s : TypeStack) (pos : Nat)
       let anchorKeys := keys.map (column mk)
       let where_ := conjunction (anchorConditions anchorKeys filters)
       let on := conjunction (equalColumns mk keys target tk)
-      let anchor := s!"SELECT 0 AS \"_depth\", ARRAY[]::TEXT[] AS \"_visited\", {comma anchorCols} FROM ({seed}) AS {mk} INNER JOIN {ident tt} AS {target} ON {on} WHERE {where_}"
-      pure (paren (recTrail ⟨et, near, far, eid, tt, tk, tc, depth⟩ anchor keys [] filters))
+      let history := !m.acyclicTrail et near far eid
+      let visited := if history then "ARRAY[]::TEXT[] AS \"_visited\", " else ""
+      let anchor := s!"SELECT 0 AS \"_depth\", {visited}{comma anchorCols} FROM ({seed}) AS {mk} INNER JOIN {ident tt} AS {target} ON {on} WHERE {where_}"
+      pure (paren (recTrail ⟨et, near, far, eid, tt, tk, tc, depth⟩ anchor keys [] filters history))
+    | .reach et near far tt tk sk =>
+      pure ("LATERAL " ++ paren (reach et near far tt tk (← sk.mapM render)))
   pure s!"{relation} AS {a}"
 
 private partial def renderSelect (m : Mapping) (outer : TypeStack) (q : Select) :

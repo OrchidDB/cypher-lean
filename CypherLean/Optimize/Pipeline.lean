@@ -8,12 +8,19 @@ import CypherLean.Optimize.MagicSets
 import CypherLean.Optimize.JoinElim
 import CypherLean.Optimize.OuterToInner
 import CypherLean.Optimize.ExistsSemijoin
+import CypherLean.Optimize.ReachExists
+import CypherLean.Optimize.SchemaShapes
 
 /-!
 # The certified SQL optimization pipeline
 
 `optimizeFor m q` is what the compiler emits after lowering:
 
+0. `recTrailReduceChecked m (unchainedTrails m)` replaces trails over relationship
+   tables declared `unchained` with a one-hop join or an empty table, and
+   `reachExistsChecked m`: an `EXISTS` subquery that only asks whether a node key
+   is reachable by an unbounded trail becomes deduplicated reachability
+   (`reachExists`, proved exact on valid databases by `reachExists_sound`);
 1. `decorrelateChecked m`:
    - correlated `COUNT` subqueries become grouped `LEFT JOIN`s (`countDecorrelate`,
      proved exact by `countDecorrelate_sound`),
@@ -27,7 +34,6 @@ import CypherLean.Optimize.ExistsSemijoin
    The result is kept only when it passes the proved output checker `checkOutput m`, so
    the static `ResultContract` is re-established by `checkOutput_sound` rather than assumed;
 2. `joinElimChecked` and `optionalElimChecked` remove redundant joins using mapping keys;
-3. `recTrailReduceChecked` reduces degenerate recursive trails;
 4. `optimizeSql`: the derivation-emitting filter simplifier (`optimization_correct`).
 
 All steps preserve rows, multiplicities and order on valid databases satisfying referential integrity, the declared
@@ -92,8 +98,9 @@ theorem ResultContract_joinElimChecked {m : Mapping} {q : Query} (h : ResultCont
 
 /-- Decorrelate joins, eliminate redundant joins, reduce degenerate trails, and simplify filters. -/
 def optimizeFor (m : Mapping) (q : Query) : Query :=
-  let joins := joinElimChecked m (decorrelateChecked m q)
-  optimizeSql (recTrailReduceChecked m [] (optionalElimChecked m joins))
+  let shaped := reachExistsChecked m (recTrailReduceChecked m (unchainedTrails m) q)
+  let joins := joinElimChecked m (decorrelateChecked m shaped)
+  optimizeSql (optionalElimChecked m joins)
 
 /-- **`optimizeFor_correct`**: the full SQL optimizer preserves rows, multiplicities
 and order on every valid database satisfying referential integrity. -/
@@ -101,18 +108,20 @@ theorem optimizeFor_correct {α : Type} [Scalar α] [DecidableEq α]
     (m : Mapping) (db : Tables α) (hv : ValidDb m db) (href : RefIntegrity m db) (q : Query) :
     evalQuery db (optimizeFor m q) = evalQuery db q := by
   rw [optimizeFor, optimization_correct,
-    recTrailReduceChecked_correct m db [] (hasNonChainable_nil db),
     optionalElimChecked_correct m db hv, joinElimChecked_correct m db hv href,
-    decorrelateChecked_correct]
+    decorrelateChecked_correct, reachExistsChecked_correct m db hv,
+    recTrailReduceChecked_correct m db _ (hasNonChainable_of_validDb hv)]
 
 theorem optimizeFor_outputNames (m : Mapping) (q : Query) :
     (optimizeFor m q).outputNames = q.outputNames := by
-  rw [optimizeFor, optimizeSql_outputNames, recTrailReduceChecked_outputNames,
-    optionalElimChecked_outputNames, joinElimChecked_outputNames, decorrelateChecked_outputNames]
+  rw [optimizeFor, optimizeSql_outputNames,
+    optionalElimChecked_outputNames, joinElimChecked_outputNames, decorrelateChecked_outputNames,
+    reachExistsChecked_outputNames, recTrailReduceChecked_outputNames]
 
 theorem ResultContract_optimizeFor {m : Mapping} {q : Query} (h : ResultContract m q) :
     ResultContract m (optimizeFor m q) :=
-  ResultContract_optimize (ResultContract_recTrailReduceChecked
-    (ResultContract_optionalElimChecked (ResultContract_joinElimChecked (ResultContract_decorrelateChecked h))))
+  ResultContract_optimize (ResultContract_optionalElimChecked (ResultContract_joinElimChecked
+    (ResultContract_decorrelateChecked (ResultContract_reachExistsChecked
+      (ResultContract_recTrailReduceChecked h)))))
 
 end CypherLean.Sql

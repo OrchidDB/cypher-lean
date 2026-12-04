@@ -1489,7 +1489,7 @@ theorem hasUniqueKeys_of_validDb {α : Type} {m : Mapping} {db : Tables α}
   · obtain ⟨rfl, rfl⟩ := Prod.mk.inj heq
     exact uniqueKeyOn_of_pairwise (hv.1 nm hnm).2
   · obtain ⟨rfl, rfl⟩ := Prod.mk.inj heq
-    exact uniqueKeyOn_of_pairwise (hv.2 em hem).2
+    exact uniqueKeyOn_of_pairwise (hv.2 em hem).2.1
 
 /-- Flatten top-level `AND` conjunctions into a list of conjuncts. -/
 def flattenAnd : Expr → List Expr
@@ -2044,23 +2044,26 @@ theorem ResultContract_optionalElimSqlChecked {m : Mapping}
     Pass 3: Executable SQL Non-Chainable Recursive Trail Reduction
     ============================================================================ -/
 
+/-- A recursive trail named by `(edgeTable, near, far, targetTable, targetKey)`. -/
+abbrev ChainSpec := String × List String × List String × String × List String
+
 /-- Database-level non-chainability assumption for a list of
-`(edgeTable, near, targetTable, targetKey)` tuples: no target row's key can match
-any edge row's `near` key. -/
+`(edgeTable, near, far, targetTable, targetKey)` tuples: no target row reached by
+an edge starts another edge (`Optimize.Chainless`). -/
 def HasNonChainable {α : Type} [DecidableEq α] (db : Tables α)
-    (nc : List (String × List String × String × List String)) : Prop :=
-  ∀ et near tt tk, (et, near, tt, tk) ∈ nc →
-    ∀ tr ∈ db tt, ∀ er ∈ db et, keyEq (tk.map tr) (near.map er) = false
+    (nc : List ChainSpec) : Prop :=
+  ∀ et near far tt tk, (et, near, far, tt, tk) ∈ nc →
+    Optimize.Chainless (db et) (db tt) near far tk
 
 theorem hasNonChainable_nil {α : Type} [DecidableEq α] (db : Tables α) :
-    HasNonChainable db [] := fun _ _ _ _ h => by cases h
+    HasNonChainable db [] := fun _ _ _ _ _ h => by cases h
 
 /-- Syntactic or schema-declared non-chainability check:
 either `near` and `tk` have different arities (always non-chainable on every database),
-or `(et, near, tt, tk)` is listed in `nc`. -/
-def isNonChainableCheck (nc : List (String × List String × String × List String))
-    (et : String) (near : List String) (tt : String) (tk : List String) : Bool :=
-  near.length != tk.length || nc.contains (et, near, tt, tk)
+or `(et, near, far, tt, tk)` is listed in `nc`. -/
+def isNonChainableCheck (nc : List ChainSpec)
+    (et : String) (near far : List String) (tt : String) (tk : List String) : Bool :=
+  near.length != tk.length || nc.contains (et, near, far, tt, tk)
 
 /-- Non-recursive empty derived table matching `recTrail`'s `"t." ++ c` schema. -/
 def emptyRecTrailItem (tt : String) (tc : List String) (lvl : Nat) : Item :=
@@ -2096,14 +2099,14 @@ def zeroHopTrailSelect (sk : List Expr) (sc : List (String × Expr)) : Select :=
 
 /-- Item-level non-chainable reduction for empty-result recursive trails (`minDepth ≥ 2` or
 empty `srcKey`). Preserves `evalItem` identically without needing outer column checks. -/
-def reduceEmptyRecTrailItem (nc : List (String × List String × String × List String))
+def reduceEmptyRecTrailItem (nc : List ChainSpec)
     (lvl : Nat) : Item → Item
-  | it@(.recTrail et near _ _ tt tk tc minD sk _ _ _) =>
-    if sk.isEmpty || (decide (2 ≤ minD) && isNonChainableCheck nc et near tt tk) then
+  | it@(.recTrail et near far _ tt tk tc minD sk _ _ _) =>
+    if sk.isEmpty || (decide (2 ≤ minD) && isNonChainableCheck nc et near far tt tk) then
       emptyRecTrailItem tt tc lvl
     else it
-  | it@(.magicRecTrail _ et near _ _ tt tk tc minD _) =>
-    if decide (2 ≤ minD) && isNonChainableCheck nc et near tt tk then
+  | it@(.magicRecTrail _ et near far _ tt tk tc minD _) =>
+    if decide (2 ≤ minD) && isNonChainableCheck nc et near far tt tk then
       emptyMagicRecTrailItem tt tk tc lvl
     else it
   | it => it
@@ -2121,7 +2124,7 @@ abbrev namedExprsFlatBelowLevel (bound : Nat) (sc : List (String × Expr)) : Boo
 
 /-- Find and reduce one non-chainable `minDepth = 0` or `minDepth = 1` `.recTrail`
 FROM item inside a `Select` at scope level `lvl`. -/
-def findRecTrailReduce (nc : List (String × List String × String × List String)) (lvl : Nat)
+def findRecTrailReduce (nc : List ChainSpec) (lvl : Nat)
     (items : List (Expr × String)) (filter : List Expr) (grp : Option (List Expr)) :
     List From → List From → Option (List From)
   | _, [] => none
@@ -2134,7 +2137,7 @@ def findRecTrailReduce (nc : List (String × List String × String × List Strin
       optExprsAllCols (some lvl) (onlyColsPred lvl pos allowed) (lvl + 1) grp &&
       fromsAllCols (some lvl) (onlyColsPred lvl pos allowed) lvl post
     let baseOk :=
-      isNonChainableCheck nc et near tt tk &&
+      isNonChainableCheck nc et near far tt tk &&
       prior.isEmpty && kf.isEmpty && !sk.isEmpty &&
       sk.length == near.length && far.length == tk.length &&
       decide tc.Nodup && exprsBelowLevel (lvl + 1) sk && outerOk
@@ -2150,7 +2153,7 @@ def findRecTrailReduce (nc : List (String × List String × String × List Strin
         (pre ++ [.item (.recTrail et near far eid tt tk tc minD sk sc prior kf)]) post
   | pre, f :: post => findRecTrailReduce nc lvl items filter grp (pre ++ [f]) post
 
-def recTrailReduceStep (nc : List (String × List String × String × List String)) (lvl : Nat) :
+def recTrailReduceStep (nc : List ChainSpec) (lvl : Nat) :
     Select → Option Select
   | .mk d items froms filter grp ord off lim =>
     match findRecTrailReduce nc lvl items filter grp [] froms with
@@ -2158,7 +2161,7 @@ def recTrailReduceStep (nc : List (String × List String × String × List Strin
     | none => none
   | .unionAll .. => none
 
-def recTrailReduceLoop (nc : List (String × List String × String × List String)) (lvl : Nat) :
+def recTrailReduceLoop (nc : List ChainSpec) (lvl : Nat) :
     Nat → Select → Select
   | 0, q => q
   | n + 1, q =>
@@ -2166,18 +2169,18 @@ def recTrailReduceLoop (nc : List (String × List String × String × List Strin
     | some q' => recTrailReduceLoop nc lvl n q'
     | none => q
 
-def recTrailReduceOnSelect (nc : List (String × List String × String × List String)) (lvl : Nat) :
+def recTrailReduceOnSelect (nc : List ChainSpec) (lvl : Nat) :
     Select → Select
   | q@(.mk _ _ froms _ _ _ _ _) => recTrailReduceLoop nc lvl froms.length q
   | q => q
 
 /-- **Pass 3:** Executable SQL non-chainable recursive trail reduction.
 Reduces eligible `recTrail` and `magicRecTrail` items bottom-up across the entire query. -/
-def recTrailReduceSql (nc : List (String × List String × String × List String)) (q : Query) : Query :=
+def recTrailReduceSql (nc : List ChainSpec) (q : Query) : Query :=
   q.transformBottomUp (reduceEmptyRecTrailItem nc) (recTrailReduceOnSelect nc) 0
 
 private theorem recTrailReduceStep_outputNames
-    (nc : List (String × List String × String × List String)) (lvl : Nat) :
+    (nc : List ChainSpec) (lvl : Nat) :
     ∀ {q q' : Select}, recTrailReduceStep nc lvl q = some q' → q'.outputNames = q.outputNames
   | .mk d items froms filter grp ord off lim, q', h => by
     simp only [recTrailReduceStep] at h
@@ -2187,7 +2190,7 @@ private theorem recTrailReduceStep_outputNames
   | .unionAll .., _, h => by simp [recTrailReduceStep] at h
 
 private theorem recTrailReduceLoop_outputNames
-    (nc : List (String × List String × String × List String)) (lvl : Nat) :
+    (nc : List ChainSpec) (lvl : Nat) :
     ∀ (n : Nat) (q : Select), (recTrailReduceLoop nc lvl n q).outputNames = q.outputNames
   | 0, _ => rfl
   | n + 1, q => by
@@ -2198,7 +2201,7 @@ private theorem recTrailReduceLoop_outputNames
       rw [recTrailReduceLoop_outputNames nc lvl n q', recTrailReduceStep_outputNames nc lvl h]
 
 theorem recTrailReduceSql_outputNames
-    (nc : List (String × List String × String × List String)) (q : Query) :
+    (nc : List ChainSpec) (q : Query) :
     (recTrailReduceSql nc q).outputNames = q.outputNames :=
   Select.transformBottomUp_outputNames _ _ (fun lvl q => by
     cases q with
@@ -2211,23 +2214,23 @@ section RecTrailReduceSound
 variable {α : Type} [Scalar α] [DecidableEq α]
 
 private theorem nonChainable_of_check {db : Tables α}
-    {nc : List (String × List String × String × List String)}
-    (hnc : HasNonChainable db nc) {et tt : String} {near tk : List String}
-    (hchk : isNonChainableCheck nc et near tt tk = true) :
-    ∀ tr ∈ db tt, ∀ er ∈ db et, keyEq (tk.map tr) (near.map er) = false := by
+    {nc : List ChainSpec}
+    (hnc : HasNonChainable db nc) {et tt : String} {near far tk : List String}
+    (hchk : isNonChainableCheck nc et near far tt tk = true) :
+    Optimize.Chainless (db et) (db tt) near far tk := by
   simp only [isNonChainableCheck, Bool.or_eq_true, bne_iff_ne] at hchk
   rcases hchk with hlen | hmem
-  · intro tr _ er _
+  · intro _ _ tr _ _ er _
     have hne : (tk.map tr).length ≠ (near.map er).length := by simp; exact Ne.symm hlen
     unfold keyEq
     rw [beq_false_of_ne hne, Bool.false_and]
-  · exact hnc et near tt tk (List.elem_iff.mp hmem)
+  · exact hnc et near far tt tk (List.elem_iff.mp hmem)
 
 private theorem evalRecTrailKeyFiltered_nonchainable_ge2
     (edges targets : List (Row α)) (near far eid tk : List String)
     (minD : Nat) (sk : List (Option α)) (sc : OutRow α)
     (prior : List (List (Option α))) (kvs : List (Nat × Option α))
-    (hdisj : ∀ tr ∈ targets, ∀ er ∈ edges, keyEq (tk.map tr) (near.map er) = false)
+    (hdisj : Optimize.Chainless edges targets near far tk)
     (hmin : 2 ≤ minD) :
     evalRecTrailKeyFiltered edges targets near far eid tk minD sk sc prior kvs = [] := by
   unfold evalRecTrailKeyFiltered
@@ -2237,8 +2240,9 @@ private theorem evalRecTrailKeyFiltered_nonchainable_ge2
     split
     · rfl
     · apply Optimize.evalRecTrail_nonchainable_ge2 _ _ near far eid tk minD sk sc prior _ hmin
-      intro tr htr er her
-      exact hdisj tr (List.mem_filter.mp htr).1 er (List.mem_filter.mp her).1
+      intro er her tr htr hk er' her'
+      exact hdisj er (List.mem_filter.mp her).1 tr (List.mem_filter.mp htr).1 hk er'
+        (List.mem_filter.mp her').1
 
 private theorem evalRecTrailKeyFiltered_empty_sk
     (edges targets : List (Row α)) (near far eid tk : List String)
@@ -2263,7 +2267,7 @@ private theorem evalItem_emptyDerived (db : Tables α) (S : Stack α) (cur : Lev
   simp [hnil, orderRows_nil, window]
 
 private theorem reduceEmptyRecTrailItem_sound {db : Tables α}
-    {nc : List (String × List String × String × List String)}
+    {nc : List ChainSpec}
     (hnc : HasNonChainable db nc) (S : Stack α) (cur : Level α) :
     ∀ it : Item, evalItem db S cur (reduceEmptyRecTrailItem nc S.length it) = evalItem db S cur it
   | .recTrail et near far eid tt tk tc minD sk sc prior kf => by
@@ -2294,12 +2298,12 @@ private theorem reduceEmptyRecTrailItem_sound {db : Tables α}
         (nonChainable_of_check hnc hchk) hmin]
       rfl
     · rfl
-  | .table _ | .derived _ | .lateral _ | .unnest _ => rfl
+  | .table _ | .derived _ | .lateral _ | .unnest _ | .reach .. => rfl
 
 /-! #### Column-restricted row agreement framing for replacing one FROM item -/
 
 /-- Two stacks agree everywhere except at `(lvl, pos)`, where rows agree on all columns in `allowed`. -/
-private def StackAgreeAt (lvl pos : Nat) (allowed : List String) (d : Nat) (S₁ S₂ : Stack α) : Prop :=
+def StackAgreeAt (lvl pos : Nat) (allowed : List String) (d : Nat) (S₁ S₂ : Stack α) : Prop :=
   S₁.length = d ∧ S₂.length = d ∧ lvl ≤ d ∧
   (∀ l, l ≠ lvl → S₁[l]? = S₂[l]?) ∧
   (∀ lv₁, S₁[lvl]? = some lv₁ →
@@ -2307,7 +2311,7 @@ private def StackAgreeAt (lvl pos : Nat) (allowed : List String) (d : Nat) (S₁
       (∀ p, p ≠ pos → lv₁[p]? = lv₂[p]?) ∧
       (∀ r₁, lv₁[pos]? = some r₁ → ∃ r₂, lv₂[pos]? = some r₂ ∧ ∀ c ∈ allowed, r₁ c = r₂ c))
 
-private theorem stackAgreeAt_spec (db : Tables α) (lvl pos : Nat) (allowed : List String) :
+theorem stackAgreeAt_spec (db : Tables α) (lvl pos : Nat) (allowed : List String) :
     MapColsSpec db (some lvl) (onlyColsPred lvl pos allowed) Expr.col (StackAgreeAt lvl pos allowed) :=
   MapColsSpec.of_col
     (fun d S₁ S₂ lv ⟨hl1, hl2, hle, hne, hlvl⟩ hns => by
@@ -2363,7 +2367,7 @@ private theorem stackAgreeAt_spec (db : Tables α) (lvl pos : Nat) (allowed : Li
       · rw [hne l hl])
 
 /-- Two levels at position `pos` have the same length, agree at all `p ≠ pos`, and agree on `allowed` at `pos`. -/
-private def LevelAgreeAt (pos : Nat) (allowed : List String) (lv₁ lv₂ : Level α) : Prop :=
+def LevelAgreeAt (pos : Nat) (allowed : List String) (lv₁ lv₂ : Level α) : Prop :=
   lv₁.length = lv₂.length ∧
   (∀ p, p ≠ pos → lv₁[p]? = lv₂[p]?) ∧
   (∀ r₁, lv₁[pos]? = some r₁ → ∃ r₂, lv₂[pos]? = some r₂ ∧ ∀ c ∈ allowed, r₁ c = r₂ c)
@@ -2386,7 +2390,7 @@ private theorem levelAgreeAt_append {pos : Nat} {allowed : List String}
     · rw [List.getElem?_append_right (by omega)] at hr₁
       exact ⟨r₁, by rw [List.getElem?_append_right (by omega), ← hlen]; exact hr₁, fun _ _ => rfl⟩
 
-private theorem stackAgreeAt_snoc {pos : Nat} {allowed : List String}
+theorem stackAgreeAt_snoc {pos : Nat} {allowed : List String}
     (S : Stack α) {lv₁ lv₂ : Level α} (h : LevelAgreeAt pos allowed lv₁ lv₂) :
     StackAgreeAt S.length pos allowed (S.length + 1) (S ++ [lv₁]) (S ++ [lv₂]) := by
   refine ⟨by simp, by simp, Nat.le_succ _, ?_, ?_⟩
@@ -2833,7 +2837,7 @@ private theorem zip_map_snd_eq_self {β : Type} :
 private theorem evalRecTrail_nonchainable_zero (edges targets : List (Row α))
     (near far eid tk : List String) (sk : List (Option α)) (sc : OutRow α)
     (prior : List (List (Option α)))
-    (hdisj : ∀ tr ∈ targets, ∀ er ∈ edges, keyEq (tk.map tr) (near.map er) = false) :
+    (hdisj : Optimize.Chainless edges targets near far tk) :
     evalRecTrail edges targets near far eid tk 0 sk sc prior =
       if sk.any Option.isNone || sk.isEmpty then []
       else [lookupCell sc] ++ recTrailStep edges targets near far eid tk 1 sk prior := by
@@ -2865,7 +2869,7 @@ private theorem evalRecTrail_nonchainable_zero (edges targets : List (Row α))
       simpa [List.flatMap_cons] using hcongr
 
 private theorem findRecTrailReduce_sound {db : Tables α}
-    {nc : List (String × List String × String × List String)}
+    {nc : List ChainSpec}
     (hnc : HasNonChainable db nc) (S : Stack α)
     (d : Bool) (items : List (Expr × String)) (filter : List Expr) (grp : Option (List Expr))
     (ord : List (Nat × GraphIR.SortDir × GraphIR.NullsOrder)) (off : Nat) (lim : Option Nat) :
@@ -3015,9 +3019,14 @@ private theorem findRecTrailReduce_sound {db : Tables α}
       have := findRecTrailReduce_sound hnc S d items filter grp ord off lim post
         (pre0 ++ [.item (.magicRecTrail seed et near far eid tt tk tc minD kf)]) froms' h
       simpa [List.append_assoc] using this
+    | reach et near far tt tk sk =>
+      simp only [findRecTrailReduce] at h
+      have := findRecTrailReduce_sound hnc S d items filter grp ord off lim post
+        (pre0 ++ [.item (.reach et near far tt tk sk)]) froms' h
+      simpa [List.append_assoc] using this
 
 private theorem recTrailReduceStep_sound {db : Tables α}
-    {nc : List (String × List String × String × List String)}
+    {nc : List ChainSpec}
     (hnc : HasNonChainable db nc) (S : Stack α) :
     ∀ {q q' : Select}, recTrailReduceStep nc S.length q = some q' →
       evalSelect db S q' = evalSelect db S q
@@ -3031,7 +3040,7 @@ private theorem recTrailReduceStep_sound {db : Tables α}
   | .unionAll .., _, h => by simp [recTrailReduceStep] at h
 
 private theorem recTrailReduceLoop_sound {db : Tables α}
-    {nc : List (String × List String × String × List String)}
+    {nc : List ChainSpec}
     (hnc : HasNonChainable db nc) (S : Stack α) :
     ∀ (n : Nat) (q : Select), evalSelect db S (recTrailReduceLoop nc S.length n q) = evalSelect db S q
   | 0, _ => rfl
@@ -3045,7 +3054,7 @@ private theorem recTrailReduceLoop_sound {db : Tables α}
 /-- **`recTrailReduceSql_sound`**: reducing non-chainable `WITH RECURSIVE` trails to
 non-recursive SQL preserves exact `evalQuery db` semantics (rows, multiplicities, and order). -/
 theorem recTrailReduceSql_sound {db : Tables α}
-    {nc : List (String × List String × String × List String)}
+    {nc : List ChainSpec}
     (hnc : HasNonChainable db nc) (q : Query) :
     evalQuery db (recTrailReduceSql nc q) = evalQuery db q :=
   evalSelect_transformBottomUp (reduceEmptyRecTrailItem_sound hnc)
@@ -3066,23 +3075,23 @@ end RecTrailReduceSound
 
 /-- Checked non-chainable recursive trail reduction preserving `ResultContract m`. -/
 def recTrailReduceChecked (m : Mapping)
-    (nc : List (String × List String × String × List String)) (q : Query) : Query :=
+    (nc : List ChainSpec) (q : Query) : Query :=
   checkedQuery m q (recTrailReduceSql nc q)
 
 theorem recTrailReduceChecked_correct {α : Type} [Scalar α] [DecidableEq α]
     (m : Mapping) (db : Tables α)
-    (nc : List (String × List String × String × List String))
+    (nc : List ChainSpec)
     (hnc : HasNonChainable db nc) (q : Query) :
     evalQuery db (recTrailReduceChecked m nc q) = evalQuery db q :=
   checkedQuery_preserves (evalQuery db) (recTrailReduceSql_sound hnc q)
 
 theorem recTrailReduceChecked_outputNames (m : Mapping)
-    (nc : List (String × List String × String × List String)) (q : Query) :
+    (nc : List ChainSpec) (q : Query) :
     (recTrailReduceChecked m nc q).outputNames = q.outputNames :=
   checkedQuery_preserves Select.outputNames (recTrailReduceSql_outputNames nc q)
 
 theorem ResultContract_recTrailReduceChecked {m : Mapping}
-    {nc : List (String × List String × String × List String)} {q : Query}
+    {nc : List ChainSpec} {q : Query}
     (h : ResultContract m q) :
     ResultContract m (recTrailReduceChecked m nc q) :=
   ResultContract_checkedQuery h

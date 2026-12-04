@@ -116,6 +116,77 @@ private def fixtures (path : System.FilePath) : IO (List WireValue) := do
     if line.trim.isEmpty then pure none
     else some <$> IO.ofExcept (parseFixtureJson line)
 
+/-- Declared `acyclic` and `unchained` relationship tables change the SQL, not the rows. -/
+private def shapeRegressions : IO Unit := do
+  let shapesText ← IO.FS.readFile "tests/fixtures/shapes.sexp"
+  let plainText := (shapesText.replace "(acyclic true)" "").replace "(unchained true)" ""
+  IO.ofExcept do
+    let shapes : Mapping ← SExpr.decode shapesText >>= fromWire?
+    let plain : Mapping ← SExpr.decode plainText >>= fromWire?
+    let db : Tables Elaborate.CypherScalar := fun table =>
+      let row (columns : List (String × Elaborate.CypherScalar)) : Row Elaborate.CypherScalar :=
+        fun column => columns.lookup column
+      let person (id : Int) := row [("tenant", .int 1), ("id", .int id), ("display_name", .string "P")]
+      let edge (a b : String) (id src dst : Int) := row [("id", .int id), ("tenant", .int 1), (a, .int src), (b, .int dst)]
+      match table with
+      | "people" => [person 1, person 2, person 3, person 4, person 5]
+      | "follows" => [1, 2, 3, 4, 5].zip [(1, 2), (1, 3), (2, 4), (3, 4), (3, 4)] |>.map
+          fun (id, src, dst) => edge "src" "dst" id src dst
+      | "mentors" => [1, 2, 3].zip [(1, 3), (1, 4), (2, 4)] |>.map
+          fun (id, src, dst) => edge "mentor" "mentee" id src dst
+      | _ => []
+    let compileWith (m : Mapping) (query : String) : Except String Sql.Query := do
+      compileOptimized ⟨← elaborateCypher m (← parseWire query), m⟩
+    for query in ["MATCH (a:Person)-[:FOLLOWS*]->(b:Person) RETURN a.id AS a, b.id AS b",
+        "MATCH (a:Person)<-[:FOLLOWS*0..]-(b:Person) RETURN a.id AS a, b.id AS b",
+        "MATCH (a:Person)-[:MENTORS*]->(b:Person) RETURN a.id AS a, b.id AS b",
+        "MATCH (a:Person)<-[:MENTORS*0..]-(b:Person) RETURN a.id AS a, b.id AS b",
+        "MATCH (a:Person)-[:MENTORS*2..]->(b:Person) RETURN a.id AS a, b.id AS b"] do
+      let shaped ← compileWith shapes query
+      let reference ← compileWith plain query
+      require (Sql.evalQuery db shaped == Sql.evalQuery db reference)
+        s!"declared relationship shapes changed the rows of {query}"
+      let sql ← Sql.renderPostgres shapes shaped
+      require ((sql.splitOn "_visited").length == 1)
+        s!"a declared relationship shape left trail history in {query}"
+      if (query.splitOn "MENTORS").length > 1 then
+        require ((sql.splitOn "RECURSIVE").length == 1)
+          s!"an unchained relationship kept a recursive trail in {query}"
+    let undeclared ← Sql.renderPostgres plain
+      (← compileWith plain "MATCH (a:Person)-[:FOLLOWS*]->(b:Person) RETURN a.id AS a")
+    require ((undeclared.splitOn "_visited").length > 1)
+      "an undeclared relationship table lost its trail history"
+
+/-- Recursive `EXISTS` to a bound node is answered by deduplicated reachability. -/
+private def reachRegressions : IO Unit := do
+  let trailsText ← IO.FS.readFile "tests/fixtures/trails.sexp"
+  IO.ofExcept do
+    let trailsMapping : Mapping ← SExpr.decode trailsText >>= fromWire?
+    let trailsDb : Tables Elaborate.CypherScalar := fun table =>
+      let row (columns : List (String × Elaborate.CypherScalar)) : Row Elaborate.CypherScalar :=
+        fun column => columns.lookup column
+      let person (id : Int) := row [("tenant", .int 1), ("id", .int id), ("display_name", .string "P")]
+      let follow (id src dst : Int) := row [("id", .int id), ("tenant", .int 1), ("src", .int src), ("dst", .int dst)]
+      match table with
+      | "people" => [person 1, person 2, person 3, person 4]
+      | "follows" => [follow 1 1 2, follow 2 2 1, follow 3 2 3, follow 4 2 3]
+      | _ => []
+    let compileTrails (query : String) : Except String Sql.Query := do
+      compileOptimized ⟨← elaborateCypher trailsMapping (← parseWire query), trailsMapping⟩
+    let reachSql ← compileTrails
+      "MATCH (a:Person), (b:Person) WHERE (a)-[:FOLLOWS*]->(b) RETURN a.id AS a, b.id AS b"
+    let reachWire := SExpr.encode (reachSql.wireWithJoins ⟨Sql.planJoinPredicates, some trailsMapping⟩ [])
+    require ((reachWire.splitOn "(reach").length > 1)
+      "a recursive EXISTS to a bound node was not answered by reachability"
+    let pairs := (Sql.evalQuery trailsDb reachSql).map fun row => row.map (·.2)
+    let expected : List (List (Option Elaborate.CypherScalar)) := [(1, 1), (1, 2), (1, 3), (2, 1), (2, 2), (2, 3)].map
+      fun (a, b) => [some (.int a), some (.int b)]
+    require (pairs == expected) "recursive EXISTS reachability returned the wrong pairs"
+    let trailSql ← compileTrails
+      "MATCH (a:Person), (b:Person) MATCH (a)-[:FOLLOWS*]->(b) RETURN a.id AS a, b.id AS b"
+    require ((Sql.evalQuery trailsDb trailSql).length == 10)
+      "a variable-length MATCH to a bound node lost trail multiplicity"
+
 private def regressions : IO Unit := do
   let text ← IO.FS.readFile "examples/mapping.sexp"
   IO.ofExcept do
@@ -313,4 +384,6 @@ def main : IO Unit := do
   for fixture in compiler do
     if ← checkCompile fixture then compiled := compiled + 1
   regressions
+  reachRegressions
+  shapeRegressions
   IO.println s!"Passed {parser.length} parser fixtures and {compiled} compilation fixtures"
