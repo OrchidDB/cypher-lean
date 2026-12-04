@@ -10,6 +10,7 @@ import CypherLean.Optimize.OuterToInner
 import CypherLean.Optimize.ExistsSemijoin
 import CypherLean.Optimize.ReachExists
 import CypherLean.Optimize.SchemaShapes
+import CypherLean.Optimize.ReachDirection
 
 /-!
 # The certified SQL optimization pipeline
@@ -20,7 +21,9 @@ import CypherLean.Optimize.SchemaShapes
    tables declared `unchained` with a one-hop join or an empty table, and
    `reachExistsChecked m`: an `EXISTS` subquery that only asks whether a node key
    is reachable by an unbounded trail becomes deduplicated reachability
-   (`reachExists`, proved exact on valid databases by `reachExists_sound`);
+   (`reachExists`, proved exact on valid databases by `reachExists_sound`), and
+   `reachDirectionChecked m choose` asks such a reachability backwards from the
+   bound target when `choose` prefers it (`reachDirection_sound`, for every `choose`);
 1. `decorrelateChecked m`:
    - correlated `COUNT` subqueries become grouped `LEFT JOIN`s (`countDecorrelate`,
      proved exact by `countDecorrelate_sound`),
@@ -96,32 +99,59 @@ theorem ResultContract_joinElimChecked {m : Mapping} {q : Query} (h : ResultCont
 
 /-! ## The pipeline -/
 
-/-- Decorrelate joins, eliminate redundant joins, reduce degenerate trails, and simplify filters. -/
-def optimizeFor (m : Mapping) (q : Query) : Query :=
-  let shaped := reachExistsChecked m (recTrailReduceChecked m (unchainedTrails m) q)
+/-- Decorrelate joins, eliminate redundant joins, reduce degenerate trails, and
+simplify filters. `choose` picks among plans already proved equivalent, so it
+affects only cost: every theorem below holds for every `choose`. -/
+def optimizeWith (m : Mapping) (choose : ReachChooser) (q : Query) : Query :=
+  let shaped := reachDirectionChecked m choose
+    (reachExistsChecked m (recTrailReduceChecked m (unchainedTrails m) q))
   let joins := joinElimChecked m (decorrelateChecked m shaped)
   optimizeSql (optionalElimChecked m joins)
 
-/-- **`optimizeFor_correct`**: the full SQL optimizer preserves rows, multiplicities
-and order on every valid database satisfying referential integrity. -/
-theorem optimizeFor_correct {α : Type} [Scalar α] [DecidableEq α]
-    (m : Mapping) (db : Tables α) (hv : ValidDb m db) (href : RefIntegrity m db) (q : Query) :
-    evalQuery db (optimizeFor m q) = evalQuery db q := by
-  rw [optimizeFor, optimization_correct,
+/-- **`optimizeWith_correct`**: the full SQL optimizer preserves rows, multiplicities
+and order on every valid database satisfying referential integrity, whatever
+`choose` decides. -/
+theorem optimizeWith_correct {α : Type} [Scalar α] [DecidableEq α]
+    (m : Mapping) (db : Tables α) (hv : ValidDb m db) (href : RefIntegrity m db)
+    (choose : ReachChooser) (q : Query) :
+    evalQuery db (optimizeWith m choose q) = evalQuery db q := by
+  rw [optimizeWith, optimization_correct,
     optionalElimChecked_correct m db hv, joinElimChecked_correct m db hv href,
-    decorrelateChecked_correct, reachExistsChecked_correct m db hv,
+    decorrelateChecked_correct, reachDirectionChecked_correct m db hv href,
+    reachExistsChecked_correct m db hv,
     recTrailReduceChecked_correct m db _ (hasNonChainable_of_validDb hv)]
 
-theorem optimizeFor_outputNames (m : Mapping) (q : Query) :
-    (optimizeFor m q).outputNames = q.outputNames := by
-  rw [optimizeFor, optimizeSql_outputNames,
+theorem optimizeWith_outputNames (m : Mapping) (choose : ReachChooser) (q : Query) :
+    (optimizeWith m choose q).outputNames = q.outputNames := by
+  rw [optimizeWith, optimizeSql_outputNames,
     optionalElimChecked_outputNames, joinElimChecked_outputNames, decorrelateChecked_outputNames,
-    reachExistsChecked_outputNames, recTrailReduceChecked_outputNames]
+    reachDirectionChecked_outputNames, reachExistsChecked_outputNames,
+    recTrailReduceChecked_outputNames]
+
+theorem ResultContract_optimizeWith {m : Mapping} {choose : ReachChooser} {q : Query}
+    (h : ResultContract m q) : ResultContract m (optimizeWith m choose q) :=
+  ResultContract_optimize (ResultContract_optionalElimChecked (ResultContract_joinElimChecked
+    (ResultContract_decorrelateChecked (ResultContract_reachDirectionChecked
+      (ResultContract_reachExistsChecked (ResultContract_recTrailReduceChecked h))))))
+
+/-- The default plan choice: every reachability runs forward. -/
+def forwardReach : ReachChooser := fun _ _ _ _ _ => false
+
+/-- The optimizer without statistics. -/
+def optimizeFor (m : Mapping) (q : Query) : Query :=
+  optimizeWith m forwardReach q
+
+theorem optimizeFor_correct {α : Type} [Scalar α] [DecidableEq α]
+    (m : Mapping) (db : Tables α) (hv : ValidDb m db) (href : RefIntegrity m db) (q : Query) :
+    evalQuery db (optimizeFor m q) = evalQuery db q :=
+  optimizeWith_correct m db hv href _ q
+
+theorem optimizeFor_outputNames (m : Mapping) (q : Query) :
+    (optimizeFor m q).outputNames = q.outputNames :=
+  optimizeWith_outputNames m _ q
 
 theorem ResultContract_optimizeFor {m : Mapping} {q : Query} (h : ResultContract m q) :
     ResultContract m (optimizeFor m q) :=
-  ResultContract_optimize (ResultContract_optionalElimChecked (ResultContract_joinElimChecked
-    (ResultContract_decorrelateChecked (ResultContract_reachExistsChecked
-      (ResultContract_recTrailReduceChecked h)))))
+  ResultContract_optimizeWith h
 
 end CypherLean.Sql

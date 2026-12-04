@@ -187,6 +187,44 @@ private def reachRegressions : IO Unit := do
     require ((Sql.evalQuery trailsDb trailSql).length == 10)
       "a variable-length MATCH to a bound node lost trail multiplicity"
 
+private def statisticsRegressions : IO Unit := do
+  let trailsText ← IO.FS.readFile "tests/fixtures/trails.sexp"
+  let statsText ← IO.FS.readFile "tests/fixtures/trails.stats.sexp"
+  IO.ofExcept do
+    let m : Mapping ← SExpr.decode trailsText >>= fromWire?
+    let stats : Statistics ← SExpr.decode statsText >>= fromWire?
+    stats.validate m
+    let db : Tables Elaborate.CypherScalar := fun table =>
+      let row (columns : List (String × Elaborate.CypherScalar)) : Row Elaborate.CypherScalar :=
+        fun column => columns.lookup column
+      let person (id : Int) := row [("tenant", .int 1), ("id", .int id), ("display_name", .string "P")]
+      let follow (id src dst : Int) := row [("id", .int id), ("tenant", .int 1), ("src", .int src), ("dst", .int dst)]
+      match table with
+      | "people" => [person 1, person 2, person 3, person 4, person 5]
+      | "follows" => [follow 1 1 2, follow 2 2 1, follow 3 2 3, follow 4 2 3, follow 5 4 5, follow 6 5 4]
+      | _ => []
+    let query := "MATCH (a:Person), (b:Person) WHERE (a)-[:FOLLOWS*]->(b) RETURN a.id AS a, b.id AS b"
+    let plan ← elaborateCypher m (← parseWire query)
+    let forward ← compileOptimized ⟨plan, m⟩
+    let backward ← compileOptimized ⟨plan, m⟩ (stats.reachChooser m)
+    let wire (q : Sql.Query) := SExpr.encode (q.wireWithJoins ⟨Sql.planJoinPredicates, some m⟩ [])
+    require (wire forward != wire backward)
+      "statistics that favor backward reachability did not change the plan"
+    require (wire forward == wire (← compileOptimized ⟨plan, m⟩ (Statistics.reachChooser {} m)))
+      "empty statistics changed the plan"
+    require (Sql.evalQuery db forward == Sql.evalQuery db backward)
+      "backward reachability returned different rows"
+    let pairs := (Sql.evalQuery db backward).map fun row => row.map (·.2)
+    let expected : List (List (Option Elaborate.CypherScalar)) :=
+      [(1, 1), (1, 2), (1, 3), (2, 1), (2, 2), (2, 3), (4, 4), (4, 5), (5, 4), (5, 5)].map
+        fun (a, b) => [some (.int a), some (.int b)]
+    require (pairs == expected) "backward reachability returned the wrong pairs"
+    let unknown : Statistics := { tables := [{ name := "missing" }] }
+    require (!(unknown.validate m).isOk) "statistics for an unknown table were accepted"
+    let descending : ColumnStats := { name := "id", histogram := [.num 5, .num 1] }
+    let badHistogram : Statistics := { tables := [{ name := "people", columns := [descending] }] }
+    require (!(badHistogram.validate m).isOk) "a descending histogram was accepted"
+
 private def regressions : IO Unit := do
   let text ← IO.FS.readFile "examples/mapping.sexp"
   IO.ofExcept do
@@ -386,4 +424,5 @@ def main : IO Unit := do
   regressions
   reachRegressions
   shapeRegressions
+  statisticsRegressions
   IO.println s!"Passed {parser.length} parser fixtures and {compiled} compilation fixtures"

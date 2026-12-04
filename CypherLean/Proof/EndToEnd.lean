@@ -52,20 +52,23 @@ private theorem lowerWithHistoryElision_verified {req : Request} {q : Sql.Query}
       rw [← Optimize.elideDisjointHistory_sound (graphOf req.mapping db) req.plan]
       exact eval db hv
 
-/-- Lower a Graph IR request and run the certified SQL optimizer. -/
-def compileOptimized (req : Request) : Except String Sql.Query := do
+/-- Lower a Graph IR request and run the certified SQL optimizer. `choose`,
+usually `Statistics.reachChooser`, picks among plans proved equivalent. -/
+def compileOptimized (req : Request) (choose : Sql.ReachChooser := Sql.forwardReach) :
+    Except String Sql.Query := do
   let q ← lowerWithHistoryElision req
-  pure (Sql.optimizeFor req.mapping q)
+  pure (Sql.optimizeWith req.mapping choose q)
 
 /-- Optimized SQL IR for a renderer that checks its input itself. -/
-def compileOptimizedUnchecked (req : Request) : Except String Sql.Query := do
+def compileOptimizedUnchecked (req : Request) (choose : Sql.ReachChooser := Sql.forwardReach) :
+    Except String Sql.Query := do
   let q ← lowerPlanUnchecked req.mapping (Optimize.elideDisjointHistory req.plan) <|>
     lowerPlanUnchecked req.mapping req.plan
-  pure (Sql.optimizeFor req.mapping q)
+  pure (Sql.optimizeWith req.mapping choose q)
 
-/-- End-to-end verified Graph IR → Optimized SQL IR theorem. -/
-theorem compileOptimized_verified {req : Request} {q' : Sql.Query}
-    (h : compileOptimized req = .ok q') :
+/-- End-to-end verified Graph IR → Optimized SQL IR theorem, for every plan choice. -/
+theorem compileOptimized_verified {req : Request} {choose : Sql.ReachChooser} {q' : Sql.Query}
+    (h : compileOptimized req choose = .ok q') :
     ResultContract req.mapping q' ∧ req.plan.root.resultNames = some q'.outputNames ∧
       ∀ {α} [Scalar α] [DecidableEq α] (db : Tables α),
         ValidDb req.mapping db → RefIntegrity req.mapping db →
@@ -73,10 +76,10 @@ theorem compileOptimized_verified {req : Request} {q' : Sql.Query}
   simp only [compileOptimized, bind_ok, pure_ok] at h
   obtain ⟨q, hq, rfl⟩ := h
   obtain ⟨hc, hn, heval⟩ := lowerWithHistoryElision_verified hq
-  refine ⟨ResultContract_optimizeFor hc, ?_, ?_⟩
-  · rw [optimizeFor_outputNames]; exact hn
+  refine ⟨ResultContract_optimizeWith hc, ?_, ?_⟩
+  · rw [optimizeWith_outputNames]; exact hn
   · intro α _ _ db hv href
-    rw [optimizeFor_correct req.mapping db hv href q]
+    rw [optimizeWith_correct req.mapping db hv href choose q]
     exact heval db hv
 
 /-- Full end-to-end Cypher AST → Graph IR → SQL IR → Optimized SQL IR compiler. -/

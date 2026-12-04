@@ -63,6 +63,7 @@ Decisions (2026-11-27):
   - `ExistsSemijoin.lean` (`existsSemijoin_sound`): first-witness `EXISTS` evaluation (`LIMIT 1`, drops redundant `DISTINCT` / `ORDER BY`)
   - `SchemaShapes.lean`: edge mappings may declare `acyclic` and `unchained` relationship tables, which `ValidDb` and the DDL checker enforce. `hasNonChainable_of_validDb` lets `recTrailReduceSql` run on `unchained` tables, and `recTrailStep_eq_noHist_of_acyclic` and `recTrailStepNoHist_long_nil` justify the PostgreSQL renderer dropping trail history on `acyclic` tables
   - `ReachExists.lean` (`reachExists_sound`): an `EXISTS` subquery over an unbounded trail that reads only the trail's target key becomes deduplicated reachability (`Sql.Item.reach`, `WITH RECURSIVE ... UNION`) on valid databases. Built on `exists_trail_iff_reachable`, with edge-id uniqueness taken from `ValidDb`. A variable-length hop to a bound node, as in `WHERE (a)-[:R*]->(b)`, elaborates to a fresh endpoint plus an identity filter, so it reaches this pass
+  - `ReachDirection.lean` (`reachDirection_sound`): a reachability `EXISTS` with both endpoints bound can run backward from the target. The proof holds for every direction chooser, so `Statistics.reachChooser` (`Statistics.lean`) picks the direction from fan-out estimates without affecting results
   - `Rewrite.lean` (`optimization_correct`): derivation-emitting filter simplifier
   - Plus `InnerJoin.lean` (inner join predicate placement during JSON serialization) and `RecTrailReduce.lean` (fixed-point reduction theorems: trail finiteness, disjoint-endpoint elimination, bounded-depth DAG reduction).
 - **Proved rewrites not yet wired into `optimizeFor`:**
@@ -112,6 +113,11 @@ list operations, and mappings with dependent tables and table functions.
 ### 3. Next verified SQL & graph optimizations
 Each rule joins `optimizeFor` once its proof preserves result rows,
 multiplicities, required order, and `ResultContract`.
+- **More statistics-driven choices:** every choice takes the form of
+  `ReachChooser`, a function the soundness theorem quantifies over. Next
+  candidates: use `frequent` and `histogram` to estimate the degree of a start
+  key bound to a literal, and choose between magic seeding and per-row
+  recursion from estimated seed counts.
 - **Wire the remaining proved rewrites into `optimizeFor`:** optional-branch
   elimination with DDL cardinality evidence (`OptionalElim.lean`). Derive
   `acyclic` from a `CHECK (source < target)` on an ordered key once `Scalar`
