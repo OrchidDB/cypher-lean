@@ -109,6 +109,14 @@ list operations, and mappings with dependent tables and table functions.
   variable-length trails (`*1..`), `WITH`, `DISTINCT`, `ORDER BY`, and
   `EXISTS { ... }`, working toward a general `elaboration_correct` over all
   queries `elaborate` accepts (including error preservation on `Except.error`).
+- **Variable-length trails need a bag statement:** Cypher's `trails`
+  enumerates depth-first (each trail, then its extensions), while Graph IR's
+  `walksFrom` enumerates trails grouped by length. The two lists are
+  permutations of each other, not equal. So `elaboration_correct` for `*min..max`
+  should relate them with `List.Perm`, and the end-to-end theorem holds under
+  the observable-order contract (`Sql.Observes`) rather than as list equality.
+  No Cypher-side trail lemma exists yet; start with `trails` ≈ `walksFrom`
+  stratified by length over `embedGraph`.
 - **Widen the compile-success guarantee** beyond `compileCypher_complete_hop`
   to the same clauses as they gain `end_to_end` theorems.
 
