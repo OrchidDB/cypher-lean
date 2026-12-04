@@ -23,6 +23,7 @@ import CypherLean
 #print axioms CypherLean.Sql.optimizeWith_correct
 #print axioms CypherLean.compileChosen_verified
 #print axioms CypherLean.compileChosen_observable
+#print axioms CypherLean.SExpr.decode_encode
 #print axioms CypherLean.compileOptimized_verified
 #print axioms CypherLean.end_to_end
 #print axioms CypherLean.end_to_end_match_hop_where_return
@@ -86,7 +87,7 @@ The clause proofs cover optional node and hop matches, grouping with COUNT, plai
 
 Standalone ORDER BY preserves the single projected row. For the frontend's anonymous node-pattern EXISTS case, Lean proves that the local binding preserves matched node IDs and that the generated semi-join retains exactly the rows accepted by the Cypher predicate. Scalar IN uses the same three-valued membership operation in both evaluators. [Ordering proof](CypherLean/Elaborate/MoreClauses.lean) · [Existence proofs](CypherLean/Elaborate/Existence.lean) · [Membership proof](CypherLean/Elaborate/Embed.lean)
 
-The output checker validates required table-function arguments inside nested FROM items, EXISTS predicates, and scalar subqueries. The S-expression codec round-trips booleans, null, and strings whose characters need no escaping. [Output checker](CypherLean/Output.lean) · [Codec proofs](CypherLean/SExpr.lean)
+The output checker validates required table-function arguments inside nested FROM items, EXISTS predicates, and scalar subqueries. The S-expression codec round-trips every canonical value: null, booleans, exact decimal numbers, strings with any characters (escapes included), and lists and maps at any depth (`decode_encode`). `decode` sorts map entries by key and rejects duplicate keys, so a map round-trips exactly when its keys are strictly ascending, which is the form `decode` itself produces. [Output checker](CypherLean/Output.lean) · [Codec proofs](CypherLean/SExpr.lean)
 
 ### 1. Graph IR → SQL IR lowering (`CypherLean/Proof/Output.lean`, `CypherLean/Proof/Plan.lean`)
 
