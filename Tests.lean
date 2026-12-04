@@ -587,6 +587,26 @@ def optimizationRegressions : IO Unit := do
       s!"contradiction elimination did not short-circuit to FALSE:\n{contraSql}"
     require (Sql.evalQuery db contraOpt == [])
       "contradictory query did not evaluate to empty"
+    -- PK-FK join elimination inside LEFT JOIN:
+    let optCountQuery := "MATCH (a:Person) OPTIONAL MATCH (a)-[:WORKS_AT]->(c:Company) RETURN a.name AS person, count(c) AS n"
+    let optCountPlan ← elaborateCypher m (← parseWire optCountQuery)
+    let optCountRaw ← lowerPlan m optCountPlan
+    let optCountOpt ← compileChosen ⟨optCountPlan, m⟩
+    let optCountSql ← Sql.renderPostgres m optCountOpt
+    require ((optCountSql.splitOn "\"companies\"").length == 1)
+      s!"LEFT JOIN PK-FK elimination kept redundant companies table:\n{optCountSql}"
+    require ((rowsOf optCountOpt).Perm (rowsOf optCountRaw))
+      "LEFT JOIN PK-FK elimination changed result rows"
+    -- PK self-join elimination:
+    let selfJoinQuery := "MATCH (a:Person), (b:Person) WHERE a.id = b.id AND a.tenant = b.tenant RETURN a.name AS aname, b.name AS bname"
+    let selfJoinPlan ← elaborateCypher m (← parseWire selfJoinQuery)
+    let selfJoinRaw ← lowerPlan m selfJoinPlan
+    let selfJoinOpt ← compileChosen ⟨selfJoinPlan, m⟩
+    let selfJoinSql ← Sql.renderPostgres m selfJoinOpt
+    require ((selfJoinSql.splitOn "\"people\"").length == 2)
+      s!"PK self-join elimination kept duplicate people scan:\n{selfJoinSql}"
+    require ((rowsOf selfJoinOpt).Perm (rowsOf selfJoinRaw) && !(rowsOf selfJoinOpt).isEmpty)
+      "PK self-join elimination changed result rows"
 
 def main : IO Unit := do
   let parser ← fixtures "tests/golden/parser.jsonl"

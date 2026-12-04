@@ -92,7 +92,7 @@ def StackRemap (lvl j i : Nat) (pairs : List (String × String)) (S1 S2 : Stack 
          pre.length = j ∧ i < j ∧ pre[i]? = some er ∧
          ∀ pk fk, (pk, fk) ∈ pairs → nr pk = er fk))
 
-private theorem StackRemap.push {lvl j i : Nat} {pairs : List (String × String)}
+theorem StackRemap.push {lvl j i : Nat} {pairs : List (String × String)}
     {S1 S2 : Stack α} (hs : StackRemap lvl j i pairs S1 S2) (hgt : lvl < S1.length)
     (lv : Level α) :
     StackRemap lvl j i pairs (S1 ++ [lv]) (S2 ++ [lv]) := by
@@ -110,7 +110,7 @@ private theorem StackRemap.push {lvl j i : Nat} {pairs : List (String × String)
     rw [List.getElem?_append_left (by omega)]
     exact h2
 
-private theorem StackRemap.append_at {lvl j i : Nat} {pairs : List (String × String)}
+theorem StackRemap.append_at {lvl j i : Nat} {pairs : List (String × String)}
     {S : Stack α} (hlvl : S.length = lvl) {pre post : Level α} {nr er : Row α}
     (hp : pre.length = j) (hij : i < j) (her : pre[i]? = some er)
     (hkv : ∀ pk fk, (pk, fk) ∈ pairs → nr pk = er fk) :
@@ -130,7 +130,7 @@ private theorem StackRemap.append_at {lvl j i : Nat} {pairs : List (String × St
     rw [List.getElem?_append_right (by omega), show lvl - S.length = 0 by omega]
     simp
 
-private theorem StackRemap.append_nil {lvl j i : Nat} {pairs : List (String × String)}
+theorem StackRemap.append_nil {lvl j i : Nat} {pairs : List (String × String)}
     {S : Stack α} (hlvl : S.length = lvl) :
     StackRemap lvl j i pairs (S ++ [[]]) (S ++ [[]]) := by
   refine ⟨by simp, fun l _ => rfl, fun lv1 h1 => ?_⟩
@@ -140,7 +140,7 @@ private theorem StackRemap.append_nil {lvl j i : Nat} {pairs : List (String × S
   refine ⟨[], ?_, Or.inl ⟨rfl, rfl⟩⟩
   rw [List.getElem?_append_right (by omega), show lvl - S.length = 0 by omega]; simp
 
-private theorem StackRemap.extend_top {lvl j i : Nat} {pairs : List (String × String)}
+theorem StackRemap.extend_top {lvl j i : Nat} {pairs : List (String × String)}
     {S1 S2 : Stack α} {lv1 lv2 : Level α}
     (hs : StackRemap lvl j i pairs (S1 ++ [lv1]) (S2 ++ [lv2])) (ext : Level α)
     (hne_nil : S1.length = lvl → lv1 ≠ []) :
@@ -266,13 +266,13 @@ private theorem lookupCol_remap (db : Tables α) {lvl j i : Nat} {pairs : List (
 
 /-! ## Evaluation preservation under `remap` via `MapColsSpec` -/
 
-private def RemapRel (lvl j i : Nat) (pairs : List (String × String))
+def RemapRel (lvl j i : Nat) (pairs : List (String × String))
     (d : Nat) (S1 S2 : Stack α) : Prop :=
   S1.length = d ∧ lvl ≤ d ∧
   (d = lvl → S1 = S2) ∧
   (lvl < d → StackRemap lvl j i pairs S1 S2)
 
-private theorem remap_spec (db : Tables α) (lvl j i : Nat) (pairs : List (String × String)) :
+theorem remap_spec (db : Tables α) (lvl j i : Nat) (pairs : List (String × String)) :
     MapColsSpec db (some lvl) (onlyKeyPred lvl j (pairs.map Prod.fst))
       (remapCol lvl j i pairs) (RemapRel lvl j i pairs) where
   push d S1 S2 lv hR hns := by
@@ -296,7 +296,7 @@ private theorem remap_spec (db : Tables α) (lvl j i : Nat) (pairs : List (Strin
       · exact hlt (by omega)
     exact lookupCol_remap db hs grp2 l p c hok
 
-private theorem remapItems_eval (db : Tables α) (lvl j i : Nat) (pairs : List (String × String)) :
+theorem remapItems_eval (db : Tables α) (lvl j i : Nat) (pairs : List (String × String)) :
     ∀ (its : List Item) (S : Stack α) (lv1 lv2 : Level α),
       S.length = lvl → lv1 ≠ [] →
       StackRemap lvl j i pairs (S ++ [lv1]) (S ++ [lv2]) →
@@ -463,7 +463,7 @@ theorem joinElim_outputNames (m : Mapping) (q : Query) :
 section
 variable {α : Type} [Scalar α] [DecidableEq α]
 
-private theorem evalFroms_tablePositions (db : Tables α) (S : Stack α) :
+theorem evalFroms_tablePositions (db : Tables α) (S : Stack α) :
     ∀ (fs : List From) (pos : Nat) (acc : List (Level α)),
       (∀ a ∈ acc, a.length = pos) →
       ∀ i t, (i, t) ∈ tablePositions pos fs →
@@ -507,7 +507,7 @@ private theorem evalFroms_tablePositions (db : Tables α) (S : Stack α) :
     have ⟨hlt, hget⟩ := evalFroms_tablePositions db S rest (pos + is.length) _ hacc' i t hmem
     exact ⟨by simp [fromsWidth, width, From.width] at hlt ⊢; omega, by simpa [evalFroms] using hget⟩
 
-private theorem findFkEdges_spec {m : Mapping} {edgeTbl nodeTbl : String}
+theorem findFkEdges_spec {m : Mapping} {edgeTbl nodeTbl : String}
     {pairs : List (String × String)} (h : pairs ∈ findFkEdges m edgeTbl nodeTbl) :
     (m.nodes.map (·.label)).Nodup ∧
     ∃ nm ∈ m.nodes, ∃ em ∈ m.edges,
@@ -544,7 +544,7 @@ private theorem findFkEdges_spec {m : Mapping} {edgeTbl nodeTbl : String}
     · cases hnm
   · simp [hnd] at h
 
-private theorem unique_node_by_label : ∀ {ns : List NodeMapping}, (ns.map (·.label)).Nodup →
+theorem unique_node_by_label : ∀ {ns : List NodeMapping}, (ns.map (·.label)).Nodup →
     ∀ {n1 n2 : NodeMapping}, n1 ∈ ns → n2 ∈ ns → n1.label = n2.label → n1 = n2
   | [], _, _, _, h1, _, _ => by cases h1
   | x :: xs, hnd, n1, n2, h1, h2, hl => by
@@ -556,7 +556,7 @@ private theorem unique_node_by_label : ∀ {ns : List NodeMapping}, (ns.map (·.
     · exfalso; exact hnd.1 ⟨n1, h1, hl⟩
     · exact unique_node_by_label hnd.2 h1 h2 hl
 
-private theorem hasAllKeyEqs_implies_keyEq {db : Tables α} {S : Stack α} {lv : Level α}
+theorem hasAllKeyEqs_implies_keyEq {db : Tables α} {S : Stack α} {lv : Level α}
     {i j : Nat} {er nr : Row α} {filter : List Expr}
     (hi : lv[i]? = some er) (hj : lv[j]? = some nr)
     (hholds : holdsAll db (S ++ [lv]) filter = true) :
@@ -674,7 +674,7 @@ private theorem findElimSplit_spec {m : Mapping} {lvl : Nat}
       | magicRecTrail _ _ _ _ _ _ _ _ _ _ => simp only [findElimSplit] at h; have := ih h; simpa [List.append_assoc] using this
       | reach _ _ _ _ _ _ => simp only [findElimSplit] at h; have := ih h; simpa [List.append_assoc] using this
 
-private theorem remapPost_eval_aux (db : Tables α) (lvl j i : Nat) (pairs : List (String × String))
+theorem remapPost_eval_aux (db : Tables α) (lvl j i : Nat) (pairs : List (String × String))
     (S : Stack α) (pre : Level α) (nr er : Row α)
     (hS : S.length = lvl) (hpre : pre.length = j) (hij : i < j) (her : pre[i]? = some er)
     (hkv : ∀ pk fk, (pk, fk) ∈ pairs → nr pk = er fk) :
@@ -865,7 +865,7 @@ private theorem remapPost_eval_aux (db : Tables α) (lvl j i : Nat) (pairs : Lis
       congr 1; funext e1
       rw [remapPost_eval_aux db lvl j i pairs S pre nr er hS hpre hij her hkv r0 (ext0 ++ e1) hf0.2]
 
-private theorem remapPost_eval (db : Tables α) (lvl j i : Nat) (pairs : List (String × String))
+theorem remapPost_eval (db : Tables α) (lvl j i : Nat) (pairs : List (String × String))
     (fs : List From) (S : Stack α) (pre : Level α) (nr er : Row α)
     (hS : S.length = lvl) (hpre : pre.length = j) (hij : i < j) (her : pre[i]? = some er)
     (hkv : ∀ pk fk, (pk, fk) ∈ pairs → nr pk = er fk)
