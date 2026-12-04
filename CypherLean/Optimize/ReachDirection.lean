@@ -395,14 +395,14 @@ private theorem isEmpty_single (db : Tables α) (S : Stack α) (items : List (Ex
 
 private theorem simplify_exists_shape (d : Bool) (items : List (Expr × String)) (froms : List From)
     (filter : List Expr) (ord : List (Nat × GraphIR.SortDir × GraphIR.NullsOrder))
-    (lim : Option Nat) (hlim : lim ≠ some 0) :
+    (lim : Option Nat) (hlim : lim ≠ some 0) (hrec : froms.any From.isRecursive = true) :
     simplifyExistsSub (.mk d items froms filter none ord 0 lim) =
       .mk false items froms filter none [] 0 (some 1) := by
   cases lim with
-  | none => rfl
+  | none => simp [simplifyExistsSub, hrec]
   | some n => cases n with
     | zero => exact absurd rfl hlim
-    | succ _ => rfl
+    | succ _ => simp [simplifyExistsSub, hrec]
 
 /-- On a valid database with referential integrity, both endpoints of a
 reversible relationship table are keys of the node table. -/
@@ -461,7 +461,7 @@ theorem evalSelect_reachReverseSub_isEmpty {m : Mapping} {db : Tables α}
             (.mk d items [.item (.reach et far near tt tk es)] _ none ord 0 lim),
           ← evalSelect_isEmpty_simplifyExistsSub db S
             (.mk d items [.item (.reach et near far tt tk sk)] _ none ord 0 lim),
-          simplify_exists_shape _ _ _ _ _ _ hlim, simplify_exists_shape _ _ _ _ _ _ hlim,
+          simplify_exists_shape _ _ _ _ _ _ hlim rfl, simplify_exists_shape _ _ _ _ _ _ hlim rfl,
           isEmpty_single, isEmpty_single]
         congr 1
         simp only [evalItem]

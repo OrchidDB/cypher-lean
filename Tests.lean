@@ -274,6 +274,15 @@ private def statisticsRegressions : IO Unit := do
     let ePlain ← compileChosen ⟨← elaborateCypher m (← parseWire existsQuery), m⟩
     let eJoined ← compileChosen ⟨← elaborateCypher m (← parseWire existsQuery), m⟩ (joinStats.planChoice m)
     require (Sql.evalQuery jobDb ePlain == Sql.evalQuery jobDb eJoined) "a reordered EXISTS changed the answer"
+    -- Non-recursive EXISTS / NOT EXISTS omits LIMIT 1 so PostgreSQL can pull it up into a Hash Semi/Anti-Join.
+    let ePlainSql ← Sql.renderPostgres m ePlain
+    require ((ePlainSql.splitOn "LIMIT 1").length == 1)
+      "non-recursive EXISTS emitted LIMIT 1, blocking PostgreSQL semi-join pull-up"
+    let notExistsQuery := "MATCH (a:Person) WHERE NOT EXISTS { MATCH (a)-[:WORKS_AT]->(:Company) } RETURN a.id AS a"
+    let neOpt ← compileChosen ⟨← elaborateCypher m (← parseWire notExistsQuery), m⟩
+    let neSql ← Sql.renderPostgres m neOpt
+    require ((neSql.splitOn "LIMIT 1").length == 1)
+      "non-recursive NOT EXISTS emitted LIMIT 1, blocking PostgreSQL anti-join pull-up"
     -- Four-hop self-loop chain: PK-FK elimination drops all intermediate vertices
     -- (and the target company when only its key is read), drops tautological key
     -- equalities, and reorders backward from the selective relationship.

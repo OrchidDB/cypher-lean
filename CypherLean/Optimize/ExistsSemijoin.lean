@@ -25,14 +25,31 @@ open CypherLean
 
 set_option linter.unusedSectionVars false
 
-/-- Simplify an `EXISTS` subquery to a first-witness semijoin (`LIMIT 1`, no
-`DISTINCT`, no `ORDER BY`) when it is ungrouped, has `offset = 0`, and does not
-force `LIMIT 0`. -/
+/-- Whether a `FROM` item is a recursive CTE that PostgreSQL cannot pull up into a
+hash semi/anti-join. -/
+def Item.isRecursive : Item → Bool
+  | .recTrail .. | .magicRecTrail .. | .reach .. => true
+  | _ => false
+
+/-- Whether a `FROM` entry contains a recursive CTE. -/
+def From.isRecursive : From → Bool
+  | .item i => i.isRecursive
+  | .leftJoin is _ => is.any Item.isRecursive
+
+/-- Simplify an `EXISTS` subquery by dropping redundant `DISTINCT` and `ORDER BY`
+when it is ungrouped, has `offset = 0`, and does not force `LIMIT 0`.
+For non-recursive subqueries, drop any positive `LIMIT` (`none`) so PostgreSQL's
+`pull_up_sublinks` can convert `EXISTS` / `NOT EXISTS` into a Hash Semi-Join or
+Hash Anti-Join instead of a per-row correlated `SubPlan`. For recursive CTE
+subqueries (which PostgreSQL cannot pull up), keep `LIMIT 1` to stop at the
+first witness. -/
 def simplifyExistsSub : Select → Select
   | .mk _ items froms filter none _ 0 lim =>
     match lim with
     | some 0 => .mk false items froms filter none [] 0 (some 0)
-    | _ => .mk false items froms filter none [] 0 (some 1)
+    | _ =>
+      let lim' := if froms.any From.isRecursive then some 1 else none
+      .mk false items froms filter none [] 0 lim'
   | q => q
 
 /-- Apply semijoin first-witness simplification to `EXISTS` predicates in an `Expr`. -/
@@ -129,10 +146,15 @@ theorem evalSelect_isEmpty_simplifyExistsSub (db : Tables α) (S : Stack α) (q 
         cases lim with
         | none =>
           simp only [simplifyExistsSub]
-          unfold evalSelect
-          rw [window_zero_isEmpty (some 1), window_zero_isEmpty none,
-            orderRows_isEmpty, orderRows_isEmpty]
-          cases d <;> simp [uniqueBy_isEmpty]
+          cases froms.any From.isRecursive <;> simp only [Bool.false_eq_true, ↓reduceIte]
+          · unfold evalSelect
+            rw [window_zero_isEmpty none, window_zero_isEmpty none,
+              orderRows_isEmpty, orderRows_isEmpty]
+            cases d <;> simp [uniqueBy_isEmpty]
+          · unfold evalSelect
+            rw [window_zero_isEmpty (some 1), window_zero_isEmpty none,
+              orderRows_isEmpty, orderRows_isEmpty]
+            cases d <;> simp [uniqueBy_isEmpty]
         | some n =>
           cases n with
           | zero =>
@@ -142,10 +164,15 @@ theorem evalSelect_isEmpty_simplifyExistsSub (db : Tables α) (S : Stack α) (q 
             simp
           | succ k =>
             simp only [simplifyExistsSub]
-            unfold evalSelect
-            rw [window_zero_isEmpty (some 1), window_zero_isEmpty (some (k + 1)),
-              orderRows_isEmpty, orderRows_isEmpty]
-            cases d <;> simp [uniqueBy_isEmpty]
+            cases froms.any From.isRecursive <;> simp only [Bool.false_eq_true, ↓reduceIte]
+            · unfold evalSelect
+              rw [window_zero_isEmpty none, window_zero_isEmpty (some (k + 1)),
+                orderRows_isEmpty, orderRows_isEmpty]
+              cases d <;> simp [uniqueBy_isEmpty]
+            · unfold evalSelect
+              rw [window_zero_isEmpty (some 1), window_zero_isEmpty (some (k + 1)),
+                orderRows_isEmpty, orderRows_isEmpty]
+              cases d <;> simp [uniqueBy_isEmpty]
 
 theorem evalExpr_existsSemijoin (db : Tables α) (S : Stack α) :
     ∀ (e : Expr), evalExpr db S [] (existsSemijoinExpr e) = evalExpr db S [] e
