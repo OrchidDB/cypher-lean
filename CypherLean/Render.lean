@@ -49,6 +49,29 @@ theorem literal_escaped (s : String) :
   unfold literal
   split <;> simp_all
 
+private theorem mem_escapeQuoted (quote : Char) (backslash : Bool) (x : Char) (chars : List Char) :
+    x ∈ escapeQuoted quote backslash chars ↔ x ∈ chars := by
+  induction chars with
+  | nil => simp [escapeQuoted]
+  | cons c cs ih =>
+    change x ∈ (if c = quote ∨ (backslash = true ∧ c = '\\') then [c, c] else [c]) ++
+      escapeQuoted quote backslash cs ↔ x ∈ c :: cs
+    rw [List.mem_append, ih]
+    split <;> simp
+
+/-- Escaping preserves the absence of NUL in identifier names. -/
+theorem ident_no_nul (s : String) (h : '\x00' ∉ s.toList) :
+    '\x00' ∉ (ident s).toList := by
+  change '\x00' ∉ '"' :: escapeQuoted '"' false s.toList ++ ['"']
+  simpa [mem_escapeQuoted] using h
+
+/-- Escaping preserves the absence of NUL in text, including escape strings. -/
+theorem literal_no_nul (s : String) (h : '\x00' ∉ s.toList) :
+    '\x00' ∉ (literal s).toList := by
+  unfold literal
+  by_cases he : s.contains '\\' = true <;>
+    simp [he, String.append, String.toList, mem_escapeQuoted] <;> exact h
+
 private def qualified (s : String) : String :=
   String.intercalate "." ((s.splitOn ".").map ident)
 private def alias (lvl pos : Nat) : String := ident s!"t{lvl}_{pos}"

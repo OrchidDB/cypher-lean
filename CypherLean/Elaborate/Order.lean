@@ -12,65 +12,91 @@ def nullableIntValue : Option Int → Value
   | none => .null
   | some i => .int i
 
-private def nullableIntLE : Option Int → Option Int → Bool
+private def nullableIntAscLE : Option Int → Option Int → Bool
   | _, none => true
   | none, some _ => false
   | some i, some j => decide (i ≤ j)
 
-private theorem nullableIntLE_trans (a b c : Option Int) :
-    nullableIntLE a b = true → nullableIntLE b c = true → nullableIntLE a c = true := by
-  cases a <;> cases b <;> cases c <;> simp [nullableIntLE] <;> omega
+private theorem nullableIntAscLE_trans (a b c : Option Int) :
+    nullableIntAscLE a b = true → nullableIntAscLE b c = true → nullableIntAscLE a c = true := by
+  cases a <;> cases b <;> cases c <;> simp [nullableIntAscLE] <;> omega
 
-private theorem nullableIntLE_total (a b : Option Int) :
-    (nullableIntLE a b || nullableIntLE b a) = true := by
-  cases a <;> cases b <;> simp [nullableIntLE] <;> omega
+private theorem nullableIntAscLE_total (a b : Option Int) :
+    (nullableIntAscLE a b || nullableIntAscLE b a) = true := by
+  cases a <;> cases b <;> simp [nullableIntAscLE] <;> omega
 
-private theorem compareKeys_nullableInt (a b : Option Int) :
-    (compareKeys [(nullableIntValue a, .asc)] [(nullableIntValue b, .asc)] != .gt) =
-      nullableIntLE a b := by
-  cases a <;> cases b <;>
-    simp [compareKeys, sortDirOrder, nullableIntValue, nullableIntLE, Value.order, Value.rank,
-      Value.isNumber, Value.orderNum, Value.cmpNum, compare, compareOfLessAndEq, Ordering.then]
-  rename_i i j
-  by_cases hlt : i < j
-  · simp [hlt, Int.le_of_lt hlt, show ¬ j ≤ i by omega]
-  · by_cases heq : i = j
-    · subst j
-      simp
-    · simp [hlt, heq, show ¬ i ≤ j by omega, show j ≤ i by omega]
+private def nullableIntLE (dir : Cypher.SortDir) (a b : Option Int) : Bool :=
+  match dir with
+  | .asc => nullableIntAscLE a b
+  | .desc => nullableIntAscLE b a
 
-private theorem cmpKeys_nullableInt (a b : Option Int) :
-    (cmpKeys [(.asc, .last)] [a.map CypherScalar.int] [b.map CypherScalar.int] == .lt) =
-      !nullableIntLE b a := by
-  cases a <;> cases b <;>
-    simp [cmpKeys, cmpKey, nullableIntLE]
-  change ((match Value.order (.int _) (.int _) with
-    | .eq => Ordering.eq | o => o) == .lt) = _
-  simp [Value.order, Value.rank, Value.isNumber, Value.orderNum, Value.cmpNum,
-    compare, compareOfLessAndEq]
-  rename_i i j
-  by_cases hlt : i < j
-  · simp [hlt, Int.le_of_lt hlt, show ¬ j ≤ i by omega]
-  · by_cases heq : i = j
-    · subst j
-      simp
-    · simp [hlt, heq, show ¬ i ≤ j by omega, show j ≤ i by omega]
+private theorem nullableIntLE_trans (dir : Cypher.SortDir) (a b c : Option Int) :
+    nullableIntLE dir a b = true → nullableIntLE dir b c = true → nullableIntLE dir a c = true := by
+  cases dir with
+  | asc => exact nullableIntAscLE_trans a b c
+  | desc => exact fun hab hbc => nullableIntAscLE_trans c b a hbc hab
+
+private theorem nullableIntLE_total (dir : Cypher.SortDir) (a b : Option Int) :
+    (nullableIntLE dir a b || nullableIntLE dir b a) = true := by
+  cases dir with
+  | asc => exact nullableIntAscLE_total a b
+  | desc => exact nullableIntAscLE_total b a
+
+private theorem compareKeys_nullableInt (dir : Cypher.SortDir) (a b : Option Int) :
+    (compareKeys [(nullableIntValue a, dir)] [(nullableIntValue b, dir)] != .gt) =
+      nullableIntLE dir a b := by
+  cases dir <;> cases a <;> cases b <;>
+    simp [compareKeys, sortDirOrder, nullableIntValue, nullableIntLE, nullableIntAscLE,
+      Value.order, Value.rank, Value.isNumber, Value.orderNum, Value.cmpNum, compare,
+      compareOfLessAndEq, Ordering.then, Ordering.swap]
+  all_goals
+    rename_i i j
+    by_cases hlt : i < j
+    · simp [hlt, Int.le_of_lt hlt, show ¬ j ≤ i by omega]
+    · by_cases heq : i = j
+      · subst j
+        simp
+      · simp [hlt, heq, show ¬ i ≤ j by omega, show j ≤ i by omega]
+
+private theorem cmpKeys_nullableInt (dir : Cypher.SortDir) (a b : Option Int) :
+    (cmpKeys [(elabSortDir dir, elabNullsOrder dir)]
+      [a.map CypherScalar.int] [b.map CypherScalar.int] == .lt) =
+      !nullableIntLE dir b a := by
+  cases dir <;> cases a <;> cases b <;>
+    simp [cmpKeys, cmpKey, nullableIntLE, nullableIntAscLE, elabSortDir, elabNullsOrder]
+  all_goals
+    change ((match Value.order (.int _) (.int _) with
+      | .eq => Ordering.eq | o => o) == .lt) = _
+    simp [Value.order, Value.rank, Value.isNumber, Value.orderNum, Value.cmpNum,
+      compare, compareOfLessAndEq]
+  · rename_i i j
+    by_cases hlt : i < j
+    · simp [hlt, show ¬ j ≤ i by omega]
+    · by_cases heq : i = j
+      · subst j; simp
+      · simp [hlt, heq, show j ≤ i by omega]
+  · rename_i i j
+    by_cases hlt : j < i
+    · simp [hlt, show ¬ i ≤ j by omega]
+    · by_cases heq : j = i
+      · subst j; simp
+      · simp [hlt, heq, show i ≤ j by omega]
 
 /-- Cypher sorts decorated rows with a stable merge sort. Graph IR sorts their
-corresponding rows with stable insertion sort. For one ascending nullable
+corresponding rows with stable insertion sort. For one nullable
 integer key, the two preserve the same row relation, including the order of ties. -/
 theorem sort_nullableInt_correct {α : Type} {R : α → BRow CypherScalar → Prop}
-    (key : α → Option Int) (den : Den CypherScalar)
+    (dir : Cypher.SortDir) (key : α → Option Int) (den : Den CypherScalar)
     {xs : List α} {ys : List (BRow CypherScalar)} (hrows : Forall2 R xs ys)
     (hkey : ∀ x y, R x y → cellOf (den y) = (key x).map CypherScalar.int) :
     Forall2 R
       (xs.mergeSort (fun a b =>
-        compareKeys [(nullableIntValue (key a), .asc)] [(nullableIntValue (key b), .asc)] != .gt))
-      (CypherLean.sortKeys [(den, .asc, .last)] ys) := by
+        compareKeys [(nullableIntValue (key a), dir)] [(nullableIntValue (key b), dir)] != .gt))
+      (CypherLean.sortKeys [(den, elabSortDir dir, elabNullsOrder dir)] ys) := by
   simp only [compareKeys_nullableInt]
-  rw [mergeSort_eq_sortBy (fun a b => nullableIntLE (key a) (key b))
-    (fun a b c => nullableIntLE_trans (key a) (key b) (key c))
-    (fun a b => nullableIntLE_total (key a) (key b))]
+  rw [mergeSort_eq_sortBy (fun a b => nullableIntLE dir (key a) (key b))
+    (fun a b c => nullableIntLE_trans dir (key a) (key b) (key c))
+    (fun a b => nullableIntLE_total dir (key a) (key b))]
   apply Forall2.sortBy_eq _ hrows
   intro a x b y ha hb
   simp only [CypherLean.sortKeys, List.map_cons, List.map_nil, hkey _ _ ha, hkey _ _ hb, cmpKeys_nullableInt]
@@ -97,14 +123,14 @@ private theorem cellOf_nullableInt {G : PGraph CypherScalar} {v : GVal CypherSca
     cases s <;> simp_all [ofCypherScalar, cellOf]
 
 private theorem evalProjection_ordered (E : Env) (rs : List Cypher.Row) (items : List Item)
-    (alias : String) (hnoAgg : itemsAgg items = false) :
-    evalProjection E rs (.mk false false items [(.var alias, .asc)] none none) =
+    (alias : String) (dir : Cypher.SortDir) (hnoAgg : itemsAgg items = false) :
+    evalProjection E rs (.mk false false items [(.var alias, dir)] none none) =
       (do
         let ps ← rs.mapM fun r => do
           let out ← evalItems E none r items
           pure (out, r, (none : Option (List Cypher.Row)))
         let keyed ← ps.mapM fun p => do
-          let ks ← Cypher.sortKeys E p.2.2 (p.1 ++ p.2.1) [(.var alias, .asc)]
+          let ks ← Cypher.sortKeys E p.2.2 (p.1 ++ p.2.1) [(.var alias, dir)]
           pure (ks, p)
         pure ((keyed.mergeSort fun a b => compareKeys a.1 b.1 != .gt).map
           fun p => (p.2.1, p.2.2.1))) := by
@@ -112,14 +138,14 @@ private theorem evalProjection_ordered (E : Env) (rs : List Cypher.Row) (items :
   simp only [Bool.false_eq_true, if_false, List.nil_append, applyDistinct,
     evalSkip, evalLimit, applyWindow, except_pure_bind, List.drop_zero, List.map_map, Function.comp_def]
 
-/-- An ascending ORDER BY on a projected nullable integer alias is preserved
+/-- An ORDER BY on a projected nullable integer alias is preserved
 for any already-verified prefix, with exact row correspondence. -/
 theorem orderedReturn_nullableInt_correct
     (G : PGraph CypherScalar) (params : List (String × Value)) (procs : Procs)
     {baseNode : GraphIR.Node} {t : List Cypher.Row} {grs : List (BRow CypherScalar)}
     (hbaseEval : eval G baseNode emptyRow = some grs)
     (hbaseRel : Forall2 (RowRel G) t grs)
-    (items : List Cypher.Item) (alias : String)
+    (items : List Cypher.Item) (alias : String) (dir : Cypher.SortDir)
     (hnoAgg : itemsAgg items = false)
     (hnd : (items.map fun | .mk _ n _ => n).Nodup)
     (hcore : ∀ it ∈ items, ∀ r gr, RowRel G r gr →
@@ -132,18 +158,18 @@ theorem orderedReturn_nullableInt_correct
       pure (⟨name, ← elabExpr e⟩ : ProjectionItem)) = .ok gitems)
     {rows : List Cypher.Row}
     (hret : evalClause ⟨embedGraph G, params, procs⟩ t
-      (.return (.mk false false items [(.var alias, .asc)] none none)) = .ok rows) :
+      (.return (.mk false false items [(.var alias, dir)] none none)) = .ok rows) :
     ∃ grows,
       CypherLean.run G ⟨cypherPolicy, .graphReturn (gitems.map ProjectionItem.alias) .rowSet
-        (.graphSort [⟨.binding alias, .asc, .last⟩]
+        (.graphSort [⟨.binding alias, elabSortDir dir, elabNullsOrder dir⟩]
           (.graphProject .replaceScope gitems .propagateError baseNode))⟩ = some grows ∧
       Forall2 (OutRowRel G) rows grows := by
   let E : Env := ⟨embedGraph G, params, procs⟩
   obtain ⟨fs, hfs⟩ := projItems_denote items hgitems
   have hgnd : (gitems.map ProjectionItem.alias).Nodup := projItems_aliases items hgitems ▸ hnd
-  change (evalProjection E t (.mk false false items [(.var alias, .asc)] none none) >>=
+  change (evalProjection E t (.mk false false items [(.var alias, dir)] none none) >>=
     fun ps => pure (ps.map Prod.fst)) = .ok rows at hret
-  rw [evalProjection_ordered E t items alias hnoAgg] at hret
+  rw [evalProjection_ordered E t items alias dir hnoAgg] at hret
   simp only [bind_ok, pure_ok, List.map_map, Function.comp_def] at hret
   obtain ⟨_, ⟨ps, hps, keyed, hkeyed, rfl⟩, rfl⟩ := hret
   let P := Cypher.Row × Cypher.Row × Option (List Cypher.Row)
@@ -166,11 +192,11 @@ theorem orderedReturn_nullableInt_correct
           rowIntKey_spec (hkey r (List.mem_cons_self ..) out hout)⟩
         (ih (fun x hx => hkey x (List.mem_cons_of_mem _ hx)) rest hrest)
   let decorate : P → List (Value × Cypher.SortDir) × P :=
-    fun p => ([(nullableIntValue (rowIntKey alias p.1), .asc)], p)
+    fun p => ([(nullableIntValue (rowIntKey alias p.1), dir)], p)
   have hdecorated : keyed = ps.map decorate := by
     have aux : ∀ {ps : List P} {gs : List (BRow CypherScalar)}, Forall2 rel ps gs →
         (ps.mapM fun p => do
-          let ks ← Cypher.sortKeys E p.2.2 (p.1 ++ p.2.1) [(.var alias, .asc)]
+          let ks ← Cypher.sortKeys E p.2.2 (p.1 ++ p.2.1) [(.var alias, dir)]
           pure (ks, p)) = .ok (ps.map decorate) := by
       intro ps gs hrs
       induction hrs with
@@ -182,7 +208,7 @@ theorem orderedReturn_nullableInt_correct
             | some v => Except.ok v
             | none => Except.error s!"variable {alias} not defined") = _
           simp [List.lookup_append, hp.2]
-        have hs : Cypher.sortKeys E p.2.2 (p.1 ++ p.2.1) [(.var alias, .asc)] =
+        have hs : Cypher.sortKeys E p.2.2 (p.1 ++ p.2.1) [(.var alias, dir)] =
             .ok (decorate p).1 := by
           simp [Cypher.sortKeys, decorate, hvar, bind, Except.bind, pure, Except.pure]
         rw [List.mapM_cons, ih]
@@ -190,18 +216,18 @@ theorem orderedReturn_nullableInt_correct
         rfl
     exact Except.ok.inj (hkeyed.symm.trans (aux hpairs))
   subst keyed
-  have hs := sort_nullableInt_correct (fun p => rowIntKey alias p.1) (fun gr => gr alias) hpairs
+  have hs := sort_nullableInt_correct dir (fun p => rowIntKey alias p.1) (fun gr => gr alias) hpairs
     (fun p gr hp => by
       have hor : OutRowRel G p.1 ((gitems.map ProjectionItem.alias).map fun f => (f, gr f)) := by
         simpa [List.map_map, Function.comp_def] using hp.1
       exact cellOf_nullableInt (rowRel_of_outRowRel_fields hor alias _ hp.2) _ rfl)
   have hmap : ((ps.map decorate).mergeSort fun a b => compareKeys a.1 b.1 != .gt).map Prod.snd =
       ps.mergeSort (fun a b =>
-        compareKeys [(nullableIntValue (rowIntKey alias a.1), .asc)]
-          [(nullableIntValue (rowIntKey alias b.1), .asc)] != .gt) := by
+        compareKeys [(nullableIntValue (rowIntKey alias a.1), dir)]
+          [(nullableIntValue (rowIntKey alias b.1), dir)] != .gt) := by
     rw [List.map_mergeSort (s := fun a b =>
-      compareKeys [(nullableIntValue (rowIntKey alias a.1), .asc)]
-        [(nullableIntValue (rowIntKey alias b.1), .asc)] != .gt)]
+      compareKeys [(nullableIntValue (rowIntKey alias a.1), dir)]
+        [(nullableIntValue (rowIntKey alias b.1), dir)] != .gt)]
     · simp only [List.map_map, decorate, Function.comp_def, List.map_id'] <;> rfl
     · intro a ha b hb
       obtain ⟨a, _, rfl⟩ := List.mem_map.mp ha
@@ -223,15 +249,15 @@ theorem orderedReturn_nullableInt_correct
 private def nodeMatch (v : String) (labels : List String) : Cypher.Clause :=
   .match false [.mk none (.mk (.mk (some v) labels none) [])] none
 
-private def ascendingReturn (items : List Cypher.Item) (alias : String) : Cypher.Clause :=
-  .return (.mk false false items [(.var alias, .asc)] none none)
+private def orderedReturn (items : List Cypher.Item) (alias : String) (dir : Cypher.SortDir) : Cypher.Clause :=
+  .return (.mk false false items [(.var alias, dir)] none none)
 
-/-- Multirow `MATCH (v:Labels) RETURN items ORDER BY alias ASC`, with one nullable
+/-- Multirow `MATCH (v:Labels) RETURN items ORDER BY alias`, with one nullable
 integer sort key and stable ordering of ties in the formal SQL evaluator. -/
 theorem end_to_end_match_order_nullableInt
     (m : Mapping) (db : Tables CypherScalar) (hv : ValidDb m db) (href : RefIntegrity m db)
     (params : List (String × Value)) (procs : Procs)
-    (v : String) (labels : List String) (items : List Cypher.Item) (alias : String)
+    (v : String) (labels : List String) (items : List Cypher.Item) (alias : String) (dir : Cypher.SortDir)
     (hnoAgg : itemsAgg items = false)
     (hnd : (items.map fun | .mk _ n _ => n).Nodup)
     (hcore : ∀ it ∈ items, ∀ r gr, RowRel (graphOf m db) r gr →
@@ -240,9 +266,9 @@ theorem end_to_end_match_order_nullableInt
         [(v, .node i)] items = .ok out →
       ∃ k : Option Int, out.lookup alias = some (nullableIntValue k))
     {sql : Sql.Query} {rows : List Cypher.Row}
-    (hcomp : compileCypher m (.mk [nodeMatch v labels, ascendingReturn items alias] []) = .ok sql)
+    (hcomp : compileCypher m (.mk [nodeMatch v labels, orderedReturn items alias dir] []) = .ok sql)
     (hrun : Cypher.run ⟨embedGraph (graphOf m db), params, procs⟩
-      (.mk [nodeMatch v labels, ascendingReturn items alias] []) = .ok rows) :
+      (.mk [nodeMatch v labels, orderedReturn items alias dir] []) = .ok rows) :
     Sql.ResultContract m sql ∧
       Forall2 (OutRowRel (graphOf m db)) rows ((Sql.evalQuery db sql).map outS) := by
   obtain ⟨plan, helab⟩ := exists_elaboration_of_compileCypher hcomp
@@ -253,20 +279,20 @@ theorem end_to_end_match_order_nullableInt
   have hscan : elabClause [] .graphOneRow (nodeMatch v labels) = .ok (scan, [v], false) := by
     simp [nodeMatch, scan, elabClause, elabMatchParts, elabPatternPart, elabChain, elabPropMapFilters,
       bind, Except.bind, pure, Except.pure]
-  have hproject : elabClause [v] scan (ascendingReturn items alias) =
+  have hproject : elabClause [v] scan (orderedReturn items alias dir) =
       (items.mapM project >>= fun gs =>
         .ok (.graphReturn (gs.map ProjectionItem.alias) .rowSet
-          (.graphSort [⟨.binding alias, .asc, .last⟩]
+          (.graphSort [⟨.binding alias, elabSortDir dir, elabNullsOrder dir⟩]
             (.graphProject .replaceScope gs .propagateError scan)), gs.map ProjectionItem.alias, true)) := by
-    have hp : elabProjection [v] scan (.mk false false items [(.var alias, .asc)] none none) =
+    have hp : elabProjection [v] scan (.mk false false items [(.var alias, dir)] none none) =
         (items.mapM project >>= fun gs =>
-          .ok (.graphSort [⟨.binding alias, .asc, .last⟩]
+          .ok (.graphSort [⟨.binding alias, elabSortDir dir, elabNullsOrder dir⟩]
             (.graphProject .replaceScope gs .propagateError scan), gs.map ProjectionItem.alias)) := by
       simp only [elabProjection, hnoAgg, Bool.false_eq_true, if_false, List.nil_append,
         List.isEmpty_cons, List.mapM_cons, List.mapM_nil, elabExpr, elabConstNat,
         bind, Except.bind, pure, Except.pure, project]
       rfl
-    simp only [ascendingReturn, elabClause, hp]
+    simp only [orderedReturn, elabClause, hp]
     cases he : items.mapM project <;> rfl
   simp only [elaborate, elabClauses, elabUnions, hscan, bind, Except.bind] at helab
   rw [hproject] at helab
@@ -278,7 +304,7 @@ theorem end_to_end_match_order_nullableInt
     let G := graphOf m db
     let E : Env := ⟨embedGraph G, params, procs⟩
     change ((evalClause E [[]] (nodeMatch v labels) >>= fun t =>
-      evalClause E t (ascendingReturn items alias) >>= fun rs => Except.ok rs) >>=
+      evalClause E t (orderedReturn items alias dir) >>= fun rs => Except.ok rs) >>=
       fun rs => Except.ok rs) = .ok rows at hr
     simp only [bind_ok, Except.ok.injEq] at hr
     obtain ⟨_, ⟨t, ht, _, hret, rfl⟩, rfl⟩ := hr
@@ -307,7 +333,7 @@ theorem end_to_end_match_order_nullableInt
           · exact ih r hr
       obtain ⟨i, rfl⟩ := aux hshape r hmem
       exact hkey i out hout
-    exact orderedReturn_nullableInt_correct G params procs hgrs hrel items alias hnoAgg
+    exact orderedReturn_nullableInt_correct G params procs hgrs hrel items alias dir hnoAgg
       hnd hcore hkeys hgs hret
 
 end CypherLean.Elaborate

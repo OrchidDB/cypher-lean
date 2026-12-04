@@ -183,14 +183,6 @@ private def runtimeMatch (scope : List String) (input : Node) (parts : List Cyph
         [⟨binding, .call "cypher_path_start" [.binding source]⟩] .propagateError node, sc ++ [binding])
     | _, _ => pure (materializeHops path ranged node, sc ++ path.toList)) (input, scope)
 
-private def runtimeSortNulls : Node → Node
-  | .graphReturn fields mode input => .graphReturn fields mode (runtimeSortNulls input)
-  | .graphSlice offset limit tail input => .graphSlice offset limit tail (runtimeSortNulls input)
-  | .graphFilter pred input => .graphFilter pred (runtimeSortNulls input)
-  | .graphSort keys input =>
-    .graphSort (keys.map fun k => { k with nulls := if k.dir == .desc then .first else .last }) input
-  | node => node
-
 private def runtimeWindow (name : String) (skip : Option Cypher.Expr) :
     Except String (Option Cypher.Expr × Option GraphIR.Expr) := do
   if (elabConstNat name skip).isOk then return (skip, none)
@@ -305,7 +297,7 @@ private def runtimeClause (scope : List String) (input : Node) (last : Bool) (cl
           let visible := fields.map fun name => ProjectionItem.mk name (.binding name)
           .graphProject .replaceScope visible .propagateError (.graphFilter pred carried)
         else node
-      | _ => runtimeSortNulls node
+      | _ => node
     pure (if volatile then stageVolatileProjection node else node, fields, returned)
   | _ => liftM (elabClause scope input clause)
 
@@ -794,8 +786,7 @@ private def normalizeProjections (ast : WireValue) : ElabM WireValue := do
   pure ((ast.setObjVal! "first" first).setObjVal! "rest" (.arr rest))
 
 private def staticProjection : Cypher.Projection → Bool
-  | .mk _ _ _ order skip limit =>
-    order.all (fun (_, dir) => match dir with | .asc => true | .desc => false) &&
+  | .mk _ _ _ _ skip limit =>
     (elabConstNat "SKIP" skip).isOk && (elabConstNat "LIMIT" limit).isOk
 
 private def coreProjectionClause : Cypher.Clause → Bool

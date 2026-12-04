@@ -49,6 +49,10 @@ def elabSortDir : Cypher.SortDir → GraphIR.SortDir
   | .asc => .asc
   | .desc => .desc
 
+def elabNullsOrder : Cypher.SortDir → NullsOrder
+  | .asc => .last
+  | .desc => .first
+
 def elabConstNat (what : String) : Option Cypher.Expr → Except String (Option Nat)
   | none => .ok none
   | some (.lit (.int i)) =>
@@ -175,7 +179,7 @@ def elabProjection (scope : List String) (acc : GraphIR.Node) (proj : Cypher.Pro
       if order.isEmpty then .ok afterDistinct
       else do
         let sks ← order.mapM fun (e, d) => do
-          pure (⟨← elabExpr e, elabSortDir d, .last⟩ : SortKey)
+          pure (⟨← elabExpr e, elabSortDir d, elabNullsOrder d⟩ : SortKey)
         .ok (.graphSort sks afterDistinct)
     let sk ← elabConstNat "SKIP" skip
     let lim ← elabConstNat "LIMIT" limit

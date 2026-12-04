@@ -3408,11 +3408,11 @@ theorem end_to_end_return_order
     fun | .mk e name _ => do pure ⟨name, ← elabExpr e⟩
   have hshape : ∃ gs, items.mapM project = .ok gs ∧
       plan = ⟨cypherPolicy, .graphReturn (gs.map ProjectionItem.alias) .rowSet
-        (.graphSort [⟨.binding key, elabSortDir dir, .last⟩]
+        (.graphSort [⟨.binding key, elabSortDir dir, elabNullsOrder dir⟩]
           (.graphProject .replaceScope gs .propagateError .graphOneRow))⟩ := by
     have hp : elabProjection [] .graphOneRow (.mk false false items [(.var key, dir)] none none) =
         (items.mapM project >>= fun gs =>
-          .ok (.graphSort [⟨.binding key, elabSortDir dir, .last⟩]
+          .ok (.graphSort [⟨.binding key, elabSortDir dir, elabNullsOrder dir⟩]
             (.graphProject .replaceScope gs .propagateError .graphOneRow), gs.map ProjectionItem.alias)) := by
       simp only [elabProjection, hnoAgg, Bool.false_eq_true, if_false, List.nil_append,
         List.isEmpty_cons, List.mapM_cons, List.mapM_nil, elabExpr, elabConstNat,

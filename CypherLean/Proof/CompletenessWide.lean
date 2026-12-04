@@ -8,9 +8,9 @@ five concrete read-only openCypher query fragments, proving that every query
 satisfying the stated schema, typing, and alias invariants compiles end-to-end
 through `compileCypher` (`elaborate → lowerPlan → checkOutput → optimizeFor`):
 
-1. **Node scan + `WHERE` + `RETURN` + optional `DISTINCT` + optional `SKIP`/`LIMIT`**
-   (`compileCypher_complete_node_where_return`):
-   `MATCH (a:L) [WHERE pred] RETURN [DISTINCT] items [SKIP s] [LIMIT l]`
+1. **Node scan with optional `WHERE`, `DISTINCT`, `ORDER BY`, `SKIP`, and `LIMIT`**
+   (`compileCypher_complete_node_where_return_order`):
+   `MATCH (a:L) [WHERE pred] RETURN [DISTINCT] items [ORDER BY aliases] [SKIP s] [LIMIT l]`
 2. **Single-hop + `WHERE` + `RETURN` + optional `DISTINCT` + optional `SKIP`/`LIMIT`**
    (`compileCypher_complete_hop_where_return`):
    `MATCH (a:L1)-[:R]->(b:L2) [WHERE pred] RETURN [DISTINCT] items [SKIP s] [LIMIT l]`
@@ -232,8 +232,7 @@ private theorem outputSchema_mk_complete_w (m : Mapping) (distinct : Bool)
   simp only [hvalid, decide_eq_true hnd, Bool.and_self, List.length_map, hord, guard, pure,
     Option.pure_def, bind, Option.bind, ↓reduceIte, hfroms, List.nil_append, hconds, hproj]
 
-/-- Plain `elabProjection` (no aggregation, no `*`, no `ORDER BY`) with optional
-`DISTINCT` and optional constant `SKIP`/`LIMIT`. -/
+/-- Assemble the modifiers around a projection in elaboration and lowering order. -/
 private def wrapReturnBody (distinct : Bool) (fields : List String)
     (sk lim : Option Nat) (proj : GraphIR.Node) (keys : List SortKey := []) : GraphIR.Node :=
   let afterDistinct := if distinct then .graphDistinct fields .row .notApplicable proj else proj
@@ -243,6 +242,67 @@ private def wrapReturnBody (distinct : Bool) (fields : List String)
   match sk, lim with
   | none, none => afterOrder
   | s, l => .graphSlice (s.getD 0) l none afterOrder
+
+private theorem indexOf_of_mem {name : String} {fields : List String} (h : name ∈ fields) :
+    ∃ i, indexOf name fields = some i := by
+  induction fields with
+  | nil => cases h
+  | cons field fields ih =>
+    by_cases he : field = name
+    · exact ⟨0, by simp [indexOf, he]⟩
+    · have ht : name ∈ fields :=
+        (List.mem_cons.mp h).resolve_left (Ne.symm he)
+      obtain ⟨i, hi⟩ := ih ht
+      exact ⟨i + 1, by simp [indexOf, he, hi]⟩
+
+private theorem ordinals_complete (fields : List String) :
+    ∀ (order : List (String × Cypher.SortDir)),
+      (∀ p ∈ order, p.1 ∈ fields) →
+      ∃ ord, (order.map fun (name, dir) =>
+          SortKey.mk (.binding name) (elabSortDir dir) (elabNullsOrder dir)).mapM (ordinal fields) = .ok ord ∧
+        (ord.all fun k => k.1 < fields.length && k.2.2 != .providerDefined) = true
+  | [], _ => ⟨[], rfl, rfl⟩
+  | (name, dir) :: rest, h => by
+    obtain ⟨i, hi⟩ := indexOf_of_mem (h (name, dir) (List.mem_cons_self ..))
+    obtain ⟨ord, hord, hv⟩ := ordinals_complete fields rest
+      (fun p hp => h p (List.mem_cons_of_mem _ hp))
+    have hbound := List.getElem?_eq_some_iff.mp (indexOf_get hi)
+    refine ⟨(i, elabSortDir dir, elabNullsOrder dir) :: ord, ?_, ?_⟩
+    · simp only [List.map_cons, List.mapM_cons, ordinal, sortBinding, hi, hord]
+      cases dir <;> simp [hord, elabNullsOrder, ensure, bind, Except.bind, pure, Except.pure]
+    · cases dir <;> simp [elabNullsOrder, hbound.1, hv]
+
+private theorem elabProjection_order_complete (scope : List String) (acc : GraphIR.Node)
+    (distinct : Bool) (items : List Cypher.Item) (order : List (String × Cypher.SortDir))
+    (skip limit : Option Cypher.Expr) (gitems : List ProjectionItem) (sk lim : Option Nat)
+    (hnoAgg : Cypher.itemsAgg items = false)
+    (hgitems : items.mapM (fun | .mk e name _ => do pure (⟨name, ← elabExpr e⟩ : ProjectionItem)) = .ok gitems)
+    (hsk : Elaborate.elabConstNat "SKIP" skip = .ok sk)
+    (hlim : Elaborate.elabConstNat "LIMIT" limit = .ok lim) :
+    Elaborate.elabProjection scope acc (.mk distinct false items
+      (order.map fun (name, dir) => (.var name, dir)) skip limit) =
+      .ok (wrapReturnBody distinct (gitems.map ProjectionItem.alias) sk lim
+            (.graphProject .replaceScope gitems .propagateError acc)
+            (order.map fun (name, dir) => SortKey.mk (.binding name) (elabSortDir dir) (elabNullsOrder dir)),
+           gitems.map ProjectionItem.alias) := by
+  let elabKey : Cypher.Expr × Cypher.SortDir → Except String SortKey :=
+    fun (e, d) => do pure ⟨← elabExpr e, elabSortDir d, elabNullsOrder d⟩
+  have hkeys : (order.map fun (name, dir) => (Cypher.Expr.var name, dir)).mapM elabKey = .ok (order.map fun (name, dir) => SortKey.mk (.binding name) (elabSortDir dir) (elabNullsOrder dir)) := by
+    induction order with
+    | nil => rfl
+    | cons p rest ih =>
+      obtain ⟨name, dir⟩ := p
+      have hhead : elabKey (.var name, dir) = .ok ⟨.binding name, elabSortDir dir, elabNullsOrder dir⟩ := rfl
+      exact mapM_except_cons_w hhead ih
+  simp only [elabProjection, hnoAgg, Bool.false_eq_true, ↓reduceIte, List.nil_append,
+    hsk, hlim, wrapReturnBody, bind, Except.bind, pure, Except.pure]
+  erw [hgitems]
+  cases order with
+  | nil => rfl
+  | cons head rest =>
+    dsimp only [List.map_cons, List.isEmpty_cons, Except.bind]
+    erw [hkeys]
+    rfl
 
 private theorem elabProjection_plain_complete (scope : List String) (acc : GraphIR.Node)
     (distinct : Bool) (items : List Cypher.Item) (skip limit : Option Cypher.Expr)
@@ -255,11 +315,8 @@ private theorem elabProjection_plain_complete (scope : List String) (acc : Graph
       .ok (wrapReturnBody distinct (gitems.map ProjectionItem.alias) sk lim
             (.graphProject .replaceScope gitems .propagateError acc),
            gitems.map ProjectionItem.alias) := by
-  simp only [Elaborate.elabProjection, hnoAgg, Bool.false_eq_true, ↓reduceIte,
-    List.nil_append, List.isEmpty_nil, hsk, hlim, wrapReturnBody,
-    bind, Except.bind, pure, Except.pure]
-  erw [hgitems]
-  rfl
+  exact elabProjection_order_complete scope acc distinct items [] skip limit
+    gitems sk lim hnoAgg hgitems hsk hlim
 
 private theorem find_pair_slot (ps : List (String × Sql.Expr)) (p : String × Sql.Expr)
     (hnd : (ps.map Prod.fst).Nodup) (hp_in : p ∈ ps) :
@@ -607,15 +664,18 @@ private theorem nodeItems_elab_lower {m : Mapping} {sLevel : Sql.TypeLevel} {a :
       · exact ⟨se, hps, by simp [hty], hna⟩
       · exact hslots git hmem
 
-/-- **Compilation completeness for `MATCH (a:L) [WHERE pred] RETURN [DISTINCT] items [SKIP s] [LIMIT l]`:**
-every query satisfying `NodeFragmentOk` elaborates, lowers, passes `checkOutput`,
-and optimizes via `compileCypher`. -/
-theorem compileCypher_complete_node_where_return
+/-- Compilation completeness for typed node scans ordered by projected aliases. -/
+theorem compileCypher_complete_node_where_return_order
     (m : Mapping) (a L : String) (nm : NodeMapping)
     (pred : Option Cypher.Expr) (distinct : Bool)
-    (items : List Cypher.Item) (skip limit : Option Cypher.Expr)
-    (hok : NodeFragmentOk m a L nm pred items skip limit) :
-    ∃ sql', compileCypher m (nodeQuery a [L] pred distinct items skip limit) = .ok sql' := by
+    (items : List Cypher.Item) (order : List (String × Cypher.SortDir))
+    (skip limit : Option Cypher.Expr)
+    (hok : NodeFragmentOk m a L nm pred items skip limit)
+    (horder : ∀ p ∈ order, p.1 ∈ items.map itemAlias) :
+    ∃ sql', compileCypher m (.mk [
+        .match false [.mk none (.mk (.mk (some a) [L] none) [])] pred,
+        .return (.mk distinct false items
+          (order.map fun (name, dir) => (.var name, dir)) skip limit)] []) = .ok sql' := by
   obtain ⟨sLevel, hsFroms, hpredOk, hitemsOk⟩ := hok.typed
   have hnoAgg := nodeItems_noAgg hitemsOk
   obtain ⟨gitems, hgitems, haliases, hslots⟩ := nodeItems_elab_lower hitemsOk
@@ -633,16 +693,24 @@ theorem compileCypher_complete_node_where_return
     simp only [List.mem_map] at hnm'
     obtain ⟨it, hit, rfl⟩ := hnm'
     exact hok.aliases_ok it hit
+  let keys := order.map fun (name, dir) => SortKey.mk (.binding name) (elabSortDir dir) (elabNullsOrder dir)
+  obtain ⟨ord, hord, hordValid⟩ := ordinals_complete (gitems.map ProjectionItem.alias) order
+    (fun p hp => haliases.symm ▸ horder p hp)
+  have ho : (ord.all fun k => k.1 < gitems.length && k.2.2 != .providerDefined) = true := by
+    simpa only [List.length_map] using hordValid
   cases pred with
   | none =>
     let baseNode : GraphIR.Node := .graphNodeScan "default" a (.allOf [L])
-    have helab : Elaborate.elaborate (nodeQuery a [L] none distinct items skip limit) =
+    have helab : Elaborate.elaborate (.mk [
+        .match false [.mk none (.mk (.mk (some a) [L] none) [])] none,
+        .return (.mk distinct false items
+          (order.map fun (name, dir) => (.var name, dir)) skip limit)] []) =
         .ok ⟨Elaborate.cypherPolicy, .graphReturn (gitems.map ProjectionItem.alias) .rowSet
           (wrapReturnBody distinct (gitems.map ProjectionItem.alias) sk lim
-            (.graphProject .replaceScope gitems .propagateError baseNode))⟩ := by
-      have hproj := elabProjection_plain_complete [a] baseNode distinct items skip limit
+            (.graphProject .replaceScope gitems .propagateError baseNode) keys)⟩ := by
+      have hproj := elabProjection_order_complete [a] baseNode distinct items order skip limit
         gitems sk lim hnoAgg hgitems hsk hlim
-      simp only [Elaborate.elaborate, nodeQuery, Elaborate.elabClauses, Elaborate.elabUnions,
+      simp only [Elaborate.elaborate, Elaborate.elabClauses, Elaborate.elabUnions,
         Elaborate.elabClause, Elaborate.elabMatchParts, Elaborate.elabPatternPart,
         Elaborate.elabChain, Elaborate.elabPropMapFilters, Elaborate.elabLabels,
         List.length_cons, List.length_nil, Nat.lt_irrefl, List.contains_nil,
@@ -655,19 +723,22 @@ theorem compileCypher_complete_node_where_return
         bind, Except.bind, pure, Except.pure]
     obtain ⟨sql, hlower⟩ := lowerPlan_return_complete m baseNode
       ⟨[.item (.table nm.table)], [], [(a, .node 0 0 nm "")]⟩
-      sLevel gitems distinct sk lim hscan hnd hvalid hsFroms rfl htf hslots
+      sLevel gitems distinct sk lim hscan hnd hvalid hsFroms rfl htf hslots keys ord hord ho
     exact ⟨Sql.optimizeFor m sql, by
       simp [compileCypher, helab, hlower, bind, Except.bind, pure, Except.pure]⟩
   | some p =>
     obtain ⟨gp, sp, hgp, hsp, hspTy⟩ := nodePred_lower (hpredOk p rfl)
     let baseNode : GraphIR.Node := .graphFilter gp (.graphNodeScan "default" a (.allOf [L]))
-    have helab : Elaborate.elaborate (nodeQuery a [L] (some p) distinct items skip limit) =
+    have helab : Elaborate.elaborate (.mk [
+        .match false [.mk none (.mk (.mk (some a) [L] none) [])] (some p),
+        .return (.mk distinct false items
+          (order.map fun (name, dir) => (.var name, dir)) skip limit)] []) =
         .ok ⟨Elaborate.cypherPolicy, .graphReturn (gitems.map ProjectionItem.alias) .rowSet
           (wrapReturnBody distinct (gitems.map ProjectionItem.alias) sk lim
-            (.graphProject .replaceScope gitems .propagateError baseNode))⟩ := by
-      have hproj := elabProjection_plain_complete [a] baseNode distinct items skip limit
+            (.graphProject .replaceScope gitems .propagateError baseNode) keys)⟩ := by
+      have hproj := elabProjection_order_complete [a] baseNode distinct items order skip limit
         gitems sk lim hnoAgg hgitems hsk hlim
-      simp only [Elaborate.elaborate, nodeQuery, Elaborate.elabClauses, Elaborate.elabUnions,
+      simp only [Elaborate.elaborate, Elaborate.elabClauses, Elaborate.elabUnions,
         Elaborate.elabClause, Elaborate.elabMatchParts, Elaborate.elabPatternPart,
         Elaborate.elabChain, Elaborate.elabPropMapFilters, Elaborate.elabLabels,
         List.length_cons, List.length_nil, Nat.lt_irrefl, List.contains_nil,
@@ -685,9 +756,19 @@ theorem compileCypher_complete_node_where_return
         bind, Except.bind, pure, Except.pure]
     obtain ⟨sql, hlower⟩ := lowerPlan_return_complete m baseNode
       ⟨[.item (.table nm.table)], [sp], [(a, .node 0 0 nm "")]⟩
-      sLevel gitems distinct sk lim hfilt hnd hvalid hsFroms hconds htf hslots
+      sLevel gitems distinct sk lim hfilt hnd hvalid hsFroms hconds htf hslots keys ord hord ho
     exact ⟨Sql.optimizeFor m sql, by
       simp [compileCypher, helab, hlower, bind, Except.bind, pure, Except.pure]⟩
+
+/-- Compilation completeness for the unordered node-scan fragment. -/
+theorem compileCypher_complete_node_where_return
+    (m : Mapping) (a L : String) (nm : NodeMapping)
+    (pred : Option Cypher.Expr) (distinct : Bool)
+    (items : List Cypher.Item) (skip limit : Option Cypher.Expr)
+    (hok : NodeFragmentOk m a L nm pred items skip limit) :
+    ∃ sql', compileCypher m (nodeQuery a [L] pred distinct items skip limit) = .ok sql' :=
+  compileCypher_complete_node_where_return_order m a L nm pred distinct items [] skip limit hok
+    (fun _ h => nomatch h)
 
 /-- **Paired completeness + end-to-end soundness for `MATCH (a:L) [WHERE pred] RETURN items [SKIP s] [LIMIT l]`:**
 combines `compileCypher_complete_node_where_return` with `end_to_end_match_where_return`. -/
@@ -1367,35 +1448,6 @@ theorem compileCypher_complete_return
   exact ⟨Sql.optimizeFor m sql, by
     simp [compileCypher, helab, hlower, bind, Except.bind, pure, Except.pure]⟩
 
-private theorem indexOf_of_mem {name : String} {fields : List String} (h : name ∈ fields) :
-    ∃ i, indexOf name fields = some i := by
-  induction fields with
-  | nil => cases h
-  | cons field fields ih =>
-    by_cases he : field = name
-    · exact ⟨0, by simp [indexOf, he]⟩
-    · have ht : name ∈ fields :=
-        (List.mem_cons.mp h).resolve_left (Ne.symm he)
-      obtain ⟨i, hi⟩ := ih ht
-      exact ⟨i + 1, by simp [indexOf, he, hi]⟩
-
-private theorem ordinals_complete (fields : List String) :
-    ∀ (order : List (String × Cypher.SortDir)),
-      (∀ p ∈ order, p.1 ∈ fields) →
-      ∃ ord, (order.map fun (name, dir) =>
-          SortKey.mk (.binding name) (elabSortDir dir) .last).mapM (ordinal fields) = .ok ord ∧
-        (ord.all fun k => k.1 < fields.length && k.2.2 != .providerDefined) = true
-  | [], _ => ⟨[], rfl, rfl⟩
-  | (name, dir) :: rest, h => by
-    obtain ⟨i, hi⟩ := indexOf_of_mem (h (name, dir) (List.mem_cons_self ..))
-    obtain ⟨ord, hord, hv⟩ := ordinals_complete fields rest
-      (fun p hp => h p (List.mem_cons_of_mem _ hp))
-    have hbound := List.getElem?_eq_some_iff.mp (indexOf_get hi)
-    refine ⟨(i, elabSortDir dir, .last) :: ord, ?_, ?_⟩
-    · simp only [List.map_cons, List.mapM_cons, ordinal, sortBinding, hi]
-      simp [hord, ensure, bind, Except.bind, pure, Except.pure]
-    · simp [hbound.1, hv]
-
 /-- A literal projection with ORDER BY references to returned aliases always compiles. -/
 theorem compileCypher_complete_return_order
     (m : Mapping) (distinct : Bool) (items : List Cypher.Item)
@@ -1409,33 +1461,14 @@ theorem compileCypher_complete_return_order
   obtain ⟨sk, hsk⟩ := elabConstNat_valid "SKIP" hok.skip_ok
   obtain ⟨lim, hlim⟩ := elabConstNat_valid "LIMIT" hok.limit_ok
   let fields := gitems.map ProjectionItem.alias
-  let keys := order.map fun (name, dir) => SortKey.mk (.binding name) (elabSortDir dir) .last
+  let keys := order.map fun (name, dir) => SortKey.mk (.binding name) (elabSortDir dir) (elabNullsOrder dir)
   let body := wrapReturnBody distinct fields sk lim
     (.graphProject .replaceScope gitems .propagateError .graphOneRow) keys
-  let elabKey : Cypher.Expr × Cypher.SortDir → Except String SortKey :=
-    fun (e, d) => do pure ⟨← elabExpr e, elabSortDir d, .last⟩
-  have hkeys : (order.map fun (name, dir) => (Cypher.Expr.var name, dir)).mapM elabKey = .ok keys := by
-    clear horder
-    induction order with
-    | nil => rfl
-    | cons p rest ih =>
-      obtain ⟨name, dir⟩ := p
-      have hhead : elabKey (.var name, dir) = .ok ⟨.binding name, elabSortDir dir, .last⟩ := rfl
-      exact mapM_except_cons_w hhead ih
   have helab : Elaborate.elaborate (.mk [.return (.mk distinct false items
       (order.map fun (name, dir) => (.var name, dir)) skip limit)] []) =
       .ok ⟨cypherPolicy, .graphReturn fields .rowSet body⟩ := by
-    have hproj : elabProjection [] .graphOneRow (.mk distinct false items
-        (order.map fun (name, dir) => (.var name, dir)) skip limit) = .ok (body, fields) := by
-      simp only [elabProjection, hnoAgg, Bool.false_eq_true, ↓reduceIte, List.nil_append,
-        hsk, hlim, body, wrapReturnBody, bind, Except.bind, pure, Except.pure]
-      erw [hgitems]
-      cases order with
-      | nil => rfl
-      | cons head rest =>
-        dsimp only [List.map_cons, List.isEmpty_cons, Except.bind]
-        erw [hkeys]
-        rfl
+    have hproj := elabProjection_order_complete [] .graphOneRow distinct items order skip limit
+      gitems sk lim hnoAgg hgitems hsk hlim
     simp only [Elaborate.elaborate, elabClauses, elabUnions, elabClause, hproj,
       bind, Except.bind, pure, Except.pure]
     rfl
