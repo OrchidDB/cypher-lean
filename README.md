@@ -22,6 +22,7 @@ import CypherLean
 #print axioms CypherLean.Sql.optimizeFor_correct
 #print axioms CypherLean.Sql.optimizeWith_correct
 #print axioms CypherLean.compileChosen_verified
+#print axioms CypherLean.compileChosen_observable
 #print axioms CypherLean.compileOptimized_verified
 #print axioms CypherLean.end_to_end
 #print axioms CypherLean.end_to_end_match_hop_where_return
@@ -178,6 +179,8 @@ Statistics choose only among plans that have already been proved to return the s
 **Magic seeding.** `magicSets` takes a `MagicChooser` and `magicSets_sound` holds for every one. Seeding pays for the `FROM` prefix twice and runs the recursion once per distinct source key. Per-row recursion runs it once per prefix row, but stops early under a `LIMIT` without `DISTINCT`, `GROUP BY` or `ORDER BY`. The estimate multiplies table rows by the selectivity of each prefix conjunct: `frequent` and `distinct` for equality with a literal, `histogram` for ranges, the larger `distinct` for column equality, and `nulls` for `IS NOT NULL`. Seed counts are the distinct source keys among the prefix rows.
 
 **Join order.** `JoinOrder.lean` reorders the base tables of an ungrouped `SELECT` by adjacent swaps, rewriting every column reference, including those in nested subqueries, to the table's new position. `preRows_swapsSelect` proves the rows before `ORDER BY`, `OFFSET` and `LIMIT` are a permutation of the original rows, with the same duplicate counts. Inside `EXISTS`, only whether a row exists matters, so `joinOrderExists_sound` preserves `evalQuery` exactly and the reorder runs inside `optimizeWith`. The outermost `SELECT` is reordered by `compileChosen`. `compileChosen_verified` states that the result is what the `compileOptimized` query returns from some permutation of its rows before sorting. That is the openCypher contract: without `ORDER BY` row order is unspecified, and with it ties may come in any order. `Statistics.joinChoice` orders tables greedily. It starts with the table that keeps the fewest rows after its own predicates, then adds the table with the smallest estimated join, so cross products come last. PostgreSQL reorders up to `join_collapse_limit` (8) relations itself, so the written order matters for longer patterns. Aggregates wrap their joins in a grouped subquery, which is not reordered yet.
+
+**Which result orders a client can observe.** `OrderContract.lean` proves what a client can rely on when two plans differ only in row order before sorting. Assume `Scalar.order` is a total preorder (`Scalar.OrderLaws`). Then sorting two permutations of the same rows gives rows with equal sort keys at every position (`orderRows_perm_ties`), and `OFFSET`/`LIMIT` keep that (`window_ties`). Without `LIMIT` and `OFFSET`, both sides return the same rows with the same duplicate counts. When equal sort keys force equal rows, for example because the keys include a unique column, both sides return the same list (`orderRows_perm_eq`). `compileChosen_observable` applies this to the compiled query. `Scalar.OrderLaws` is a hypothesis rather than a theorem for the production scalar type, because ordering mixes integers and IEEE floats, whose operations Lean treats as opaque.
 
 PostgreSQL checks:
 

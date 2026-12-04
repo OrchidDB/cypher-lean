@@ -116,6 +116,26 @@ theorem compileChosen_verified {req : Request} {choice : Sql.PlanChoice} {q' : S
     · exact Sql.joinOrderTop_answers db choice.join q
     · exact ⟨_, List.Perm.refl _, (Sql.finishRows_preRows db [] q).symm⟩
 
+/-- **`compileChosen_observable`**: a client cannot tell the compiled query from
+the `compileOptimized` query `q`, whose meaning `compileOptimized_verified` gives
+exactly. Without `LIMIT` and `OFFSET` they return the same rows with the same
+duplicate counts; in every case they hold rows with equal sort keys at every
+position; and when equal sort keys force equal rows they return the same list
+(`Sql.joinOrderTop_observable`). This assumes `Scalar.order` is a total preorder
+(`Scalar.OrderLaws`), as `ORDER BY` requires. -/
+theorem compileChosen_observable {req : Request} {choice : Sql.PlanChoice} {q' : Sql.Query}
+    (h : compileChosen req choice = .ok q') :
+    ∃ q, compileOptimized req choice = .ok q ∧
+      ∀ {α} [Scalar α] [DecidableEq α], Scalar.OrderLaws α → ∀ db : Tables α,
+        Sql.Observes q (Sql.evalQuery db q') (Sql.evalQuery db q) := by
+  simp only [compileChosen, bind_ok, pure_ok] at h
+  obtain ⟨q, hq, rfl⟩ := h
+  refine ⟨q, hq, fun hl db => ?_⟩
+  unfold Sql.checkedQuery
+  split
+  · exact Sql.joinOrderTop_observes hl db choice.join q
+  · exact Sql.Observes.refl hl q _
+
 /-- Full end-to-end Cypher AST → Graph IR → SQL IR → Optimized SQL IR compiler. -/
 def compileCypher (m : Mapping) (q : Cypher.Query) : Except String Sql.Query := do
   let plan ← Elaborate.elaborate q
