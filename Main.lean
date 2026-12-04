@@ -159,7 +159,7 @@ private def compileAst (opts : CliOptions) (m : Mapping) (ast : WireValue) : Exc
   -- Native SQL: the first lowering whose IR the portable renderer accepts.
   let portable (d : Sql.Dialect) : Except String String := do
     let render := fun sql => (Sql.renderPortable d m sql opts.fold).mapError (context "render")
-    let lowerings := [compileOptimizedUnchecked request choice, compileMappedResults request choice]
+    let lowerings := [compileChosenUnchecked request choice, compileMappedResults request choice]
     -- Report the first render refusal, else the last lowering error (as `<|>` did).
     let mut refused := none
     let mut lowerError := "no lowering"
@@ -181,8 +181,8 @@ private def compileAst (opts : CliOptions) (m : Mapping) (ast : WireValue) : Exc
   let useExactCarrier := opts.exactTemporalResults && (loweredAst != bound ||
     m.hasJsonColumns)
   let lowered := if opts.emit == .sql && useExactCarrier then
-      compileMappedResults request choice <|> compileOptimized request choice
-    else match compileOptimized request choice with
+      compileMappedResults request choice <|> compileChosen request choice
+    else match compileChosen request choice with
       | .ok sql => .ok sql
       | .error error =>
         if opts.emit == .sql then

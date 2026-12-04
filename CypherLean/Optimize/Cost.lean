@@ -325,9 +325,42 @@ def magicChoice (s : Statistics) (m : Mapping) (site : MagicSite) : Bool :=
     | none => true
   | _ => true
 
+/-- Join order, greedily: start with the table that keeps the fewest rows after
+its own conjuncts, then repeatedly add the table that gives the smallest
+estimated join with the tables already chosen. Conjuncts that connect a new
+table to chosen ones count only once that table joins, so a table with no
+connecting predicate (a cross product) comes last. Without row counts for
+every table, the order stays as written. -/
+def joinChoice (s : Statistics) (site : JoinSite) : List Nat :=
+  let n := site.tables.length
+  let identity := List.range n
+  let sc : Scope := ⟨s, site.lvl, site.tables.map some⟩
+  match (List.range n).mapM sc.rows? with
+  | none => identity
+  | some rows =>
+    let conjuncts := (site.filter.flatMap flattenAnd).filterMap fun e =>
+      (colRefs site.lvl e).map fun refs => (refs.map (·.1), sc.selectivity e)
+    let joinRows (chosen : List Nat) (card : Float) (t : Nat) : Float :=
+      let all := t :: chosen
+      let applies := conjuncts.filter fun (ps, _) =>
+        !ps.isEmpty && ps.contains t && ps.all all.contains
+      card * rows.getD t 1 * (applies.map (·.2)).foldl (· * ·) 1
+    let rec go (fuel : Nat) (chosen : List Nat) (card : Float) : List Nat :=
+      match fuel with
+      | 0 => chosen.reverse
+      | fuel + 1 =>
+        let rest := identity.filter fun t => !chosen.contains t
+        match rest with
+        | [] => chosen.reverse
+        | t₀ :: ts =>
+          let best := ts.foldl (fun b t =>
+            if joinRows chosen card t < joinRows chosen card b then t else b) t₀
+          go fuel (best :: chosen) (joinRows chosen card best)
+    go n [] 1
+
 /-- The plan choice these statistics support. -/
 def planChoice (s : Statistics) (m : Mapping) : PlanChoice :=
-  { reach := s.reachChoice m, magic := s.magicChoice m }
+  { reach := s.reachChoice m, magic := s.magicChoice m, join := s.joinChoice }
 
 end Statistics
 
