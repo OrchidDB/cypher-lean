@@ -38,6 +38,24 @@ set_option linter.unusedSectionVars false
 
 /-! ## Definitions -/
 
+/-- Where magic seeding could replace a per-row recursive trail: the `FROM`
+entries before the trail, the enclosing `WHERE`, the trail itself, the `LIMIT`,
+and whether every row is needed before the first is returned (`DISTINCT`,
+`GROUP BY` or `ORDER BY`). -/
+structure MagicSite where
+  pre : List From
+  filter : List Expr
+  trail : Item
+  limit : Option Nat
+  blocking : Bool
+
+/-- Decides whether to seed a trail set-at-a-time. Both plans return the same
+rows (`magicSets_sound` holds for every chooser), so the choice affects only cost. -/
+abbrev MagicChooser := MagicSite → Bool
+
+/-- Seed every eligible trail. -/
+def alwaysMagic : MagicChooser := fun _ => true
+
 /-- Column names used for magic origin keys: `"__mk0"`, `"__mk1"`, ... -/
 def mkKeyNames (n : Nat) : List String :=
   (List.range n).map fun i => "__mk" ++ toString i
@@ -106,7 +124,7 @@ def keyFiltersConst : List (Nat × Expr) → Bool
 
 /-- Split `froms` at the first `.item (.recTrail ...)` eligible for set-at-a-time Magic Sets
 at top level (`lvl = 0`). -/
-def findMagicRec (items : List (Expr × String)) (filter : List Expr) (grp : Option (List Expr)) :
+def findMagicRec (use : List From → Item → Bool) (items : List (Expr × String)) (filter : List Expr) (grp : Option (List Expr)) :
     List From → List From → Option (List From × Item × List From × List Expr)
   | _, [] => none
   | pre, .item (.recTrail et near far eid tt tk tc minD sk _sc prior kf) :: post =>
@@ -119,38 +137,40 @@ def findMagicRec (items : List (Expr × String)) (filter : List Expr) (grp : Opt
         fromsNoColNames 0 pos aliases post &&
         itemsNoColNames 0 pos aliases items &&
         exprsNoColNames 0 pos aliases filter &&
-        optExprsNoColNames 0 pos aliases grp then
+        optExprsNoColNames 0 pos aliases grp &&
+        use pre (.recTrail et near far eid tt tk tc minD sk _sc prior kf) then
       let preFilter := magicSeedFilters pos filter
       let seed : Select := .mk true (mkSeedItems sk) pre (preFilter ++ sk.map Expr.isNotNull) none [] 0 none
       let magicItem : Item := .magicRecTrail seed et near far eid tt tk tc minD kf
       some (pre, magicItem, post, mkJoinConds pos sk)
     else
-      findMagicRec items filter grp (pre ++ [.item (.recTrail et near far eid tt tk tc minD sk _sc prior kf)]) post
+      findMagicRec use items filter grp (pre ++ [.item (.recTrail et near far eid tt tk tc minD sk _sc prior kf)]) post
   | pre, f :: post =>
-    findMagicRec items filter grp (pre ++ [f]) post
+    findMagicRec use items filter grp (pre ++ [f]) post
 
 /-- One Magic Sets rewrite step on a top-level `Select.mk`. -/
-def magicSetsStep : Select → Select
+def magicSetsStep (choose : MagicChooser) : Select → Select
   | .mk d items froms filter grp ord off lim =>
-    match findMagicRec items filter grp [] froms with
+    match findMagicRec (fun pre it => choose ⟨pre, filter, it, lim, d || grp.isSome || !ord.isEmpty⟩)
+        items filter grp [] froms with
     | some (pre, magicItem, post, joinConds) =>
       .mk d items (pre ++ [.item magicItem] ++ post) (filter ++ joinConds) grp ord off lim
     | none => .mk d items froms filter grp ord off lim
   | q => q
 
 /-- Iterate `magicSetsStep` up to `n` times (one per `FROM` entry). -/
-def magicSetsIter : Nat → Select → Select
+def magicSetsIter (choose : MagicChooser) : Nat → Select → Select
   | 0, q => q
-  | n + 1, q => magicSetsIter n (magicSetsStep q)
+  | n + 1, q => magicSetsIter choose n (magicSetsStep choose q)
 
-private def magicSetsSelect : Select → Select
-  | q@(.mk _ _ froms _ _ _ _ _) => magicSetsIter froms.length q
+private def magicSetsSelect (choose : MagicChooser) : Select → Select
+  | q@(.mk _ _ froms _ _ _ _ _) => magicSetsIter choose froms.length q
   | q => q
 
 /-- Top-level Magic Sets decorrelation pass (recurses into `.unionAll` branches and
 top-level `.derived` subqueries). -/
-def magicSets (q : Query) : Query :=
-  q.transformDerived magicSetsSelect
+def magicSets (choose : MagicChooser := alwaysMagic) (q : Query) : Query :=
+  q.transformDerived (magicSetsSelect choose)
 
 /-! ## Soundness Proof (`magicSets_sound`) -/
 
@@ -509,21 +529,22 @@ private theorem noPosFrom_mono {lvl p1 p2 : Nat} (hle : p1 ≤ p2) {e : Expr}
     · exact .inl hlt
     · exact .inr ⟨rfl, by omega⟩) h
 
-private theorem magicSetsStep_sound (db : Tables α) (q : Select) :
-    evalSelect db [] (magicSetsStep q) = evalSelect db [] q := by
+private theorem magicSetsStep_sound (db : Tables α) (choose : MagicChooser) (q : Select) :
+    evalSelect db [] (magicSetsStep choose q) = evalSelect db [] q := by
   cases q with
   | unionAll _ _ _ => rfl
   | mk d items froms filter grp ord off lim =>
     simp only [magicSetsStep]
+    generalize (fun pre it => choose ⟨pre, filter, it, lim, d || grp.isSome || !ord.isEmpty⟩) = use
     -- Show that whenever `findMagicRec items filter grp pre rest = some (L, magicItem, R, joinConds)`
     -- and `pre ++ rest = froms`, replacing `L ++ [.item rt] ++ R` with `L ++ [.item magicItem] ++ R`
     -- and `filter` with `filter ++ joinConds` preserves `evalSelect db []`.
     suffices ∀ (pre rest : List From), pre ++ rest = froms →
         ∀ L magicItem R joinConds,
-          findMagicRec items filter grp pre rest = some (L, magicItem, R, joinConds) →
+          findMagicRec use items filter grp pre rest = some (L, magicItem, R, joinConds) →
           evalSelect db [] (.mk d items (L ++ [.item magicItem] ++ R) (filter ++ joinConds) grp ord off lim) =
           evalSelect db [] (.mk d items froms filter grp ord off lim) by
-      cases hf : findMagicRec items filter grp [] froms with
+      cases hf : findMagicRec use items filter grp [] froms with
       | none => rfl
       | some res =>
         rcases res with ⟨L, magicItem, R, joinConds⟩
@@ -550,7 +571,7 @@ private theorem magicSetsStep_sound (db : Tables α) (q : Select) :
             cases hf
             subst hcat
             simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, List.isEmpty_iff] at hcond
-            obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hmin, hprior⟩, hlen⟩, htk_pos⟩, hnd_mk⟩, hsk_np⟩, hsk_noAgg⟩, hkf_const⟩, _⟩, _⟩, _⟩, hR⟩, hIts⟩, hFilt⟩, hGrp⟩ := hcond
+            obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hmin, hprior⟩, hlen⟩, htk_pos⟩, hnd_mk⟩, hsk_np⟩, hsk_noAgg⟩, hkf_const⟩, _⟩, _⟩, _⟩, hR⟩, hIts⟩, hFilt⟩, hGrp⟩, _⟩ := hcond
             subst hprior
             have hnd_sk_names : (mkKeyNames sk.length).Nodup := hlen ▸ hnd_mk
             let pos := width pre
@@ -843,38 +864,42 @@ where
     | nil => rfl
     | cons x rest ih => simp only [List.flatMap_cons, List.filter_append, ih]
 
-private theorem magicSetsIter_sound (db : Tables α) :
-    ∀ n q, evalSelect db [] (magicSetsIter n q) = evalSelect db [] q
+private theorem magicSetsIter_sound (db : Tables α) (choose : MagicChooser) :
+    ∀ n q, evalSelect db [] (magicSetsIter choose n q) = evalSelect db [] q
   | 0, _ => rfl
   | n + 1, q => by
     simp only [magicSetsIter]
-    rw [magicSetsIter_sound db n (magicSetsStep q), magicSetsStep_sound db q]
+    rw [magicSetsIter_sound db choose n (magicSetsStep choose q), magicSetsStep_sound db choose q]
 
 /-- **`magicSets_sound`**: set-at-a-time Magic Sets decorrelation for `WITH RECURSIVE`
-is exact (same rows, multiplicities, NULLs, and order on every database). -/
-theorem magicSets_sound (db : Tables α) (q : Query) :
-    evalQuery db (magicSets q) = evalQuery db q :=
-  evalSelect_transformDerived (onSelect := magicSetsSelect) (fun q => by
+is exact (same rows, multiplicities, NULLs, and order on every database), for
+every choice of which trails to seed. -/
+theorem magicSets_sound (db : Tables α) (choose : MagicChooser) (q : Query) :
+    evalQuery db (magicSets choose q) = evalQuery db q :=
+  evalSelect_transformDerived (onSelect := magicSetsSelect choose) (fun q => by
     cases q with
-    | mk _ _ froms _ _ _ _ _ => exact magicSetsIter_sound db froms.length _
+    | mk _ _ froms _ _ _ _ _ => exact magicSetsIter_sound db choose froms.length _
     | unionAll _ _ _ => rfl) q
 
-private theorem magicSetsStep_outputNames : ∀ q : Select, (magicSetsStep q).outputNames = q.outputNames
+private theorem magicSetsStep_outputNames (choose : MagicChooser) :
+    ∀ q : Select, (magicSetsStep choose q).outputNames = q.outputNames
   | .unionAll .. => rfl
   | .mk d items froms filter grp ord off lim => by
     simp only [magicSetsStep]
-    cases findMagicRec items filter grp [] froms <;> rfl
+    split <;> rfl
 
-private theorem magicSetsIter_outputNames : ∀ n q, (magicSetsIter n q).outputNames = q.outputNames
+private theorem magicSetsIter_outputNames (choose : MagicChooser) :
+    ∀ n q, (magicSetsIter choose n q).outputNames = q.outputNames
   | 0, _ => rfl
   | n + 1, q => by
     simp only [magicSetsIter]
-    rw [magicSetsIter_outputNames n, magicSetsStep_outputNames]
+    rw [magicSetsIter_outputNames choose n, magicSetsStep_outputNames]
 
-theorem magicSets_outputNames (q : Query) : (magicSets q).outputNames = q.outputNames :=
-  q.transformDerived_outputNames magicSetsSelect fun q => by
+theorem magicSets_outputNames (choose : MagicChooser) (q : Query) :
+    (magicSets choose q).outputNames = q.outputNames :=
+  q.transformDerived_outputNames (magicSetsSelect choose) fun q => by
     cases q with
-    | mk _ _ froms _ _ _ _ _ => exact magicSetsIter_outputNames froms.length _
+    | mk _ _ froms _ _ _ _ _ => exact magicSetsIter_outputNames choose froms.length _
     | unionAll _ _ _ => rfl
 
 end Soundness

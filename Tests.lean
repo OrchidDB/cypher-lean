@@ -190,6 +190,7 @@ private def reachRegressions : IO Unit := do
 private def statisticsRegressions : IO Unit := do
   let trailsText ← IO.FS.readFile "tests/fixtures/trails.sexp"
   let statsText ← IO.FS.readFile "tests/fixtures/trails.stats.sexp"
+  let hubText ← IO.FS.readFile "tests/fixtures/trails.hub.sexp"
   IO.ofExcept do
     let m : Mapping ← SExpr.decode trailsText >>= fromWire?
     let stats : Statistics ← SExpr.decode statsText >>= fromWire?
@@ -206,11 +207,11 @@ private def statisticsRegressions : IO Unit := do
     let query := "MATCH (a:Person), (b:Person) WHERE (a)-[:FOLLOWS*]->(b) RETURN a.id AS a, b.id AS b"
     let plan ← elaborateCypher m (← parseWire query)
     let forward ← compileOptimized ⟨plan, m⟩
-    let backward ← compileOptimized ⟨plan, m⟩ (stats.reachChooser m)
+    let backward ← compileOptimized ⟨plan, m⟩ (stats.planChoice m)
     let wire (q : Sql.Query) := SExpr.encode (q.wireWithJoins ⟨Sql.planJoinPredicates, some m⟩ [])
     require (wire forward != wire backward)
       "statistics that favor backward reachability did not change the plan"
-    require (wire forward == wire (← compileOptimized ⟨plan, m⟩ (Statistics.reachChooser {} m)))
+    require (wire forward == wire (← compileOptimized ⟨plan, m⟩ (Statistics.planChoice {} m)))
       "empty statistics changed the plan"
     require (Sql.evalQuery db forward == Sql.evalQuery db backward)
       "backward reachability returned different rows"
@@ -219,6 +220,35 @@ private def statisticsRegressions : IO Unit := do
       [(1, 1), (1, 2), (1, 3), (2, 1), (2, 2), (2, 3), (4, 4), (4, 5), (5, 4), (5, 5)].map
         fun (a, b) => [some (.int a), some (.int b)]
     require (pairs == expected) "backward reachability returned the wrong pairs"
+    let compileWith (choice : Sql.PlanChoice) (query : String) : Except String Sql.Query := do
+      compileOptimized ⟨← elaborateCypher m (← parseWire query), m⟩ choice
+    let backwardFrom (st : Statistics) (query : String) : Except String Bool := do
+      let q ← compileWith (st.planChoice m) query
+      pure (((wire q).splitOn "(far (list \"tenant\" \"src\"))").length > 1)
+    -- A start bound to a hub runs backward; a start bound to a rare value runs forward.
+    let hub : Statistics ← SExpr.decode hubText >>= fromWire?
+    hub.validate m
+    let fromValue (v : Nat) :=
+      s!"MATCH (a:Person), (b:Person) WHERE a.id = {v} AND (a)-[:FOLLOWS*]->(b) RETURN b.id AS b"
+    require (← backwardFrom hub (fromValue 1)) "a reachability from a hub value did not run backward"
+    require (!(← backwardFrom hub (fromValue 2))) "a reachability from a rare value did not run forward"
+    -- Without an index on the target column, backward probes would scan.
+    let srcOnly : Statistics := { stats with tables := stats.tables.map fun t =>
+      if t.name == "follows" then { t with indexes := [["tenant", "src"]] } else t }
+    require (!(← backwardFrom srcOnly query)) "a backward walk without an index was chosen"
+    -- Per-row recursion under a small LIMIT, magic seeding otherwise; same rows.
+    let trailQuery := "MATCH (a:Person)-[:FOLLOWS*]->(b:Person) RETURN a.id AS a, b.id AS b"
+    let magicWire := fun (q : Sql.Query) => ((wire q).splitOn "magicRecTrail").length > 1
+    let limited ← compileWith (stats.planChoice m) (trailQuery ++ " LIMIT 3")
+    require (!magicWire limited) "a small LIMIT kept magic seeding"
+    require (magicWire (← compileWith (stats.planChoice m) trailQuery))
+      "statistics dropped magic seeding without a LIMIT"
+    let allLimited := trailQuery ++ " LIMIT 1000"
+    let perRow ← compileWith (stats.planChoice m) allLimited
+    let seeded ← compileWith {} allLimited
+    require (!magicWire perRow && magicWire seeded) "the LIMIT plans did not differ"
+    require (Sql.evalQuery db perRow == Sql.evalQuery db seeded)
+      "per-row recursion returned different rows than magic seeding"
     let unknown : Statistics := { tables := [{ name := "missing" }] }
     require (!(unknown.validate m).isOk) "statistics for an unknown table were accepted"
     let descending : ColumnStats := { name := "id", histogram := [.num 5, .num 1] }

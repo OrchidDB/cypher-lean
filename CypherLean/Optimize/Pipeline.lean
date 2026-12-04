@@ -22,8 +22,8 @@ import CypherLean.Optimize.ReachDirection
    `reachExistsChecked m`: an `EXISTS` subquery that only asks whether a node key
    is reachable by an unbounded trail becomes deduplicated reachability
    (`reachExists`, proved exact on valid databases by `reachExists_sound`), and
-   `reachDirectionChecked m choose` asks such a reachability backwards from the
-   bound target when `choose` prefers it (`reachDirection_sound`, for every `choose`);
+   `reachDirectionChecked m choice.reach` asks such a reachability backwards from the
+   bound target when the choice prefers it (`reachDirection_sound`, for every choice);
 1. `decorrelateChecked m`:
    - correlated `COUNT` subqueries become grouped `LEFT JOIN`s (`countDecorrelate`,
      proved exact by `countDecorrelate_sound`),
@@ -49,35 +49,46 @@ open CypherLean
 
 /-! ## Decorrelation with a re-checked output contract -/
 
+/-- Every plan choice the optimizer leaves open. Each field picks among plans
+already proved to return the same rows, so the theorems below hold for every
+`PlanChoice`; statistics (`Optimize/Cost.lean`) only fill it in. -/
+structure PlanChoice where
+  /-- Run a reachability `EXISTS` backward from its bound target. -/
+  reach : ReachChooser := fun _ => false
+  /-- Seed a recursive trail set-at-a-time instead of once per outer row. -/
+  magic : MagicChooser := alwaysMagic
+
 /-- All verified LATERAL decorrelation, filtered outer-to-inner join conversion,
 and recursive predicate pushdown passes. -/
-def decorrelateAll (q : Query) : Query :=
-  existsSemijoin (outerToInner (magicSets (decorrelateSql (recPushdown (unionPullup (pullupDecorrelate (countDecorrelate q)))))))
+def decorrelateAll (magic : MagicChooser) (q : Query) : Query :=
+  existsSemijoin (outerToInner (magicSets magic (decorrelateSql (recPushdown (unionPullup (pullupDecorrelate (countDecorrelate q)))))))
 
-theorem decorrelateAll_sound {α : Type} [Scalar α] [DecidableEq α] (db : Tables α) (q : Query) :
-    evalQuery db (decorrelateAll q) = evalQuery db q := by
+theorem decorrelateAll_sound {α : Type} [Scalar α] [DecidableEq α] (db : Tables α)
+    (magic : MagicChooser) (q : Query) :
+    evalQuery db (decorrelateAll magic q) = evalQuery db q := by
   rw [decorrelateAll, existsSemijoin_sound, outerToInner_sound, magicSets_sound, decorrelateSql_sound, recPushdown_sound, unionPullup_sound,
     pullupDecorrelate_sound, countDecorrelate_sound]
 
-theorem decorrelateAll_outputNames (q : Query) : (decorrelateAll q).outputNames = q.outputNames := by
+theorem decorrelateAll_outputNames (magic : MagicChooser) (q : Query) :
+    (decorrelateAll magic q).outputNames = q.outputNames := by
   rw [decorrelateAll, existsSemijoin_outputNames, outerToInner_outputNames, magicSets_outputNames, decorrelateSql_outputNames, recPushdown_outputNames, unionPullup_outputNames,
     pullupDecorrelate_outputNames, countDecorrelate_outputNames]
 
 /-- Decorrelate, keeping the result only when it passes the output checker. -/
-def decorrelateChecked (m : Mapping) (q : Query) : Query :=
-  checkedQuery m q (decorrelateAll q)
+def decorrelateChecked (m : Mapping) (magic : MagicChooser) (q : Query) : Query :=
+  checkedQuery m q (decorrelateAll magic q)
 
 theorem decorrelateChecked_correct {α : Type} [Scalar α] [DecidableEq α]
-    (m : Mapping) (db : Tables α) (q : Query) :
-    evalQuery db (decorrelateChecked m q) = evalQuery db q :=
-  checkedQuery_preserves (evalQuery db) (decorrelateAll_sound db q)
+    (m : Mapping) (db : Tables α) (magic : MagicChooser) (q : Query) :
+    evalQuery db (decorrelateChecked m magic q) = evalQuery db q :=
+  checkedQuery_preserves (evalQuery db) (decorrelateAll_sound db magic q)
 
-theorem decorrelateChecked_outputNames (m : Mapping) (q : Query) :
-    (decorrelateChecked m q).outputNames = q.outputNames :=
-  checkedQuery_preserves Select.outputNames (decorrelateAll_outputNames q)
+theorem decorrelateChecked_outputNames (m : Mapping) (magic : MagicChooser) (q : Query) :
+    (decorrelateChecked m magic q).outputNames = q.outputNames :=
+  checkedQuery_preserves Select.outputNames (decorrelateAll_outputNames magic q)
 
-theorem ResultContract_decorrelateChecked {m : Mapping} {q : Query} (h : ResultContract m q) :
-    ResultContract m (decorrelateChecked m q) :=
+theorem ResultContract_decorrelateChecked {m : Mapping} {magic : MagicChooser} {q : Query}
+    (h : ResultContract m q) : ResultContract m (decorrelateChecked m magic q) :=
   ResultContract_checkedQuery h
 
 /-- Eliminate redundant PK-FK node joins, keeping the result only when it passes `checkOutput m`. -/
@@ -100,46 +111,44 @@ theorem ResultContract_joinElimChecked {m : Mapping} {q : Query} (h : ResultCont
 /-! ## The pipeline -/
 
 /-- Decorrelate joins, eliminate redundant joins, reduce degenerate trails, and
-simplify filters. `choose` picks among plans already proved equivalent, so it
-affects only cost: every theorem below holds for every `choose`. -/
-def optimizeWith (m : Mapping) (choose : ReachChooser) (q : Query) : Query :=
-  let shaped := reachDirectionChecked m choose
+simplify filters. `choice` picks among plans already proved equivalent, so it
+affects only cost: every theorem below holds for every `choice`. -/
+def optimizeWith (m : Mapping) (choice : PlanChoice) (q : Query) : Query :=
+  let shaped := reachDirectionChecked m choice.reach
     (reachExistsChecked m (recTrailReduceChecked m (unchainedTrails m) q))
-  let joins := joinElimChecked m (decorrelateChecked m shaped)
+  let joins := joinElimChecked m (decorrelateChecked m choice.magic shaped)
   optimizeSql (optionalElimChecked m joins)
 
 /-- **`optimizeWith_correct`**: the full SQL optimizer preserves rows, multiplicities
 and order on every valid database satisfying referential integrity, whatever
-`choose` decides. -/
+`choice` decides. -/
 theorem optimizeWith_correct {α : Type} [Scalar α] [DecidableEq α]
     (m : Mapping) (db : Tables α) (hv : ValidDb m db) (href : RefIntegrity m db)
-    (choose : ReachChooser) (q : Query) :
-    evalQuery db (optimizeWith m choose q) = evalQuery db q := by
+    (choice : PlanChoice) (q : Query) :
+    evalQuery db (optimizeWith m choice q) = evalQuery db q := by
   rw [optimizeWith, optimization_correct,
     optionalElimChecked_correct m db hv, joinElimChecked_correct m db hv href,
     decorrelateChecked_correct, reachDirectionChecked_correct m db hv href,
     reachExistsChecked_correct m db hv,
     recTrailReduceChecked_correct m db _ (hasNonChainable_of_validDb hv)]
 
-theorem optimizeWith_outputNames (m : Mapping) (choose : ReachChooser) (q : Query) :
-    (optimizeWith m choose q).outputNames = q.outputNames := by
+theorem optimizeWith_outputNames (m : Mapping) (choice : PlanChoice) (q : Query) :
+    (optimizeWith m choice q).outputNames = q.outputNames := by
   rw [optimizeWith, optimizeSql_outputNames,
     optionalElimChecked_outputNames, joinElimChecked_outputNames, decorrelateChecked_outputNames,
     reachDirectionChecked_outputNames, reachExistsChecked_outputNames,
     recTrailReduceChecked_outputNames]
 
-theorem ResultContract_optimizeWith {m : Mapping} {choose : ReachChooser} {q : Query}
-    (h : ResultContract m q) : ResultContract m (optimizeWith m choose q) :=
+theorem ResultContract_optimizeWith {m : Mapping} {choice : PlanChoice} {q : Query}
+    (h : ResultContract m q) : ResultContract m (optimizeWith m choice q) :=
   ResultContract_optimize (ResultContract_optionalElimChecked (ResultContract_joinElimChecked
     (ResultContract_decorrelateChecked (ResultContract_reachDirectionChecked
       (ResultContract_reachExistsChecked (ResultContract_recTrailReduceChecked h))))))
 
-/-- The default plan choice: every reachability runs forward. -/
-def forwardReach : ReachChooser := fun _ _ _ _ _ => false
-
-/-- The optimizer without statistics. -/
+/-- The optimizer without statistics: reachability runs forward and every
+eligible trail is seeded set-at-a-time. -/
 def optimizeFor (m : Mapping) (q : Query) : Query :=
-  optimizeWith m forwardReach q
+  optimizeWith m {} q
 
 theorem optimizeFor_correct {α : Type} [Scalar α] [DecidableEq α]
     (m : Mapping) (db : Tables α) (hv : ValidDb m db) (href : RefIntegrity m db) (q : Query) :

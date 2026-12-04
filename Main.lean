@@ -6,7 +6,7 @@ import CypherLean.TemporalResults
 import CypherLean.Cypher.Parser
 import CypherLean.Cypher.Snapshot
 import CypherLean.SExpr
-import CypherLean.Statistics
+import CypherLean.Optimize.Cost
 import Lean.Data.Json.Printer
 import Lean.Data.Json.Parser
 
@@ -155,11 +155,11 @@ private def compileAst (opts : CliOptions) (m : Mapping) (ast : WireValue) : Exc
   if opts.emit == .explain then return reprStr plan.root
   let request : Request := ⟨plan, m⟩
   opts.statistics.validate m
-  let choose := opts.statistics.reachChooser m
+  let choice := opts.statistics.planChoice m
   -- Native SQL: the first lowering whose IR the portable renderer accepts.
   let portable (d : Sql.Dialect) : Except String String := do
     let render := fun sql => (Sql.renderPortable d m sql opts.fold).mapError (context "render")
-    let lowerings := [compileOptimizedUnchecked request choose, compileMappedResults request choose]
+    let lowerings := [compileOptimizedUnchecked request choice, compileMappedResults request choice]
     -- Report the first render refusal, else the last lowering error (as `<|>` did).
     let mut refused := none
     let mut lowerError := "no lowering"
@@ -181,12 +181,12 @@ private def compileAst (opts : CliOptions) (m : Mapping) (ast : WireValue) : Exc
   let useExactCarrier := opts.exactTemporalResults && (loweredAst != bound ||
     m.hasJsonColumns)
   let lowered := if opts.emit == .sql && useExactCarrier then
-      compileMappedResults request choose <|> compileOptimized request choose
-    else match compileOptimized request choose with
+      compileMappedResults request choice <|> compileOptimized request choice
+    else match compileOptimized request choice with
       | .ok sql => .ok sql
       | .error error =>
         if opts.emit == .sql then
-          match compileMappedResults request choose with
+          match compileMappedResults request choice with
           | .ok sql => .ok sql
           | .error mapped => .error s!"{error} (mapped PostgreSQL: {mapped})"
         else .error error

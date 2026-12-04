@@ -166,11 +166,26 @@ A statistics document sits next to the mapping and uses the same S-expression fo
 
 `--compile-request` accepts the same document in a `statistics` field.
 
-Statistics choose only among plans that have already been proved to return the same result. `Sql.optimizeWith m choose` takes the choice as a function, and `optimizeWith_correct` and `compileOptimized_verified` hold for every such function, so neither stale nor wrong statistics can change rows, duplicate counts or order. `optimizeFor m` is `optimizeWith m forwardReach`, the plan without statistics.
+Statistics choose only among plans that have already been proved to return the same result. `Sql.optimizeWith m choice` takes every open choice as a `PlanChoice`, and `optimizeWith_correct` and `compileOptimized_verified` hold for every `PlanChoice`, so neither stale nor wrong statistics can change rows, duplicate counts or order. `optimizeFor m` is `optimizeWith m {}`, the plan without statistics. `Statistics.planChoice` (`CypherLean/Optimize/Cost.lean`) fills in the choice from estimates; where the document says too little, it keeps the plan without statistics.
 
-The first choice is the direction of a reachability `EXISTS`. `WHERE (a)-[:R*]->(b)` with both endpoints bound can explore descendants of `a` or ancestors of `b`. `reachDirection` (`CypherLean/Optimize/ReachDirection.lean`) rewrites the reachability subquery to start from `b` and follow relationships from target to source. It applies when both endpoints of the relationship table map to the same node table and key. Referential integrity then places every relationship endpoint in that table, and `walk_reverse` turns each forward walk into a backward one. `Statistics.reachChooser` estimates relationships per node in each direction from `edges / sources` and `edges / targets`, or from table rows, `nulls` and column `distinct` counts. It picks backward only when backward fans out strictly less. Without estimates for both directions, the plan stays forward.
+**Reachability direction.** `WHERE (a)-[:R*]->(b)` with both endpoints bound can explore descendants of `a` or ancestors of `b`. `reachDirection` (`CypherLean/Optimize/ReachDirection.lean`) can rewrite the reachability subquery to start from `b` and follow relationships from target to source. It applies when both endpoints of the relationship table map to the same node table and key. Referential integrity then places every relationship endpoint in that table, and `walk_reverse` turns each forward walk into a backward one (`reachDirection_sound`). The cost of each direction counts index probes and relationships returned:
 
-`frequent`, `histogram` and `indexes` are parsed and validated, but no plan choice reads them yet.
+- The first step from a start key bound to a literal in the enclosing `WHERE` uses that value's `frequent` count in the relationship's key column. Other values share the remaining rows over the remaining `distinct` values. A literal range uses the histograms of the relationship column and the node column.
+- Later steps use the average fan-out (`edges / sources` or `edges / targets`, else table rows, `nulls` and column `distinct`). A walk visits at most the distinct keys relationships point to in that direction.
+- When `indexes` lists indexes for the relationship table and none can look up the walk's columns, each probe adds a scan of the table.
+
+**Magic seeding.** `magicSets` takes a `MagicChooser` and `magicSets_sound` holds for every one. Seeding pays for the `FROM` prefix twice and runs the recursion once per distinct source key. Per-row recursion runs it once per prefix row, but stops early under a `LIMIT` without `DISTINCT`, `GROUP BY` or `ORDER BY`. The estimate multiplies table rows by the selectivity of each prefix conjunct: `frequent` and `distinct` for equality with a literal, `histogram` for ranges, the larger `distinct` for column equality, and `nulls` for `IS NOT NULL`. Seed counts are the distinct source keys among the prefix rows.
+
+PostgreSQL checks:
+
+| Case | Without statistics | With statistics | Rows |
+|---|---|---|---|
+| 84k-node tree, roots to 110 leaves | forward, over 300 s | backward, 0.17 s | 111 |
+| Hub with 100k followers, `a.id = 1` | forward, 16.3 s | backward, 0.011 s | 100, identical |
+| 1.5k-node tree with a cycle | forward, 5.8 s | backward, 3.0 s | 476, identical |
+| Trails from 30 roots, `LIMIT 1000000` | magic, 0.28 s | per row, 0.20 s | 92,600, identical as sets |
+
+A `LIMIT` without `ORDER BY` leaves the returned rows to the database, so two plans can legitimately return different rows there. The model evaluator fixes one order, and both plans agree with it.
 
 #### Inner join predicate placement
 

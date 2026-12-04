@@ -34,9 +34,27 @@ open CypherLean Optimize
 
 set_option linter.unusedSectionVars false
 
-/-- Picks the backward direction for a reachability over edge table `et`
-(`near → far`) and node table `tt` with key `tk`. -/
-abbrev ReachChooser := String → List String → List String → String → List String → Bool
+/-- A reachability `EXISTS` that could run backward: edge table `edgeTable`
+walked `near → far` over node table `targetTable` with key `targetKey`, from
+`source` to `target`. Both key lists are read at `outerLevel`, the level of the
+enclosing `SELECT`, whose `FROM` and `WHERE` are `outerFroms` and `outerFilter`. -/
+structure ReachSite where
+  edgeTable : String
+  near : List String
+  far : List String
+  targetTable : String
+  targetKey : List String
+  source : List Expr
+  target : List Expr
+  outerLevel : Nat
+  outerFroms : List From
+  outerFilter : List Expr
+
+/-- Picks the backward direction for a reachability site. -/
+abbrev ReachChooser := ReachSite → Bool
+
+/-- The enclosing `SELECT` of an `EXISTS`: its level, `FROM` and `WHERE`. -/
+abbrev ReachOuter := Nat × List From × List Expr
 
 /-- `r."t." ++ tkᵢ = esᵢ` for each key column, read at the subquery level `lvl`. -/
 def keyEqFilter (lvl : Nat) (tk : List String) (es : List Expr) : List Expr :=
@@ -68,28 +86,30 @@ def outerOnly (lvl : Nat) (es : List Expr) : Bool :=
 
 /-- Ask a reachability `EXISTS` backwards when `choose` says so and the
 rewrite is exact. `lvl` is the query level of the subquery's own FROM item. -/
-def reachReverseSub (m : Mapping) (choose : ReachChooser) (lvl : Nat) (q : Select) : Select :=
+def reachReverseSub (m : Mapping) (choose : ReachChooser) (outer : ReachOuter) (lvl : Nat)
+    (q : Select) : Select :=
   match q with
   | .mk d items [.item (.reach et near far tt tk sk)] filter none ord off lim =>
     match keyEqArgs lvl tk (filter.flatMap flattenAnd) with
     | some es =>
-      if choose et near far tt tk && off == 0 && lim != some 0 && reversibleReach m et near far tt tk &&
+      if choose ⟨et, near, far, tt, tk, sk, es, outer.1, outer.2.1, outer.2.2⟩ && off == 0 && lim != some 0 && reversibleReach m et near far tt tk &&
           decide tk.Nodup && sk.length == tk.length && outerOnly lvl es && outerOnly lvl sk then
         .mk d items [.item (.reach et far near tt tk es)] (keyEqFilter lvl tk sk) none ord off lim
       else q
     | none => q
   | _ => q
 
-def reachReverseExpr (m : Mapping) (choose : ReachChooser) (lvl : Nat) : Expr → Expr
-  | .exists q => .exists (reachReverseSub m choose lvl q)
-  | .and a b => .and (reachReverseExpr m choose lvl a) (reachReverseExpr m choose lvl b)
-  | .or a b => .or (reachReverseExpr m choose lvl a) (reachReverseExpr m choose lvl b)
-  | .not a => .not (reachReverseExpr m choose lvl a)
+def reachReverseExpr (m : Mapping) (choose : ReachChooser) (outer : ReachOuter) (lvl : Nat) :
+    Expr → Expr
+  | .exists q => .exists (reachReverseSub m choose outer lvl q)
+  | .and a b => .and (reachReverseExpr m choose outer lvl a) (reachReverseExpr m choose outer lvl b)
+  | .or a b => .or (reachReverseExpr m choose outer lvl a) (reachReverseExpr m choose outer lvl b)
+  | .not a => .not (reachReverseExpr m choose outer lvl a)
   | e => e
 
 def reachReverseSelect (m : Mapping) (choose : ReachChooser) (lvl : Nat) : Select → Select
   | .mk d items froms filter grp ord off lim =>
-    .mk d items froms (filter.map (reachReverseExpr m choose (lvl + 1))) grp ord off lim
+    .mk d items froms (filter.map (reachReverseExpr m choose (lvl, froms, filter) (lvl + 1))) grp ord off lim
   | q => q
 
 /-- **Reachability direction**, applied bottom-up through the whole query. -/
@@ -423,9 +443,9 @@ theorem reversible_ends {m : Mapping} {db : Tables α} (hv : ValidDb m db) (href
 
 /-- **Core rewrite:** the reversed subquery has a witness iff the original does. -/
 theorem evalSelect_reachReverseSub_isEmpty {m : Mapping} {db : Tables α}
-    (hv : ValidDb m db) (href : RefIntegrity m db) (choose : ReachChooser)
+    (hv : ValidDb m db) (href : RefIntegrity m db) (choose : ReachChooser) (outer : ReachOuter)
     (S : Stack α) (q : Select) :
-    (evalSelect db S (reachReverseSub m choose S.length q)).isEmpty = (evalSelect db S q).isEmpty := by
+    (evalSelect db S (reachReverseSub m choose outer S.length q)).isEmpty = (evalSelect db S q).isEmpty := by
   unfold reachReverseSub
   split
   · rename_i d items et near far tt tk sk filter ord off lim
@@ -474,29 +494,30 @@ theorem evalSelect_reachReverseSub_isEmpty {m : Mapping} {db : Tables α}
   · rfl
 
 theorem evalExpr_reachReverseExpr {m : Mapping} {db : Tables α} (hv : ValidDb m db)
-    (href : RefIntegrity m db) (choose : ReachChooser) (S : Stack α) :
-    ∀ e : Expr, evalExpr db S [] (reachReverseExpr m choose S.length e) = evalExpr db S [] e
+    (href : RefIntegrity m db) (choose : ReachChooser) (outer : ReachOuter) (S : Stack α) :
+    ∀ e : Expr, evalExpr db S [] (reachReverseExpr m choose outer S.length e) = evalExpr db S [] e
   | .exists q => by
     simp only [reachReverseExpr, evalExpr, evalSelect_reachReverseSub_isEmpty hv href]
   | .and a b => by
-    simp only [reachReverseExpr, evalExpr, evalExpr_reachReverseExpr hv href choose S a,
-      evalExpr_reachReverseExpr hv href choose S b]
+    simp only [reachReverseExpr, evalExpr, evalExpr_reachReverseExpr hv href choose outer S a,
+      evalExpr_reachReverseExpr hv href choose outer S b]
   | .or a b => by
-    simp only [reachReverseExpr, evalExpr, evalExpr_reachReverseExpr hv href choose S a,
-      evalExpr_reachReverseExpr hv href choose S b]
+    simp only [reachReverseExpr, evalExpr, evalExpr_reachReverseExpr hv href choose outer S a,
+      evalExpr_reachReverseExpr hv href choose outer S b]
   | .not a => by
-    simp only [reachReverseExpr, evalExpr, evalExpr_reachReverseExpr hv href choose S a]
+    simp only [reachReverseExpr, evalExpr, evalExpr_reachReverseExpr hv href choose outer S a]
   | .col _ _ _ | .lit _ | .cmp _ _ _ | .arith _ _ _ | .isNull _ | .isNotNull _
   | .caseWhen _ _ | .size _ | .abs _ | .strPred _ _ _ | .fn _ _ | .countStar
   | .agg _ _ | .sub _ | .array _ => rfl
 
 private theorem holdsAll_reachReverse {m : Mapping} {db : Tables α} (hv : ValidDb m db)
-    (href : RefIntegrity m db) (choose : ReachChooser) (S : Stack α) : ∀ fs : List Expr,
-      holdsAll db S (fs.map (reachReverseExpr m choose S.length)) = holdsAll db S fs
+    (href : RefIntegrity m db) (choose : ReachChooser) (outer : ReachOuter) (S : Stack α) :
+    ∀ fs : List Expr,
+      holdsAll db S (fs.map (reachReverseExpr m choose outer S.length)) = holdsAll db S fs
   | [] => rfl
   | f :: rest => by
     simp only [List.map_cons, holdsAll, evalExpr_reachReverseExpr hv href,
-      holdsAll_reachReverse hv href choose S rest]
+      holdsAll_reachReverse hv href choose outer S rest]
 
 theorem evalSelect_reachReverseSelect {m : Mapping} {db : Tables α} (hv : ValidDb m db)
     (href : RefIntegrity m db) (choose : ReachChooser) (S : Stack α) :
@@ -505,13 +526,14 @@ theorem evalSelect_reachReverseSelect {m : Mapping} {db : Tables α} (hv : Valid
     simp only [reachReverseSelect]
     unfold evalSelect
     have hfilt : (evalFroms db S froms [[]]).filter
-          (fun lv => holdsAll db (S ++ [lv]) (filter.map (reachReverseExpr m choose (S.length + 1)))) =
+          (fun lv => holdsAll db (S ++ [lv])
+            (filter.map (reachReverseExpr m choose (S.length, froms, filter) (S.length + 1)))) =
         (evalFroms db S froms [[]]).filter (fun lv => holdsAll db (S ++ [lv]) filter) := by
       apply List.filter_congr
       intro lv _
       have hlen : S.length + 1 = (S ++ [lv]).length := by simp
       rw [hlen]
-      exact holdsAll_reachReverse hv href choose (S ++ [lv]) filter
+      exact holdsAll_reachReverse hv href choose _ (S ++ [lv]) filter
     rw [hfilt]
   | .unionAll _ _ _ => rfl
 

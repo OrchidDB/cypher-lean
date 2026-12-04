@@ -22,11 +22,12 @@ in the same S-expression form as the mapping:
 
 Every field except table and relationship names is optional. `frequent` lists
 common values with their row counts. `histogram` lists equi-depth bucket bounds
-in ascending order. `indexes` lists column sets with an index. Mapping node keys
-and relationship ids are treated as indexed even when not listed.
+in ascending order. `indexes` lists column sets with an index; a table that
+lists none is assumed to have whatever index a plan needs.
 
 Statistics only rank plans the optimizer has already proved equivalent
-(`Sql.optimizeWith_correct` holds for every plan choice). They are never part of a correctness
+(`Sql.optimizeWith_correct` holds for every `Sql.PlanChoice`); the estimates
+that fill in a `PlanChoice` live in `Optimize/Cost.lean`. They are never part of a correctness
 argument: stale or wrong numbers can choose a slower plan, never a different
 result. The document is still checked against the mapping, so a statistics file
 written for another schema is reported instead of silently ignored.
@@ -151,42 +152,5 @@ def Statistics.table? (s : Statistics) (name : String) : Option TableStats :=
 
 def TableStats.column? (t : TableStats) (name : String) : Option ColumnStats :=
   t.columns.find? (·.name == name)
-
-/-! ## Estimates
-
-Every estimate is `none` when the document does not say enough, and a plan
-choice without estimates keeps the default plan. -/
-
-/-- Relationships followed per node when walking edge table `et` from the
-endpoint stored in `fromCols`: relationships whose `fromCols` are not `NULL`,
-divided by the distinct `fromCols` keys. Relationship counts come first, then
-table and column counts. A composite key has at least as many distinct values as
-its most distinct column. -/
-def Statistics.degree? (s : Statistics) (m : Mapping) (et : String) (fromCols : List String) :
-    Option Float := do
-  let em ← m.edges.find? fun em =>
-    em.table == et && (em.sourceKey == fromCols || em.targetKey == fromCols)
-  let rel := s.relationships.find? (·.relationship == em.relationship)
-  let table := s.table? et
-  let columns := fromCols.filterMap fun c => table.bind (·.column? c)
-  let nulls := (columns.filterMap (·.nulls)).max?.getD 0
-  let edges ← ((rel.bind (·.edges)).orElse fun _ => table.bind (·.rows)).map (· - nulls)
-  let fromSource := em.sourceKey == fromCols
-  let keys ← (rel.bind fun r => if fromSource then r.sources else r.targets).orElse fun _ =>
-    (columns.filterMap (·.distinct)).max?
-  if keys == 0 then none else some (edges.toFloat / keys.toFloat)
-
-/-- Ask a recursive `EXISTS` backwards when relationships fan in less than they
-fan out: backward reachability from the bound target then explores fewer
-relationships per step than forward reachability from the source. Without
-estimates for both directions, or on a tie, the forward plan stays. The
-optimizer has proved both directions return the same rows
-(`Sql.reachDirection_sound`), so this choice affects only cost. -/
-def Statistics.reachChooser (s : Statistics) (m : Mapping) :
-    String → List String → List String → String → List String → Bool :=
-  fun et near far _ _ =>
-    match s.degree? m et near, s.degree? m et far with
-    | some forward, some backward => backward < forward
-    | _, _ => false
 
 end CypherLean
