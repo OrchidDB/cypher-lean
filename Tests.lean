@@ -356,6 +356,7 @@ private def statisticsRegressions : IO Unit := do
     let badHistogram : Statistics := { tables := [{ name := "people", columns := [descending] }] }
     require (!(badHistogram.validate m).isOk) "a descending histogram was accepted"
 
+set_option maxRecDepth 2048 in
 private def regressions : IO Unit := do
   let text ← IO.FS.readFile "examples/mapping.sexp"
   IO.ofExcept do
@@ -423,7 +424,7 @@ private def regressions : IO Unit := do
     let q ← compileText mapping "RETURN date({year: 2024, month: 2, day: 29}) AS d"
     require ((q.splitOn "DATE '1970-01-01' + ").length == 2 && (q.splitOn "CypherError:InvalidArgumentValue").length == 2)
       "expected the shared, checked date constructor"
-    for dialect in [Sql.Dialect.duckdb, .trino] do
+    for dialect in [Sql.Dialect.duckdb, .trino, .spark] do
       let ast ← parseWire "UNWIND [2024] AS y RETURN date({year: y, week: 9, dayOfWeek: 4}).dayOfQuarter AS d"
       let plan ← elaborateCypher mapping ast
       let sql ← Sql.renderPortable dialect mapping (← compileOptimized ⟨plan, mapping⟩)
@@ -437,6 +438,42 @@ private def regressions : IO Unit := do
         (← compileOptimized ⟨← elaborateCypher mapping (← parseWire "UNWIND [1] AS x RETURN duration({days: x}) AS u"), mapping⟩)
       require (match rejected with | .error e => e.startsWith "unsupported in" | .ok _ => false)
         s!"{dialect.name} rendered a function outside its declared profile"
+    require (Sql.Dialect.ofString? "spark" == some .spark &&
+      Sql.Dialect.ofString? "sparksql" == some .spark && Sql.Dialect.spark.name == "Spark SQL")
+      "Spark dialect parsing/name"
+    require (!Sql.Dialect.spark.supportsRecursiveCTE && Sql.Dialect.duckdb.supportsRecursiveCTE)
+      "Spark recursive CTE capability"
+    let recursive : Sql.Query := .mk false [(.lit (.int 1), "x")]
+      [.item (.reach "links" ["person_id"] ["employee_id"] "people" ["id"] [.lit (.int 1)])]
+      [] none [] 0 none
+    require (match Sql.renderPortable .spark mapping recursive with
+      | .error e => (e.splitOn "recursive CTE").length > 1
+      | .ok _ => false) "Spark must reject recursive CTEs before emitting SQL"
+    require ((← Sql.NativeTemporal.typeName .spark (.array .text)) == "ARRAY<STRING>")
+      "Spark array type syntax"
+    require (Sql.Dialect.spark.finishSql "SELECT 'a''b\\c', \"a`b\"" == "SELECT 'a\\'b\\\\c', `a``b`")
+      "Spark quoted tokens must preserve values and escape identifiers"
+    let spark := fun (query : String) => do
+      let ast ← parseWire query
+      Sql.renderPortable .spark mapping (← compileOptimized ⟨← elaborateCypher mapping ast, mapping⟩) false
+    for query in [
+        "UNWIND [1, 2, 3] AS x RETURN collect(x) AS xs",
+        "RETURN [x IN [1, 2] WHERE x > 1 | x + 1] AS xs",
+        "RETURN {a: [1, 2], b: 'hello'} AS m",
+        "UNWIND [2024] AS y RETURN date({year: y, month: 2, day: 29}) AS d",
+        "UNWIND [12] AS h RETURN localdatetime({year: 2024, hour: h, nanosecond: 1}) AS t",
+        "RETURN split('a.b.', '.') AS xs, 'abc' STARTS WITH 'a' AS a, 'abc' CONTAINS 'b' AS b",
+        "RETURN range(3, 1, -1) AS xs, [1, 2][-1] AS last",
+        "RETURN toInteger('1.5') AS i, 1.5 % 1.0 AS r"] do
+      let sql ← spark query
+      for forbidden in ["ARRAY[", "UNNEST(", "struct_pack(", "AS VARCHAR", "starts_with(", "strpos("] do
+        require ((sql.splitOn forbidden).length == 1) s!"Spark emitted {forbidden} in {query}"
+    let collected ← spark "UNWIND [3, 1, 2] AS x RETURN collect(x) AS xs"
+    require ((collected.splitOn "collect_list(named_struct").length > 1 &&
+      (collected.splitOn "array_sort(").length > 1) "Spark collect must preserve input order"
+    let checked ← spark "UNWIND [0] AS x RETURN 1 / x AS y"
+    require ((checked.splitOn "raise_error('CypherError:DivisionByZero')").length > 1)
+      "Spark typed errors"
     let plan ← elaborateCypher mapping (← parseWire "MATCH (n) RETURN DISTINCT n ORDER BY n.name")
     let mapped ← compileMappedResults ⟨plan, mapping⟩
     let sql ← Sql.renderPostgres mapping mapped
