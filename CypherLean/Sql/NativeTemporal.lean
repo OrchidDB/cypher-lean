@@ -5,9 +5,9 @@ import CypherLean.Cypher.Temporal
 # Native SQL for Cypher dates and local times
 
 SQL text for the Cypher `date`, `localtime`, and `localdatetime` families on
-PostgreSQL, DuckDB, and Trino. Every value is exact integer data:
+PostgreSQL, DuckDB, Trino, and SQLite. Every value uses exact integer data:
 
-* a date is the engine's `DATE`, built from a day count since 1970-01-01;
+* a date is the engine's `DATE` (or canonical TEXT on SQLite), built from a day count since 1970-01-01;
 * a local time is a BIGINT count of nanoseconds since midnight;
 * a local datetime is two BIGINTs, its day count and its nanosecond of the day.
 
@@ -15,14 +15,15 @@ Integer arithmetic does the calendar work (the civil algorithm behind
 `Temporal.dateToEpochDays`). The engines contribute only `DATE` conversion and
 `EXTRACT`, so no engine type limits precision. Constructors check their
 components, against the engine's own reading of a built date where needed,
-and raise `InvalidArgumentValue` instead of rolling over.
+and raise `InvalidArgumentValue` instead of rolling over. SQLite uses the
+registered `cypher_epoch_*` and `cypher_date_part` helpers for its TEXT dates.
 -/
 
 namespace CypherLean.Sql
 
 /-- SQL engines with a native renderer. -/
 inductive Dialect where
-  | postgres | duckdb | trino
+  | postgres | duckdb | trino | sqlite
   deriving DecidableEq, Repr
 
 /-- Array syntax is isolated from the rest of the renderer so engines can
@@ -54,10 +55,11 @@ def ofString? : String → Option Dialect
   | "postgres" | "postgresql" => some .postgres
   | "duckdb" => some .duckdb
   | "trino" => some .trino
+  | "sqlite" | "sqlite3" => some .sqlite
   | _ => none
 
 def name : Dialect → String
-  | .postgres => "PostgreSQL" | .duckdb => "DuckDB" | .trino => "Trino"
+  | .postgres => "PostgreSQL" | .duckdb => "DuckDB" | .trino => "Trino" | .sqlite => "SQLite"
 
 private def pgArray : ArrayOps := {
   length := fun a => s!"CARDINALITY({a})",
@@ -92,7 +94,26 @@ private def trinoArray : ArrayOps := {
   isInf := fun x => s!"is_infinite({x})"
 }
 
+private def sqliteArray : ArrayOps := {
+  length := fun a => s!"json_array_length({a})",
+  elementAt := fun a i => s!"cypher_list_at({a}, {i})",
+  concat := fun a b => s!"cypher_list_concat({a}, {b})",
+  join := fun a sep => s!"cypher_list_join({a}, {sep})",
+  slice := fun a start count => s!"cypher_list_slice({a}, {start}, {count})",
+  indices := fun len a => s!"cypher_range(1, COALESCE({len a}, 0), 1)",
+  isNaN := fun _ => "FALSE",
+  isInf := fun x => s!"(abs({x}) = 1e999)"
+}
+
 def ops : Dialect → DialectOps
+  | .sqlite => {
+      integerDivision := fun a b => s!"CAST(({a}) / ({b}) AS INTEGER)",
+      textType := "TEXT", doubleType := "REAL",
+      bindAll := fun bindings body =>
+        bindings.foldr (fun (n, v) inner => s!"(SELECT {inner} FROM (SELECT {v} AS {n}))") body,
+      arrayType := fun _ => "TEXT",
+      structType := fun _ => "TEXT",
+      field := fun s name => s!"json_extract({s}, '$.{name}')", array := sqliteArray }
   | .postgres => {
       integerDivision := fun a b => s!"({a} / {b})", textType := "TEXT", doubleType := "DOUBLE PRECISION",
       bindAll := fun bindings body =>
@@ -135,7 +156,7 @@ def typeName (d : Dialect) : OutputType → M String
   | .double => pure d.ops.doubleType
   | .boolean => pure "BOOLEAN"
   | .text | .nullLit => pure d.ops.textType
-  | .date => pure "DATE"
+  | .date => pure (if d == .sqlite then "TEXT" else "DATE")
   | .array elem => do
     match elem with
     | .time | .timestamp => unsupported d "list of local times"
@@ -153,6 +174,7 @@ def fail (d : Dialect) (code : String) (ty : OutputType) : M String := do
   let message := quote ("CypherError:" ++ code)
   let t ← typeName d ty
   match d with
+  | .sqlite => pure s!"cypher_fail({message})"
   | .duckdb => pure (cast s!"error({message})" t)
   | .trino => pure (cast s!"fail({message})" t)
   | .postgres =>
@@ -197,12 +219,14 @@ def civilDays (d : Dialect) (y m day : String) : String :=
 /-- The `DATE` that is `n` days after 1970-01-01. -/
 def epochPlus (d : Dialect) (n : String) : String :=
   match d with
+  | .sqlite => s!"cypher_epoch_date({n})"
   | .trino => s!"date_add('day', {n}, DATE '1970-01-01')"
   | _ => s!"(DATE '1970-01-01' + CAST({n} AS INTEGER))"
 
 /-- Days since 1970-01-01 of a `DATE`. -/
 def epochDays (d : Dialect) (date : String) : String :=
-  if d == .postgres then s!"CAST(({date}) - DATE '1970-01-01' AS BIGINT)"
+  if d == .sqlite then s!"cypher_epoch_days({date})"
+  else if d == .postgres then s!"CAST(({date}) - DATE '1970-01-01' AS BIGINT)"
   else s!"date_diff('day', DATE '1970-01-01', {date})"
 
 inductive Part where
@@ -217,7 +241,8 @@ private def partName (d : Dialect) : Part → String
 /-- An ISO calendar field of a `DATE` as BIGINT, with astronomical year numbering.
 PostgreSQL numbers the year before 1 as -1, so its negative years shift by one. -/
 def extract (d : Dialect) (p : Part) (date : String) : String :=
-  let field := s!"CAST(EXTRACT({partName d p} FROM {date}) AS BIGINT)"
+  let field := if d == .sqlite then s!"cypher_date_part('{partName d p}', {date})"
+    else s!"CAST(EXTRACT({partName d p} FROM {date}) AS BIGINT)"
   match d, p with
   | .postgres, .year | .postgres, .weekYear => bind d "_e" field "CASE WHEN _e < 0 THEN _e + 1 ELSE _e END"
   | _, _ => field
@@ -318,11 +343,13 @@ def truncateDate (d : Dialect) (unit date : String) : Option String :=
 open CypherLean.Cypher in
 /-- A date literal: an ISO `DATE` literal for years 1 through 9999, and a day count otherwise. -/
 def dateLiteral (d : Dialect) (value : CypherDate) : String :=
-  if 1 ≤ value.year && value.year ≤ 9999 then s!"DATE {quote (Temporal.formatDate value)}"
+  if d == .sqlite then quote (Temporal.formatDate value)
+  else if 1 ≤ value.year && value.year ≤ 9999 then s!"DATE {quote (Temporal.formatDate value)}"
   else epochPlus d (toString (Temporal.dateToEpochDays value))
 
 /-- Cypher's ISO text for a `DATE`, as `Temporal.formatDate` writes it. -/
 def formatDate (d : Dialect) (date : String) : String :=
+  if d == .sqlite then date else
   let pad := fun n s => s!"lpad({text d s}, {n}, '0')"
   let y := extract d .year "_f"
   let year := s!"CASE WHEN {y} < 0 THEN '-' || {pad 4 s!"-{y}"} WHEN {y} > 9999 THEN '+' || {text d y} " ++
@@ -411,6 +438,7 @@ def isTimeUnit (unit : String) : Bool := Cypher.Temporal.isTimeUnit unit
 
 /-- Cypher's text for a local time, as `Temporal.formatLocalTime`. -/
 def formatTime (d : Dialect) (t : String) : String :=
+  if d == .sqlite then s!"cypher_format_time({t})" else
   let pad := fun n s => s!"lpad({text d s}, {n}, '0')"
   let part := fun k => (timeComponent d k "_lt").getD "0"
   bind d "_lt" t (s!"CASE WHEN _lt IS NULL THEN NULL ELSE {pad 2 (part "hour")} || ':' || {pad 2 (part "minute")} || " ++
@@ -438,7 +466,8 @@ def zoneId : Option String → Option Nat
   | none => some 0
   | some z => (zones.idxOf? z).map (· + 1)
 
-private def pad (d : Dialect) (n : Nat) (s : String) : String := s!"lpad({text d s}, {n}, '0')"
+private def pad (d : Dialect) (n : Nat) (s : String) : String :=
+  if d == .sqlite then s!"printf('%0{n}d', {s})" else s!"lpad({text d s}, {n}, '0')"
 
 /-- `Temporal.formatOffset` of BIGINT offset seconds. -/
 def formatOffset (d : Dialect) (off : String) : String :=
@@ -454,15 +483,18 @@ def zoneName (z : String) : String :=
 
 /-- `Temporal.formatTime` of a time array. -/
 def formatZonedTime (d : Dialect) (t : String) : String :=
+  if d == .sqlite then s!"cypher_format_zoned_time({t})" else
   bind d "_zt" t s!"CASE WHEN _zt IS NULL THEN NULL ELSE {formatTime d "(_zt)[1]"} || {formatOffset d "(_zt)[2]"} END"
 
 /-- `Temporal.formatDateTime` of a datetime array. -/
 def formatDateTime (d : Dialect) (t : String) : String :=
+  if d == .sqlite then s!"cypher_format_datetime({t})" else
   bind d "_zd" t (s!"CASE WHEN _zd IS NULL THEN NULL ELSE {formatStamp d "(_zd)[1]" "(_zd)[2]"} || " ++
     s!"{formatOffset d "(_zd)[3]"} || COALESCE('[' || {zoneName "(_zd)[4]"} || ']', '') END")
 
 /-- `Temporal.formatDuration` of a duration array. -/
 def formatDuration (d : Dialect) (v : String) : String :=
+  if d == .sqlite then s!"cypher_format_duration({v})" else
   let tmod := fun (a b : String) => s!"({a} % {b})"
   let unit := fun (n sfx : String) => s!"(CASE WHEN {n} = 0 THEN '' ELSE {text d n} || '{sfx}' END)"
   -- whole seconds and nanoseconds, both truncated toward zero
@@ -480,8 +512,9 @@ def formatDuration (d : Dialect) (v : String) : String :=
 
 /-- The day count and nanosecond of the day of an engine `TIMESTAMP` column. -/
 def ofTimestamp (d : Dialect) (ts : String) : String × String :=
-  let day := cast ts "DATE"
+  let day := if d == .sqlite then s!"substr({ts}, 1, 10)" else cast ts "DATE"
   let nanos := match d with
+    | .sqlite => s!"cypher_timestamp_nanos({ts})"
     | .postgres =>
       s!"CAST(EXTRACT(EPOCH FROM ({ts} - CAST({day} AS TIMESTAMP))) * 1000000000 AS BIGINT)"
     | .duckdb => s!"((epoch_us({ts}) - epoch_us(CAST({day} AS TIMESTAMP))) * 1000)"
@@ -499,6 +532,7 @@ def wireJson (d : Dialect) (tag text : String) : String :=
   | .postgres => cast s "JSONB"
   | .duckdb => cast s "JSON"
   | .trino => s!"json_parse({s})"
+  | .sqlite => s!"json({s})"
 
 end NativeTemporal
 end CypherLean.Sql

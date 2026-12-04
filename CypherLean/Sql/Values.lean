@@ -14,9 +14,13 @@ Physical representation, one SQL value per Cypher value:
 * scalars use the engine's `BIGINT`, `DOUBLE`, `VARCHAR`, `BOOLEAN`, and `DATE`;
 * a local time is a BIGINT of nanoseconds since midnight, and a local datetime a
   BIGINT array `[days, nanosecond of day]` (see `NativeTemporal`);
-* a list is an array, and a map a struct with one field per (static) key;
-* a value of mixed types is a struct `(t, u0, u1, ...)` whose tag `t` selects
-  the field that holds it.
+* PostgreSQL, DuckDB, and Trino use native arrays/structs where available. SQLite
+  represents arrays, maps, mixed values, and temporal tuples as JSON TEXT via JSON1;
+* a value of mixed types is a struct `(t, u0, u1, ...)` (or JSON object on SQLite)
+  whose tag `t` selects the field that holds it.
+
+SQLite's registered scalar-function and collation contract is documented in
+`SQLITE_NATIVE.md`.
 
 PostgreSQL has no anonymous structs and no nested arrays, so maps, mixed values,
 and lists of compound values are outside its profile here.
@@ -121,7 +125,7 @@ partial def sqlType (d : Dialect) : VTy → P String
   | .bool => pure "BOOLEAN"
   | .int | .localtime => pure "BIGINT"
   | .float => pure (doubleType d)
-  | .date => pure "DATE"
+  | .date => pure (if d == .sqlite then "TEXT" else "DATE")
   | .localdatetime | .time | .datetime | .duration => pure (arrayType d "BIGINT")
   | .list e => do
     if d == .postgres && !e.flat then unsupported d s!"list of {e.name}"
@@ -139,12 +143,14 @@ def typedNull (d : Dialect) (t : VTy) : P String := do pure (cast "NULL" (← sq
 
 /-- An array of already typed items, typed even when empty. -/
 def arrayOf (d : Dialect) (elem : VTy) (items : List String) : P String := do
-  if items.isEmpty then pure (cast "ARRAY[]" (arrayType d (← sqlType d elem)))
+  if d == .sqlite then pure s!"json_array({comma items})"
+  else if items.isEmpty then pure (cast "ARRAY[]" (arrayType d (← sqlType d elem)))
   else pure s!"ARRAY[{comma items}]"
 
 /-- A struct from `(field, value, SQL type)` triples. -/
 def structOf (d : Dialect) (fields : List (String × String × String)) : String :=
   match d with
+  | .sqlite => s!"json_object({comma (fields.flatMap fun (n, v, _) => [quote n, v])})"
   | .trino => cast s!"ROW({comma (fields.map (·.2.1))})" (structType d (fields.map fun (n, _, t) => (n, t)))
   | _ => s!"struct_pack({comma (fields.map fun (n, v, t) => s!"{n} := {cast v t}")})"
 
@@ -160,12 +166,14 @@ private def pgArray (a query : String) : String :=
 
 def transformOf (d : Dialect) (a v body : String) : P String :=
   match d with
+  | .sqlite => pure s!"(CASE WHEN {a} IS NULL THEN NULL ELSE (SELECT json_group_array({body}) FROM (SELECT value AS {v} FROM json_each({a}) ORDER BY key)) END)"
   | .duckdb => pure s!"list_transform({a}, lambda {v}: {body})"
   | .trino => pure s!"transform({a}, {v} -> {body})"
   | .postgres => pure (pgArray a s!"SELECT {body} FROM unnest({a}) WITH ORDINALITY AS \"_u{v}\"({v}, _o) ORDER BY _o")
 
 def filterOf (d : Dialect) (a v body : String) : P String :=
   match d with
+  | .sqlite => pure s!"(CASE WHEN {a} IS NULL THEN NULL ELSE (SELECT json_group_array({v}) FROM (SELECT value AS {v} FROM json_each({a}) ORDER BY key) WHERE {body}) END)"
   | .duckdb => pure s!"list_filter({a}, lambda {v}: {body})"
   | .trino => pure s!"filter({a}, {v} -> {body})"
   | .postgres =>
@@ -177,6 +185,7 @@ def zipWithOf (d : Dialect) (a b p q body : String) : P String := do
   | .duckdb =>
     let i ← fresh "_i"
     pure s!"list_transform({a}, lambda {p}, {i}: {bind d q (elementAt d b i) body})"
+  | .sqlite => pure s!"(CASE WHEN {a} IS NULL OR {b} IS NULL THEN NULL ELSE (SELECT json_group_array({body}) FROM (SELECT value AS {p}, {elementAt d b "(key + 1)"} AS {q} FROM json_each({a}) ORDER BY key)) END)"
   | .trino => pure s!"zip_with({a}, {b}, ({p}, {q}) -> {body})"
   | .postgres =>
     pure (pgArray a s!"SELECT {body} FROM unnest({a}, {b}) WITH ORDINALITY AS \"_u{p}\"({p}, {q}, _o) ORDER BY _o")
@@ -287,6 +296,7 @@ def failAs (d : Dialect) (code : String) (t : VTy) : P String := do
   let message := quote ("CypherError:" ++ code)
   let ty ← sqlType d t
   match d with
+  | .sqlite => pure s!"cypher_fail({message})"
   | .duckdb => pure (cast s!"error({message})" ty)
   | .trino => pure (cast s!"fail({message})" ty)
   | .postgres =>
@@ -296,7 +306,7 @@ def failAs (d : Dialect) (code : String) (t : VTy) : P String := do
 
 /-- Exact `-1`/`0`/`1` comparison of an integer with a float; null for NaN. -/
 def intFloatCmp (d : Dialect) (i f : String) : String :=
-  let fl := s!"floor({f})"
+  let fl := if d == .sqlite then s!"cypher_floor({f})" else s!"floor({f})"
   let n := cast fl "BIGINT"
   s!"(CASE WHEN {i} IS NULL OR {f} IS NULL OR {isNaN d f} THEN NULL " ++
     s!"WHEN {f} >= 9.223372036854775808E18 THEN -1 WHEN {f} < -9.223372036854775808E18 THEN 1 " ++
@@ -308,7 +318,9 @@ def native : VTy → Bool
   | _ => false
 
 def textOperand (d : Dialect) (t : VTy) (x : String) : String :=
-  if d == .postgres && t == .text then s!"{x} COLLATE \"C\"" else x
+  if d == .postgres && t == .text then s!"{x} COLLATE \"C\""
+  else if d == .sqlite && t == .text then s!"{x} COLLATE BINARY"
+  else x
 
 def sign3 (d : Dialect) (t : VTy) (x y : String) : String :=
   let a := textOperand d t x
@@ -326,7 +338,7 @@ def allTrue (d : Dialect) (truths : String) : P String := do
 
 /-- Seconds since the epoch and nanosecond of a datetime `[days, nanos, offset, zone]`. -/
 def instantParts (d : Dialect) (v : String) : String × String :=
-  (s!"(({v})[1] * 86400 + {tdiv d s!"({v})[2]" (toString nsSecond)} - ({v})[3])", s!"(({v})[2] % {nsSecond})")
+  (s!"({elementAt d v "1"} * 86400 + {tdiv d (elementAt d v "2") (toString nsSecond)} - {elementAt d v "3"})", s!"({elementAt d v "2"} % {nsSecond})")
 
 mutual
 /-- Cypher `=` (`Value.eq3`), three-valued. -/
@@ -369,14 +381,18 @@ partial def cmp3 (d : Dialect) (x y : Typed) : P String := do
   | .int, .float => pure (intFloatCmp d x.sql y.sql)
   | .float, .int => pure s!"(-{intFloatCmp d y.sql x.sql})"
   | .time, .time =>
-    let utc := fun (v : String) => s!"(({v})[1] - ({v})[2] * {nsSecond})"
+    let utc := fun (v : String) => s!"({elementAt d v "1"} - {elementAt d v "2"} * {nsSecond})"
     pure (sign3 d .int (utc x.sql) (utc y.sql))
   | .datetime, .datetime =>
     let (sx, nx) := instantParts d x.sql
     let (sy, ny) := instantParts d y.sql
     pure s!"COALESCE(NULLIF({sign3 d .int sx sy}, 0), {sign3 d .int nx ny})"
+  | .date, .date =>
+    if d == .sqlite then pure (sign3 d .int (epochDays d x.sql) (epochDays d y.sql))
+    else pure (sign3 d .date x.sql y.sql)
   | .list a, .list b => share d x fun x => share d y fun y => do
-    let common := s!"LEAST({lenOf d x.sql}, {lenOf d y.sql})"
+    let common := if d == .sqlite then s!"min({lenOf d x.sql}, {lenOf d y.sql})"
+      else s!"LEAST({lenOf d x.sql}, {lenOf d y.sql})"
     let p ← fresh
     let q ← fresh
     let steps ← zipWithOf d (sliceOf d x.sql "1" common) (sliceOf d y.sql "1" common) p q
@@ -412,7 +428,9 @@ partial def compareSql (d : Dialect) (op : CmpOp) (x y : Typed) : P String := do
     | .ne => do pure s!"(NOT {← eqSql d x y})"
     | _ =>
       if x.ty == y.ty && (native x.ty || x.ty == .float) then
-        pure s!"({textOperand d x.ty x.sql} {cmpToken op} {textOperand d y.ty y.sql})"
+        let a := if d == .sqlite && x.ty == .date then epochDays d x.sql else textOperand d x.ty x.sql
+        let b := if d == .sqlite && y.ty == .date then epochDays d y.sql else textOperand d y.ty y.sql
+        pure s!"({a} {cmpToken op} {b})"
       else do pure (cmpTest op (← cmp3 d x y))
   -- A NaN compares false with every number, and is unequal to it.
   if (x.ty == .float && y.ty.isNumber) || (y.ty == .float && x.ty.isNumber) then
@@ -443,9 +461,9 @@ private def defaultOf (d : Dialect) : VTy → P String
   | .int | .localtime => pure (bigint 0)
   | .float => pure (cast "0" (doubleType d))
   | .text => pure "''"
-  | .date => pure "DATE '1970-01-01'"
-  | .localdatetime | .time => pure (cast "ARRAY[0, 0]" (arrayType d "BIGINT"))
-  | .datetime | .duration => pure (cast "ARRAY[0, 0, 0, 0]" (arrayType d "BIGINT"))
+  | .date => pure (epochPlus d "0")
+  | .localdatetime | .time => arrayOf d .int ["0", "0"]
+  | .datetime | .duration => arrayOf d .int ["0", "0", "0", "0"]
   | t => unsupported d s!"ordering over {t.name}"
 
 mutual
@@ -460,7 +478,7 @@ partial def elementKey (d : Dialect) (x : Typed) : P (String × String) := do
   | .list _ => do
     let (k, kt) ← listKey d x
     let ty := arrayType d kt
-    pure (pack [("r", rankOf 3, "BIGINT"), ("v", s!"COALESCE({k}, {cast "ARRAY[]" ty})", ty)])
+    pure (pack [("r", rankOf 3, "BIGINT"), ("v", s!"COALESCE({k}, {if d == .sqlite then "'[]'" else cast "ARRAY[]" ty})", ty)])
   | .union alts => do
     let tag := field d x.sql "t"
     let ranks := String.join (alts.zipIdx.map fun (t, i) => s!"WHEN {i} THEN {t.rank} ")
@@ -491,12 +509,18 @@ end
 
 /-- SQL sort keys of `x`, ascending in Cypher order, all null when `x` is null. -/
 def orderKeys (d : Dialect) (x : Typed) : P (List String) := do
+  if d == .sqlite then
+    match x.ty with
+    | .list _ | .union _ | .duration => return ← unsupported d s!"ordering over {x.ty.name}"
+    | .localdatetime => return [elementAt d x.sql "1", elementAt d x.sql "2"]
+    | .date => return [epochDays d x.sql]
+    | _ => pure ()
   match x.ty with
   | .null => pure []
   | .float | .int | .bool | .date | .localtime | .localdatetime => pure [x.sql]
   | .text => pure [textOperand d .text x.sql]
-  | .time => pure [s!"(({x.sql})[1] - ({x.sql})[2] * {nsSecond})", s!"({x.sql})[2]"]
-  | .datetime => let (s, n) := instantParts d x.sql; pure [s, n, s!"({x.sql})[3]", s!"({x.sql})[4]"]
+  | .time => pure [s!"({elementAt d x.sql "1"} - {elementAt d x.sql "2"} * {nsSecond})", elementAt d x.sql "2"]
+  | .datetime => let (s, n) := instantParts d x.sql; pure [s, n, elementAt d x.sql "3", elementAt d x.sql "4"]
   | .duration => pure [x.sql]
   | .list _ => do pure [(← listKey d x).1]
   | .union _ => do
@@ -556,6 +580,7 @@ partial def toJson (d : Dialect) (x : Typed) : P String := do
   | .float => share d x fun x => do
     let number := match d with
       | .trino => s!"json_format(CAST({x.sql} AS JSON))"
+      | .sqlite => s!"(json_quote(CAST({x.sql} AS REAL)) || '')"
       | .duckdb => text d x.sql
       -- PostgreSQL writes integral doubles without a point; the wire needs a float.
       | .postgres => bind d "_ft" (text d x.sql) "CASE WHEN _ft ~ '[.eE]' THEN _ft ELSE _ft || '.0' END"
@@ -564,22 +589,24 @@ partial def toJson (d : Dialect) (x : Typed) : P String := do
       s!"WHEN {isInf d x.sql} THEN '\{\"$float\":\"-Infinity\"}' ELSE {number} END)")
   | .text =>
     match d with
+    | .sqlite => pure s!"(json_quote({x.sql}) || '')"
     | .trino => pure (orNull s!"json_format(CAST({x.sql} AS JSON))")
     | .duckdb => pure (orNull s!"CAST(to_json({x.sql}) AS VARCHAR)")
     | .postgres => pure (orNull s!"CAST(to_jsonb({x.sql}) AS TEXT)")
   | .date => pure (orNull (tagged "$date" (formatDate d x.sql)))
   | .localtime => pure (orNull (tagged "$localtime" (formatTime d x.sql)))
   | .localdatetime => share d x fun x => do
-    return orNull (tagged "$localdatetime" (formatStamp d s!"({x.sql})[1]" s!"({x.sql})[2]"))
+    return orNull (tagged "$localdatetime" (formatStamp d (elementAt d x.sql "1") (elementAt d x.sql "2")))
   | .time => pure (orNull (tagged "$time" (formatZonedTime d x.sql)))
   | .datetime => pure (orNull (tagged "$datetime" (formatDateTime d x.sql)))
   | .duration => pure (orNull (tagged "$duration" (formatDuration d x.sql)))
   | .list e =>
-    if jsonNative e then
+    if jsonNative e && d != .sqlite then
       -- The engine's JSON of nulls, booleans, integers, text, and lists of them is the wire form.
       match d with
       | .trino => pure (orNull s!"json_format(CAST({x.sql} AS JSON))")
       | .duckdb => pure (orNull s!"CAST(to_json({x.sql}) AS VARCHAR)")
+      | .sqlite => pure (orNull x.sql)
       | .postgres => pure (orNull s!"CAST(to_jsonb({x.sql}) AS TEXT)")
     else share d x fun x => do
     let v ← fresh
@@ -604,6 +631,7 @@ def asJson (d : Dialect) (json : String) : String :=
   match d with
   | .postgres => cast json "JSONB"
   | .duckdb => cast json "JSON"
+  | .sqlite => s!"json({json})"
   | .trino => s!"json_parse({json})"
 
 /-- A result column as clients read it: flat values and lists of integers,
@@ -612,7 +640,7 @@ def result (d : Dialect) (x : Typed) : P String := do
   let plain := fun (t : VTy) => t == .null || t == .bool || t == .int || t == .float || t == .text || t == .date
   let listPlain := fun (t : VTy) => t == .null || t == .bool || t == .int || t == .text
   match x.ty with
-  | .list e => if listPlain e then pure x.sql else pure (asJson d (← toJson d x))
+  | .list e => if listPlain e && d != .sqlite then pure x.sql else pure (asJson d (← toJson d x))
   | t => if plain t then pure x.sql else pure (asJson d (← toJson d x))
 
 end Portable

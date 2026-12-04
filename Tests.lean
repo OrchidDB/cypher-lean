@@ -356,6 +356,27 @@ private def statisticsRegressions : IO Unit := do
     let badHistogram : Statistics := { tables := [{ name := "people", columns := [descending] }] }
     require (!(badHistogram.validate m).isOk) "a descending histogram was accepted"
 
+private def sqliteRegressions : IO Unit := do
+  let mappingText ← IO.FS.readFile "examples/mapping.sexp"
+  let trailsText ← IO.FS.readFile "tests/fixtures/trails.sexp"
+  IO.ofExcept do
+    require (Sql.Dialect.ofString? "sqlite" == some .sqlite && Sql.Dialect.ofString? "sqlite3" == some .sqlite &&
+      Sql.Dialect.name .sqlite == "SQLite") "SQLite dialect aliases/name are missing"
+    let mapping : Mapping ← SExpr.decode mappingText >>= fromWire?
+    let trails : Mapping ← SExpr.decode trailsText >>= fromWire?
+    let ast ← parseWire "MATCH (a:Person) WHERE EXISTS { MATCH (a)-[:FOLLOWS*]->(b:Person) WHERE b.id = 4 } RETURN a.id AS id"
+    let plan ← elaborateCypher trails ast
+    let sql ← Sql.renderPortable .sqlite trails (← compileOptimized ⟨plan, trails⟩) false
+    require ((sql.splitOn "WITH RECURSIVE \"__reach\"").length > 1 &&
+      (sql.splitOn "json_each(").length > 1)
+      "SQLite failed to render deduplicated recursive reachability"
+    let ast ← parseWire "RETURN 'abc' STARTS WITH 'a' AS starts, 'abc' CONTAINS 'b' AS contains"
+    let plan ← elaborateCypher mapping ast
+    let sql ← Sql.renderPortable .sqlite mapping (← compileOptimized ⟨plan, mapping⟩) false
+    require ((sql.splitOn "instr(").length > 1 &&
+      (sql.splitOn "starts_with(").length == 1 && (sql.splitOn "strpos(").length == 1)
+      "SQLite emitted non-native string predicate syntax"
+
 private def regressions : IO Unit := do
   let text ← IO.FS.readFile "examples/mapping.sexp"
   IO.ofExcept do
@@ -596,6 +617,7 @@ def main : IO Unit := do
   let mut compiled := 0
   for fixture in compiler do
     if ← checkCompile fixture then compiled := compiled + 1
+  sqliteRegressions
   regressions
   reachRegressions
   shapeRegressions

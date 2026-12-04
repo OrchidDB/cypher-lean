@@ -6,18 +6,19 @@ import CypherLean.Optimize.InnerJoin
 /-!
 # Native SQL for a declared profile
 
-Renders checked SQL IR as native SQL for DuckDB, Trino, and PostgreSQL, over the
+Renders checked SQL IR as native SQL for DuckDB, Trino, PostgreSQL, and SQLite, over the
 typed values of `CypherLean.Sql.Values`. The profile covers projections, typed
 comparisons, `CASE`, null tests, arithmetic, strings, lists, maps, values of mixed
 types, `UNWIND`, `UNION ALL`, grouping and aggregation, `DISTINCT`, ordering and
 paging, and the Cypher `date`, `localtime`, and `localdatetime` families.
 
 Subqueries over lists (list comprehensions, quantifiers, pattern-free `EXISTS`)
-are folded into array functions with lambdas, which DuckDB and Trino evaluate
-without correlated subqueries.
+are folded into array operations: lambdas for DuckDB and Trino, JSON1 correlated
+subqueries for SQLite, and `unnest` queries for PostgreSQL.
 
-Each query returns a hidden `#ord` column, a BIGINT array whose order is the
-evaluator's row order: `UNWIND` contributes the element index, grouping keeps the
+Each query returns a hidden `#ord` order key (a BIGINT array, or JSON TEXT on
+SQLite) encoding the evaluator's row order: `UNWIND` contributes the element index,
+grouping keeps the
 first row of each group, and `ORDER BY` numbers its rows. `collect` and the
 outermost query order by it, so lists and results keep the evaluator's order.
 
@@ -31,6 +32,36 @@ namespace CypherLean.Sql
 open GraphIR NativeTemporal
 
 namespace Portable
+
+private def mappedColumnType : Ty → Option VTy
+  | .int64 => some .int | .double => some .float | .text => some .text | .boolean => some .bool
+  | .date => some .date | .timestamp => some .localdatetime
+  | _ => none
+
+/-- A correlated SQLite recursive CTE encoded as a JSON array of composite target keys. -/
+private def reachArraySql (edgeTable : String) (near far : List String)
+    (targetTable : String) (targetKey : List String) (src : List String) : String := Id.run do
+  let edge := ident "_e"
+  let target := ident "_t"
+  let recursive := ident "_r"
+  let cteCols := (List.range targetKey.length).map fun i => ident s!"_k{i}"
+  let binary := fun x => s!"({x} COLLATE BINARY)"
+  let project := comma (targetKey.map fun k => binary s!"{target}.{ident k}")
+  let targetJoin := String.intercalate " AND " (far.zip targetKey |>.map fun (a, b) =>
+    s!"{binary s!"{edge}.{ident a}"} = {binary s!"{target}.{ident b}"}")
+  let sourceTerms := (near.zip src).map fun (n, x) =>
+    s!"{binary s!"{edge}.{ident n}"} = {binary x}"
+  let sourceTerms := sourceTerms ++ src.map fun x => s!"({x}) IS NOT NULL"
+  let recursiveJoin := String.intercalate " AND " ((near.zipIdx).map fun (n, i) =>
+    s!"{binary s!"{recursive}.{cteCols[i]!}"} = {binary s!"{edge}.{ident n}"}")
+  let orderedCols := comma cteCols
+  return "(WITH RECURSIVE \"__reach\" (" ++ orderedCols ++ ") AS (" ++
+    s!"SELECT {project} FROM {ident edgeTable} AS {edge} " ++
+    s!"INNER JOIN {ident targetTable} AS {target} ON {targetJoin} WHERE {String.intercalate " AND " sourceTerms} " ++
+    s!"UNION SELECT {project} FROM \"__reach\" AS {recursive} " ++
+    s!"INNER JOIN {ident edgeTable} AS {edge} ON {recursiveJoin} " ++
+    s!"INNER JOIN {ident targetTable} AS {target} ON {targetJoin}) " ++
+    s!"SELECT COALESCE(json_group_array(json_array({orderedCols}) ORDER BY {orderedCols}), '[]') FROM \"__reach\")"
 
 /-- Columns of one FROM position, as typed SQL expressions. -/
 abbrev Schema := List (String × Typed)
@@ -60,7 +91,10 @@ structure Out where
 private def alias (lvl pos : Nat) : String := ident s!"t{lvl}_{pos}"
 private def paren (s : String) : String := "(" ++ s ++ ")"
 private def ordCol : String := ident "#ord"
-private def emptyOrd (d : Dialect) : String := cast "ARRAY[]" (arrayType d "BIGINT")
+private def emptyOrd (d : Dialect) : String := if d == .sqlite then "'[]'" else cast "ARRAY[]" (arrayType d "BIGINT")
+
+private def rawArray (d : Dialect) (items : String) : String :=
+  if d == .sqlite then s!"json_array({items})" else s!"ARRAY[{items}]"
 
 private def lookupCol (s : Stack) (lvl pos : Nat) (c : String) : Option Typed := do
   let level ← s[lvl]?
@@ -105,26 +139,26 @@ partial def hasAgg : Expr → Bool
 
 /-! ## Temporal values -/
 
-private def dayPart (x : String) : String := s!"({x})[1]"
-private def nanoPart (x : String) : String := s!"({x})[2]"
+private def dayPart (d : Dialect) (x : String) : String := elementAt d x "1"
+private def nanoPart (d : Dialect) (x : String) : String := elementAt d x "2"
 
 /-- A local datetime from a day count and a nanosecond of the day; null when either is. -/
 def stamp (d : Dialect) (days nanos : String) : String :=
-  bindAll d [("_sd", days), ("_sn", nanos)] "CASE WHEN _sd IS NULL OR _sn IS NULL THEN NULL ELSE ARRAY[_sd, _sn] END"
+  bindAll d [("_sd", days), ("_sn", nanos)] s!"CASE WHEN _sd IS NULL OR _sn IS NULL THEN NULL ELSE {rawArray d "_sd, _sn"} END"
 
 /-- A value as a `DATE`: a date, or the date of a local datetime. -/
 private def dateOf (d : Dialect) (x : Typed) : Option String :=
   match x.ty with
   | .date => some x.sql
-  | .localdatetime => some (epochPlus d (dayPart x.sql))
+  | .localdatetime => some (epochPlus d (dayPart d x.sql))
   | .null => some "CAST(NULL AS DATE)"
   | _ => none
 
 /-- A value as a local time: a local time, or the time of a local datetime. -/
-private def timeOf (x : Typed) : Option String :=
+private def timeOf (d : Dialect) (x : Typed) : Option String :=
   match x.ty with
   | .localtime => some x.sql
-  | .localdatetime => some (nanoPart x.sql)
+  | .localdatetime => some (nanoPart d x.sql)
   | .null => some "CAST(NULL AS BIGINT)"
   | _ => none
 
@@ -249,7 +283,7 @@ partial def literalOf (d : Dialect) : Cypher.Value → P Typed
   | v => unsupported d s!"constant of type {v.typeName}"
 where
   ints (xs : List Int) (t : VTy) : P Typed :=
-    if xs.all inBigint then pure ⟨s!"ARRAY[{comma (xs.map bigint)}]", t⟩
+    if xs.all inBigint then pure ⟨rawArray d (comma (xs.map bigint)), t⟩
     else unsupported d "temporal constant outside BIGINT"
 
 /-- A folded closed temporal expression, if `e` is one. -/
@@ -264,13 +298,15 @@ def folded (d : Dialect) (e : Expr) : Option (P Typed) := do
 as fixed six-place decimals without trailing zeros. -/
 private def floatText (d : Dialect) (f : String) : String :=
   let fixed := match d with
-    | .duckdb => s!"printf('%.6f', {f})"
+    | .sqlite | .duckdb => s!"printf('%.6f', {f})"
     | .trino => s!"format('%.6f', {f})"
     | .postgres => s!"CAST(ROUND(CAST({f} AS NUMERIC), 6) AS TEXT)"
-  let stripped := s!"regexp_replace({fixed}, '0+$', '')"
+  let stripped := if d == .sqlite then s!"rtrim(rtrim({fixed}, '0'), '.')"
+    else s!"regexp_replace({fixed}, '0+$', '')"
   let integral := if d == .duckdb then s!"CAST(CAST({f} AS HUGEINT) AS VARCHAR)" else s!"CAST(CAST({f} AS DECIMAL(38, 0)) AS VARCHAR)"
+  let floor := if d == .sqlite then s!"cypher_floor({f})" else s!"floor({f})"
   s!"(CASE WHEN {f} IS NULL THEN NULL WHEN {isNaN d f} THEN 'NaN' WHEN {isInf d f} AND {f} > 0 THEN 'Infinity' " ++
-    s!"WHEN {isInf d f} THEN '-Infinity' WHEN {f} = floor({f}) AND abs({f}) < 1e15 THEN {integral} || '.0' ELSE {stripped} END)"
+    s!"WHEN {isInf d f} THEN '-Infinity' WHEN {f} = {floor} AND abs({f}) < 1e15 THEN {integral} || '.0' ELSE {stripped} END)"
 
 /-- `fn` (`trim`, `ltrim`, `rtrim`) of the characters `chars` around `x`. -/
 private def trimOf (d : Dialect) (fn x chars : String) : String :=
@@ -280,11 +316,14 @@ private def trimOf (d : Dialect) (fn x chars : String) : String :=
 private def regexTest (d : Dialect) (t pattern : String) : String :=
   match d with
   | .trino => s!"regexp_like({t}, {pattern})"
+  | .sqlite => s!"cypher_regex({t}, {pattern})"
   | .duckdb => s!"regexp_matches({t}, {pattern})"
   | .postgres => s!"({t} ~ {pattern})"
 
 /-- Characters Lean's `String.trim` removes. -/
-private def whitespace : String := "' ' || chr(9) || chr(10) || chr(11) || chr(12) || chr(13)"
+private def whitespace (d : Dialect) : String :=
+  if d == .sqlite then "' ' || char(9) || char(10) || char(11) || char(12) || char(13)"
+  else "' ' || chr(9) || chr(10) || chr(11) || chr(12) || chr(13)"
 
 
 
@@ -295,6 +334,10 @@ private def direction : SortDir → String
 private def nullPlacement (dir : SortDir) : NullsOrder → String
   | .first => " NULLS FIRST" | .last => " NULLS LAST"
   | .providerDefined => if dir == .asc then " NULLS LAST" else " NULLS FIRST"
+
+private def sqliteDistinctType : VTy → Bool
+  | .null | .bool | .int | .float | .text | .date => true
+  | _ => false
 
 /-! ## Expressions and queries -/
 
@@ -362,12 +405,12 @@ partial def strPred (d : Dialect) (op : StringOp) (x y : Typed) : P Typed := do
   | _, .union _ => onAltsT d y fun b => strPred d op x b
   | .text, .text =>
     match op with
-    | .startsWith => pure ⟨s!"starts_with({x.sql}, {y.sql})", .bool⟩
+    | .startsWith => pure ⟨if d == .sqlite then s!"(instr({x.sql}, {y.sql}) = 1)" else s!"starts_with({x.sql}, {y.sql})", .bool⟩
     | .endsWith =>
       let len := if d == .postgres then "CHAR_LENGTH" else "length"
       pure ⟨s!"(CASE WHEN {x.sql} IS NULL OR {y.sql} IS NULL THEN NULL WHEN {len}({y.sql}) = 0 THEN TRUE " ++
         s!"ELSE substr({x.sql}, {len}({x.sql}) - {len}({y.sql}) + 1) = {y.sql} END)", .bool⟩
-    | .contains => pure ⟨s!"(strpos({x.sql}, {y.sql}) > 0 OR {y.sql} = '')", .bool⟩
+    | .contains => pure ⟨if d == .sqlite then s!"(instr({x.sql}, {y.sql}) > 0)" else s!"(strpos({x.sql}, {y.sql}) > 0 OR {y.sql} = '')", .bool⟩
   | _, _ => pure ⟨"CAST(NULL AS BOOLEAN)", .bool⟩
 
 partial def predicate (d : Dialect) (m : Mapping) (ctx : AggCtx) (s : Stack) (e : Expr) : P String := do
@@ -392,7 +435,8 @@ partial def arith (d : Dialect) (op : ArithOp) (x y : Typed) : P Typed := do
     | .mul => pure ⟨s!"({x.sql} * {y.sql})", .int⟩
     | .div => do pure ⟨s!"(CASE WHEN {y.sql} = 0 THEN {← failAs d "DivisionByZero" .int} ELSE {tdiv d x.sql y.sql} END)", .int⟩
     | .mod => do pure ⟨s!"(CASE WHEN {y.sql} = 0 THEN {← failAs d "DivisionByZero" .int} ELSE {x.sql} % {y.sql} END)", .int⟩
-    | .pow => pure ⟨s!"power({cast x.sql (doubleType d)}, {cast y.sql (doubleType d)})", .float⟩
+    | .pow => pure ⟨if d == .sqlite then s!"cypher_math_power({cast x.sql (doubleType d)}, {cast y.sql (doubleType d)})"
+      else s!"power({cast x.sql (doubleType d)}, {cast y.sql (doubleType d)})", .float⟩
   | .text, .text | .text, .int | .int, .text =>
     if op != .add then unsupported d "arithmetic over strings" else
     pure ⟨s!"({text d x.sql} || {text d y.sql})", .text⟩
@@ -403,11 +447,11 @@ partial def arith (d : Dialect) (op : ArithOp) (x y : Typed) : P Typed := do
   | .list a, _ =>
     if op != .add then unsupported d "arithmetic over lists" else
     let elem := merge a y.ty
-    do pure ⟨nullGuard [x.sql] (concatOf d (← coerce d x (.list elem)) s!"ARRAY[{← coerce d y elem}]"), .list elem⟩
+    do pure ⟨nullGuard [x.sql] (concatOf d (← coerce d x (.list elem)) (← arrayOf d elem [← coerce d y elem])), .list elem⟩
   | _, .list b =>
     if op != .add then unsupported d "arithmetic over lists" else
     let elem := merge b x.ty
-    do pure ⟨nullGuard [y.sql] (concatOf d s!"ARRAY[{← coerce d x elem}]" (← coerce d y (.list elem))), .list elem⟩
+    do pure ⟨nullGuard [y.sql] (concatOf d (← arrayOf d elem [← coerce d x elem]) (← coerce d y (.list elem))), .list elem⟩
   | a, b =>
     if a.isNumber && b.isNumber then
       let fx := cast x.sql (doubleType d)
@@ -415,8 +459,8 @@ partial def arith (d : Dialect) (op : ArithOp) (x y : Typed) : P Typed := do
       let value := match op with
         | .add => s!"({fx} + {fy})" | .sub => s!"({fx} - {fy})" | .mul => s!"({fx} * {fy})"
         | .div => s!"({fx} / {fy})"
-        | .mod => s!"({fx} - {fy} * {if d == .trino then "truncate" else "trunc"}({fx} / {fy}))"
-        | .pow => s!"power({fx}, {fy})"
+        | .mod => s!"({fx} - {fy} * {if d == .sqlite then "cypher_trunc" else if d == .trino then "truncate" else "trunc"}({fx} / {fy}))"
+        | .pow => if d == .sqlite then s!"cypher_math_power({fx}, {fy})" else s!"power({fx}, {fy})"
       -- PostgreSQL raises on a float division by zero; Cypher gives the IEEE result.
       if d == .postgres && (op == .div || op == .mod) then
         let nan := "CAST('NaN' AS DOUBLE PRECISION)"
@@ -426,7 +470,7 @@ partial def arith (d : Dialect) (op : ArithOp) (x y : Typed) : P Typed := do
           "ELSE CAST('-Infinity' AS DOUBLE PRECISION) END"
         let body := match op with
           | .div => "_fx / _fy"
-          | _ => "_fx - _fy * trunc(_fx / _fy)"
+          | _ => "_fx - _fy * " ++ if d == Dialect.sqlite then "cypher_trunc(_fx / _fy)" else "trunc(_fx / _fy)"
         return ⟨bindAll d [("_fx", fx), ("_fy", fy)] s!"CASE WHEN _fy = 0 THEN {ieee} ELSE {body} END", .float⟩
       pure ⟨value, .float⟩
     else unsupported d s!"arithmetic over {a.name} and {b.name}"
@@ -438,20 +482,18 @@ partial def mathCall (d : Dialect) (name : String) (args : List Typed) : P Typed
     if x.ty == .null then return ⟨"CAST(NULL AS BIGINT)", .null⟩
     unless x.ty.isNumber do return ⟨unlessNull x.sql (← failAs d "InvalidArgumentType" .float), .float⟩
     let f := cast x.sql (doubleType d)
+    let mathFn := fun fn => if d == .sqlite then s!"cypher_math_{fn}({f})" else s!"{fn}({f})"
+    let floorFn := if d == .sqlite then s!"cypher_floor({f})" else s!"floor({f})"
     match name with
     | "abs" => pure ⟨s!"abs({x.sql})", x.ty⟩
-    | "sign" => pure ⟨cast s!"sign({x.sql})" "BIGINT", .int⟩
-    | "ceil" => pure ⟨s!"ceil({f})", .float⟩
-    | "floor" => pure ⟨s!"floor({f})", .float⟩
-    | "round" => pure ⟨s!"floor({f} + 0.5)", .float⟩
-    | "sqrt" => pure ⟨s!"sqrt({f})", .float⟩
-    | "exp" => pure ⟨s!"exp({f})", .float⟩
-    | "log" => pure ⟨s!"ln({f})", .float⟩
-    | "log10" => pure ⟨s!"log10({f})", .float⟩
-    | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "degrees" | "radians" =>
-      pure ⟨s!"{name}({f})", .float⟩
-    | "cot" => pure ⟨s!"(1.0 / tan({f}))", .float⟩
-    | "haversin" => pure ⟨s!"((1.0 - cos({f})) / 2.0)", .float⟩
+    | "sign" => pure ⟨if d == .sqlite then s!"cypher_math_sign({f})" else s!"sign({x.sql})", .int⟩
+    | "ceil" => pure ⟨mathFn "ceil", .float⟩
+    | "floor" => pure ⟨floorFn, .float⟩
+    | "round" => pure ⟨if d == .sqlite then s!"cypher_floor({f} + 0.5)" else s!"floor({f} + 0.5)", .float⟩
+    | "sqrt" | "exp" | "log" | "log10" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "degrees" | "radians" =>
+      pure ⟨mathFn name, .float⟩
+    | "cot" => pure ⟨if d == .sqlite then s!"(1.0 / cypher_math_tan({f}))" else s!"(1.0 / tan({f}))", .float⟩
+    | "haversin" => pure ⟨if d == .sqlite then s!"((1.0 - cypher_math_cos({f})) / 2.0)" else s!"((1.0 - cos({f})) / 2.0)", .float⟩
     | _ => unsupported d s!"function {name}"
   | _ => unsupported d s!"function {name}/{args.length}"
 
@@ -462,15 +504,18 @@ partial def aggregate (d : Dialect) (ctx : AggCtx) (f : AggFn) (x : Typed) : P T
   | .none => unsupported d "aggregate outside a grouping"
   | .rows ord =>
     let ordered := s!" ORDER BY {ord}"
-    let collect := s!"COALESCE(array_agg({x.sql}{ordered}) FILTER (WHERE {x.sql} IS NOT NULL), {empty})"
+    let agg := if d == .sqlite then "json_group_array" else "array_agg"
+    let collect := s!"COALESCE({agg}({x.sql}{ordered}) FILTER (WHERE {x.sql} IS NOT NULL), {empty})"
     match f with
     | .countStar => pure ⟨"count(*)", .int⟩
     | .count => pure ⟨s!"count({x.sql})", .int⟩
-    | .countDistinct => pure ⟨s!"count(DISTINCT {x.sql})", .int⟩
+    | .countDistinct =>
+      if d == .sqlite && !sqliteDistinctType x.ty then unsupported d "count(DISTINCT over compound values)"
+      else pure ⟨s!"count(DISTINCT {textOperand d x.ty x.sql})", .int⟩
     | .collect => let _ ← sqlType d (.list x.ty); pure ⟨collect, .list x.ty⟩
     | .collectList =>
       let _ ← sqlType d (.list x.ty)
-      pure ⟨s!"COALESCE(array_agg({x.sql}{ordered}), {empty})", .list x.ty⟩
+      pure ⟨s!"COALESCE({agg}({x.sql}{ordered}), {empty})", .list x.ty⟩
     | .collectDistinct => do pure ⟨← distinctList d ⟨collect, .list x.ty⟩, .list x.ty⟩
     | .sum => match x.ty with
       | .int => pure ⟨s!"COALESCE(CAST(sum({x.sql}) AS BIGINT), {bigint 0})", .int⟩
@@ -483,9 +528,13 @@ partial def aggregate (d : Dialect) (ctx : AggCtx) (f : AggFn) (x : Typed) : P T
       | t => unsupported d s!"avg over {t.name}"
     | .min | .max =>
       let fn := if f == .min then "min" else "max"
-      if native x.ty || x.ty == .float then pure ⟨s!"{fn}({textOperand d x.ty x.sql})", x.ty⟩
+      if d == .sqlite && x.ty == .date then
+        pure ⟨s!"cypher_epoch_date({fn}(cypher_epoch_days({x.sql})))", .date⟩
+      else if d == .sqlite && x.ty == .localdatetime then
+        unsupported d s!"{fn} over localdatetime"
+      else if native x.ty || x.ty == .float then pure ⟨s!"{fn}({textOperand d x.ty x.sql})", x.ty⟩
       else if x.ty == .null then pure x
-      else if d == .postgres then unsupported d s!"{fn} over {x.ty.name}"
+      else if d == .postgres || d == .sqlite then unsupported d s!"{fn} over {x.ty.name}"
       else do
         let (k, _) ← elementKey d x
         let byFn := if d == .trino then s!"{fn}_by" else s!"arg_{fn}"
@@ -502,9 +551,12 @@ partial def aggregate (d : Dialect) (ctx : AggCtx) (f : AggFn) (x : Typed) : P T
     | .collectDistinct => do pure ⟨← distinctList d ⟨nonNull, .list x.ty⟩, .list x.ty⟩
     | .countDistinct => do pure ⟨cast (lenOf d (← distinctList d ⟨nonNull, .list x.ty⟩)) "BIGINT", .int⟩
     | .sum | .avg | .min | .max =>
-      if !(x.ty.isNumber || native x.ty) then unsupported d s!"aggregate over {x.ty.name} in a list" else do
+      if (f == .sum || f == .avg) && !x.ty.isNumber then
+        unsupported d s!"{if f == .sum then "sum" else "avg"} over {x.ty.name} in a list"
+      else if !(x.ty.isNumber || native x.ty) then unsupported d s!"aggregate over {x.ty.name} in a list" else do
       let sql ← share d ⟨nonNull, .list x.ty⟩ fun vs => do
         let total := fun (zero : String) => match d with
+          | .sqlite => s!"COALESCE((SELECT sum(value) FROM json_each({vs.sql})), {zero})"
           | .duckdb => s!"COALESCE(list_sum({vs.sql}), {zero})"
           | _ => s!"reduce({vs.sql}, {zero}, (_s, _x) -> _s + _x, _s -> _s)"
         match f, x.ty with
@@ -512,17 +564,27 @@ partial def aggregate (d : Dialect) (ctx : AggCtx) (f : AggFn) (x : Typed) : P T
         | .sum, .float => pure (total (cast "0" (doubleType d)))
         | .avg, _ =>
           let sum := match d with
+            | .sqlite => s!"(SELECT sum(CAST(value AS REAL)) FROM json_each({vs.sql}))"
             | .duckdb => s!"list_sum(list_transform({vs.sql}, lambda _a: CAST(_a AS DOUBLE)))"
             | _ => s!"reduce({vs.sql}, CAST(0 AS DOUBLE), (_s, _x) -> _s + CAST(_x AS DOUBLE), _s -> _s)"
           pure s!"(CASE WHEN {lenOf d vs.sql} = 0 THEN NULL ELSE {sum} / {lenOf d vs.sql} END)"
-        | .min, _ => pure (if d == .duckdb then s!"list_min({vs.sql})" else s!"array_min({vs.sql})")
-        | .max, _ => pure (if d == .duckdb then s!"list_max({vs.sql})" else s!"array_max({vs.sql})")
+        | .min, .date => pure (if d == .sqlite then s!"cypher_epoch_date((SELECT min(cypher_epoch_days(value)) FROM json_each({vs.sql})))" else if d == .duckdb then s!"list_min({vs.sql})" else s!"array_min({vs.sql})")
+        | .max, .date => pure (if d == .sqlite then s!"cypher_epoch_date((SELECT max(cypher_epoch_days(value)) FROM json_each({vs.sql})))" else if d == .duckdb then s!"list_max({vs.sql})" else s!"array_max({vs.sql})")
+        | .min, .localdatetime | .max, .localdatetime => unsupported d "min/max over localdatetime list"
+        | .min, _ => pure (if d == .sqlite then s!"(SELECT min(value) FROM json_each({vs.sql}))" else if d == .duckdb then s!"list_min({vs.sql})" else s!"array_min({vs.sql})")
+        | .max, _ => pure (if d == .sqlite then s!"(SELECT max(value) FROM json_each({vs.sql}))" else if d == .duckdb then s!"list_max({vs.sql})" else s!"array_max({vs.sql})")
         | _, t => unsupported d s!"aggregate over {t.name}"
       pure (Typed.mk sql (if f == .avg then .float else x.ty))
 
 /-- The distinct elements of a list, first occurrences in order. -/
 partial def distinctList (d : Dialect) (xs : Typed) : P String := do
   match d with
+  | .sqlite =>
+    match xs.ty with
+    | .list elem =>
+      if sqliteDistinctType elem then pure s!"cypher_list_distinct({xs.sql})"
+      else unsupported d s!"collect(DISTINCT over {elem.name})"
+    | _ => unsupported d "collect(DISTINCT over non-list)"
   | .trino => pure s!"array_distinct({xs.sql})"
   | .duckdb => share d xs fun xs => do
     let v ← fresh
@@ -560,10 +622,13 @@ partial def renderFn (d : Dialect) (m : Mapping) (ctx : AggCtx) (s : Stack) (nam
       if lo.ty == .null || hi.ty == .null then return ⟨← typedNull d x.ty, x.ty⟩
       let sql ← share d x fun x => do
         let n := lenOf d x.sql
+        let greatest := if d == .sqlite then "max" else "GREATEST"
+        let least := if d == .sqlite then "min" else "LEAST"
         let norm := fun (b : String) =>
-          s!"CASE WHEN {b} IS NULL THEN NULL ELSE GREATEST(0, LEAST({n}, CASE WHEN {b} < 0 THEN {b} + {n} ELSE {b} END)) END"
+          s!"CASE WHEN {b} IS NULL THEN NULL ELSE {greatest}(0, {least}({n}, CASE WHEN {b} < 0 THEN {b} + {n} ELSE {b} END)) END"
+        let count := if d == .sqlite then "max(0, _hi - _lo)" else "GREATEST(0, _hi - _lo)"
         pure (bindAll d [("_lo", norm lo.sql), ("_hi", norm hi.sql)]
-          s!"CASE WHEN _lo IS NULL OR _hi IS NULL THEN NULL ELSE {sliceOf d x.sql "_lo + 1" "GREATEST(0, _hi - _lo)"} END")
+          s!"CASE WHEN _lo IS NULL OR _hi IS NULL THEN NULL ELSE {sliceOf d x.sql "_lo + 1" count} END")
       pure ⟨nullGuard [x.sql] sql, x.ty⟩
     | t => unsupported d s!"slice of {t.name}"
   | "cypher_range", bounds => do
@@ -575,6 +640,7 @@ partial def renderFn (d : Dialect) (m : Mapping) (ctx : AggCtx) (s : Stack) (nam
     let step := (xs[2]?.map (·.sql)).getD (bigint 1)
     let names := ["_ra", "_rb", "_rs"]
     let body := match d with
+      | .sqlite => "cypher_range(_ra, _rb, _rs)"
       | .duckdb => "generate_series(_ra, _rb, _rs)"
       | .trino => "CASE WHEN (_rs > 0 AND _ra > _rb) OR (_rs < 0 AND _ra < _rb) THEN CAST(ARRAY[] AS ARRAY(BIGINT)) ELSE sequence(_ra, _rb, _rs) END"
       | .postgres => "ARRAY(SELECT generate_series(_ra, _rb, _rs))"
@@ -620,9 +686,10 @@ partial def renderFn (d : Dialect) (m : Mapping) (ctx : AggCtx) (s : Stack) (nam
     let x ← render a
     match x.ty with
     | .null => pure x
-    | .text => pure ⟨s!"reverse({x.sql})", .text⟩
+    | .text => pure ⟨if d == .sqlite then s!"cypher_reverse({x.sql})" else s!"reverse({x.sql})", .text⟩
     | .list _ =>
       match d with
+      | .sqlite => pure ⟨s!"cypher_list_reverse({x.sql})", x.ty⟩
       | .duckdb => pure ⟨s!"list_reverse({x.sql})", x.ty⟩
       | .trino => pure ⟨s!"reverse({x.sql})", x.ty⟩
       | .postgres => do
@@ -641,9 +708,9 @@ partial def renderFn (d : Dialect) (m : Mapping) (ctx : AggCtx) (s : Stack) (nam
     | .text =>
       let sql := match name with
         | "toupper" => s!"upper({x.sql})" | "tolower" => s!"lower({x.sql})"
-        | "trim" => trimOf d "trim" x.sql whitespace
-        | "ltrim" => trimOf d "ltrim" x.sql whitespace
-        | _ => trimOf d "rtrim" x.sql whitespace
+        | "trim" => trimOf d "trim" x.sql (whitespace d)
+        | "ltrim" => trimOf d "ltrim" x.sql (whitespace d)
+        | _ => trimOf d "rtrim" x.sql (whitespace d)
       pure ⟨sql, .text⟩
     | t => unsupported d s!"{name} of {t.name}"
   | "substring", a :: rest | "left", a :: rest | "right", a :: rest => do
@@ -663,7 +730,8 @@ partial def renderFn (d : Dialect) (m : Mapping) (ctx : AggCtx) (s : Stack) (nam
     | "left", [n] => pure ⟨guard s!"substr({x.sql}, 1, {n.sql})", .text⟩
     | "right", [n] =>
       let len := if d == .postgres then "CHAR_LENGTH" else "length"
-      pure ⟨guard s!"substr({x.sql}, GREATEST(1, {len}({x.sql}) - {n.sql} + 1))", .text⟩
+      let start := if d == .sqlite then "max(1, " else "GREATEST(1, "
+      pure ⟨guard s!"substr({x.sql}, {start}{len}({x.sql}) - {n.sql} + 1))", .text⟩
     | _, _ => unsupported d s!"{name}/{args.length}"
   | "replace", [a, b, c] => do
     let xs ← [a, b, c].mapM render
@@ -675,17 +743,19 @@ partial def renderFn (d : Dialect) (m : Mapping) (ctx : AggCtx) (s : Stack) (nam
     let y ← render b
     if x.ty == .null || y.ty == .null then return ⟨← typedNull d (.list .text), .list .text⟩
     unless x.ty == .text && y.ty == .text do unsupported d "split over non-strings"
-    let fn := match d with | .duckdb => "string_split" | .trino => "split" | .postgres => "string_to_array"
+    let fn := match d with | .duckdb => "string_split" | .trino => "split" | .postgres => "string_to_array" | .sqlite => "cypher_split"
     pure ⟨s!"{fn}({x.sql}, {y.sql})", .list .text⟩
   | "pow", [a, b] => do arith d .pow (← render a) (← render b)
   | "atan2", [a, b] => do
     let x ← render a
     let y ← render b
     unless (x.ty.isNumber || x.ty == .null) && (y.ty.isNumber || y.ty == .null) do unsupported d "atan2 over non-numbers"
-    pure ⟨s!"atan2({cast x.sql (doubleType d)}, {cast y.sql (doubleType d)})", .float⟩
-  | "pi", [] => pure ⟨s!"pi()", .float⟩
-  | "e", [] => pure ⟨s!"exp({cast "1" (doubleType d)})", .float⟩
-  | "rand", [] => pure ⟨"random()", .float⟩
+    pure ⟨if d == .sqlite then s!"cypher_math_atan2({cast x.sql (doubleType d)}, {cast y.sql (doubleType d)})"
+      else s!"atan2({cast x.sql (doubleType d)}, {cast y.sql (doubleType d)})", .float⟩
+  | "pi", [] => pure ⟨if d == .sqlite then "cypher_pi()" else "pi()", .float⟩
+  | "e", [] => pure ⟨if d == .sqlite then s!"cypher_math_exp({cast "1" (doubleType d)})"
+      else s!"exp({cast "1" (doubleType d)})", .float⟩
+  | "rand", [] => pure ⟨if d == .sqlite then "cypher_random()" else "random()", .float⟩
   | n, [a] =>
     if ["abs", "sign", "ceil", "floor", "round", "sqrt", "exp", "log", "log10", "sin", "cos", "tan",
         "cot", "asin", "acos", "atan", "degrees", "radians", "haversin"].contains n then do
@@ -708,26 +778,26 @@ partial def property (d : Dialect) (x : Typed) (key : String) : P Typed := do
       match dateComponent d key "_c", timeComponent d key "_c" with
       | none, none => pure ⟨"NULL", .null⟩
       | _, _ => do
-        let sql ← share d x fun x => pure ((dateComponent d key (epochPlus d (dayPart x.sql))).orElse
-          (fun _ => timeComponent d key (nanoPart x.sql)) |>.getD "NULL")
+        let sql ← share d x fun x => pure ((dateComponent d key (epochPlus d (dayPart d x.sql))).orElse
+          (fun _ => timeComponent d key (nanoPart d x.sql)) |>.getD "NULL")
         pure (Typed.mk sql .int)
     | .time => zoned x fun v =>
-      offsetKeys d s!"({v})[2]" key |>.orElse fun _ => intPart (timeComponent d key s!"({v})[1]")
+      offsetKeys d (elementAt d v "2") key |>.orElse fun _ => intPart (timeComponent d key (elementAt d v "1"))
     | .datetime => zoned x fun v =>
-      let days := s!"({v})[1]"
-      let nanos := s!"({v})[2]"
-      let off := s!"({v})[3]"
+      let days := elementAt d v "1"
+      let nanos := elementAt d v "2"
+      let off := elementAt d v "3"
       match key with
-      | "timezone" => some (s!"COALESCE({zoneName s!"({v})[4]"}, {formatOffset d off})", .text)
+      | "timezone" => some (s!"COALESCE({zoneName (elementAt d v "4")}, {formatOffset d off})", .text)
       | "epochSeconds" => some (s!"({days} * 86400 - {off} + {tdiv d nanos (toString nsSecond)})", .int)
       | "epochMillis" => some (s!"(({days} * 86400 - {off}) * 1000 + {tdiv d nanos "1000000"})", .int)
       | _ => (offsetKeys d off key).orElse fun _ =>
         intPart ((dateComponent d key (epochPlus d days)).orElse fun _ => timeComponent d key nanos)
     | .duration => zoned x fun v =>
-      let mo := s!"({v})[1]"
-      let dy := s!"({v})[2]"
-      let sec := s!"({v})[3]"
-      let ns := s!"({v})[4]"
+      let mo := elementAt d v "1"
+      let dy := elementAt d v "2"
+      let sec := elementAt d v "3"
+      let ns := elementAt d v "4"
       let q := fun (a b : String) => tdiv d a b
       intPart <| match key with
         | "years" => some (q mo "12") | "quarters" => some (q mo "3") | "months" => some mo
@@ -811,29 +881,31 @@ partial def convert (d : Dialect) (fn : String) (x : Typed) : P Typed := do
     | "tostring", .datetime => pure ⟨formatDateTime d x.sql, .text⟩
     | "tostring", .duration => pure ⟨formatDuration d x.sql, .text⟩
     | "tostring", .localdatetime => do
-      let sql ← share d x fun x => pure (formatStamp d (dayPart x.sql) (nanoPart x.sql))
+      let sql ← share d x fun x => pure (formatStamp d (dayPart d x.sql) (nanoPart d x.sql))
       pure ⟨sql, .text⟩
     | "toboolean", .bool => pure x
     | "toboolean", .text =>
-      pure ⟨s!"(CASE lower({trimOf d "trim" x.sql whitespace}) WHEN 'true' THEN TRUE WHEN 'false' THEN FALSE END)", .bool⟩
+      pure ⟨s!"(CASE lower({trimOf d "trim" x.sql (whitespace d)}) WHEN 'true' THEN TRUE WHEN 'false' THEN FALSE END)", .bool⟩
     | "tointeger", .int => pure x
     | "tointeger", .float => pure ⟨floatToInt d x.sql, .int⟩
     | "tointeger", .text => do
       let sql ← share d x fun x => do
-        let t := s!"{trimOf d "trim" x.sql whitespace}"
+        let t := s!"{trimOf d "trim" x.sql (whitespace d)}"
         let integer := regexTest d t "'^[+-]?[0-9]+$'"
         let float := floatOfText d t
-        pure s!"(CASE WHEN {integer} THEN {if d == .postgres then "CAST" else "TRY_CAST"}({t} AS BIGINT) ELSE {floatToInt d float} END)"
+        if d == .sqlite then pure s!"cypher_to_integer({t})"
+        else pure s!"(CASE WHEN {integer} THEN {if d == .postgres then "CAST" else "TRY_CAST"}({t} AS BIGINT) ELSE {floatToInt d float} END)"
       pure (Typed.mk sql .int)
     | "tofloat", .int => pure ⟨cast x.sql (doubleType d), .float⟩
     | "tofloat", .float => pure x
     | "tofloat", .text => do
-      let sql ← share d x fun x => pure (floatOfText d s!"{trimOf d "trim" x.sql whitespace}")
+      let sql ← share d x fun x => pure (floatOfText d s!"{trimOf d "trim" x.sql (whitespace d)}")
       pure (Typed.mk sql .float)
     | _, _ => invalid ()
 where
   floatToInt (d : Dialect) (f : String) : String :=
-    s!"(CASE WHEN {isNaN d f} OR abs({f}) >= 9.2233720368547758E18 THEN NULL ELSE CAST({if d == .trino then "truncate" else "trunc"}({f}) AS BIGINT) END)"
+    let trunc := if d == .sqlite then s!"cypher_trunc({f})" else s!"{if d == .trino then "truncate" else "trunc"}({f})"
+    s!"(CASE WHEN {isNaN d f} OR abs({f}) >= 9.2233720368547758E18 THEN NULL ELSE CAST({trunc} AS BIGINT) END)"
   /-- Lean's `parseFloatStr`: `[+-]digits[.digits][e[+-]digits]`, null otherwise. -/
   floatOfText (d : Dialect) (t : String) : String :=
     let pattern := "'^[+-]?([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([eE][+-]?[0-9]+)?$'"
@@ -913,25 +985,24 @@ partial def temporalCall (d : Dialect) (m : Mapping) (ctx : AggCtx) (s : Stack) 
     | none => do pure ⟨← invalid d .time, .localtime⟩
   | "localtime", [mp@(.fn "map" _)] => do
     let some fields := mapOf mp | unsupported d "temporal map with computed keys"
-    let b ← base d m ctx s fields ["time", "datetime"] timeOf
+    let b ← base d m ctx s fields ["time", "datetime"] (timeOf d)
     let values ← components d m ctx s fields ["time", "datetime"]
     unless values.all (fun (k, _) => timeKeys.contains k) do unsupported d "date component in localtime"
     pure ⟨← localTimeFromFields d values b, .localtime⟩
   | "localtime", [a] => do
     let x ← render a
-    let some sql := timeOf x | unsupported d s!"localtime of {x.ty.name}"
+    let some sql := timeOf d x | unsupported d s!"localtime of {x.ty.name}"
     pure ⟨sql, .localtime⟩
   -- localdatetime
   | "localdatetime", [.lit .null] => pure ⟨stampNull, .localdatetime⟩
   | "localdatetime", [.lit (.string text)] =>
     match Cypher.Temporal.parseLocalDateTimeStr text with
-    | some value => pure ⟨s!"ARRAY[{bigint (Cypher.Temporal.dateToEpochDays value.date)}, " ++
-        s!"{bigint (Cypher.Temporal.localTimeToNanos value.time)}]", .localdatetime⟩
+    | some value => pure ⟨rawArray d s!"{bigint (Cypher.Temporal.dateToEpochDays value.date)}, {bigint (Cypher.Temporal.localTimeToNanos value.time)}", .localdatetime⟩
     | none => do pure ⟨← failAs d "InvalidArgumentValue" .localdatetime, .localdatetime⟩
   | "localdatetime", [mp@(.fn "map" _)] => do
     let some fields := mapOf mp | unsupported d "temporal map with computed keys"
     let dateBase ← base d m ctx s fields ["date", "datetime"] (dateOf d)
-    let timeBase ← base d m ctx s fields ["time", "datetime"] timeOf
+    let timeBase ← base d m ctx s fields ["time", "datetime"] (timeOf d)
     let values ← components d m ctx s fields ["date", "time", "datetime"]
     let date ← dateFromFields d values dateBase
     pure ⟨stamp d (epochDays d date) (← localTimeFromFields d values timeBase), .localdatetime⟩
@@ -949,7 +1020,7 @@ partial def temporalCall (d : Dialect) (m : Mapping) (ctx : AggCtx) (s : Stack) 
     pure ⟨unlessNull date adjusted, .date⟩
   | "localtime.truncate", .lit (.string unit) :: a :: adjust => do
     let x ← render a
-    let some t := timeOf x | unsupported d s!"localtime.truncate of {x.ty.name}"
+    let some t := timeOf d x | unsupported d s!"localtime.truncate of {x.ty.name}"
     let fields ← adjustment d m ctx s adjust
     let some truncated := truncateTime d unit t | do pure ⟨unlessNull t (← invalid d .time), .localtime⟩
     pure ⟨unlessNull t (← adjustTime d truncated fields), .localtime⟩
@@ -961,8 +1032,8 @@ partial def temporalCall (d : Dialect) (m : Mapping) (ctx : AggCtx) (s : Stack) 
     let adjustDate := fun (date : String) =>
       if dateFields.isEmpty then pure date else dateFromFields d dateFields (some date)
     let sql ← share d ⟨value, .localdatetime⟩ fun v => do
-      let date := epochPlus d (dayPart v.sql)
-      let nanos := nanoPart v.sql
+      let date := epochPlus d (dayPart d v.sql)
+      let nanos := nanoPart d v.sql
       let result ← if isTimeUnit unit then do
           let some t := truncateTime d unit nanos | throw "unreachable time unit"
           pure (stamp d (epochDays d (← adjustDate date)) (← adjustTime d t fields))
@@ -1002,6 +1073,25 @@ partial def relOf (d : Dialect) (m : Mapping) (outer : Stack) (q : Select) : P R
           | .list elem => pure ([("value", Typed.mk v elem)], some (x.sql, v))
           | .null => pure ([("value", Typed.mk v .null)], some (← typedNull d (.list .null), v))
           | t => pure ([("value", Typed.mk v t)], some (← arrayOf d t [x.sql], v))
+        | .reach edgeTable near far targetTable targetKey srcKey => do
+          if d != .sqlite then unsupported d "recursive reachability"
+          unless !targetKey.isEmpty && near.length == srcKey.length && far.length == targetKey.length do
+            unsupported d "recursive reachability with incompatible key widths"
+          let src ← srcKey.mapM fun e => renderExpr d m .none here e
+          let some edgeDef := m.tables.find? (·.name == edgeTable) | throw s!"unknown table {edgeTable}"
+          let some targetDef := m.tables.find? (·.name == targetTable) | throw s!"unknown table {targetTable}"
+          for k in near ++ far do
+            unless edgeDef.columns.any (·.name == k) do throw s!"unknown recursive edge column {edgeTable}.{k}"
+          let targetTypes ← targetKey.mapM fun k => do
+            let some c := targetDef.columns.find? (·.name == k) | throw s!"unknown key column {targetTable}.{k}"
+            let some ty := mappedColumnType c.type | unsupported d s!"column type {repr c.type}"
+            if ty == .localdatetime then unsupported d "recursive reachability over timestamp keys"
+            pure ty
+          let arr := reachArraySql edgeTable near far targetTable targetKey (src.map (·.sql))
+          let v ← fresh "_reach"
+          let cols : Schema := (targetKey.zip targetTypes).zipIdx.map fun ((k, ty), i) =>
+            ("t." ++ k, Typed.mk s!"json_extract({v}, '$[{i}]')" ty)
+          pure (cols, some (arr, v))
         | .derived q' => do
           match ← relOf d m outer q' with
           | .one cols => pure (cols, none)
@@ -1023,22 +1113,24 @@ partial def relOf (d : Dialect) (m : Mapping) (outer : Stack) (q : Select) : P R
       | none, [] => pure none
       | none, cs => do
         let v ← fresh
-        pure (some (← filterOf d "ARRAY[TRUE]" v (String.intercalate " AND " cs), v))
+        pure (some (← filterOf d (rawArray d "TRUE") v (String.intercalate " AND " cs), v))
     -- OFFSET and LIMIT keep a slice of the (filtered) rows.
     let filtered ← if offset == 0 && limit.isNone then pure filtered else do
       let (arr, v) ← match filtered with
         | some src => pure src
-        | none => do pure ("ARRAY[TRUE]", ← fresh)
+        | none => do pure (rawArray d "TRUE", ← fresh)
       let count := match limit with
-        | some n => s!"LEAST({n}, GREATEST(0, {lenOf d arr} - {offset}))"
-        | none => s!"GREATEST(0, {lenOf d arr} - {offset})"
+        | some n => if d == .sqlite then s!"min({n}, max(0, {lenOf d arr} - {offset}))"
+            else s!"LEAST({n}, GREATEST(0, {lenOf d arr} - {offset}))"
+        | none => if d == .sqlite then s!"max(0, {lenOf d arr} - {offset})"
+            else s!"GREATEST(0, {lenOf d arr} - {offset})"
       pure (some (sliceOf d arr s!"{offset + 1}" count, v))
     let aggregated := group.isSome || items.any (hasAgg ·.1)
     if aggregated then
       if let some (_ :: _) := group then unsupported d "grouping in a subquery"
       let ctx : AggCtx := match filtered with
         | some (arr, v) => .array arr v
-        | none => .array "ARRAY[TRUE]" "_one"
+        | none => .array (rawArray d "TRUE") "_one"
       let cols ← items.mapM fun (e, n) => do pure (n, ← renderExpr d m ctx stack e)
       pure (.one cols)
     else
@@ -1065,7 +1157,9 @@ private partial def elementsFrom (d : Dialect) (lvl pos : Nat) (first : Bool) (a
     List String × String :=
   let a := alias lvl pos
   let structured := match elem with | .map _ | .union _ => true | _ => false
-  if d == .postgres || (d == .trino && !structured) then
+  if d == .sqlite then
+    ([s!"json_each({arr}) AS {a}"], s!"{a}.value")
+  else if d == .postgres || (d == .trino && !structured) then
     ([s!"UNNEST({arr}) WITH ORDINALITY AS {a}(v, i)"], s!"{a}.v")
   else
     let (src, arr) := materialize lvl pos first arr
@@ -1087,7 +1181,7 @@ partial def renderSelect (d : Dialect) (m : Mapping) (outer : Stack) (want : Opt
     let y ← renderSelect d m outer (some tys) b
     let branch := fun (o : Out) (tag : Nat) (rel : String) =>
       let cols := (o.cols.zip names).map fun ((n, _), out) => s!"{rel}.{ident n} AS {ident out}"
-      s!"SELECT {comma cols}, {concatOf d s!"ARRAY[{bigint tag}]" s!"{rel}.{ordCol}"} AS {ordCol} FROM ({o.sql}) AS {rel}"
+      s!"SELECT {comma cols}, {concatOf d (rawArray d (bigint tag)) s!"{rel}.{ordCol}"} AS {ordCol} FROM ({o.sql}) AS {rel}"
     pure ⟨s!"{branch x 1 "_ua"}\nUNION ALL\n{branch y 2 "_ub"}", names.zip tys⟩
   | .mk distinct items froms filters group order offset limit => do
     let lvl := outer.length
@@ -1111,7 +1205,7 @@ partial def renderSelect (d : Dialect) (m : Mapping) (outer : Stack) (want : Opt
         | .list elem =>
           let (items, value) := elementsFrom d lvl pos fromSql.isEmpty x.sql elem
           fromSql := fromSql ++ items
-          ords := ords ++ [s!"ARRAY[{cast s!"{a}.i" "BIGINT"}]"]
+          ords := ords ++ [rawArray d (if d == .sqlite then s!"{a}.key + 1" else cast s!"{a}.i" "BIGINT")]
           level := level ++ [[("value", ⟨value, elem⟩)]]
         | .null =>
           fromSql := fromSql ++ [s!"(SELECT 1 AS i WHERE FALSE) AS {a}"]
@@ -1125,31 +1219,28 @@ partial def renderSelect (d : Dialect) (m : Mapping) (outer : Stack) (want : Opt
           -- The element type of `arr` is not known here: index it, except on PostgreSQL.
           let (items, element) := elementsFrom d lvl pos fromSql.isEmpty arr (.map [])
           fromSql := fromSql ++ items
-          ords := ords ++ [s!"ARRAY[{cast s!"{a}.i" "BIGINT"}]"]
+          ords := ords ++ [rawArray d (if d == .sqlite then s!"{a}.key + 1" else cast s!"{a}.i" "BIGINT")]
           level := level ++ [cols.map fun (n, x) => (n, ⟨bind d v element x.sql, x.ty⟩)]
       | .table n => do
         if m.dependentTables.any (·.name == n) then unsupported d "window-derived table"
         if m.tableFunctions.any (·.table == n) then unsupported d "table function"
         let some t := m.tables.find? (·.name == n) | throw s!"unknown table {n}"
         let cols ← t.columns.mapM fun c => do
-          let ty : VTy ← match c.type with
-            | .int64 => pure .int | .double => pure .float | .text => pure .text | .boolean => pure .bool
-            | .date => pure .date | .timestamp => pure .localdatetime
-            | ty => unsupported d s!"column type {repr ty}"
+          let some ty := mappedColumnType c.type | unsupported d s!"column type {repr c.type}"
           pure (c.name, ty)
         let relSql := if cols.any (·.2 == .localdatetime) then
             let exprs := cols.map fun (n, ty) =>
               if ty == .localdatetime then
                 -- A stored TIMESTAMP becomes a day count and a nanosecond of the day.
                 let (days, nanos) := ofTimestamp d (ident n)
-                s!"CASE WHEN {ident n} IS NULL THEN NULL ELSE ARRAY[{days}, {nanos}] END AS {ident n}"
+                s!"CASE WHEN {ident n} IS NULL THEN NULL ELSE {rawArray d s!"{days}, {nanos}"} END AS {ident n}"
               else ident n
             s!"(SELECT {comma exprs} FROM {ident n}) AS {a}"
           else s!"{ident n} AS {a}"
         fromSql := fromSql ++ [relSql]
         level := level ++ [cols.map fun (n, t) => (n, ⟨s!"{a}.{ident n}", t⟩)]
       | .recTrail .. | .magicRecTrail .. => unsupported d "variable-length trail"
-      | .reach .. => unsupported d "recursive reachability"
+      | .reach .. => unsupported d "recursive reachability outside EXISTS"
     let stack := outer ++ [level]
     let ord := match ords with
       | [] => emptyOrd d
@@ -1190,6 +1281,7 @@ partial def renderSelect (d : Dialect) (m : Mapping) (outer : Stack) (want : Opt
       | _ =>
         if aggregated && !groupKeys.isEmpty then unsupported d "grouping keys outside the projection"
         pure ""
+    let ord := if d == .sqlite then s!"({ord}) COLLATE CYPHER_ORD" else ord
     let rowOrd := if aggregated then s!"min({ord})" else ord
     let names := items.map (·.2)
     let core := s!"SELECT\n  {String.intercalate ",\n  " projection},\n  {rowOrd} AS {ordCol}" ++
@@ -1208,13 +1300,14 @@ partial def renderSelect (d : Dialect) (m : Mapping) (outer : Stack) (want : Opt
       let some (n, t) := cols[i]? | throw "ORDER BY outside the projection"
       let keys ← orderKeys d ⟨s!"_o.{ident n}", t⟩
       terms := terms ++ keys.map fun k => s!"{k}{direction dir}{nullPlacement dir nulls}"
-    terms := terms ++ [s!"_o.{ordCol}"]
+    terms := terms ++ [s!"_o.{ordCol}{if d == .sqlite then " COLLATE CYPHER_ORD" else ""}"]
     let window := comma terms
     let paging := match d with
+      | .sqlite => [(limit.map (s!"LIMIT {·}")).getD (if offset == 0 then "" else "LIMIT -1"), if offset == 0 then "" else s!"OFFSET {offset}"]
       | .trino => [if offset == 0 then "" else s!"OFFSET {offset}", (limit.map (s!"LIMIT {·}")).getD ""]
       | _ => [(limit.map (s!"LIMIT {·}")).getD "", if offset == 0 then "" else s!"OFFSET {offset}"]
     let sql := s!"SELECT {comma (names.map fun n => s!"_o.{ident n}")}, " ++
-      s!"ARRAY[row_number() OVER (ORDER BY {window})] AS {ordCol}\nFROM ({core}) AS _o\nORDER BY {window}" ++
+      s!"{rawArray d s!"row_number() OVER (ORDER BY {window})"} AS {ordCol}\nFROM ({core}) AS _o\nORDER BY {window}" ++
       String.join (paging.filter (!·.isEmpty) |>.map ("\n" ++ ·))
     pure ⟨sql, cols⟩
 end
@@ -1230,7 +1323,7 @@ def renderPortable (d : Dialect) (m : Mapping) (q : Select) (fold : Bool := true
     let top := "\"_top\""
     let columns ← o.cols.mapM fun (n, t) => do
       pure s!"{← Portable.result d ⟨s!"{top}.{Portable.ident n}", t⟩} AS {Portable.ident n}"
-    pure s!"SELECT\n  {String.intercalate ",\n  " columns}\nFROM ({o.sql}) AS {top}\nORDER BY {top}.\"#ord\""
+    pure s!"SELECT\n  {String.intercalate ",\n  " columns}\nFROM ({o.sql}) AS {top}\nORDER BY {top}.\"#ord\"{if d == .sqlite then " COLLATE CYPHER_ORD" else ""}"
   ((run.run fold).run' 0)
 
 end CypherLean.Sql

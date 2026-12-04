@@ -586,12 +586,12 @@ python3 tools/native_function_tck.py --probe ../orchiddb/target/debug/examples/c
 The PostgreSQL run uses `psycopg` and `GRAPH_PG_URL`. The Trino run uses
 `ORCHIDDB_TEST_TRINO_URL`.
 
-Lean also emits native SQL itself. `cypher-lean --emit sql --dialect duckdb|trino`
-(or `(dialect "duckdb")` in a `--compile-request`) renders through
+Lean also emits native SQL itself. `cypher-lean --emit sql --dialect duckdb|trino|sqlite`
+(`sqlite3` is an alias; compile requests accept `(dialect "sqlite")`) renders through
 [`CypherLean/Sql/Portable.lean`](CypherLean/Sql/Portable.lean), which covers a
 declared profile and rejects everything else with `unsupported in <engine>`.
 PostgreSQL uses the same renderer when exact temporal transport is off and the
-query is inside the profile, and its full renderer shares the date lowering.
+query is inside the profile, and its full renderer shares the date lowering. SQLite uses JSON1-backed TEXT for lists, maps, and temporal tuples, plus registered scalar helpers and the `CYPHER_ORD` collation. It supports recursive key reachability for `EXISTS`, but not full recursive trail materialization. The exact SQLite and helper-function contract is in [`SQLITE_NATIVE.md`](SQLITE_NATIVE.md); run its live execution checks with `python3 tools/sqlite_native_test.py`.
 
 Temporal values are exact integers, built by
 [`CypherLean/Sql/NativeTemporal.lean`](CypherLean/Sql/NativeTemporal.lean): a date is
