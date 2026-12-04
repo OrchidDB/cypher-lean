@@ -56,6 +56,7 @@ import CypherLean.Proof.Recursive
 import CypherLean.Proof.ArrayMembership
 import CypherLean.Proof.SplitTrail
 import CypherLean.Optimize.Rewrite
+import CypherLean.Optimize.ConstProp
 import CypherLean.Optimize.RecTrailReduce
 import CypherLean.Optimize.Decorrelate
 import CypherLean.Optimize.CountDecorrelate

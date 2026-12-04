@@ -544,6 +544,50 @@ private def regressions : IO Unit := do
     | .error error => require (error.startsWith "MERGE is a write clause") error
     | .ok _ => throw "read-only lowering accepted MERGE"
 
+/-- Dedicated regression suite for verified optimization passes. -/
+def optimizationRegressions : IO Unit := do
+  let mapText ← IO.FS.readFile "tests/fixtures/trails.sexp"
+  IO.ofExcept do
+    let m : Mapping ← SExpr.decode mapText >>= fromWire?
+    let row (columns : List (String × Elaborate.CypherScalar)) : Row Elaborate.CypherScalar :=
+      fun column => columns.lookup column
+    let db : Tables Elaborate.CypherScalar := fun table =>
+      match table with
+      | "people" => [
+          row [("id", .int 1), ("tenant", .int 1), ("display_name", .string "Alice")],
+          row [("id", .int 2), ("tenant", .int 1), ("display_name", .string "Bob")],
+          row [("id", .int 3), ("tenant", .int 1), ("display_name", .string "Carol")]]
+      | "follows" => [
+          row [("id", .int 1), ("tenant", .int 1), ("src", .int 1), ("dst", .int 2)],
+          row [("id", .int 2), ("tenant", .int 1), ("src", .int 2), ("dst", .int 3)],
+          row [("id", .int 3), ("tenant", .int 1), ("src", .int 1), ("dst", .int 1)]]
+      | "companies" => [
+          row [("id", .int 1), ("name", .string "Acme")],
+          row [("id", .int 2), ("name", .string "Other")]]
+      | "jobs" => [
+          row [("id", .int 1), ("tenant", .int 1), ("person_id", .int 2), ("company_id", .int 1)],
+          row [("id", .int 2), ("tenant", .int 1), ("person_id", .int 3), ("company_id", .int 2)],
+          row [("id", .int 3), ("tenant", .int 1), ("person_id", .int 1), ("company_id", .int 1)]]
+      | _ => []
+    let rowsOf (q : Sql.Query) := (Sql.evalQuery db q).map fun r => r.map (·.2)
+    -- Equivalence-class constant propagation & contradiction elimination:
+    let propQuery := "MATCH (a:Person)-[:FOLLOWS]->(b:Person) WHERE a.id = 1 AND b.id = a.id RETURN b.name AS name"
+    let propPlan ← elaborateCypher m (← parseWire propQuery)
+    let propRaw ← lowerPlan m propPlan
+    let propOpt ← compileChosen ⟨propPlan, m⟩
+    let propSql ← Sql.renderPostgres m propOpt
+    require ((propSql.splitOn "= 1").length >= 3)
+      s!"constant propagation did not expose constant across equivalence class:\n{propSql}"
+    require ((rowsOf propOpt).Perm (rowsOf propRaw) && !(rowsOf propOpt).isEmpty)
+      "constant-propagated query returned different rows"
+    let contraQuery := "MATCH (a:Person) WHERE a.id = 1 AND a.id = 2 RETURN a.name AS name"
+    let contraOpt ← compileChosen ⟨← elaborateCypher m (← parseWire contraQuery), m⟩
+    let contraSql ← Sql.renderPostgres m contraOpt
+    require ((contraSql.splitOn "FALSE").length >= 2)
+      s!"contradiction elimination did not short-circuit to FALSE:\n{contraSql}"
+    require (Sql.evalQuery db contraOpt == [])
+      "contradictory query did not evaluate to empty"
+
 def main : IO Unit := do
   let parser ← fixtures "tests/golden/parser.jsonl"
   for fixture in parser do
@@ -556,4 +600,5 @@ def main : IO Unit := do
   reachRegressions
   shapeRegressions
   statisticsRegressions
+  optimizationRegressions
   IO.println s!"Passed {parser.length} parser fixtures and {compiled} compilation fixtures"

@@ -1,5 +1,6 @@
 import CypherLean.Optimize.Passes
 import CypherLean.Optimize.Rewrite
+import CypherLean.Optimize.ConstProp
 import CypherLean.Optimize.Decorrelate
 import CypherLean.Optimize.CountDecorrelate
 import CypherLean.Optimize.PullupDecorrelate
@@ -67,19 +68,19 @@ structure PlanChoice where
   join : JoinChooser := fun site => List.range site.tables.length
 
 /-- All verified LATERAL decorrelation, filtered outer-to-inner join conversion,
-and recursive predicate pushdown passes. -/
+constant propagation, and recursive predicate pushdown passes. -/
 def decorrelateAll (magic : MagicChooser) (q : Query) : Query :=
-  existsSemijoin (outerToInner (magicSets magic (decorrelateSql (recPushdown (unionPullup (pullupDecorrelate (countDecorrelate q)))))))
+  existsSemijoin (outerToInner (magicSets magic (decorrelateSql (recPushdown (constProp (unionPullup (pullupDecorrelate (countDecorrelate q))))))))
 
 theorem decorrelateAll_sound {α : Type} [Scalar α] [DecidableEq α] (db : Tables α)
     (magic : MagicChooser) (q : Query) :
     evalQuery db (decorrelateAll magic q) = evalQuery db q := by
-  rw [decorrelateAll, existsSemijoin_sound, outerToInner_sound, magicSets_sound, decorrelateSql_sound, recPushdown_sound, unionPullup_sound,
+  rw [decorrelateAll, existsSemijoin_sound, outerToInner_sound, magicSets_sound, decorrelateSql_sound, recPushdown_sound, constProp_sound, unionPullup_sound,
     pullupDecorrelate_sound, countDecorrelate_sound]
 
 theorem decorrelateAll_outputNames (magic : MagicChooser) (q : Query) :
     (decorrelateAll magic q).outputNames = q.outputNames := by
-  rw [decorrelateAll, existsSemijoin_outputNames, outerToInner_outputNames, magicSets_outputNames, decorrelateSql_outputNames, recPushdown_outputNames, unionPullup_outputNames,
+  rw [decorrelateAll, existsSemijoin_outputNames, outerToInner_outputNames, magicSets_outputNames, decorrelateSql_outputNames, recPushdown_outputNames, constProp_outputNames, unionPullup_outputNames,
     pullupDecorrelate_outputNames, countDecorrelate_outputNames]
 
 /-- Decorrelate, keeping the result only when it passes the output checker. -/
@@ -558,7 +559,8 @@ def optimizeWithContext (ctx : OutputContext) (m : Mapping) (choice : PlanChoice
   let je1 := checkedQueryCtx ctx dec (joinElim m dec)
   let je2 := checkedQueryCtx ctx je1 (joinElimCount m je1)
   let oe := checkedQueryCtx ctx je2 (optionalElimForMapping m je2)
-  let simplified := checkedQueryCtx ctx oe (optimizeSql oe)
+  let cp := checkedQueryCtx ctx oe (constProp oe)
+  let simplified := checkedQueryCtx ctx cp (optimizeSql cp)
   let cnt := checkedQueryCtx ctx simplified (joinOrderCount choice.join simplified)
   checkedQueryCtx ctx cnt (joinOrderExists choice.join cnt)
 
@@ -570,6 +572,7 @@ theorem optimizeWithContext_correct {α : Type} [Scalar α] [DecidableEq α]
   rw [checkedQueryCtx_preserves (evalQuery db) (joinOrderExists_sound db _ _),
     checkedQueryCtx_preserves (evalQuery db) (joinOrderCount_sound db _ _),
     checkedQueryCtx_preserves (evalQuery db) (optimization_correct db _),
+    checkedQueryCtx_preserves (evalQuery db) (constProp_sound db _),
     checkedQueryCtx_preserves (evalQuery db) (optionalElimForMapping_sound hv _),
     checkedQueryCtx_preserves (evalQuery db) (joinElimCount_sound hv href _),
     checkedQueryCtx_preserves (evalQuery db) (joinElim_sound hv href _),
@@ -585,6 +588,7 @@ theorem optimizeWithContext_outputNames (ctx : OutputContext) (m : Mapping) (cho
   rw [checkedQueryCtx_preserves Select.outputNames (joinOrderExists_outputNames _ _),
     checkedQueryCtx_preserves Select.outputNames (joinOrderCount_outputNames _ _),
     checkedQueryCtx_preserves Select.outputNames (optimizeSql_outputNames _),
+    checkedQueryCtx_preserves Select.outputNames (constProp_outputNames _),
     checkedQueryCtx_preserves Select.outputNames (optionalElimForMapping_outputNames _ _),
     checkedQueryCtx_preserves Select.outputNames (joinElimCount_outputNames _ _),
     checkedQueryCtx_preserves Select.outputNames (joinElim_outputNames _ _),
@@ -600,7 +604,7 @@ theorem checkOutput_optimizeWithContext {ctx : OutputContext} {m : Mapping} {cho
   exact checkOutput_checkedQueryCtx (checkOutput_checkedQueryCtx (checkOutput_checkedQueryCtx
     (checkOutput_checkedQueryCtx (checkOutput_checkedQueryCtx (checkOutput_checkedQueryCtx
       (checkOutput_checkedQueryCtx (checkOutput_checkedQueryCtx (checkOutput_checkedQueryCtx
-        (checkOutput_checkedQueryCtx h)))))))))
+        (checkOutput_checkedQueryCtx (checkOutput_checkedQueryCtx h))))))))))
 
 /-- Decorrelate joins, eliminate redundant joins, reduce degenerate trails, and
 simplify filters. `choice` picks among plans already proved equivalent, so it
@@ -610,7 +614,9 @@ def optimizeWith (m : Mapping) (choice : PlanChoice) (q : Query) : Query :=
     (reachExistsChecked m (recTrailReduceChecked m (unchainedTrails m) q))
   let joins := joinElimChecked m (decorrelateChecked m choice.magic shaped)
   let joins := checkedQuery m joins (joinElimCount m joins)
-  let simplified := optimizeSql (optionalElimChecked m joins)
+  let oe := optionalElimChecked m joins
+  let cp := checkedQuery m oe (constProp oe)
+  let simplified := optimizeSql cp
   let ordered := checkedQuery m simplified (joinOrderCount choice.join simplified)
   checkedQuery m ordered (joinOrderExists choice.join ordered)
 
@@ -625,6 +631,7 @@ theorem optimizeWith_correct {α : Type} [Scalar α] [DecidableEq α]
     checkedQuery_preserves (evalQuery db) (joinOrderExists_sound db _ _),
     checkedQuery_preserves (evalQuery db) (joinOrderCount_sound db _ _),
     optimization_correct,
+    checkedQuery_preserves (evalQuery db) (constProp_sound db _),
     optionalElimChecked_correct m db hv,
     checkedQuery_preserves (evalQuery db) (joinElimCount_sound hv href _),
     joinElimChecked_correct m db hv href,
@@ -638,6 +645,7 @@ theorem optimizeWith_outputNames (m : Mapping) (choice : PlanChoice) (q : Query)
     checkedQuery_preserves Select.outputNames (joinOrderExists_outputNames _ _),
     checkedQuery_preserves Select.outputNames (joinOrderCount_outputNames _ _),
     optimizeSql_outputNames,
+    checkedQuery_preserves Select.outputNames (constProp_outputNames _),
     optionalElimChecked_outputNames,
     checkedQuery_preserves Select.outputNames (joinElimCount_outputNames _ _),
     joinElimChecked_outputNames, decorrelateChecked_outputNames,
@@ -648,10 +656,10 @@ theorem ResultContract_optimizeWith {m : Mapping} {choice : PlanChoice} {q : Que
     (h : ResultContract m q) : ResultContract m (optimizeWith m choice q) := by
   simp only [optimizeWith]
   exact ResultContract_checkedQuery (ResultContract_checkedQuery (ResultContract_optimize
-    (ResultContract_optionalElimChecked (ResultContract_checkedQuery
+    (ResultContract_checkedQuery (ResultContract_optionalElimChecked (ResultContract_checkedQuery
       (ResultContract_joinElimChecked (ResultContract_decorrelateChecked
         (ResultContract_reachDirectionChecked (ResultContract_reachExistsChecked
-          (ResultContract_recTrailReduceChecked h)))))))))
+          (ResultContract_recTrailReduceChecked h))))))))))
 
 /-- The optimizer without statistics: reachability runs forward and every
 eligible trail is seeded set-at-a-time. -/

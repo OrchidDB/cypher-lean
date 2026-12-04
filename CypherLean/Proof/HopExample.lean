@@ -98,6 +98,8 @@ instance : Scalar Val where
   ofLit_null := rfl
   ofLit_bool b := by cases b <;> rfl
   ofLit_zero := rfl
+  ofLit_int_inj _ _ _ h₁ h₂ := by cases h₁; cases h₂; rfl
+  ofLit_string_inj _ _ _ h₁ _ := by cases h₁
   nullableList_inj _ _ h := by cases h; rfl
 
 def person : NodeMapping := ⟨"Person", "person", ["id"], [("name", "name")], none⟩
