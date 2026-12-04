@@ -5,17 +5,20 @@ import CypherLean.Cypher.Temporal
 # Native SQL for Cypher dates and local times
 
 SQL text for the Cypher `date`, `localtime`, and `localdatetime` families on
-PostgreSQL, DuckDB, and Trino. Every value is exact integer data:
+PostgreSQL, DuckDB, and Trino, plus low-level MySQL calendar primitives. The
+restricted MySQL renderer currently supports validated date literals and mapped
+DATE columns only. Temporal representations avoid precision loss:
 
 * a date is the engine's `DATE`, built from a day count since 1970-01-01;
 * a local time is a BIGINT count of nanoseconds since midnight;
 * a local datetime is two BIGINTs, its day count and its nanosecond of the day.
 
-Integer arithmetic does the calendar work (the civil algorithm behind
-`Temporal.dateToEpochDays`). The engines contribute only `DATE` conversion and
-`EXTRACT`, so no engine type limits precision. Constructors check their
-components, against the engine's own reading of a built date where needed,
-and raise `InvalidArgumentValue` instead of rolling over.
+The PostgreSQL, DuckDB, and Trino constructors use integer arithmetic for
+calendar work (the civil algorithm behind `Temporal.dateToEpochDays`); those
+engines contribute `DATE` conversion and extraction. Constructors check their
+components against the engine's reading of a built date where needed and raise
+`InvalidArgumentValue` instead of rolling over. MySQL exposes low-level calendar
+SQL helpers but does not enable those checked constructors in its scalar profile.
 -/
 
 namespace CypherLean.Sql
@@ -31,9 +34,10 @@ structure ArrayOps where
   length : String → String
   elementAt : String → String → String
   concat : String → String → String
-  join : String → String → String
-  slice : String → String → String → String
-  indices : (String → String) → String → String
+  /-- None when the dialect has no faithful scalar-expression implementation. -/
+  join : Option (String → String → String)
+  slice : Option (String → String → String → String)
+  indices : Option ((String → String) → String → String)
   isNaN : String → String
   isInf : String → String
 
@@ -64,9 +68,9 @@ private def pgArray : ArrayOps := {
   length := fun a => s!"CARDINALITY({a})",
   elementAt := fun a i => s!"({a})[{i}]",
   concat := fun a b => s!"({a} || {b})",
-  join := fun a sep => s!"array_to_string({a}, {sep})",
-  slice := fun a start count => s!"({a})[{start}:({start}) + ({count}) - 1]",
-  indices := fun len a => s!"ARRAY(SELECT generate_series(1, {len a}))",
+  join := some fun a sep => s!"array_to_string({a}, {sep})",
+  slice := some fun a start count => s!"({a})[{start}:({start}) + ({count}) - 1]",
+  indices := some fun len a => s!"ARRAY(SELECT generate_series(1, {len a}))",
   isNaN := fun x => s!"({x} = CAST('NaN' AS DOUBLE PRECISION))",
   isInf := fun x => s!"({x} IN (CAST('Infinity' AS DOUBLE PRECISION), CAST('-Infinity' AS DOUBLE PRECISION)))"
 }
@@ -75,9 +79,9 @@ private def duckArray : ArrayOps := {
   length := fun a => s!"len({a})",
   elementAt := fun a i => s!"list_extract({a}, {i})",
   concat := fun a b => s!"list_concat({a}, {b})",
-  join := fun a sep => s!"array_to_string({a}, {sep})",
-  slice := fun a start count => s!"list_slice({a}, {start}, ({start}) + ({count}) - 1)",
-  indices := fun len a => s!"range(1, COALESCE({len a}, 0) + 1)",
+  join := some fun a sep => s!"array_to_string({a}, {sep})",
+  slice := some fun a start count => s!"list_slice({a}, {start}, ({start}) + ({count}) - 1)",
+  indices := some fun len a => s!"range(1, COALESCE({len a}, 0) + 1)",
   isNaN := fun x => s!"isnan({x})",
   isInf := fun x => s!"isinf({x})"
 }
@@ -86,9 +90,9 @@ private def trinoArray : ArrayOps := {
   length := fun a => s!"cardinality({a})",
   elementAt := fun a i => s!"element_at({a}, {i})",
   concat := fun a b => s!"concat({a}, {b})",
-  join := fun a sep => s!"array_join({a}, {sep})",
-  slice := fun a start count => s!"slice({a}, {start}, {count})",
-  indices := fun len a => s!"(CASE WHEN {len a} > 0 THEN sequence(1, {len a}) ELSE CAST(ARRAY[] AS ARRAY(BIGINT)) END)",
+  join := some fun a sep => s!"array_join({a}, {sep})",
+  slice := some fun a start count => s!"slice({a}, {start}, {count})",
+  indices := some fun len a => s!"(CASE WHEN {len a} > 0 THEN sequence(1, {len a}) ELSE CAST(ARRAY[] AS ARRAY(BIGINT)) END)",
   isNaN := fun x => s!"is_nan({x})",
   isInf := fun x => s!"is_infinite({x})"
 }
@@ -107,8 +111,9 @@ def ops : Dialect → DialectOps
         elementAt := fun a i => s!"JSON_EXTRACT({a}, CONCAT('$[', ({i}) - 1, ']'))",
         concat := fun a b => s!"JSON_MERGE_PRESERVE({a}, {b})",
         -- Higher-order list operations are rejected by the MySQL profile.
-        join := fun _ _ => "NULL", slice := fun _ _ _ => "NULL",
-        indices := fun _ _ => "JSON_ARRAY()",
+        -- JSON-backed lists are not part of this profile; reject operations that
+        -- cannot be represented by these scalar expression helpers.
+        join := none, slice := none, indices := none,
         isNaN := fun _ => "FALSE", isInf := fun _ => "FALSE" } }
   | .postgres => {
       integerDivision := fun a b => s!"({a} / {b})", textType := "TEXT", doubleType := "DOUBLE PRECISION",

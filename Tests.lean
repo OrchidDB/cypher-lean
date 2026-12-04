@@ -426,6 +426,11 @@ private def regressions : IO Unit := do
       "expected the shared, checked date constructor"
     require (Sql.Dialect.ofString? "mysql" == some .mysql && Sql.Dialect.mysql.name == "MySQL")
       "MySQL dialect parsing/name"
+    let opError (op : Sql.Portable.P String) := (op.run false).run' 0
+    require ((match opError (Sql.Portable.joinOf .mysql "[]" ",") with | .error e => e.startsWith "unsupported in MySQL" | .ok _ => false) &&
+      (match opError (Sql.Portable.sliceOf .mysql "[]" "1" "1") with | .error e => e.startsWith "unsupported in MySQL" | .ok _ => false) &&
+      (match opError (Sql.Portable.indicesOf .mysql "[]") with | .error e => e.startsWith "unsupported in MySQL" | .ok _ => false))
+      "MySQL JSON array helpers must reject unsupported list operations instead of emitting placeholder SQL"
     let mysql (query : String) := do
       let plan ← elaborateCypher mapping (← parseWire query)
       Sql.renderPortable .mysql mapping (← compileChosenUnchecked ⟨plan, mapping⟩)
@@ -447,6 +452,14 @@ private def regressions : IO Unit := do
     let sql ← mysql "RETURN 'a' + 'b' AS s, size('é') AS n"
     require ((sql.splitOn "CONCAT(").length == 2 && (sql.splitOn "CHAR_LENGTH(").length == 2)
       "MySQL concatenation and Unicode length"
+    let sql ← mysql "RETURN 'é' AS s, 'a ' = 'a' AS same"
+    require ((sql.splitOn "CHAR(195, 169 USING utf8mb4)").length == 2 &&
+      (sql.splitOn "CAST(").length > 2 && (sql.splitOn "AS BINARY)").length == 3)
+      "MySQL UTF-8 byte literals and binary text equality"
+    let sql ← mysql "RETURN 'a\\'b\\\\c' AS s"
+    require ((sql.splitOn "CHAR(97, 39, 98, 92, 99 USING utf8mb4)").length == 2 &&
+      (sql.splitOn "a'b").length == 1)
+      "MySQL string literals must not depend on SQL backslash-escape modes"
     let q : Sql.Query := .mk false [(.lit (.int 1), "a`b")] [] [] none [] 3 none
     let sql ← Sql.renderPortable .mysql mapping q
     require ((sql.splitOn "`a``b`").length == 2 &&
@@ -454,7 +467,8 @@ private def regressions : IO Unit := do
       "MySQL escaped identifier and offset without limit"
     for query in ["RETURN [1, 2] AS xs", "UNWIND [1, 2] AS x RETURN x",
       "RETURN localdatetime('2024-01-01T12:00:00') AS t",
-      "RETURN date('0001-01-01') AS d", "RETURN 1 / 0 AS n",
+      "RETURN date('0001-01-01') AS d", "RETURN date('2024-02-29').year AS y",
+      "RETURN 1 / 0 AS n", "MATCH (p:Person) RETURN DISTINCT p.name AS name",
       "MATCH (p:Person) RETURN collect(p.id) AS ids",
       "MATCH (p:Person) WITH p.id AS id ORDER BY id RETURN id"] do
       require (match mysql query with | .error e => (e.splitOn "unsupported in MySQL").length > 1 | .ok _ => false)

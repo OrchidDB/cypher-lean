@@ -189,13 +189,22 @@ def zipWithOf (d : Dialect) (a b p q body : String) : P String := do
 
 def concatOf (d : Dialect) (a b : String) : String := d.ops.array.concat a b
 
-def joinOf (d : Dialect) (a sep : String) : String := d.ops.array.join a sep
+def joinOf (d : Dialect) (a sep : String) : P String := do
+  match d.ops.array.join with
+  | some render => pure (render a sep)
+  | none => unsupported d "list join"
 
 /-- Elements `start ..< start + count` (1-based) of `a`. -/
-def sliceOf (d : Dialect) (a start count : String) : String := d.ops.array.slice a start count
+def sliceOf (d : Dialect) (a start count : String) : P String := do
+  match d.ops.array.slice with
+  | some render => pure (render a start count)
+  | none => unsupported d "list slice"
 
 /-- Indices `1 .. size(a)`, empty for an empty or null array. -/
-def indicesOf (d : Dialect) (a : String) : String := d.ops.array.indices (lenOf d) a
+def indicesOf (d : Dialect) (a : String) : P String := do
+  match d.ops.array.indices with
+  | some render => pure (render (lenOf d) a)
+  | none => unsupported d "list indices"
 
 def isNaN (d : Dialect) (x : String) : String := d.ops.array.isNaN x
 
@@ -386,8 +395,9 @@ partial def cmp3 (d : Dialect) (x y : Typed) : P String := do
     let common := s!"LEAST({lenOf d x.sql}, {lenOf d y.sql})"
     let p ← fresh
     let q ← fresh
-    let steps ← zipWithOf d (sliceOf d x.sql "1" common) (sliceOf d y.sql "1" common) p q
-      s!"COALESCE({← cmp3 d ⟨p, a⟩ ⟨q, b⟩}, 2)"
+    let xs ← sliceOf d x.sql "1" common
+    let ys ← sliceOf d y.sql "1" common
+    let steps ← zipWithOf d xs ys p q s!"COALESCE({← cmp3 d ⟨p, a⟩ ⟨q, b⟩}, 2)"
     let c ← fresh
     let decided ← filterOf d steps c s!"{c} <> 0"
     let first := elementAt d decided "1"
@@ -594,7 +604,8 @@ partial def toJson (d : Dialect) (x : Typed) : P String := do
     else share d x fun x => do
     let v ← fresh
     let items ← transformOf d x.sql v (← toJson d ⟨v, e⟩)
-    pure (orNull s!"('[' || {joinOf d items "','"} || ']')")
+    let joined ← joinOf d items "','"
+    pure (orNull s!"('[' || {joined} || ']')")
   | .map fs =>
     match d, trinoNamedRow x.ty with
     | .trino, some named =>

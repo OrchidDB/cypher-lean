@@ -6,17 +6,18 @@ import CypherLean.Optimize.InnerJoin
 /-!
 # Native SQL for a declared profile
 
-Renders checked SQL IR as native SQL for DuckDB, Trino, and PostgreSQL, over the
-typed values of `CypherLean.Sql.Values`. The profile covers projections, typed
+Renders checked SQL IR as native SQL for DuckDB, Trino, and PostgreSQL, plus a
+separate restricted scalar MySQL profile, over the typed values of
+`CypherLean.Sql.Values`. The portable array profile covers projections, typed
 comparisons, `CASE`, null tests, arithmetic, strings, lists, maps, values of mixed
 types, `UNWIND`, `UNION ALL`, grouping and aggregation, `DISTINCT`, ordering and
 paging, and the Cypher `date`, `localtime`, and `localdatetime` families.
 
-Subqueries over lists (list comprehensions, quantifiers, pattern-free `EXISTS`)
-are folded into array functions with lambdas, which DuckDB and Trino evaluate
-without correlated subqueries.
+In the portable renderer, subqueries over lists (list comprehensions,
+quantifiers, pattern-free `EXISTS`) are folded into array functions with
+lambdas, which DuckDB and Trino evaluate without correlated subqueries.
 
-Each query returns a hidden `#ord` column, a BIGINT array whose order is the
+Portable queries return a hidden `#ord` column, a BIGINT array whose order is the
 evaluator's row order: `UNWIND` contributes the element index, grouping keeps the
 first row of each group, and `ORDER BY` numbers its rows. `collect` and the
 outermost query order by it, so lists and results keep the evaluator's order.
@@ -506,18 +507,20 @@ partial def aggregate (d : Dialect) (ctx : AggCtx) (f : AggFn) (x : Typed) : P T
     | .sum | .avg | .min | .max =>
       if !(x.ty.isNumber || native x.ty) then unsupported d s!"aggregate over {x.ty.name} in a list" else do
       let sql ← share d ⟨nonNull, .list x.ty⟩ fun vs => do
-        let total := fun (zero : String) => match d with
-          | .mysql => "NULL"
-          | .duckdb => s!"COALESCE(list_sum({vs.sql}), {zero})"
-          | _ => s!"reduce({vs.sql}, {zero}, (_s, _x) -> _s + _x, _s -> _s)"
+        let total (zero : String) : P String := match d with
+          | .mysql => unsupported d "list aggregate"
+          | .duckdb => pure s!"COALESCE(list_sum({vs.sql}), {zero})"
+          | .postgres | .trino => pure s!"reduce({vs.sql}, {zero}, (_s, _x) -> _s + _x, _s -> _s)"
         match f, x.ty with
-        | .sum, .int => pure (NativeTemporal.cast (total (bigint 0)) "BIGINT")
-        | .sum, .float => pure (total (cast "0" (doubleType d)))
-        | .avg, _ =>
-          let sum := match d with
-            | .mysql => "NULL"
-            | .duckdb => s!"list_sum(list_transform({vs.sql}, lambda _a: CAST(_a AS DOUBLE)))"
-            | _ => s!"reduce({vs.sql}, CAST(0 AS DOUBLE), (_s, _x) -> _s + CAST(_x AS DOUBLE), _s -> _s)"
+        | .sum, .int => do
+          let sum ← total (bigint 0)
+          pure (NativeTemporal.cast sum "BIGINT")
+        | .sum, .float => total (cast "0" (doubleType d))
+        | .avg, _ => do
+          let sum ← match d with
+            | .mysql => unsupported d "list aggregate"
+            | .duckdb => pure s!"list_sum(list_transform({vs.sql}, lambda _a: CAST(_a AS DOUBLE)))"
+            | .postgres | .trino => pure s!"reduce({vs.sql}, CAST(0 AS DOUBLE), (_s, _x) -> _s + CAST(_x AS DOUBLE), _s -> _s)"
           pure s!"(CASE WHEN {lenOf d vs.sql} = 0 THEN NULL ELSE {sum} / {lenOf d vs.sql} END)"
         | .min, _ => pure (if d == .duckdb then s!"list_min({vs.sql})" else s!"array_min({vs.sql})")
         | .max, _ => pure (if d == .duckdb then s!"list_max({vs.sql})" else s!"array_max({vs.sql})")
@@ -566,8 +569,9 @@ partial def renderFn (d : Dialect) (m : Mapping) (ctx : AggCtx) (s : Stack) (nam
         let n := lenOf d x.sql
         let norm := fun (b : String) =>
           s!"CASE WHEN {b} IS NULL THEN NULL ELSE GREATEST(0, LEAST({n}, CASE WHEN {b} < 0 THEN {b} + {n} ELSE {b} END)) END"
+        let sliced ← sliceOf d x.sql "_lo + 1" "GREATEST(0, _hi - _lo)"
         pure (bindAll d [("_lo", norm lo.sql), ("_hi", norm hi.sql)]
-          s!"CASE WHEN _lo IS NULL OR _hi IS NULL THEN NULL ELSE {sliceOf d x.sql "_lo + 1" "GREATEST(0, _hi - _lo)"} END")
+          s!"CASE WHEN _lo IS NULL OR _hi IS NULL THEN NULL ELSE {sliced} END")
       pure ⟨nullGuard [x.sql] sql, x.ty⟩
     | t => unsupported d s!"slice of {t.name}"
   | "cypher_range", bounds => do
@@ -578,11 +582,11 @@ partial def renderFn (d : Dialect) (m : Mapping) (ctx : AggCtx) (s : Stack) (nam
       return ⟨← failAs d "InvalidArgumentType" (.list .int), .list .int⟩
     let step := (xs[2]?.map (·.sql)).getD (bigint 1)
     let names := ["_ra", "_rb", "_rs"]
-    let body := match d with
-      | .mysql => "NULL"
-      | .duckdb => "generate_series(_ra, _rb, _rs)"
-      | .trino => "CASE WHEN (_rs > 0 AND _ra > _rb) OR (_rs < 0 AND _ra < _rb) THEN CAST(ARRAY[] AS ARRAY(BIGINT)) ELSE sequence(_ra, _rb, _rs) END"
-      | .postgres => "ARRAY(SELECT generate_series(_ra, _rb, _rs))"
+    let body ← match d with
+      | .mysql => unsupported d "list range"
+      | .duckdb => pure "generate_series(_ra, _rb, _rs)"
+      | .trino => pure "CASE WHEN (_rs > 0 AND _ra > _rb) OR (_rs < 0 AND _ra < _rb) THEN CAST(ARRAY[] AS ARRAY(BIGINT)) ELSE sequence(_ra, _rb, _rs) END"
+      | .postgres => pure "ARRAY(SELECT generate_series(_ra, _rb, _rs))"
     let zero ← failAs d "NumberOutOfRange" (.list .int)
     pure ⟨bindAll d (names.zip [xs[0]!.sql, xs[1]!.sql, step])
       s!"CASE WHEN _ra IS NULL OR _rb IS NULL OR _rs IS NULL THEN NULL WHEN _rs = 0 THEN {zero} ELSE {body} END", .list .int⟩
@@ -618,7 +622,7 @@ partial def renderFn (d : Dialect) (m : Mapping) (ctx : AggCtx) (s : Stack) (nam
     match x.ty with
     | .null => pure x
     | .list _ => do
-      let sql ← share d x fun x => pure (sliceOf d x.sql "2" (lenOf d x.sql))
+      let sql ← share d x fun x => sliceOf d x.sql "2" (lenOf d x.sql)
       pure (Typed.mk sql x.ty)
     | t => unsupported d s!"tail of {t.name}"
   | "reverse", [a] => do
@@ -681,8 +685,12 @@ partial def renderFn (d : Dialect) (m : Mapping) (ctx : AggCtx) (s : Stack) (nam
     let y ← render b
     if x.ty == .null || y.ty == .null then return ⟨← typedNull d (.list .text), .list .text⟩
     unless x.ty == .text && y.ty == .text do unsupported d "split over non-strings"
-    let fn := match d with | .mysql => "" | .duckdb => "string_split" | .trino => "split" | .postgres => "string_to_array"
-    pure ⟨s!"{fn}({x.sql}, {y.sql})", .list .text⟩
+    let sql ← match d with
+      | .mysql => unsupported d "list split"
+      | .duckdb => pure s!"string_split({x.sql}, {y.sql})"
+      | .trino => pure s!"split({x.sql}, {y.sql})"
+      | .postgres => pure s!"string_to_array({x.sql}, {y.sql})"
+    pure ⟨sql, .list .text⟩
   | "pow", [a, b] => do arith d .pow (← render a) (← render b)
   | "atan2", [a, b] => do
     let x ← render a
@@ -1038,7 +1046,8 @@ partial def relOf (d : Dialect) (m : Mapping) (outer : Stack) (q : Select) : P R
       let count := match limit with
         | some n => s!"LEAST({n}, GREATEST(0, {lenOf d arr} - {offset}))"
         | none => s!"GREATEST(0, {lenOf d arr} - {offset})"
-      pure (some (sliceOf d arr s!"{offset + 1}" count, v))
+      let sliced ← sliceOf d arr s!"{offset + 1}" count
+      pure (some (sliced, v))
     let aggregated := group.isSome || items.any (hasAgg ·.1)
     if aggregated then
       if let some (_ :: _) := group then unsupported d "grouping in a subquery"
@@ -1068,14 +1077,15 @@ its 1-based position, and the element. PostgreSQL, and Trino for elements that
 are not structs, unnest the elements directly; otherwise positions index an
 array computed once per row. -/
 private partial def elementsFrom (d : Dialect) (lvl pos : Nat) (first : Bool) (arr : String) (elem : VTy) :
-    List String × String :=
+    P (List String × String) := do
   let a := alias lvl pos
   let structured := match elem with | .map _ | .union _ => true | _ => false
   if d == .postgres || (d == .trino && !structured) then
-    ([s!"UNNEST({arr}) WITH ORDINALITY AS {a}(v, i)"], s!"{a}.v")
+    pure ([s!"UNNEST({arr}) WITH ORDINALITY AS {a}(v, i)"], s!"{a}.v")
   else
     let (src, arr) := materialize lvl pos first arr
-    (src ++ [s!"UNNEST({indicesOf d arr}) AS {a}(i)"], elementAt d arr s!"{a}.i")
+    let indices ← indicesOf d arr
+    pure (src ++ [s!"UNNEST({indices}) AS {a}(i)"], elementAt d arr s!"{a}.i")
 
 /-- Render `q`. `want` gives the column types a `UNION ALL` branch must produce. -/
 partial def renderSelect (d : Dialect) (m : Mapping) (outer : Stack) (want : Option (List VTy)) :
@@ -1115,7 +1125,7 @@ partial def renderSelect (d : Dialect) (m : Mapping) (outer : Stack) (want : Opt
         let x ← renderExpr d m .none here e
         match x.ty with
         | .list elem =>
-          let (items, value) := elementsFrom d lvl pos fromSql.isEmpty x.sql elem
+          let (items, value) ← elementsFrom d lvl pos fromSql.isEmpty x.sql elem
           fromSql := fromSql ++ items
           ords := ords ++ [s!"ARRAY[{cast s!"{a}.i" "BIGINT"}]"]
           level := level ++ [[("value", ⟨value, elem⟩)]]
@@ -1129,7 +1139,7 @@ partial def renderSelect (d : Dialect) (m : Mapping) (outer : Stack) (want : Opt
         | .one cols => level := level ++ [cols]
         | .many arr v cols =>
           -- The element type of `arr` is not known here: index it, except on PostgreSQL.
-          let (items, element) := elementsFrom d lvl pos fromSql.isEmpty arr (.map [])
+          let (items, element) ← elementsFrom d lvl pos fromSql.isEmpty arr (.map [])
           fromSql := fromSql ++ items
           ords := ords ++ [s!"ARRAY[{cast s!"{a}.i" "BIGINT"}]"]
           level := level ++ [cols.map fun (n, x) => (n, ⟨bind d v element x.sql, x.ty⟩)]

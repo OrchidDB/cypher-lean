@@ -22,9 +22,11 @@ functions, session SQL modes, or registered helpers are required.
   byte-valued CHAR expressions so backslash SQL modes cannot change literals.
 * Date string literals in MySQL's supported 1000..9999 year range, mapped DATE
   columns, and nullable `{"$date":"YYYY-MM-DD"}` JSON results.
-* NativeTemporal includes MySQL DIV, DATE_ADD, DATEDIFF and ISO calendar field
-  primitives. Checked dynamic constructors are not enabled: MySQL casts and
-  division cannot reliably raise the required Cypher errors across SQL modes.
+* The shared NativeTemporal module exposes MySQL DIV, DATE_ADD, DATEDIFF and
+  ISO calendar-field primitives, but the scalar renderer does not yet route
+  temporal property access, arithmetic, truncation, or dynamic constructors
+  through them. Only validated date string literals and mapped DATE columns
+  are supported. Dynamic constructors are rejected rather than approximated.
 
 Text comparison and count-distinct use binary operands to avoid case-folding
 and trailing-space-insensitive SQL collations. Text DISTINCT/grouping/min/max
@@ -38,7 +40,8 @@ UNWIND, ordered collect, list comprehensions, and compound temporal values rathe
 than emitting ARRAY, UNNEST, lambda, or struct SQL. Optimizations may eliminate a
 list operation (for example singleton UNWIND), in which case its scalar lowering
 is supported. DialectOps reserves JSON syntax for future structured-value support;
-it does not promise list support today.
+it does not promise list support today. JSON is used for final date-result
+encoding, not as a list substitute.
 
 UNION ALL, optional/lateral/recursive matches, table functions, mixed numeric
 comparisons/arithmetic, division/remainder/power, general function calls and
@@ -56,8 +59,9 @@ profile; date strings are validated by Lean in either mode.
 ## Validation
 
 Lean regression tests cover parsing, quoting, arithmetic, booleans, CASE,
-Unicode length, date serialization/calendar primitives, count, ordering/paging,
-and unsupported lists/temporal expressions. Build and run with:
+UTF-8 literal encoding, binary text equality, Unicode length, date
+serialization/calendar primitives, count, ordering/paging, and unsupported
+lists/temporal expressions. Build and run with:
 
 ```sh
 LEAN_CC=/usr/bin/clang LIBRARY_PATH=$(lean --print-prefix)/lib lake build CypherLean cypher-tests cypher-lean
