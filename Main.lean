@@ -6,6 +6,7 @@ import CypherLean.TemporalResults
 import CypherLean.Cypher.Parser
 import CypherLean.Cypher.Snapshot
 import CypherLean.SExpr
+import CypherLean.Optimize.Cost
 import Lean.Data.Json.Printer
 import Lean.Data.Json.Parser
 
@@ -79,6 +80,9 @@ private structure CliOptions where
   fold : Bool := true
   procedures : List Cypher.TableProc := []
   dialect : Sql.Dialect := .postgres
+  /-- Optional statistics: they choose among plans proved to return the same rows. -/
+  statistics : Statistics := {}
+  statisticsPath : Option String := none
 
 private def options : List String → CliOptions → Except String CliOptions
   | [], opts => pure opts
@@ -98,6 +102,8 @@ private def options : List String → CliOptions → Except String CliOptions
     let some dialect := Sql.Dialect.ofString? name | throw s!"unknown SQL dialect {name}"
     options rest { opts with dialect }
   | "--no-fold" :: rest, opts => options rest { opts with fold := false }
+  | "--statistics" :: path :: rest, opts => options rest { opts with statisticsPath := some path }
+  | ["--statistics"], _ => throw "missing value for --statistics"
   | ["--dialect"], _ => throw "missing value for --dialect"
   | ["--emit"], _ => throw "missing value for --emit"
   | ["--params"], _ => throw "missing value for --params"
@@ -148,10 +154,12 @@ private def compileAst (opts : CliOptions) (m : Mapping) (ast : WireValue) : Exc
   if opts.emit == .graph then return SExpr.encode (toWire plan)
   if opts.emit == .explain then return reprStr plan.root
   let request : Request := ⟨plan, m⟩
+  opts.statistics.validate m
+  let choice := opts.statistics.planChoice m
   -- Native SQL: the first lowering whose IR the portable renderer accepts.
   let portable (d : Sql.Dialect) : Except String String := do
     let render := fun sql => (Sql.renderPortable d m sql opts.fold).mapError (context "render")
-    let lowerings := [compileOptimizedUnchecked request, compileMappedResults request]
+    let lowerings := [compileOptimizedUnchecked request choice, compileMappedResults request choice]
     -- Report the first render refusal, else the last lowering error (as `<|>` did).
     let mut refused := none
     let mut lowerError := "no lowering"
@@ -173,12 +181,12 @@ private def compileAst (opts : CliOptions) (m : Mapping) (ast : WireValue) : Exc
   let useExactCarrier := opts.exactTemporalResults && (loweredAst != bound ||
     m.hasJsonColumns)
   let lowered := if opts.emit == .sql && useExactCarrier then
-      compileMappedResults request <|> compileOptimized request
-    else match compileOptimized request with
+      compileMappedResults request choice <|> compileOptimized request choice
+    else match compileOptimized request choice with
       | .ok sql => .ok sql
       | .error error =>
         if opts.emit == .sql then
-          match compileMappedResults request with
+          match compileMappedResults request choice with
           | .ok sql => .ok sql
           | .error mapped => .error s!"{error} (mapped PostgreSQL: {mapped})"
         else .error error
@@ -237,8 +245,12 @@ private def compileRequest (input : String) : Except String String := do
   let fold ← match Wire.opt request "fold" with
     | some value => (value.getBool?).mapError (s!"fold: {·}")
     | none => pure true
-  compileAst { emit := .sql, params, reportStage := true, exactTemporalResults, procedures, dialect, fold }
-    mapping ast
+  let statistics ← match Wire.opt request "statistics" with
+    | some value => (fromWire? value : Except String Statistics).mapError (s!"statistics: {·}")
+    | none => pure {}
+  let opts : CliOptions :=
+    { emit := .sql, params, reportStage := true, exactTemporalResults, procedures, dialect, fold }
+  compileAst { opts with statistics } mapping ast
 
 private partial def fixtureJson (value : WireValue) : Json :=
   match value with
@@ -272,7 +284,7 @@ private def fixtureRequest (input : String) : Except String String := do
     ("dst", toWire e.dst), ("properties", props e.props)]
   return (fixtureJson (WireValue.mkObj [("nodes", toWire nodes), ("edges", toWire edges)])).compress
 
-private def usage := "usage: cypher-lean MAPPING.sexp [--emit ast|explain|graph|ir|sql] [--dialect postgres|duckdb|trino] [--no-fold] [--params SEXP] < query.cypher\n       cypher-lean --compile-request < request.sexp"
+private def usage := "usage: cypher-lean MAPPING.sexp [--emit ast|explain|graph|ir|sql] [--dialect postgres|duckdb|trino] [--no-fold] [--params SEXP] [--statistics STATS.sexp] < query.cypher\n       cypher-lean --compile-request < request.sexp"
 
 private def report (r : Except String String) : IO UInt32 := do
   match r with
@@ -298,6 +310,13 @@ def main (args : List String) : IO UInt32 := do
       | .error e => report (.error e)
       | .ok opts =>
         let mappingText ← if opts.emit == .ast then pure "" else IO.FS.readFile mapping
+        let opts ← match opts.statisticsPath with
+          | none => pure opts
+          | some path => do
+            let text ← IO.FS.readFile path
+            match SExpr.decode text >>= fromWire? with
+            | .ok statistics => pure { opts with statistics }
+            | .error e => throw (IO.userError s!"statistics: {e}")
         report (compileText opts mappingText (← readInput))
   catch e =>
     report (.error e.toString)

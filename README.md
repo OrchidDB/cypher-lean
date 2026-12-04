@@ -20,6 +20,7 @@ lake env lean --stdin <<'LEAN'
 import CypherLean
 #print axioms CypherLean.compile_verified
 #print axioms CypherLean.Sql.optimizeFor_correct
+#print axioms CypherLean.Sql.optimizeWith_correct
 #print axioms CypherLean.compileOptimized_verified
 #print axioms CypherLean.end_to_end
 #print axioms CypherLean.end_to_end_match_hop_where_return
@@ -139,6 +140,52 @@ An edge mapping can declare two shapes of its relationship table, `(acyclic true
 - `acyclic`: the table has a topological order, so no trail can revisit a relationship. The PostgreSQL renderer drops the visited-relationship array from `WITH RECURSIVE` for these trails. `recTrailStep_eq_noHist_of_acyclic` proves that the recursion without history yields the same rows, and `recTrailStepNoHist_long_nil` that it terminates. On a layered graph with 5.6 million paths from one node, PostgreSQL counted them in 6.8 s instead of 16.8 s.
 
 `reachExists` (`CypherLean/Optimize/ReachExists.lean`) answers `WHERE (a)-[:R*]->(b)` and `EXISTS { MATCH (a)-[:R*]->(b) }` by deduplicated reachability (`Sql.Item.reach`, `WITH RECURSIVE ... UNION`) instead of enumerating trails. It needs no declaration: on every valid database, an edge id determines its row, and `reachExists_sound` follows from `exists_trail_iff_reachable`. On a complete graph with 5 nodes, the reachability query took 0.15 s, and the trail query did not finish within 60 s.
+
+#### Optional statistics
+
+A statistics document sits next to the mapping and uses the same S-expression form. Every field except table and relationship names is optional, and the compiler runs without one.
+
+```
+(map
+  (tables (list
+    (map (name "people") (rows 1000)
+      (columns (list
+        (map (name "id") (distinct 1000) (nulls 0)
+          (frequent (list (list 7 40)))
+          (histogram (list 1 250 500 750 1000))))))
+    (map (name "follows") (rows 50000))))
+  (relationships (list
+    (map (relationship "FOLLOWS") (edges 50000) (sources 50) (targets 1000)))))
+```
+
+`frequent` lists common values with their row counts, `histogram` lists ascending equi-depth bucket bounds, and `indexes` lists indexed column sets. `Statistics.validate` rejects a document that names a table, column or relationship missing from the mapping, or that has a histogram out of order. It does not compare numbers with each other or with the data, so stale numbers are accepted.
+
+```bash
+./.lake/build/bin/cypher-lean tests/fixtures/trails.sexp --statistics tests/fixtures/trails.stats.sexp --emit sql < query.cypher
+```
+
+`--compile-request` accepts the same document in a `statistics` field.
+
+Statistics choose only among plans that have already been proved to return the same result. `Sql.optimizeWith m choice` takes every open choice as a `PlanChoice`, and `optimizeWith_correct` and `compileOptimized_verified` hold for every `PlanChoice`, so neither stale nor wrong statistics can change rows, duplicate counts or order. `optimizeFor m` is `optimizeWith m {}`, the plan without statistics. `Statistics.planChoice` (`CypherLean/Optimize/Cost.lean`) fills in the choice from estimates; where the document says too little, it keeps the plan without statistics.
+
+**Reachability direction.** `WHERE (a)-[:R*]->(b)` with both endpoints bound can explore descendants of `a` or ancestors of `b`. `reachDirection` (`CypherLean/Optimize/ReachDirection.lean`) can rewrite the reachability subquery to start from `b` and follow relationships from target to source. It applies when both endpoints of the relationship table map to the same node table and key. Referential integrity then places every relationship endpoint in that table, and `walk_reverse` turns each forward walk into a backward one (`reachDirection_sound`). The cost of each direction counts index probes and relationships returned:
+
+- The first step from a start key bound to a literal in the enclosing `WHERE` uses that value's `frequent` count in the relationship's key column. Other values share the remaining rows over the remaining `distinct` values. A literal range uses the histograms of the relationship column and the node column.
+- Later steps use the average fan-out (`edges / sources` or `edges / targets`, else table rows, `nulls` and column `distinct`). A walk visits at most the distinct keys relationships point to in that direction.
+- When `indexes` lists indexes for the relationship table and none can look up the walk's columns, each probe adds a scan of the table.
+
+**Magic seeding.** `magicSets` takes a `MagicChooser` and `magicSets_sound` holds for every one. Seeding pays for the `FROM` prefix twice and runs the recursion once per distinct source key. Per-row recursion runs it once per prefix row, but stops early under a `LIMIT` without `DISTINCT`, `GROUP BY` or `ORDER BY`. The estimate multiplies table rows by the selectivity of each prefix conjunct: `frequent` and `distinct` for equality with a literal, `histogram` for ranges, the larger `distinct` for column equality, and `nulls` for `IS NOT NULL`. Seed counts are the distinct source keys among the prefix rows.
+
+PostgreSQL checks:
+
+| Case | Without statistics | With statistics | Rows |
+|---|---|---|---|
+| 84k-node tree, roots to 110 leaves | forward, over 300 s | backward, 0.17 s | 111 |
+| Hub with 100k followers, `a.id = 1` | forward, 16.3 s | backward, 0.011 s | 100, identical |
+| 1.5k-node tree with a cycle | forward, 5.8 s | backward, 3.0 s | 476, identical |
+| Trails from 30 roots, `LIMIT 1000000` | magic, 0.28 s | per row, 0.20 s | 92,600, identical as sets |
+
+A `LIMIT` without `ORDER BY` leaves the returned rows to the database, so two plans can legitimately return different rows there. The model evaluator fixes one order, and both plans agree with it.
 
 #### Inner join predicate placement
 

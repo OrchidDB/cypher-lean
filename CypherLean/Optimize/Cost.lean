@@ -1,0 +1,334 @@
+import CypherLean.Statistics
+import CypherLean.Optimize.Pipeline
+
+/-!
+# Estimates that fill in a plan choice
+
+`Statistics.planChoice s m` turns a statistics document into a `Sql.PlanChoice`.
+Nothing here is proved, and nothing needs to be: `Sql.optimizeWith_correct`
+holds for every `PlanChoice`, so these estimates can only make a plan faster or
+slower. Wherever the document does not say enough, the choice falls back to the
+plan used without statistics.
+
+The estimates:
+
+- **Selectivity** of a `WHERE` conjunct over base tables. An equality with a
+  literal uses the value's `frequent` count, or spreads the remaining rows over
+  the remaining `distinct` values. A range comparison with a literal uses the
+  `histogram`. An equality between two columns divides by the larger `distinct`
+  count. `IS NOT NULL` uses `nulls`.
+- **Seed counts** for magic seeding: the rows of the `FROM` prefix before a
+  recursive trail, and the distinct source keys among them. Seeding pays for
+  the prefix twice and then runs the recursion once per distinct key; per-row
+  recursion runs it once per prefix row, but can stop early under a `LIMIT`.
+- **Start degree** for a reachability `EXISTS`: relationships leaving the start
+  node. A literal key uses the `frequent` count of that value in the
+  relationship's key column, a literal range uses both histograms, and otherwise
+  the average. A walk direction without an index on the columns it looks up
+  scans the relationship table once more per probe.
+-/
+
+namespace CypherLean
+
+open Sql
+
+namespace Cost
+
+/-- A cost-model constant: the work of starting one `LATERAL` recursive
+subquery, in relationship lookups. -/
+def lateralStartup : Float := 4
+
+/-- Selectivity of a predicate the model does not understand. -/
+def unknownSelectivity : Float := 0.5
+
+def statOfLit : GraphIR.Lit → Option StatValue
+  | .int i => some (.num (Float.ofInt i))
+  | .string s => some (.text s)
+  | .bool b => some (.bool b)
+  | _ => none
+
+/-- Rows whose column equals `v`. -/
+def eqRows (c : ColumnStats) (rows : Float) (v : StatValue) : Float :=
+  match c.frequent.find? (fun (x, _) => (x.eq? v).getD false) with
+  | some (_, n) => n.toFloat
+  | none =>
+    let nonNull := rows - (c.nulls.getD 0).toFloat
+    let frequentRows := (c.frequent.foldl (fun acc (p : StatValue × Nat) => acc + p.2) 0).toFloat
+    match c.distinct with
+    | some d =>
+      let rest := d - c.frequent.length
+      if rest == 0 then 0 else max 0 (nonNull - frequentRows) / rest.toFloat
+    | none => rows * 0.1
+
+private def interpolate (lo hi v : StatValue) : Float :=
+  match lo, hi, v with
+  | .num a, .num b, .num x => if b > a then min 1 (max 0 ((x - a) / (b - a))) else 0.5
+  | _, _, _ => 0.5
+
+/-- Fraction of non-`NULL` values below `v`, from equi-depth bucket bounds. -/
+def histogramBelow (h : List StatValue) (v : StatValue) : Option Float :=
+  if h.length < 2 then none else
+  let buckets := (h.length - 1).toFloat
+  let rec go (i : Nat) : List StatValue → Float
+    | lo :: hi :: rest =>
+      if (v.lt? lo).getD false then i.toFloat / buckets
+      else if !(hi.lt? v).getD true then (i.toFloat + interpolate lo hi v) / buckets
+      else go (i + 1) (hi :: rest)
+    | _ => 1
+  some (go 0 h)
+
+/-- Tables at each `FROM` position, `none` for anything but a base table. -/
+def fromTables : List From → List (Option String)
+  | [] => []
+  | .item (.table n) :: rest => some n :: fromTables rest
+  | .item _ :: rest => none :: fromTables rest
+  | .leftJoin is _ :: rest =>
+    is.map (fun | .table n => some n | _ => none) ++ fromTables rest
+
+/-- Column references at level `lvl`, or `none` when the expression may read
+columns the model cannot see (subqueries, function arguments). -/
+def colRefs (lvl : Nat) : Expr → Option (List (Nat × String))
+  | .col l p c => some (if l == lvl then [(p, c)] else [])
+  | .lit _ | .countStar => some []
+  | .cmp _ a b | .arith _ a b | .and a b | .or a b | .strPred _ a b =>
+    return (← colRefs lvl a) ++ (← colRefs lvl b)
+  | .not a | .isNull a | .isNotNull a | .size a | .abs a | .agg _ a => colRefs lvl a
+  | _ => none
+
+/-- What the model knows about the `FROM` of one `SELECT` at level `lvl`. -/
+structure Scope where
+  stats : Statistics
+  lvl : Nat
+  tables : List (Option String)
+
+def Scope.table? (sc : Scope) (pos : Nat) : Option TableStats :=
+  (sc.tables[pos]?).join.bind sc.stats.table?
+
+def Scope.rows? (sc : Scope) (pos : Nat) : Option Float :=
+  (sc.table? pos).bind fun t => t.rows.map (·.toFloat)
+
+/-- Rows and statistics of column `c` at position `pos`. -/
+def Scope.column? (sc : Scope) (pos : Nat) (c : String) : Option (Float × ColumnStats) := do
+  let t ← sc.table? pos
+  pure ((← t.rows).toFloat, ← t.column? c)
+
+def flip : CmpOp → CmpOp
+  | .lt => .gt | .le => .ge | .gt => .lt | .ge => .le | op => op
+
+/-- Selectivity of `col op v`. -/
+def Scope.compareSel (sc : Scope) (pos : Nat) (c : String) (op : CmpOp) (v : GraphIR.Lit) : Float :=
+  match sc.column? pos c, statOfLit v with
+  | some (rows, cs), some v =>
+    if rows == 0 then 0 else
+    let nonNull := 1 - (cs.nulls.getD 0).toFloat / rows
+    match op with
+    | .eq => eqRows cs rows v / rows
+    | .ne => nonNull - eqRows cs rows v / rows
+    | .lt | .le => match histogramBelow cs.histogram v with
+      | some f => nonNull * f
+      | none => 1 / 3
+    | .gt | .ge => match histogramBelow cs.histogram v with
+      | some f => nonNull * (1 - f)
+      | none => 1 / 3
+  | _, _ => if op == .eq then 0.1 else 1 / 3
+
+def Scope.distinct? (sc : Scope) (pos : Nat) (c : String) : Option Float :=
+  (sc.column? pos c).bind fun (_, cs) => cs.distinct.map (·.toFloat)
+
+/-- Selectivity of one predicate. -/
+def Scope.selectivity (sc : Scope) : Expr → Float
+  | .cmp op (.col l p c) (.lit v) => if l == sc.lvl then sc.compareSel p c op v else unknownSelectivity
+  | .cmp op (.lit v) (.col l p c) => if l == sc.lvl then sc.compareSel p c (flip op) v else unknownSelectivity
+  | .cmp .eq (.col l₁ p₁ c₁) (.col l₂ p₂ c₂) =>
+    if l₁ == sc.lvl && l₂ == sc.lvl then
+      match sc.distinct? p₁ c₁, sc.distinct? p₂ c₂, sc.rows? p₁, sc.rows? p₂ with
+      | some d₁, some d₂, _, _ => 1 / max 1 (max d₁ d₂)
+      | some d, none, _, _ | none, some d, _, _ => 1 / max 1 d
+      | none, none, some r₁, some r₂ => 1 / max 1 (max r₁ r₂)
+      | _, _, _, _ => 0.1
+    else unknownSelectivity
+  | .isNotNull (.col l p c) =>
+    match sc.column? p c with
+    | some (rows, cs) => if l == sc.lvl && rows > 0 then 1 - (cs.nulls.getD 0).toFloat / rows else 1
+    | none => 1
+  | .and a b => sc.selectivity a * sc.selectivity b
+  | .or a b => let x := sc.selectivity a; let y := sc.selectivity b; x + y - x * y
+  | .not a => 1 - sc.selectivity a
+  | .lit (.bool true) => 1
+  | _ => unknownSelectivity
+
+/-- Rows of the first `n` `FROM` positions after the conjuncts that read only them. -/
+def Scope.prefixRows? (sc : Scope) (n : Nat) (filter : List Expr) : Option Float := do
+  let rows ← (List.range n).mapM sc.rows?
+  let own := (filter.flatMap flattenAnd).filter fun e =>
+    match colRefs sc.lvl e with
+    | some refs => refs.all (·.1 < n)
+    | none => false
+  pure (rows.foldl (· * ·) 1 * (own.map sc.selectivity).foldl (· * ·) 1)
+
+/-- Distinct values of `keys` (columns at level `lvl`) among rows of the
+first `n` positions that pass `filter`. -/
+def Scope.distinctKeys? (sc : Scope) (m : Mapping) (n : Nat) (filter : List Expr)
+    (keys : List Expr) : Option Float := do
+  let total ← sc.prefixRows? n filter
+  let cols : List (Nat × String) ← keys.mapM fun
+    | .col l p c => if l == sc.lvl then some (p, c) else none
+    | _ => none
+  let pos ← cols.head?.map (·.1)
+  unless cols.all (·.1 == pos) do none
+  let table ← (sc.tables[pos]?).join
+  let rows ← sc.rows? pos
+  let own := (filter.flatMap flattenAnd).filter fun e =>
+    match colRefs sc.lvl e with
+    | some refs => !refs.isEmpty && refs.all (·.1 == pos)
+    | none => false
+  let ownRows := rows * (own.map sc.selectivity).foldl (· * ·) 1
+  let isKey := m.nodes.any fun nm => nm.table == table && nm.key.all (cols.map (·.2)).contains
+  let byColumns : Option Float :=
+    (cols.mapM fun (p : Nat × String) => sc.distinct? pos p.2).map fun ds => ds.foldl (· * ·) 1
+  let distinct := if isKey then ownRows else min ownRows (byColumns.getD ownRows)
+  pure (min total distinct)
+
+/-- Relationships of edge table `et` per distinct value of `fromCols`, after
+dropping relationships whose `fromCols` are `NULL`. -/
+def degree? (s : Statistics) (m : Mapping) (et : String) (fromCols : List String) : Option Float := do
+  let em ← m.edges.find? fun em =>
+    em.table == et && (em.sourceKey == fromCols || em.targetKey == fromCols)
+  let rel := s.relationships.find? (·.relationship == em.relationship)
+  let table := s.table? et
+  let columns := fromCols.filterMap fun c => table.bind (·.column? c)
+  let nulls := (columns.filterMap (·.nulls)).max?.getD 0
+  let edges ← ((rel.bind (·.edges)).orElse fun _ => table.bind (·.rows)).map (· - nulls)
+  let fromSource := em.sourceKey == fromCols
+  let keys ← (rel.bind fun r => if fromSource then r.sources else r.targets).orElse fun _ =>
+    (columns.filterMap (·.distinct)).max?
+  if keys == 0 then none else some (edges.toFloat / keys.toFloat)
+
+/-- Relationship rows of edge table `et`. -/
+def edgeRows? (s : Statistics) (m : Mapping) (et : String) : Option Float :=
+  let rel := (m.edges.find? (·.table == et)).bind fun em =>
+    s.relationships.find? (·.relationship == em.relationship)
+  ((rel.bind (·.edges)).orElse fun _ => (s.table? et).bind (·.rows)).map (·.toFloat)
+
+/-- Can an index look up rows by `cols`? Its leading columns within `cols` must
+include one outside `shared`, the columns both walk directions use (such as a
+tenant column). With no indexes listed for the table, assume so. -/
+def indexed (s : Statistics) (table : String) (cols shared : List String) : Bool :=
+  match s.table? table with
+  | some t => t.indexes.isEmpty || t.indexes.any fun ix =>
+      (ix.takeWhile cols.contains).any fun c => !shared.contains c
+  | none => true
+
+/-- Expected nodes a deduplicated walk visits from a start with `first`
+relationships, when later nodes have `degree` each, capped at `nodes`. -/
+def walkWork (first degree nodes : Float) : Float :=
+  let growth := if degree >= 1 then nodes else 1 / (1 - degree)
+  min nodes (first * growth)
+
+/-- Expected relationships per trail origin of an edge-distinct trail
+enumeration (`UNION ALL`), capped at `cap`. -/
+def trailWork (degree cap : Float) : Float :=
+  if degree >= 1 then cap else min cap (degree / (1 - degree))
+
+end Cost
+
+namespace Statistics
+
+open Cost
+
+/-- Relationships leaving one start node: from a literal key value, a literal
+range, or the table average. `startKey` are the start node's key expressions
+read at the site's outer level, `keyCols` the node key columns, and `fromCols`
+the matching relationship columns. -/
+def startDegree (s : Statistics) (m : Mapping) (site : ReachSite) (startKey : List Expr)
+    (keyCols fromCols : List String) : Option Float := do
+  let average ← degree? s m site.edgeTable fromCols
+  let sc : Scope := ⟨s, site.outerLevel, fromTables site.outerFroms⟩
+  let conjuncts := site.outerFilter.flatMap flattenAnd
+  let edgeTable := s.table? site.edgeTable
+  let edgeRows := edgeRows? s m site.edgeTable
+  let perKey := ((startKey.zip (keyCols.zip fromCols)).filterMap fun (e, kc, fc) =>
+    match e with
+    | .col l p c =>
+      if l != site.outerLevel || c != kc then none else
+      let edgeCol := edgeTable.bind (·.column? fc)
+      conjuncts.findSome? fun
+        | .cmp .eq (.col l' p' c') (.lit v) | .cmp .eq (.lit v) (.col l' p' c') =>
+          if l' == l && p' == p && c' == c then
+            do pure (eqRows (← edgeCol) (← edgeRows) (← statOfLit v))
+          else none
+        | .cmp op (.col l' p' c') (.lit v) =>
+          if l' == l && p' == p && c' == c && op != .eq && op != .ne then do
+            let below := op == .lt || op == .le
+            let v ← statOfLit v
+            let ef ← histogramBelow (← edgeCol).histogram v
+            let nf ← histogramBelow (← sc.column? p c).2.histogram v
+            let nodes ← sc.rows? p
+            let (ef, nf) := if below then (ef, nf) else (1 - ef, 1 - nf)
+            if nf * nodes < 1 then none else some (ef * (← edgeRows) / (nf * nodes))
+          else none
+        | _ => none
+    | _ => none)
+  pure (match perKey with
+    | [] => average
+    | d :: ds => ds.foldl min d)
+
+/-- Estimated cost of answering one reachability probe from `startKey`,
+walking from `fromCols` to `toCols`: one index probe per visited node plus the
+relationships those probes return. A walk visits only nodes that some
+relationship reaches, the distinct `toCols` keys. -/
+def reachCost (s : Statistics) (m : Mapping) (site : ReachSite) (startKey : List Expr)
+    (fromCols toCols : List String) : Option Float := do
+  let first ← s.startDegree m site startKey site.targetKey fromCols
+  let degree ← degree? s m site.edgeTable fromCols
+  let edges ← edgeRows? s m site.edgeTable
+  let reached := match degree? s m site.edgeTable toCols with
+    | some d => if d > 0 then edges / d else edges
+    | none => edges
+  let nodes := match (s.table? site.targetTable).bind (·.rows) with
+    | some n => min n.toFloat reached
+    | none => reached
+  let visited := walkWork first degree nodes
+  let shared := fromCols.filter toCols.contains
+  let scan := if indexed s site.edgeTable fromCols shared then 0 else edges
+  pure (visited + min edges (visited * degree) + scan)
+
+/-- Run reachability backward when it is estimated cheaper. -/
+def reachChoice (s : Statistics) (m : Mapping) (site : ReachSite) : Bool :=
+  match s.reachCost m site site.source site.near site.far,
+      s.reachCost m site site.target site.far site.near with
+  | some forward, some backward => backward < forward
+  | _, _ => false
+
+/-- Seed a trail set-at-a-time unless running it once per prefix row is
+estimated cheaper. -/
+def magicChoice (s : Statistics) (m : Mapping) (site : MagicSite) : Bool :=
+  match site.trail with
+  | .recTrail et near far _ _ _ _ _ sk _ _ _ =>
+    let sc : Scope := ⟨s, 0, fromTables site.pre⟩
+    let n := sc.tables.length
+    let estimate : Option (Float × Float) := do
+      let rows ← sc.prefixRows? n site.filter
+      let seeds ← sc.distinctKeys? m n site.filter sk
+      let degree ← degree? s m et near
+      let edges ← edgeRows? s m et
+      let work := trailWork degree edges
+      let scan := if indexed s et near (near.filter far.contains) then 0 else edges
+      let magic := 2 * rows + seeds * work + scan
+      let needed := match site.limit with
+        | some k => if site.blocking then rows else min rows (k.toFloat / max 1 work + 1)
+        | none => rows
+      let lateral := needed * (work + lateralStartup + scan)
+      pure (magic, lateral)
+    match estimate with
+    | some (magic, lateral) => magic <= lateral
+    | none => true
+  | _ => true
+
+/-- The plan choice these statistics support. -/
+def planChoice (s : Statistics) (m : Mapping) : PlanChoice :=
+  { reach := s.reachChoice m, magic := s.magicChoice m }
+
+end Statistics
+
+end CypherLean

@@ -637,10 +637,11 @@ private def selectedProjection (req : Request) : Except String Sql.Query :=
 
 /-- Compile the mapped PostgreSQL projection when the certified scalar path
 cannot represent a graph-valued return or a heterogeneous table scan. -/
-def compileMappedResults (req : Request) : Except String Sql.Query := do
+def compileMappedResults (req : Request) (choice : Sql.PlanChoice := {}) :
+    Except String Sql.Query := do
   ensure (policySupported req.plan.policy) "mapped results require the Cypher row-set policy"
   let sql ← selectedProjection req
-  pure (Sql.optimizeFor req.mapping sql)
+  pure (Sql.optimizeWith req.mapping choice sql)
 
 private theorem mappedRows_declaredNames (m : Mapping) :
     ∀ {root : Node} {fields : List String} {sql : Sql.Query},
@@ -666,14 +667,14 @@ private theorem mappedRows_declaredNames (m : Mapping) :
     simp [mappedRows] at h
 
 /-- Every successful mapped compilation exposes exactly the declared result columns. -/
-theorem compileMappedResults_outputNames {req : Request} {sql : Sql.Query}
-    (h : compileMappedResults req = .ok sql) :
+theorem compileMappedResults_outputNames {req : Request} {choice : Sql.PlanChoice}
+    {sql : Sql.Query} (h : compileMappedResults req choice = .ok sql) :
     req.plan.root.resultNames = some sql.outputNames := by
   simp only [compileMappedResults, bind_ok, pure_ok] at h
   obtain ⟨_, _, lowered, h, hsql⟩ := h
   subst sql
   unfold selectedProjection at h
-  rw [Sql.optimizeFor_outputNames]
+  rw [Sql.optimizeWith_outputNames]
   cases hm : mappedProjection req with
   | ok q =>
     rw [hm] at h

@@ -1,6 +1,8 @@
 import CypherLean.GraphIR
 import CypherLean.Basic
 import CypherLean.Mapping
+import CypherLean.Statistics
+import CypherLean.Optimize.Cost
 import CypherLean.GraphSemantics
 import CypherLean.Sql
 import CypherLean.Lower
