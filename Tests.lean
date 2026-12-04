@@ -356,6 +356,7 @@ private def statisticsRegressions : IO Unit := do
     let badHistogram : Statistics := { tables := [{ name := "people", columns := [descending] }] }
     require (!(badHistogram.validate m).isOk) "a descending histogram was accepted"
 
+set_option maxRecDepth 2048 in
 private def regressions : IO Unit := do
   let text ← IO.FS.readFile "examples/mapping.sexp"
   IO.ofExcept do
@@ -423,7 +424,38 @@ private def regressions : IO Unit := do
     let q ← compileText mapping "RETURN date({year: 2024, month: 2, day: 29}) AS d"
     require ((q.splitOn "DATE '1970-01-01' + ").length == 2 && (q.splitOn "CypherError:InvalidArgumentValue").length == 2)
       "expected the shared, checked date constructor"
-    for dialect in [Sql.Dialect.duckdb, .trino] do
+    let ch := Sql.Dialect.clickhouse
+    require (ch.ops.integerDivision "a" "b" == "intDiv(a, b)" &&
+      ch.ops.array.elementAt "a" "i" == "arrayElementOrNull(a, i)" &&
+      ch.ops.array.slice "a" "1" "2" == "arraySlice(a, 1, 2)" &&
+      ch.ops.structType [("x", "Int64")] == "Tuple(x Int64)" &&
+      ch.ops.field "s" "x" == "tupleElement(s, 'x')")
+      "ClickHouse native primitives changed"
+    let runCh := fun (p : Sql.Portable.P String) => (p.run false).run' 0
+    require ((← runCh (Sql.Portable.transformOf ch "a" "x" "x + 1")) == "arrayMap(x -> x + 1, a)" &&
+      (← runCh (Sql.Portable.filterOf ch "a" "x" "x > 0")) == "arrayFilter(x -> x > 0, a)" &&
+      (← runCh (Sql.Portable.zipWithOf ch "a" "b" "x" "y" "x + y")) == "arrayMap((x, y) -> x + y, a, b)")
+      "ClickHouse lambda rendering changed"
+    require (!(runCh (Sql.Portable.typedNull ch (.list .int))).isOk)
+      "ClickHouse accepted a nullable compound type"
+    require (Sql.Dialect.ofString? "clickhouse" == some .clickhouse)
+      "ClickHouse dialect parsing failed"
+    require (Sql.Dialect.clickhouse.name == "ClickHouse" &&
+      !Sql.Dialect.clickhouse.supportsRecursiveCTE)
+      "ClickHouse native profile capabilities changed"
+    for (query, fragment) in [
+      ("RETURN [1, 2] AS xs", "[CAST(1 AS BIGINT), CAST(2 AS BIGINT)]"),
+      ("RETURN {x: 1} AS m", "tuple("),
+      ("RETURN split('a,b', ',') AS xs", "splitByString(',', 'a,b')"),
+      ("RETURN rand() AS r", "randCanonical()"),
+      ("RETURN date('2024-02-29') AS d", "toDate32('2024-02-29')"),
+      ("RETURN localdatetime('2024-02-29T12:30:00') AS t", "$localdatetime")] do
+      let plan ← elaborateCypher mapping (← parseWire query)
+      let sql ← Sql.renderPortable .clickhouse mapping (← compileOptimized ⟨plan, mapping⟩) false
+      require ((sql.splitOn fragment).length > 1) s!"missing ClickHouse SQL {fragment}: {sql}"
+      require ((sql.splitOn "ARRAY[").length == 1 && (sql.splitOn "UNNEST(").length == 1)
+        s!"non-ClickHouse array syntax: {sql}"
+    for dialect in [Sql.Dialect.duckdb, .trino, .clickhouse] do
       let ast ← parseWire "UNWIND [2024] AS y RETURN date({year: y, week: 9, dayOfWeek: 4}).dayOfQuarter AS d"
       let plan ← elaborateCypher mapping ast
       let sql ← Sql.renderPortable dialect mapping (← compileOptimized ⟨plan, mapping⟩)

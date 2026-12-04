@@ -22,7 +22,7 @@ namespace CypherLean.Sql
 
 /-- SQL engines with a native renderer. -/
 inductive Dialect where
-  | postgres | duckdb | trino
+  | postgres | duckdb | trino | clickhouse
   deriving DecidableEq, Repr
 
 /-- Array syntax is isolated from the rest of the renderer so engines can
@@ -54,10 +54,11 @@ def ofString? : String → Option Dialect
   | "postgres" | "postgresql" => some .postgres
   | "duckdb" => some .duckdb
   | "trino" => some .trino
+  | "clickhouse" => some .clickhouse
   | _ => none
 
 def name : Dialect → String
-  | .postgres => "PostgreSQL" | .duckdb => "DuckDB" | .trino => "Trino"
+  | .postgres => "PostgreSQL" | .duckdb => "DuckDB" | .trino => "Trino" | .clickhouse => "ClickHouse"
 
 private def pgArray : ArrayOps := {
   length := fun a => s!"CARDINALITY({a})",
@@ -92,7 +93,31 @@ private def trinoArray : ArrayOps := {
   isInf := fun x => s!"is_infinite({x})"
 }
 
+/-- Recursive CTE capability of the supported SQL profile, not of every server
+version. ClickHouse recursion requires a recent analyzer and is not enabled here. -/
+def supportsRecursiveCTE : Dialect → Bool
+  | .clickhouse => false
+  | .trino => false
+  | _ => true
+
+private def clickArray : ArrayOps := {
+  length := fun a => s!"length({a})",
+  elementAt := fun a i => s!"arrayElementOrNull({a}, {i})",
+  concat := fun a b => s!"arrayConcat({a}, {b})",
+  join := fun a sep => s!"arrayStringConcat({a}, {sep})",
+  slice := fun a start count => s!"arraySlice({a}, {start}, {count})",
+  indices := fun _ a => s!"arrayEnumerate({a})",
+  isNaN := fun x => s!"isNaN({x})",
+  isInf := fun x => s!"isInfinite({x})"
+}
+
 def ops : Dialect → DialectOps
+  | .clickhouse => {
+      integerDivision := fun a b => s!"intDiv({a}, {b})", textType := "String", doubleType := "Float64",
+      bindAll := fun bindings body => bindings.foldr (fun (n, v) inner => s!"arrayMap({n} -> {inner}, [{v}])[1]") body,
+      arrayType := fun elem => s!"Array({elem})",
+      structType := fun fields => s!"Tuple({String.intercalate ", " (fields.map fun (n, t) => s!"{n} {t}")})",
+      field := fun s name => s!"tupleElement({s}, '{name}')", array := clickArray }
   | .postgres => {
       integerDivision := fun a b => s!"({a} / {b})", textType := "TEXT", doubleType := "DOUBLE PRECISION",
       bindAll := fun bindings body =>
@@ -135,7 +160,7 @@ def typeName (d : Dialect) : OutputType → M String
   | .double => pure d.ops.doubleType
   | .boolean => pure "BOOLEAN"
   | .text | .nullLit => pure d.ops.textType
-  | .date => pure "DATE"
+  | .date => pure (if d == .clickhouse then "Date32" else "DATE")
   | .array elem => do
     match elem with
     | .time | .timestamp => unsupported d "list of local times"
@@ -153,6 +178,7 @@ def fail (d : Dialect) (code : String) (ty : OutputType) : M String := do
   let message := quote ("CypherError:" ++ code)
   let t ← typeName d ty
   match d with
+  | .clickhouse => pure (cast s!"throwIf(1, {message})" t)
   | .duckdb => pure (cast s!"error({message})" t)
   | .trino => pure (cast s!"fail({message})" t)
   | .postgres =>
@@ -160,7 +186,7 @@ def fail (d : Dialect) (code : String) (ty : OutputType) : M String := do
 
 def invalid (d : Dialect) (ty : OutputType) : M String := fail d "InvalidArgumentValue" ty
 
-def text (d : Dialect) (s : String) : String := cast s (if d == .postgres then "TEXT" else "VARCHAR")
+def text (d : Dialect) (s : String) : String := cast s d.ops.textType
 
 /-! ## Integer primitives -/
 
@@ -197,6 +223,7 @@ def civilDays (d : Dialect) (y m day : String) : String :=
 /-- The `DATE` that is `n` days after 1970-01-01. -/
 def epochPlus (d : Dialect) (n : String) : String :=
   match d with
+  | .clickhouse => s!"addDays(toDate32('1970-01-01'), {n})"
   | .trino => s!"date_add('day', {n}, DATE '1970-01-01')"
   | _ => s!"(DATE '1970-01-01' + CAST({n} AS INTEGER))"
 
@@ -217,7 +244,13 @@ private def partName (d : Dialect) : Part → String
 /-- An ISO calendar field of a `DATE` as BIGINT, with astronomical year numbering.
 PostgreSQL numbers the year before 1 as -1, so its negative years shift by one. -/
 def extract (d : Dialect) (p : Part) (date : String) : String :=
-  let field := s!"CAST(EXTRACT({partName d p} FROM {date}) AS BIGINT)"
+  let field := if d == .clickhouse then
+      let fn := match p with
+        | .year => "toYear" | .month => "toMonth" | .day => "toDayOfMonth"
+        | .quarter => "toQuarter" | .ordinalDay => "toDayOfYear" | .week => "toISOWeek"
+        | .weekYear => "toISOYear" | .dayOfWeek => "toDayOfWeek"
+      s!"toInt64({fn}({date}))"
+    else s!"CAST(EXTRACT({partName d p} FROM {date}) AS BIGINT)"
   match d, p with
   | .postgres, .year | .postgres, .weekYear => bind d "_e" field "CASE WHEN _e < 0 THEN _e + 1 ELSE _e END"
   | _, _ => field
@@ -318,7 +351,8 @@ def truncateDate (d : Dialect) (unit date : String) : Option String :=
 open CypherLean.Cypher in
 /-- A date literal: an ISO `DATE` literal for years 1 through 9999, and a day count otherwise. -/
 def dateLiteral (d : Dialect) (value : CypherDate) : String :=
-  if 1 ≤ value.year && value.year ≤ 9999 then s!"DATE {quote (Temporal.formatDate value)}"
+  if d == .clickhouse then s!"toDate32({quote (Temporal.formatDate value)})"
+  else if 1 ≤ value.year && value.year ≤ 9999 then s!"DATE {quote (Temporal.formatDate value)}"
   else epochPlus d (toString (Temporal.dateToEpochDays value))
 
 /-- Cypher's ISO text for a `DATE`, as `Temporal.formatDate` writes it. -/
@@ -480,10 +514,11 @@ def formatDuration (d : Dialect) (v : String) : String :=
 
 /-- The day count and nanosecond of the day of an engine `TIMESTAMP` column. -/
 def ofTimestamp (d : Dialect) (ts : String) : String × String :=
-  let day := cast ts "DATE"
+  let day := cast ts (if d == .clickhouse then "Date32" else "DATE")
   let nanos := match d with
     | .postgres =>
       s!"CAST(EXTRACT(EPOCH FROM ({ts} - CAST({day} AS TIMESTAMP))) * 1000000000 AS BIGINT)"
+    | .clickhouse => s!"(toUnixTimestamp64Nano(toDateTime64({ts}, 9, 'UTC')) - toUnixTimestamp64Nano(toDateTime64({day}, 9, 'UTC')))"
     | .duckdb => s!"((epoch_us({ts}) - epoch_us(CAST({day} AS TIMESTAMP))) * 1000)"
     | .trino =>
       s!"((hour({ts}) * 3600 + minute({ts}) * 60 + second({ts})) * {nsSecond} + " ++
@@ -499,6 +534,7 @@ def wireJson (d : Dialect) (tag text : String) : String :=
   | .postgres => cast s "JSONB"
   | .duckdb => cast s "JSON"
   | .trino => s!"json_parse({s})"
+  | .clickhouse => s
 
 end NativeTemporal
 end CypherLean.Sql
