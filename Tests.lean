@@ -937,6 +937,48 @@ def derivedFlattenRegressions : IO Unit := do
     require ((rowsOf distPushOpt).Perm (rowsOf distPushRaw))
       "DISTINCT predicate pushdown changed result rows"
 
+def columnPruneRegressions : IO Unit := do
+  let mapText ← IO.FS.readFile "tests/fixtures/trails.sexp"
+  IO.ofExcept do
+    let m : Mapping ← SExpr.decode mapText >>= fromWire?
+    let row (columns : List (String × Elaborate.CypherScalar)) : Row Elaborate.CypherScalar :=
+      fun column => columns.lookup column
+    let db : Tables Elaborate.CypherScalar := fun table =>
+      match table with
+      | "people" => [
+          row [("id", .int 1), ("tenant", .int 1), ("display_name", .string "Alice")],
+          row [("id", .int 2), ("tenant", .int 1), ("display_name", .string "Bob")],
+          row [("id", .int 3), ("tenant", .int 1), ("display_name", .string "Carol")]]
+      | "follows" => [
+          row [("id", .int 10), ("tenant", .int 1), ("src", .int 1), ("dst", .int 2)],
+          row [("id", .int 11), ("tenant", .int 1), ("src", .int 1), ("dst", .int 3)],
+          row [("id", .int 12), ("tenant", .int 1), ("src", .int 2), ("dst", .int 3)]]
+      | _ => []
+    let rowsOf (q : Sql.Query) := Sql.evalQuery db q
+    -- 1) Derived-table column pruning + PK GROUP BY minimization:
+    let pruneQuery := "MATCH (a:Person)-[:FOLLOWS]->(b:Person) WITH a, count(b) AS cnt WHERE cnt > 0 RETURN a.id AS id, cnt"
+    let prunePlan ← elaborateCypher m (← parseWire pruneQuery)
+    let pruneRaw ← lowerPlan m prunePlan
+    let pruneOpt ← compileChosen ⟨prunePlan, m⟩
+    let pruneSql ← Sql.renderPostgres m pruneOpt
+    require ((pruneSql.splitOn "display_name").length == 1)
+      s!"unused column display_name was not pruned from derived table / GROUP BY:\n{pruneSql}"
+    require ((rowsOf pruneOpt).Perm (rowsOf pruneRaw))
+      "column pruning / PK GROUP BY minimization changed result rows"
+    -- 2) Eager aggregation: aggregate follows before joining people on PK:
+    let eagerQuery := "MATCH (a:Person)-[:FOLLOWS]->(b:Person) WITH a, count(b) AS degree RETURN a.name AS name, degree"
+    let eagerPlan ← elaborateCypher m (← parseWire eagerQuery)
+    let eagerRaw ← lowerPlan m eagerPlan
+    let eagerOpt ← compileChosen ⟨eagerPlan, m⟩
+    let eagerSql ← Sql.renderPostgres m eagerOpt
+    let innerPart := (eagerSql.splitOn ") AS \"t0_0\"").getD 0 ""
+    require ((innerPart.splitOn "\"follows\"").length >= 2 &&
+      (innerPart.splitOn "\"people\"").length == 1 &&
+      (innerPart.splitOn "GROUP BY").length >= 2)
+      s!"eager aggregation did not aggregate follows before joining people:\n{eagerSql}"
+    require ((rowsOf eagerOpt).Perm (rowsOf eagerRaw))
+      "eager aggregation changed result rows"
+
 def main : IO Unit := do
   let parser ← fixtures "tests/golden/parser.jsonl"
   for fixture in parser do
@@ -952,4 +994,5 @@ def main : IO Unit := do
   statisticsRegressions
   optimizationRegressions
   derivedFlattenRegressions
+  columnPruneRegressions
   IO.println s!"Passed {parser.length} parser fixtures and {compiled} compilation fixtures"

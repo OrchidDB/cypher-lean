@@ -86,7 +86,7 @@ def armsEq : List (Expr × Expr) → List (Expr × Expr) → Bool
 end
 
 mutual
-private theorem exprEq_eq : ∀ (a b : Expr), exprEq a b = true → a = b := by
+theorem exprEq_eq : ∀ (a b : Expr), exprEq a b = true → a = b := by
   intro a b h
   cases a <;> cases b <;> first
     | rfl
