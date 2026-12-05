@@ -886,6 +886,57 @@ def optimizationRegressions : IO Unit := do
     require ((rowsOf revMagicOpt).Perm (rowsOf revMagicRaw))
       "reverse magic recursion changed result rows"
 
+def derivedFlattenRegressions : IO Unit := do
+  let mapText ← IO.FS.readFile "tests/fixtures/trails.sexp"
+  IO.ofExcept do
+    let m : Mapping ← SExpr.decode mapText >>= fromWire?
+    let row (columns : List (String × Elaborate.CypherScalar)) : Row Elaborate.CypherScalar :=
+      fun column => columns.lookup column
+    let db : Tables Elaborate.CypherScalar := fun table =>
+      match table with
+      | "people" => [
+          row [("id", .int 1), ("tenant", .int 1), ("display_name", .string "Alice")],
+          row [("id", .int 2), ("tenant", .int 1), ("display_name", .string "Bob")],
+          row [("id", .int 3), ("tenant", .int 1), ("display_name", .string "Carol")]]
+      | "follows" => [
+          row [("id", .int 10), ("tenant", .int 1), ("src", .int 1), ("dst", .int 2)],
+          row [("id", .int 11), ("tenant", .int 1), ("src", .int 2), ("dst", .int 3)],
+          row [("id", .int 12), ("tenant", .int 1), ("src", .int 3), ("dst", .int 1)]]
+      | _ => []
+    let rowsOf (q : Sql.Query) := Sql.evalQuery db q
+    -- 1) Plain WITH derived table flattened into enclosing SELECT:
+    let flatWithQuery := "MATCH (a:Person)-[:FOLLOWS]->(b:Person) WITH a, b WHERE b.name = 'Bob' RETURN a.name AS a"
+    let flatWithPlan ← elaborateCypher m (← parseWire flatWithQuery)
+    let flatWithRaw ← lowerPlan m flatWithPlan
+    let flatWithOpt ← compileChosen ⟨flatWithPlan, m⟩
+    let flatWithSql ← Sql.renderPostgres m flatWithOpt
+    require ((flatWithSql.splitOn "SELECT").length == 2)
+      s!"plain WITH derived table was not flattened:\n{flatWithSql}"
+    require ((rowsOf flatWithOpt).Perm (rowsOf flatWithRaw))
+      "plain WITH flattening changed result rows"
+    -- 2) GROUP BY key predicate pushed below GROUP BY barrier:
+    let grpPushQuery := "MATCH (a:Person)-[:FOLLOWS]->(b:Person) WITH b, count(a) AS cnt WHERE b.name = 'Bob' AND cnt > 0 RETURN b.name AS name, cnt"
+    let grpPushPlan ← elaborateCypher m (← parseWire grpPushQuery)
+    let grpPushRaw ← lowerPlan m grpPushPlan
+    let grpPushOpt ← compileChosen ⟨grpPushPlan, m⟩
+    let grpPushSql ← Sql.renderPostgres m grpPushOpt
+    let beforeGrp := (grpPushSql.splitOn "GROUP BY").getD 0 ""
+    require ((beforeGrp.splitOn "'Bob'").length >= 2)
+      s!"GROUP BY key filter was not pushed below GROUP BY:\n{grpPushSql}"
+    require ((rowsOf grpPushOpt).Perm (rowsOf grpPushRaw))
+      "GROUP BY predicate pushdown changed result rows"
+    -- 3) DISTINCT predicate pushed below DISTINCT barrier:
+    let distPushQuery := "MATCH (a:Person)-[:FOLLOWS]->(b:Person) WITH DISTINCT b WHERE b.name = 'Bob' RETURN b.id AS id"
+    let distPushPlan ← elaborateCypher m (← parseWire distPushQuery)
+    let distPushRaw ← lowerPlan m distPushPlan
+    let distPushOpt ← compileChosen ⟨distPushPlan, m⟩
+    let distPushSql ← Sql.renderPostgres m distPushOpt
+    let beforeAs := (distPushSql.splitOn ") AS \"t0_0\"").getD 0 ""
+    require ((beforeAs.splitOn "'Bob'").length >= 2)
+      s!"DISTINCT filter was not pushed below DISTINCT:\n{distPushSql}"
+    require ((rowsOf distPushOpt).Perm (rowsOf distPushRaw))
+      "DISTINCT predicate pushdown changed result rows"
+
 def main : IO Unit := do
   let parser ← fixtures "tests/golden/parser.jsonl"
   for fixture in parser do
@@ -900,4 +951,5 @@ def main : IO Unit := do
   shapeRegressions
   statisticsRegressions
   optimizationRegressions
+  derivedFlattenRegressions
   IO.println s!"Passed {parser.length} parser fixtures and {compiled} compilation fixtures"
