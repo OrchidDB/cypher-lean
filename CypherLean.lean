@@ -58,6 +58,7 @@ import CypherLean.Proof.SplitTrail
 import CypherLean.Optimize.Rewrite
 import CypherLean.Optimize.ConstProp
 import CypherLean.Optimize.ReachDistinct
+import CypherLean.Optimize.ReverseMagic
 import CypherLean.Optimize.RecTrailReduce
 import CypherLean.Optimize.Decorrelate
 import CypherLean.Optimize.CountDecorrelate

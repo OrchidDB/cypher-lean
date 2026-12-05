@@ -874,6 +874,17 @@ def optimizationRegressions : IO Unit := do
       s!"RETURN DISTINCT over *1.. did not rewrite to deduplicated reachability:\n{retDistSql}"
     require ((rowsOf retDistOpt).Perm (rowsOf retDistRaw))
       "RETURN DISTINCT reachability changed result rows"
+    -- Target-seeded (reverse) magic recursion for unbounded trails with target filter:
+    let revMagicQuery := "MATCH (a:Person)-[:FOLLOWS*1..]->(b:Person) WHERE b.name = 'Bob' RETURN a.name AS a, b.name AS b"
+    let revMagicPlan ← elaborateCypher m (← parseWire revMagicQuery)
+    let revMagicRaw ← lowerPlan m revMagicPlan
+    let revMagicOpt ← compileChosen ⟨revMagicPlan, m⟩
+    let revMagicSql ← Sql.renderPostgres m revMagicOpt
+    let magicSeedPart := (revMagicSql.splitOn "AS \"_m\"").getD 0 ""
+    require ((magicSeedPart.splitOn "'Bob'").length >= 2)
+      s!"reverse magic recursion did not push target filter into magic seed:\n{revMagicSql}"
+    require ((rowsOf revMagicOpt).Perm (rowsOf revMagicRaw))
+      "reverse magic recursion changed result rows"
 
 def main : IO Unit := do
   let parser ← fixtures "tests/golden/parser.jsonl"

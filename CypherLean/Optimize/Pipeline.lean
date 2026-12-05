@@ -13,6 +13,7 @@ import CypherLean.Optimize.OuterToInner
 import CypherLean.Optimize.ExistsSemijoin
 import CypherLean.Optimize.ReachExists
 import CypherLean.Optimize.ReachDistinct
+import CypherLean.Optimize.ReverseMagic
 import CypherLean.Optimize.SchemaShapes
 import CypherLean.Optimize.ReachDirection
 import CypherLean.Optimize.JoinOrder
@@ -526,14 +527,15 @@ def chooseTopPlan (m : Mapping) (choose : JoinChooser) (q : Query) : Query :=
   match q with
   | .mk false _ [.item (.derived (.unionAll _ _ _))] [] none (_ :: _) _ (some _) =>
     unionTopK q
-  | _ => joinOrderTop choose (joinElimTop m (reachDistinctTop m q))
+  | _ => joinOrderTop choose (joinElimTop m (reverseMagicTop m (reachDistinctTop m q)))
 
 theorem chooseTopPlan_outputNames (m : Mapping) (choose : JoinChooser) (q : Query) :
     (chooseTopPlan m choose q).outputNames = q.outputNames := by
   unfold chooseTopPlan
   split
   · exact unionTopK_outputNames _
-  · rw [joinOrderTop_outputNames, joinElimTop_outputNames, reachDistinctTop_outputNames]
+  · rw [joinOrderTop_outputNames, joinElimTop_outputNames, reverseMagicTop_outputNames,
+      reachDistinctTop_outputNames]
 
 theorem chooseTopPlan_answers {α : Type} [Scalar α] [DecidableEq α]
     (hl : Scalar.OrderLaws α) {m : Mapping} {db : Tables α}
@@ -544,9 +546,11 @@ theorem chooseTopPlan_answers {α : Type} [Scalar α] [DecidableEq α]
   split
   · exact unionTopK_answers hl db _
   · obtain ⟨hp0, hf0⟩ := reachDistinctTop_preRows hv q
-    obtain ⟨hp1, hf1⟩ := joinElimTop_preRows hv href (reachDistinctTop m q)
-    obtain ⟨rows, hp2, heq⟩ := joinOrderTop_answers db choose (joinElimTop m (reachDistinctTop m q))
-    exact ⟨rows, (hp2.trans hp1).trans hp0, by rw [heq, hf1, hf0]⟩
+    obtain ⟨hp0r, hf0r⟩ := reverseMagicTop_preRows hv href (reachDistinctTop m q)
+    obtain ⟨hp1, hf1⟩ := joinElimTop_preRows hv href (reverseMagicTop m (reachDistinctTop m q))
+    obtain ⟨rows, hp2, heq⟩ := joinOrderTop_answers db choose
+      (joinElimTop m (reverseMagicTop m (reachDistinctTop m q)))
+    exact ⟨rows, ((hp2.trans hp1).trans hp0r).trans hp0, by rw [heq, hf1, hf0r, hf0]⟩
 
 theorem chooseTopPlan_observes {α : Type} [Scalar α] [DecidableEq α]
     (hl : Scalar.OrderLaws α) {m : Mapping} {db : Tables α}
@@ -558,6 +562,7 @@ theorem chooseTopPlan_observes {α : Type} [Scalar α] [DecidableEq α]
   cases q with
   | unionAll _ _ _ =>
     simp only [Observes, chooseTopPlan, reachDistinctTop, reachDistinctSelect,
+      reverseMagicTop, reverseMagicSelect,
       joinElimTop, joinElimTopSelect, joinOrderTop, joinOrderSelect, swapsSelect_unionAll]
   | mk d items froms filter grp ord off lim =>
     simp only [Observes]
