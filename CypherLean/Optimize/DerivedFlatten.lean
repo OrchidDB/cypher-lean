@@ -491,34 +491,10 @@ private theorem derivedFlat_spec (db : Tables α) (lvl : Nat) (iitems : List (Ex
 
 private theorem groupBy_map_key {β γ κ : Type} [DecidableEq κ]
     (h : β → γ) (key : γ → κ) (xs : List β) :
-    groupBy key (xs.map h) = (groupBy (fun x => key (h x)) xs).map (List.map h) := by
-  have haux : ∀ (n : Nat) (xs : List β), xs.length ≤ n →
-      groupBy key (xs.map h) = (groupBy (fun x => key (h x)) xs).map (List.map h) := by
-    intro n
-    induction n with
-    | zero =>
-      intro xs hlen
-      cases xs with
-      | nil => simp [groupBy]
-      | cons _ _ => simp at hlen
-    | succ m ih =>
-      intro xs hlen
-      cases xs with
-      | nil => simp [groupBy]
-      | cons x rest =>
-        simp only [List.map_cons, groupBy]
-        have h1 : (rest.map h).filter (fun y => decide (key y = key (h x))) =
-            (rest.filter (fun y => decide (key (h y) = key (h x)))).map h := by
-          rw [List.filter_map]; rfl
-        have h2 : (rest.map h).filter (fun y => !decide (key y = key (h x))) =
-            (rest.filter (fun y => !decide (key (h y) = key (h x)))).map h := by
-          rw [List.filter_map]; rfl
-        rw [h1, h2]
-        congr 1
-        exact ih _ (Nat.le_trans (List.length_filter_le _ _) (by simp at hlen; omega))
-  exact haux xs.length xs (Nat.le_refl _)
+    groupBy key (xs.map h) = (groupBy (fun x => key (h x)) xs).map (List.map h) :=
+  groupBy_map key h xs
 
-private theorem groupBy_nonempty {β κ : Type} [DecidableEq κ] (key : β → κ) (xs : List β) :
+private theorem groupBy_nonempty_keys {β κ : Type} [DecidableEq κ] (key : β → κ) (xs : List β) :
     ∀ g ∈ groupBy key xs, g ≠ [] ∧ ∀ x ∈ g, key x = key (g.headD x) := by
   have haux : ∀ (n : Nat) (xs : List β), xs.length ≤ n →
       ∀ g ∈ groupBy key xs, g ≠ [] ∧ ∀ x ∈ g, key x = key (g.headD x) := by
@@ -549,50 +525,8 @@ private theorem groupBy_filter_of_key_const {β κ : Type} [DecidableEq κ]
     (key : β → κ) (P : β → Bool) (hconst : ∀ a b, key a = key b → P a = P b) (xs : List β) :
     groupBy key (xs.filter P) =
       (groupBy key xs).filter fun g => match g with | a :: _ => P a | [] => false := by
-  have haux : ∀ (n : Nat) (xs : List β), xs.length ≤ n →
-      groupBy key (xs.filter P) =
-        (groupBy key xs).filter fun g => match g with | a :: _ => P a | [] => false := by
-    intro n
-    induction n with
-    | zero =>
-      intro xs hlen
-      cases xs with
-      | nil => simp [groupBy]
-      | cons _ _ => simp at hlen
-    | succ m ih =>
-      intro xs hlen
-      cases xs with
-      | nil => simp [groupBy]
-      | cons x rest =>
-        simp only [List.filter_cons, groupBy]
-        have hlen_rest : (rest.filter fun y => !decide (key y = key x)).length ≤ m :=
-          Nat.le_trans (List.length_filter_le _ _) (by simp at hlen; omega)
-        by_cases hpx : P x = true
-        · simp only [hpx, ↓reduceIte, groupBy]
-          congr 1
-          · congr 1
-            rw [List.filter_filter]
-            apply List.filter_congr; intro y _
-            by_cases hk : key y = key x
-            · simp [hk, (hconst y x hk).trans hpx]
-            · simp [hk]
-          · have hcomm : (rest.filter P).filter (fun y => !decide (key y = key x)) =
-                (rest.filter (fun y => !decide (key y = key x))).filter P := by
-              rw [List.filter_filter, List.filter_filter]
-              apply List.filter_congr; intro y _; exact Bool.and_comm _ _
-            rw [hcomm]
-            exact ih _ hlen_rest
-        · have hpxf : P x = false := Bool.eq_false_iff.mpr hpx
-          simp only [hpxf, Bool.false_eq_true, ↓reduceIte]
-          have hdrop : rest.filter P = (rest.filter (fun y => !decide (key y = key x))).filter P := by
-            rw [List.filter_filter]
-            apply List.filter_congr; intro y _
-            by_cases hk : key y = key x
-            · simp [hk, (hconst y x hk).trans hpxf]
-            · simp [hk]
-          rw [hdrop]
-          exact ih _ hlen_rest
-  exact haux xs.length xs (Nat.le_refl _)
+  rw [groupBy_filter_of_key_det key P xs (fun a _ b _ h => hconst a b h)]
+  apply List.filter_congr; intro g _; cases g <;> rfl
 
 /-! ### `uniqueBy id` commutation with `filter` -/
 
@@ -721,7 +655,7 @@ theorem flattenPlainDerived_sound (db : Tables α) (S : Stack α) (q : Select) :
                   holdsAll db (S ++ [lv]) (ifilt ++ exprsMapCols none f (lvl + 1) filter))).map (List.map mkRow) := by
             rw [groupBy_map_key]
             congr 1; congr 1; funext lv; exact (hkeys_eq lv).symm
-          have hne_all := groupBy_nonempty
+          have hne_all := groupBy_nonempty_keys
             (fun lv => evalKeys db (S ++ [lv]) (exprsMapCols none f (lvl + 1) (k :: ks')))
             ((evalFroms db S ifroms [[]]).filter fun lv =>
               holdsAll db (S ++ [lv]) (ifilt ++ exprsMapCols none f (lvl + 1) filter))
@@ -1185,7 +1119,7 @@ theorem pushdownDerivedFilter_sound (db : Tables α) (S : Stack α) (q : Select)
         rw [hflt_app, groupBy_filter_of_key_const _ _ hconst]
         rw [List.filter_map, List.filter_map, List.filter_filter]
         congr 1
-        have hne := groupBy_nonempty (fun lv => evalKeys db (S ++ [lv]) (k :: ks))
+        have hne := groupBy_nonempty_keys (fun lv => evalKeys db (S ++ [lv]) (k :: ks))
           ((evalFroms db S ifroms [[]]).filter fun lv => holdsAll db (S ++ [lv]) ifilt)
         apply List.filter_congr; intro g hg
         have hgne := (hne g hg).1

@@ -595,62 +595,13 @@ theorem pruneDerivedColsOnSelect_sound (db : Tables α) (S : Stack α) (q : Sele
               rw [exprsMapCols_id] at hv
               exact hv
             have hgb1 : groupBy (fun lv => evalKeys db (S ++ [lv]) (k :: ks')) (kept_p.map mk1) =
-                (groupBy (fun p => evalKeys db (S ++ [mk1 p]) (k :: ks')) kept_p).map (List.map mk1) := by
-              have haux : ∀ (n : Nat) (xs : List (Level α × List (Level α))), xs.length ≤ n →
-                  groupBy (fun lv => evalKeys db (S ++ [lv]) (k :: ks')) (xs.map mk1) =
-                  (groupBy (fun p => evalKeys db (S ++ [mk1 p]) (k :: ks')) xs).map (List.map mk1) := by
-                intro n; induction n with
-                | zero => intro xs hl; cases xs with | nil => simp [groupBy] | cons _ _ => simp at hl
-                | succ m ih =>
-                  intro xs hl; cases xs with
-                  | nil => simp [groupBy]
-                  | cons x rest =>
-                    simp only [List.map_cons, groupBy]
-                    have hf1 : (rest.map mk1).filter (fun y => decide (evalKeys db (S ++ [y]) (k :: ks') = evalKeys db (S ++ [mk1 x]) (k :: ks'))) =
-                        (rest.filter (fun y => decide (evalKeys db (S ++ [mk1 y]) (k :: ks') = evalKeys db (S ++ [mk1 x]) (k :: ks')))).map mk1 := by
-                      rw [List.filter_map]; rfl
-                    have hf2 : (rest.map mk1).filter (fun y => !decide (evalKeys db (S ++ [y]) (k :: ks') = evalKeys db (S ++ [mk1 x]) (k :: ks'))) =
-                        (rest.filter (fun y => !decide (evalKeys db (S ++ [mk1 y]) (k :: ks') = evalKeys db (S ++ [mk1 x]) (k :: ks')))).map mk1 := by
-                      rw [List.filter_map]; rfl
-                    rw [hf1, hf2]; congr 1
-                    exact ih _ (Nat.le_trans (List.length_filter_le _ _) (by simp at hl; omega))
-              exact haux kept_p.length kept_p (Nat.le_refl _)
+                (groupBy (fun p => evalKeys db (S ++ [mk1 p]) (k :: ks')) kept_p).map (List.map mk1) :=
+              groupBy_map _ mk1 kept_p
             have hgb2 : groupBy (fun lv => evalKeys db (S ++ [lv]) (k :: ks')) (kept_p.map mk2) =
                 (groupBy (fun p => evalKeys db (S ++ [mk1 p]) (k :: ks')) kept_p).map (List.map mk2) := by
-              have haux : ∀ (n : Nat) (xs : List (Level α × List (Level α))), xs.length ≤ n →
-                  groupBy (fun lv => evalKeys db (S ++ [lv]) (k :: ks')) (xs.map mk2) =
-                  (groupBy (fun p => evalKeys db (S ++ [mk2 p]) (k :: ks')) xs).map (List.map mk2) := by
-                intro n; induction n with
-                | zero => intro xs hl; cases xs with | nil => simp [groupBy] | cons _ _ => simp at hl
-                | succ m ih =>
-                  intro xs hl; cases xs with
-                  | nil => simp [groupBy]
-                  | cons x rest =>
-                    simp only [List.map_cons, groupBy]
-                    have hf1 : (rest.map mk2).filter (fun y => decide (evalKeys db (S ++ [y]) (k :: ks') = evalKeys db (S ++ [mk2 x]) (k :: ks'))) =
-                        (rest.filter (fun y => decide (evalKeys db (S ++ [mk2 y]) (k :: ks') = evalKeys db (S ++ [mk2 x]) (k :: ks')))).map mk2 := by
-                      rw [List.filter_map]; rfl
-                    have hf2 : (rest.map mk2).filter (fun y => !decide (evalKeys db (S ++ [y]) (k :: ks') = evalKeys db (S ++ [mk2 x]) (k :: ks'))) =
-                        (rest.filter (fun y => !decide (evalKeys db (S ++ [mk2 y]) (k :: ks') = evalKeys db (S ++ [mk2 x]) (k :: ks')))).map mk2 := by
-                      rw [List.filter_map]; rfl
-                    rw [hf1, hf2]; congr 1
-                    exact ih _ (Nat.le_trans (List.length_filter_le _ _) (by simp at hl; omega))
-              rw [haux kept_p.length kept_p (Nat.le_refl _)]
-              congr 1; congr 1; funext p; exact hkeys_eq p
-            have hne : ∀ g ∈ groupBy (fun p => evalKeys db (S ++ [mk1 p]) (k :: ks')) kept_p, g ≠ [] := by
-              have haux : ∀ (n : Nat) (xs : List (Level α × List (Level α))), xs.length ≤ n →
-                  ∀ g ∈ groupBy (fun p => evalKeys db (S ++ [mk1 p]) (k :: ks')) xs, g ≠ [] := by
-                intro n; induction n with
-                | zero => intro xs hl g hg; cases xs with | nil => simp [groupBy] at hg | cons _ _ => simp at hl
-                | succ m ih =>
-                  intro xs hl g hg; cases xs with
-                  | nil => simp [groupBy] at hg
-                  | cons x rest =>
-                    simp only [groupBy, List.mem_cons] at hg
-                    rcases hg with rfl | hr
-                    · exact List.cons_ne_nil _ _
-                    · exact ih _ (Nat.le_trans (List.length_filter_le _ _) (by simp at hl; omega)) g hr
-              exact haux kept_p.length kept_p (Nat.le_refl _)
+              rw [groupBy_map]
+              congr 1; exact groupBy_congr_fun _ _ kept_p fun p _ => hkeys_eq p
+            have hne := groupBy_nonempty (fun p => evalKeys db (S ++ [mk1 p]) (k :: ks')) kept_p
             have hout_eq :
                 List.map (fun p => evalItems db (S ++ [p.1]) p.2 items)
                   (List.map (fun g => (g.headD [], g))
@@ -780,40 +731,6 @@ private theorem plainTableAt_mem (db : Tables α) (S : Stack α) :
           simpa [Nat.add_assoc, Nat.add_comm 1 pos'] using this
   intro froms pos tbl acc hpt hlen lv hlv
   simpa using hgen froms pos 0 tbl acc hpt hlen lv hlv
-
-private theorem groupBy_congr_key_iff {β κ₁ κ₂ : Type} [DecidableEq κ₁] [DecidableEq κ₂]
-    (k₁ : β → κ₁) (k₂ : β → κ₂) (xs : List β)
-    (hiff : ∀ a ∈ xs, ∀ b ∈ xs, k₁ a = k₁ b ↔ k₂ a = k₂ b) :
-    groupBy k₁ xs = groupBy k₂ xs := by
-  have haux : ∀ (n : Nat) (xs : List β), xs.length ≤ n →
-      (∀ a ∈ xs, ∀ b ∈ xs, k₁ a = k₁ b ↔ k₂ a = k₂ b) →
-      groupBy k₁ xs = groupBy k₂ xs := by
-    intro n; induction n with
-    | zero => intro xs hl _; cases xs with | nil => simp [groupBy] | cons _ _ => simp at hl
-    | succ m ih =>
-      intro xs hl hiff'
-      cases xs with
-      | nil => simp [groupBy]
-      | cons x rest =>
-        simp only [groupBy]
-        have hf1 : rest.filter (fun y => decide (k₁ y = k₁ x)) =
-            rest.filter (fun y => decide (k₂ y = k₂ x)) := by
-          apply List.filter_congr; intro y hy
-          apply Bool.eq_iff_iff.mpr
-          simp only [decide_eq_true_eq]
-          exact hiff' y (List.mem_cons_of_mem x hy) x List.mem_cons_self
-        have hf2 : rest.filter (fun y => !decide (k₁ y = k₁ x)) =
-            rest.filter (fun y => !decide (k₂ y = k₂ x)) := by
-          apply List.filter_congr; intro y hy
-          apply Bool.eq_iff_iff.mpr
-          simp only [Bool.not_eq_true', decide_eq_false_iff_not]
-          exact not_congr (hiff' y (List.mem_cons_of_mem x hy) x List.mem_cons_self)
-        rw [hf1, hf2]
-        congr 1
-        exact ih _ (Nat.le_trans (List.length_filter_le _ _) (by simp at hl; omega))
-          (fun a ha b hb => hiff' a (List.mem_cons_of_mem x (List.mem_filter.mp ha).1)
-            b (List.mem_cons_of_mem x (List.mem_filter.mp hb).1))
-  exact haux xs.length xs (Nat.le_refl _) hiff
 
 private theorem evalKeys_sublist_eq (db : Tables α) (S : Stack α) (lv₁ lv₂ : Level α) :
     ∀ (ks : List Expr) (P : Expr → Bool),
@@ -1858,13 +1775,6 @@ private theorem groupBy_perm_buckets {β γ κ : Type} [DecidableEq κ]
         exact (List.Perm.cons _ hih).trans List.perm_middle.symm
   exact haux xs.length nodes xs (Nat.le_refl _) hnd hcov
 
-private theorem flatMap_congr_left {γ δ : Type} {l : List γ} {f g : γ → List δ}
-    (h : ∀ x ∈ l, f x = g x) : l.flatMap f = l.flatMap g := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih =>
-    simp only [List.flatMap_cons, h x List.mem_cons_self, ih (fun y hy => h y (List.mem_cons_of_mem x hy))]
-
 private theorem evalSelect_innerEager (db : Tables α) (its : List (Expr × String))
     (et : String) (flt : List Expr) (f0 : String) (fs : List String) :
     evalSelect db [] (.mk false its [.item (.table et)] flt (some ((f0 :: fs).map (Expr.col 0 0))) [] 0 none) =
@@ -1878,52 +1788,16 @@ private theorem evalSelect_innerEager (db : Tables α) (its : List (Expr × Stri
     induction fs with
     | nil => rfl
     | cons f fs' ih => simp [evalKeys, evalExpr, lookupCol, ih]
-  have hne_g : ∀ g ∈ groupBy (fun er => (f0 :: fs).map er) edgesF, g ≠ [] := by
-    have haux : ∀ (n : Nat) (xs : List (Row α)), xs.length ≤ n → ∀ g ∈ groupBy (fun er => (f0 :: fs).map er) xs, g ≠ [] := by
-      intro n; induction n with
-      | zero => intro xs hl g hg; cases xs with | nil => simp [groupBy] at hg | cons _ _ => simp at hl
-      | succ m ih =>
-        intro xs hl g hg; cases xs with
-        | nil => simp [groupBy] at hg
-        | cons x rest =>
-          simp only [groupBy, List.mem_cons] at hg
-          rcases hg with rfl | hr
-          · exact List.cons_ne_nil _ _
-          · exact ih _ (Nat.le_trans (List.length_filter_le _ _) (by simp at hl; omega)) g hr
-    exact haux edgesF.length edgesF (Nat.le_refl _)
+  have hne_g := groupBy_nonempty (fun er => (f0 :: fs).map er) edgesF
   simp only [List.map_cons, evalSelect, evalFroms, evalItem, orderRows_nil, window, List.drop_zero,
     Bool.false_eq_true, ↓reduceIte, List.flatMap_singleton, List.nil_append, List.map_map, Function.comp_def]
   have hgb_e : groupBy (fun lv => evalKeys db [lv] (Expr.col 0 0 f0 :: fs.map (Expr.col 0 0)))
       (List.filter (fun lv => holdsAll db [lv] flt) (List.map (fun row => [row]) (db et))) =
       (groupBy (fun er => (f0 :: fs).map er) edgesF).map (List.map fun er => [er]) := by
     rw [List.filter_map]
-    have hmap_k : groupBy (fun lv => evalKeys db [lv] (Expr.col 0 0 f0 :: fs.map (Expr.col 0 0)))
-        (edgesF.map fun er => [er]) =
-        (groupBy (fun er => evalKeys db [[er]] (Expr.col 0 0 f0 :: fs.map (Expr.col 0 0))) edgesF).map
-          (List.map fun er => [er]) := by
-      have haux : ∀ (n : Nat) (xs : List (Row α)), xs.length ≤ n →
-          groupBy (fun lv => evalKeys db [lv] (Expr.col 0 0 f0 :: fs.map (Expr.col 0 0))) (xs.map fun er => [er]) =
-          (groupBy (fun er => evalKeys db [[er]] (Expr.col 0 0 f0 :: fs.map (Expr.col 0 0))) xs).map
-            (List.map fun er => [er]) := by
-        intro n; induction n with
-        | zero => intro xs hl; cases xs with | nil => simp [groupBy] | cons _ _ => simp at hl
-        | succ m ih =>
-          intro xs hl; cases xs with
-          | nil => simp [groupBy]
-          | cons x rest =>
-            simp only [List.map_cons, groupBy]
-            have hf1 : (rest.map fun er => [er]).filter (fun y => decide (evalKeys db [y] (Expr.col 0 0 f0 :: fs.map (Expr.col 0 0)) = evalKeys db [[x]] (Expr.col 0 0 f0 :: fs.map (Expr.col 0 0)))) =
-                (rest.filter (fun y => decide (evalKeys db [[y]] (Expr.col 0 0 f0 :: fs.map (Expr.col 0 0)) = evalKeys db [[x]] (Expr.col 0 0 f0 :: fs.map (Expr.col 0 0))))).map fun er => [er] := by
-              rw [List.filter_map]; rfl
-            have hf2 : (rest.map fun er => [er]).filter (fun y => !decide (evalKeys db [y] (Expr.col 0 0 f0 :: fs.map (Expr.col 0 0)) = evalKeys db [[x]] (Expr.col 0 0 f0 :: fs.map (Expr.col 0 0)))) =
-                (rest.filter (fun y => !decide (evalKeys db [[y]] (Expr.col 0 0 f0 :: fs.map (Expr.col 0 0)) = evalKeys db [[x]] (Expr.col 0 0 f0 :: fs.map (Expr.col 0 0))))).map fun er => [er] := by
-              rw [List.filter_map]; rfl
-            rw [hf1, hf2]; congr 1
-            exact ih _ (Nat.le_trans (List.length_filter_le _ _) (by simp at hl; omega))
-      exact haux edgesF.length edgesF (Nat.le_refl _)
     change groupBy _ (edgesF.map fun er => [er]) = _
-    rw [hmap_k]
-    congr 1; congr 1; funext er; exact hfk_keys er
+    rw [groupBy_map]
+    congr 1; exact groupBy_congr_fun _ _ edgesF fun er _ => hfk_keys er
   rw [hgb_e, List.map_map]
   apply List.map_congr_left; intro g hg
   have hgne := hne_g g hg
@@ -1931,7 +1805,36 @@ private theorem evalSelect_innerEager (db : Tables α) (its : List (Expr × Stri
   | nil => exact absurd rfl hgne
   | cons er0 ers => rfl
 
-set_option maxHeartbeats 600000 in
+private theorem find?_unique_key {β κ : Type} [DecidableEq κ]
+    (l : List β) (k : β → κ) (target : κ) (x₀ : β)
+    (hmem : x₀ ∈ l) (ht : k x₀ = target)
+    (huniq : ∀ r ∈ l, k r = k x₀ → r = x₀) :
+    l.find? (fun r => decide (target = k r)) = some x₀ := by
+  induction l with
+  | nil => cases hmem
+  | cons x xs ih =>
+    simp only [List.find?_cons]
+    by_cases hx : target = k x
+    · have hxeq : x = x₀ := huniq x List.mem_cons_self (hx.symm.trans ht.symm)
+      subst hxeq; simp only [decide_eq_true hx]
+    · simp only [decide_eq_false hx]
+      rcases List.mem_cons.mp hmem with rfl | hxs
+      · exact absurd ht.symm hx
+      · exact ih hxs fun r hr => huniq r (List.mem_cons_of_mem x hr)
+
+private theorem nodup_map_of_inj {β κ : Type} (l : List β) (f : β → κ)
+    (hl : l.Nodup) (hinj : ∀ a ∈ l, ∀ b ∈ l, f a = f b → a = b) :
+    (l.map f).Nodup := by
+  induction l with
+  | nil => exact List.nodup_nil
+  | cons x xs ih =>
+    rw [List.nodup_cons] at hl
+    rw [List.map_cons, List.nodup_cons]
+    refine ⟨fun hm => ?_, ih hl.2 fun a ha b hb =>
+      hinj a (List.mem_cons_of_mem x ha) b (List.mem_cons_of_mem x hb)⟩
+    obtain ⟨y, hy, hyeq⟩ := List.mem_map.mp hm
+    exact hl.1 (hinj y (List.mem_cons_of_mem x hy) x List.mem_cons_self hyeq ▸ hy)
+
 /-- **`eagerAggSelect_preRows`**: eager aggregation on a grouped `[nodeTable, edgeTable]`
 join preserves `preRows` up to `List.Perm` and leaves `finishRows` unchanged on every
 `ValidDb m db` + `RefIntegrity m db`. -/
@@ -1970,19 +1873,8 @@ theorem eagerAggSelect_preRows {m : Mapping} {db : Tables α}
             refine ⟨rfl, fun v hv_m => ?_⟩
             obtain ⟨pk, hpk, rfl⟩ := List.mem_map.mp hv_m
             exact hNtNonNull r₁ h₁ pk hpk
-        have hnd_nkey : ((db nt).map (nk.map)).Nodup := by
-          have haux : ∀ (l : List (Row α)), l.Nodup → (∀ r₁ ∈ l, ∀ r₂ ∈ l, nk.map r₁ = nk.map r₂ → r₁ = r₂) →
-              (l.map (nk.map)).Nodup := by
-            intro l hl hu
-            induction l with
-            | nil => exact List.nodup_nil
-            | cons x xs ih =>
-              rw [List.nodup_cons] at hl
-              rw [List.map_cons, List.nodup_cons]
-              refine ⟨fun hm => ?_, ih hl.2 fun a ha b hb => hu a (List.mem_cons_of_mem x ha) b (List.mem_cons_of_mem x hb)⟩
-              obtain ⟨y, hy, hyeq⟩ := List.mem_map.mp hm
-              exact hl.1 (hu y (List.mem_cons_of_mem x hy) x List.mem_cons_self hyeq ▸ hy)
-          exact haux (db nt) hNtNd hNtUniq
+        have hnd_nkey : ((db nt).map (nk.map)).Nodup :=
+          nodup_map_of_inj (db nt) (nk.map) hNtNd hNtUniq
         -- Every `er ∈ edgesF` has a unique matching `nr ∈ db nt` with `fk.map er = nk.map nr`!
         have hcov : ∀ er ∈ edgesF, ∃ nr ∈ db nt, fk.map er = nk.map nr := by
           intro er her
@@ -2014,31 +1906,20 @@ theorem eagerAggSelect_preRows {m : Mapping} {db : Tables α}
             obtain ⟨pk, hpk, rfl⟩ := List.mem_map.mp hv_m
             exact hNtNonNull nr hnr pk hpk
         -- Grouping key on `[nr, er]` is injective on `nr ∈ db nt`!
-        have hnd_gkey : ((db nt).map fun nr => evalKeys db [[nr, nullRow]] (k :: ks)).Nodup := by
-          have haux : ∀ (l : List (Row α)), l.Nodup →
-              (∀ r₁ ∈ l, ∀ r₂ ∈ l, nk.map r₁ = nk.map r₂ → r₁ = r₂) →
-              (l.map fun nr => evalKeys db [[nr, nullRow]] (k :: ks)).Nodup := by
-            intro l hl hu
-            induction l with
-            | nil => exact List.nodup_nil
-            | cons x xs ih =>
-              rw [List.nodup_cons] at hl
-              rw [List.map_cons, List.nodup_cons]
-              refine ⟨fun hm => ?_, ih hl.2 fun a ha b hb => hu a (List.mem_cons_of_mem x ha) b (List.mem_cons_of_mem x hb)⟩
-              obtain ⟨y, hy, hyeq⟩ := List.mem_map.mp hm
-              have hnk_eq : nk.map y = nk.map x := by
-                apply List.ext_getElem (by simp)
-                intro i hi1 hi2
-                have hi : i < nk.length := by simpa using hi1
-                simp only [List.getElem_map]
-                have hpk_mem : nk[i] ∈ nk := List.getElem_mem hi
-                simp only [hasAllPkInGroupBy, Bool.and_eq_true] at hallPk
-                obtain ⟨e, he_mem, he_eq⟩ := List.any_eq_true.mp (List.all_eq_true.mp hallPk.2 nk[i] hpk_mem)
-                have := exprEq_eq e _ he_eq; subst this
-                have hev := evalKeys_mem_eq db [] [y, nullRow] [x, nullRow] (k :: ks) (.col 0 0 nk[i]) he_mem hyeq
-                simpa [evalExpr, lookupCol] using hev
-              exact hl.1 (hu y (List.mem_cons_of_mem x hy) x List.mem_cons_self hnk_eq ▸ hy)
-          exact haux (db nt) hNtNd hNtUniq
+        have hnd_gkey : ((db nt).map fun nr => evalKeys db [[nr, nullRow]] (k :: ks)).Nodup :=
+          nodup_map_of_inj (db nt) (fun nr => evalKeys db [[nr, nullRow]] (k :: ks)) hNtNd fun y hy x hx hyeq => by
+            have hnk_eq : nk.map y = nk.map x := by
+              apply List.ext_getElem (by simp)
+              intro i hi1 hi2
+              have hi : i < nk.length := by simpa using hi1
+              simp only [List.getElem_map]
+              have hpk_mem : nk[i] ∈ nk := List.getElem_mem hi
+              simp only [hasAllPkInGroupBy, Bool.and_eq_true] at hallPk
+              obtain ⟨e, he_mem, he_eq⟩ := List.any_eq_true.mp (List.all_eq_true.mp hallPk.2 nk[i] hpk_mem)
+              have := exprEq_eq e _ he_eq; subst this
+              have hev := evalKeys_mem_eq db [] [y, nullRow] [x, nullRow] (k :: ks) (.col 0 0 nk[i]) he_mem hyeq
+              simpa [evalExpr, lookupCol] using hev
+            exact hNtUniq y hy x hx hnk_eq
         have hpos0_eq : ∀ (nr er : Row α),
             evalKeys db [[nr, er]] (k :: ks) = evalKeys db [[nr, nullRow]] (k :: ks) := by
           intro nr er
@@ -2183,22 +2064,9 @@ theorem eagerAggSelect_preRows {m : Mapping} {db : Tables α}
                 | cons b bs =>
                   have hb : b = a := hall b (List.mem_cons_of_mem a List.mem_cons_self); subst hb
                   exact absurd List.mem_cons_self (List.nodup_cons.mp hndf).1
-            have hfind_nt : (db nt).find? (fun nr => decide (fk.map (es.headD nullRow) = nk.map nr)) = some nr₀ := by
-              have haux : ∀ l : List (Row α), nr₀ ∈ l → (∀ r ∈ l, nk.map r = nk.map nr₀ → r = nr₀) →
-                  l.find? (fun nr => decide (fk.map (es.headD nullRow) = nk.map nr)) = some nr₀ := by
-                intro l hm hu
-                induction l with
-                | nil => cases hm
-                | cons x xs ih =>
-                  simp only [List.find?_cons]
-                  by_cases hx : fk.map (es.headD nullRow) = nk.map x
-                  · have hxeq : x = nr₀ := hu x List.mem_cons_self (hx.symm.trans hkeq₀)
-                    subst hxeq; simp only [decide_eq_true hx]
-                  · simp only [decide_eq_false hx]
-                    rcases List.mem_cons.mp hm with rfl | hxs
-                    · exact absurd hkeq₀ hx
-                    · exact ih hxs fun r hr => hu r (List.mem_cons_of_mem x hr)
-              exact haux (db nt) hnr₀ fun r hr heq => hNtUniq r hr nr₀ hnr₀ heq
+            have hfind_nt : (db nt).find? (fun nr => decide (fk.map (es.headD nullRow) = nk.map nr)) = some nr₀ :=
+              find?_unique_key (db nt) (nk.map) (fk.map (es.headD nullRow)) nr₀ hnr₀ hkeq₀.symm
+                fun r hr heq => hNtUniq r hr nr₀ hnr₀ heq
             rw [hfilt_nt, hfind_nt, List.map_singleton]
             congr 1
             exact evalItems_eager_eq db nr₀ es fk items hItemsAll hndInner
@@ -2214,39 +2082,13 @@ theorem eagerAggSelect_preRows {m : Mapping} {db : Tables α}
                 | none => [] := by
             apply flatMap_congr_left; intro es hes
             rw [List.filter_map, List.map_map]
-            have hne_es : es ≠ [] := by
-              have haux : ∀ (n : Nat) (xs : List (Row α)), xs.length ≤ n → ∀ g ∈ groupBy (fk.map) xs, g ≠ [] := by
-                intro n; induction n with
-                | zero => intro xs hl g hg; cases xs with | nil => simp [groupBy] at hg | cons _ _ => simp at hl
-                | succ m ih =>
-                  intro xs hl g hg; cases xs with
-                  | nil => simp [groupBy] at hg
-                  | cons x rest =>
-                    simp only [groupBy, List.mem_cons] at hg
-                    rcases hg with rfl | hr
-                    · exact List.cons_ne_nil _ _
-                    · exact ih _ (Nat.le_trans (List.length_filter_le _ _) (by simp at hl; omega)) g hr
-              exact haux edgesF.length edgesF (Nat.le_refl _) es hes
+            have hne_es : es ≠ [] := groupBy_nonempty (fk.map) edgesF es hes
             have hhd_mem : es.headD nullRow ∈ edgesF := by
-              have hsub : ∀ (n : Nat) (xs : List (Row α)), xs.length ≤ n → ∀ g ∈ groupBy (fk.map) xs, ∀ y ∈ g, y ∈ xs := by
-                intro n; induction n with
-                | zero => intro xs hl g hg; cases xs with | nil => simp [groupBy] at hg | cons _ _ => simp at hl
-                | succ m ih =>
-                  intro xs hl g hg y hy; cases xs with
-                  | nil => simp [groupBy] at hg
-                  | cons x rest =>
-                    simp only [groupBy, List.mem_cons] at hg
-                    rcases hg with rfl | hr
-                    · rcases List.mem_cons.mp hy with rfl | hf
-                      · exact List.mem_cons_self
-                      · exact List.mem_cons_of_mem x (List.mem_filter.mp hf).1
-                    · exact List.mem_cons_of_mem x
-                        (List.mem_filter.mp (ih _ (Nat.le_trans (List.length_filter_le _ _) (by simp at hl; omega)) g hr y hy)).1
               cases hes_eq : es with
               | nil => exact absurd hes_eq hne_es
               | cons er0 _ =>
                 simp only [List.headD_cons]
-                exact hsub edgesF.length edgesF (Nat.le_refl _) es hes er0 (hes_eq ▸ List.mem_cons_self)
+                exact groupBy_mem_subset (fk.map) edgesF es hes er0 (hes_eq ▸ List.mem_cons_self)
             exact hstep_g es hne_es (hcov _ hhd_mem)
           rw [hflat_lhs]
           have hperm_flat :
@@ -2257,18 +2099,8 @@ theorem eagerAggSelect_preRows {m : Mapping} {db : Tables α}
               ((((db nt).map bucketOf).filter fun b => !b.isEmpty).flatMap fun es =>
                 match (db nt).find? (fun nr => decide (fk.map (es.headD nullRow) = nk.map nr)) with
                 | some nr₀ => [evalBucket nr₀ es]
-                | none => []) := by
-            have hfm_perm : ∀ {γ δ : Type} {l₁ l₂ : List γ} (g : γ → List δ),
-                l₁.Perm l₂ → (l₁.flatMap g).Perm (l₂.flatMap g) := by
-              intro γ δ l₁ l₂ g hp
-              induction hp with
-              | nil => exact .nil
-              | cons x _ ih => exact List.Perm.append_left (g x) ih
-              | swap x y l =>
-                simp only [List.flatMap_cons, ← List.append_assoc]
-                exact List.Perm.append_right _ List.perm_append_comm
-              | trans _ _ ih1 ih2 => exact ih1.trans ih2
-            exact hfm_perm _ hperm_buckets
+                | none => []) :=
+            flatMap_perm _ hperm_buckets
           refine hperm_flat.trans ?_
           rw [List.filter_map, List.flatMap_map]
           have hrhs_eq :
@@ -2288,23 +2120,10 @@ theorem eagerAggSelect_preRows {m : Mapping} {db : Tables α}
               | cons er0 ers =>
                 have her0_eq : fk.map er0 = nk.map nr := by
                   have hmem0 : er0 ∈ bucketOf nr := hb ▸ List.mem_cons_self
-                  have := (List.mem_filter.mp hmem0).2
-                  exact of_decide_eq_true this
-                have hfind_nr : (db nt).find? (fun nr' => decide (fk.map er0 = nk.map nr')) = some nr := by
-                  have haux : ∀ l : List (Row α), nr ∈ l → (∀ r ∈ l, nk.map r = nk.map nr → r = nr) →
-                      l.find? (fun nr' => decide (fk.map er0 = nk.map nr')) = some nr := by
-                    intro l hm hu
-                    induction l with
-                    | nil => cases hm
-                    | cons x xs ih =>
-                      simp only [List.find?_cons]
-                      by_cases hx : fk.map er0 = nk.map x
-                      · have := hu x List.mem_cons_self (hx.symm.trans her0_eq); subst this; simp [hx]
-                      · simp only [decide_eq_false hx]
-                        rcases List.mem_cons.mp hm with rfl | hxs
-                        · exact absurd her0_eq hx
-                        · exact ih hxs fun r hr => hu r (List.mem_cons_of_mem x hr)
-                  exact haux (db nt) hnr fun r hr heq => hNtUniq r hr nr hnr heq
+                  exact of_decide_eq_true (List.mem_filter.mp hmem0).2
+                have hfind_nr : (db nt).find? (fun nr' => decide (fk.map er0 = nk.map nr')) = some nr :=
+                  find?_unique_key (db nt) (nk.map) (fk.map er0) nr hnr her0_eq.symm
+                    fun r hr heq => hNtUniq r hr nr hnr heq
                 simp only [List.headD_cons, hfind_nr]
             have hfm_sing : ∀ {γ δ : Type} (l : List γ) (f : γ → List δ) (g : γ → δ),
                 (∀ x ∈ l, f x = [g x]) → l.flatMap f = l.map g := by

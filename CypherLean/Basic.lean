@@ -441,6 +441,199 @@ theorem Forall2.groupBy_eq {R : β → γ → Prop} {k₁ : β → κ} {k₂ : �
         exact .cons (.cons hxy hsame) (ih _ _ hlt hdiff)
   exact aux xs.length xs ys (Nat.le_refl _) h
 
+theorem groupBy_nonempty [DecidableEq β] (key : γ → β) (xs : List γ) :
+    ∀ g ∈ groupBy key xs, g ≠ [] := by
+  have aux : ∀ (n : Nat) (xs : List γ), xs.length ≤ n → ∀ g ∈ groupBy key xs, g ≠ [] := by
+    intro n; induction n with
+    | zero =>
+      intro xs hl g hg
+      cases xs with
+      | nil => simp [groupBy] at hg
+      | cons _ _ => simp at hl
+    | succ m ih =>
+      intro xs hl g hg
+      cases xs with
+      | nil => simp [groupBy] at hg
+      | cons x rest =>
+        simp only [groupBy, List.mem_cons] at hg
+        rcases hg with rfl | hr
+        · exact List.cons_ne_nil _ _
+        · exact ih _ (Nat.le_trans (List.length_filter_le _ _) (by simp at hl; omega)) g hr
+  exact aux xs.length xs (Nat.le_refl _)
+
+theorem groupBy_mem_subset [DecidableEq β] (key : γ → β) (xs : List γ) :
+    ∀ g ∈ groupBy key xs, ∀ y ∈ g, y ∈ xs := by
+  have aux : ∀ (n : Nat) (xs : List γ), xs.length ≤ n → ∀ g ∈ groupBy key xs, ∀ y ∈ g, y ∈ xs := by
+    intro n; induction n with
+    | zero =>
+      intro xs hl g hg
+      cases xs with
+      | nil => simp [groupBy] at hg
+      | cons _ _ => simp at hl
+    | succ m ih =>
+      intro xs hl g hg y hy
+      cases xs with
+      | nil => simp [groupBy] at hg
+      | cons x rest =>
+        simp only [groupBy, List.mem_cons] at hg
+        rcases hg with rfl | hr
+        · rcases List.mem_cons.mp hy with rfl | hf
+          · exact List.mem_cons_self
+          · exact List.mem_cons_of_mem x (List.mem_filter.mp hf).1
+        · exact List.mem_cons_of_mem x
+            (List.mem_filter.mp (ih _ (Nat.le_trans (List.length_filter_le _ _) (by simp at hl; omega)) g hr y hy)).1
+  exact aux xs.length xs (Nat.le_refl _)
+
+theorem groupBy_map [DecidableEq κ] (f : γ → κ) (g : β → γ) (xs : List β) :
+    groupBy f (xs.map g) = (groupBy (fun x => f (g x)) xs).map (List.map g) := by
+  have aux : ∀ (n : Nat) (xs : List β), xs.length ≤ n →
+      groupBy f (xs.map g) = (groupBy (fun x => f (g x)) xs).map (List.map g) := by
+    intro n; induction n with
+    | zero =>
+      intro xs hl
+      cases xs with
+      | nil => simp [groupBy]
+      | cons _ _ => simp at hl
+    | succ m ih =>
+      intro xs hl
+      cases xs with
+      | nil => simp [groupBy]
+      | cons x rest =>
+        simp only [List.map_cons, groupBy]
+        have hf1 : (rest.map g).filter (fun y => decide (f y = f (g x))) =
+            (rest.filter (fun y => decide (f (g y) = f (g x)))).map g := by
+          rw [List.filter_map]; rfl
+        have hf2 : (rest.map g).filter (fun y => !decide (f y = f (g x))) =
+            (rest.filter (fun y => !decide (f (g y) = f (g x)))).map g := by
+          rw [List.filter_map]; rfl
+        rw [hf1, hf2]
+        congr 1
+        exact ih _ (Nat.le_trans (List.length_filter_le _ _) (by simp at hl; omega))
+  exact aux xs.length xs (Nat.le_refl _)
+
+theorem groupBy_congr_key_iff [DecidableEq κ₁] [DecidableEq κ₂]
+    (k₁ : γ → κ₁) (k₂ : γ → κ₂) (xs : List γ)
+    (h : ∀ x ∈ xs, ∀ y ∈ xs, k₁ x = k₁ y ↔ k₂ x = k₂ y) :
+    groupBy k₁ xs = groupBy k₂ xs := by
+  have aux : ∀ (n : Nat) (xs : List γ), xs.length ≤ n →
+      (∀ x ∈ xs, ∀ y ∈ xs, k₁ x = k₁ y ↔ k₂ x = k₂ y) →
+      groupBy k₁ xs = groupBy k₂ xs := by
+    intro n; induction n with
+    | zero =>
+      intro xs hl _
+      cases xs with
+      | nil => simp [groupBy]
+      | cons _ _ => simp at hl
+    | succ m ih =>
+      intro xs hl hiff
+      cases xs with
+      | nil => simp [groupBy]
+      | cons x rest =>
+        simp only [groupBy]
+        have hf1 : rest.filter (fun y => decide (k₁ y = k₁ x)) =
+            rest.filter (fun y => decide (k₂ y = k₂ x)) :=
+          List.filter_congr fun y hy => by
+            apply Bool.eq_iff_iff.mpr
+            simp only [decide_eq_true_eq]
+            exact hiff y (List.mem_cons_of_mem x hy) x List.mem_cons_self
+        have hf2 : rest.filter (fun y => !decide (k₁ y = k₁ x)) =
+            rest.filter (fun y => !decide (k₂ y = k₂ x)) :=
+          List.filter_congr fun y hy => by
+            apply Bool.eq_iff_iff.mpr
+            simp only [Bool.not_eq_true', decide_eq_false_iff_not]
+            exact not_congr (hiff y (List.mem_cons_of_mem x hy) x List.mem_cons_self)
+        rw [hf1, hf2]
+        congr 1
+        exact ih _ (Nat.le_trans (List.length_filter_le _ _) (by simp at hl; omega))
+          fun a ha b hb => hiff a (List.mem_cons_of_mem x (List.mem_filter.mp ha).1)
+            b (List.mem_cons_of_mem x (List.mem_filter.mp hb).1)
+  exact aux xs.length xs (Nat.le_refl _) h
+
+theorem groupBy_congr_fun [DecidableEq κ] (k₁ k₂ : γ → κ) (xs : List γ)
+    (h : ∀ x ∈ xs, k₁ x = k₂ x) :
+    groupBy k₁ xs = groupBy k₂ xs :=
+  groupBy_congr_key_iff k₁ k₂ xs fun x hx y hy => by rw [h x hx, h y hy]
+
+theorem groupBy_filter_of_key_det [DecidableEq κ] (key : γ → κ) (P : γ → Bool) (xs : List γ)
+    (hP : ∀ x ∈ xs, ∀ y ∈ xs, key x = key y → P x = P y) :
+    groupBy key (xs.filter P) =
+      (groupBy key xs).filter (fun g => match g with | [] => false | x :: _ => P x) := by
+  have aux : ∀ (n : Nat) (xs : List γ), xs.length ≤ n →
+      (∀ x ∈ xs, ∀ y ∈ xs, key x = key y → P x = P y) →
+      groupBy key (xs.filter P) =
+        (groupBy key xs).filter (fun g => match g with | [] => false | x :: _ => P x) := by
+    intro n; induction n with
+    | zero =>
+      intro xs hl _
+      cases xs with
+      | nil => simp [groupBy]
+      | cons _ _ => simp at hl
+    | succ m ih =>
+      intro xs hl hP'
+      cases xs with
+      | nil => simp [groupBy]
+      | cons x rest =>
+        simp only [List.filter_cons, groupBy]
+        have hlen_rem : (rest.filter fun y => !decide (key y = key x)).length ≤ m :=
+          Nat.le_trans (List.length_filter_le _ _) (by simp at hl; omega)
+        have hP_rem : ∀ a ∈ rest.filter (fun y => !decide (key y = key x)),
+            ∀ b ∈ rest.filter (fun y => !decide (key y = key x)), key a = key b → P a = P b :=
+          fun a ha b hb => hP' a (List.mem_cons_of_mem x (List.mem_filter.mp ha).1)
+            b (List.mem_cons_of_mem x (List.mem_filter.mp hb).1)
+        by_cases hPx : P x = true
+        · simp only [hPx, ↓reduceIte, groupBy]
+          have hsame : (rest.filter P).filter (fun y => decide (key y = key x)) =
+              rest.filter (fun y => decide (key y = key x)) := by
+            rw [List.filter_filter]
+            apply List.filter_congr; intro y hy
+            cases hdec : decide (key y = key x) with
+            | false => simp
+            | true =>
+              have heq := of_decide_eq_true hdec
+              have hPy := hP' y (List.mem_cons_of_mem x hy) x List.mem_cons_self heq
+              simp [hPy, hPx]
+          have hdiff : (rest.filter P).filter (fun y => !decide (key y = key x)) =
+              (rest.filter (fun y => !decide (key y = key x))).filter P := by
+            rw [List.filter_filter, List.filter_filter]
+            apply List.filter_congr; intro y _
+            exact Bool.and_comm _ _
+          rw [hsame, hdiff]
+          congr 1
+          exact ih _ hlen_rem hP_rem
+        · have hPxF : P x = false := Bool.eq_false_iff.mpr hPx
+          simp only [hPxF, Bool.false_eq_true, ↓reduceIte]
+          have hdrop : rest.filter P = (rest.filter (fun y => !decide (key y = key x))).filter P := by
+            rw [List.filter_filter]
+            apply List.filter_congr; intro y hy
+            cases hPy : P y with
+            | false => simp
+            | true =>
+              have hne : key y ≠ key x := fun heq => by
+                have := hP' y (List.mem_cons_of_mem x hy) x List.mem_cons_self heq
+                rw [hPy, hPxF] at this; cases this
+              simp [hne]
+          rw [hdrop]
+          exact ih _ hlen_rem hP_rem
+  exact aux xs.length xs (Nat.le_refl _) hP
+
+theorem flatMap_congr_left {l : List α} {f g : α → List β}
+    (h : ∀ x ∈ l, f x = g x) : l.flatMap f = l.flatMap g := by
+  induction l with
+  | nil => rfl
+  | cons x xs ih =>
+    simp only [List.flatMap_cons, h x List.mem_cons_self,
+      ih (fun y hy => h y (List.mem_cons_of_mem x hy))]
+
+theorem flatMap_perm {l₁ l₂ : List α} (g : α → List β)
+    (hp : l₁.Perm l₂) : (l₁.flatMap g).Perm (l₂.flatMap g) := by
+  induction hp with
+  | nil => exact .nil
+  | cons x _ ih => exact List.Perm.append_left (g x) ih
+  | swap x y _ =>
+    simp only [List.flatMap_cons, ← List.append_assoc]
+    exact List.Perm.append_right _ List.perm_append_comm
+  | trans _ _ ih1 ih2 => exact ih1.trans ih2
+
 /-! ## Except helpers -/
 
 def ensure (condition : Bool) (message : String) : Except String Unit :=

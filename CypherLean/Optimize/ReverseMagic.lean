@@ -1434,7 +1434,473 @@ private theorem holdsAll_extractTargetSeedFilters (db : Tables α)
     · rw [if_neg hcond]
       simpa [extractTargetSeedFilters] using holdsAll_extractTargetSeedFilters db sr fwdMrow tr htgt es hf.2
 
-set_option maxHeartbeats 600000 in
+private theorem isUnfilteredNodeSeed_destr {tt : String} {tk : List String} {seed : Select}
+    (h : isUnfilteredNodeSeed tt tk seed = true) :
+    ∃ (sd : Bool) (sfilt : List Expr),
+      seed = .mk sd (mkSeedItems (tk.map (Expr.col 0 0))) [.item (.table tt)] sfilt none [] 0 none ∧
+      sfilt.all (isKeyIsNotNull tk) = true := by
+  unfold isUnfilteredNodeSeed at h
+  cases seed with
+  | unionAll _ _ _ => cases h
+  | mk sd sitems sfroms sfilt sgrp sord soff slim =>
+    cases sfroms with
+    | nil => cases h
+    | cons sf1 srest =>
+      cases srest with
+      | cons _ _ => simp at h
+      | nil =>
+        cases sf1 with
+        | leftJoin _ _ => cases h
+        | item sit =>
+          cases sit with
+          | table st' =>
+            cases sgrp with
+            | some _ => cases h
+            | none =>
+              cases sord with
+              | cons _ _ => cases h
+              | nil =>
+                cases soff with
+                | succ _ => cases h
+                | zero =>
+                  cases slim with
+                  | some _ => cases h
+                  | none =>
+                    simp only [Bool.and_eq_true, beq_iff_eq] at h
+                    obtain ⟨⟨hst'_eq, hsitems⟩, hsfilt⟩ := h
+                    subst st'
+                    exact ⟨sd, sfilt, by rw [isSeedItemList_eq hsitems], hsfilt⟩
+          | _ => cases h
+
+private theorem mem_evalRecTrail_rmTagTarget (edges targets : List (Row α))
+    (near far eid : List String) (tk : List String)
+    (seedKey : List (Option α)) (row : Row α)
+    (hmem : row ∈ evalRecTrail edges targets near far eid tk 1 seedKey [] []) :
+    ∃ a ∈ targets, row = rmTagTarget a := by
+  unfold evalRecTrail at hmem
+  split at hmem
+  · cases hmem
+  · simp only [List.mem_flatMap, List.mem_range'_1] at hmem
+    obtain ⟨k, hk, hrk⟩ := hmem
+    cases k with
+    | zero => omega
+    | succ k' =>
+      have hrec : ∀ (n : Nat) (cur : List (Option α)) (u : List (List (Option α))) (r : Row α),
+          r ∈ recTrailStep edges targets near far eid tk n cur u →
+          ∃ a ∈ targets, r = rmTagTarget a := by
+        intro n; induction n with
+        | zero => intro _ _ _ h; cases h
+        | succ n' ihn =>
+          cases n' with
+          | zero =>
+            intro cur u r hr
+            simp only [recTrailStep, List.mem_flatMap] at hr
+            obtain ⟨er, _, hr⟩ := hr
+            split at hr
+            · simp only [List.mem_map, List.mem_filter] at hr
+              obtain ⟨a, ⟨ha, _⟩, rfl⟩ := hr; exact ⟨a, ha, rfl⟩
+            · cases hr
+          | succ n'' =>
+            intro cur u r hr
+            simp only [recTrailStep, List.mem_flatMap] at hr
+            obtain ⟨er, _, hr⟩ := hr
+            split at hr
+            · simp only [List.mem_flatMap, List.mem_filter] at hr
+              obtain ⟨a, _, hr'⟩ := hr; exact ihn _ _ r hr'
+            · cases hr
+      exact hrec (k' + 1) _ _ row hrk
+
+private theorem sum_map_filter_eq_of_zero {γ : Type} (xs : List γ) (P : γ → Bool) (g : γ → Nat)
+    (hg : ∀ x ∈ xs, g x ≠ 0 → P x = true) :
+    ((xs.filter P).map g).sum = (xs.map g).sum := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih =>
+    simp only [List.filter_cons, List.map_cons, List.sum_cons]
+    cases hpx : P x with
+    | true =>
+      simp only [↓reduceIte, List.map_cons, List.sum_cons,
+        ih (fun y hy => hg y (List.mem_cons_of_mem x hy))]
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      have hgx : g x = 0 := by
+        cases h : g x with
+        | zero => rfl
+        | succ _ =>
+          have := hg x List.mem_cons_self (by omega)
+          rw [hpx] at this; cases this
+      rw [hgx, Nat.zero_add, ih (fun y hy => hg y (List.mem_cons_of_mem x hy))]
+
+private theorem count_filter_map_eq (db : Tables α) (lvs : List (Level α))
+    (flt : List Expr) (its : List (Expr × String)) (out : OutRow α) :
+    ((lvs.filter fun lv => holdsAll db [lv] flt).map fun lv => evalItems db [lv] [lv] its).count out =
+    (lvs.map fun lv => if holdsAll db [lv] flt then some (evalItems db [lv] [lv] its) else none).count (some out) := by
+  induction lvs with
+  | nil => rfl
+  | cons lv rest ih =>
+    simp only [List.filter_cons, List.map_cons]
+    cases holdsAll db [lv] flt
+    · simp [ih]
+    · simp only [↓reduceIte, List.map_cons, List.count_cons, beq_iff_eq, Option.some.injEq, ih]
+
+private theorem holdsAll_isKeyIsNotNull (db : Tables α) (tk : List String) (r : Row α)
+    (hNonNull : ∀ k ∈ tk, (r k).isSome = true) (fs : List Expr)
+    (hfs : fs.all (isKeyIsNotNull tk) = true) :
+    holdsAll db [[r]] fs = true := by
+  induction fs with
+  | nil => rfl
+  | cons f rest ih =>
+    simp only [List.all_cons, Bool.and_eq_true] at hfs
+    have hf1 := hfs.1
+    cases f with
+    | isNotNull e =>
+      cases e with
+      | col l p k =>
+        cases l <;> cases p <;> try cases hf1
+        obtain ⟨k', hk', hkeq⟩ := List.any_eq_true.mp hf1
+        simp only [beq_iff_eq] at hkeq; subst hkeq
+        simp only [holdsAll, evalExpr, lookupCol, List.getElem?_cons_zero,
+          isTrue, truthOf, Option.some_bind, Scalar.truth_ofBool,
+          hNonNull k' hk', beq_self_eq_true, Bool.true_and]
+        exact ih hfs.2
+      | _ => cases hf1
+    | _ => cases hf1
+
+private theorem reverseMagic_count_fwd (db : Tables α) (sd : Bool)
+    (items : List (Expr × String)) (et : String) (near far eid : List String) (tt : String)
+    (tk tc : List String) (sfilt filter : List Expr) (out : OutRow α)
+    (hTgtNd : (db tt).Nodup)
+    (hUniq : ∀ r₁ ∈ db tt, ∀ r₂ ∈ db tt, tk.map r₁ = tk.map r₂ → r₁ = r₂)
+    (hUniqFar : ∀ er ∈ db et, ∃ tr ∈ db tt,
+      (db tt).filter (fun t => keyEq (far.map er) (tk.map t)) = [tr])
+    (hkey_ok : ∀ r ∈ db tt, (!((tk.map r).any Option.isNone || (tk.map r).isEmpty)) = true)
+    (hkeyEq_iff_eq : ∀ r₁ ∈ db tt, ∀ r₂ ∈ db tt, keyEq (tk.map r₁) (tk.map r₂) = true ↔ r₁ = r₂)
+    (hndMk : ((List.range tk.length).map fun i => "__mk" ++ toString i).Nodup)
+    (hJoinEqs : hasAllMagicJoinEqs tk filter = true)
+    (hfwd_seed : (evalSelect db [] (.mk sd (mkSeedItems (tk.map (Expr.col 0 0)))
+        [.item (.table tt)] sfilt none [] 0 none)).map (fun row =>
+          (List.range tk.length).map fun i => lookupCell row ("__mk" ++ toString i)) =
+        (db tt).map (tk.map)) :
+    let fwdTrail : Item := .magicRecTrail
+      (.mk sd (mkSeedItems (tk.map (Expr.col 0 0))) [.item (.table tt)] sfilt none [] 0 none)
+      et near far eid tt tk tc 1 []
+    let out₁ := ((evalFroms db [] [.item (.table tt), .item fwdTrail] [[]]).filter
+      fun lv => holdsAll db [lv] filter).map fun lv => evalItems db [lv] [lv] items
+    let canRow (sr tr : Row α) : Row α := mkMagicRow tk.length (tk.map sr) (rmTagTarget tr)
+    let cell (sr tr : Row α) : Option (OutRow α) :=
+      if holdsAll db [[sr, canRow sr tr]] filter then
+        some (evalItems db [[sr, canRow sr tr]] [[sr, canRow sr tr]] items)
+      else none
+    out₁.count out =
+      ((db tt).map fun sr =>
+        ((db tt).map fun tr =>
+          if cell sr tr = some out then totalTrailCount (db et) near far eid (tk.map sr) (tk.map tr) else 0).sum).sum := by
+  intro fwdTrail out₁ canRow cell
+  dsimp only [out₁, fwdTrail]
+  rw [count_filter_map_eq]
+  simp only [evalFroms, evalItem, evalKeyFilters, evalRecTrailKeyFiltered,
+    List.isEmpty_nil, ↓reduceIte, List.flatMap_cons, List.flatMap_nil,
+    List.append_nil, List.nil_append, List.map_flatMap, List.map_map,
+    List.flatMap_map, List.flatMap_assoc]
+  rw [count_flatMap]
+  congr 1; apply List.map_congr_left; intro sr hsr
+  have hfm_seed : ∀ (g : List (Option α) → List (Option (OutRow α))),
+      (evalSelect db [] (.mk sd (mkSeedItems (tk.map (Expr.col 0 0)))
+        [.item (.table tt)] sfilt none [] 0 none)).flatMap
+        (fun row => g ((List.range tk.length).map fun i => lookupCell row ("__mk" ++ toString i))) =
+      (db tt).flatMap fun sr' => g (tk.map sr') := by
+    intro g; rw [← List.flatMap_map, hfwd_seed, List.flatMap_map]
+  change List.count (some out) ((evalSelect db [] (.mk sd (mkSeedItems (tk.map (Expr.col 0 0)))
+    [.item (.table tt)] sfilt none [] 0 none)).flatMap fun row =>
+    let sk := (List.range tk.length).map fun i => lookupCell row ("__mk" ++ toString i)
+    (evalRecTrail (db et) (db tt) near far eid tk 1 sk [] []).map fun r =>
+      let mrow := mkMagicRow tk.length sk r
+      if holdsAll db [[sr, mrow]] filter then
+        some (evalItems db [[sr, mrow]] [[sr, mrow]] items)
+      else none) = _
+  rw [hfm_seed (fun sk =>
+    (evalRecTrail (db et) (db tt) near far eid tk 1 sk [] []).map fun r =>
+      let mrow := mkMagicRow tk.length sk r
+      if holdsAll db [[sr, mrow]] filter then
+        some (evalItems db [[sr, mrow]] [[sr, mrow]] items)
+      else none)]
+  rw [count_flatMap]
+  have hinner : ∀ sr' ∈ db tt,
+      ((evalRecTrail (db et) (db tt) near far eid tk 1 (tk.map sr') [] []).map fun r =>
+        let mrow := mkMagicRow tk.length (tk.map sr') r
+        if holdsAll db [[sr, mrow]] filter then
+          some (evalItems db [[sr, mrow]] [[sr, mrow]] items)
+        else none).count (some out) =
+      if keyEq (tk.map sr') (tk.map sr) = true then
+        ((db tt).map fun tr =>
+          if cell sr tr = some out then totalTrailCount (db et) near far eid (tk.map sr) (tk.map tr) else 0).sum
+      else 0 := by
+    intro sr' hsr'
+    by_cases heq : sr' = sr
+    · subst heq
+      rw [if_pos ((hkeyEq_iff_eq sr' hsr' sr' hsr').mpr rfl)]
+      exact count_map_evalRecTrail (db et) (db tt) near far eid tk hTgtNd hUniqFar
+        (tk.map sr') (hkey_ok sr' hsr') _ (some out)
+    · rw [if_neg (fun hk => heq ((hkeyEq_iff_eq sr' hsr' sr hsr).mp hk))]
+      rw [List.count_eq_zero]
+      intro hmem
+      obtain ⟨r, _, hval⟩ := List.mem_map.mp hmem
+      dsimp only at hval
+      split at hval
+      · rename_i hhold
+        have hsk := hasAllMagicJoinEqs_implies_eq db tk hndMk sr (tk.map sr')
+          (by simp) r filter hJoinEqs hhold
+        exact heq (hUniq sr' hsr' sr hsr hsk)
+      · cases hval
+  rw [List.map_congr_left hinner]
+  exact sum_map_ite_unique (db tt) hTgtNd (fun x => keyEq (tk.map x) (tk.map sr) = true) _ sr hsr
+    (fun x hx => hkeyEq_iff_eq x hx sr hsr)
+
+private theorem reverseMagic_count_rev (db : Tables α)
+    (items : List (Expr × String)) (et : String) (near far eid : List String) (tt : String)
+    (tk : List String) (filter : List Expr) (out : OutRow α)
+    (hTgtNd : (db tt).Nodup)
+    (hUniqNear : ∀ er ∈ db et, ∃ sr ∈ db tt,
+      (db tt).filter (fun s => keyEq (near.map er) (tk.map s)) = [sr])
+    (hkey_ok : ∀ r ∈ db tt, (!((tk.map r).any Option.isNone || (tk.map r).isEmpty)) = true)
+    (hkeyEq_iff_eq : ∀ r₁ ∈ db tt, ∀ r₂ ∈ db tt, keyEq (tk.map r₁) (tk.map r₂) = true ↔ r₁ = r₂)
+    (hndMk : ((List.range tk.length).map fun i => "__mk" ++ toString i).Nodup)
+    (hItems : itemsAllCols none (rmColPred tk.length) 1 items = true)
+    (hFilter : exprsAllCols none (rmColPred tk.length) 1 filter = true)
+    (hrev_seed :
+      let tgtFilters := extractTargetSeedFilters filter
+      let revCond := tgtFilters ++ tk.map fun k => Expr.isNotNull (.col 0 0 k)
+      (evalSelect db [] (.mk true (mkSeedItems (tk.map (Expr.col 0 0)))
+        [.item (.table tt)] revCond none [] 0 none)).map (fun row =>
+          (List.range tk.length).map fun i => lookupCell row ("__mk" ++ toString i)) =
+        ((db tt).filter fun r => holdsAll db [[r]] tgtFilters).map (tk.map)) :
+    let f := remapForwardToReverse tk
+    let items' := itemsMapCols none f 1 items
+    let filter' := revMagicJoinConds tk ++ exprsMapCols none f 1 filter
+    let tgtFilters := extractTargetSeedFilters filter
+    let revCond := tgtFilters ++ tk.map fun k => Expr.isNotNull (.col 0 0 k)
+    let revSeed : Select := .mk true (mkSeedItems (tk.map (Expr.col 0 0)))
+      [.item (.table tt)] revCond none [] 0 none
+    let revTrail : Item := .magicRecTrail revSeed et far near eid tt tk tk 1 []
+    let out₂ := ((evalFroms db [] [.item (.table tt), .item revTrail, .item (.table tt)] [[]]).filter
+      fun lv => holdsAll db [lv] filter').map fun lv => evalItems db [lv] [lv] items'
+    let canRow (sr tr : Row α) : Row α := mkMagicRow tk.length (tk.map sr) (rmTagTarget tr)
+    let cell (sr tr : Row α) : Option (OutRow α) :=
+      if holdsAll db [[sr, canRow sr tr]] filter then
+        some (evalItems db [[sr, canRow sr tr]] [[sr, canRow sr tr]] items)
+      else none
+    out₂.count out =
+      ((db tt).map fun sr =>
+        ((db tt).map fun tr =>
+          if cell sr tr = some out then totalTrailCount (db et) far near eid (tk.map tr) (tk.map sr) else 0).sum).sum := by
+  intro f items' filter' tgtFilters revCond revSeed revTrail out₂ canRow cell
+  have hrel_sr_tr : ∀ (sr tr : Row α) (revMrow : Row α),
+      FwdToRevRel tk 1 [[sr, canRow sr tr]] [[sr, revMrow, tr]] := by
+    intro sr tr revMrow
+    refine ⟨rfl, Nat.zero_lt_one, fun l hl => by
+      cases l with | zero => exact absurd rfl hl | succ _ => rfl,
+     fun lv₁ lv₂ h1 h2 => by
+      simp only [List.getElem?_cons_zero, Option.some.injEq] at h1 h2
+      subst h1; subst h2
+      refine ⟨sr, canRow sr tr, revMrow, tr, rfl, rfl, fun i hi => ?_, fun c rest hstrip => ?_⟩
+      · simp only [canRow]
+        rw [mkMagicRow_mk tk.length (tk.map sr) (rmTagTarget tr) hndMk i hi,
+          List.getElem?_map, List.getElem?_eq_getElem hi]
+        rfl
+      · simp only [canRow]
+        rw [mkMagicRow_target tk.length (tk.map sr) (rmTagTarget tr) c (by simp [hstrip])]
+        exact rmTagTarget_strip hstrip⟩
+  dsimp only [out₂, revTrail, revSeed]
+  rw [count_filter_map_eq]
+  simp only [evalFroms, evalItem, evalKeyFilters, evalRecTrailKeyFiltered,
+    List.isEmpty_nil, ↓reduceIte, List.flatMap_cons, List.flatMap_nil,
+    List.append_nil, List.nil_append, List.map_flatMap, List.map_map,
+    List.flatMap_map, List.flatMap_assoc]
+  rw [count_flatMap]
+  congr 1; apply List.map_congr_left; intro sr hsr
+  have hfm_seed : ∀ (g : List (Option α) → List (Option (OutRow α))),
+      (evalSelect db [] (.mk true (mkSeedItems (tk.map (Expr.col 0 0)))
+        [.item (.table tt)] revCond none [] 0 none)).flatMap
+        (fun row => g ((List.range tk.length).map fun i => lookupCell row ("__mk" ++ toString i))) =
+      ((db tt).filter fun r => holdsAll db [[r]] tgtFilters).flatMap fun tr' => g (tk.map tr') := by
+    intro g; rw [← List.flatMap_map, hrev_seed, List.flatMap_map]
+  change List.count (some out) ((evalSelect db [] (.mk true (mkSeedItems (tk.map (Expr.col 0 0)))
+    [.item (.table tt)] revCond none [] 0 none)).flatMap fun row =>
+    let sk := (List.range tk.length).map fun i => lookupCell row ("__mk" ++ toString i)
+    (evalRecTrail (db et) (db tt) far near eid tk 1 sk [] []).flatMap fun a_row =>
+      (db tt).map fun tr =>
+        let revMrow := mkMagicRow tk.length sk a_row
+        if holdsAll db [[sr, revMrow, tr]] filter' then
+          some (evalItems db [[sr, revMrow, tr]] [[sr, revMrow, tr]] items')
+        else none) = _
+  rw [hfm_seed (fun sk =>
+    (evalRecTrail (db et) (db tt) far near eid tk 1 sk [] []).flatMap fun a_row =>
+      (db tt).map fun tr =>
+        let revMrow := mkMagicRow tk.length sk a_row
+        if holdsAll db [[sr, revMrow, tr]] filter' then
+          some (evalItems db [[sr, revMrow, tr]] [[sr, revMrow, tr]] items')
+        else none)]
+  rw [count_flatMap]
+  have hmid : ∀ tr' ∈ (db tt).filter (fun r => holdsAll db [[r]] tgtFilters),
+      ((evalRecTrail (db et) (db tt) far near eid tk 1 (tk.map tr') [] []).flatMap fun a_row =>
+        (db tt).map fun tr =>
+          let revMrow := mkMagicRow tk.length (tk.map tr') a_row
+          if holdsAll db [[sr, revMrow, tr]] filter' then
+            some (evalItems db [[sr, revMrow, tr]] [[sr, revMrow, tr]] items')
+          else none).count (some out) =
+      if cell sr tr' = some out then
+        totalTrailCount (db et) far near eid (tk.map tr') (tk.map sr)
+      else 0 := by
+    intro tr' htr'_f
+    have htr' : tr' ∈ db tt := (List.mem_filter.mp htr'_f).1
+    rw [count_flatMap]
+    have hmap_eq : ∀ (rows : List (Row α)) (a_row : Row α),
+        (rows.map fun tr =>
+          let revMrow := mkMagicRow tk.length (tk.map tr') a_row
+          if holdsAll db [[sr, revMrow, tr]] filter' then
+            some (evalItems db [[sr, revMrow, tr]] [[sr, revMrow, tr]] items')
+          else none).count (some out) =
+        ((rows.map fun tr =>
+          if (let revMrow := mkMagicRow tk.length (tk.map tr') a_row
+              holdsAll db [[sr, revMrow, tr]] filter' &&
+              decide (evalItems db [[sr, revMrow, tr]] [[sr, revMrow, tr]] items' = out))
+          then 1 else 0).sum) := by
+      intro rows a_row
+      induction rows with
+      | nil => rfl
+      | cons tr rest ih =>
+        simp only [List.map_cons, List.count_cons, List.sum_cons, ih]
+        by_cases hh : holdsAll db [[sr, mkMagicRow tk.length (tk.map tr') a_row, tr]] filter' = true <;>
+          by_cases he : evalItems db [[sr, mkMagicRow tk.length (tk.map tr') a_row, tr]]
+            [[sr, mkMagicRow tk.length (tk.map tr') a_row, tr]] items' = out <;>
+          simp [hh, he, Nat.add_comm]
+    have hstep_tr :
+        ((evalRecTrail (db et) (db tt) far near eid tk 1 (tk.map tr') [] []).map fun a_row =>
+          ((db tt).map fun tr =>
+            let revMrow := mkMagicRow tk.length (tk.map tr') a_row
+            if holdsAll db [[sr, revMrow, tr]] filter' then
+              some (evalItems db [[sr, revMrow, tr]] [[sr, revMrow, tr]] items')
+            else none).count (some out)).sum =
+        ((evalRecTrail (db et) (db tt) far near eid tk 1 (tk.map tr') [] []).map fun a_row =>
+          if (let revMrow := mkMagicRow tk.length (tk.map tr') a_row
+              holdsAll db [[sr, revMrow, tr']] filter' &&
+              decide (evalItems db [[sr, revMrow, tr']] [[sr, revMrow, tr']] items' = out))
+          then (some out) else none).count (some out) := by
+      have htr_collapse : ∀ a_row ∈ evalRecTrail (db et) (db tt) far near eid tk 1 (tk.map tr') [] [],
+          ((db tt).map fun tr =>
+            let revMrow := mkMagicRow tk.length (tk.map tr') a_row
+            if holdsAll db [[sr, revMrow, tr]] filter' then
+              some (evalItems db [[sr, revMrow, tr]] [[sr, revMrow, tr]] items')
+            else none).count (some out) =
+          if (let revMrow := mkMagicRow tk.length (tk.map tr') a_row
+              holdsAll db [[sr, revMrow, tr']] filter' &&
+              decide (evalItems db [[sr, revMrow, tr']] [[sr, revMrow, tr']] items' = out))
+          then 1 else 0 := by
+        intro a_row ha_mem
+        obtain ⟨a, _, rfl⟩ := mem_evalRecTrail_rmTagTarget (db et) (db tt) far near eid tk (tk.map tr') a_row ha_mem
+        rw [hmap_eq (db tt)]
+        have htr_only : ∀ tr ∈ db tt,
+            (if (let revMrow := mkMagicRow tk.length (tk.map tr') (rmTagTarget a)
+                 holdsAll db [[sr, revMrow, tr]] filter' &&
+                 decide (evalItems db [[sr, revMrow, tr]] [[sr, revMrow, tr]] items' = out))
+             then 1 else 0) =
+            if keyEq (tk.map tr) (tk.map tr') = true then
+              (if (let revMrow := mkMagicRow tk.length (tk.map tr') (rmTagTarget a)
+                   holdsAll db [[sr, revMrow, tr]] filter' &&
+                   decide (evalItems db [[sr, revMrow, tr]] [[sr, revMrow, tr]] items' = out))
+               then 1 else 0)
+            else 0 := by
+          intro tr htr
+          by_cases hteq : tr = tr'
+          · subst hteq
+            rw [if_pos ((hkeyEq_iff_eq tr htr tr htr).mpr rfl)]
+          · rw [if_neg (fun hk => hteq ((hkeyEq_iff_eq tr htr tr' htr').mp hk))]
+            have hf' : holdsAll db [[sr, mkMagicRow tk.length (tk.map tr') (rmTagTarget a), tr]] filter' = false := by
+              simp only [filter', holdsAll_append,
+                holdsAll_revMagicJoinConds db tk hndMk sr tr a (tk.map tr') (by simp)]
+              have hne : keyEq (tk.map tr) (tk.map tr') = false := by
+                apply Bool.eq_false_iff.mpr; intro hkeq
+                exact hteq ((hkeyEq_iff_eq tr htr tr' htr').mp hkeq)
+              simp [hne]
+            simp [hf']
+        rw [List.map_congr_left htr_only]
+        exact sum_map_ite_unique (db tt) hTgtNd (fun x => keyEq (tk.map x) (tk.map tr') = true) _ tr' htr'
+          (fun x hx => hkeyEq_iff_eq x hx tr' htr')
+      rw [List.map_congr_left htr_collapse]
+      clear htr_collapse hmap_eq
+      generalize evalRecTrail (db et) (db tt) far near eid tk 1 (tk.map tr') [] [] = rows
+      induction rows with
+      | nil => rfl
+      | cons r rs ih =>
+        simp only [List.map_cons, List.sum_cons, List.count_cons, ih]
+        cases (holdsAll db [[sr, mkMagicRow tk.length (tk.map tr') r, tr']] filter' &&
+            decide (evalItems db [[sr, mkMagicRow tk.length (tk.map tr') r, tr']]
+              [[sr, mkMagicRow tk.length (tk.map tr') r, tr']] items' = out)) <;>
+          simp [Nat.add_comm]
+    rw [hstep_tr]
+    rw [count_map_evalRecTrail (db et) (db tt) far near eid tk hTgtNd hUniqNear
+      (tk.map tr') (hkey_ok tr' htr') _ (some out)]
+    have ha_only : ∀ a ∈ db tt,
+        (if (if (let revMrow := mkMagicRow tk.length (tk.map tr') (rmTagTarget a)
+                 holdsAll db [[sr, revMrow, tr']] filter' &&
+                 decide (evalItems db [[sr, revMrow, tr']] [[sr, revMrow, tr']] items' = out))
+             then some out else none) = some out
+         then totalTrailCount (db et) far near eid (tk.map tr') (tk.map a) else 0) =
+        if keyEq (tk.map a) (tk.map sr) = true then
+          (if cell sr tr' = some out then totalTrailCount (db et) far near eid (tk.map tr') (tk.map sr) else 0)
+        else 0 := by
+      intro a ha
+      let revMrow := mkMagicRow tk.length (tk.map tr') (rmTagTarget a)
+      have hflt_eq : holdsAll db [[sr, revMrow, tr']] (exprsMapCols none f 1 filter) =
+          holdsAll db [[sr, canRow sr tr']] filter := by
+        rw [holdsAll_eq_evalValues, holdsAll_eq_evalValues]
+        rw [evalValues_mapCols (fwdToRev_spec db tk) (hrel_sr_tr sr tr' revMrow) .nil filter hFilter]
+      have hits_eq : evalItems db [[sr, revMrow, tr']] [[sr, revMrow, tr']] items' =
+          evalItems db [[sr, canRow sr tr']] [[sr, canRow sr tr']] items :=
+        evalItems_mapCols (fwdToRev_spec db tk) (hrel_sr_tr sr tr' revMrow)
+          (Forall2.cons (hrel_sr_tr sr tr' revMrow) .nil) items hItems
+      have hjoin : holdsAll db [[sr, revMrow, tr']] (revMagicJoinConds tk) =
+          keyEq (tk.map sr) (tk.map a) := by
+        rw [holdsAll_revMagicJoinConds db tk hndMk sr tr' a (tk.map tr') (by simp),
+          (hkeyEq_iff_eq tr' htr' tr' htr').mpr rfl, Bool.and_true]
+      dsimp only [revMrow] at hflt_eq hits_eq hjoin
+      by_cases haeq : a = sr
+      · subst haeq
+        rw [if_pos ((hkeyEq_iff_eq a ha a ha).mpr rfl)]
+        have hkeq_self : keyEq (tk.map a) (tk.map a) = true := (hkeyEq_iff_eq a ha a ha).mpr rfl
+        simp only [filter', holdsAll_append, hjoin, hkeq_self, Bool.true_and,
+          hflt_eq, hits_eq, cell]
+        by_cases hh : holdsAll db [[a, canRow a tr']] filter = true <;>
+          by_cases ho : evalItems db [[a, canRow a tr']] [[a, canRow a tr']] items = out <;>
+          simp [hh, ho]
+      · rw [if_neg (fun hk => haeq ((hkeyEq_iff_eq a ha sr hsr).mp hk))]
+        have hkeq_f : keyEq (tk.map sr) (tk.map a) = false := by
+          apply Bool.eq_false_iff.mpr; intro hkeq
+          exact haeq ((hkeyEq_iff_eq sr hsr a ha).mp hkeq).symm
+        simp [filter', holdsAll_append, hjoin, hkeq_f]
+    rw [List.map_congr_left ha_only]
+    exact sum_map_ite_unique (db tt) hTgtNd (fun x => keyEq (tk.map x) (tk.map sr) = true) _ sr hsr
+      (fun x hx => hkeyEq_iff_eq x hx sr hsr)
+  rw [List.map_congr_left hmid]
+  exact sum_map_filter_eq_of_zero (db tt) (fun r => holdsAll db [[r]] tgtFilters) _ fun tr _ hnz => by
+    have hc : cell sr tr = some out := by
+      cases h : decide (cell sr tr = some out) with
+      | true => exact of_decide_eq_true h
+      | false =>
+        have hne : cell sr tr ≠ some out := of_decide_eq_false h
+        simp [hne] at hnz
+    have hhold : holdsAll db [[sr, canRow sr tr]] filter = true := by
+      simp only [cell] at hc
+      cases hh : holdsAll db [[sr, canRow sr tr]] filter with
+      | true => rfl
+      | false => rw [hh] at hc; simp at hc
+    exact holdsAll_extractTargetSeedFilters db sr (canRow sr tr) tr
+      (fun c rest hstrip => by
+        simp only [canRow]
+        rw [mkMagicRow_target tk.length (tk.map sr) (rmTagTarget tr) c (by simp [hstrip])]
+        exact rmTagTarget_strip hstrip)
+      filter hhold
+
 /-- **`reverseMagicSelect_preRows`**: flipping an unselective forward `magicRecTrail`
 into a target-seeded reverse `magicRecTrail` preserves `preRows` up to `List.Perm`
 and leaves `finishRows` unchanged on every `ValidDb m db` + `RefIntegrity m db`. -/
@@ -1454,538 +1920,116 @@ theorem reverseMagicSelect_preRows {m : Mapping} {db : Tables α}
       subst st
       refine ⟨?_, fun _ => rfl⟩
       obtain ⟨hTgtNd, hEdgeNd, hNonNull, hUniq, hUniqFar, hUniqNear⟩ := selfLoopEdge_props hv href hSelfLoop
-      -- Extract `seed` structure from `isUnfilteredNodeSeed`
-      unfold isUnfilteredNodeSeed at hSeedUnfilt
-      cases hseed_eq : seed with
-      | unionAll _ _ _ => rw [hseed_eq] at hSeedUnfilt; cases hSeedUnfilt
-      | mk sd sitems sfroms sfilt sgrp sord soff slim =>
-        rw [hseed_eq] at hSeedUnfilt
-        cases sfroms with
-        | nil => cases hSeedUnfilt
-        | cons sf1 srest =>
-          cases srest with
-          | cons _ _ => simp at hSeedUnfilt
-          | nil =>
-            cases sf1 with
-            | leftJoin _ _ => cases hSeedUnfilt
-            | item sit =>
-              cases sit with
-              | table st' =>
-                cases sgrp with
-                | some _ => cases hSeedUnfilt
-                | none =>
-                  cases sord with
-                  | cons _ _ => cases hSeedUnfilt
-                  | nil =>
-                    cases soff with
-                    | succ _ => cases hSeedUnfilt
-                    | zero =>
-                      cases slim with
-                      | some _ => cases hSeedUnfilt
-                      | none =>
-                        simp only [Bool.and_eq_true, beq_iff_eq] at hSeedUnfilt
-                        obtain ⟨⟨hst'_eq, hsitems⟩, hsfilt⟩ := hSeedUnfilt
-                        subst st'
-                        have hsitems_eq : sitems = mkSeedItems (tk.map (Expr.col 0 0)) :=
-                          isSeedItemList_eq hsitems
-                        subst hsitems_eq
-                        -- Every `r ∈ db tt` satisfies `sfilt` (all `IS NOT NULL` on PKs)
-                        have hsfilt_ok : ∀ r ∈ db tt, holdsAll db [[r]] sfilt = true := by
-                          intro r hr
-                          have haux : ∀ fs, fs.all (isKeyIsNotNull tk) = true →
-                              holdsAll db [[r]] fs = true := by
-                            intro fs hfs
-                            induction fs with
-                            | nil => rfl
-                            | cons f rest ih =>
-                              simp only [List.all_cons, Bool.and_eq_true] at hfs
-                              have hf1 := hfs.1
-                              cases f with
-                              | isNotNull e =>
-                                cases e with
-                                | col l p k =>
-                                  cases l <;> cases p <;> try cases hf1
-                                  obtain ⟨k', hk', hkeq⟩ := List.any_eq_true.mp hf1
-                                  simp only [beq_iff_eq] at hkeq; subst hkeq
-                                  simp only [holdsAll, evalExpr, lookupCol, List.getElem?_cons_zero,
-                                    isTrue, truthOf, Option.some_bind, Scalar.truth_ofBool,
-                                    hNonNull r hr k' hk', beq_self_eq_true, Bool.true_and]
-                                  exact ih hfs.2
-                                | _ => cases hf1
-                              | _ => cases hf1
-                          exact haux sfilt hsfilt
-                        -- Non-null & non-empty key check for any `r ∈ db tt`
-                        have hkey_ok : ∀ r ∈ db tt, (!((tk.map r).any Option.isNone || (tk.map r).isEmpty)) = true := by
-                          intro r hr
-                          have hne : (tk.map r).isEmpty = false := by
-                            cases htk : tk with
-                            | nil => simp [htk] at htkNe
-                            | cons _ _ => rfl
-                          have hnn : (tk.map r).any Option.isNone = false := by
-                            apply Bool.eq_false_iff.mpr; intro hany
-                            obtain ⟨v, hv_mem, hv_none⟩ := List.any_eq_true.mp hany
-                            obtain ⟨k, hk, rfl⟩ := List.mem_map.mp hv_mem
-                            have := hNonNull r hr k hk
-                            cases hrk : r k with
-                            | none => rw [hrk] at this; simp at this
-                            | some _ => rw [hrk] at hv_none; simp at hv_none
-                          simp only [hne, hnn, Bool.or_self, Bool.not_false]
-                        -- Key equality of `db tt` rows
-                        have hkeyEq_iff_eq : ∀ r₁ ∈ db tt, ∀ r₂ ∈ db tt,
-                            keyEq (tk.map r₁) (tk.map r₂) = true ↔ r₁ = r₂ := by
-                          intro r₁ h₁ r₂ h₂
-                          rw [keyEq_eq_iff]
-                          constructor
-                          · intro ⟨heq, _⟩; exact hUniq r₁ h₁ r₂ h₂ heq
-                          · rintro rfl
-                            refine ⟨rfl, fun v hv_mem => ?_⟩
-                            obtain ⟨k, hk, rfl⟩ := List.mem_map.mp hv_mem
-                            exact hNonNull r₁ h₁ k hk
-                        -- Forward & reverse seed key lists
-                        have hfwd_seed : (evalSelect db [] (.mk sd (mkSeedItems (tk.map (Expr.col 0 0)))
-                            [.item (.table tt)] sfilt none [] 0 none)).map (fun row =>
-                              (List.range tk.length).map fun i => lookupCell row ("__mk" ++ toString i)) =
-                            (db tt).map (tk.map) := by
-                          rw [seedKeys_eq_map db sd tt tk sfilt hUniq hTgtNd hndMk]
-                          rw [List.filter_eq_self.mpr hsfilt_ok]
-                        let tgtFilters := extractTargetSeedFilters filter
-                        let revCond := tgtFilters ++ tk.map fun k => Expr.isNotNull (.col 0 0 k)
-                        have hrev_seed : (evalSelect db [] (.mk true (mkSeedItems (tk.map (Expr.col 0 0)))
-                            [.item (.table tt)] revCond none [] 0 none)).map (fun row =>
-                              (List.range tk.length).map fun i => lookupCell row ("__mk" ++ toString i)) =
-                            ((db tt).filter fun r => holdsAll db [[r]] tgtFilters).map (tk.map) := by
-                          rw [seedKeys_eq_map db true tt tk revCond hUniq hTgtNd hndMk]
-                          congr 1; apply List.filter_congr; intro r hr
-                          simp only [revCond, holdsAll_append]
-                          have hnn : holdsAll db [[r]] (tk.map fun k => Expr.isNotNull (.col 0 0 k)) = true := by
-                            have haux : ∀ ks : List String, (∀ k ∈ ks, (r k).isSome) →
-                                holdsAll db [[r]] (ks.map fun k => Expr.isNotNull (.col 0 0 k)) = true := by
-                              intro ks hks
-                              induction ks with
-                              | nil => rfl
-                              | cons k ks ih =>
-                                simp only [List.map_cons, holdsAll, evalExpr, lookupCol,
-                                  List.getElem?_cons_zero, isTrue_ofBool,
-                                  hks k List.mem_cons_self, Bool.true_and]
-                                exact ih (fun k' hk' => hks k' (List.mem_cons_of_mem k hk'))
-                            exact haux tk (hNonNull r hr)
-                          simp [hnn]
-                        -- Prove `out_rev.Perm out_fwd` by `List.perm_iff_count`!
-                        let f := remapForwardToReverse tk
-                        let items' := itemsMapCols none f 1 items
-                        let filter' := revMagicJoinConds tk ++ exprsMapCols none f 1 filter
-                        let revSeed : Select := .mk true (mkSeedItems (tk.map (Expr.col 0 0)))
-                          [.item (.table tt)] revCond none [] 0 none
-                        let revTrail : Item := .magicRecTrail revSeed et far near eid tt tk tk 1 []
-                        let fwdTrail : Item := .magicRecTrail
-                          (.mk sd (mkSeedItems (tk.map (Expr.col 0 0))) [.item (.table tt)] sfilt none [] 0 none)
-                          et near far eid tt tk tc 1 []
-                        let out₁ := ((evalFroms db [] [.item (.table tt), .item fwdTrail] [[]]).filter
-                          fun lv => holdsAll db [lv] filter).map fun lv => evalItems db [lv] [lv] items
-                        let out₂ := ((evalFroms db [] [.item (.table tt), .item revTrail, .item (.table tt)] [[]]).filter
-                          fun lv => holdsAll db [lv] filter').map fun lv => evalItems db [lv] [lv] items'
-                        have hperm_out : out₂.Perm out₁ := by
-                          rw [List.perm_iff_count]
-                          intro out
-                          -- Express both counts as `Option (OutRow α)` count of `some out` over `evalFroms`
-                          have hcount_filt : ∀ (lvs : List (Level α)) (flt : List Expr) (its : List (Expr × String)),
-                              ((lvs.filter fun lv => holdsAll db [lv] flt).map fun lv => evalItems db [lv] [lv] its).count out =
-                              (lvs.map fun lv => if holdsAll db [lv] flt then some (evalItems db [lv] [lv] its) else none).count (some out) := by
-                            intro lvs flt its
-                            induction lvs with
-                            | nil => rfl
-                            | cons lv rest ih =>
-                              simp only [List.filter_cons, List.map_cons]
-                              cases holdsAll db [lv] flt
-                              · simp [ih]
-                              · simp only [↓reduceIte, List.map_cons, List.count_cons, beq_iff_eq, Option.some.injEq, ih]
-                          -- Canonical canonical-row predicate & output for `(sr, tr)`
-                          let canRow (sr tr : Row α) : Row α := mkMagicRow tk.length (tk.map sr) (rmTagTarget tr)
-                          let cell (sr tr : Row α) : Option (OutRow α) :=
-                            if holdsAll db [[sr, canRow sr tr]] filter then
-                              some (evalItems db [[sr, canRow sr tr]] [[sr, canRow sr tr]] items)
-                            else none
-                          -- Agreement of `FwdToRevRel` on `[sr, canRow sr tr]` vs `[sr, revMrow, tr]`
-                          have hrel_sr_tr : ∀ (sr tr : Row α) (revMrow : Row α),
-                              FwdToRevRel tk 1 [[sr, canRow sr tr]] [[sr, revMrow, tr]] := by
-                            intro sr tr revMrow
-                            refine ⟨rfl, Nat.zero_lt_one, fun l hl => by
-                              cases l with | zero => exact absurd rfl hl | succ _ => rfl,
-                             fun lv₁ lv₂ h1 h2 => by
-                              simp only [List.getElem?_cons_zero, Option.some.injEq] at h1 h2
-                              subst h1; subst h2
-                              refine ⟨sr, canRow sr tr, revMrow, tr, rfl, rfl, fun i hi => ?_, fun c rest hstrip => ?_⟩
-                              · simp only [canRow]
-                                rw [mkMagicRow_mk tk.length (tk.map sr) (rmTagTarget tr) hndMk i hi,
-                                  List.getElem?_map, List.getElem?_eq_getElem hi]
-                                rfl
-                              · simp only [canRow]
-                                rw [mkMagicRow_target tk.length (tk.map sr) (rmTagTarget tr) c (by simp [hstrip])]
-                                exact rmTagTarget_strip hstrip⟩
-                          -- Compute `out₁.count out`
-                          have hout1 : out₁.count out =
-                              ((db tt).map fun sr =>
-                                ((db tt).map fun tr =>
-                                  if cell sr tr = some out then totalTrailCount (db et) near far eid (tk.map sr) (tk.map tr) else 0).sum).sum := by
-                            dsimp only [out₁, fwdTrail]
-                            rw [hcount_filt]
-                            simp only [evalFroms, evalItem, evalKeyFilters, evalRecTrailKeyFiltered,
-                              List.isEmpty_nil, ↓reduceIte, List.flatMap_cons, List.flatMap_nil,
-                              List.append_nil, List.nil_append, List.map_flatMap, List.map_map,
-                              List.flatMap_map, List.flatMap_assoc]
-                            rw [count_flatMap]
-                            congr 1; apply List.map_congr_left; intro sr hsr
-                            have hfm_seed : ∀ (g : List (Option α) → List (Option (OutRow α))),
-                                (evalSelect db [] (.mk sd (mkSeedItems (tk.map (Expr.col 0 0)))
-                                  [.item (.table tt)] sfilt none [] 0 none)).flatMap
-                                  (fun row => g ((List.range tk.length).map fun i => lookupCell row ("__mk" ++ toString i))) =
-                                (db tt).flatMap fun sr' => g (tk.map sr') := by
-                              intro g
-                              rw [← List.flatMap_map, hfwd_seed, List.flatMap_map]
-                            change List.count (some out) ((evalSelect db [] (.mk sd (mkSeedItems (tk.map (Expr.col 0 0)))
-                              [.item (.table tt)] sfilt none [] 0 none)).flatMap fun row =>
-                              let sk := (List.range tk.length).map fun i => lookupCell row ("__mk" ++ toString i)
-                              (evalRecTrail (db et) (db tt) near far eid tk 1 sk [] []).map fun r =>
-                                let mrow := mkMagicRow tk.length sk r
-                                if holdsAll db [[sr, mrow]] filter then
-                                  some (evalItems db [[sr, mrow]] [[sr, mrow]] items)
-                                else none) = _
-                            rw [hfm_seed (fun sk =>
-                              (evalRecTrail (db et) (db tt) near far eid tk 1 sk [] []).map fun r =>
-                                let mrow := mkMagicRow tk.length sk r
-                                if holdsAll db [[sr, mrow]] filter then
-                                  some (evalItems db [[sr, mrow]] [[sr, mrow]] items)
-                                else none)]
-                            rw [count_flatMap]
-                            -- Sum over `sr' ∈ db tt` collapses to `sr' = sr` via `hasAllMagicJoinEqs_implies_eq`!
-                            have hinner : ∀ sr' ∈ db tt,
-                                ((evalRecTrail (db et) (db tt) near far eid tk 1 (tk.map sr') [] []).map fun r =>
-                                  let mrow := mkMagicRow tk.length (tk.map sr') r
-                                  if holdsAll db [[sr, mrow]] filter then
-                                    some (evalItems db [[sr, mrow]] [[sr, mrow]] items)
-                                  else none).count (some out) =
-                                if keyEq (tk.map sr') (tk.map sr) = true then
-                                  ((db tt).map fun tr =>
-                                    if cell sr tr = some out then totalTrailCount (db et) near far eid (tk.map sr) (tk.map tr) else 0).sum
-                                else 0 := by
-                              intro sr' hsr'
-                              by_cases heq : sr' = sr
-                              · subst heq
-                                rw [if_pos ((hkeyEq_iff_eq sr' hsr' sr' hsr').mpr rfl)]
-                                exact count_map_evalRecTrail (db et) (db tt) near far eid tk hTgtNd hUniqFar
-                                  (tk.map sr') (hkey_ok sr' hsr') _ (some out)
-                              · rw [if_neg (fun hk => heq ((hkeyEq_iff_eq sr' hsr' sr hsr).mp hk))]
-                                rw [List.count_eq_zero]
-                                intro hmem
-                                obtain ⟨r, _, hval⟩ := List.mem_map.mp hmem
-                                dsimp only at hval
-                                split at hval
-                                · rename_i hhold
-                                  have hsk := hasAllMagicJoinEqs_implies_eq db tk hndMk sr (tk.map sr')
-                                    (by simp) r filter hJoinEqs hhold
-                                  exact heq (hUniq sr' hsr' sr hsr hsk)
-                                · cases hval
-                            have hcongr := List.map_congr_left hinner
-                            rw [hcongr]
-                            exact sum_map_ite_unique (db tt) hTgtNd (fun x => keyEq (tk.map x) (tk.map sr) = true) _ sr hsr
-                              (fun x hx => hkeyEq_iff_eq x hx sr hsr)
-                          -- Compute `out₂.count out`
-                          have hout2 : out₂.count out =
-                              ((db tt).map fun sr =>
-                                ((db tt).map fun tr =>
-                                  if cell sr tr = some out then totalTrailCount (db et) far near eid (tk.map tr) (tk.map sr) else 0).sum).sum := by
-                            dsimp only [out₂, revTrail, revSeed]
-                            rw [hcount_filt]
-                            simp only [evalFroms, evalItem, evalKeyFilters, evalRecTrailKeyFiltered,
-                              List.isEmpty_nil, ↓reduceIte, List.flatMap_cons, List.flatMap_nil,
-                              List.append_nil, List.nil_append, List.map_flatMap, List.map_map,
-                              List.flatMap_map, List.flatMap_assoc]
-                            rw [count_flatMap]
-                            congr 1; apply List.map_congr_left; intro sr hsr
-                            have hfm_seed : ∀ (g : List (Option α) → List (Option (OutRow α))),
-                                (evalSelect db [] (.mk true (mkSeedItems (tk.map (Expr.col 0 0)))
-                                  [.item (.table tt)] revCond none [] 0 none)).flatMap
-                                  (fun row => g ((List.range tk.length).map fun i => lookupCell row ("__mk" ++ toString i))) =
-                                ((db tt).filter fun r => holdsAll db [[r]] tgtFilters).flatMap fun tr' => g (tk.map tr') := by
-                              intro g
-                              rw [← List.flatMap_map, hrev_seed, List.flatMap_map]
-                            change List.count (some out) ((evalSelect db [] (.mk true (mkSeedItems (tk.map (Expr.col 0 0)))
-                              [.item (.table tt)] revCond none [] 0 none)).flatMap fun row =>
-                              let sk := (List.range tk.length).map fun i => lookupCell row ("__mk" ++ toString i)
-                              (evalRecTrail (db et) (db tt) far near eid tk 1 sk [] []).flatMap fun a_row =>
-                                (db tt).map fun tr =>
-                                  let revMrow := mkMagicRow tk.length sk a_row
-                                  if holdsAll db [[sr, revMrow, tr]] filter' then
-                                    some (evalItems db [[sr, revMrow, tr]] [[sr, revMrow, tr]] items')
-                                  else none) = _
-                            rw [hfm_seed (fun sk =>
-                              (evalRecTrail (db et) (db tt) far near eid tk 1 sk [] []).flatMap fun a_row =>
-                                (db tt).map fun tr =>
-                                  let revMrow := mkMagicRow tk.length sk a_row
-                                  if holdsAll db [[sr, revMrow, tr]] filter' then
-                                    some (evalItems db [[sr, revMrow, tr]] [[sr, revMrow, tr]] items')
-                                  else none)]
-                            rw [count_flatMap]
-                            -- For each `tr' ∈ (db tt).filter tgtFilters`:
-                            have hmid : ∀ tr' ∈ (db tt).filter (fun r => holdsAll db [[r]] tgtFilters),
-                                ((evalRecTrail (db et) (db tt) far near eid tk 1 (tk.map tr') [] []).flatMap fun a_row =>
-                                  (db tt).map fun tr =>
-                                    let revMrow := mkMagicRow tk.length (tk.map tr') a_row
-                                    if holdsAll db [[sr, revMrow, tr]] filter' then
-                                      some (evalItems db [[sr, revMrow, tr]] [[sr, revMrow, tr]] items')
-                                    else none).count (some out) =
-                                if cell sr tr' = some out then
-                                  totalTrailCount (db et) far near eid (tk.map tr') (tk.map sr)
-                                else 0 := by
-                              intro tr' htr'_f
-                              have htr' : tr' ∈ db tt := (List.mem_filter.mp htr'_f).1
-                              rw [count_flatMap]
-                              -- For each `a_row` (which will be `rmTagTarget a` inside `count_map_evalRecTrail`),
-                              -- inner sum over `tr ∈ db tt` collapses to `tr = tr'` and `a = sr`!
-                              have hmap_eq : ∀ (rows : List (Row α)) (a_row : Row α),
-                                  (rows.map fun tr =>
-                                    let revMrow := mkMagicRow tk.length (tk.map tr') a_row
-                                    if holdsAll db [[sr, revMrow, tr]] filter' then
-                                      some (evalItems db [[sr, revMrow, tr]] [[sr, revMrow, tr]] items')
-                                    else none).count (some out) =
-                                  ((rows.map fun tr =>
-                                    if (let revMrow := mkMagicRow tk.length (tk.map tr') a_row
-                                        holdsAll db [[sr, revMrow, tr]] filter' &&
-                                        decide (evalItems db [[sr, revMrow, tr]] [[sr, revMrow, tr]] items' = out))
-                                    then 1 else 0).sum) := by
-                                intro rows a_row
-                                induction rows with
-                                | nil => rfl
-                                | cons tr rest ih =>
-                                  simp only [List.map_cons, List.count_cons, List.sum_cons, ih]
-                                  by_cases hh : holdsAll db [[sr, mkMagicRow tk.length (tk.map tr') a_row, tr]] filter' = true <;>
-                                    by_cases he : evalItems db [[sr, mkMagicRow tk.length (tk.map tr') a_row, tr]]
-                                      [[sr, mkMagicRow tk.length (tk.map tr') a_row, tr]] items' = out <;>
-                                    simp [hh, he, Nat.add_comm]
-                              -- Even cleaner: pull `count_map_evalRecTrail` over a `Nat`? Or use `Bool`!
-                              -- For fixed `sr, tr'`, `a_row = rmTagTarget a` matches `sr` iff `a = sr`!
-                              have hstep_tr :
-                                  ((evalRecTrail (db et) (db tt) far near eid tk 1 (tk.map tr') [] []).map fun a_row =>
-                                    ((db tt).map fun tr =>
-                                      let revMrow := mkMagicRow tk.length (tk.map tr') a_row
-                                      if holdsAll db [[sr, revMrow, tr]] filter' then
-                                        some (evalItems db [[sr, revMrow, tr]] [[sr, revMrow, tr]] items')
-                                      else none).count (some out)).sum =
-                                  ((evalRecTrail (db et) (db tt) far near eid tk 1 (tk.map tr') [] []).map fun a_row =>
-                                    if (let revMrow := mkMagicRow tk.length (tk.map tr') a_row
-                                        holdsAll db [[sr, revMrow, tr']] filter' &&
-                                        decide (evalItems db [[sr, revMrow, tr']] [[sr, revMrow, tr']] items' = out))
-                                    then (some out) else none).count (some out) := by
-                                -- First show for every `a_row` in `evalRecTrail`, `tr ≠ tr'` contributes 0!
-                                have htr_collapse : ∀ a_row ∈ evalRecTrail (db et) (db tt) far near eid tk 1 (tk.map tr') [] [],
-                                    ((db tt).map fun tr =>
-                                      let revMrow := mkMagicRow tk.length (tk.map tr') a_row
-                                      if holdsAll db [[sr, revMrow, tr]] filter' then
-                                        some (evalItems db [[sr, revMrow, tr]] [[sr, revMrow, tr]] items')
-                                      else none).count (some out) =
-                                    if (let revMrow := mkMagicRow tk.length (tk.map tr') a_row
-                                        holdsAll db [[sr, revMrow, tr']] filter' &&
-                                        decide (evalItems db [[sr, revMrow, tr']] [[sr, revMrow, tr']] items' = out))
-                                    then 1 else 0 := by
-                                  intro a_row ha_mem
-                                  -- `a_row = rmTagTarget a` for some `a ∈ db tt`
-                                  have ha_tag : ∃ a ∈ db tt, a_row = rmTagTarget a := by
-                                    unfold evalRecTrail at ha_mem
-                                    split at ha_mem
-                                    · cases ha_mem
-                                    · simp only [List.mem_flatMap, List.mem_range'_1] at ha_mem
-                                      obtain ⟨k, hk, hrk⟩ := ha_mem
-                                      cases k with
-                                      | zero => omega
-                                      | succ k' =>
-                                        have hrec : ∀ (n : Nat) (cur : List (Option α)) (u : List (List (Option α))) (r : Row α),
-                                            r ∈ recTrailStep (db et) (db tt) far near eid tk n cur u →
-                                            ∃ a ∈ db tt, r = rmTagTarget a := by
-                                          intro n; induction n with
-                                          | zero => intro _ _ _ h; cases h
-                                          | succ n' ihn =>
-                                            cases n' with
-                                            | zero =>
-                                              intro cur u r hr
-                                              simp only [recTrailStep, List.mem_flatMap] at hr
-                                              obtain ⟨er, _, hr⟩ := hr
-                                              split at hr
-                                              · simp only [List.mem_map, List.mem_filter] at hr
-                                                obtain ⟨a, ⟨ha, _⟩, rfl⟩ := hr; exact ⟨a, ha, rfl⟩
-                                              · cases hr
-                                            | succ n'' =>
-                                              intro cur u r hr
-                                              simp only [recTrailStep, List.mem_flatMap] at hr
-                                              obtain ⟨er, _, hr⟩ := hr
-                                              split at hr
-                                              · simp only [List.mem_flatMap, List.mem_filter] at hr
-                                                obtain ⟨a, _, hr'⟩ := hr; exact ihn _ _ r hr'
-                                              · cases hr
-                                        exact hrec (k' + 1) _ _ a_row hrk
-                                  obtain ⟨a, ha, rfl⟩ := ha_tag
-                                  rw [hmap_eq (db tt)]
-                                  have htr_only : ∀ tr ∈ db tt,
-                                      (if (let revMrow := mkMagicRow tk.length (tk.map tr') (rmTagTarget a)
-                                           holdsAll db [[sr, revMrow, tr]] filter' &&
-                                           decide (evalItems db [[sr, revMrow, tr]] [[sr, revMrow, tr]] items' = out))
-                                       then 1 else 0) =
-                                      if keyEq (tk.map tr) (tk.map tr') = true then
-                                        (if (let revMrow := mkMagicRow tk.length (tk.map tr') (rmTagTarget a)
-                                             holdsAll db [[sr, revMrow, tr]] filter' &&
-                                             decide (evalItems db [[sr, revMrow, tr]] [[sr, revMrow, tr]] items' = out))
-                                         then 1 else 0)
-                                      else 0 := by
-                                    intro tr htr
-                                    by_cases hteq : tr = tr'
-                                    · subst hteq
-                                      rw [if_pos ((hkeyEq_iff_eq tr htr tr htr).mpr rfl)]
-                                    · rw [if_neg (fun hk => hteq ((hkeyEq_iff_eq tr htr tr' htr').mp hk))]
-                                      have hf' : holdsAll db [[sr, mkMagicRow tk.length (tk.map tr') (rmTagTarget a), tr]] filter' = false := by
-                                        simp only [filter', holdsAll_append,
-                                          holdsAll_revMagicJoinConds db tk hndMk sr tr a (tk.map tr') (by simp)]
-                                        have hne : keyEq (tk.map tr) (tk.map tr') = false := by
-                                          apply Bool.eq_false_iff.mpr; intro hkeq
-                                          exact hteq ((hkeyEq_iff_eq tr htr tr' htr').mp hkeq)
-                                        simp [hne]
-                                      simp [hf']
-                                  rw [List.map_congr_left htr_only]
-                                  exact sum_map_ite_unique (db tt) hTgtNd (fun x => keyEq (tk.map x) (tk.map tr') = true) _ tr' htr'
-                                    (fun x hx => hkeyEq_iff_eq x hx tr' htr')
-                                rw [List.map_congr_left htr_collapse]
-                                clear htr_collapse hmap_eq
-                                generalize evalRecTrail (db et) (db tt) far near eid tk 1 (tk.map tr') [] [] = rows
-                                induction rows with
-                                | nil => rfl
-                                | cons r rs ih =>
-                                  simp only [List.map_cons, List.sum_cons, List.count_cons, ih]
-                                  cases (holdsAll db [[sr, mkMagicRow tk.length (tk.map tr') r, tr']] filter' &&
-                                      decide (evalItems db [[sr, mkMagicRow tk.length (tk.map tr') r, tr']]
-                                        [[sr, mkMagicRow tk.length (tk.map tr') r, tr']] items' = out)) <;>
-                                    simp [Nat.add_comm]
-                              rw [hstep_tr]
-                              rw [count_map_evalRecTrail (db et) (db tt) far near eid tk hTgtNd hUniqNear
-                                (tk.map tr') (hkey_ok tr' htr') _ (some out)]
-                              -- Sum over `a ∈ db tt` collapses to `a = sr`!
-                              have ha_only : ∀ a ∈ db tt,
-                                  (if (if (let revMrow := mkMagicRow tk.length (tk.map tr') (rmTagTarget a)
-                                           holdsAll db [[sr, revMrow, tr']] filter' &&
-                                           decide (evalItems db [[sr, revMrow, tr']] [[sr, revMrow, tr']] items' = out))
-                                       then some out else none) = some out
-                                   then totalTrailCount (db et) far near eid (tk.map tr') (tk.map a) else 0) =
-                                  if keyEq (tk.map a) (tk.map sr) = true then
-                                    (if cell sr tr' = some out then totalTrailCount (db et) far near eid (tk.map tr') (tk.map sr) else 0)
-                                  else 0 := by
-                                intro a ha
-                                let revMrow := mkMagicRow tk.length (tk.map tr') (rmTagTarget a)
-                                have hflt_eq : holdsAll db [[sr, revMrow, tr']] (exprsMapCols none f 1 filter) =
-                                    holdsAll db [[sr, canRow sr tr']] filter := by
-                                  rw [holdsAll_eq_evalValues, holdsAll_eq_evalValues]
-                                  rw [evalValues_mapCols (fwdToRev_spec db tk) (hrel_sr_tr sr tr' revMrow) .nil filter hFilter]
-                                have hits_eq : evalItems db [[sr, revMrow, tr']] [[sr, revMrow, tr']] items' =
-                                    evalItems db [[sr, canRow sr tr']] [[sr, canRow sr tr']] items :=
-                                  evalItems_mapCols (fwdToRev_spec db tk) (hrel_sr_tr sr tr' revMrow)
-                                    (Forall2.cons (hrel_sr_tr sr tr' revMrow) .nil) items hItems
-                                have hjoin : holdsAll db [[sr, revMrow, tr']] (revMagicJoinConds tk) =
-                                    keyEq (tk.map sr) (tk.map a) := by
-                                  rw [holdsAll_revMagicJoinConds db tk hndMk sr tr' a (tk.map tr') (by simp),
-                                    (hkeyEq_iff_eq tr' htr' tr' htr').mpr rfl, Bool.and_true]
-                                dsimp only [revMrow] at hflt_eq hits_eq hjoin
-                                by_cases haeq : a = sr
-                                · subst haeq
-                                  rw [if_pos ((hkeyEq_iff_eq a ha a ha).mpr rfl)]
-                                  have hkeq_self : keyEq (tk.map a) (tk.map a) = true := (hkeyEq_iff_eq a ha a ha).mpr rfl
-                                  simp only [filter', holdsAll_append, hjoin, hkeq_self, Bool.true_and,
-                                    hflt_eq, hits_eq, cell]
-                                  by_cases hh : holdsAll db [[a, canRow a tr']] filter = true <;>
-                                    by_cases ho : evalItems db [[a, canRow a tr']] [[a, canRow a tr']] items = out <;>
-                                    simp [hh, ho]
-                                · rw [if_neg (fun hk => haeq ((hkeyEq_iff_eq a ha sr hsr).mp hk))]
-                                  have hkeq_f : keyEq (tk.map sr) (tk.map a) = false := by
-                                    apply Bool.eq_false_iff.mpr; intro hkeq
-                                    exact haeq ((hkeyEq_iff_eq sr hsr a ha).mp hkeq).symm
-                                  simp [filter', holdsAll_append, hjoin, hkeq_f]
-                              rw [List.map_congr_left ha_only]
-                              exact sum_map_ite_unique (db tt) hTgtNd (fun x => keyEq (tk.map x) (tk.map sr) = true) _ sr hsr
-                                (fun x hx => hkeyEq_iff_eq x hx sr hsr)
-                            rw [List.map_congr_left hmid]
-                            -- Extend sum from `(db tt).filter tgtFilters` to all `db tt`!
-                            -- Because whenever `cell sr tr = some out`, `holdsAll db [[sr, canRow sr tr]] filter = true`,
-                            -- which implies `holdsAll db [[tr]] tgtFilters = true`!
-                            have hextend : ∀ (xs : List (Row α)) (P : Row α → Bool) (g : Row α → Nat),
-                                (∀ x ∈ xs, g x ≠ 0 → P x = true) →
-                                ((xs.filter P).map g).sum = (xs.map g).sum := by
-                              intro xs P g hg
-                              induction xs with
-                              | nil => rfl
-                              | cons x xs ih =>
-                                simp only [List.filter_cons, List.map_cons, List.sum_cons]
-                                cases hpx : P x with
-                                | true =>
-                                  simp only [↓reduceIte, List.map_cons, List.sum_cons,
-                                    ih (fun y hy => hg y (List.mem_cons_of_mem x hy))]
-                                | false =>
-                                  simp only [Bool.false_eq_true, ↓reduceIte]
-                                  have hgx : g x = 0 := by
-                                    cases h : g x with
-                                    | zero => rfl
-                                    | succ _ =>
-                                      have := hg x List.mem_cons_self (by omega)
-                                      rw [hpx] at this; cases this
-                                  rw [hgx, Nat.zero_add, ih (fun y hy => hg y (List.mem_cons_of_mem x hy))]
-                            exact hextend (db tt) (fun r => holdsAll db [[r]] tgtFilters) _ fun tr _ hnz => by
-                              have hc : cell sr tr = some out := by
-                                cases h : decide (cell sr tr = some out) with
-                                | true => exact of_decide_eq_true h
-                                | false =>
-                                  have hne : cell sr tr ≠ some out := of_decide_eq_false h
-                                  simp [hne] at hnz
-                              have hhold : holdsAll db [[sr, canRow sr tr]] filter = true := by
-                                simp only [cell] at hc
-                                cases hh : holdsAll db [[sr, canRow sr tr]] filter with
-                                | true => rfl
-                                | false => rw [hh] at hc; simp at hc
-                              exact holdsAll_extractTargetSeedFilters db sr (canRow sr tr) tr
-                                (fun c rest hstrip => by
-                                  simp only [canRow]
-                                  rw [mkMagicRow_target tk.length (tk.map sr) (rmTagTarget tr) c (by simp [hstrip])]
-                                  exact rmTagTarget_strip hstrip)
-                                filter hhold
-                          -- Combine `hout1`, `hout2`, and `totalTrailCount_reverse`!
-                          have hbeq_eq : ∀ (xs : List (OutRow α)),
-                              @List.count (OutRow α) instBEqOfDecidableEq out xs =
-                              @List.count (OutRow α) List.instBEq out xs := by
-                            intro xs
-                            induction xs with
-                            | nil => rfl
-                            | cons x xs ih =>
-                              simp only [List.count_cons, ih]
-                              congr 1
-                              by_cases h : x = out
-                              · subst h; simp
-                              · simp [h, beq_eq_false_iff_ne.mpr h]
-                          rw [hbeq_eq out₂, hbeq_eq out₁]
-                          refine hout2.trans (Eq.trans ?_ hout1.symm)
-                          congr 1; apply List.map_congr_left; intro sr _
-                          congr 1; apply List.map_congr_left; intro tr _
-                          rw [totalTrailCount_reverse (db et) near far eid hEdgeNd (tk.map sr) (tk.map tr)]
-                        -- Finish `preRows` (handles both `d = false` and `d = true`)
-                        simp only [preRows, List.nil_append]
-                        have h1 : (List.map (fun p => evalItems db [p.1] p.2 items')
-                            (List.map (fun lv => (lv, [lv]))
-                              (List.filter (fun lv => holdsAll db [lv] filter')
-                                (evalFroms db [] [.item (.table tt), .item revTrail, .item (.table tt)] [[]])))) = out₂ := by
-                          simp [out₂, List.map_map, Function.comp_def]
-                        have h2 : (List.map (fun p => evalItems db [p.1] p.2 items)
-                            (List.map (fun lv => (lv, [lv]))
-                              (List.filter (fun lv => holdsAll db [lv] filter)
-                                (evalFroms db [] [.item (.table tt), .item fwdTrail] [[]])))) = out₁ := by
-                          simp [out₁, List.map_map, Function.comp_def]
-                        rw [h1, h2]
-                        cases d
-                        · exact hperm_out
-                        · exact uniqueBy_id_perm hperm_out
-              | derived _ | lateral _ | unnest _ | recTrail _ _ _ _ _ _ _ _ _ _ _ _
-              | magicRecTrail _ _ _ _ _ _ _ _ _ _ | reach _ _ _ _ _ _ => cases hSeedUnfilt
+      obtain ⟨sd, sfilt, rfl, hsfilt⟩ := isUnfilteredNodeSeed_destr hSeedUnfilt
+      have hsfilt_ok : ∀ r ∈ db tt, holdsAll db [[r]] sfilt = true :=
+        fun r hr => holdsAll_isKeyIsNotNull db tk r (hNonNull r hr) sfilt hsfilt
+      have hkey_ok : ∀ r ∈ db tt, (!((tk.map r).any Option.isNone || (tk.map r).isEmpty)) = true := by
+        intro r hr
+        have hne : (tk.map r).isEmpty = false := by
+          cases htk : tk with
+          | nil => simp [htk] at htkNe
+          | cons _ _ => rfl
+        have hnn : (tk.map r).any Option.isNone = false := by
+          apply Bool.eq_false_iff.mpr; intro hany
+          obtain ⟨v, hv_mem, hv_none⟩ := List.any_eq_true.mp hany
+          obtain ⟨k, hk, rfl⟩ := List.mem_map.mp hv_mem
+          have := hNonNull r hr k hk
+          cases hrk : r k with
+          | none => rw [hrk] at this; simp at this
+          | some _ => rw [hrk] at hv_none; simp at hv_none
+        simp only [hne, hnn, Bool.or_self, Bool.not_false]
+      have hkeyEq_iff_eq : ∀ r₁ ∈ db tt, ∀ r₂ ∈ db tt,
+          keyEq (tk.map r₁) (tk.map r₂) = true ↔ r₁ = r₂ := by
+        intro r₁ h₁ r₂ h₂
+        rw [keyEq_eq_iff]
+        constructor
+        · intro ⟨heq, _⟩; exact hUniq r₁ h₁ r₂ h₂ heq
+        · rintro rfl
+          refine ⟨rfl, fun v hv_mem => ?_⟩
+          obtain ⟨k, hk, rfl⟩ := List.mem_map.mp hv_mem
+          exact hNonNull r₁ h₁ k hk
+      have hfwd_seed : (evalSelect db [] (.mk sd (mkSeedItems (tk.map (Expr.col 0 0)))
+          [.item (.table tt)] sfilt none [] 0 none)).map (fun row =>
+            (List.range tk.length).map fun i => lookupCell row ("__mk" ++ toString i)) =
+          (db tt).map (tk.map) := by
+        rw [seedKeys_eq_map db sd tt tk sfilt hUniq hTgtNd hndMk]
+        rw [List.filter_eq_self.mpr hsfilt_ok]
+      let tgtFilters := extractTargetSeedFilters filter
+      let revCond := tgtFilters ++ tk.map fun k => Expr.isNotNull (.col 0 0 k)
+      have hrev_seed : (evalSelect db [] (.mk true (mkSeedItems (tk.map (Expr.col 0 0)))
+          [.item (.table tt)] revCond none [] 0 none)).map (fun row =>
+            (List.range tk.length).map fun i => lookupCell row ("__mk" ++ toString i)) =
+          ((db tt).filter fun r => holdsAll db [[r]] tgtFilters).map (tk.map) := by
+        rw [seedKeys_eq_map db true tt tk revCond hUniq hTgtNd hndMk]
+        congr 1; apply List.filter_congr; intro r hr
+        simp only [revCond, holdsAll_append]
+        have hnn : holdsAll db [[r]] (tk.map fun k => Expr.isNotNull (.col 0 0 k)) = true := by
+          have haux : ∀ ks : List String, (∀ k ∈ ks, (r k).isSome) →
+              holdsAll db [[r]] (ks.map fun k => Expr.isNotNull (.col 0 0 k)) = true := by
+            intro ks hks
+            induction ks with
+            | nil => rfl
+            | cons k ks ih =>
+              simp only [List.map_cons, holdsAll, evalExpr, lookupCol,
+                List.getElem?_cons_zero, isTrue_ofBool,
+                hks k List.mem_cons_self, Bool.true_and]
+              exact ih (fun k' hk' => hks k' (List.mem_cons_of_mem k hk'))
+          exact haux tk (hNonNull r hr)
+        simp [hnn]
+      let f := remapForwardToReverse tk
+      let items' := itemsMapCols none f 1 items
+      let filter' := revMagicJoinConds tk ++ exprsMapCols none f 1 filter
+      let revSeed : Select := .mk true (mkSeedItems (tk.map (Expr.col 0 0)))
+        [.item (.table tt)] revCond none [] 0 none
+      let revTrail : Item := .magicRecTrail revSeed et far near eid tt tk tk 1 []
+      let fwdTrail : Item := .magicRecTrail
+        (.mk sd (mkSeedItems (tk.map (Expr.col 0 0))) [.item (.table tt)] sfilt none [] 0 none)
+        et near far eid tt tk tc 1 []
+      let out₁ := ((evalFroms db [] [.item (.table tt), .item fwdTrail] [[]]).filter
+        fun lv => holdsAll db [lv] filter).map fun lv => evalItems db [lv] [lv] items
+      let out₂ := ((evalFroms db [] [.item (.table tt), .item revTrail, .item (.table tt)] [[]]).filter
+        fun lv => holdsAll db [lv] filter').map fun lv => evalItems db [lv] [lv] items'
+      have hperm_out : out₂.Perm out₁ := by
+        rw [List.perm_iff_count]
+        intro out
+        have hout1 := reverseMagic_count_fwd db sd items et near far eid tt tk tc sfilt filter out
+          hTgtNd hUniq hUniqFar hkey_ok hkeyEq_iff_eq hndMk hJoinEqs hfwd_seed
+        have hout2 := reverseMagic_count_rev db items et near far eid tt tk filter out
+          hTgtNd hUniqNear hkey_ok hkeyEq_iff_eq hndMk hItems hFilter hrev_seed
+        -- Combine `hout1`, `hout2`, and `totalTrailCount_reverse`!
+        have hbeq_eq : ∀ (xs : List (OutRow α)),
+            @List.count (OutRow α) instBEqOfDecidableEq out xs =
+            @List.count (OutRow α) List.instBEq out xs := by
+          intro xs
+          induction xs with
+          | nil => rfl
+          | cons x xs ih =>
+            simp only [List.count_cons, ih]
+            congr 1
+            by_cases h : x = out
+            · subst h; simp
+            · simp [h, beq_eq_false_iff_ne.mpr h]
+        rw [hbeq_eq out₂, hbeq_eq out₁]
+        refine hout2.trans (Eq.trans ?_ hout1.symm)
+        congr 1; apply List.map_congr_left; intro sr _
+        congr 1; apply List.map_congr_left; intro tr _
+        rw [totalTrailCount_reverse (db et) near far eid hEdgeNd (tk.map sr) (tk.map tr)]
+      -- Finish `preRows` (handles both `d = false` and `d = true`)
+      simp only [preRows, List.nil_append]
+      have h1 : (List.map (fun p => evalItems db [p.1] p.2 items')
+          (List.map (fun lv => (lv, [lv]))
+            (List.filter (fun lv => holdsAll db [lv] filter')
+              (evalFroms db [] [.item (.table tt), .item revTrail, .item (.table tt)] [[]])))) = out₂ := by
+        simp [out₂, List.map_map, Function.comp_def]
+      have h2 : (List.map (fun p => evalItems db [p.1] p.2 items)
+          (List.map (fun lv => (lv, [lv]))
+            (List.filter (fun lv => holdsAll db [lv] filter)
+              (evalFroms db [] [.item (.table tt), .item fwdTrail] [[]])))) = out₁ := by
+        simp [out₁, List.map_map, Function.comp_def]
+      rw [h1, h2]
+      cases d
+      · exact hperm_out
+      · exact uniqueBy_id_perm hperm_out
     · exact ⟨.refl _, fun _ => rfl⟩
   · exact ⟨.refl _, fun _ => rfl⟩
 
