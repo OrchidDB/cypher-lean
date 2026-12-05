@@ -829,6 +829,51 @@ def optimizationRegressions : IO Unit := do
     let reachPart := (lateReachSql.splitOn "WITH RECURSIVE").getD 1 ""
     require ((reachPart.splitOn "\"people\"").length == 1)
       s!"reach CTE still joined people table:\n{lateReachSql}"
+    -- Deduplicated reachability beyond key-only EXISTS:
+    -- 1) Filtered EXISTS reading non-key target property:
+    let filtExistsQuery := "MATCH (a:Person) WHERE EXISTS { MATCH (a)-[:FOLLOWS*1..]->(b:Person) WHERE b.name = 'Bob' } RETURN a.id AS id"
+    let filtExistsPlan ← elaborateCypher m (← parseWire filtExistsQuery)
+    let filtExistsRaw ← lowerPlan m filtExistsPlan
+    let filtExistsOpt ← compileChosen ⟨filtExistsPlan, m⟩
+    let filtExistsSql ← Sql.renderPostgres m filtExistsOpt
+    require ((filtExistsSql.splitOn "WITH RECURSIVE \"__reach\"").length >= 2 &&
+      (filtExistsSql.splitOn "_visited").length == 1)
+      s!"filtered EXISTS did not rewrite to deduplicated reachability:\n{filtExistsSql}"
+    require ((rowsOf filtExistsOpt).Perm (rowsOf filtExistsRaw))
+      "filtered EXISTS reachability changed result rows"
+    -- 2) *0.. EXISTS:
+    let zeroExistsQuery := "MATCH (a:Person) WHERE EXISTS { MATCH (a)-[:FOLLOWS*0..]->(b:Person) WHERE b.id = 2 } RETURN a.id AS id"
+    let zeroExistsPlan ← elaborateCypher m (← parseWire zeroExistsQuery)
+    let zeroExistsRaw ← lowerPlan m zeroExistsPlan
+    let zeroExistsOpt ← compileChosen ⟨zeroExistsPlan, m⟩
+    let zeroExistsSql ← Sql.renderPostgres m zeroExistsOpt
+    require ((zeroExistsSql.splitOn "WITH RECURSIVE \"__reach\"").length >= 2 &&
+      (zeroExistsSql.splitOn "_visited").length == 1)
+      s!"*0.. EXISTS did not rewrite to deduplicated reachability:\n{zeroExistsSql}"
+    require ((rowsOf zeroExistsOpt).Perm (rowsOf zeroExistsRaw))
+      "*0.. EXISTS reachability changed result rows"
+    -- 3) COUNT(DISTINCT ...) over *1..:
+    let cntDistQuery := "MATCH (a:Person)-[:FOLLOWS*1..]->(b:Person) WHERE a.id = 1 RETURN count(DISTINCT b.id) AS cnt"
+    let cntDistPlan ← elaborateCypher m (← parseWire cntDistQuery)
+    let cntDistRaw ← lowerPlan m cntDistPlan
+    let cntDistOpt ← compileChosen ⟨cntDistPlan, m⟩
+    let cntDistSql ← Sql.renderPostgres m cntDistOpt
+    require ((cntDistSql.splitOn "WITH RECURSIVE \"__reach\"").length >= 2 &&
+      (cntDistSql.splitOn "_visited").length == 1)
+      s!"COUNT(DISTINCT) over *1.. did not rewrite to deduplicated reachability:\n{cntDistSql}"
+    require (Sql.evalQuery db cntDistOpt == Sql.evalQuery db cntDistRaw)
+      "COUNT(DISTINCT) reachability changed result rows"
+    -- 4) RETURN DISTINCT over *1.. (with non-key column):
+    let retDistQuery := "MATCH (a:Person)-[:FOLLOWS*1..]->(b:Person) WHERE a.id = 1 RETURN DISTINCT b.id AS id, b.name AS name"
+    let retDistPlan ← elaborateCypher m (← parseWire retDistQuery)
+    let retDistRaw ← lowerPlan m retDistPlan
+    let retDistOpt ← compileChosen ⟨retDistPlan, m⟩
+    let retDistSql ← Sql.renderPostgres m retDistOpt
+    require ((retDistSql.splitOn "WITH RECURSIVE \"__reach\"").length >= 2 &&
+      (retDistSql.splitOn "_visited").length == 1)
+      s!"RETURN DISTINCT over *1.. did not rewrite to deduplicated reachability:\n{retDistSql}"
+    require ((rowsOf retDistOpt).Perm (rowsOf retDistRaw))
+      "RETURN DISTINCT reachability changed result rows"
 
 def main : IO Unit := do
   let parser ← fixtures "tests/golden/parser.jsonl"
