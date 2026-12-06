@@ -287,7 +287,8 @@ def renderFlinkSourceDDLFor (src : SourceConnector) (tbl : Table) : String :=
   | .kafka bootstrapServers fmt =>
     s!"CREATE TABLE {backtick tbl.name} (\n{body}\n) WITH (\n  'connector' = 'kafka',\n  'topic' = '{tbl.name}',\n  'properties.bootstrap.servers' = '{bootstrapServers}',\n  'format' = '{fmt.flinkFormat}'\n);"
   | .postgresCdc hostname port username password dbName schemaName slotPrefix =>
-    s!"CREATE TABLE {backtick tbl.name} (\n{body}\n) WITH (\n  'connector' = 'postgres-cdc',\n  'hostname' = '{hostname}',\n  'port' = '{port}',\n  'username' = '{username}',\n  'password' = '{password}',\n  'database-name' = '{dbName}',\n  'schema-name' = '{schemaName}',\n  'table-name' = '{tbl.name}',\n  'decoding.plugin.name' = 'pgoutput',\n  'slot.name' = '{slotPrefix}{tbl.name}'\n);"
+    let cmMode := if sm.kind == .versionedTable && !sm.primaryKey.isEmpty then "upsert" else "all"
+    s!"CREATE TABLE {backtick tbl.name} (\n{body}\n) WITH (\n  'connector' = 'postgres-cdc',\n  'hostname' = '{hostname}',\n  'port' = '{port}',\n  'username' = '{username}',\n  'password' = '{password}',\n  'database-name' = '{dbName}',\n  'schema-name' = '{schemaName}',\n  'table-name' = '{tbl.name}',\n  'decoding.plugin.name' = 'pgoutput',\n  'slot.name' = '{slotPrefix}{tbl.name}',\n  'changelog-mode' = '{cmMode}'\n);"
 
 /-- Render a Flink source `CREATE TABLE` DDL from a `Mapping.Table` (Kafka shorthand). -/
 def renderFlinkSourceDDL (tbl : Table) (connector : String := "kafka") : String :=

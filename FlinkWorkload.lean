@@ -302,6 +302,9 @@ private def handleWorkload (raw : String) : Except String Json := do
   let allowMutable := (cfgObj.getObjValAs? Bool "allowMutableDrive").toOption.getD false
   let exactCurr := (cfgObj.getObjValAs? Bool "exactCurrentState").toOption.getD false
   let pushTopN := (cfgObj.getObjValAs? Bool "pushTopN").toOption.getD true
+  let skipSingleTbl := (cfgObj.getObjValAs? Bool "skipSingleTableProject").toOption.getD false
+  let maxSJDepth := (cfgObj.getObjValAs? Nat "maxStreamJoinDepth").toOption.getD 0
+  let keepLeftInPg := (cfgObj.getObjValAs? Bool "keepLeftJoinsInPg").toOption.getD false
   let runSqlOpt := (cfgObj.getObjValAs? Bool "optimizeSql").toOption.getD true
   let srcStr := (cfgObj.getObjValAs? String "source").toOption.getD "postgres-cdc"
   let pgHost := (cfgObj.getObjValAs? String "pgHost").toOption.getD "localhost"
@@ -329,6 +332,9 @@ private def handleWorkload (raw : String) : Except String Json := do
     allowMutableDrive := allowMutable
     exactCurrentState := exactCurr
     pushTopN := pushTopN
+    skipSingleTableProject := skipSingleTbl
+    maxStreamJoinDepth := maxSJDepth
+    keepLeftJoinsInPg := keepLeftInPg
   }
   -- Run the certified SQL optimization pipeline (`decorrelateAll`, `outerToInner`, `constProp`,
   -- `joinElim`, `derivedFlatten`, `columnPrune`, `optimizeSql`) BEFORE Flink DAG splitting!
@@ -386,7 +392,9 @@ private def handleWorkload (raw : String) : Except String Json := do
     , "SET 'table.optimizer.agg-phase-strategy' = 'TWO_PHASE';"
     ] ++
     (if anyCountDistinct then ["SET 'table.optimizer.distinct-agg.split.enabled' = 'true';"] else []) ++
-    (if anyUnbounded then ["SET 'table.exec.state.ttl' = '7 d';"] else [])
+    (if anyUnbounded then
+      ["-- WARNING: Some sinks contain stateful streamJoin or RetractableTopN operators. Do NOT apply a blanket state.ttl to slowly-changing dimension joins (it silently drops old dimension rows); prefer bounded temporalJoin, upsertAgg, or AppendOnlyTopN, or pass --state-ttl explicitly for ephemeral streams."]
+     else [])
   pure (Json.mkObj [
     ("dagNodes", Json.num mp.dag.nodes.size),
     ("dagSinks", Json.num mp.dag.sinks.length),
