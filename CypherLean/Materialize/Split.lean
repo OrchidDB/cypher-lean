@@ -1,4 +1,5 @@
 import CypherLean.Materialize.FlinkIR
+import CypherLean.Optimize.Cost
 
 /-!
 # Partial Materialization Query Splitter (`Sql.Select` → Flink SQL + PostgreSQL)
@@ -80,6 +81,12 @@ structure SplitConfig where
   when the table is known to hold at least this many rows (`0` disables the check; tables
   without an estimate are kept). Append-only streams grow without bound and always qualify. -/
   minAggregateRows : Nat := 0
+  /-- With `requireBenefit`: minimum `(inputRows * filterSel) / outputGroups` compression ratio
+  required to materialize an unwindowed `upsertAgg` over a mutable table (`0` disables). -/
+  minAggReductionRatio : Nat := 0
+  /-- Maximum peak multiplicity (children per parent key) allowed for `jsonbObjAgg` rollups
+  (`0` = unlimited). Guards against multi-MB JSONB cells on skewed keys. -/
+  maxJsonbFanout : Nat := 200
   deriving Repr, DecidableEq
 
 /-! ## Expression inspection and rewriting helpers -/
@@ -851,7 +858,7 @@ def temporalDecorationOrder (m : Mapping) (conjuncts : List Sql.Expr)
 /-- Split a `Sql.Select` into a Flink SQL continuous query + sink DDL + residual PostgreSQL query.
 If the query has no `appendStream` table (or is a `unionAll`), returns `flink := none`
 and leaves the entire query in PostgreSQL. -/
-def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :=
+def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) (stats : Statistics := {}) : SplitPlan :=
   match q with
   | .unionAll _ _ _ => { flink := none, postgres := q }
   | .mk distinct items froms filter groupBy orderBy offset limit =>
@@ -1299,20 +1306,43 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
                 match a with
                 | .min _ | .max _ | .countDistinct _ => true
                 | _ => false
-            -- Rows PostgreSQL aggregates per call of the source query: the table's rows, divided
-            -- by the distinct values of each column bound to a required equality parameter.
+            -- Rows PostgreSQL aggregates per call of the source query: uses `Statistics`
+            -- selectivity (MCVs, histograms, nulls) when available, falling back to uniform `rows / ndv`.
             let strictEqPairs := dedupList (paramFilters.filterMap fun pf =>
               match pf with | .eq p c _ => some (p, c) | _ => none)
+            let driveSel : Float := stats.filterSelectivity driveTable drivePreds
+            let estPerCallRows? : Option Nat :=
+              match stats.tableRows? m driveTable with
+              | some baseR =>
+                let paramSel : Float := strictEqPairs.foldl (fun acc (_, c) =>
+                  match (stats.table? driveTable).bind (·.column? c) with
+                  | some cs => acc * cs.selectivityEq baseR none
+                  | none =>
+                    match driveSm.distinctValues.find? (·.1 == c) with
+                    | some (_, ndv) => if ndv == 0 then acc else acc / ndv.toFloat
+                    | none => acc) 1.0
+                let est := baseR * driveSel * paramSel
+                some est.toUInt64.toNat
+              | none => perCallRows driveSm (dedupList (strictEqPairs.map (·.2)))
             let tooSmall : Bool :=
               cfg.requireBenefit && !planIsAppendOnly && cfg.minAggregateRows > 0 &&
                 absorbedTbls.length == 1 &&
-                match perCallRows driveSm (dedupList (strictEqPairs.map (·.2))) with
+                match estPerCallRows? with
                 | some n => n < cfg.minAggregateRows
+                | none => false
+            let lowCompression : Bool :=
+              cfg.requireBenefit && !planIsAppendOnly && cfg.minAggReductionRatio > 0 &&
+                absorbedTbls.length == 1 &&
+                let grpCols := grpExprs.filterMap fun e => match e with
+                  | .col 0 p c => if p == drivePos then some c else none
+                  | _ => none
+                match stats.groupCardinality? m driveTable grpCols driveSel with
+                | some (_, ratio) => ratio < cfg.minAggReductionRatio.toFloat
                 | none => false
             match decomposed? with
             | none => none
             | some parts =>
-              if heavyOnRetract parts || tooSmall then none else
+              if heavyOnRetract parts || tooSmall || lowCompression then none else
               let partialAggs := parts.flatMap (·.1)
               let pgItems := parts.map (·.2.1)
               let aggSinkCols := parts.flatMap (·.2.2)

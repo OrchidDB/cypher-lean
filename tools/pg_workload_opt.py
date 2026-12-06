@@ -1359,6 +1359,7 @@ def optimize_pg_workload_resilient(
     skip_trivial_pk_lookups: bool = True,
     exclude: set[int] | None = None,
     views: dict[str, Any] | None = None,
+    statistics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Scalable, production-grade workload compiler for hundreds of real PostgreSQL queries:
@@ -1454,11 +1455,13 @@ def optimize_pg_workload_resilient(
             "passthroughReasons": passthrough_reasons,
         }
 
-    payload = {
+    payload: dict[str, Any] = {
         "mapping": mapping,
         "queries": active_irs,
         "config": config or {},
     }
+    if statistics:
+        payload["statistics"] = statistics
     proc = subprocess.run(
         [str(FLINK_WORKLOAD_BIN)],
         input=json.dumps(payload),

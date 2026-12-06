@@ -147,10 +147,20 @@ def Scope.selectivity (sc : Scope) : Expr → Float
       | none, none, some r₁, some r₂ => 1 / max 1 (max r₁ r₂)
       | _, _, _, _ => 0.1
     else unknownSelectivity
+  | .isNull (.col l p c) =>
+    match sc.column? p c with
+    | some (rows, cs) => if l == sc.lvl && rows > 0 then cs.nullFraction rows else 0.05
+    | none => 0.05
   | .isNotNull (.col l p c) =>
     match sc.column? p c with
     | some (rows, cs) => if l == sc.lvl && rows > 0 then 1 - (cs.nulls.getD 0).toFloat / rows else 1
     | none => 1
+  | .cmp .eq (.col l p c) (.fn "__pg_param" _) | .cmp .eq (.fn "__pg_param" _) (.col l p c) =>
+    if l == sc.lvl then
+      match sc.column? p c with
+      | some (rows, cs) => cs.selectivityEq rows none
+      | none => 0.1
+    else unknownSelectivity
   | .and a b => sc.selectivity a * sc.selectivity b
   | .or a b => let x := sc.selectivity a; let y := sc.selectivity b; x + y - x * y
   | .not a => 1 - sc.selectivity a
@@ -361,6 +371,83 @@ def joinChoice (s : Statistics) (site : JoinSite) : List Nat :=
 /-- The plan choice these statistics support. -/
 def planChoice (s : Statistics) (m : Mapping) : PlanChoice :=
   { reach := s.reachChoice m, magic := s.magicChoice m, join := s.joinChoice }
+
+/-! ## Multiplicity and Selectivity Estimators for Flink Streaming Workloads -/
+
+/-- Estimated row count for `tbl`, preferring `Statistics` and falling back to `StreamMeta.estimatedRows`. -/
+def tableRows? (s : Statistics) (m : Mapping) (tbl : String) : Option Float :=
+  match (s.table? tbl).bind (·.rows) with
+  | some n => some n.toFloat
+  | none =>
+    match m.tables.find? (·.name == tbl) with
+    | some t => (t.stream.bind (·.estimatedRows)).map (·.toFloat)
+    | none => none
+
+/-- Estimated `(avgMultiplicity, peakMultiplicity)` for `tbl.col`, using `ColumnStats` first
+and falling back to `StreamMeta.distinctValues` / PK uniqueness. -/
+def colMultiplicity? (s : Statistics) (m : Mapping) (tbl col : String) : Option (Float × Float) := do
+  let rows ← s.tableRows? m tbl
+  match (s.table? tbl).bind (·.column? col) with
+  | some cs => pure (cs.multiplicity rows)
+  | none =>
+    match m.tables.find? (·.name == tbl) with
+    | some t =>
+      let sm := t.stream.getD {}
+      if sm.primaryKey == [col] then pure (1.0, 1.0)
+      else
+        match sm.distinctValues.find? (·.1 == col) with
+        | some (_, ndv) =>
+          let avg := if ndv == 0 then 0.0 else max 1.0 (rows / ndv.toFloat)
+          pure (avg, avg)
+        | none => none
+    | none => none
+
+/-- Combined selectivity (`0.0..1.0`) of single-table predicates `preds` on `tbl` (at `lvl = 0, pos = 0`). -/
+def filterSelectivity (s : Statistics) (tbl : String) (preds : List Expr) : Float :=
+  if preds.isEmpty then 1.0
+  else
+    let sc : Cost.Scope := { stats := s, lvl := 0, tables := [some tbl] }
+    let sel := preds.foldl (fun acc e => acc * sc.selectivity e) 1.0
+    min 1.0 (max 0.0 sel)
+
+/-- Estimated `(outputRows, leftUpdateFanout, rightUpdateFanout)` for an equi-join
+`lTbl.lCol = rTbl.rCol`:
+- `leftUpdateFanout`: avg matching right rows per left key (amplification when left updates)
+- `rightUpdateFanout`: avg matching left rows per right key (amplification when right updates). -/
+def joinCardinality? (s : Statistics) (m : Mapping)
+    (lTbl rTbl lCol rCol : String) : Option (Float × Float × Float) := do
+  let lRows ← s.tableRows? m lTbl
+  let rRows ← s.tableRows? m rTbl
+  let (lAvg, _) := (s.colMultiplicity? m lTbl lCol).getD (1.0, 1.0)
+  let (rAvg, _) := (s.colMultiplicity? m rTbl rCol).getD (1.0, 1.0)
+  -- Distinct keys on each side = rows / avgMultiplicity.
+  let lNdv := max 1.0 (lRows / max 1.0 lAvg)
+  let rNdv := max 1.0 (rRows / max 1.0 rAvg)
+  let matchedKeys := min lNdv rNdv
+  let outRows := matchedKeys * lAvg * rAvg
+  pure (outRows, rAvg, lAvg)
+
+/-- Estimated `(outputGroups, reductionRatio)` for `GROUP BY groupCols` on `tbl` after a filter
+of selectivity `filterSel`. `reductionRatio = inputRows / outputGroups` (higher = better compression). -/
+def groupCardinality? (s : Statistics) (m : Mapping)
+    (tbl : String) (groupCols : List String) (filterSel : Float := 1.0) : Option (Float × Float) := do
+  let baseRows ← s.tableRows? m tbl
+  let inRows := max 1.0 (baseRows * min 1.0 (max 0.0 filterSel))
+  if groupCols.isEmpty then
+    pure (1.0, inRows)
+  else
+    let prodNdv : Float := groupCols.foldl (fun acc c =>
+      let ndv :=
+        match (s.table? tbl).bind (·.column? c) |>.bind (·.distinct) with
+        | some d => max 1.0 d.toFloat
+        | none =>
+          match (m.tables.find? (·.name == tbl)).bind (fun t =>
+            (t.stream.getD {}).distinctValues.find? (·.1 == c)) with
+          | some (_, d) => max 1.0 d.toFloat
+          | none => max 1.0 (inRows / 10.0)
+      acc * ndv) 1.0
+    let outGroups := min inRows (max 1.0 prodNdv)
+    pure (outGroups, inRows / outGroups)
 
 end Statistics
 

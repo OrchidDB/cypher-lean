@@ -434,7 +434,13 @@ private def handleWorkload (raw : String) : Except String Json := do
     exactTemporalJoins := (cfgObj.getObjValAs? Bool "exactTemporalJoins").toOption.getD false
     requireBenefit := (cfgObj.getObjValAs? Bool "requireBenefit").toOption.getD false
     minAggregateRows := (cfgObj.getObjValAs? Nat "minAggregateRows").toOption.getD 0
+    minAggReductionRatio := (cfgObj.getObjValAs? Nat "minAggReductionRatio").toOption.getD 0
+    maxJsonbFanout := (cfgObj.getObjValAs? Nat "maxJsonbFanout").toOption.getD 200
   }
+  let stats : Statistics ←
+    match wv.getObjVal? "statistics" with
+    | .ok .null | .error _ => pure {}
+    | .ok sv => fromWire? sv
   let rulesObj := (cfgObj.getObjVal? "rules").toOption.getD (WireValue.mkObj [])
   let rules : StreamingRules := {
     mode := RuleMode.ofString ((rulesObj.getObjValAs? String "mode").toOption.getD "warn")
@@ -448,17 +454,23 @@ private def handleWorkload (raw : String) : Except String Json := do
     noMutableTopN := (rulesObj.getObjValAs? Bool "noMutableTopN").toOption.getD true
     maxCapturedTables := (rulesObj.getObjValAs? Nat "maxCapturedTables").toOption.getD 0
     maxSinks := (rulesObj.getObjValAs? Nat "maxSinks").toOption.getD 0
+    maxJsonbFanout := (rulesObj.getObjValAs? Nat "maxJsonbFanout").toOption.getD 0
+    maxJoinAmplification := (rulesObj.getObjValAs? Nat "maxJoinAmplification").toOption.getD 0
+    minAggReductionRatio := (rulesObj.getObjValAs? Nat "minAggReductionRatio").toOption.getD 0
   }
   -- Run the certified SQL optimization pipeline (`decorrelateAll`, `outerToInner`, `constProp`,
   -- `joinElim`, `derivedFlatten`, `columnPrune`, `optimizeSql`) BEFORE Flink DAG splitting!
-  let optQueries := if runSqlOpt then queries.map (Sql.optimizeFor m) else queries
+  let optQueries :=
+    if !runSqlOpt then queries
+    else if stats.tables.isEmpty then queries.map (Sql.optimizeFor m)
+    else queries.map (Sql.optimizeWith m (stats.planChoice m))
   let optimizedIndices : List Nat :=
     if !runSqlOpt then []
     else
       ((queries.zip optQueries).zip (List.range queries.length)).filterMap fun ((before, after), idx) =>
         if isStructurallyOptimized before after then some idx else none
-  let mp := compileMultiQuery mCfg m optQueries
-  let ruleReport := checkStreamingRules rules m mp.dag
+  let mp := compileMultiQuery mCfg m optQueries stats
+  let ruleReport := checkStreamingRules rules m mp.dag stats
   let rendered ← renderMultiSplitPlanFor target m mp source sinkProps plainResiduals tuning
   let backfillSqls : List String ← mp.dag.sinks.mapM fun s => do
     let some fp := mp.dag.toPlan s.nodeId

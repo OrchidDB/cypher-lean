@@ -56,6 +56,12 @@ structure StreamingRules where
   noMutableTopN : Bool := true
   maxCapturedTables : Nat := 0
   maxSinks : Nat := 0
+  /-- Max peak multiplicity allowed on a `jsonbObjAgg` group key (`0` = disabled). -/
+  maxJsonbFanout : Nat := 0
+  /-- Max update fan-out amplification allowed on a regular `streamJoin` (`0` = disabled). -/
+  maxJoinAmplification : Nat := 0
+  /-- Min `(inputRows * sel) / outputGroups` compression ratio for `upsertAgg` (`0` = disabled). -/
+  minAggReductionRatio : Nat := 0
   deriving Repr, DecidableEq
 
 /-- A single rule violation discovered on a sink, table, or DAG. -/
@@ -120,24 +126,26 @@ private partial def dagStreamJoinDepth (dag : FlinkDag) (nodeId : Nat) : Nat :=
     1 + Nat.max (dagStreamJoinDepth dag l) (dagStreamJoinDepth dag r)
 
 /-- Walk a `DagOp` subgraph rooted at `nodeId`, collecting rule violations for `sinkName`. -/
-private partial def checkNodeRules (rules : StreamingRules) (m : Mapping) (dag : FlinkDag)
-    (sinkName : String) (nodeId : Nat) : List RuleViolation :=
+private partial def checkNodeRules (rules : StreamingRules) (m : Mapping) (stats : Statistics)
+    (dag : FlinkDag) (sinkName : String) (nodeId : Nat) : List RuleViolation :=
   match dag.nodes[nodeId]? with
   | none | some (.scan _) => []
   | some (.filter _ i) | some (.project _ i) | some (.dedup i _ _ _)
   | some (.tumbleAgg i _ _ _ _) | some (.windowAgg i _ _ _ _) =>
-    checkNodeRules rules m dag sinkName i
+    checkNodeRules rules m stats dag sinkName i
   | some (.temporalJoin _ p _ _ _ _ _ _ _) =>
-    checkNodeRules rules m dag sinkName p
+    checkNodeRules rules m stats dag sinkName p
   | some (.temporalJoinView _ p b _ _ _ _ _ _) =>
-    checkNodeRules rules m dag sinkName p ++ checkNodeRules rules m dag sinkName b
+    checkNodeRules rules m stats dag sinkName p ++ checkNodeRules rules m stats dag sinkName b
   | some (.intervalJoin _ l r _ _ _ _ _ _ _ _ _) =>
-    checkNodeRules rules m dag sinkName l ++ checkNodeRules rules m dag sinkName r
-  | some (.streamJoin _ l r _ _ _) =>
-    let childVs := checkNodeRules rules m dag sinkName l ++ checkNodeRules rules m dag sinkName r
+    checkNodeRules rules m stats dag sinkName l ++ checkNodeRules rules m stats dag sinkName r
+  | some (.streamJoin _ l r onPreds _ _) =>
+    let childVs := checkNodeRules rules m stats dag sinkName l ++ checkNodeRules rules m stats dag sinkName r
+    let lTbls := (dagSubgraphTables dag l).eraseDups
+    let rTbls := (dagSubgraphTables dag r).eraseDups
     let here : List RuleViolation :=
       if rules.noUnboundedAppendStreamJoin then
-        let tbls := (dagSubgraphTables dag l ++ dagSubgraphTables dag r).eraseDups
+        let tbls := (lTbls ++ rTbls).eraseDups
         tbls.filterMap fun t =>
           let sm := tableStreamMeta m t
           if sm.kind == .appendStream && sm.retentionMs.isNone then
@@ -150,9 +158,31 @@ private partial def checkNodeRules (rules : StreamingRules) (m : Mapping) (dag :
             }
           else none
       else []
-    here ++ childVs
-  | some (.upsertAgg i _ aggs) =>
-    let childVs := checkNodeRules rules m dag sinkName i
+    let ampVs : List RuleViolation :=
+      if rules.maxJoinAmplification > 0 then
+        match lTbls, rTbls with
+        | [lt], [rt] =>
+          onPreds.filterMap fun p =>
+            match p with
+            | .cmp .eq (.col 0 0 lc) (.col 0 1 rc) | .cmp .eq (.col 0 1 rc) (.col 0 0 lc) =>
+              match stats.joinCardinality? m lt rt lc rc with
+              | some (_, lFan, rFan) =>
+                let peakAmp := max lFan rFan
+                if peakAmp > rules.maxJoinAmplification.toFloat then
+                  some {
+                    rule := "maxJoinAmplification"
+                    severity := "error"
+                    sink := some sinkName
+                    message := s!"streamJoin {lt}.{lc} = {rt}.{rc} has update amplification {peakAmp} > maxJoinAmplification ({rules.maxJoinAmplification})"
+                  }
+                else none
+              | none => none
+            | _ => none
+        | _, _ => []
+      else []
+    here ++ ampVs ++ childVs
+  | some (.upsertAgg i groupKeys aggs) =>
+    let childVs := checkNodeRules rules m stats dag sinkName i
     let isUpd := dagNodeIsUpdating m dag i
     let srcTbls := (dagSubgraphTables dag i).eraseDups
     let aggVs : List RuleViolation := aggs.flatMap fun (a, outCol) =>
@@ -168,15 +198,44 @@ private partial def checkNodeRules (rules : StreamingRules) (m : Mapping) (dag :
              message := s!"COUNT(DISTINCT) ('{outCol}') over updating stream keeps all distinct values in retract state" }]
         else []
       | .jsonbObjAgg _ =>
-        if rules.noUnboundedJsonbRollup &&
-           srcTbls.any (fun t => (tableStreamMeta m t).kind == .appendStream) then
-          [{ rule := "noUnboundedJsonbRollup", severity := "error", sink := some sinkName,
-             message := s!"JSONB rollup ('{outCol}') over appendStream has unbounded per-key fanout" }]
-        else []
+        let appV :=
+          if rules.noUnboundedJsonbRollup &&
+             srcTbls.any (fun t => (tableStreamMeta m t).kind == .appendStream) then
+            [{ rule := "noUnboundedJsonbRollup", severity := "error", sink := some sinkName,
+               message := s!"JSONB rollup ('{outCol}') over appendStream has unbounded per-key fanout" }]
+          else []
+        let fanV :=
+          if rules.maxJsonbFanout > 0 then
+            match srcTbls, groupKeys with
+            | [t], [(.col 0 0 fk, _)] =>
+              match stats.colMultiplicity? m t fk with
+              | some (_, peak) =>
+                if peak > rules.maxJsonbFanout.toFloat then
+                  [{ rule := "maxJsonbFanout", severity := "error", sink := some sinkName, table := some t,
+                     message := s!"JSONB rollup on {t}.{fk} has peak multiplicity {peak} > maxJsonbFanout ({rules.maxJsonbFanout})" }]
+                else []
+              | none => []
+            | _, _ => []
+          else []
+        appV ++ fanV
       | _ => []
-    aggVs ++ childVs
+    let redVs : List RuleViolation :=
+      if rules.minAggReductionRatio > 0 then
+        match srcTbls with
+        | [t] =>
+          let gCols := groupKeys.filterMap fun (e, _) => match e with | .col 0 0 c => some c | _ => none
+          match stats.groupCardinality? m t gCols 1.0 with
+          | some (_, ratio) =>
+            if ratio < rules.minAggReductionRatio.toFloat then
+              [{ rule := "minAggReductionRatio", severity := "warning", sink := some sinkName, table := some t,
+                 message := s!"upsertAgg on '{t}' has reduction ratio {ratio} < minAggReductionRatio ({rules.minAggReductionRatio})" }]
+            else []
+          | none => []
+        | _ => []
+      else []
+    aggVs ++ redVs ++ childVs
   | some (.topN i _ orderBy _) =>
-    let childVs := checkNodeRules rules m dag sinkName i
+    let childVs := checkNodeRules rules m stats dag sinkName i
     let isUpd := dagNodeIsUpdating m dag i
     let srcTbls := (dagSubgraphTables dag i).eraseDups
     let here : List RuleViolation :=
@@ -191,8 +250,9 @@ private partial def checkNodeRules (rules : StreamingRules) (m : Mapping) (dag :
       else []
     here ++ childVs
 
-/-- Validate a compiled `FlinkDag` against `StreamingRules`. -/
-def checkStreamingRules (rules : StreamingRules) (m : Mapping) (dag : FlinkDag) : RuleReport :=
+/-- Validate a compiled `FlinkDag` against `StreamingRules` and optional `Statistics`. -/
+def checkStreamingRules (rules : StreamingRules) (m : Mapping) (dag : FlinkDag)
+    (stats : Statistics := {}) : RuleReport :=
   let sinkVs : List RuleViolation := dag.sinks.flatMap fun s =>
     let sName := s.spec.tableName
     let pkVs : List RuleViolation :=
@@ -220,7 +280,7 @@ def checkStreamingRules (rules : StreamingRules) (m : Mapping) (dag : FlinkDag) 
              message := s!"sink '{sName}' has regular streamJoin depth {d} > maxStreamJoinDepth ({rules.maxStreamJoinDepth})" }]
         else []
       else []
-    pkVs ++ depthVs ++ checkNodeRules rules m dag sName s.nodeId
+    pkVs ++ depthVs ++ checkNodeRules rules m stats dag sName s.nodeId
   let capturedTbls := (dag.sinks.flatMap fun s => dagSubgraphTables dag s.nodeId).eraseDups
   let wmVs : List RuleViolation :=
     if rules.requireWatermarkOnAppend then

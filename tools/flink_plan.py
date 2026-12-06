@@ -228,6 +228,7 @@ class Workload:
         self.fks: list[tuple[str, list[str], str, list[str], str, str]] = []
         self.queries: list[QueryStmt] = []
         self.warnings: list[str] = []
+        self.statistics: dict[str, Any] = {"tables": [], "relationships": []}
         self.runtime_dml = 0
 
     def table(self, name: str) -> TableInfo:
@@ -562,13 +563,16 @@ def load_stats(w: Workload, cfg: dict[str, Any]) -> None:
     st = cfg["stats"]
     rows: dict[str, int] = {}
     distinct: dict[str, dict[str, int]] = {}
+    col_stats: dict[str, dict[str, dict[str, Any]]] = {}
     if st.get("file"):
         f = Path(st["file"]).expanduser()
         data = json.loads(f.read_text())
+        if "statistics" in data and isinstance(data["statistics"], dict):
+            w.statistics = data["statistics"]
         if "tableRows" in data or "distinct" in data:
             rows.update(data.get("tableRows") or {})
             distinct.update(data.get("distinct") or {})
-        else:
+        elif "statistics" not in data:
             rows.update(data)
     if st.get("postgresDsn"):
         import subprocess
@@ -582,9 +586,12 @@ def load_stats(w: Workload, cfg: dict[str, Any]) -> None:
         for line in proc.stdout.splitlines():
             name, n = line.split("\t")
             rows[name] = int(n)
-        # n_distinct < 0 is a fraction of the row count.
-        q = ("SELECT s.tablename, s.attname, CASE WHEN s.n_distinct < 0 THEN "
-             "(-s.n_distinct * GREATEST(c.reltuples, 0))::bigint ELSE s.n_distinct::bigint END "
+        # Collect n_distinct, null_frac, and peak MCV frequency (multiplicity + selectivity) in one catalog query.
+        q = ("SELECT s.tablename, s.attname, "
+             "CASE WHEN s.n_distinct < 0 THEN (-s.n_distinct * GREATEST(c.reltuples, 0))::bigint "
+             "ELSE s.n_distinct::bigint END, "
+             "(COALESCE(s.null_frac, 0) * GREATEST(c.reltuples, 0))::bigint, "
+             "COALESCE((SELECT (MAX(f) * GREATEST(c.reltuples, 0))::bigint FROM unnest(s.most_common_freqs) AS f), 0) "
              "FROM pg_stats s JOIN pg_namespace n ON n.nspname = s.schemaname "
              "JOIN pg_class c ON c.relname = s.tablename AND c.relnamespace = n.oid "
              f"WHERE s.schemaname = '{schema}'")
@@ -592,8 +599,17 @@ def load_stats(w: Workload, cfg: dict[str, Any]) -> None:
         if proc.returncode != 0:
             raise RuntimeError(f"stats introspection failed: {proc.stderr}")
         for line in proc.stdout.splitlines():
-            tname, col, n = line.split("\t")
-            distinct.setdefault(tname, {})[col] = int(n)
+            tname, col, ndv_s, nulls_s, peak_s = line.split("\t")
+            ndv_i, nulls_i, peak_i = int(ndv_s), int(nulls_s), int(peak_s)
+            distinct.setdefault(tname, {})[col] = ndv_i
+            t_rows = rows.get(tname, 0)
+            non_null = max(0, t_rows - nulls_i)
+            cs_entry: dict[str, Any] = {"name": col, "distinct": ndv_i, "nulls": nulls_i}
+            if ndv_i > 0:
+                cs_entry["avgMultiplicity"] = round(max(1.0, non_null / ndv_i), 3)
+            if peak_i > 0:
+                cs_entry["maxMultiplicity"] = peak_i
+            col_stats.setdefault(tname, {})[col] = cs_entry
     rows.update({k: int(v) for k, v in (st.get("tableRows") or {}).items()})
     for tname, cols in (st.get("distinct") or {}).items():
         distinct.setdefault(tname, {}).update({c: int(n) for c, n in cols.items()})
@@ -603,6 +619,25 @@ def load_stats(w: Workload, cfg: dict[str, Any]) -> None:
     for name, cols in distinct.items():
         if name in w.tables:
             w.tables[name].distinct = cols
+    if not w.statistics.get("tables") and (rows or col_stats):
+        stat_tables = []
+        for tname in sorted(set(rows) | set(col_stats)):
+            if tname not in w.tables:
+                continue
+            entry: dict[str, Any] = {"name": tname}
+            if tname in rows:
+                entry["rows"] = rows[tname]
+            cols_list = list((col_stats.get(tname) or {}).values())
+            for col_name, ndv_i in (distinct.get(tname) or {}).items():
+                if col_name not in (col_stats.get(tname) or {}):
+                    c_entry: dict[str, Any] = {"name": col_name, "distinct": ndv_i}
+                    if tname in rows and ndv_i > 0:
+                        c_entry["avgMultiplicity"] = round(max(1.0, rows[tname] / ndv_i), 3)
+                    cols_list.append(c_entry)
+            if cols_list:
+                entry["columns"] = cols_list
+            stat_tables.append(entry)
+        w.statistics = {"tables": stat_tables, "relationships": []}
 
 
 def _pick_event_time(t: TableInfo) -> tuple[tuple[str, Any], str]:
@@ -751,6 +786,8 @@ def compile_plan(w: Workload, cfg: dict[str, Any]) -> tuple[dict[str, Any], list
         "exactCurrentState": False,
         "requireBenefit": bool(policy.get("requireBenefit", True)),
         "minAggregateRows": int(policy.get("minAggregateRows", 10000)),
+        "minAggReductionRatio": int(policy.get("minAggReductionRatio", 0)),
+        "maxJsonbFanout": int(policy.get("maxJsonbFanout", 200)),
         "maxStreamJoinDepth": int(policy.get("maxStreamJoinDepth", 0)),
         "maxRegularJoinStateRows": int(policy.get("maxRegularJoinStateRows", 0)),
         "materializeResidualCounts": bool(policy.get("materializeResidualCounts", True)),
@@ -790,6 +827,7 @@ def compile_plan(w: Workload, cfg: dict[str, Any]) -> tuple[dict[str, Any], list
             mapping, sqls, config=config, exclude=excluded,
             skip_trivial_pk_lookups=True,
             views=w.views,
+            statistics=w.statistics if w.statistics.get("tables") else None,
         )
         bad = {
             i for i, r in enumerate(res["residualQueries"])

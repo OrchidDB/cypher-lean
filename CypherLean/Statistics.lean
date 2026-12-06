@@ -67,10 +67,16 @@ structure ColumnStats where
   name : String
   distinct : Option Nat := none
   nulls : Option Nat := none
-  /-- Common values with their row counts. -/
+  /-- Common values with their row counts (captures skew / MCVs). -/
   frequent : List (StatValue × Nat) := []
   /-- Equi-depth bucket bounds, ascending. -/
   histogram : List StatValue := []
+  /-- Measured average rows per non-null distinct key (multiplicity / fan-out). -/
+  avgMultiplicity : Option Float := none
+  /-- Measured maximum rows for any single key (peak fan-out / hot-key skew). -/
+  maxMultiplicity : Option Nat := none
+  /-- Measured 99th-percentile rows per key. -/
+  p99Multiplicity : Option Nat := none
   deriving Repr
 
 structure TableStats where
@@ -79,6 +85,10 @@ structure TableStats where
   columns : List ColumnStats := []
   /-- Column sets with an index. -/
   indexes : List (List String) := []
+  /-- Optional changelog write rate (rows/sec). -/
+  writeRatePerSec : Option Float := none
+  /-- Optional fraction of writes that are UPDATE/DELETE vs INSERT (`0.0..1.0`). -/
+  updateRatio : Option Float := none
   deriving Repr
 
 structure RelationshipStats where
@@ -101,6 +111,12 @@ private def optField [FromWire β] (v : WireValue) (name : String) : Except Stri
   | .error _ | .ok .null => pure none
   | .ok x => (fromWire? x).map some |>.mapError (s!"{name}: " ++ ·)
 
+private def optFloatField (v : WireValue) (name : String) : Except String (Option Float) :=
+  match v.getObjVal? name with
+  | .error _ | .ok .null => pure none
+  | .ok (.num n) => pure (some n.toFloat)
+  | .ok _ => throw s!"{name}: expected number"
+
 private def listField [FromWire β] (v : WireValue) (name : String) : Except String (List β) :=
   return (← optField v name).getD []
 
@@ -111,12 +127,17 @@ instance : FromWire ColumnStats where
       | [value, count] => do pure (← StatValue.ofWire value, ← count.getNat?)
       | _ => throw "frequent: each entry is (list value rows)"
     pure { name := ← v.getObjValAs? String "name", distinct := ← optField v "distinct",
-           nulls := ← optField v "nulls", frequent, histogram := ← listField v "histogram" }
+           nulls := ← optField v "nulls", frequent, histogram := ← listField v "histogram",
+           avgMultiplicity := ← optFloatField v "avgMultiplicity",
+           maxMultiplicity := ← optField v "maxMultiplicity",
+           p99Multiplicity := ← optField v "p99Multiplicity" }
 
 instance : FromWire TableStats where
   fromWire? v := do
     pure { name := ← v.getObjValAs? String "name", rows := ← optField v "rows",
-           columns := ← listField v "columns", indexes := ← listField v "indexes" }
+           columns := ← listField v "columns", indexes := ← listField v "indexes",
+           writeRatePerSec := ← optFloatField v "writeRatePerSec",
+           updateRatio := ← optFloatField v "updateRatio" }
 
 instance : FromWire RelationshipStats where
   fromWire? v := do
@@ -152,5 +173,64 @@ def Statistics.table? (s : Statistics) (name : String) : Option TableStats :=
 
 def TableStats.column? (t : TableStats) (name : String) : Option ColumnStats :=
   t.columns.find? (·.name == name)
+
+/-- Non-null row count for a column given the table's total row count. -/
+def ColumnStats.nonNullRows (c : ColumnStats) (totalRows : Float) : Float :=
+  max 0.0 (totalRows - (c.nulls.getD 0).toFloat)
+
+/-- Null fraction (`0.0..1.0`) for a column. -/
+def ColumnStats.nullFraction (c : ColumnStats) (totalRows : Float) : Float :=
+  if totalRows <= 0.0 then 0.0
+  else min 1.0 (max 0.0 ((c.nulls.getD 0).toFloat / totalRows))
+
+/-- Per-key multiplicity `(avgMultiplicity, peakMultiplicity)` for a column:
+- `avg`: measured `avgMultiplicity`, else `nonNullRows / distinct` when `distinct > 0`, else `1.0`.
+- `peak`: measured `maxMultiplicity`, else `p99Multiplicity`, else `max avg (max frequent count)`. -/
+def ColumnStats.multiplicity (c : ColumnStats) (totalRows : Float) : Float × Float :=
+  let nonNull := c.nonNullRows totalRows
+  let avg : Float :=
+    match c.avgMultiplicity with
+    | some a => max 0.0 a
+    | none =>
+      match c.distinct with
+      | some d => if d == 0 then 0.0 else max 1.0 (nonNull / d.toFloat)
+      | none => 1.0
+  let maxFreq : Float :=
+    c.frequent.foldl (fun acc (_, n) => max acc n.toFloat) 0.0
+  let peak : Float :=
+    match c.maxMultiplicity with
+    | some mx => mx.toFloat
+    | none =>
+      match c.p99Multiplicity with
+      | some p99 => max p99.toFloat maxFreq
+      | none => max avg maxFreq
+  (avg, peak)
+
+/-- Equality selectivity (`0.0..1.0`) for `col = val` (literal) or `col = $param` (`val? = none`). -/
+def ColumnStats.selectivityEq (c : ColumnStats) (totalRows : Float) (val? : Option StatValue) : Float :=
+  if totalRows <= 0.0 then 0.0
+  else
+    let nonNull := c.nonNullRows totalRows
+    match val? with
+    | some v =>
+      let matchingRows : Float :=
+        match c.frequent.find? (fun (x, _) => (x.eq? v).getD false) with
+        | some (_, n) => n.toFloat
+        | none =>
+          let freqRows := (c.frequent.foldl (fun acc (p : StatValue × Nat) => acc + p.2) 0).toFloat
+          match c.distinct with
+          | some d =>
+            let rest := d - c.frequent.length
+            if rest == 0 then 0.0 else max 0.0 (nonNull - freqRows) / rest.toFloat
+          | none => totalRows * 0.1
+      min 1.0 (max 0.0 (matchingRows / totalRows))
+    | none =>
+      -- Parameterized equality `col = $1`: expected matching fraction = avgMultiplicity / totalRows.
+      match c.avgMultiplicity with
+      | some a => min 1.0 (max 0.0 (a / totalRows))
+      | none =>
+        match c.distinct with
+        | some d => if d == 0 then 0.0 else min 1.0 (max 0.0 ((nonNull / d.toFloat) / totalRows))
+        | none => 0.1
 
 end CypherLean

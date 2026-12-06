@@ -599,6 +599,8 @@ structure MultiSplitConfig where
   exactTemporalJoins : Bool := false
   requireBenefit : Bool := false
   minAggregateRows : Nat := 0
+  minAggReductionRatio : Nat := 0
+  maxJsonbFanout : Nat := 200
   deriving Repr, DecidableEq
 
 /-- Per-query `SplitConfig` derived from a `MultiSplitConfig`. -/
@@ -618,6 +620,8 @@ def MultiSplitConfig.toSplit (cfg : MultiSplitConfig) (sinkTable : String) : Spl
   exactTemporalJoins := cfg.exactTemporalJoins
   requireBenefit := cfg.requireBenefit
   minAggregateRows := cfg.minAggregateRows
+  minAggReductionRatio := cfg.minAggReductionRatio
+  maxJsonbFanout := cfg.maxJsonbFanout
 }
 
 /-- Replace table name `oldTbl` with `newTbl` and optionally rename level-0 pos-0 columns
@@ -941,15 +945,15 @@ private def tryCoalesceSink (cfg : MultiSplitConfig) (m : Mapping)
 sink array, returning `(updatedSinks, updatedPgs, rewrittenSelect)`. -/
 private def registerQuery (cfg : MultiSplitConfig) (m : Mapping)
     (sinks : Array CoalescedSink) (pgs : Array (Option Nat × Sql.Select))
-    (q : Sql.Select) : Array CoalescedSink × Array (Option Nat × Sql.Select) × Sql.Select :=
+    (q : Sql.Select) (stats : Statistics := {}) : Array CoalescedSink × Array (Option Nat × Sql.Select) × Sql.Select :=
   match q with
   | .unionAll ns a b =>
-    let (s1, p1, a') := registerQuery cfg m sinks pgs a
-    let (s2, p2, b') := registerQuery cfg m s1 p1 b
+    let (s1, p1, a') := registerQuery cfg m sinks pgs a stats
+    let (s2, p2, b') := registerQuery cfg m s1 p1 b stats
     (s2, p2, .unionAll ns a' b')
   | _ =>
     let qCfg : SplitConfig := cfg.toSplit s!"{cfg.sinkPrefix}{sinks.size}"
-    let sp := splitSelect qCfg m q
+    let sp := splitSelect qCfg m q stats
     match sp.flink with
     | none => (sinks, pgs, sp.postgres)
     | some (fp, sink) =>
@@ -1077,7 +1081,7 @@ private def parseJsonbBuildObjectPairs : List Sql.Expr → Option (List (String 
 into a single-table Flink `upsertAgg` sink `(fk PK, __json_items TEXT)` using `JSON_ARRAYAGG(JSON_OBJECT(...))`
 when `child` is a bounded-fanout `versionedTable` (never `appendStream`). -/
 private def tryMaterializeJsonbAggSubquery (cfg : MultiSplitConfig) (m : Mapping)
-    (sinks : Array CoalescedSink) (innerQ : Sql.Select) : Option (Array CoalescedSink × Sql.Select) :=
+    (stats : Statistics) (sinks : Array CoalescedSink) (innerQ : Sql.Select) : Option (Array CoalescedSink × Sql.Select) :=
   match innerQ with
   | .mk false [(itemExpr, outName)] [.item (.table childTbl)] childFilters (some []) [] 0 none =>
     let childSm := tableStreamMeta m childTbl
@@ -1115,6 +1119,14 @@ private def tryMaterializeJsonbAggSubquery (cfg : MultiSplitConfig) (m : Mapping
             pairs.all (fun (_, e) => (collectLevel0Cols e).isEmpty) &&
             fields0.all (fun (_, e) => isFlinkSafeExpr e && exprOnlyUses (· == 0) e)
           if !allSafe then none else
+          -- Multiplicity guard: reject JSONB rollup when peak fan-out exceeds `maxJsonbFanout`.
+          let fanoutOk : Bool :=
+            if cfg.maxJsonbFanout == 0 then true
+            else
+              match stats.colMultiplicity? m childTbl fkCol with
+              | some (_, peak) => peak <= cfg.maxJsonbFanout.toFloat
+              | none => true
+          if !fanoutOk then none else
           let baseScan : FlinkPlan := .scan childTbl
           let filteredScan : FlinkPlan := preds0.foldl (fun acc p => .filter p acc) baseScan
           let guardedScan : FlinkPlan := .filter (.isNotNull (.col 0 0 fkCol)) filteredScan
@@ -1159,7 +1171,7 @@ into a single-table Flink `upsertAgg` JSONB array sink `(fk PK, __json_items TEX
 multi-table join state in Flink!), and unroll in PostgreSQL via
 `LEFT JOIN LATERAL jsonb_array_elements(CAST(mat.__json_items AS jsonb)) AS t0_2(val) ON TRUE`. -/
 private def tryRollupDependentEntity (cfg : MultiSplitConfig) (m : Mapping)
-    (sinks : Array CoalescedSink) (q : Sql.Select) : Option (Array CoalescedSink × Sql.Select) :=
+    (stats : Statistics) (sinks : Array CoalescedSink) (q : Sql.Select) : Option (Array CoalescedSink × Sql.Select) :=
   if !cfg.rollupDependentEntities then none else
   match q with
   | .mk distinct items [.item (.table parentTbl), .leftJoin [.table childTbl] onExpr] filters none orderBy offset limit =>
@@ -1186,6 +1198,14 @@ private def tryRollupDependentEntity (cfg : MultiSplitConfig) (m : Mapping)
       let usedChildCols : List String := ((items.flatMap fun (e, _) => collectLevel0Cols e).filterMap fun (p, c) =>
         if p == 1 then some c else none).eraseDups
       if usedChildCols.isEmpty then none else
+      -- Multiplicity guard: reject JSONB rollup when peak fan-out exceeds `maxJsonbFanout`.
+      let fanoutOk : Bool :=
+        if cfg.maxJsonbFanout == 0 then true
+        else
+          match stats.colMultiplicity? m childTbl fkCol with
+          | some (_, peak) => peak <= cfg.maxJsonbFanout.toFloat
+          | none => true
+      if !fanoutOk then none else
       -- Require every referenced child column to have a clean scalar type for JSONB unroll.
       let childFieldSpecs? : Option (List (String × Option String)) :=
         usedChildCols.mapM fun c =>
@@ -1258,10 +1278,10 @@ private def tryRollupDependentEntity (cfg : MultiSplitConfig) (m : Mapping)
 /-- Recursively materialize uncorrelated scalar aggregate subqueries `(SELECT agg... FROM ...)`
 and correlated single-table `jsonb_agg(jsonb_build_object(...))` child rollups embedded in expressions. -/
 private partial def materializeScalarSubqueriesExpr (cfg : MultiSplitConfig) (m : Mapping)
-    (sinks : Array CoalescedSink) (e : Sql.Expr) : Array CoalescedSink × Sql.Expr :=
+    (stats : Statistics) (sinks : Array CoalescedSink) (e : Sql.Expr) : Array CoalescedSink × Sql.Expr :=
   match e with
   | .sub innerQ =>
-    match tryMaterializeJsonbAggSubquery cfg m sinks innerQ with
+    match tryMaterializeJsonbAggSubquery cfg m stats sinks innerQ with
     | some (sinks', newSub) => (sinks', .sub newSub)
     | none =>
     match innerQ with
@@ -1269,50 +1289,50 @@ private partial def materializeScalarSubqueriesExpr (cfg : MultiSplitConfig) (m 
       if (collectLevel0Select innerQ).isEmpty then
         let subCfg := { cfg with mergeDisjunctiveFilters := false }
         let shifted0 := shiftExprLvl.shiftSelectLvl (-1) innerQ
-        let (sinks', _, res0) := registerQuery subCfg m sinks #[] shifted0
+        let (sinks', _, res0) := registerQuery subCfg m sinks #[] shifted0 stats
         (sinks', .sub (shiftExprLvl.shiftSelectLvl 1 res0))
       else (sinks, e)
     | _ => (sinks, e)
   | .fn name args =>
     let (sinks', argsRev) := args.foldl (fun (ss, acc) a =>
-      let (ss', a') := materializeScalarSubqueriesExpr cfg m ss a
+      let (ss', a') := materializeScalarSubqueriesExpr cfg m stats ss a
       (ss', a' :: acc)) (sinks, [])
     (sinks', .fn name argsRev.reverse)
   | .arith op a b =>
-    let (s1, a') := materializeScalarSubqueriesExpr cfg m sinks a
-    let (s2, b') := materializeScalarSubqueriesExpr cfg m s1 b
+    let (s1, a') := materializeScalarSubqueriesExpr cfg m stats sinks a
+    let (s2, b') := materializeScalarSubqueriesExpr cfg m stats s1 b
     (s2, .arith op a' b')
   | .cmp op a b =>
-    let (s1, a') := materializeScalarSubqueriesExpr cfg m sinks a
-    let (s2, b') := materializeScalarSubqueriesExpr cfg m s1 b
+    let (s1, a') := materializeScalarSubqueriesExpr cfg m stats sinks a
+    let (s2, b') := materializeScalarSubqueriesExpr cfg m stats s1 b
     (s2, .cmp op a' b')
   | .and a b =>
-    let (s1, a') := materializeScalarSubqueriesExpr cfg m sinks a
-    let (s2, b') := materializeScalarSubqueriesExpr cfg m s1 b
+    let (s1, a') := materializeScalarSubqueriesExpr cfg m stats sinks a
+    let (s2, b') := materializeScalarSubqueriesExpr cfg m stats s1 b
     (s2, .and a' b')
   | .or a b =>
-    let (s1, a') := materializeScalarSubqueriesExpr cfg m sinks a
-    let (s2, b') := materializeScalarSubqueriesExpr cfg m s1 b
+    let (s1, a') := materializeScalarSubqueriesExpr cfg m stats sinks a
+    let (s2, b') := materializeScalarSubqueriesExpr cfg m stats s1 b
     (s2, .or a' b')
   | .not a =>
-    let (s1, a') := materializeScalarSubqueriesExpr cfg m sinks a
+    let (s1, a') := materializeScalarSubqueriesExpr cfg m stats sinks a
     (s1, .not a')
   | .isNull a =>
-    let (s1, a') := materializeScalarSubqueriesExpr cfg m sinks a
+    let (s1, a') := materializeScalarSubqueriesExpr cfg m stats sinks a
     (s1, .isNull a')
   | .isNotNull a =>
-    let (s1, a') := materializeScalarSubqueriesExpr cfg m sinks a
+    let (s1, a') := materializeScalarSubqueriesExpr cfg m stats sinks a
     (s1, .isNotNull a')
   | .caseWhen arms els =>
     let (s1, armsRev) := arms.foldl (fun (ss, acc) (c, v) =>
-      let (ss1, c') := materializeScalarSubqueriesExpr cfg m ss c
-      let (ss2, v') := materializeScalarSubqueriesExpr cfg m ss1 v
+      let (ss1, c') := materializeScalarSubqueriesExpr cfg m stats ss c
+      let (ss2, v') := materializeScalarSubqueriesExpr cfg m stats ss1 v
       (ss2, (c', v') :: acc)) (sinks, [])
-    let (s2, els') := materializeScalarSubqueriesExpr cfg m s1 els
+    let (s2, els') := materializeScalarSubqueriesExpr cfg m stats s1 els
     (s2, .caseWhen armsRev.reverse els')
   | .array xs =>
     let (s1, xsRev) := xs.foldl (fun (ss, acc) x =>
-      let (ss', x') := materializeScalarSubqueriesExpr cfg m ss x
+      let (ss', x') := materializeScalarSubqueriesExpr cfg m stats ss x
       (ss', x' :: acc)) (sinks, [])
     (s1, .array xsRev.reverse)
   | _ => (sinks, e)
@@ -1521,20 +1541,20 @@ private def tryFactorLeftJoinAgg (cfg : MultiSplitConfig) (m : Mapping)
 /-- Maintain reusable per-key counts/aggregates, scalar subqueries, PK-grouped LEFT JOIN aggregates,
 and bounded Top-1 LATERAL subqueries in Flink while PostgreSQL serves the outer query. -/
 private def materializeResidualCounts (cfg : MultiSplitConfig) (m : Mapping)
-    (sinks : Array CoalescedSink) (q : Sql.Select) : Array CoalescedSink × Sql.Select :=
+    (stats : Statistics) (sinks : Array CoalescedSink) (q : Sql.Select) : Array CoalescedSink × Sql.Select :=
   -- First try factoring `SELECT base.*, agg(child) FROM base LEFT JOIN child ... GROUP BY base.pk`,
   -- or rolling up a bounded-fanout dependent entity into JSONB + Postgres `jsonb_array_elements` unroll.
   match tryFactorLeftJoinAgg cfg m sinks q with
   | some res => res
   | none =>
-  match tryRollupDependentEntity cfg m sinks q with
+  match tryRollupDependentEntity cfg m stats sinks q with
   | some res => res
   | none =>
   match q with
   | .mk distinct items froms filter group order offset limit =>
     -- 1. Materialize uncorrelated scalar aggregate subqueries inside `SELECT` items (e.g. `jsonb_build_object`).
     let (sinks1, itemsRev) := items.foldl (fun (ss, acc) (e, n) =>
-      let (ss', e') := materializeScalarSubqueriesExpr cfg m ss e
+      let (ss', e') := materializeScalarSubqueriesExpr cfg m stats ss e
       (ss', (e', n) :: acc)) (sinks, [])
     -- 2. Materialize independent grouped `LEFT JOIN (SELECT fk, agg... GROUP BY fk)` and Top-1 `LATERAL`.
     let (sinks2, froms', _) := froms.foldl (fun (acc, built, pos) fr =>
@@ -1544,7 +1564,7 @@ private def materializeResidualCounts (cfg : MultiSplitConfig) (m : Mapping)
         match child with
         | .mk false _ _ _ (some _) _ _ _ =>
           let innerCfg := { cfg with mergeDisjunctiveFilters := false }
-          let (acc', pgs', child') := registerQuery innerCfg m acc #[] child
+          let (acc', pgs', child') := registerQuery innerCfg m acc #[] child stats
           if pgs'.any (fun (s, _) => s.isSome) then (acc', (.item (.derived child')) :: built, next)
           else (acc, fr :: built, next)
         | _ => (acc, fr :: built, next)
@@ -1558,7 +1578,7 @@ private def materializeResidualCounts (cfg : MultiSplitConfig) (m : Mapping)
             | _ => false
           if keyEq then
             let countCfg := { cfg with mergeDisjunctiveFilters := false }
-            let (acc', _, child') := registerQuery countCfg m acc #[] child
+            let (acc', _, child') := registerQuery countCfg m acc #[] child stats
             (acc', (.leftJoin [.derived child'] on) :: built, next)
           else (acc, fr :: built, next)
         | none => (acc, fr :: built, next)
@@ -1572,20 +1592,20 @@ private def materializeResidualCounts (cfg : MultiSplitConfig) (m : Mapping)
 
 /-- Compile multiple `Sql.Select` queries into **one unified, optimized `FlinkDag`**
 plus their corresponding residual PostgreSQL queries (`MultiSplitPlan`). -/
-def compileMultiQuery (cfg : MultiSplitConfig) (m : Mapping) (queries : List Sql.Select) :
-    MultiSplitPlan :=
+def compileMultiQuery (cfg : MultiSplitConfig) (m : Mapping) (queries : List Sql.Select)
+    (stats : Statistics := {}) : MultiSplitPlan :=
   let initSinks : Array CoalescedSink := #[]
   let initPgs : Array (Option Nat × Sql.Select) := #[]
   let (finalSinks, finalPgs) :=
     queries.foldl (fun (sinks, pgs) q =>
       match q with
       | .unionAll ns a b =>
-        let (s1, p1, a') := registerQuery cfg m sinks pgs a
-        let (s2, p2, b') := registerQuery cfg m s1 p1 b
+        let (s1, p1, a') := registerQuery cfg m sinks pgs a stats
+        let (s2, p2, b') := registerQuery cfg m s1 p1 b stats
         (s2, p2.push (none, .unionAll ns a' b'))
       | _ =>
         let qCfg : SplitConfig := cfg.toSplit s!"{cfg.sinkPrefix}{sinks.size}"
-        let sp := splitSelect qCfg m q
+        let sp := splitSelect qCfg m q stats
         match sp.flink with
         | none => (sinks, pgs.push (none, sp.postgres))
         | some (fp, sink) =>
@@ -1617,7 +1637,7 @@ def compileMultiQuery (cfg : MultiSplitConfig) (m : Mapping) (queries : List Sql
   let (finalSinks, postgresQueries) :=
     if cfg.materializeResidualCounts then
       let (ss, qs) := finalPgs.foldl (fun (ss, qs) (_, q) =>
-        let (ss', q') := materializeResidualCounts cfg m ss q
+        let (ss', q') := materializeResidualCounts cfg m stats ss q
         (ss', q' :: qs)) (finalSinks, [])
       (ss, qs.reverse)
     else (finalSinks, finalPgs.toList.map (·.2))

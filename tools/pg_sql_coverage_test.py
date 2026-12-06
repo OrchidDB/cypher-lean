@@ -513,8 +513,34 @@ def main() -> None:
         sys.exit(1)
     print("  ✓ 23. Dependent-entity JSONB rollup + PG jsonb_array_elements unroll: EXACT MATCH!")
 
+    # 24. Multiplicity + selectivity statistics guard: high maxMultiplicity blocks JSONB rollup!
+    skewed_stats = {
+        "tables": [
+            {"name": "customers", "rows": 1000, "columns": [{"name": "id", "distinct": 1000, "nulls": 0}]},
+            {"name": "orders", "rows": 50000, "columns": [
+                {"name": "customer_id", "distinct": 1000, "nulls": 0, "avgMultiplicity": 50.0, "maxMultiplicity": 5000}
+            ]},
+        ],
+        "relationships": [],
+    }
+    skewed_comp = optimize_pg_workload_resilient(
+        dep_mapping, [dep_sql],
+        config={
+            "sinkPrefix": "mat_skew_", "pgSchema": SCHEMA, "residualDialect": "plain",
+            "allowUpsertAgg": True, "allowMutableDrive": True, "exactCurrentState": False,
+            "materializeResidualCounts": True, "rollupDependentEntities": True,
+            "maxJsonbFanout": 200, "requireBenefit": True, "optimizeSql": True,
+            "rules": {"mode": "warn", "maxJsonbFanout": 200},
+        },
+        statistics=skewed_stats,
+    )
+    assert "jsonb_array_elements" not in skewed_comp["residualQueries"][0], (
+        f"Expected maxJsonbFanout multiplicity guard to block JSONB rollup on skewed key, got:\n{skewed_comp['residualQueries'][0]}"
+    )
+    print("  ✓ 24. Multiplicity guard (maxJsonbFanout) blocked skewed JSONB rollup: VERIFIED!")
+
     psql_exec(f"DROP SCHEMA IF EXISTS {SCHEMA} CASCADE;")
-    print(f"\nALL {len(test_cases) + 1 + len(extra_cases) + 1} POSTGRESQL SQL COVERAGE TESTS PASSED 100% EXACT!")
+    print(f"\nALL {len(test_cases) + 1 + len(extra_cases) + 2} POSTGRESQL SQL COVERAGE TESTS PASSED 100% EXACT!")
 
 
 if __name__ == "__main__":
