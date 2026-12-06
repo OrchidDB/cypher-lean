@@ -429,11 +429,13 @@ def renderPostgresSinkIndexes (sink : SinkSpec) (queries : List Sql.Select) : Li
         | _ => none
       let filterCols := filter.flatMap collectLevel0Cols ++ (grp.getD []).flatMap collectLevel0Cols
       let matching := filterCols.filterMap fun (p, c) =>
-        if sinkPositions.contains p && !sink.primaryKey.contains c then some c else none
+        if sinkPositions.contains p && sink.primaryKey.head? != some c then some c else none
       matching.foldl (fun a c => if a.contains c then a else a ++ [c]) acc
     | .unionAll _ _ _ => acc) []
   indexedCols.map fun c =>
-    s!"CREATE INDEX IF NOT EXISTS {pgIdent s!"idx_{sink.tableName}_{c}"} ON {pgIdent sink.tableName} ({pgIdent c});"
+    let isText := (sink.columns.find? (·.name == c)).map (·.type == .text) |>.getD false
+    let colExpr := if isText then s!"({pgIdent c} COLLATE \"C\")" else pgIdent c
+    s!"CREATE INDEX IF NOT EXISTS {pgIdent s!"idx_{sink.tableName}_{c}"} ON {pgIdent sink.tableName} ({colExpr});"
 
 /-- Render the target-engine DDL / view registration for a materialized sink table:
 - `postgres`: `CREATE TABLE ...`

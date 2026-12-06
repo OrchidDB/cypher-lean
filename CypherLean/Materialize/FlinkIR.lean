@@ -467,14 +467,16 @@ def FlinkPlan.inferMeta (m : Mapping) : FlinkPlan → Except String StreamPlanMe
     let rMeta ← right.inferMeta m
     let lPk := lMeta.primaryKey.filterMap fun k => (leftOut.find? (·.1 == k)).map (·.2)
     let rPk := rMeta.primaryKey.filterMap fun k => (rightOut.find? (·.1 == k)).map (·.2)
-    let hasCompositePk :=
-      !lMeta.primaryKey.isEmpty && lPk.length == lMeta.primaryKey.length &&
-      !rMeta.primaryKey.isEmpty && rPk.length == rMeta.primaryKey.length
-    let outPk := if hasCompositePk then lPk ++ rPk else []
+    let hasLeftPk := !lMeta.primaryKey.isEmpty && lPk.length == lMeta.primaryKey.length
+    let hasCompositePk := hasLeftPk && !rMeta.primaryKey.isEmpty && rPk.length == rMeta.primaryKey.length
+    -- For LEFT JOIN, right-side columns (including rPk) can be NULL, so never include rPk in PRIMARY KEY!
+    let outPk :=
+      if isLeft then (if hasLeftPk then lPk else [])
+      else (if hasCompositePk then lPk ++ rPk else [])
     let outChangelog : ChangelogMode :=
       if !isLeft && lMeta.changelog == .appendOnly && rMeta.changelog == .appendOnly then
         .appendOnly
-      else if hasCompositePk then
+      else if !outPk.isEmpty then
         .upsert outPk
       else
         .retract

@@ -841,13 +841,19 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
           remFroms.flatMap (fun (_, f) => collectFromCols f) ++
           (groupBy.getD []).flatMap collectLevel0Cols
         let absorbedRefs := referencedCols.filter fun (p, _) => absPositions.contains p
+        -- Track positions that came from a `LEFT JOIN` (their columns are always nullable and not in PK).
+        let leftJoinedPositions : List Nat :=
+          indexed.filterMap fun (pos, f) =>
+            match f with
+            | .leftJoin _ _ => some pos
+            | _ => none
         -- Synthesize extra metadata columns:
-        -- - If `usedStreamJoin`: carry PKs of EVERY absorbed table so Flink can maintain a composite upsert PK.
+        -- - If `usedStreamJoin`: carry PKs of non-left-joined absorbed tables so Flink can maintain a composite upsert PK.
         -- - Otherwise: carry PKs of absorbed appendStreams (and the driving table) + event_time if present.
         let extraMetaCols : List (Nat × String) :=
           absorbedTbls.flatMap (fun (p, tName) =>
             let sm := tableStreamMeta m tName
-            if usedStreamJoin || p == drivePos || sm.kind == .appendStream then
+            if !leftJoinedPositions.contains p && (usedStreamJoin || p == drivePos || sm.kind == .appendStream) then
               sm.primaryKey.map (fun pk => (p, pk))
             else []) ++
           (if hasDriveWm && !usedStreamJoin then [(drivePos, driveWm.column)] else [])
@@ -865,7 +871,7 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
               match absorbedTbls.find? (·.1 == p) with
               | some (_, tblName) => lookupColSchema m tblName c
               | none => (.text, true)
-            { name := mc, type := ty, nullable := nul }
+            { name := mc, type := ty, nullable := nul || leftJoinedPositions.contains p }
         let inferredSinkMeta := (flinkPlan.inferMeta m).toOption
         let sink : SinkSpec := {
           tableName := cfg.sinkTable
