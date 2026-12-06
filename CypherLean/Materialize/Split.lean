@@ -721,6 +721,29 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
                   (curPlan, absTbls, curCols, curRem, entry :: keptFroms, usedSJ)
               else
                 (curPlan, absTbls, curCols, curRem, entry :: keptFroms, usedSJ)
+            | .leftJoin [.derived (.mk false [(.col 0 0 fkCol, fkAlias), (.countStar, cntAlias)] [.item (.table bTable)] [] (some [.col 0 0 gkCol]) [] 0 none)] onExpr =>
+              -- Absorb `LEFT JOIN (SELECT fk, COUNT(*) FROM child GROUP BY fk)` directly into Flink
+              -- as `streamJoin true curPlan (upsertAgg (scan child) ...)`!
+              let bSm := tableStreamMeta m bTable
+              if fkCol == gkCol && bSm.kind != .static && !bSm.primaryKey.isEmpty &&
+                 (cfg.allowMutableDrive || cfg.allowUpsertAgg) then
+                let onConjs := splitConjuncts onExpr
+                let allSafe := onConjs.all fun e =>
+                  isFlinkSafeExpr e && exprOnlyUses (fun p => p == pos || absPositions.contains p) e
+                if allSafe && !onConjs.isEmpty then
+                  let aggPlan := FlinkPlan.upsertAgg (.scan bTable) [(.col 0 0 fkCol, fkAlias)] [(.countStar, cntAlias)]
+                  let probeOut := curCols.map fun c => (c, c)
+                  let buildOut := [(fkAlias, matColName drivePos pos fkAlias), (cntAlias, matColName drivePos pos cntAlias)]
+                  let onRewritten := onConjs.map (rewriteLevel0Expr fun p c =>
+                    if p == pos then .col 0 1 c else .col 0 0 (matColName drivePos p c))
+                  let joined := FlinkPlan.streamJoin true curPlan aggPlan onRewritten probeOut buildOut
+                  let absTbls' := absTbls ++ [(pos, bTable)]
+                  let curCols' := curCols ++ buildOut.map (·.2)
+                  (joined, absTbls', curCols', curRem, keptFroms, true)
+                else
+                  (curPlan, absTbls, curCols, curRem, entry :: keptFroms, usedSJ)
+              else
+                (curPlan, absTbls, curCols, curRem, entry :: keptFroms, usedSJ)
             | _ => (curPlan, absTbls, curCols, curRem, entry :: keptFroms, usedSJ)
         ) initState
       let remFroms := remFromsRev.reverse
@@ -868,9 +891,11 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
           carriedPairs.map fun (p, c) =>
             let mc := matColName drivePos p c
             let (ty, nul) :=
-              match absorbedTbls.find? (·.1 == p) with
-              | some (_, tblName) => lookupColSchema m tblName c
-              | none => (.text, true)
+              if c == "__cnt" then (.int64, true)
+              else
+                match absorbedTbls.find? (·.1 == p) with
+                | some (_, tblName) => lookupColSchema m tblName c
+                | none => (.text, true)
             { name := mc, type := ty, nullable := nul || leftJoinedPositions.contains p }
         let inferredSinkMeta := (flinkPlan.inferMeta m).toOption
         let sink : SinkSpec := {
