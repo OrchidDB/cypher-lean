@@ -2,7 +2,7 @@ import markdownIt from "markdown-it";
 import Prism from "prismjs";
 import loadLanguages from "prismjs/components/index.js";
 
-loadLanguages(["sql", "cypher", "java", "scala", "cpp", "rust", "json", "bash"]);
+loadLanguages(["sql", "cypher", "groovy", "java", "scala", "cpp", "rust", "json", "bash"]);
 Prism.languages.lean = {
   comment: [/--.*/, { pattern: /\/-[\s\S]*?-\//, greedy: true }],
   string: { pattern: /"(?:\\.|[^"\\])*"/, greedy: true },
@@ -24,6 +24,7 @@ const md = markdownIt({ html: true, linkify: true, typographer: false, highlight
 
 // Guess the language of an example snippet from its system and content.
 function guessLang(code, systemKey) {
+  if (systemKey === "sqlg") return "groovy";
   if (/^\s*(MATCH|OPTIONAL MATCH|CALL|UNWIND|RETURN)\b/im.test(code) && !/^\s*SELECT\b/im.test(code)) return "cypher";
   if (systemKey === "neo4j" || systemKey === "falkordb") return /\bSELECT\b/i.test(code) ? "sql" : "cypher";
   return "sql";

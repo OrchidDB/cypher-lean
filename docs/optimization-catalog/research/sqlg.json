@@ -1,0 +1,1889 @@
+{
+  "system": "sqlg",
+  "display": "Sqlg",
+  "kind": [
+    "graph",
+    "relational"
+  ],
+  "checkout": "https://github.com/pietermartin/sqlg/tree/f930b4df7fcd9f2c2b6c615493642541801c8dbe",
+  "revision": "3.1.6 @ f930b4df7f",
+  "architecture": "Sqlg implements Apache TinkerPop on relational databases. Its strategies fold eligible Gremlin steps into `SqlgGraphStep` or `SqlgVertexStep`. `GremlinParser` walks the replaced-step tree against the graph topology, prunes impossible table paths, and hands the survivors to a dialect-aware SQL generator. A simple traversal can become one SQL query. A traversal that crosses multiple label-table paths can issue separate queries.\n\nAfter a step that breaks SQL folding, eligible residual steps can run behind barriers. A compiled vertex expansion can group incoming traversers by table and ship IDs with their input ordinals in one query per table path. Other distinctive paths include bulk membership via `VALUES` joins, supported recursive `repeat().simplePath()` shapes, and an explicit PostgreSQL pgRouting service.\n\nThe report covers Sqlg’s registered strategies, topology-aware lowering, result and barrier steps, SQL cache and PostgreSQL-specific SQL generation. Join algorithms, index selection, and SQL cost estimates belong to the relational backend. [Sqlg 3.1.6 documentation](https://sqlg.org/docs/3.1.6/).",
+  "entries": [
+    {
+      "id": "expr.const-fold",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "expr.bool-simplify",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "expr.null-simplify",
+      "support": "partial",
+      "name": "Missing-property predicate simplification",
+      "where": [
+        "sqlg-core/src/main/java/org/umlg/sqlg/sql/parse/SchemaTableTree.java:invalidateByHas",
+        "sqlg-core/src/main/java/org/umlg/sqlg/sql/parse/SchemaTableTree.java:removeOrTransformHasContainers"
+      ],
+      "summary": "Drops a null test already satisfied by a missing property column. It converts empty without to a property existence test.",
+      "conditions": "Relies on the topology-provided property map of each path table.",
+      "default": "always",
+      "example": "g.V().hasLabel(\"Person\").has(\"age\", P.without(Collections.emptyList()))\n// SQL tests age IS NOT NULL.",
+      "verified": true
+    },
+    {
+      "id": "expr.contradiction",
+      "support": "partial",
+      "name": "Drop impossible topology paths",
+      "where": [
+        "sqlg-core/src/main/java/org/umlg/sqlg/sql/parse/GremlinParser.java:parse",
+        "sqlg-core/src/main/java/org/umlg/sqlg/sql/parse/SchemaTableTree.java:invalidateByHas"
+      ],
+      "summary": "Prunes paths whose IDs name a different table, whose required property is absent, or whose within list is empty.",
+      "conditions": "Uses local predicate and topology checks.",
+      "default": "always",
+      "example": "g.V().hasLabel(\"Person\").has(\"age\", P.within([]))\n// The candidate table path is discarded.",
+      "verified": true
+    },
+    {
+      "id": "expr.redundant-pred",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "expr.transitive-pred",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "expr.in-list",
+      "support": "full",
+      "name": "Bulk within and without via VALUES joins",
+      "where": [
+        "sqlg-core/src/main/java/org/umlg/sqlg/util/SqlgUtil.java:isBulkWithinAndOut",
+        "sqlg-core/src/main/java/org/umlg/sqlg/sql/parse/SchemaTableTree.java:bulkWithJoin",
+        "sqlg-core/src/main/java/org/umlg/sqlg/sql/parse/SchemaTableTree.java:toWhereClause"
+      ],
+      "summary": "Deduplicates list values and lowers within to an inner join over inline VALUES. The bulk without path emits a left join and a no-match test.",
+      "conditions": "Requires dialect support and a list above the bulk.within.count threshold. Nested boolean predicates can use the ordinary predicate path.",
+      "default": "config: bulk.within.count (default 1)",
+      "example": "g.V().hasLabel(\"Person\").has(\"age\", P.within(30, 40, 50))\n// JOIN (VALUES (30), (40), (50)) AS tmp(within) ON age = tmp.within",
+      "verified": true
+    },
+    {
+      "id": "expr.like-range",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "expr.range-merge",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "expr.case-simplify",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "expr.cast-simplify",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "expr.cse",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "expr.arith-simplify",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "expr.monotonic",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "expr.param-fold",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "expr.date-extract-range",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "expr.spatial-index",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "expr.decimal-reduce",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "expr.gc-substitute",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-project",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-join",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-agg",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-setop",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-window",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-scan",
+      "support": "full",
+      "name": "Push Gremlin property filters to SQL",
+      "where": [
+        "sqlg-core/src/main/java/org/umlg/sqlg/strategy/BaseStrategy.java:handleHasSteps",
+        "sqlg-core/src/main/java/org/umlg/sqlg/sql/parse/WhereClause.java:toSql",
+        "sqlg-core/src/main/java/org/umlg/sqlg/sql/parse/SchemaTableTree.java:toWhereClause"
+      ],
+      "summary": "Lowers supported Gremlin predicates to SQL conditions evaluated by the database.",
+      "conditions": "Predicates and physical property types must have a supported SQL translation.",
+      "default": "always",
+      "example": "g.V().hasLabel(\"Person\").has(\"age\", P.gt(30))\n// SQL filters age > 30 before returning vertices.",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-cte",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "pred.pullup",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "pred.join-derive",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "pred.reorder",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "pred.or-expansion",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "pred.security-barrier",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "proj.prune",
+      "support": "full",
+      "name": "Restricted properties and ID-only output",
+      "where": [
+        "sqlg-core/src/main/java/org/umlg/sqlg/strategy/BaseStrategy.java:handlePropertiesStep",
+        "sqlg-core/src/main/java/org/umlg/sqlg/strategy/SqlgRestrictPropertiesStrategy.java:apply",
+        "sqlg-core/src/main/java/org/umlg/sqlg/sql/parse/SchemaTableTree.java:shouldSelectProperty"
+      ],
+      "summary": "Tracks required properties or ID-only output and narrows the generated SELECT list.",
+      "conditions": "The traversal shape must let Sqlg determine which properties are consumed.",
+      "default": "always",
+      "example": "g.V().hasLabel(\"Person\").values(\"name\")\n// Project name and required identity columns, leaving other properties unread.",
+      "verified": true
+    },
+    {
+      "id": "proj.merge",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "proj.late-mat",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "proj.unused-cte",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "proj.expr-pushdown",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "proj.nested-field-prune",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "proj.cached-properties",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "subq.exists-semijoin",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "subq.notexists-antijoin",
+      "support": "partial",
+      "name": "One-hop Gremlin not as anti-match",
+      "where": [
+        "sqlg-core/src/main/java/org/umlg/sqlg/strategy/BaseStrategy.java:handleNotStep",
+        "sqlg-core/src/main/java/org/umlg/sqlg/sql/parse/SchemaTableTree.java:toOptionalLeftJoinWhereClause"
+      ],
+      "summary": "Lowers an eligible negative hop into a left join and a no-match test.",
+      "conditions": "The child is a single VertexStep immediately after a compiled graph step.",
+      "default": "always",
+      "example": "g.V().hasLabel(\"Person\").not(__.out(\"knows\"))\n// LEFT JOIN the hop and keep only unmatched rows.",
+      "verified": true
+    },
+    {
+      "id": "subq.scalar-decorrelate",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "subq.lateral-decorrelate",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "subq.uncorrelated-once",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "subq.cache",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "subq.magic-decorrelate",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "subq.any-all",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "subq.exists-limit",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "subq.mark-join",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "subq.unnest-uncollect",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "subq.checked-output",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "subq.delim-elim",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "subq.batched-apply",
+      "support": "full",
+      "name": "Batched residual vertex expansions",
+      "where": [
+        "sqlg-core/src/main/java/org/umlg/sqlg/step/SqlgVertexStep.java:processNextStart",
+        "sqlg-core/src/main/java/org/umlg/sqlg/step/SqlgVertexStep.java:constructQueryPerSchemaTable",
+        "sqlg-core/src/main/java/org/umlg/sqlg/sql/parse/SchemaTableTree.java:constructSinglePathSql"
+      ],
+      "summary": "Groups incoming traversers by schema table, binds their record IDs and input ordinals as a relation, and reattaches each returned row to its input traverser.",
+      "conditions": "A residual vertex expansion can be compiled. Dialects with suitable VALUES support use a VALUES join for multiple incoming rows.",
+      "default": "always",
+      "example": "// Incoming Person IDs 7 and 9 reach a compiled out(\"knows\").\n// Join the hop to (VALUES (7, 1), (9, 2)) and carry the ordinal.",
+      "verified": true
+    },
+    {
+      "id": "subq.or-apply-multiplexer",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "subq.correlate-topn-to-rank",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-table-pullout",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-firstmatch",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-loosescan",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-dupsweedout",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-materialization",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "subq.in-to-exists",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "subq.mat-vs-exists",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "subq.table-to-derived",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "subq.hashed-subplan",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "merge.view",
+      "support": "none",
+      "summary": "No matching rewrite in Sqlg’s SQL generator, which builds SQL from traversal paths.",
+      "verified": true
+    },
+    {
+      "id": "merge.cte-inline",
+      "support": "none",
+      "summary": "No matching rewrite in Sqlg’s SQL generator, which builds SQL from traversal paths.",
+      "verified": true
+    },
+    {
+      "id": "merge.setop-flatten",
+      "support": "none",
+      "summary": "No matching rewrite in Sqlg’s SQL generator, which builds SQL from traversal paths.",
+      "verified": true
+    },
+    {
+      "id": "merge.cte-reuse",
+      "support": "none",
+      "summary": "No matching rewrite in Sqlg’s SQL generator, which builds SQL from traversal paths.",
+      "verified": true
+    },
+    {
+      "id": "merge.sql-function-inline",
+      "support": "none",
+      "summary": "No matching rewrite in Sqlg’s SQL generator, which builds SQL from traversal paths.",
+      "verified": true
+    },
+    {
+      "id": "join.elim-fk",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "join.elim-outer-unique",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "join.elim-self",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "join.outer-to-inner",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "join.full-to-left",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "join.semi-reduce",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "join.empty-prune",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "join.cross-to-inner",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "join.redundant-distinct",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "join.single-row-values",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "join.self-join-to-aggregate",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "join.const-table",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "join.inner-unique",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "order.dp",
+      "support": "none",
+      "summary": "No corresponding join enumeration or cost rule in the Sqlg traversal planner. SQL join order is chosen by the backend.",
+      "verified": true
+    },
+    {
+      "id": "order.greedy",
+      "support": "none",
+      "summary": "No corresponding join enumeration or cost rule in the Sqlg traversal planner. SQL join order is chosen by the backend.",
+      "verified": true
+    },
+    {
+      "id": "order.genetic",
+      "support": "none",
+      "summary": "No corresponding join enumeration or cost rule in the Sqlg traversal planner. SQL join order is chosen by the backend.",
+      "verified": true
+    },
+    {
+      "id": "order.outer-reorder",
+      "support": "none",
+      "summary": "No corresponding join enumeration or cost rule in the Sqlg traversal planner. SQL join order is chosen by the backend.",
+      "verified": true
+    },
+    {
+      "id": "order.bushy",
+      "support": "none",
+      "summary": "No corresponding join enumeration or cost rule in the Sqlg traversal planner. SQL join order is chosen by the backend.",
+      "verified": true
+    },
+    {
+      "id": "order.cardinality",
+      "support": "none",
+      "summary": "No corresponding join enumeration or cost rule in the Sqlg traversal planner. SQL join order is chosen by the backend.",
+      "verified": true
+    },
+    {
+      "id": "order.hints",
+      "support": "none",
+      "summary": "No corresponding join enumeration or cost rule in the Sqlg traversal planner. SQL join order is chosen by the backend.",
+      "verified": true
+    },
+    {
+      "id": "order.graph-simplify",
+      "support": "none",
+      "summary": "No corresponding join enumeration or cost rule in the Sqlg traversal planner. SQL join order is chosen by the backend.",
+      "verified": true
+    },
+    {
+      "id": "phys.join-algo",
+      "support": "none",
+      "summary": "No corresponding physical operator choice in Sqlg’s traversal strategies. The relational backend plans the emitted SQL.",
+      "verified": true
+    },
+    {
+      "id": "phys.build-side",
+      "support": "none",
+      "summary": "No corresponding physical operator choice in Sqlg’s traversal strategies. The relational backend plans the emitted SQL.",
+      "verified": true
+    },
+    {
+      "id": "phys.runtime-filter",
+      "support": "none",
+      "summary": "No corresponding physical operator choice in Sqlg’s traversal strategies. The relational backend plans the emitted SQL.",
+      "verified": true
+    },
+    {
+      "id": "phys.partitionwise",
+      "support": "none",
+      "summary": "No corresponding physical operator choice in Sqlg’s traversal strategies. The relational backend plans the emitted SQL.",
+      "verified": true
+    },
+    {
+      "id": "phys.bka-mrr",
+      "support": "partial",
+      "name": "Batch vertex expansion keys",
+      "where": [
+        "sqlg-core/src/main/java/org/umlg/sqlg/step/SqlgVertexStep.java:constructQueryPerSchemaTable",
+        "sqlg-core/src/main/java/org/umlg/sqlg/sql/parse/SchemaTableTree.java:constructSinglePathSql"
+      ],
+      "summary": "Sends a group of input keys together rather than issuing one expansion query per traverser.",
+      "conditions": "Batching happens at the traversal-to-SQL boundary. The backend chooses the physical join and access algorithms.",
+      "default": "always",
+      "example": "// Several Person traversers reach a compiled out(\"knows\").\n// Their keys share one SQL query per viable table path.",
+      "verified": true
+    },
+    {
+      "id": "phys.memoize",
+      "support": "none",
+      "summary": "No corresponding physical operator choice in Sqlg’s traversal strategies. The relational backend plans the emitted SQL.",
+      "verified": true
+    },
+    {
+      "id": "phys.parallel",
+      "support": "none",
+      "summary": "No corresponding physical operator choice in Sqlg’s traversal strategies. The relational backend plans the emitted SQL.",
+      "verified": true
+    },
+    {
+      "id": "phys.adaptive",
+      "support": "none",
+      "summary": "No corresponding physical operator choice in Sqlg’s traversal strategies. The relational backend plans the emitted SQL.",
+      "verified": true
+    },
+    {
+      "id": "phys.vectorize",
+      "support": "none",
+      "summary": "No corresponding physical operator choice in Sqlg’s traversal strategies. The relational backend plans the emitted SQL.",
+      "verified": true
+    },
+    {
+      "id": "phys.distribution",
+      "support": "none",
+      "summary": "No corresponding physical operator choice in Sqlg’s traversal strategies. The relational backend plans the emitted SQL.",
+      "verified": true
+    },
+    {
+      "id": "phys.perfect-hash-agg",
+      "support": "none",
+      "summary": "No corresponding physical operator choice in Sqlg’s traversal strategies. The relational backend plans the emitted SQL.",
+      "verified": true
+    },
+    {
+      "id": "phys.perfect-hash-join",
+      "support": "none",
+      "summary": "No corresponding physical operator choice in Sqlg’s traversal strategies. The relational backend plans the emitted SQL.",
+      "verified": true
+    },
+    {
+      "id": "phys.inequality-join",
+      "support": "none",
+      "summary": "No corresponding physical operator choice in Sqlg’s traversal strategies. The relational backend plans the emitted SQL.",
+      "verified": true
+    },
+    {
+      "id": "phys.asof-join",
+      "support": "none",
+      "summary": "No corresponding physical operator choice in Sqlg’s traversal strategies. The relational backend plans the emitted SQL.",
+      "verified": true
+    },
+    {
+      "id": "phys.compressed-materialization",
+      "support": "none",
+      "summary": "No corresponding physical operator choice in Sqlg’s traversal strategies. The relational backend plans the emitted SQL.",
+      "verified": true
+    },
+    {
+      "id": "phys.stats-range-partitioning",
+      "support": "none",
+      "summary": "No corresponding physical operator choice in Sqlg’s traversal strategies. The relational backend plans the emitted SQL.",
+      "verified": true
+    },
+    {
+      "id": "phys.multiple-input",
+      "support": "none",
+      "summary": "No corresponding physical operator choice in Sqlg’s traversal strategies. The relational backend plans the emitted SQL.",
+      "verified": true
+    },
+    {
+      "id": "phys.deadlock-breakup",
+      "support": "none",
+      "summary": "No corresponding physical operator choice in Sqlg’s traversal strategies. The relational backend plans the emitted SQL.",
+      "verified": true
+    },
+    {
+      "id": "phys.async-udf",
+      "support": "none",
+      "summary": "No corresponding physical operator choice in Sqlg’s traversal strategies. The relational backend plans the emitted SQL.",
+      "verified": true
+    },
+    {
+      "id": "phys.secondary-engine",
+      "support": "none",
+      "summary": "No corresponding physical operator choice in Sqlg’s traversal strategies. The relational backend plans the emitted SQL.",
+      "verified": true
+    },
+    {
+      "id": "phys.hash-skew",
+      "support": "none",
+      "summary": "No corresponding physical operator choice in Sqlg’s traversal strategies. The relational backend plans the emitted SQL.",
+      "verified": true
+    },
+    {
+      "id": "phys.materialize-inner",
+      "support": "none",
+      "summary": "No corresponding physical operator choice in Sqlg’s traversal strategies. The relational backend plans the emitted SQL.",
+      "verified": true
+    },
+    {
+      "id": "agg.eager",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "agg.pullup",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "agg.two-phase",
+      "support": "partial",
+      "name": "SQL partials with traversal-side reduction",
+      "where": [
+        "sqlg-core/src/main/java/org/umlg/sqlg/strategy/BaseStrategy.java:handleAggregateGlobalStep",
+        "sqlg-core/src/main/java/org/umlg/sqlg/step/barrier/SqlgCountGlobalStep.java:reduce",
+        "sqlg-core/src/main/java/org/umlg/sqlg/step/barrier/SqlgAvgGlobalStep.java:reduce"
+      ],
+      "summary": "Computes a partial result for each SQL path and combines the partials in Java. Mean combines weighted values, and count sums the partial counts.",
+      "conditions": "Supported reductions across generated SQL path results.",
+      "default": "always",
+      "example": "g.V().count()\n// COUNT in each vertex-table query, then sum those results.",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-split",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-reduce",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-elim",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "agg.minmax-index",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "agg.reuse",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-to-groupby",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "agg.grouping-sets",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "agg.filter-extract",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "agg.streaming",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "agg.const-keys",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "agg.reduce-functions",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "agg.merge-stacked",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "agg.measures",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "agg.domain-restriction",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "agg.function-rewrite",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "agg.scalar-aggregate-merge",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-top-key",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "agg.limited-distinct",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-shared-state",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "sort.elim",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "sort.limit-pushdown",
+      "support": "full",
+      "name": "Push range into a single SQL query",
+      "where": [
+        "sqlg-core/src/main/java/org/umlg/sqlg/strategy/BaseStrategy.java:handleRangeGlobalSteps",
+        "sqlg-core/src/main/java/org/umlg/sqlg/step/SqlgGraphStep.java:prepare",
+        "sqlg-core/src/main/java/org/umlg/sqlg/sql/parse/SchemaTableTree.java:toRangeClause"
+      ],
+      "summary": "Pushes eligible Gremlin range/limit into the SQL dialect’s range clause. Global ranges over multiple queries can be applied by the traversal step.",
+      "conditions": "The compiled graph step must yield a single SQL query with compatible ordering.",
+      "default": "always",
+      "example": "g.V().hasLabel(\"Person\").order().by(\"age\", Order.desc).limit(10)\n// For a single SQL query, emit ORDER BY age DESC with a row limit.",
+      "verified": true
+    },
+    {
+      "id": "sort.topn",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "sort.incremental",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "sort.subquery-drop",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "sort.key-reduce",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "sort.interesting-orders-fsm",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "sort.ordered-append",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "setop.union-distinct",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "setop.intersect-except-join",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "setop.merge",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "setop.agg-pushdown",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "setop.join-distribute",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "setop.to-filter",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "setop.union-streaming",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "win.merge",
+      "support": "n/a",
+      "summary": "The reviewed Gremlin-to-SQL compiler has no SQL window-plan representation.",
+      "verified": true
+    },
+    {
+      "id": "win.topn",
+      "support": "n/a",
+      "summary": "The reviewed Gremlin-to-SQL compiler has no SQL window-plan representation.",
+      "verified": true
+    },
+    {
+      "id": "win.to-agg",
+      "support": "n/a",
+      "summary": "The reviewed Gremlin-to-SQL compiler has no SQL window-plan representation.",
+      "verified": true
+    },
+    {
+      "id": "win.prune",
+      "support": "n/a",
+      "summary": "The reviewed Gremlin-to-SQL compiler has no SQL window-plan representation.",
+      "verified": true
+    },
+    {
+      "id": "win.sum-to-sum0",
+      "support": "n/a",
+      "summary": "The reviewed Gremlin-to-SQL compiler has no SQL window-plan representation.",
+      "verified": true
+    },
+    {
+      "id": "win.join-pushdown",
+      "support": "n/a",
+      "summary": "The reviewed Gremlin-to-SQL compiler has no SQL window-plan representation.",
+      "verified": true
+    },
+    {
+      "id": "win.row-number-virtual-column",
+      "support": "n/a",
+      "summary": "The reviewed Gremlin-to-SQL compiler has no SQL window-plan representation.",
+      "verified": true
+    },
+    {
+      "id": "win.frame-optimize",
+      "support": "n/a",
+      "summary": "The reviewed Gremlin-to-SQL compiler has no SQL window-plan representation.",
+      "verified": true
+    },
+    {
+      "id": "access.index-scan",
+      "support": "none",
+      "summary": "No corresponding access-path rule in Sqlg’s traversal compiler. The SQL backend chooses physical scans and indexes.",
+      "verified": true
+    },
+    {
+      "id": "access.index-only",
+      "support": "none",
+      "summary": "No corresponding access-path rule in Sqlg’s traversal compiler. The SQL backend chooses physical scans and indexes.",
+      "verified": true
+    },
+    {
+      "id": "access.bitmap",
+      "support": "none",
+      "summary": "No corresponding access-path rule in Sqlg’s traversal compiler. The SQL backend chooses physical scans and indexes.",
+      "verified": true
+    },
+    {
+      "id": "access.skip-scan",
+      "support": "none",
+      "summary": "No corresponding access-path rule in Sqlg’s traversal compiler. The SQL backend chooses physical scans and indexes.",
+      "verified": true
+    },
+    {
+      "id": "access.icp",
+      "support": "none",
+      "summary": "No corresponding access-path rule in Sqlg’s traversal compiler. The SQL backend chooses physical scans and indexes.",
+      "verified": true
+    },
+    {
+      "id": "access.partition-prune",
+      "support": "none",
+      "summary": "No corresponding access-path rule in Sqlg’s traversal compiler. The SQL backend chooses physical scans and indexes.",
+      "verified": true
+    },
+    {
+      "id": "access.zonemap",
+      "support": "none",
+      "summary": "No corresponding access-path rule in Sqlg’s traversal compiler. The SQL backend chooses physical scans and indexes.",
+      "verified": true
+    },
+    {
+      "id": "access.sample",
+      "support": "none",
+      "summary": "No corresponding access-path rule in Sqlg’s traversal compiler. The SQL backend chooses physical scans and indexes.",
+      "verified": true
+    },
+    {
+      "id": "access.row-group-reorder",
+      "support": "none",
+      "summary": "No corresponding access-path rule in Sqlg’s traversal compiler. The SQL backend chooses physical scans and indexes.",
+      "verified": true
+    },
+    {
+      "id": "access.remote-pushdown",
+      "support": "none",
+      "summary": "No corresponding access-path rule in Sqlg’s traversal compiler. The SQL backend chooses physical scans and indexes.",
+      "verified": true
+    },
+    {
+      "id": "access.agg-pushdown",
+      "support": "full",
+      "name": "Compile supported reductions to SQL",
+      "where": [
+        "sqlg-core/src/main/java/org/umlg/sqlg/strategy/BaseStrategy.java:handleAggregateGlobalStep",
+        "sqlg-core/src/main/java/org/umlg/sqlg/strategy/BaseStrategy.java:handleGroupCountStep",
+        "sqlg-core/src/main/java/org/umlg/sqlg/sql/parse/SchemaTableTree.java:toGroupByClause"
+      ],
+      "summary": "Lowers recognized aggregate and grouped-reduction steps to SQL aggregate expressions and GROUP BY.",
+      "conditions": "Supported value or token grouping keys and aggregate shapes.",
+      "default": "always",
+      "example": "g.V().hasLabel(\"Person\").groupCount().by(\"city\")\n// SELECT city, COUNT(1) FROM the vertex table GROUP BY city.",
+      "verified": true
+    },
+    {
+      "id": "access.derived-keys",
+      "support": "none",
+      "summary": "No corresponding access-path rule in Sqlg’s traversal compiler. The SQL backend chooses physical scans and indexes.",
+      "verified": true
+    },
+    {
+      "id": "access.index-extensions",
+      "support": "none",
+      "summary": "No corresponding access-path rule in Sqlg’s traversal compiler. The SQL backend chooses physical scans and indexes.",
+      "verified": true
+    },
+    {
+      "id": "access.fulltext",
+      "support": "partial",
+      "name": "PostgreSQL full-text predicate and GIN expression index",
+      "where": [
+        "sqlg-core/src/main/java/org/umlg/sqlg/sql/parse/WhereClause.java:toSql",
+        "sqlg-postgres-parent/sqlg-postgres-dialect/src/main/java/org/umlg/sqlg/dialect/impl/PostgresDialect.java:getFullTextQueryText",
+        "sqlg-core/src/main/java/org/umlg/sqlg/structure/topology/IndexType.java:getFullTextGIN",
+        "sqlg-core/src/main/java/org/umlg/sqlg/structure/topology/Index.java"
+      ],
+      "summary": "Lowers full-text predicates to PostgreSQL text search and exposes a GIN expression index definition.",
+      "conditions": "PostgreSQL, with an index matching the search expression and configuration if the backend is to use it.",
+      "default": "always",
+      "example": "// A Gremlin full-text predicate over body compiles to\n// PostgreSQL to_tsvector(...) @@ to_tsquery(...).",
+      "verified": true
+    },
+    {
+      "id": "access.search-index",
+      "support": "none",
+      "summary": "No corresponding access-path rule in Sqlg’s traversal compiler. The SQL backend chooses physical scans and indexes.",
+      "verified": true
+    },
+    {
+      "id": "access.constraint-exclusion",
+      "support": "none",
+      "summary": "No corresponding access-path rule in Sqlg’s traversal compiler. The SQL backend chooses physical scans and indexes.",
+      "verified": true
+    },
+    {
+      "id": "access.partial-index",
+      "support": "none",
+      "summary": "No corresponding access-path rule in Sqlg’s traversal compiler. The SQL backend chooses physical scans and indexes.",
+      "verified": true
+    },
+    {
+      "id": "access.tid-scan",
+      "support": "none",
+      "summary": "No corresponding access-path rule in Sqlg’s traversal compiler. The SQL backend chooses physical scans and indexes.",
+      "verified": true
+    },
+    {
+      "id": "mat.mv-rewrite",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "mat.subplan-reuse",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "mat.result-cache",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "mat.plan-cache",
+      "support": "partial",
+      "name": "Generated SQL and alias-map cache",
+      "where": [
+        "sqlg-core/src/main/java/org/umlg/sqlg/structure/SchemaTableTreeCache.java:sql",
+        "sqlg-core/src/main/java/org/umlg/sqlg/structure/SqlgGraph.java",
+        "sqlg-core/src/main/java/org/umlg/sqlg/strategy/SqlgSqlExecutor.java",
+        "sqlg-core/src/main/java/org/umlg/sqlg/structure/topology/Topology.java"
+      ],
+      "summary": "Caches emitted SQL and result-column alias mappings by schema-table tree and path stack in an LRU. Topology changes can clear the cache.",
+      "conditions": "The cache skips bulk membership queries with embedded VALUES. The backend owns SQL plan caching.",
+      "default": "config: gremlin.cache.size (default 1000)",
+      "example": "g.V().hasLabel(\"Person\").has(\"age\", 30)\n// Reuse generated SQL and the alias mapping for an equivalent tree.",
+      "verified": true
+    },
+    {
+      "id": "mat.partial",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "mat.lattice-tiles",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "mat.batch-rollup",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "mat.sink-coalesce",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "mat.residual-agg-factor",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "mat.param-sink",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "mat.stream-semijoin",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "mat.scan-reuse-union",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "rec.semi-naive",
+      "support": "none",
+      "summary": "No matching rule in the repeat strategy or generated recursive SQL templates.",
+      "verified": true
+    },
+    {
+      "id": "rec.pred-pushdown",
+      "support": "partial",
+      "name": "Compile repeat termination into recursive SQL",
+      "where": [
+        "sqlg-core/src/main/java/org/umlg/sqlg/strategy/BaseStrategy.java:handleRecursiveRepeatStep",
+        "sqlg-core/src/main/java/org/umlg/sqlg/sql/parse/GremlinParser.java:parse",
+        "sqlg-core/src/main/java/org/umlg/sqlg/sql/parse/SchemaTableTree.java:constructRecursiveQuery",
+        "sqlg-core/src/main/java/org/umlg/sqlg/sql/parse/SchemaTableTree.java:constructRecursiveOutQueryWithoutNotStep"
+      ],
+      "summary": "Compiles eligible repeat termination conditions into the recursive SQL template so that paths can stop expanding when the until test succeeds.",
+      "conditions": "PostgreSQL recursive SQL templates. The repeat needs simplePath, one edge label with compatible endpoint topology, and a supported until predicate.",
+      "default": "always",
+      "example": "g.V(a).repeat(__.out(\"of\").simplePath()).until(__.has(\"name\", P.eq(\"e\"))).path()\n// The recursive SQL carries path state and evaluates the stopping test.",
+      "verified": true
+    },
+    {
+      "id": "rec.magic-sets",
+      "support": "none",
+      "summary": "No matching rule in the repeat strategy or generated recursive SQL templates.",
+      "verified": true
+    },
+    {
+      "id": "rec.reach",
+      "support": "none",
+      "summary": "No matching rule in the repeat strategy or generated recursive SQL templates.",
+      "verified": true
+    },
+    {
+      "id": "rec.direction",
+      "support": "none",
+      "summary": "No matching rule in the repeat strategy or generated recursive SQL templates.",
+      "verified": true
+    },
+    {
+      "id": "rec.unroll",
+      "support": "full",
+      "name": "Unroll fixed-count repeat",
+      "where": [
+        "sqlg-core/src/main/java/org/umlg/sqlg/strategy/BaseStrategy.java:optimizableRepeatStep",
+        "sqlg-core/src/main/java/org/umlg/sqlg/strategy/BaseStrategy.java:handleRepeatStep"
+      ],
+      "summary": "Expands eligible fixed-count repeats into a fixed sequence of SQL-backed hops.",
+      "conditions": "The repeat count must be known via a loop-count traversal, and the body must match supported steps.",
+      "default": "always",
+      "example": "g.V().hasLabel(\"Person\").repeat(__.out(\"knows\")).times(3)\n// Emit a fixed join chain containing three knows hops.",
+      "verified": true
+    },
+    {
+      "id": "rec.cycle-elide",
+      "support": "none",
+      "summary": "No matching rule in the repeat strategy or generated recursive SQL templates.",
+      "verified": true
+    },
+    {
+      "id": "rec.using-key",
+      "support": "none",
+      "summary": "No matching rule in the repeat strategy or generated recursive SQL templates.",
+      "verified": true
+    },
+    {
+      "id": "rec.late-mat",
+      "support": "partial",
+      "summary": "The recursive worktable carries IDs, depth, and path state. The outer query unnests the finished path and joins to the vertex table to return projected properties.",
+      "verified": true,
+      "name": "Fetch path elements after recursion",
+      "where": [
+        "sqlg-core/src/main/java/org/umlg/sqlg/sql/parse/SchemaTableTree.java:constructRecursiveOutQueryWithoutNotStep"
+      ],
+      "conditions": "Uses the PostgreSQL simplePath template. The recursive term can still join the vertex table to evaluate termination predicates.",
+      "default": "always",
+      "example": "g.V(a).repeat(__.out(\"of\").simplePath()).until(__.has(\"name\", P.eq(\"e\"))).path()\n// Keep path IDs in the worktable and load path elements after UNNEST."
+    },
+    {
+      "id": "rec.distinct",
+      "support": "none",
+      "summary": "No matching rule in the repeat strategy or generated recursive SQL templates.",
+      "verified": true
+    },
+    {
+      "id": "rec.schema-shape-reduce",
+      "support": "none",
+      "summary": "No matching rule in the repeat strategy or generated recursive SQL templates.",
+      "verified": true
+    },
+    {
+      "id": "rec.key-state-join",
+      "support": "none",
+      "summary": "No matching rule in the repeat strategy or generated recursive SQL templates.",
+      "verified": true
+    },
+    {
+      "id": "rec.invariant-build-side",
+      "support": "none",
+      "summary": "No matching rule in the repeat strategy or generated recursive SQL templates.",
+      "verified": true
+    },
+    {
+      "id": "graph.anchor",
+      "support": "partial",
+      "name": "Label and ID directed table selection",
+      "where": [
+        "sqlg-core/src/main/java/org/umlg/sqlg/strategy/BaseStrategy.java:addHasContainerForIds",
+        "sqlg-core/src/main/java/org/umlg/sqlg/sql/parse/ReplacedStep.java:calculateRootSchemaTableTrees",
+        "sqlg-core/src/main/java/org/umlg/sqlg/sql/parse/SchemaTableTree.java:invalidateByHas"
+      ],
+      "summary": "Starts traversal on tables selected by label and record ID and emits key predicates. Physical index or scan selection is delegated.",
+      "conditions": "The anchor is given by the starting Gremlin steps and recorded graph IDs.",
+      "default": "always",
+      "example": "g.V(person.id()).out(\"knows\")\n// Query the ID’s vertex table with its key restriction.",
+      "verified": true
+    },
+    {
+      "id": "graph.expand-order",
+      "support": "none",
+      "summary": "No matching mechanism in the reviewed Sqlg traversal strategies and topology path compiler.",
+      "verified": true
+    },
+    {
+      "id": "graph.expand-into",
+      "support": "none",
+      "summary": "No matching mechanism in the reviewed Sqlg traversal strategies and topology path compiler.",
+      "verified": true
+    },
+    {
+      "id": "graph.varlength-prune",
+      "support": "none",
+      "summary": "No matching mechanism in the reviewed Sqlg traversal strategies and topology path compiler.",
+      "verified": true
+    },
+    {
+      "id": "graph.shortest-path",
+      "support": "partial",
+      "name": "pgRouting Dijkstra service",
+      "where": [
+        "sqlg-core/src/main/java/org/umlg/sqlg/strategy/BaseStrategy.java:handlePgrDijkstra",
+        "sqlg-core/src/main/java/org/umlg/sqlg/sql/parse/SchemaTableTree.java:constructPGDijkstraQuery",
+        "sqlg-core/src/main/java/org/umlg/sqlg/services/SqlgPGRoutingFactory.java"
+      ],
+      "summary": "A traversal can explicitly request Dijkstra via the pgRouting service. Sqlg supplies the edge SQL and translates returned path rows.",
+      "conditions": "PostgreSQL with pgRouting installed. The service takes start and end IDs and uses a single edge label whose endpoints share one vertex label.",
+      "default": "explicit service call",
+      "example": "g.E().hasLabel(\"connects\").call(\"sqlg.pgrouting\",\n    [function: \"pgr_dijkstra\", start_vid: 1L, end_vid: 5L, directed: false])\n// The generated SQL calls pgr_dijkstra.",
+      "verified": true
+    },
+    {
+      "id": "graph.label-infer",
+      "support": "full",
+      "name": "Topology restricts possible endpoints",
+      "where": [
+        "sqlg-core/src/main/java/org/umlg/sqlg/sql/parse/ReplacedStep.java:filterVertexStepOnEdgeLabels",
+        "sqlg-core/src/main/java/org/umlg/sqlg/sql/parse/ReplacedStep.java:calculatePathFromEdgeToVertex",
+        "sqlg-core/src/main/java/org/umlg/sqlg/sql/parse/GremlinParser.java:parse"
+      ],
+      "summary": "Enumerates only the vertex labels reachable through the edge label and requested direction using declared endpoint roles.",
+      "conditions": "Uses Sqlg topology for the traversed edge tables.",
+      "default": "always",
+      "example": "g.V().hasLabel(\"Person\").out(\"worksAt\")\n// If worksAt leads only to Company, no other target table is queried.",
+      "verified": true
+    },
+    {
+      "id": "graph.rel-uniqueness",
+      "support": "none",
+      "summary": "No matching mechanism in the reviewed Sqlg traversal strategies and topology path compiler.",
+      "verified": true
+    },
+    {
+      "id": "graph.count-store",
+      "support": "none",
+      "summary": "No matching mechanism in the reviewed Sqlg traversal strategies and topology path compiler.",
+      "verified": true
+    },
+    {
+      "id": "graph.optional-elim",
+      "support": "none",
+      "summary": "No matching mechanism in the reviewed Sqlg traversal strategies and topology path compiler.",
+      "verified": true
+    },
+    {
+      "id": "graph.eager",
+      "support": "none",
+      "summary": "No matching mechanism in the reviewed Sqlg traversal strategies and topology path compiler.",
+      "verified": true
+    },
+    {
+      "id": "graph.triadic",
+      "support": "none",
+      "summary": "No matching mechanism in the reviewed Sqlg traversal strategies and topology path compiler.",
+      "verified": true
+    },
+    {
+      "id": "graph.filter-into-expand",
+      "support": "full",
+      "name": "Fold HasStep into traversal SQL",
+      "where": [
+        "sqlg-core/src/main/java/org/umlg/sqlg/strategy/BaseStrategy.java:handleVertexStep",
+        "sqlg-core/src/main/java/org/umlg/sqlg/strategy/BaseStrategy.java:handleHasSteps",
+        "sqlg-core/src/main/java/org/umlg/sqlg/sql/parse/SchemaTableTree.java:toWhereClause"
+      ],
+      "summary": "Folds supported property tests at the traversal hop into the SQL that joins the vertex and edge tables.",
+      "conditions": "Recognized predicates in a compiled graph or vertex step.",
+      "default": "always",
+      "example": "g.V().hasLabel(\"Person\").outE(\"knows\").has(\"since\", P.gte(2020)).inV()\n// The joined edge table gets a since >= 2020 predicate.",
+      "verified": true
+    },
+    {
+      "id": "graph.matrix-traverse",
+      "support": "none",
+      "summary": "No matching mechanism in the reviewed Sqlg traversal strategies and topology path compiler.",
+      "verified": true
+    },
+    {
+      "id": "graph.or-leaf",
+      "support": "none",
+      "summary": "No matching mechanism in the reviewed Sqlg traversal strategies and topology path compiler.",
+      "verified": true
+    },
+    {
+      "id": "graph.cartesian-to-join",
+      "support": "none",
+      "summary": "No matching mechanism in the reviewed Sqlg traversal strategies and topology path compiler.",
+      "verified": true
+    },
+    {
+      "id": "graph.ordered",
+      "support": "none",
+      "summary": "No matching mechanism in the reviewed Sqlg traversal strategies and topology path compiler.",
+      "verified": true
+    },
+    {
+      "id": "graph.cypher-to-sql",
+      "support": "full",
+      "name": "Gremlin step folding into SQL",
+      "where": [
+        "sqlg-core/src/main/java/org/umlg/sqlg/strategy/GraphStrategy.java:combineSteps",
+        "sqlg-core/src/main/java/org/umlg/sqlg/strategy/BaseStrategy.java:handleStep",
+        "sqlg-core/src/main/java/org/umlg/sqlg/sql/parse/GremlinParser.java:parse",
+        "sqlg-core/src/main/java/org/umlg/sqlg/sql/parse/SchemaTableTree.java:constructSinglePathSql"
+      ],
+      "summary": "Combines supported Gremlin steps over Sqlg-managed vertex and edge tables. It builds SQL joins for each viable topology path, handling repeated tables with derived SELECTs when needed.",
+      "conditions": "The supported traversal prefix folds into SqlgGraphStep. Later eligible vertex steps can be compiled by SqlgVertexStep.",
+      "default": "always",
+      "example": "g.V().hasLabel(\"Person\").out(\"knows\").out(\"knows\").values(\"name\")\n// SQL joins both hops and projects the final name.",
+      "verified": true
+    },
+    {
+      "id": "graph.split-trail",
+      "support": "none",
+      "summary": "No matching mechanism in the reviewed Sqlg traversal strategies and topology path compiler.",
+      "verified": true
+    },
+    {
+      "id": "graph.undirected-union",
+      "support": "none",
+      "summary": "No matching mechanism in the reviewed Sqlg traversal strategies and topology path compiler.",
+      "verified": true
+    },
+    {
+      "id": "graph.edge-multiplicity-collapse",
+      "support": "none",
+      "summary": "No matching mechanism in the reviewed Sqlg traversal strategies and topology path compiler.",
+      "verified": true
+    },
+    {
+      "id": "graph.edge-bind-elide",
+      "support": "none",
+      "summary": "No matching mechanism in the reviewed Sqlg traversal strategies and topology path compiler.",
+      "verified": true
+    },
+    {
+      "id": "graph.path-mat-elide",
+      "support": "none",
+      "summary": "No matching mechanism in the reviewed Sqlg traversal strategies and topology path compiler.",
+      "verified": true
+    },
+    {
+      "id": "graph.anonymous-chain-fuse",
+      "support": "none",
+      "summary": "No matching mechanism in the reviewed Sqlg traversal strategies and topology path compiler.",
+      "verified": true
+    },
+    {
+      "id": "graph.optional-traverse-fuse",
+      "support": "partial",
+      "name": "Compile optional traversal with LEFT JOIN",
+      "where": [
+        "sqlg-core/src/main/java/org/umlg/sqlg/strategy/BaseStrategy.java:handleOptionalStep",
+        "sqlg-core/src/main/java/org/umlg/sqlg/strategy/BaseStrategy.java:unoptimizableOptionalStep",
+        "sqlg-core/src/main/java/org/umlg/sqlg/sql/parse/SchemaTableTree.java:constructSqlForOptional"
+      ],
+      "summary": "Compiles eligible Gremlin optional hops into the same SQL fragment as the surrounding graph traversal. An unmatched hop returns the original traverser per Gremlin optional semantics.",
+      "conditions": "The child traversal must pass the strategy checks. A range inside the optional child blocks this path.",
+      "default": "always",
+      "example": "g.V().hasLabel(\"Person\").optional(__.out(\"knows\"))\n// Use an outer join for the optional hop.",
+      "verified": true
+    },
+    {
+      "id": "graph.cartesian-index-seek",
+      "support": "none",
+      "summary": "No matching mechanism in the reviewed Sqlg traversal strategies and topology path compiler.",
+      "verified": true
+    },
+    {
+      "id": "graph.id-seek",
+      "support": "partial",
+      "name": "Record ID routing and key predicate",
+      "where": [
+        "sqlg-core/src/main/java/org/umlg/sqlg/strategy/BaseStrategy.java:addHasContainerForIds",
+        "sqlg-core/src/main/java/org/umlg/sqlg/sql/parse/ReplacedStep.java:calculateRootSchemaTableTrees",
+        "sqlg-core/src/main/java/org/umlg/sqlg/sql/parse/WhereClause.java:toSql"
+      ],
+      "summary": "Routes supplied IDs to their schema tables and lowers identity tests to SQL, including composite identifiers.",
+      "conditions": "RecordId, label topology, and backend key comparison support. The SQL planner chooses the access path.",
+      "default": "always",
+      "example": "g.V(person.id())\n// Restrict the known vertex table by the record key.",
+      "verified": true
+    },
+    {
+      "id": "graph.redundant-label-check",
+      "support": "partial",
+      "name": "Compile labels into table choices",
+      "where": [
+        "sqlg-core/src/main/java/org/umlg/sqlg/sql/parse/ReplacedStep.java:passesLabelHasContainers",
+        "sqlg-core/src/main/java/org/umlg/sqlg/sql/parse/SchemaTableTree.java:removeOrTransformHasContainers"
+      ],
+      "summary": "Uses label predicates to select matching tables and removes the resolved predicates before SQL generation.",
+      "conditions": "The label test must be resolved by topology. This is a table-level guarantee about the label.",
+      "default": "always",
+      "example": "g.V().hasLabel(\"Person\")\n// Scan the Person table without a row-level label filter.",
+      "verified": true
+    },
+    {
+      "id": "graph.varlen-anchor-promotion",
+      "support": "none",
+      "summary": "No matching mechanism in the reviewed Sqlg traversal strategies and topology path compiler.",
+      "verified": true
+    },
+    {
+      "id": "graph.delta-mxm",
+      "support": "none",
+      "summary": "No matching mechanism in the reviewed Sqlg traversal strategies and topology path compiler.",
+      "verified": true
+    },
+    {
+      "id": "graph.degree-lookup",
+      "support": "none",
+      "summary": "No matching mechanism in the reviewed Sqlg traversal strategies and topology path compiler.",
+      "verified": true
+    },
+    {
+      "id": "graph.qpp-to-varexpand",
+      "support": "none",
+      "summary": "No matching mechanism in the reviewed Sqlg traversal strategies and topology path compiler.",
+      "verified": true
+    },
+    {
+      "id": "graph.qpp-boundary-predicates",
+      "support": "none",
+      "summary": "No matching mechanism in the reviewed Sqlg traversal strategies and topology path compiler.",
+      "verified": true
+    },
+    {
+      "id": "graph.label-scan-join",
+      "support": "none",
+      "summary": "No matching mechanism in the reviewed Sqlg traversal strategies and topology path compiler.",
+      "verified": true
+    },
+    {
+      "id": "graph.multi-label-scan",
+      "support": "none",
+      "summary": "No matching mechanism in the reviewed Sqlg traversal strategies and topology path compiler.",
+      "verified": true
+    },
+    {
+      "id": "graph.bfs-depth-reuse",
+      "support": "none",
+      "summary": "No matching mechanism in the reviewed Sqlg traversal strategies and topology path compiler.",
+      "verified": true
+    },
+    {
+      "id": "graph.selective-path-nfa",
+      "support": "none",
+      "summary": "No matching mechanism in the reviewed Sqlg traversal strategies and topology path compiler.",
+      "verified": true
+    },
+    {
+      "id": "graph.shortest-fixed-length",
+      "support": "none",
+      "summary": "No matching mechanism in the reviewed Sqlg traversal strategies and topology path compiler.",
+      "verified": true
+    },
+    {
+      "id": "graph.merge-specialize",
+      "support": "none",
+      "summary": "No matching mechanism in the reviewed Sqlg traversal strategies and topology path compiler.",
+      "verified": true
+    },
+    {
+      "id": "graph.limit-before-count",
+      "support": "none",
+      "summary": "No matching mechanism in the reviewed Sqlg traversal strategies and topology path compiler.",
+      "verified": true
+    },
+    {
+      "id": "graph.collect-distinct",
+      "support": "none",
+      "summary": "No matching mechanism in the reviewed Sqlg traversal strategies and topology path compiler.",
+      "verified": true
+    },
+    {
+      "id": "graph.into-vs-all-heuristic",
+      "support": "none",
+      "summary": "No matching mechanism in the reviewed Sqlg traversal strategies and topology path compiler.",
+      "verified": true
+    },
+    {
+      "id": "graph.tx-batching",
+      "support": "none",
+      "summary": "No matching mechanism in the reviewed Sqlg traversal strategies and topology path compiler.",
+      "verified": true
+    },
+    {
+      "id": "stream.changelog-infer",
+      "support": "n/a",
+      "summary": "Sqlg optimizes transactional graph traversals and has no continuous-query planner.",
+      "verified": true
+    },
+    {
+      "id": "stream.upsert-key",
+      "support": "n/a",
+      "summary": "Sqlg optimizes transactional graph traversals and has no continuous-query planner.",
+      "verified": true
+    },
+    {
+      "id": "stream.minibatch",
+      "support": "n/a",
+      "summary": "Sqlg optimizes transactional graph traversals and has no continuous-query planner.",
+      "verified": true
+    },
+    {
+      "id": "stream.local-global",
+      "support": "n/a",
+      "summary": "Sqlg optimizes transactional graph traversals and has no continuous-query planner.",
+      "verified": true
+    },
+    {
+      "id": "stream.split-distinct",
+      "support": "n/a",
+      "summary": "Sqlg optimizes transactional graph traversals and has no continuous-query planner.",
+      "verified": true
+    },
+    {
+      "id": "stream.window-agg",
+      "support": "n/a",
+      "summary": "Sqlg optimizes transactional graph traversals and has no continuous-query planner.",
+      "verified": true
+    },
+    {
+      "id": "stream.window-join",
+      "support": "n/a",
+      "summary": "Sqlg optimizes transactional graph traversals and has no continuous-query planner.",
+      "verified": true
+    },
+    {
+      "id": "stream.temporal-join",
+      "support": "n/a",
+      "summary": "Sqlg optimizes transactional graph traversals and has no continuous-query planner.",
+      "verified": true
+    },
+    {
+      "id": "stream.dedup",
+      "support": "n/a",
+      "summary": "Sqlg optimizes transactional graph traversals and has no continuous-query planner.",
+      "verified": true
+    },
+    {
+      "id": "stream.topn",
+      "support": "n/a",
+      "summary": "Sqlg optimizes transactional graph traversals and has no continuous-query planner.",
+      "verified": true
+    },
+    {
+      "id": "stream.watermark-pushdown",
+      "support": "n/a",
+      "summary": "Sqlg optimizes transactional graph traversals and has no continuous-query planner.",
+      "verified": true
+    },
+    {
+      "id": "stream.state-ttl",
+      "support": "n/a",
+      "summary": "Sqlg optimizes transactional graph traversals and has no continuous-query planner.",
+      "verified": true
+    },
+    {
+      "id": "stream.multi-join",
+      "support": "n/a",
+      "summary": "Sqlg optimizes transactional graph traversals and has no continuous-query planner.",
+      "verified": true
+    },
+    {
+      "id": "stream.subplan-reuse",
+      "support": "n/a",
+      "summary": "Sqlg optimizes transactional graph traversals and has no continuous-query planner.",
+      "verified": true
+    },
+    {
+      "id": "stream.async-lookup",
+      "support": "n/a",
+      "summary": "Sqlg optimizes transactional graph traversals and has no continuous-query planner.",
+      "verified": true
+    },
+    {
+      "id": "stream.incremental",
+      "support": "n/a",
+      "summary": "Sqlg optimizes transactional graph traversals and has no continuous-query planner.",
+      "verified": true
+    },
+    {
+      "id": "stream.append-only-promotion",
+      "support": "n/a",
+      "summary": "Sqlg optimizes transactional graph traversals and has no continuous-query planner.",
+      "verified": true
+    },
+    {
+      "id": "stream.changelog-normalize-pushdown",
+      "support": "n/a",
+      "summary": "Sqlg optimizes transactional graph traversals and has no continuous-query planner.",
+      "verified": true
+    },
+    {
+      "id": "stream.ndu-resolve",
+      "support": "n/a",
+      "summary": "Sqlg optimizes transactional graph traversals and has no continuous-query planner.",
+      "verified": true
+    },
+    {
+      "id": "stream.join-state-layout",
+      "support": "n/a",
+      "summary": "Sqlg optimizes transactional graph traversals and has no continuous-query planner.",
+      "verified": true
+    },
+    {
+      "id": "stream.duplicate-changes",
+      "support": "n/a",
+      "summary": "Sqlg optimizes transactional graph traversals and has no continuous-query planner.",
+      "verified": true
+    },
+    {
+      "id": "stream.temporal-sort",
+      "support": "n/a",
+      "summary": "Sqlg optimizes transactional graph traversals and has no continuous-query planner.",
+      "verified": true
+    },
+    {
+      "id": "stream.window-tvf-fusion",
+      "support": "n/a",
+      "summary": "Sqlg optimizes transactional graph traversals and has no continuous-query planner.",
+      "verified": true
+    },
+    {
+      "id": "stream.early-late-fire",
+      "support": "n/a",
+      "summary": "Sqlg optimizes transactional graph traversals and has no continuous-query planner.",
+      "verified": true
+    },
+    {
+      "id": "cost.histograms",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "cost.extended-stats",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "cost.feedback",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "cost.framework",
+      "support": "full",
+      "name": "TinkerPop traversal strategies and SQL compilation",
+      "where": [
+        "sqlg-core/src/main/java/org/umlg/sqlg/structure/SqlgGraph.java",
+        "sqlg-core/src/main/java/org/umlg/sqlg/strategy/SqlgGraphStepStrategy.java:apply",
+        "sqlg-core/src/main/java/org/umlg/sqlg/strategy/GraphStrategy.java:combineSteps",
+        "sqlg-core/src/main/java/org/umlg/sqlg/sql/parse/GremlinParser.java:parse"
+      ],
+      "summary": "Registered strategies fold supported traversal steps into SQL-backed steps and replace selected residual steps with barriers. The relational backend plans the SQL.",
+      "conditions": "Rules depend on step shape, graph topology and dialect capabilities.",
+      "default": "always",
+      "example": "g.V().hasLabel(\"Person\").out(\"knows\").has(\"age\", P.gt(30))\n// SqlgGraphStep emits SQL for the scan, hop, and filter.",
+      "verified": true
+    },
+    {
+      "id": "cost.metadata",
+      "support": "partial",
+      "name": "Topology-driven planning",
+      "where": [
+        "sqlg-core/src/main/java/org/umlg/sqlg/sql/parse/ReplacedStep.java:calculateRootSchemaTableTrees",
+        "sqlg-core/src/main/java/org/umlg/sqlg/sql/parse/ReplacedStep.java:calculatePathFromEdgeToVertex",
+        "sqlg-core/src/main/java/org/umlg/sqlg/sql/parse/SchemaTableTree.java:invalidateByHas"
+      ],
+      "summary": "Table and endpoint metadata determines the reachable table paths. Property metadata removes paths that cannot satisfy a property test.",
+      "conditions": "Uses declared topology and property presence, with the backend responsible for SQL cardinality estimates.",
+      "default": "always",
+      "example": "g.V().hasLabel(\"Person\").out(\"knows\").has(\"age\", 30)\n// Only reachable destination tables with an age column remain.",
+      "verified": true
+    },
+    {
+      "id": "cost.proof",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "cost.plan-choice",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "cost.index-dives",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "cost.support-functions",
+      "support": "none",
+      "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    }
+  ],
+  "new_ids": []
+}

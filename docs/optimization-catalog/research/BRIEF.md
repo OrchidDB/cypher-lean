@@ -2,7 +2,7 @@
 
 Goal: a source-grounded inventory of one system's query optimizations, mapped onto the
 canonical taxonomy in `../taxonomy.md`. The results feed a cross-system comparison
-catalog (Calcite, PostgreSQL 15/16, MySQL, DuckDB, Neo4j, FalkorDB, Flink, and our own
+catalog (Calcite, PostgreSQL 15/16, MySQL, DuckDB, Neo4j, FalkorDB, Sqlg, Flink, and our own
 compiler cypher-lean).
 
 ## Updating the inventory
@@ -21,7 +21,7 @@ compiler cypher-lean).
    Be generous here — distinctive optimizations are the most valuable part.
 4. **Give examples.** For every `full`/`partial` entry that is interesting, include a
    short `example`: a before/after query or plan fragment in the system's own language
-   (SQL, Cypher, Flink SQL), ≤ 12 lines. Ideally taken or adapted from the system's own tests/comments.
+   (SQL, Cypher, Gremlin, Flink SQL), ≤ 12 lines. Ideally taken or adapted from the system's own tests/comments.
 5. When adding an ID, add its Markdown entry and review the same mechanism for the other systems. Run `npm run check` and `npm run build` before publishing the updated page.
 
 ## Output: `research/<system>.json`

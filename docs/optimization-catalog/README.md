@@ -1,7 +1,7 @@
 # Query optimization catalog
 
 A source-grounded catalog of query optimizations across relational, graph and streaming engines
-(Apache Calcite, PostgreSQL 15/16, MySQL, DuckDB, Neo4j, FalkorDB, Apache Flink) compared with
+(Apache Calcite, PostgreSQL 15/16, MySQL, DuckDB, Neo4j, FalkorDB, Sqlg, Apache Flink) compared with
 cypher-lean's own optimizer surface. Built as one static page with Eleventy.
 
 ## Layout (composable)

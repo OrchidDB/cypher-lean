@@ -17,6 +17,8 @@ export default [
     repo: "https://github.com/neo4j/neo4j", sha: "2994b43b44f35bf6520bd2667ab181bb76a45585" },
   { key: "falkordb", col: "falkordb", label: "FalkorDB", kind: ["graph"],
     repo: "https://github.com/FalkorDB/FalkorDB", sha: "617955cf660770f33e69fb9765e8b75df03636c1" },
+  { key: "sqlg", col: "sqlg", label: "Sqlg", kind: ["graph", "relational"],
+    repo: "https://github.com/pietermartin/sqlg", sha: "f930b4df7fcd9f2c2b6c615493642541801c8dbe" },
   { key: "flink", col: "flink", label: "Flink", kind: ["streaming", "relational"],
     repo: "https://github.com/apache/flink", sha: "b285dbd808c1d4ab40ab2217d5d1b66f55998b3d" },
 ];
