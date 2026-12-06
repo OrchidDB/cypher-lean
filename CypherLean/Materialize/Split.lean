@@ -285,12 +285,12 @@ partial def collectItemColsShallow : Sql.Item → List (Nat × String)
   | .recTrail _ _ _ _ _ _ _ _ sk sc prior kf =>
     sk.flatMap (refsAtDepth 0) ++ sc.flatMap (fun p => refsAtDepth 0 p.2) ++
     prior.flatMap (fun xs => xs.flatMap (refsAtDepth 0)) ++ kf.flatMap (fun p => refsAtDepth 0 p.2)
-  | .reach _ _ _ _ _ sk => sk.flatMap (refsAtDepth 0)
+  | .reach _ _ _ _ _ sk | .minDepthReach _ _ _ _ _ sk => sk.flatMap (refsAtDepth 0)
   | _ => []
 end
 
 /-- Split a conjunction tree `a AND b` into a flat list of conjuncts. -/
-partial def splitConjuncts : Sql.Expr → List Sql.Expr
+def splitConjuncts : Sql.Expr → List Sql.Expr
   | .and a b => splitConjuncts a ++ splitConjuncts b
   | e => [e]
 
@@ -389,7 +389,7 @@ def collectItemCols : Sql.Item → List (Nat × String)
     sc.flatMap (fun p => collectLevel0Cols p.2) ++
     prior.flatMap (fun xs => xs.flatMap collectLevel0Cols) ++
     kf.flatMap (fun p => collectLevel0Cols p.2)
-  | .reach _ _ _ _ _ sk => sk.flatMap collectLevel0Cols
+  | .reach _ _ _ _ _ sk | .minDepthReach _ _ _ _ _ sk => sk.flatMap collectLevel0Cols
   | _ => []
 
 /-- Collect level-0 column references inside a residual `Sql.From` item. -/
@@ -409,6 +409,8 @@ def rewriteItem (f : Nat → String → Sql.Expr) : Sql.Item → Sql.Item
       (kf.map fun (i, e) => (i, rewriteLevel0Expr f e))
   | .reach et near far tt tk sk =>
     .reach et near far tt tk (sk.map (rewriteLevel0Expr f))
+  | .minDepthReach et near far tt tk sk =>
+    .minDepthReach et near far tt tk (sk.map (rewriteLevel0Expr f))
   | i => i
 
 /-- Rewrite level-0 column references inside a residual `Sql.From` item. -/
@@ -419,7 +421,7 @@ def rewriteFrom (f : Nat → String → Sql.Expr) : Sql.From → Sql.From
 /-! ## Decomposable aggregate splitting (Flink partial agg → Postgres rollup) -/
 
 /-- Structural equality on `Sql.Expr` for matching `SELECT` items against `GROUP BY` keys. -/
-partial def exprBeq : Sql.Expr → Sql.Expr → Bool
+def exprBeq : Sql.Expr → Sql.Expr → Bool
   | .col l1 p1 c1, .col l2 p2 c2 => l1 == l2 && p1 == p2 && c1 == c2
   | .lit v1, .lit v2 => v1 == v2
   | .cmp o1 a1 b1, .cmp o2 a2 b2 => o1 == o2 && exprBeq a1 a2 && exprBeq b1 b2
@@ -921,11 +923,33 @@ def temporalDecorationOrder (m : Mapping) (conjuncts : List Sql.Expr)
 
 /-! ## Main splitter -/
 
+mutual
+/-- True when an expression contains no column references, aggregates, or subqueries,
+so its value is independent of the enclosing evaluation stack and group. -/
+def isConstExpr : Sql.Expr → Bool
+  | .lit _ => true
+  | .cmp _ a b | .arith _ a b | .and a b | .or a b | .strPred _ a b =>
+    isConstExpr a && isConstExpr b
+  | .not a | .isNull a | .isNotNull a | .size a | .abs a => isConstExpr a
+  | .caseWhen arms d => isConstArms arms && isConstExpr d
+  | .fn _ xs => isConstExprs xs
+  | .array xs => isConstExprs xs
+  | .col _ _ _ | .countStar | .agg _ _ | .exists _ | .sub _ => false
+
+def isConstExprs : List Sql.Expr → Bool
+  | [] => true
+  | e :: es => isConstExpr e && isConstExprs es
+
+def isConstArms : List (Sql.Expr × Sql.Expr) → Bool
+  | [] => true
+  | (c, v) :: rest => isConstExpr c && isConstExpr v && isConstArms rest
+end
+
 /-- Pull `col = ANY($param)` predicates out of plain, `DISTINCT`, or key-grouped derived subqueries
 into the enclosing `WHERE` when the column is projected unchanged (and in `GROUP BY` when grouped).
 This lets Flink materialize the derived subquery or its join without trapping a bind-parameter
 array filter inside the inner CTE/subquery (e.g. `ListStationVersions`, `MfgOrderProgressBatch`). -/
-private def pullBatchAnyFromDerived (q : Sql.Select) : Sql.Select :=
+def pullBatchAnyFromDerived (q : Sql.Select) : Sql.Select :=
   match q with
   | .mk distinct items froms filter groupBy orderBy offset limit =>
     let indexed := indexFroms froms
@@ -936,13 +960,17 @@ private def pullBatchAnyFromDerived (q : Sql.Select) : Sql.Select :=
         let (pulledHere, keptHere) := flatIF.foldl (fun (pAcc, kAcc) cond =>
           match cond with
           | .fn "__pg_quant" [.col 0 ip ic, paramE, .lit (.string "= ANY")] =>
-            let outName? := (iItems.find? fun (ie, _) => exprBeq ie (.col 0 ip ic)).map Prod.snd
+            let outName? := (iItems.find? fun (ie, oname) =>
+              exprBeq ie (.col 0 ip ic) &&
+              match iItems.find? (fun p => p.2 == oname) with
+              | some (ie', _) => exprBeq ie' (.col 0 ip ic)
+              | none => false).map Prod.snd
             let grpOk := match iGrp with
               | none => true
               | some gks => gks.any fun gk => exprBeq gk (.col 0 ip ic)
             match outName? with
             | some oname =>
-              if grpOk then
+              if grpOk && isConstExpr paramE then
                 (pAcc ++ [.fn "__pg_quant" [.col 0 pos oname, paramE, .lit (.string "= ANY")]], kAcc)
               else (pAcc, kAcc ++ [cond])
             | none => (pAcc, kAcc ++ [cond])

@@ -102,6 +102,15 @@ partial def Item.wireWithJoins (opts : WireOptions) (stack : TypeStack) : Item â
       ("targetKey", toWire tk),
       ("srcKey", WireValue.arr (sk.map (Expr.wireWithJoins opts stack)).toArray)
     ])]
+  | .minDepthReach et near far tt tk sk =>
+    WireValue.mkObj [("minDepthReach", WireValue.mkObj [
+      ("edgeTable", toWire et),
+      ("near", toWire near),
+      ("far", toWire far),
+      ("targetTable", toWire tt),
+      ("targetKey", toWire tk),
+      ("srcKey", WireValue.arr (sk.map (Expr.wireWithJoins opts stack)).toArray)
+    ])]
 
 partial def From.wireWithJoins (opts : WireOptions) (stack : TypeStack) : From â†’ WireValue
   | .item i => WireValue.mkObj [("item", i.wireWithJoins opts stack)]

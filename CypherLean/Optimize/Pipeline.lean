@@ -22,6 +22,12 @@ import CypherLean.Optimize.ReachDirection
 import CypherLean.Optimize.JoinOrder
 import CypherLean.Optimize.OrderContract
 import CypherLean.Optimize.DistinctTopK
+import CypherLean.Optimize.GroupByElim
+import CypherLean.Optimize.EmptyUnionElim
+import CypherLean.Optimize.SemiJoinReduce
+import CypherLean.Optimize.ExprSimplify
+import CypherLean.Optimize.LeftJoinPushdown
+import CypherLean.Optimize.ShortestPath
 
 /-!
 # The certified SQL optimization pipeline
@@ -74,6 +80,8 @@ structure PlanChoice where
   magic : MagicChooser := alwaysMagic
   /-- The order to join the base tables of a `SELECT`. -/
   join : JoinChooser := fun site => List.range site.tables.length
+  /-- Selectivity score for `WHERE` conjunct reordering (lower runs first). -/
+  predScore : Nat → List From → Expr → Nat := defaultPredScore
 
 /-- All verified LATERAL decorrelation, pattern comprehension / scalar aggregate
 decorrelation, filtered outer-to-inner join conversion, constant propagation,
@@ -584,19 +592,29 @@ def optimizeWithContext (ctx : OutputContext) (m : Mapping) (choice : PlanChoice
   let r2 := checkedQueryCtx ctx r1 (reachExists m r1)
   let r2e := checkedQueryCtx ctx r2 (reachExistsExt m r2)
   let shaped := checkedQueryCtx ctx r2e (reachDirection m choice.reach r2e)
-  let dec := checkedQueryCtx ctx shaped (decorrelateAll choice.magic shaped)
+  let sp := checkedQueryCtx ctx shaped (minDepthToReach shaped)
+  let dec := checkedQueryCtx ctx sp (decorrelateAll choice.magic sp)
   let rcd := checkedQueryCtx ctx dec (reachCountDistinct m dec)
   let df := checkedQueryCtx ctx rcd (derivedFlatten rcd)
-  let cp1 := checkedQueryCtx ctx df (pruneDerivedCols df)
-  let gb1 := checkedQueryCtx ctx cp1 (minimizePkGroupBy m cp1)
+  let ljp := checkedQueryCtx ctx df (leftJoinPushdown df)
+  let cp1 := checkedQueryCtx ctx ljp (pruneDerivedCols ljp)
+  let gb0 := checkedQueryCtx ctx cp1 (dropConstGroupByKeys cp1)
+  let gb0b := checkedQueryCtx ctx gb0 (groupByElim m gb0)
+  let gb1 := checkedQueryCtx ctx gb0b (minimizePkGroupBy m gb0b)
   let je1 := checkedQueryCtx ctx gb1 (joinElim m gb1)
   let je1a := checkedQueryCtx ctx je1 (leftJoinElim m je1)
   let je1b := checkedQueryCtx ctx je1a (selfJoinElim m je1a)
   let je2 := checkedQueryCtx ctx je1b (joinElimCount m je1b)
   let oe := checkedQueryCtx ctx je2 (optionalElimForMapping m je2)
   let de := checkedQueryCtx ctx oe (distinctElim m oe)
-  let cp := checkedQueryCtx ctx de (constProp de)
-  let simplified := checkedQueryCtx ctx cp (optimizeSql cp)
+  let ude := checkedQueryCtx ctx de (unionDistinctElim m de)
+  let sjr := checkedQueryCtx ctx ude (semiJoinReduce ude)
+  let cp := checkedQueryCtx ctx sjr (constProp sjr)
+  let cf := checkedQueryCtx ctx cp (constFold cp)
+  let rm := checkedQueryCtx ctx cf (rangeMerge cf)
+  let ep := checkedQueryCtx ctx rm (emptyPrune rm)
+  let rp := checkedQueryCtx ctx ep (reorderPredicatesWith choice.predScore ep)
+  let simplified := checkedQueryCtx ctx rp (optimizeSql rp)
   let cnt := checkedQueryCtx ctx simplified (joinOrderCount choice.join simplified)
   checkedQueryCtx ctx cnt (joinOrderExists choice.join cnt)
 
@@ -608,7 +626,13 @@ theorem optimizeWithContext_correct {α : Type} [Scalar α] [DecidableEq α]
   rw [checkedQueryCtx_preserves (evalQuery db) (joinOrderExists_sound db _ _),
     checkedQueryCtx_preserves (evalQuery db) (joinOrderCount_sound db _ _),
     checkedQueryCtx_preserves (evalQuery db) (optimization_correct db _),
+    checkedQueryCtx_preserves (evalQuery db) (reorderPredicatesWith_sound _ db _),
+    checkedQueryCtx_preserves (evalQuery db) (emptyPrune_sound db _),
+    checkedQueryCtx_preserves (evalQuery db) (rangeMerge_sound db _),
+    checkedQueryCtx_preserves (evalQuery db) (constFold_sound db _),
     checkedQueryCtx_preserves (evalQuery db) (constProp_sound db _),
+    checkedQueryCtx_preserves (evalQuery db) (semiJoinReduce_sound db _),
+    checkedQueryCtx_preserves (evalQuery db) (unionDistinctElim_sound hv _),
     checkedQueryCtx_preserves (evalQuery db) (distinctElim_sound hv _),
     checkedQueryCtx_preserves (evalQuery db) (optionalElimForMapping_sound hv _),
     checkedQueryCtx_preserves (evalQuery db) (joinElimCount_sound hv href _),
@@ -616,10 +640,14 @@ theorem optimizeWithContext_correct {α : Type} [Scalar α] [DecidableEq α]
     checkedQueryCtx_preserves (evalQuery db) (leftJoinElim_sound hv href _),
     checkedQueryCtx_preserves (evalQuery db) (joinElim_sound hv href _),
     checkedQueryCtx_preserves (evalQuery db) (minimizePkGroupBy_sound hv _),
+    checkedQueryCtx_preserves (evalQuery db) (groupByElim_sound hv _),
+    checkedQueryCtx_preserves (evalQuery db) (dropConstGroupByKeys_sound db _),
     checkedQueryCtx_preserves (evalQuery db) (pruneDerivedCols_sound db _),
+    checkedQueryCtx_preserves (evalQuery db) (leftJoinPushdown_sound db _),
     checkedQueryCtx_preserves (evalQuery db) (derivedFlatten_sound db _),
     checkedQueryCtx_preserves (evalQuery db) (reachCountDistinct_sound hv _),
     checkedQueryCtx_preserves (evalQuery db) (decorrelateAll_sound db _ _),
+    checkedQueryCtx_preserves (evalQuery db) (minDepthToReach_sound db _),
     checkedQueryCtx_preserves (evalQuery db) (reachDirection_sound hv href _ _),
     checkedQueryCtx_preserves (evalQuery db) (reachExistsExt_sound hv _),
     checkedQueryCtx_preserves (evalQuery db) (reachExists_sound hv _),
@@ -632,7 +660,13 @@ theorem optimizeWithContext_outputNames (ctx : OutputContext) (m : Mapping) (cho
   rw [checkedQueryCtx_preserves Select.outputNames (joinOrderExists_outputNames _ _),
     checkedQueryCtx_preserves Select.outputNames (joinOrderCount_outputNames _ _),
     checkedQueryCtx_preserves Select.outputNames (optimizeSql_outputNames _),
+    checkedQueryCtx_preserves Select.outputNames (reorderPredicatesWith_outputNames _ _),
+    checkedQueryCtx_preserves Select.outputNames (emptyPrune_outputNames _),
+    checkedQueryCtx_preserves Select.outputNames (rangeMerge_outputNames _),
+    checkedQueryCtx_preserves Select.outputNames (constFold_outputNames _),
     checkedQueryCtx_preserves Select.outputNames (constProp_outputNames _),
+    checkedQueryCtx_preserves Select.outputNames (semiJoinReduce_outputNames _),
+    checkedQueryCtx_preserves Select.outputNames (unionDistinctElim_outputNames _ _),
     checkedQueryCtx_preserves Select.outputNames (distinctElim_outputNames _ _),
     checkedQueryCtx_preserves Select.outputNames (optionalElimForMapping_outputNames _ _),
     checkedQueryCtx_preserves Select.outputNames (joinElimCount_outputNames _ _),
@@ -640,10 +674,14 @@ theorem optimizeWithContext_outputNames (ctx : OutputContext) (m : Mapping) (cho
     checkedQueryCtx_preserves Select.outputNames (leftJoinElim_outputNames _ _),
     checkedQueryCtx_preserves Select.outputNames (joinElim_outputNames _ _),
     checkedQueryCtx_preserves Select.outputNames (minimizePkGroupBy_outputNames _ _),
+    checkedQueryCtx_preserves Select.outputNames (groupByElim_outputNames _ _),
+    checkedQueryCtx_preserves Select.outputNames (dropConstGroupByKeys_outputNames _),
     checkedQueryCtx_preserves Select.outputNames (pruneDerivedCols_outputNames _),
+    checkedQueryCtx_preserves Select.outputNames (leftJoinPushdown_outputNames _),
     checkedQueryCtx_preserves Select.outputNames (derivedFlatten_outputNames _),
     checkedQueryCtx_preserves Select.outputNames (reachCountDistinct_outputNames _ _),
     checkedQueryCtx_preserves Select.outputNames (decorrelateAll_outputNames _ _),
+    checkedQueryCtx_preserves Select.outputNames (minDepthToReach_outputNames _),
     checkedQueryCtx_preserves Select.outputNames (reachDirection_outputNames _ _ _),
     checkedQueryCtx_preserves Select.outputNames (reachExistsExt_outputNames _ _),
     checkedQueryCtx_preserves Select.outputNames (reachExists_outputNames _ _),
@@ -653,13 +691,8 @@ theorem checkOutput_optimizeWithContext {ctx : OutputContext} {m : Mapping} {cho
     {q : Query} (h : checkOutput ctx q = .ok ()) :
     checkOutput ctx (optimizeWithContext ctx m choice q) = .ok () := by
   simp only [optimizeWithContext]
-  exact checkOutput_checkedQueryCtx (checkOutput_checkedQueryCtx (checkOutput_checkedQueryCtx
-    (checkOutput_checkedQueryCtx (checkOutput_checkedQueryCtx (checkOutput_checkedQueryCtx
-      (checkOutput_checkedQueryCtx (checkOutput_checkedQueryCtx (checkOutput_checkedQueryCtx
-        (checkOutput_checkedQueryCtx (checkOutput_checkedQueryCtx (checkOutput_checkedQueryCtx
-          (checkOutput_checkedQueryCtx (checkOutput_checkedQueryCtx (checkOutput_checkedQueryCtx
-            (checkOutput_checkedQueryCtx (checkOutput_checkedQueryCtx (checkOutput_checkedQueryCtx
-              (checkOutput_checkedQueryCtx h))))))))))))))))))
+  repeat apply checkOutput_checkedQueryCtx
+  exact h
 
 /-- Decorrelate joins, eliminate redundant joins, reduce degenerate trails, and
 simplify filters. `choice` picks among plans already proved equivalent, so it
@@ -668,19 +701,29 @@ def optimizeWith (m : Mapping) (choice : PlanChoice) (q : Query) : Query :=
   let r2 := reachExistsChecked m (recTrailReduceChecked m (unchainedTrails m) q)
   let r2e := checkedQuery m r2 (reachExistsExt m r2)
   let shaped := reachDirectionChecked m choice.reach r2e
-  let dec := decorrelateChecked m choice.magic shaped
+  let sp := checkedQuery m shaped (minDepthToReach shaped)
+  let dec := decorrelateChecked m choice.magic sp
   let rcd := checkedQuery m dec (reachCountDistinct m dec)
   let df := checkedQuery m rcd (derivedFlatten rcd)
-  let cp1 := checkedQuery m df (pruneDerivedCols df)
-  let gb1 := checkedQuery m cp1 (minimizePkGroupBy m cp1)
+  let ljp := checkedQuery m df (leftJoinPushdown df)
+  let cp1 := checkedQuery m ljp (pruneDerivedCols ljp)
+  let gb0 := checkedQuery m cp1 (dropConstGroupByKeys cp1)
+  let gb0b := checkedQuery m gb0 (groupByElim m gb0)
+  let gb1 := checkedQuery m gb0b (minimizePkGroupBy m gb0b)
   let joins := joinElimChecked m gb1
   let joins := checkedQuery m joins (leftJoinElim m joins)
   let joins := checkedQuery m joins (selfJoinElim m joins)
   let joins := checkedQuery m joins (joinElimCount m joins)
   let oe := optionalElimChecked m joins
   let de := checkedQuery m oe (distinctElim m oe)
-  let cp := checkedQuery m de (constProp de)
-  let simplified := optimizeSql cp
+  let ude := checkedQuery m de (unionDistinctElim m de)
+  let sjr := checkedQuery m ude (semiJoinReduce ude)
+  let cp := checkedQuery m sjr (constProp sjr)
+  let cf := checkedQuery m cp (constFold cp)
+  let rm := checkedQuery m cf (rangeMerge cf)
+  let ep := checkedQuery m rm (emptyPrune rm)
+  let rp := checkedQuery m ep (reorderPredicatesWith choice.predScore ep)
+  let simplified := optimizeSql rp
   let ordered := checkedQuery m simplified (joinOrderCount choice.join simplified)
   checkedQuery m ordered (joinOrderExists choice.join ordered)
 
@@ -695,7 +738,13 @@ theorem optimizeWith_correct {α : Type} [Scalar α] [DecidableEq α]
     checkedQuery_preserves (evalQuery db) (joinOrderExists_sound db _ _),
     checkedQuery_preserves (evalQuery db) (joinOrderCount_sound db _ _),
     optimization_correct,
+    checkedQuery_preserves (evalQuery db) (reorderPredicatesWith_sound _ db _),
+    checkedQuery_preserves (evalQuery db) (emptyPrune_sound db _),
+    checkedQuery_preserves (evalQuery db) (rangeMerge_sound db _),
+    checkedQuery_preserves (evalQuery db) (constFold_sound db _),
     checkedQuery_preserves (evalQuery db) (constProp_sound db _),
+    checkedQuery_preserves (evalQuery db) (semiJoinReduce_sound db _),
+    checkedQuery_preserves (evalQuery db) (unionDistinctElim_sound hv _),
     checkedQuery_preserves (evalQuery db) (distinctElim_sound hv _),
     optionalElimChecked_correct m db hv,
     checkedQuery_preserves (evalQuery db) (joinElimCount_sound hv href _),
@@ -703,10 +752,15 @@ theorem optimizeWith_correct {α : Type} [Scalar α] [DecidableEq α]
     checkedQuery_preserves (evalQuery db) (leftJoinElim_sound hv href _),
     joinElimChecked_correct m db hv href,
     checkedQuery_preserves (evalQuery db) (minimizePkGroupBy_sound hv _),
+    checkedQuery_preserves (evalQuery db) (groupByElim_sound hv _),
+    checkedQuery_preserves (evalQuery db) (dropConstGroupByKeys_sound db _),
     checkedQuery_preserves (evalQuery db) (pruneDerivedCols_sound db _),
+    checkedQuery_preserves (evalQuery db) (leftJoinPushdown_sound db _),
     checkedQuery_preserves (evalQuery db) (derivedFlatten_sound db _),
     checkedQuery_preserves (evalQuery db) (reachCountDistinct_sound hv _),
-    decorrelateChecked_correct, reachDirectionChecked_correct m db hv href,
+    decorrelateChecked_correct,
+    checkedQuery_preserves (evalQuery db) (minDepthToReach_sound db _),
+    reachDirectionChecked_correct m db hv href,
     checkedQuery_preserves (evalQuery db) (reachExistsExt_sound hv _),
     reachExistsChecked_correct m db hv,
     recTrailReduceChecked_correct m db _ (hasNonChainable_of_validDb hv)]
@@ -717,7 +771,13 @@ theorem optimizeWith_outputNames (m : Mapping) (choice : PlanChoice) (q : Query)
     checkedQuery_preserves Select.outputNames (joinOrderExists_outputNames _ _),
     checkedQuery_preserves Select.outputNames (joinOrderCount_outputNames _ _),
     optimizeSql_outputNames,
+    checkedQuery_preserves Select.outputNames (reorderPredicatesWith_outputNames _ _),
+    checkedQuery_preserves Select.outputNames (emptyPrune_outputNames _),
+    checkedQuery_preserves Select.outputNames (rangeMerge_outputNames _),
+    checkedQuery_preserves Select.outputNames (constFold_outputNames _),
     checkedQuery_preserves Select.outputNames (constProp_outputNames _),
+    checkedQuery_preserves Select.outputNames (semiJoinReduce_outputNames _),
+    checkedQuery_preserves Select.outputNames (unionDistinctElim_outputNames _ _),
     checkedQuery_preserves Select.outputNames (distinctElim_outputNames _ _),
     optionalElimChecked_outputNames,
     checkedQuery_preserves Select.outputNames (joinElimCount_outputNames _ _),
@@ -725,10 +785,14 @@ theorem optimizeWith_outputNames (m : Mapping) (choice : PlanChoice) (q : Query)
     checkedQuery_preserves Select.outputNames (leftJoinElim_outputNames _ _),
     joinElimChecked_outputNames,
     checkedQuery_preserves Select.outputNames (minimizePkGroupBy_outputNames _ _),
+    checkedQuery_preserves Select.outputNames (groupByElim_outputNames _ _),
+    checkedQuery_preserves Select.outputNames (dropConstGroupByKeys_outputNames _),
     checkedQuery_preserves Select.outputNames (pruneDerivedCols_outputNames _),
+    checkedQuery_preserves Select.outputNames (leftJoinPushdown_outputNames _),
     checkedQuery_preserves Select.outputNames (derivedFlatten_outputNames _),
     checkedQuery_preserves Select.outputNames (reachCountDistinct_outputNames _ _),
     decorrelateChecked_outputNames,
+    checkedQuery_preserves Select.outputNames (minDepthToReach_outputNames _),
     reachDirectionChecked_outputNames,
     checkedQuery_preserves Select.outputNames (reachExistsExt_outputNames _ _),
     reachExistsChecked_outputNames,
@@ -736,14 +800,36 @@ theorem optimizeWith_outputNames (m : Mapping) (choice : PlanChoice) (q : Query)
 
 theorem ResultContract_optimizeWith {m : Mapping} {choice : PlanChoice} {q : Query}
     (h : ResultContract m q) : ResultContract m (optimizeWith m choice q) := by
-  simp only [optimizeWith]
-  exact ResultContract_checkedQuery (ResultContract_checkedQuery (ResultContract_optimize
-    (ResultContract_checkedQuery (ResultContract_checkedQuery (ResultContract_optionalElimChecked
-      (ResultContract_checkedQuery (ResultContract_checkedQuery (ResultContract_checkedQuery
-        (ResultContract_joinElimChecked (ResultContract_checkedQuery (ResultContract_checkedQuery
-          (ResultContract_checkedQuery (ResultContract_checkedQuery (ResultContract_decorrelateChecked
-            (ResultContract_reachDirectionChecked (ResultContract_checkedQuery
-              (ResultContract_reachExistsChecked (ResultContract_recTrailReduceChecked h))))))))))))))))))
+  unfold optimizeWith
+  apply ResultContract_checkedQuery
+  apply ResultContract_checkedQuery
+  apply ResultContract_optimize
+  apply ResultContract_checkedQuery
+  apply ResultContract_checkedQuery
+  apply ResultContract_checkedQuery
+  apply ResultContract_checkedQuery
+  apply ResultContract_checkedQuery
+  apply ResultContract_checkedQuery
+  apply ResultContract_checkedQuery
+  apply ResultContract_checkedQuery
+  apply ResultContract_optionalElimChecked
+  apply ResultContract_checkedQuery
+  apply ResultContract_checkedQuery
+  apply ResultContract_checkedQuery
+  apply ResultContract_joinElimChecked
+  apply ResultContract_checkedQuery
+  apply ResultContract_checkedQuery
+  apply ResultContract_checkedQuery
+  apply ResultContract_checkedQuery
+  apply ResultContract_checkedQuery
+  apply ResultContract_checkedQuery
+  apply ResultContract_checkedQuery
+  apply ResultContract_decorrelateChecked
+  apply ResultContract_checkedQuery
+  apply ResultContract_reachDirectionChecked
+  apply ResultContract_checkedQuery
+  apply ResultContract_reachExistsChecked
+  exact ResultContract_recTrailReduceChecked h
 
 /-- The optimizer without statistics: reachability runs forward and every
 eligible trail is seeded set-at-a-time. -/

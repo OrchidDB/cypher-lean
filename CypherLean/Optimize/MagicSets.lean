@@ -101,7 +101,7 @@ def seedItemSafe : Item → Bool
       prior.all (fun es => es.all seedFilterSafe) && kf.all (fun p => seedFilterSafe p.2)
   | .magicRecTrail seed _ _ _ _ _ _ _ _ kf =>
     seedQuerySafe seed && kf.all (fun p => seedFilterSafe p.2)
-  | .reach _ _ _ _ _ sk => sk.all seedFilterSafe
+  | .reach _ _ _ _ _ sk | .minDepthReach _ _ _ _ _ sk => sk.all seedFilterSafe
 
 def seedItemsSafe : List Item → Bool
   | [] => true
@@ -561,7 +561,7 @@ private theorem magicSetsStep_sound (db : Tables α) (choose : MagicChooser) (q 
       | item it =>
         cases it with
         | table _ | derived _ | lateral _ | unnest _ | magicRecTrail _ _ _ _ _ _ _ _ _ _
-        | reach _ _ _ _ _ _ =>
+        | reach _ _ _ _ _ _ | minDepthReach _ _ _ _ _ _ =>
           simp only [findMagicRec] at hf
           exact ih (pre ++ [.item _]) (by simp [List.append_assoc, hcat]) L magicItem R joinConds hf
         | recTrail et near far eid tt tk tc minD sk sc prior kf =>

@@ -216,6 +216,7 @@ instance : Scalar CypherScalar where
   ofLit_null := rfl
   ofLit_bool _ := rfl
   ofLit_zero := rfl
+  ofLit_one := rfl
   ofLit_int_inj _ _ _ h₁ h₂ := by cases h₁; cases h₂; rfl
   ofLit_string_inj _ _ _ h₁ h₂ := by cases h₁; cases h₂; rfl
   nullableList_inj _ _ h := by cases h; rfl

@@ -82,6 +82,12 @@ import CypherLean.Optimize.ExistsSemijoin
 import CypherLean.Optimize.OptionalElim
 import CypherLean.Optimize.HistoryElide
 import CypherLean.Optimize.LateMaterialize
+import CypherLean.Optimize.GroupByElim
+import CypherLean.Optimize.EmptyUnionElim
+import CypherLean.Optimize.SemiJoinReduce
+import CypherLean.Optimize.ExprSimplify
+import CypherLean.Optimize.LeftJoinPushdown
+import CypherLean.Optimize.ShortestPath
 import CypherLean.Optimize.Pipeline
 import CypherLean.Proof.EndToEnd
 import CypherLean.Proof.Completeness

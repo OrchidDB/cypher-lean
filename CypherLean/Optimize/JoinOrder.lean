@@ -152,7 +152,7 @@ theorem baseTables_spec : ∀ {froms : List From} {ts : List String},
       rw [baseTables_spec hr]; rfl
   | .item (.derived _) :: _, _, h | .item (.lateral _) :: _, _, h | .item (.unnest _) :: _, _, h
   | .item (.recTrail ..) :: _, _, h | .item (.magicRecTrail ..) :: _, _, h
-  | .item (.reach ..) :: _, _, h | .leftJoin _ _ :: _, _, h => by simp [baseTables] at h
+  | .item (.reach ..) :: _, _, h | .item (.minDepthReach ..) :: _, _, h | .leftJoin _ _ :: _, _, h => by simp [baseTables] at h
 
 /-- True when `.col l p c` appears verbatim in `ks`. -/
 def colInKeys (l p : Nat) (c : String) : List Expr → Bool

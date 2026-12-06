@@ -1161,7 +1161,7 @@ private theorem item_allCols_true (stop : Option Nat) (d : Nat) :
   | .magicRecTrail seed _ _ _ _ _ _ _ _ kf => by
     simp [Item.allCols, select_allCols_true stop d seed,
       keyFilters_allCols_true stop d kf]
-  | .reach _ _ _ _ _ sk => exprs_allCols_true stop (nextDepth stop d) sk
+  | .reach _ _ _ _ _ sk | .minDepthReach _ _ _ _ _ sk => exprs_allCols_true stop (nextDepth stop d) sk
 
 private theorem itemList_allCols_true (stop : Option Nat) (d : Nat) :
     ∀ (its : List Item), itemListAllCols stop (fun _ _ _ => true) d its = true

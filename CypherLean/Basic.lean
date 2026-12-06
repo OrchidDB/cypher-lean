@@ -74,6 +74,8 @@ class Scalar (α : Type) where
   ofLit_bool : ∀ b, ofLit (.bool b) = some (ofBool b)
   /-- The SQL literal `0` is the count of an empty group. -/
   ofLit_zero : ofLit (.int 0) = some (ofNat 0)
+  /-- The SQL literal `1` is the count of a singleton group. -/
+  ofLit_one : ofLit (.int 1) = some (ofNat 1)
   /-- Distinct integer literals do not evaluate to the same scalar. -/
   ofLit_int_inj : ∀ i₁ i₂ x, ofLit (.int i₁) = some x → ofLit (.int i₂) = some x → i₁ = i₂
   /-- Distinct string literals do not evaluate to the same scalar. -/

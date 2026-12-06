@@ -28,7 +28,7 @@ set_option linter.unusedSectionVars false
 /-- Whether a `FROM` item is a recursive CTE that PostgreSQL cannot pull up into a
 hash semi/anti-join. -/
 def Item.isRecursive : Item → Bool
-  | .recTrail .. | .magicRecTrail .. | .reach .. => true
+  | .recTrail .. | .magicRecTrail .. | .reach .. | .minDepthReach .. => true
   | _ => false
 
 /-- Whether a `FROM` entry contains a recursive CTE. -/

@@ -543,6 +543,20 @@ private def itemColumns (m : OutputContext) (outer : TypeStack) (level : TypeLev
       guard (validOutputName ("t." ++ c))
       let col ← lookupUnique ttab.columns (·.name == c)
       return ("t." ++ c, OutputType.ofTy col.type)
+  | .minDepthReach et near far tt tk sk => do
+    guard (validOutputName et && validOutputName tt)
+    let etab ← lookupUnique m.mapping.tables (·.name == et)
+    let ttab ← lookupUnique m.mapping.tables (·.name == tt)
+    guard (near.all fun c => etab.columns.any (·.name == c))
+    guard (far.all fun c => etab.columns.any (·.name == c))
+    guard (!tk.isEmpty && near.length == sk.length && far.length == tk.length &&
+      tk.eraseDups.length == tk.length)
+    checkExprs m (outer ++ [level]) false sk
+    let keyCols ← tk.mapM fun c => do
+      guard (validOutputName ("t." ++ c))
+      let col ← lookupUnique ttab.columns (·.name == c)
+      return ("t." ++ c, OutputType.ofTy col.type)
+    return keyCols ++ [("_depth", .int64)]
 
 private def extendItems (m : OutputContext) (outer : TypeStack) (level : TypeLevel) : List Item → Option TypeLevel
   | [] => some level

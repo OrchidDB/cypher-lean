@@ -531,7 +531,7 @@ private def regressions : IO Unit := do
       (sql.splitOn "DATE '2024-02-29'").length > 1 && (sql.splitOn "JSON_OBJECT('$date'").length == 2 &&
       (sql.splitOn "ARRAY").length == 1)
       "MySQL scalar literals, arithmetic and date literal"
-    let sql ← mysql "RETURN true OR false AS b, CASE WHEN true THEN 1 ELSE 2 END AS c"
+    let sql ← mysql "MATCH (p:Person) RETURN p.id = 1 OR p.id = 2 AS b, CASE WHEN p.id = 1 THEN 1 ELSE 2 END AS c"
     require ((sql.splitOn " OR ").length == 2 && (sql.splitOn "CASE WHEN").length == 2)
       "MySQL boolean OR/CASE"
     let sql ← mysql "MATCH (p:Person) RETURN count(*) AS n"
@@ -1596,6 +1596,104 @@ private def gremlinSparqlWriteRegressions : IO Unit := do
       require ((uSql.splitOn "FROM (").length >= 2 && (dSql.splitOn "USING (").length >= 2)
         s!"expected {reprStr d} UPDATE FROM / DELETE USING syntax:\n{uSql}\n{dSql}"
 
+private def batch1OptimizationRegressions : IO Unit := IO.ofExcept do
+  let m : Mapping := {
+    nodes := [{ label := "Person", table := "people", key := ["id"], properties := [("id", "id"), ("name", "name")] }]
+    edges := [{ relationship := "KNOWS", table := "knows", id := ["eid"], sourceLabel := "Person", targetLabel := "Person", sourceKey := ["src"], targetKey := ["dst"], properties := [] }]
+    computed := []
+    tables := [
+      { name := "people", columns := [⟨"id", .int64, false, none⟩, ⟨"name", .text, false, none⟩] },
+      { name := "knows", columns := [⟨"eid", .int64, false, none⟩, ⟨"src", .int64, false, none⟩, ⟨"dst", .int64, false, none⟩] }
+    ]
+  }
+  -- 1. agg.const-keys & agg.groupby-elim
+  let qConstGrp : Sql.Query :=
+    .mk false [(.col 0 0 "id", "id"), (.countStar, "n")]
+      [.item (.table "people")] [] (some [.col 0 0 "id", .lit (.int 1)]) [] 0 none
+  let qConstGrp' := Sql.dropConstGroupByKeys qConstGrp
+  require (match qConstGrp' with | .mk _ _ _ _ (some [(.col 0 0 "id")]) _ _ _ => true | _ => false)
+    "dropConstGroupByKeys should drop constant GROUP BY key"
+  let qPkGrp : Sql.Query :=
+    .mk false [(.col 0 0 "id", "id"), (.countStar, "n")]
+      [.item (.table "people")] [] (some [.col 0 0 "id"]) [] 0 none
+  let qPkGrp' := Sql.groupByElim m qPkGrp
+  require (match qPkGrp' with | .mk _ [(_, "id"), (.lit (.int 1), "n")] _ _ none _ _ _ => true | _ => false)
+    "groupByElim should eliminate PK GROUP BY and rewrite COUNT(*) to 1"
+  -- 2. join.empty-prune & setop.union-distinct
+  let qEmptyInner : Sql.Query :=
+    .mk false [(.col 0 0 "id", "id")] [.item (.table "people")] [.lit (.bool false)] none [] 0 none
+  let qEmptyOuter : Sql.Query :=
+    .mk false [(.col 0 0 "id", "id")] [.item (.derived qEmptyInner), .item (.table "knows")] [] none [] 0 none
+  let qEmptyPruned := Sql.emptyPrune qEmptyOuter
+  require (match qEmptyPruned with | .mk _ _ [] [.lit (.bool false)] _ _ _ _ => true | _ => false)
+    "emptyPrune should propagate empty inner relation bottom-up"
+  let b1 : Sql.Select := .mk false [(.col 0 0 "id", "id"), (.lit (.bool true), "tag")]
+    [.item (.table "people")] [] none [] 0 none
+  let b2 : Sql.Select := .mk false [(.col 0 0 "id", "id"), (.lit (.bool false), "tag")]
+    [.item (.table "people")] [] none [] 0 none
+  let qUnion : Sql.Query :=
+    .mk true [(.col 0 0 "id", "id"), (.col 0 0 "tag", "tag")]
+      [.item (.derived (.unionAll ["id", "tag"] b1 b2))] [] none [] 0 none
+  let qUnion' := Sql.unionDistinctElim m qUnion
+  require (match qUnion' with | .mk false _ _ _ _ _ _ _ => true | _ => false)
+    "unionDistinctElim should drop DISTINCT on disjoint unique UNION branches"
+  -- 3. join.semi-reduce
+  let qSemi : Sql.Query :=
+    .mk true [(.col 0 0 "id", "id")]
+      [.item (.table "people"), .item (.table "knows")]
+      [.cmp .eq (.col 0 0 "id") (.col 0 1 "src")] none [] 0 none
+  let qSemi' := Sql.semiJoinReduce qSemi
+  require (match qSemi' with | .mk true _ [_] [.exists _] none _ _ _ => true | _ => false)
+    "semiJoinReduce should rewrite unreferenced trailing inner join under DISTINCT to EXISTS"
+  -- 4. expr.const-fold, expr.range-merge, pred.reorder
+  let qFold : Sql.Query :=
+    .mk false [(.or (.lit (.bool true)) (.lit (.bool false)), "b"),
+               (.caseWhen [(.lit (.bool true), .lit (.int 1))] (.lit (.int 2)), "c")]
+      [] [] none [] 0 none
+  let qFold' := Sql.constFold qFold
+  require (match qFold' with | .mk _ [(.lit (.bool true), "b"), (.lit (.int 1), "c")] _ _ _ _ _ _ => true | _ => false)
+    "constFold should fold constant OR and CASE WHEN"
+  let qRange : Sql.Query :=
+    .mk false [(.col 0 0 "id", "id")] [.item (.table "people")]
+      [.cmp .lt (.col 0 0 "id") (.lit (.int 5)), .cmp .le (.col 0 0 "id") (.lit (.int 5))]
+      none [] 0 none
+  let qRange' := Sql.rangeMerge qRange
+  require (match qRange' with | .mk _ _ _ [.cmp .lt _ _] _ _ _ _ => true | _ => false)
+    "rangeMerge should drop subsumed <= when < is present"
+  let qReorder : Sql.Query :=
+    .mk false [(.col 0 0 "id", "id")] [.item (.table "people")]
+      [.exists (.mk false [(.lit (.int 1), "_")] [.item (.table "knows")] [] none [] 0 none),
+       .cmp .eq (.col 0 0 "id") (.lit (.int 42))]
+      none [] 0 none
+  let qReorder' := Sql.reorderPredicates qReorder
+  require (match qReorder' with | .mk _ _ _ [.cmp .eq _ _, .exists _] _ _ _ _ => true | _ => false)
+    "reorderPredicates should order selective equality before EXISTS"
+  -- 5. pred.pushdown-join
+  let qLjp : Sql.Query :=
+    .mk false [(.col 0 0 "id", "id")]
+      [.item (.table "people"), .leftJoin [.table "knows"] (.cmp .eq (.col 0 0 "id") (.col 0 1 "src"))]
+      [.cmp .eq (.col 0 0 "id") (.lit (.int 7))] none [] 0 none
+  let qLjp' := Sql.leftJoinPushdown qLjp
+  require (match qLjp' with | .mk _ _ [_, .leftJoin _ (.and _ _)] _ _ _ _ _ => true | _ => false)
+    "leftJoinPushdown should strengthen LEFT JOIN ON with preserved-side WHERE predicate"
+  -- 6. rec.using-key & graph.shortest-path
+  let qSp := Sql.shortestPathQuery "knows" ["src"] ["dst"] "people" ["id"] [.lit (.int 1)]
+  let pgSp ← Sql.renderPortable .postgres m qSp
+  require ((pgSp.splitOn "MIN(\"_depth\")").length >= 2)
+    s!"expected PostgreSQL MIN(\"_depth\") in shortest-path SQL:\n{pgSp}"
+  let duckSp ← Sql.renderPortable .duckdb m qSp
+  require ((duckSp.splitOn "USING KEY").length >= 2)
+    s!"expected DuckDB USING KEY in shortest-path SQL:\n{duckSp}"
+  let qSpExists : Sql.Query :=
+    .mk false [(.col 0 0 "id", "id")] [.item (.table "people")]
+      [.exists (.mk false [(.lit (.int 1), "_")]
+        [.item (.minDepthReach "knows" ["src"] ["dst"] "people" ["id"] [.col 0 0 "id"])]
+        [] none [] 0 none)] none [] 0 none
+  let qSpExists' := Sql.minDepthToReach qSpExists
+  require (match qSpExists' with
+    | .mk _ _ _ [.exists (.mk _ _ [.item (.reach ..)] _ _ _ _ _)] _ _ _ _ => true | _ => false)
+    "minDepthToReach should downgrade minDepthReach to reach inside EXISTS"
+
 def main : IO Unit := do
   let parser ← fixtures "tests/golden/parser.jsonl"
   for fixture in parser do
@@ -1614,4 +1712,5 @@ def main : IO Unit := do
   columnPruneRegressions
   partialMaterializationRegressions
   gremlinSparqlWriteRegressions
+  batch1OptimizationRegressions
   IO.println s!"Passed {parser.length} parser fixtures and {compiled} compilation fixtures"

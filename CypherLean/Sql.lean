@@ -72,6 +72,13 @@ inductive Item where
   key appears. `srcKey` sees the FROM positions to its left. -/
   | reach (edgeTable : String) (near far : List String)
       (targetTable : String) (targetKey : List String) (srcKey : List Expr)
+  /-- Keyed minimum-depth reachability (`WITH RECURSIVE ... USING KEY` in DuckDB,
+  `WITH RECURSIVE ... GROUP BY ... MIN("_depth")` in PostgreSQL):
+  the distinct target keys reachable from `srcKey` in one or more steps, each paired
+  with its shortest-path length `"_depth"` (number of hops `≥ 1`), as rows with
+  columns `"t." ++ c` for `c ∈ targetKey` and `"_depth"`. -/
+  | minDepthReach (edgeTable : String) (near far : List String)
+      (targetTable : String) (targetKey : List String) (srcKey : List Expr)
 
 inductive From where
   | item (i : Item)
@@ -211,6 +218,46 @@ def evalReach (edges targets : List (Row α)) (near far targetKey : List String)
   if srcKey.any Option.isNone || srcKey.isEmpty then []
   else (reachFromN edges targets near far targetKey srcKey edges.length).map (reachRow targetKey)
 
+/-- One BFS step of keyed minimum-depth reachability: compute all 1-hop successor target
+keys from already-reached keys, deduplicate, keep only keys not yet reached, and tag them
+with `depth`. -/
+def minDepthStep (edges targets : List (Row α)) (near far targetKey : List String)
+    (depth : Nat) (reached : List (List (Option α) × Nat)) : List (List (Option α) × Nat) :=
+  let seenKeys := reached.map Prod.fst
+  let nextKeys := uniqueBy id (seenKeys.flatMap fun curKey =>
+    edges.flatMap fun er =>
+      if keyEq curKey (near.map er) then
+        (targets.filter fun tr => keyEq (far.map er) (targetKey.map tr)).map (targetKey.map)
+      else [])
+  let fresh := nextKeys.filter fun k => !seenKeys.contains k
+  reached ++ fresh.map (·, depth)
+
+/-- Keyed minimum-depth reachability seeded with the 1-hop neighbors of `srcKey` at depth 1,
+iterated `n` times (reaching up to depth `n + 1`). -/
+def minDepthFromN (edges targets : List (Row α)) (near far targetKey : List String)
+    (srcKey : List (Option α)) : Nat → List (List (Option α) × Nat)
+  | 0 =>
+    let hop1 := uniqueBy id (edges.flatMap fun er =>
+      if keyEq srcKey (near.map er) then
+        (targets.filter fun tr => keyEq (far.map er) (targetKey.map tr)).map (targetKey.map)
+      else [])
+    hop1.map (·, 1)
+  | n + 1 => minDepthStep edges targets near far targetKey (n + 2)
+      (minDepthFromN edges targets near far targetKey srcKey n)
+
+/-- A reached key paired with its minimum depth as a row: `"_depth"` holds the hop count,
+and `"t." ++ c` holds the key component for `c ∈ targetKey`. -/
+def minDepthReachRow (targetKey : List String) (kd : List (Option α) × Nat) : Row α :=
+  fun c => if c == "_depth" then some (Scalar.ofNat kd.2) else reachRow targetKey kd.1 c
+
+/-- Distinct keys reachable from `srcKey` in one or more steps, each paired with its
+shortest-path length `"_depth"` (`Item.minDepthReach`). -/
+def evalMinDepthReach (edges targets : List (Row α)) (near far targetKey : List String)
+    (srcKey : List (Option α)) : List (Row α) :=
+  if srcKey.any Option.isNone || srcKey.isEmpty then []
+  else (minDepthFromN edges targets near far targetKey srcKey edges.length).map
+    (minDepthReachRow targetKey)
+
 mutual
 /-- An expression on stack `S` (current level last). `grp` is the group of
 current-level rows that aggregates range over. -/
@@ -303,6 +350,8 @@ def evalItem (db : Tables α) (S : Stack α) (lv : Level α) : Item → List (Ro
           | none => row c
   | .reach et near far tt tk sk =>
     evalReach (db et) (db tt) near far tk (evalValues db (S ++ [lv]) [] sk)
+  | .minDepthReach et near far tt tk sk =>
+    evalMinDepthReach (db et) (db tt) near far tk (evalValues db (S ++ [lv]) [] sk)
 
 def crossItems (db : Tables α) (S : Stack α) : List Item → List (Level α) → List (Level α)
   | [], acc => acc

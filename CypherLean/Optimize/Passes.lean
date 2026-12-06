@@ -2298,7 +2298,7 @@ private theorem reduceEmptyRecTrailItem_sound {db : Tables α}
         (nonChainable_of_check hnc hchk) hmin]
       rfl
     · rfl
-  | .table _ | .derived _ | .lateral _ | .unnest _ | .reach .. => rfl
+  | .table _ | .derived _ | .lateral _ | .unnest _ | .reach .. | .minDepthReach .. => rfl
 
 /-! #### Column-restricted row agreement framing for replacing one FROM item -/
 
@@ -3023,6 +3023,11 @@ private theorem findRecTrailReduce_sound {db : Tables α}
       simp only [findRecTrailReduce] at h
       have := findRecTrailReduce_sound hnc S d items filter grp ord off lim post
         (pre0 ++ [.item (.reach et near far tt tk sk)]) froms' h
+      simpa [List.append_assoc] using this
+    | minDepthReach et near far tt tk sk =>
+      simp only [findRecTrailReduce] at h
+      have := findRecTrailReduce_sound hnc S d items filter grp ord off lim post
+        (pre0 ++ [.item (.minDepthReach et near far tt tk sk)]) froms' h
       simpa [List.append_assoc] using this
 
 private theorem recTrailReduceStep_sound {db : Tables α}

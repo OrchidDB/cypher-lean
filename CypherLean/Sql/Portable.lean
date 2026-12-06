@@ -65,6 +65,52 @@ private def reachArraySql (edgeTable : String) (near far : List String)
     s!"INNER JOIN {ident targetTable} AS {target} ON {targetJoin}) " ++
     s!"SELECT COALESCE(json_group_array(json_array({orderedCols}) ORDER BY {orderedCols}), '[]') FROM \"__reach\")"
 
+/-- Keyed minimum-depth reachability SQL for portable dialects.
+- DuckDB uses `WITH RECURSIVE ... USING KEY (...)` so each key keeps its first-reached
+  (minimum) `"_depth"` without exploring duplicates.
+- Other recursive-CTE dialects (e.g. PostgreSQL) use a visited-key check and
+  `GROUP BY ... MIN("_depth")`. -/
+private def minDepthReachSql (d : Dialect) (edgeTable : String) (near far : List String)
+    (targetTable : String) (targetKey : List String) (src : List String) : String :=
+  let edge := ident "_e"
+  let target := ident "_t"
+  let recursive := ident "_r"
+  let keyCols := comma (targetKey.map fun c => ident ("t." ++ c))
+  let projCols := targetKey.map fun c => s!"{target}.{ident c}"
+  let project := comma projCols
+  let farEq := String.intercalate " AND " (far.zipWith (fun fc tc => s!"{edge}.{ident fc} = {target}.{ident tc}") targetKey)
+  let startConds := (if src.isEmpty then ["FALSE"] else src.map (fun k => s!"({k}) IS NOT NULL")) ++
+    near.zipWith (fun c k => s!"{edge}.{ident c} = ({k})") src
+  let start := String.intercalate " AND " startConds
+  let step := String.intercalate " AND " (targetKey.zipWith (fun tc nc => s!"{recursive}.{ident ("t." ++ tc)} = {edge}.{ident nc}") near)
+  if d == .duckdb then
+    s!"WITH RECURSIVE \"__sp\" ({keyCols}, \"_depth\") USING KEY ({keyCols}) AS (\n" ++
+    s!"  SELECT {project}, CAST(1 AS BIGINT) AS \"_depth\"\n" ++
+    s!"  FROM {ident edgeTable} AS {edge}\n" ++
+    s!"  INNER JOIN {ident targetTable} AS {target} ON {farEq}\n" ++
+    s!"  WHERE {start}\n" ++
+    s!"  UNION\n" ++
+    s!"  SELECT {project}, {recursive}.\"_depth\" + 1\n" ++
+    s!"  FROM \"__sp\" AS {recursive}\n" ++
+    s!"  INNER JOIN {ident edgeTable} AS {edge} ON {step}\n" ++
+    s!"  INNER JOIN {ident targetTable} AS {target} ON {farEq}\n" ++
+    s!")\nSELECT {keyCols}, \"_depth\" FROM \"__sp\""
+  else
+    let visited := s!"{recursive}.\"_visited\""
+    let nodeKey := "to_jsonb(ARRAY[" ++ comma (projCols.map (fun c => s!"CAST({c} AS TEXT)")) ++ "])::TEXT"
+    s!"WITH RECURSIVE \"__sp\" (\"_depth\", \"_visited\", {keyCols}) AS (\n" ++
+    s!"  SELECT CAST(1 AS BIGINT), ARRAY[{nodeKey}], {project}\n" ++
+    s!"  FROM {ident edgeTable} AS {edge}\n" ++
+    s!"  INNER JOIN {ident targetTable} AS {target} ON {farEq}\n" ++
+    s!"  WHERE {start}\n" ++
+    s!"  UNION ALL\n" ++
+    s!"  SELECT {recursive}.\"_depth\" + 1, {visited} || ({nodeKey}), {project}\n" ++
+    s!"  FROM \"__sp\" AS {recursive}\n" ++
+    s!"  INNER JOIN {ident edgeTable} AS {edge} ON {step}\n" ++
+    s!"  INNER JOIN {ident targetTable} AS {target} ON {farEq}\n" ++
+    s!"  WHERE NOT (({nodeKey}) = ANY({visited}))\n" ++
+    s!")\nSELECT {keyCols}, MIN(\"_depth\") AS \"_depth\" FROM \"__sp\" GROUP BY {keyCols}"
+
 /-- Columns of one FROM position, as typed SQL expressions. -/
 abbrev Schema := List (String × Typed)
 /-- FROM positions of one query level. -/
@@ -1474,6 +1520,27 @@ partial def renderSelect (d : Dialect) (m : Mapping) (outer : Stack) (want : Opt
       | .reach .. =>
         unsupported d (if !d.supportsRecursiveCTE then "recursive CTE (reachability)"
           else if d == .sqlite then "recursive reachability outside EXISTS" else "recursive reachability")
+      | .minDepthReach edgeTable near far targetTable targetKey srcKey => do
+        if !d.supportsRecursiveCTE then
+          unsupported d "recursive CTE (shortest-path reachability)"
+        unless !targetKey.isEmpty && near.length == srcKey.length && far.length == targetKey.length do
+          unsupported d "shortest-path reachability with incompatible key widths"
+        let src ← srcKey.mapM fun e => renderExpr d m .none here e
+        let some edgeDef := m.tables.find? (·.name == edgeTable) | throw s!"unknown table {edgeTable}"
+        let some targetDef := m.tables.find? (·.name == targetTable) | throw s!"unknown table {targetTable}"
+        for k in near ++ far do
+          unless edgeDef.columns.any (·.name == k) do throw s!"unknown recursive edge column {edgeTable}.{k}"
+        let targetTypes ← targetKey.mapM fun k => do
+          let some c := targetDef.columns.find? (·.name == k) | throw s!"unknown key column {targetTable}.{k}"
+          let some ty := mappedColumnType c.type | unsupported d s!"column type {repr c.type}"
+          if ty == .localdatetime then unsupported d "shortest-path reachability over timestamp keys"
+          pure ty
+        let body := minDepthReachSql d edgeTable near far targetTable targetKey (src.map (·.sql))
+        let relSql := if fromSql.isEmpty then s!"({body}) AS {a}" else s!"LATERAL ({body}) AS {a}"
+        fromSql := fromSql ++ [relSql]
+        let keySchema : Schema := (targetKey.zip targetTypes).map fun (k, ty) =>
+          ("t." ++ k, ⟨s!"{a}.{ident ("t." ++ k)}", ty⟩)
+        level := level ++ [keySchema ++ [("_depth", ⟨s!"{a}.{ident "_depth"}", .int⟩)]]
     let stack := outer ++ [level]
     let ord := match ords with
       | [] => emptyOrd d

@@ -173,6 +173,26 @@ partial def renderItem (base depth pos : Nat) : Sql.Item → Except String Strin
       s!"  SELECT {proj}\n  FROM \"__reach\" AS {recA}\n  INNER JOIN {ident et} AS {edge} ON {stepCond}\n  INNER JOIN {ident tt} AS {target} ON {farEq}\n)\n" ++
       s!"SELECT {cols} FROM \"__reach\""
     pure s!"LATERAL ({body}) AS {alias depth pos}"
+  | .minDepthReach et near far tt tk sk => do
+    let keyStrs ← sk.mapM (renderExpr base depth)
+    let edge := ident "_e"
+    let target := ident "_t"
+    let recA := ident "_r"
+    let cols := String.intercalate ", " (tk.map fun c => ident ("t." ++ c))
+    let startCond := String.intercalate " AND "
+      ((if keyStrs.isEmpty then ["FALSE"] else keyStrs.map fun k => s!"({k}) IS NOT NULL") ++
+        near.zipWith (fun c k => s!"{edge}.{ident c} = ({k})") keyStrs)
+    let farEq := String.intercalate " AND " (far.zipWith (fun fc tc => s!"{edge}.{ident fc} = {target}.{ident tc}") tk)
+    let stepCond := String.intercalate " AND " (tk.zipWith (fun tc nc => s!"{recA}.{ident ("t." ++ tc)} = {edge}.{ident nc}") near)
+    let projCols := tk.map fun c => s!"{target}.{ident c}"
+    let proj := String.intercalate ", " projCols
+    let nodeKey := "to_jsonb(ARRAY[" ++ String.intercalate ", " (projCols.map fun c => s!"CAST({c} AS TEXT)") ++ "])::TEXT"
+    let body :=
+      s!"WITH RECURSIVE \"__sp\" (\"_depth\", \"_visited\", {cols}) AS (\n" ++
+      s!"  SELECT 1::BIGINT, ARRAY[{nodeKey}], {proj}\n  FROM {ident et} AS {edge}\n  INNER JOIN {ident tt} AS {target} ON {farEq}\n  WHERE {startCond}\n  UNION ALL\n" ++
+      s!"  SELECT {recA}.\"_depth\" + 1, {recA}.\"_visited\" || ({nodeKey}), {proj}\n  FROM \"__sp\" AS {recA}\n  INNER JOIN {ident et} AS {edge} ON {stepCond}\n  INNER JOIN {ident tt} AS {target} ON {farEq}\n  WHERE NOT (({nodeKey}) = ANY({recA}.\"_visited\"))\n)\n" ++
+      s!"SELECT {cols}, MIN(\"_depth\") AS \"_depth\" FROM \"__sp\" GROUP BY {cols}"
+    pure s!"LATERAL ({body}) AS {alias depth pos}"
   | _ => throw "graph traversal items have no plain PostgreSQL rendering"
 
 partial def renderFroms (base depth : Nat) (froms : List Sql.From) : Except String String := do

@@ -121,6 +121,7 @@ def Item.allCols (stop : Option Nat) (p : Nat → Nat → String → Bool) (d : 
   | .lateral q => q.allCols stop p (nextDepth stop d)
   | .unnest e => e.allCols stop p (nextDepth stop d)
   | .reach _ _ _ _ _ sk => exprsAllCols stop p (nextDepth stop d) sk
+  | .minDepthReach _ _ _ _ _ sk => exprsAllCols stop p (nextDepth stop d) sk
   | .recTrail _ _ _ _ _ _ _ _ sk sc prior kf =>
     exprsAllCols stop p (nextDepth stop d) sk && namedExprsAllCols stop p (nextDepth stop d) sc &&
     exprListsAllCols stop p (nextDepth stop d) prior && keyFiltersAllCols stop p (nextDepth stop d) kf
@@ -255,6 +256,7 @@ def Item.mapCols (stop : Option Nat) (f : Nat → Nat → String → Expr) (d : 
   | .lateral q => .lateral (q.mapCols stop f (nextDepth stop d))
   | .unnest e => .unnest (e.mapCols stop f (nextDepth stop d))
   | .reach et near far tt tk sk => .reach et near far tt tk (exprsMapCols stop f (nextDepth stop d) sk)
+  | .minDepthReach et near far tt tk sk => .minDepthReach et near far tt tk (exprsMapCols stop f (nextDepth stop d) sk)
   | .recTrail et near far eid tt tk tc md sk sc prior kf =>
     .recTrail et near far eid tt tk tc md
       (exprsMapCols stop f (nextDepth stop d) sk) (namedExprsMapCols stop f (nextDepth stop d) sc)
@@ -360,6 +362,7 @@ theorem Item.mapCols_id (stop : Option Nat) (d : Nat) : ∀ i : Item, i.mapCols 
   | .lateral q => by simp [Item.mapCols, q.mapCols_id stop (nextDepth stop d)]
   | .unnest e => by simp [Item.mapCols, e.mapCols_id stop (nextDepth stop d)]
   | .reach _ _ _ _ _ sk => by simp [Item.mapCols, exprsMapCols_id stop (nextDepth stop d) sk]
+  | .minDepthReach _ _ _ _ _ sk => by simp [Item.mapCols, exprsMapCols_id stop (nextDepth stop d) sk]
   | .recTrail _ _ _ _ _ _ _ _ sk sc prior kf => by
     simp [Item.mapCols, exprsMapCols_id stop (nextDepth stop d) sk, namedExprsMapCols_id stop (nextDepth stop d) sc,
       exprListsMapCols_id stop (nextDepth stop d) prior, keyFiltersMapCols_id stop (nextDepth stop d) kf]
@@ -550,6 +553,9 @@ theorem evalItem_mapCols {db : Tables α} {stop : Option Nat} {p : Nat → Nat �
     simp only [Item.allCols] at h
     simp only [Item.mapCols, evalItem, evalExpr_mapCols hs hSlv .nil e h]
   | .reach _ _ _ _ _ sk, h => by
+    simp only [Item.allCols] at h
+    simp only [Item.mapCols, evalItem, evalValues_mapCols hs hSlv .nil sk h]
+  | .minDepthReach _ _ _ _ _ sk, h => by
     simp only [Item.allCols] at h
     simp only [Item.mapCols, evalItem, evalValues_mapCols hs hSlv .nil sk h]
   | .recTrail _ _ _ _ _ _ _ _ sk sc prior kf, h => by
@@ -808,6 +814,8 @@ def Item.transformBottomUp (onItem : Nat → Item → Item) (onSelect : Nat → 
   | .unnest e => onItem lvl (.unnest (e.transformBottomUp onItem onSelect (lvl + 1)))
   | .reach et near far tt tk sk =>
     onItem lvl (.reach et near far tt tk (exprsTransformBottomUp onItem onSelect (lvl + 1) sk))
+  | .minDepthReach et near far tt tk sk =>
+    onItem lvl (.minDepthReach et near far tt tk (exprsTransformBottomUp onItem onSelect (lvl + 1) sk))
   | .recTrail et near far eid tt tk tc md sk sc prior kf =>
     onItem lvl (.recTrail et near far eid tt tk tc md
       (exprsTransformBottomUp onItem onSelect (lvl + 1) sk)
@@ -1035,6 +1043,10 @@ theorem evalItem_transformBottomUp {db : Tables α}
     rw [Item.transformBottomUp, honItem]
     have hlen : S.length + 1 = (S ++ [cur]).length := by simp
     simp only [evalItem, hlen, evalValues_transformBottomUp honItem honSelect (S ++ [cur]) [] (Or.inr rfl) sk]
+  | .minDepthReach et near far tt tk sk => by
+    rw [Item.transformBottomUp, honItem]
+    have hlen : S.length + 1 = (S ++ [cur]).length := by simp
+    simp only [evalItem, hlen, evalValues_transformBottomUp honItem honSelect (S ++ [cur]) [] (Or.inr rfl) sk]
   | .recTrail et near far eid tt tk tc md sk sc prior kf => by
     rw [Item.transformBottomUp, honItem]
     have hlen : S.length + 1 = (S ++ [cur]).length := by simp
@@ -1183,7 +1195,7 @@ theorem itemListTransformDerived_map_nullRow {α : Type} (onSelect : Select → 
   | [] => rfl
   | .derived _ :: rest => by simp [itemListTransformDerived, itemListTransformDerived_map_nullRow onSelect rest]
   | .table _ :: rest | .lateral _ :: rest | .unnest _ :: rest | .reach .. :: rest
-  | .recTrail .. :: rest | .magicRecTrail .. :: rest => by
+  | .minDepthReach .. :: rest | .recTrail .. :: rest | .magicRecTrail .. :: rest => by
     simp [itemListTransformDerived, itemListTransformDerived_map_nullRow onSelect rest]
 
 theorem Select.transformDerived_outputNames (onSelect : Select → Select)
@@ -1206,7 +1218,7 @@ theorem crossItems_transformDerived {db : Tables α} {onSelect : Select → Sele
       evalSelect_transformDerived hon q]
     exact crossItems_transformDerived hon rest _
   | .table _ :: rest, acc | .lateral _ :: rest, acc | .unnest _ :: rest, acc | .reach .. :: rest, acc
-  | .recTrail .. :: rest, acc | .magicRecTrail .. :: rest, acc => by
+  | .minDepthReach .. :: rest, acc | .recTrail .. :: rest, acc | .magicRecTrail .. :: rest, acc => by
     simp only [itemListTransformDerived, crossItems]
     exact crossItems_transformDerived hon rest _
 
@@ -1220,7 +1232,7 @@ theorem evalFroms_transformDerived {db : Tables α} {onSelect : Select → Selec
       evalSelect_transformDerived hon q]
     exact evalFroms_transformDerived hon rest _
   | .item (.table _) :: rest, acc | .item (.lateral _) :: rest, acc | .item (.unnest _) :: rest, acc
-  | .item (.reach ..) :: rest, acc
+  | .item (.reach ..) :: rest, acc | .item (.minDepthReach ..) :: rest, acc
   | .item (.recTrail ..) :: rest, acc | .item (.magicRecTrail ..) :: rest, acc => by
     simp only [fromsTransformDerived, evalFroms]
     exact evalFroms_transformDerived hon rest _

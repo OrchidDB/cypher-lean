@@ -673,6 +673,7 @@ private theorem findElimSplit_spec {m : Mapping} {lvl : Nat}
       | recTrail _ _ _ _ _ _ _ _ _ _ _ _ => simp only [findElimSplit] at h; have := ih h; simpa [List.append_assoc] using this
       | magicRecTrail _ _ _ _ _ _ _ _ _ _ => simp only [findElimSplit] at h; have := ih h; simpa [List.append_assoc] using this
       | reach _ _ _ _ _ _ => simp only [findElimSplit] at h; have := ih h; simpa [List.append_assoc] using this
+      | minDepthReach _ _ _ _ _ _ => simp only [findElimSplit] at h; have := ih h; simpa [List.append_assoc] using this
 
 theorem remapPost_eval_aux (db : Tables α) (lvl j i : Nat) (pairs : List (String × String))
     (S : Stack α) (pre : Level α) (nr er : Row α)

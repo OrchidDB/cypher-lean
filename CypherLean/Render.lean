@@ -797,6 +797,46 @@ private def reach (et : String) (near far : List String) (tt : String) (tk : Lis
       s!"  INNER JOIN {ident tt} AS {target} ON {farEq}\n)\n" ++
       s!"SELECT {cols} FROM \"__reach\""
 
+/-- Keyed minimum-depth reachability in PostgreSQL: computes shortest-path hop counts
+(`"_depth" >= 1`) for every target key reachable from `keys`, using a visited-node
+array to guarantee cycle safety and `GROUP BY ... MIN("_depth")` to select the minimum. -/
+private def minDepthReach (et : String) (near far : List String) (tt : String) (tk : List String)
+    (keys : List String) (edgeOnly : Bool := false) : String :=
+  let edge := ident "_e"
+  let target := ident "_t"
+  let recursive := ident "_r"
+  let cols := comma (tk.map fun c => ident ("t." ++ c))
+  let startConds := (if keys.isEmpty then ["FALSE"] else keys.map (fun k => s!"({k}) IS NOT NULL")) ++
+    near.zipWith (fun c k => s!"{column edge c} = ({k})") keys
+  let start := conjunction startConds
+  let step := conjunction (equalColumns recursive (tk.map ("t." ++ ·)) edge near)
+  let visited := column recursive "_visited"
+  if edgeOnly then
+    let projCols := far.map (column edge)
+    let project := comma projCols
+    let nodeKey := "to_jsonb(ARRAY[" ++ comma (projCols.map (fun c => cast c "TEXT")) ++ "])::TEXT"
+    s!"WITH RECURSIVE \"__sp\" (\"_depth\", \"_visited\", {cols}) AS (\n" ++
+      s!"  SELECT 1::BIGINT, ARRAY[{nodeKey}], {project}\n  FROM {ident et} AS {edge}\n  WHERE {start}\n  UNION ALL\n" ++
+      s!"  SELECT {column recursive "_depth"} + 1, {visited} || ({nodeKey}), {project}\n" ++
+      s!"  FROM \"__sp\" AS {recursive}\n" ++
+      s!"  INNER JOIN {ident et} AS {edge} ON {step}\n" ++
+      s!"  WHERE NOT (({nodeKey}) = ANY({visited}))\n)\n" ++
+      s!"SELECT {cols}, MIN(\"_depth\") AS \"_depth\" FROM \"__sp\" GROUP BY {cols}"
+  else
+    let projCols := tk.map (column target)
+    let project := comma projCols
+    let farEq := conjunction (equalColumns edge far target tk)
+    let nodeKey := "to_jsonb(ARRAY[" ++ comma (projCols.map (fun c => cast c "TEXT")) ++ "])::TEXT"
+    s!"WITH RECURSIVE \"__sp\" (\"_depth\", \"_visited\", {cols}) AS (\n" ++
+      s!"  SELECT 1::BIGINT, ARRAY[{nodeKey}], {project}\n  FROM {ident et} AS {edge}\n" ++
+      s!"  INNER JOIN {ident tt} AS {target} ON {farEq}\n  WHERE {start}\n  UNION ALL\n" ++
+      s!"  SELECT {column recursive "_depth"} + 1, {visited} || ({nodeKey}), {project}\n" ++
+      s!"  FROM \"__sp\" AS {recursive}\n" ++
+      s!"  INNER JOIN {ident et} AS {edge} ON {step}\n" ++
+      s!"  INNER JOIN {ident tt} AS {target} ON {farEq}\n" ++
+      s!"  WHERE NOT (({nodeKey}) = ANY({visited}))\n)\n" ++
+      s!"SELECT {cols}, MIN(\"_depth\") AS \"_depth\" FROM \"__sp\" GROUP BY {cols}"
+
 private def fnUsesNumeric : AggFn → Bool
   | .sum | .avg => true
   | _ => false
@@ -822,7 +862,7 @@ private partial def itemUsesRandom : Item → Bool
       prior.any (·.any exprUsesRandom) || filters.any (exprUsesRandom ∘ Prod.snd)
   | .magicRecTrail seed _ _ _ _ _ _ _ _ filters =>
     queryUsesRandom seed || filters.any (exprUsesRandom ∘ Prod.snd)
-  | .reach _ _ _ _ _ keys => keys.any exprUsesRandom
+  | .reach _ _ _ _ _ keys | .minDepthReach _ _ _ _ _ keys => keys.any exprUsesRandom
   | .table _ => false
 
 private partial def queryUsesRandom : Select → Bool
@@ -1120,6 +1160,9 @@ private partial def renderItem (m : Mapping) (s : TypeStack) (pos : Nat)
     | .reach et near far tt tk sk =>
       let edgeOnly := lateMatTrail m et near far tt tk
       pure ("LATERAL " ++ paren (reach et near far tt tk (← sk.mapM render) edgeOnly))
+    | .minDepthReach et near far tt tk sk =>
+      let edgeOnly := lateMatTrail m et near far tt tk
+      pure ("LATERAL " ++ paren (minDepthReach et near far tt tk (← sk.mapM render) edgeOnly))
   pure s!"{relation} AS {a}"
 
 private partial def renderSelect (m : Mapping) (outer : TypeStack) (q : Select) :
