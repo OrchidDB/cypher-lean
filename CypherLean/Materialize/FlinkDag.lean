@@ -1776,14 +1776,15 @@ def compileMultiQuery (cfg : MultiSplitConfig) (m : Mapping) (queries : List Sql
             let pg' := rewriteResidualSelect sink.tableName newSinkName [] [] sp.postgres
             (sinks.push { plan := fp, sink := renamedSink }, pgs.push (some newIdx, pg')))
       (initSinks, initPgs)
-  let (finalSinks, finalPgs) := coalesceBatchGroupSinks m stats finalSinks finalPgs queryNames
-  let (finalSinks, postgresQueries) :=
+  let (finalSinks, finalPgs) :=
     if cfg.materializeResidualCounts then
-      let (ss, qs) := finalPgs.foldl (fun (ss, qs) (_, q) =>
+      let (ss, qs) := finalPgs.foldl (fun (ss, qs) (owner?, q) =>
         let (ss', q') := materializeResidualCounts cfg m stats ss q
-        (ss', q' :: qs)) (finalSinks, [])
-      (ss, qs.reverse)
-    else (finalSinks, finalPgs.toList.map (·.2))
+        (ss', (owner?, q') :: qs)) (finalSinks, [])
+      (ss, qs.reverse.toArray)
+    else (finalSinks, finalPgs)
+  let (finalSinks, finalPgs) := coalesceBatchGroupSinks m stats finalSinks finalPgs queryNames
+  let postgresQueries := finalPgs.toList.map (·.2)
   -- Step 3: Run projection pushdown (`pruneFlinkPlan`) on each coalesced sink, then intern into `FlinkDag` (CSE!).
   let dag := finalSinks.foldl (fun (d : FlinkDag) (cs : CoalescedSink) =>
     let prunedPlan := pruneFlinkPlan m (cs.sink.columns.map (·.name)) cs.plan
