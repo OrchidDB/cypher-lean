@@ -861,16 +861,7 @@ theorem ResultContract_optimizeWith {m : Mapping} {choice : PlanChoice} {q : Que
   apply ResultContract_checkedQuery
   apply ResultContract_optimize
   repeat apply ResultContract_checkedQuery
-  apply ResultContract_optionalElimChecked
-  repeat apply ResultContract_checkedQuery
-  apply ResultContract_joinElimChecked
-  repeat apply ResultContract_checkedQuery
-  apply ResultContract_decorrelateChecked
-  apply ResultContract_checkedQuery
-  apply ResultContract_reachDirectionChecked
-  apply ResultContract_checkedQuery
-  apply ResultContract_reachExistsChecked
-  exact ResultContract_recTrailReduceChecked h
+  exact h
 
 /-- The optimizer without statistics: reachability runs forward and every
 eligible trail is seeded set-at-a-time. -/
