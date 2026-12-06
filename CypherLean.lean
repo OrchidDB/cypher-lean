@@ -88,6 +88,14 @@ import CypherLean.Proof.SchemaConstraints
 import CypherLean.Proof.TemporalLaws
 import CypherLean.Proof.ValueLaws
 import CypherLean.MappedResults
+import CypherLean.Materialize.FlinkIR
+import CypherLean.Materialize.Split
+import CypherLean.Materialize.RenderFlink
+import CypherLean.Materialize.Proof
+import CypherLean.Materialize.FlinkDag
+import CypherLean.Materialize.RenderDag
+import CypherLean.Materialize.DagProof
+import CypherLean.Materialize.Analyze
 
 /-!
 # What is proved
