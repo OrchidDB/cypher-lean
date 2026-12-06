@@ -8,10 +8,8 @@ import CypherLean.Cypher.Parser
 import CypherLean.Cypher.Snapshot
 import CypherLean.SExpr
 import CypherLean.Optimize.Cost
-import Lean.Data.Json.Printer
-import Lean.Data.Json.Parser
 
-open Lean CypherLean
+open CypherLean
 open CypherLean.Cypher
 
 private def readInput : IO String := do
@@ -261,8 +259,8 @@ private def validateRequest (input : String) : Except String String := do
       | .error code => pure (errorWire "compile_error" code)
       | .ok _ => pure (WireValue.mkObj [])
   let fields := ["parse_error", "parse_error_code", "compile_error"].filterMap fun key =>
-    (Wire.str result key).toOption.map fun message => (key, Json.str message)
-  pure (Json.mkObj fields).compress
+    (Wire.str result key).toOption.map fun message => (key, WireValue.str message)
+  pure (SExpr.encode (WireValue.mkObj fields))
 
 private def compileRequest (input : String) : Except String String := do
   let request ← SExpr.decode input
@@ -300,24 +298,6 @@ private def compileRequest (input : String) : Except String String := do
     { emit := .sql, language, params, reportStage := true, exactTemporalResults, procedures, dialect, fold }
   compileAst { opts with statistics } mapping ast
 
-private partial def fixtureJson (value : WireValue) : Json :=
-  match value with
-  | .null => .null
-  | .bool b => .bool b
-  | .str s => .str s
-  | .num n => .num ⟨n.mantissa, n.exponent⟩
-  | .arr xs => .arr (xs.map fixtureJson)
-  | .obj fields => Json.mkObj (fields.map fun (k, v) => (k, fixtureJson v))
-
-private partial def fromJson (value : Json) : WireValue :=
-  match value with
-  | .null => .null
-  | .bool b => .bool b
-  | .str s => .str s
-  | .num n => .num ⟨n.mantissa, n.exponent⟩
-  | .arr xs => .arr (xs.map fromJson)
-  | .obj fields => WireValue.mkObj (fields.fold (fun acc k v => (k, fromJson v) :: acc) [])
-
 private def fixtureRequest (input : String) : Except String String := do
   let request ← SExpr.decode input
   let params ← Wire.params ((Wire.opt request "params").getD .null)
@@ -330,7 +310,7 @@ private def fixtureRequest (input : String) : Except String String := do
   let edges := graph.rels.map fun e => WireValue.mkObj [
     ("id", toWire e.id), ("label", toWire e.type), ("src", toWire e.src),
     ("dst", toWire e.dst), ("properties", props e.props)]
-  return (fixtureJson (WireValue.mkObj [("nodes", toWire nodes), ("edges", toWire edges)])).compress
+  return SExpr.encode (WireValue.mkObj [("nodes", toWire nodes), ("edges", toWire edges)])
 
 private def usage := "usage: cypher-lean MAPPING.sexp [--lang cypher|gremlin|sparql] [--emit ast|explain|graph|ir|sql] [--dialect postgres|duckdb|trino|mysql|sqlite|spark|clickhouse] [--no-fold] [--params SEXP] [--statistics STATS.sexp] < query\n       cypher-lean --compile-request < request.sexp"
 
@@ -348,8 +328,7 @@ def main (args : List String) : IO UInt32 := do
     | ["--compile-request"] => report (compileRequest (← readInput))
     | ["--fixture-request"] => report (fixtureRequest (← readInput))
     | ["--execute-snapshot"] =>
-      report ((Json.parse (← readInput) >>= fun json => executeSnapshotRequest (fromJson json)).map
-        (Json.compress ∘ fixtureJson))
+      report ((SExpr.decode (← readInput) >>= executeSnapshotRequest).map SExpr.encode)
     | [] =>
       let input ← readInput
       report (SExpr.decode input >>= decode >>= compileResponse |>.map SExpr.encode)

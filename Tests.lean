@@ -1,10 +1,9 @@
-import Lean.Data.Json.Parser
 import CypherLean
 import CypherLean.MappedResults
 import CypherLean.TemporalResults
 import CypherLean.Sparql.Eval
 
-open Lean CypherLean
+open CypherLean
 open CypherLean.Cypher (parseWire)
 
 private def hexCode (digits : List Char) : Option Nat := do
@@ -18,32 +17,116 @@ private def surrogatePair (hi lo : Nat) : Option Char := do
   guard (0xd800 ≤ hi && hi ≤ 0xdbff && 0xdc00 ≤ lo && lo ≤ 0xdfff)
   pure (Char.ofNat (0x10000 + (hi - 0xd800) * 1024 + lo - 0xdc00))
 
-private def normalizeJsonEscapes (input : List Char) (acc : String := "") : String :=
-  match input with
+private partial def skipWs : List Char → List Char
+  | c :: cs => if c == ' ' || c == '\t' || c == '\n' || c == '\r' then skipWs cs else c :: cs
+  | [] => []
+
+private partial def parseJsonStr (cs : List Char) (acc : String := "") :
+    Except String (String × List Char) :=
+  match cs with
+  | '"' :: rest => .ok (acc, rest)
   | '\\' :: 'u' :: a :: b :: c :: d :: '\\' :: 'u' :: e :: f :: g :: h :: rest =>
-    let scalar := do surrogatePair (← hexCode [a,b,c,d]) (← hexCode [e,f,g,h])
-    match scalar with
-    | some ch => normalizeJsonEscapes rest (acc.push ch)
-    | none => normalizeJsonEscapes ('\\' :: 'u' :: e :: f :: g :: h :: rest)
-        (acc ++ String.mk ['\\','u',a,b,c,d])
-  | '\\' :: c :: rest => normalizeJsonEscapes rest (acc.push '\\' |>.push c)
-  | c :: rest => normalizeJsonEscapes rest (acc.push c)
-  | [] => acc
+    match do surrogatePair (← hexCode [a,b,c,d]) (← hexCode [e,f,g,h]) with
+    | some ch => parseJsonStr rest (acc.push ch)
+    | none =>
+      match hexCode [a,b,c,d] with
+      | some n => parseJsonStr ('\\' :: 'u' :: e :: f :: g :: h :: rest) (acc.push (Char.ofNat n))
+      | none => .error "invalid \\u escape"
+  | '\\' :: 'u' :: a :: b :: c :: d :: rest =>
+    match hexCode [a,b,c,d] with
+    | some n => parseJsonStr rest (acc.push (Char.ofNat n))
+    | none => .error "invalid \\u escape"
+  | '\\' :: '"' :: rest => parseJsonStr rest (acc.push '"')
+  | '\\' :: '\\' :: rest => parseJsonStr rest (acc.push '\\')
+  | '\\' :: '/' :: rest => parseJsonStr rest (acc.push '/')
+  | '\\' :: 'b' :: rest => parseJsonStr rest (acc.push (Char.ofNat 8))
+  | '\\' :: 'f' :: rest => parseJsonStr rest (acc.push (Char.ofNat 12))
+  | '\\' :: 'n' :: rest => parseJsonStr rest (acc.push '\n')
+  | '\\' :: 'r' :: rest => parseJsonStr rest (acc.push '\r')
+  | '\\' :: 't' :: rest => parseJsonStr rest (acc.push '\t')
+  | c :: rest => parseJsonStr rest (acc.push c)
+  | [] => .error "unterminated JSON string"
 
-/-- The historical JSON fixtures may contain escaped UTF-16 surrogate pairs. -/
-private def parseLegacyJson (input : String) : Except String Json :=
-  Json.parse (if (input.splitOn "\\u").length > 1 then normalizeJsonEscapes input.toList else input)
+private def takeDigits : List Char → String × List Char
+  | c :: cs =>
+    if c.isDigit then
+      let (s, rest) := takeDigits cs
+      (String.mk (c :: s.toList), rest)
+    else ("", c :: cs)
+  | [] => ("", [])
 
-private partial def fixtureValue : Lean.Json → WireValue
-  | .null => .null
-  | .str s => .str s
-  | .bool b => .bool b
-  | .num n => .num ⟨n.mantissa, n.exponent⟩
-  | .arr xs => .arr (xs.map fixtureValue)
-  | .obj fields => WireValue.mkObj (fields.fold (fun acc k v => (k, fixtureValue v) :: acc) [])
+private def parseJsonNum (cs : List Char) : Except String (WireNumber × List Char) := do
+  let (neg, cs) := match cs with | '-' :: rest => (true, rest) | _ => (false, cs)
+  let (intPart, cs) := takeDigits cs
+  if intPart.isEmpty then throw "invalid JSON number"
+  let (fracPart, cs) := match cs with
+    | '.' :: rest => takeDigits rest
+    | _ => ("", cs)
+  let (expVal, cs) := match cs with
+    | 'e' :: rest | 'E' :: rest =>
+      let (eneg, rest) := match rest with
+        | '-' :: r => (true, r) | '+' :: r => (false, r) | r => (false, r)
+      let (ed, rest) := takeDigits rest
+      let e := ed.toNat?.getD 0
+      (if eneg then -(e : Int) else (e : Int), rest)
+    | _ => (0, cs)
+  let digits := intPart ++ fracPart
+  let some m := digits.toNat? | throw s!"invalid JSON digits: {digits}"
+  let mant : Int := if neg then -(m : Int) else (m : Int)
+  let expInt : Int := expVal - (fracPart.length : Int)
+  if expInt ≥ 0 then
+    let factor : Int := (10 : Nat) ^ expInt.toNat
+    .ok (⟨mant * factor, 0⟩, cs)
+  else
+    .ok (⟨mant, (-expInt).toNat⟩, cs)
 
-private def parseFixtureJson (text : String) : Except String WireValue :=
-  (parseLegacyJson text).map fixtureValue
+mutual
+private partial def parseJsonVal (cs : List Char) : Except String (WireValue × List Char) :=
+  match skipWs cs with
+  | 'n' :: 'u' :: 'l' :: 'l' :: rest => .ok (.null, rest)
+  | 't' :: 'r' :: 'u' :: 'e' :: rest => .ok (.bool true, rest)
+  | 'f' :: 'a' :: 'l' :: 's' :: 'e' :: rest => .ok (.bool false, rest)
+  | '"' :: rest => do let (s, r) ← parseJsonStr rest; .ok (.str s, r)
+  | '[' :: rest => parseJsonArr (skipWs rest) #[]
+  | '{' :: rest => parseJsonObj (skipWs rest) []
+  | c :: rest =>
+    if c == '-' || c.isDigit then do
+      let (n, r) ← parseJsonNum (c :: rest)
+      .ok (.num n, r)
+    else .error s!"unexpected JSON char '{c}'"
+  | [] => .error "unexpected end of JSON"
+
+private partial def parseJsonArr (cs : List Char) (acc : Array WireValue) :
+    Except String (WireValue × List Char) :=
+  match cs with
+  | ']' :: rest => .ok (.arr acc, rest)
+  | _ => do
+    let (v, rest) ← parseJsonVal cs
+    let acc := acc.push v
+    match skipWs rest with
+    | ',' :: r => parseJsonArr (skipWs r) acc
+    | ']' :: r => .ok (.arr acc, r)
+    | _ => .error "expected ',' or ']' in JSON array"
+
+private partial def parseJsonObj (cs : List Char) (acc : List (String × WireValue)) :
+    Except String (WireValue × List Char) :=
+  match cs with
+  | '}' :: rest => .ok (WireValue.mkObj acc.reverse, rest)
+  | '"' :: rest => do
+    let (k, r1) ← parseJsonStr rest
+    let ':' :: r2 := skipWs r1 | throw "expected ':' in JSON object"
+    let (v, r3) ← parseJsonVal r2
+    let acc := (k, v) :: acc
+    match skipWs r3 with
+    | ',' :: r4 => parseJsonObj (skipWs r4) acc
+    | '}' :: r4 => .ok (WireValue.mkObj acc.reverse, r4)
+    | _ => .error "expected ',' or '}' in JSON object"
+  | _ => .error "expected string key or '}' in JSON object"
+end
+
+private def parseFixtureJson (text : String) : Except String WireValue := do
+  let (v, rest) ← parseJsonVal text.toList
+  if (skipWs rest).isEmpty then .ok v else .error "trailing characters in JSON"
 
 private def require (test : Bool) (message : String) : Except String Unit :=
   unless test do throw message

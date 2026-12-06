@@ -1,4 +1,4 @@
-import Lean.Data.Json
+import CypherLean.SExpr
 import CypherLean.Materialize.FlinkDag
 
 /-!
@@ -24,7 +24,7 @@ Supports three enforcement modes (`warn`, `reject`, `error`):
 
 namespace CypherLean.Materialize
 
-open Lean
+open CypherLean
 
 /-- Enforcement mode for streaming rules. -/
 inductive RuleMode where
@@ -330,21 +330,21 @@ def checkStreamingRules (rules : StreamingRules) (m : Mapping) (dag : FlinkDag)
     | .error => !hasErrors
   { mode := rules.mode, passed, rejectedSinks, violations := allVs }
 
-/-- Serialize `RuleReport` to JSON for `FlinkWorkload` output. -/
-def RuleReport.toJson (r : RuleReport) : Json :=
-  Json.mkObj [
-    ("mode", Json.str r.mode.toString),
-    ("passed", Json.bool r.passed),
-    ("violationCount", Json.num r.violations.length),
-    ("rejectedSinks", Json.arr (r.rejectedSinks.map Json.str).toArray),
-    ("violations", Json.arr (r.violations.map fun v =>
-      Json.mkObj ([
-        ("rule", Json.str v.rule),
-        ("severity", Json.str v.severity),
-        ("message", Json.str v.message)
+/-- Serialize `RuleReport` to `WireValue` (S-expression wire format) for `FlinkWorkload` output. -/
+def RuleReport.toWire (r : RuleReport) : WireValue :=
+  WireValue.mkObj [
+    ("mode", .str r.mode.toString),
+    ("passed", .bool r.passed),
+    ("violationCount", CypherLean.toWire r.violations.length),
+    ("rejectedSinks", .arr (r.rejectedSinks.map .str).toArray),
+    ("violations", .arr (r.violations.map fun v =>
+      WireValue.mkObj ([
+        ("rule", .str v.rule),
+        ("severity", .str v.severity),
+        ("message", .str v.message)
       ] ++
-      (match v.sink with | some s => [("sink", Json.str s)] | none => []) ++
-      (match v.table with | some t => [("table", Json.str t)] | none => []))).toArray)
+      (match v.sink with | some s => [("sink", .str s)] | none => []) ++
+      (match v.table with | some t => [("table", .str t)] | none => []))).toArray)
   ]
 
 end CypherLean.Materialize

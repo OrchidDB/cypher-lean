@@ -2,8 +2,7 @@ import CypherLean.Materialize.RenderDag
 import CypherLean.Materialize.Analyze
 import CypherLean.Materialize.Rules
 import CypherLean.Optimize.Pipeline
-import Lean.Data.Json.Parser
-import Lean.Data.Json.Printer
+import CypherLean.SExpr
 
 /-!
 # `flink-workload`: PostgreSQL SQL Workload → Unified Flink CDC DAG + Residual SQL CLI
@@ -33,7 +32,7 @@ Iceberg / Kafka sinks) plus target DDLs, auto-indexes, residual SQL queries, and
 PostgreSQL backfill SQL for live validation and benchmarking.
 -/
 
-open Lean CypherLean Sql Materialize
+open CypherLean Sql Materialize
 
 private def readStdinAll : IO String := do
   let stdin ← IO.getStdin
@@ -299,20 +298,12 @@ private def renderPgBackfillSelect : FlinkPlan → Except String String
     pure s!"SELECT * FROM (SELECT *, ROW_NUMBER() OVER ({partClause}ORDER BY {ordClause}) AS \"__rn\" FROM ({sub}) AS \"t_in\") AS \"t_rn\" WHERE \"__rn\" <= {lim}"
   | _ => throw "backfill SQL not supported for this FlinkPlan operator"
 
-private partial def jsonToWire : Json → WireValue
-  | .null => .null
-  | .bool b => .bool b
-  | .num n => .num ⟨n.mantissa, n.exponent⟩
-  | .str s => .str s
-  | .arr xs => .arr (xs.map jsonToWire)
-  | .obj m => .obj (m.fold (fun acc k v => (k, jsonToWire v) :: acc) []).reverse
-
-/-- String-valued entries of a JSON object (`{"k": "v", ...}`); non-strings are skipped. -/
+/-- String-valued entries of a wire object (`(map ("k" "v") ...)`); non-strings are skipped. -/
 private def strPairs (v : WireValue) : List (String × String) :=
   match v with
   | .obj fs => fs.filterMap fun (k, x) => match x with
     | .str s => some (k, s)
-    | .num n => some (k, toString (Json.num ⟨n.mantissa, n.exponent⟩).compress)
+    | .num n => some (k, SExpr.encode (.num n))
     | .bool b => some (k, if b then "true" else "false")
     | _ => none
   | _ => []
@@ -376,9 +367,8 @@ private def isStructurallyOptimized (before after : Sql.Select) : Bool :=
   let (f2, l2, d2, s2, w2, e2) := selectStructureMetrics after
   f2 < f1 || l2 < l1 || d2 < d1 || s2 < s1 || w2 < w1 || e2 < e1
 
-private def handleWorkload (raw : String) : Except String Json := do
-  let json ← Json.parse raw
-  let wv := jsonToWire json
+private def handleWorkload (raw : String) : Except String WireValue := do
+  let wv ← SExpr.decode raw
   let m : Mapping ← fromWire? (← wv.getObjVal? "mapping")
   let queries ← (WireValue.decodeList decodeSqlSelect) (← wv.getObjVal? "queries")
   let cfgObj := (wv.getObjVal? "config").toOption.getD (WireValue.mkObj [])
@@ -485,19 +475,19 @@ private def handleWorkload (raw : String) : Except String Json := do
     let renderedSqls : List String ← optQueries.mapM fun q =>
       if plainResiduals then CypherLean.Materialize.PlainPg.render q
       else CypherLean.Sql.renderPostgres m q
-    let out := Json.mkObj [
-      ("dagNodes", toJson (0 : Nat)),
-      ("dagSinks", toJson (0 : Nat)),
-      ("sinkSummaries", Json.arr #[]),
-      ("flinkConfigStatements", Json.arr #[]),
-      ("flinkSourceDDLs", Json.arr #[]),
-      ("flinkViewDDLs", Json.arr #[]),
-      ("flinkSinkDDLs", Json.arr #[]),
-      ("flinkStatementSet", Json.null),
-      ("targetSinkDDLs", Json.arr #[]),
-      ("residualQueries", Json.arr (renderedSqls.map toJson).toArray),
-      ("optimizedIndices", Json.arr (optimizedIndices.map toJson).toArray),
-      ("backfillSqls", Json.arr #[])
+    let out := WireValue.mkObj [
+      ("dagNodes", toWire (0 : Nat)),
+      ("dagSinks", toWire (0 : Nat)),
+      ("sinkSummaries", .arr #[]),
+      ("flinkConfigStatements", .arr #[]),
+      ("flinkSourceDDLs", .arr #[]),
+      ("flinkViewDDLs", .arr #[]),
+      ("flinkSinkDDLs", .arr #[]),
+      ("flinkStatementSet", .null),
+      ("targetSinkDDLs", .arr #[]),
+      ("residualQueries", .arr (renderedSqls.map .str).toArray),
+      ("optimizedIndices", .arr (optimizedIndices.map toWire).toArray),
+      ("backfillSqls", .arr #[])
     ]
     return out
   let queryNames : List String :=
@@ -510,7 +500,7 @@ private def handleWorkload (raw : String) : Except String Json := do
       | throw s!"missing nodeId {s.nodeId}"
     let sel ← renderPgBackfillSelect fp
     pure s!"INSERT INTO {pgQ s.spec.tableName}\n{sel};"
-  let sinkSummaries : List Json := mp.dag.sinks.map fun s =>
+  let sinkSummaries : List WireValue := mp.dag.sinks.map fun s =>
     let modeStr := match s.spec.changelog with
       | .appendOnly => "appendOnly"
       | .upsert _ => "upsert"
@@ -528,23 +518,23 @@ private def handleWorkload (raw : String) : Except String Json := do
     let sp : StateProfile := match plan with
       | some fp => fp.stateProfile m
       | none => { stateClass := "unknown", bounded := true, streamJoinCount := 0, hasCountDistinct := false, note := "" }
-    Json.mkObj [
-      ("tableName", Json.str s.spec.tableName),
-      ("changelog", Json.str modeStr),
-      ("primaryKey", Json.arr (s.spec.primaryKey.map Json.str).toArray),
-      ("rootOp", Json.str opKind),
-      ("numCols", Json.num s.spec.columns.length),
-      ("stateClass", Json.str sp.stateClass),
-      ("stateBounded", Json.bool sp.bounded),
-      ("streamJoinCount", Json.num sp.streamJoinCount),
-      ("estimatedRegularJoinStateRows", ((plan.bind (·.regularJoinStateRows m)).map Json.num).getD Json.null),
-      ("hasCountDistinct", Json.bool sp.hasCountDistinct),
-      ("stateNote", Json.str sp.note),
-      ("temporalJoins", Json.num (match mp.dag.toPlan s.nodeId with | some fp => fp.temporalJoinCount | none => 0)),
-      ("intervalJoin", Json.bool (match mp.dag.toPlan s.nodeId with | some fp => fp.hasIntervalJoin | none => false)),
-      ("sourceTables", Json.arr ((match mp.dag.toPlan s.nodeId with
+    WireValue.mkObj [
+      ("tableName", .str s.spec.tableName),
+      ("changelog", .str modeStr),
+      ("primaryKey", .arr (s.spec.primaryKey.map .str).toArray),
+      ("rootOp", .str opKind),
+      ("numCols", toWire s.spec.columns.length),
+      ("stateClass", .str sp.stateClass),
+      ("stateBounded", .bool sp.bounded),
+      ("streamJoinCount", toWire sp.streamJoinCount),
+      ("estimatedRegularJoinStateRows", ((plan.bind (fun fp => fp.regularJoinStateRows m)).map toWire).getD .null),
+      ("hasCountDistinct", .bool sp.hasCountDistinct),
+      ("stateNote", .str sp.note),
+      ("temporalJoins", toWire (match mp.dag.toPlan s.nodeId with | some fp => fp.temporalJoinCount | none => 0)),
+      ("intervalJoin", .bool (match mp.dag.toPlan s.nodeId with | some fp => fp.hasIntervalJoin | none => false)),
+      ("sourceTables", .arr ((match mp.dag.toPlan s.nodeId with
           | some fp => (FlinkDag.insertPlan {} fp).1.sourceTables
-          | none => []).map Json.str).toArray)
+          | none => []).map WireValue.str).toArray)
     ]
   let anyUnbounded := mp.dag.sinks.any fun s =>
     match mp.dag.toPlan s.nodeId with
@@ -567,26 +557,26 @@ private def handleWorkload (raw : String) : Except String Json := do
     (if anyUnbounded then
       ["-- WARNING: Some sinks contain stateful streamJoin or RetractableTopN operators. Do NOT apply a blanket state.ttl to slowly-changing dimension joins (it silently drops old dimension rows); prefer bounded temporalJoin, upsertAgg, or AppendOnlyTopN, or pass --state-ttl explicitly for ephemeral streams."]
      else [])
-  pure (Json.mkObj [
-    ("dagNodes", Json.num mp.dag.nodes.size),
-    ("dagSinks", Json.num mp.dag.sinks.length),
-    ("optimizedQueryIndices", Json.arr (optimizedIndices.map (fun (n : Nat) => Json.num n)).toArray),
-    ("ruleReport", ruleReport.toJson),
-    ("sinkSummaries", Json.arr sinkSummaries.toArray),
-    ("flinkConfigStatements", Json.arr (flinkConfigStmts.map Json.str).toArray),
-    ("flinkSourceDDLs", Json.arr (rendered.flinkSourceDDLs.map Json.str).toArray),
-    ("flinkViewDDLs", Json.arr (rendered.flinkViewDDLs.map Json.str).toArray),
-    ("flinkSinkDDLs", Json.arr (rendered.flinkSinkDDLs.map Json.str).toArray),
-    ("flinkStatementSet", match rendered.flinkStatementSet with | some s => Json.str s | none => Json.null),
-    ("targetSinkDDLs", Json.arr (rendered.postgresSinkDDLs.map Json.str).toArray),
-    ("residualQueries", Json.arr (rendered.postgresQuerySQLs.map Json.str).toArray),
-    ("backfillSqls", Json.arr (backfillSqls.map Json.str).toArray)
+  pure (WireValue.mkObj [
+    ("dagNodes", toWire mp.dag.nodes.size),
+    ("dagSinks", toWire mp.dag.sinks.length),
+    ("optimizedQueryIndices", .arr (optimizedIndices.map toWire).toArray),
+    ("ruleReport", ruleReport.toWire),
+    ("sinkSummaries", .arr sinkSummaries.toArray),
+    ("flinkConfigStatements", .arr (flinkConfigStmts.map .str).toArray),
+    ("flinkSourceDDLs", .arr (rendered.flinkSourceDDLs.map .str).toArray),
+    ("flinkViewDDLs", .arr (rendered.flinkViewDDLs.map .str).toArray),
+    ("flinkSinkDDLs", .arr (rendered.flinkSinkDDLs.map .str).toArray),
+    ("flinkStatementSet", match rendered.flinkStatementSet with | some s => .str s | none => .null),
+    ("targetSinkDDLs", .arr (rendered.postgresSinkDDLs.map .str).toArray),
+    ("residualQueries", .arr (rendered.postgresQuerySQLs.map .str).toArray),
+    ("backfillSqls", .arr (backfillSqls.map .str).toArray)
   ])
 
 def main : IO Unit := do
   let input ← readStdinAll
   match handleWorkload input with
-  | .ok out => IO.println out.pretty
+  | .ok out => IO.println (SExpr.encode out)
   | .error e =>
     IO.eprintln s!"error: {e}"
     IO.Process.exit 1

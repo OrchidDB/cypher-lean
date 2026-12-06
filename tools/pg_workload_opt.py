@@ -42,6 +42,12 @@ import pglast
 from pglast import ast as pg_ast
 from pglast.stream import RawStream
 
+import sys
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+import sexp
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 FLINK_WORKLOAD_BIN = REPO_ROOT / ".lake" / "build" / "bin" / "flink-workload"
 
@@ -1542,14 +1548,14 @@ def optimize_pg_workload(
     }
     proc = subprocess.run(
         [str(FLINK_WORKLOAD_BIN)],
-        input=json.dumps(payload),
+        input=sexp.dumps(payload),
         text=True,
         capture_output=True,
         check=False,
     )
     if proc.returncode != 0:
         raise RuntimeError(f"flink-workload failed (rc={proc.returncode}):\n{proc.stderr}")
-    return json.loads(proc.stdout)
+    return sexp.loads(proc.stdout)
 
 
 def _ir_impact_score(ir: dict[str, Any], freq: int) -> float:
@@ -1767,14 +1773,14 @@ def optimize_pg_workload_resilient(
         payload["statistics"] = statistics
     proc = subprocess.run(
         [str(FLINK_WORKLOAD_BIN)],
-        input=json.dumps(payload),
+        input=sexp.dumps(payload),
         text=True,
         capture_output=True,
         check=False,
     )
     if proc.returncode != 0:
         raise RuntimeError(f"flink-workload failed (rc={proc.returncode}):\n{proc.stderr}")
-    res = json.loads(proc.stdout)
+    res = sexp.loads(proc.stdout)
 
     unique_residuals: list[str] = res["residualQueries"]
     unique_opt_active: set[int] = set(res.get("optimizedQueryIndices") or [])
