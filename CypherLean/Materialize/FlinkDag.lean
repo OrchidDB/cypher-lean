@@ -752,10 +752,26 @@ def simplifyOr (p1 p2 : Sql.Expr) : Sql.Expr × Bool × Bool :=
 private def groupKeysSubset (sub sup : List (Sql.Expr × String)) : Bool :=
   sub.all fun (e, _) => sup.any fun (e', _) => sqlExprBeq e e'
 
+/-- Selectivity guard for disjunctive filter coalescing (`P1 OR P2`):
+refuses to merge a highly selective slice (e.g. 0.1%) with a broad slice (e.g. 90%),
+which would force the selective query to scan a 900x larger materialized table. -/
+private def disjunctiveCoalesceOk (stats : Statistics) (basePlan : FlinkPlan)
+    (p1 p2 : Sql.Expr) : Bool :=
+  if stats.tables.isEmpty then true
+  else
+    match basePlan with
+    | .scan t =>
+      let s1 := stats.filterSelectivity t [p1]
+      let s2 := stats.filterSelectivity t [p2]
+      let sUnion := s1 + s2 - s1 * s2
+      let sMin := min s1 s2
+      sMin <= 0.0 || sUnion / sMin <= 10.0
+    | _ => true
+
 /-- Try to merge a candidate `(candPlan, candSink, candPg)` into an existing `CoalescedSink`
 at index `idx`, returning the updated `CoalescedSink`, updated `candPg`, and optional
 extra `WHERE` predicate to push into earlier queries that already point at `existing`. -/
-private def tryCoalesceSink (cfg : MultiSplitConfig) (m : Mapping)
+private def tryCoalesceSink (cfg : MultiSplitConfig) (m : Mapping) (stats : Statistics)
     (existing : CoalescedSink) (candPlan : FlinkPlan) (candSink : SinkSpec) (candPg : Sql.Select) :
     Option (CoalescedSink × Sql.Select × List Sql.Expr) :=
   match existing.plan, candPlan with
@@ -775,6 +791,7 @@ private def tryCoalesceSink (cfg : MultiSplitConfig) (m : Mapping)
       if flinkPlanBeq base1 base2 then
         match conjoinExprs ps1, conjoinExprs ps2 with
         | some p1, some p2 =>
+          if !disjunctiveCoalesceOk stats base1 p1 p2 then none else
           let (combinedPred, need1, need2) := simplifyOr p1 p2
           let mergedProj0 := mergeProjItems proj1 proj2
           let mergedCols0 := mergeSinkCols existing.sink.columns candSink.columns
@@ -812,6 +829,7 @@ private def tryCoalesceSink (cfg : MultiSplitConfig) (m : Mapping)
             if flinkPlanBeq tBase1 tBase2 then
               match conjoinExprs ps1, conjoinExprs ps2 with
               | some pred1, some pred2 =>
+                if !disjunctiveCoalesceOk stats tBase1 pred1 pred2 then none else
                 let (combinedPred, need1, need2) := simplifyOr pred1 pred2
                 let mergedJoin := FlinkPlan.temporalJoin l1 (.filter combinedPred tBase1) b1 rt1 pk1 bk1 ex1 po1 bo1
                 let mergedProj0 := mergeProjItems proj1 proj2
@@ -837,6 +855,7 @@ private def tryCoalesceSink (cfg : MultiSplitConfig) (m : Mapping)
             if flinkPlanBeq sBase1 sBase2 then
               match conjoinExprs ps1, conjoinExprs ps2 with
               | some pred1, some pred2 =>
+                if !disjunctiveCoalesceOk stats sBase1 pred1 pred2 then none else
                 let (combinedPred, need1, need2) := simplifyOr pred1 pred2
                 let mergedJoin := FlinkPlan.streamJoin l1 (.filter combinedPred sBase1) r1 on1 lo1 ro1
                 let mergedProj0 := mergeProjItems proj1 proj2
@@ -959,7 +978,7 @@ private def registerQuery (cfg : MultiSplitConfig) (m : Mapping)
     | some (fp, sink) =>
       let rec tryAll (idx : Nat) : Option (Nat × CoalescedSink × Sql.Select × List Sql.Expr) :=
         if h : idx < sinks.size then
-          match (tryCoalesceSink cfg m sinks[idx] fp sink sp.postgres).filter
+          match (tryCoalesceSink cfg m stats sinks[idx] fp sink sp.postgres).filter
               (fun (updated, _, _) => updated.plan.withinRegularJoinBudget m cfg.maxRegularJoinStateRows) with
           | some (updated, pg', extraForExisting) => some (idx, updated, pg', extraForExisting)
           | none => tryAll (idx + 1)
@@ -1169,10 +1188,11 @@ private def tryMaterializeJsonbAggSubquery (cfg : MultiSplitConfig) (m : Mapping
 /-- Roll up a bounded-fanout 1:N dependent entity `parent LEFT JOIN child ON child.fk = parent.pk`
 into a single-table Flink `upsertAgg` JSONB array sink `(fk PK, __json_items TEXT)` (eliminating
 multi-table join state in Flink!), and unroll in PostgreSQL via
-`LEFT JOIN LATERAL jsonb_array_elements(CAST(mat.__json_items AS jsonb)) AS t0_2(val) ON TRUE`. -/
+`LEFT JOIN LATERAL jsonb_array_elements(CAST(mat.__json_items AS jsonb)) AS t0_2(val) ON TRUE`.
+Triggers when `cfg.rollupDependentEntities` is set OR when `Statistics` proves bounded 1:N
+multiplicity (`avg <= 20`, `peak <= maxJsonbFanout`) on a mutable parent table. -/
 private def tryRollupDependentEntity (cfg : MultiSplitConfig) (m : Mapping)
     (stats : Statistics) (sinks : Array CoalescedSink) (q : Sql.Select) : Option (Array CoalescedSink × Sql.Select) :=
-  if !cfg.rollupDependentEntities then none else
   match q with
   | .mk distinct items [.item (.table parentTbl), .leftJoin [.table childTbl] onExpr] filters none orderBy offset limit =>
     let parentSm := tableStreamMeta m parentTbl
@@ -1198,6 +1218,15 @@ private def tryRollupDependentEntity (cfg : MultiSplitConfig) (m : Mapping)
       let usedChildCols : List String := ((items.flatMap fun (e, _) => collectLevel0Cols e).filterMap fun (p, c) =>
         if p == 1 then some c else none).eraseDups
       if usedChildCols.isEmpty then none else
+      -- Auto-select when stats prove bounded 1:N multiplicity on a mutable parent, or when explicitly enabled.
+      let autoEligible : Bool :=
+        parentSm.kind == .versionedTable &&
+        match stats.colMultiplicity? m childTbl fkCol with
+        | some (avg, peak) =>
+          avg > 0.0 && avg <= 20.0 &&
+          (cfg.maxJsonbFanout == 0 || peak <= cfg.maxJsonbFanout.toFloat)
+        | none => false
+      if !cfg.rollupDependentEntities && !autoEligible then none else
       -- Multiplicity guard: reject JSONB rollup when peak fan-out exceeds `maxJsonbFanout`.
       let fanoutOk : Bool :=
         if cfg.maxJsonbFanout == 0 then true
@@ -1460,7 +1489,7 @@ private def tryMaterializeLateralTop1 (cfg : MultiSplitConfig) (m : Mapping)
 
 /-- Factor `SELECT <base cols>, <child aggs> FROM base LEFT JOIN child ON child.fk = base.pk GROUP BY base.pk`
 into a reusable Flink `upsertAgg` on `child` + PG `LEFT JOIN mat ON mat.fk = base.pk` (zero Flink join state!). -/
-private def tryFactorLeftJoinAgg (cfg : MultiSplitConfig) (m : Mapping)
+private def tryFactorLeftJoinAgg (cfg : MultiSplitConfig) (m : Mapping) (stats : Statistics)
     (sinks : Array CoalescedSink) (q : Sql.Select) : Option (Array CoalescedSink × Sql.Select) :=
   match q with
   | .mk false items [.item (.table baseTbl), .leftJoin [.table childTbl] onExpr] filters (some [.col 0 0 pkCol]) orderBy offset limit =>
@@ -1486,6 +1515,13 @@ private def tryFactorLeftJoinAgg (cfg : MultiSplitConfig) (m : Mapping)
     match fkOpt with
     | none => none
     | some (fkCol, childOnPreds) =>
+      -- Multiplicity gate: when stats show child.fk is ~1:1 (avg < 1.5, peak <= 2),
+      -- an extra `upsertAgg` adds stateful overhead with negligible compression.
+      let trivialOneToOne : Bool :=
+        match stats.colMultiplicity? m childTbl fkCol with
+        | some (avg, peak) => avg < 1.5 && peak <= 2.0
+        | none => false
+      if trivialOneToOne then none else
       -- Partition `items` into base-only expressions and child-only aggregates (`COUNT`/`SUM`).
       let rewriteChildTo0 : Sql.Expr → Sql.Expr := rewriteLevel0Expr (fun _ c => .col 0 0 c)
       let childPreds0 := childOnPreds.map rewriteChildTo0
@@ -1544,7 +1580,7 @@ private def materializeResidualCounts (cfg : MultiSplitConfig) (m : Mapping)
     (stats : Statistics) (sinks : Array CoalescedSink) (q : Sql.Select) : Array CoalescedSink × Sql.Select :=
   -- First try factoring `SELECT base.*, agg(child) FROM base LEFT JOIN child ... GROUP BY base.pk`,
   -- or rolling up a bounded-fanout dependent entity into JSONB + Postgres `jsonb_array_elements` unroll.
-  match tryFactorLeftJoinAgg cfg m sinks q with
+  match tryFactorLeftJoinAgg cfg m stats sinks q with
   | some res => res
   | none =>
   match tryRollupDependentEntity cfg m stats sinks q with
@@ -1611,7 +1647,7 @@ def compileMultiQuery (cfg : MultiSplitConfig) (m : Mapping) (queries : List Sql
         | some (fp, sink) =>
           let rec tryAll (idx : Nat) : Option (Nat × CoalescedSink × Sql.Select × List Sql.Expr) :=
             if h : idx < sinks.size then
-              match (tryCoalesceSink cfg m sinks[idx] fp sink sp.postgres).filter
+              match (tryCoalesceSink cfg m stats sinks[idx] fp sink sp.postgres).filter
                   (fun (updated, _, _) => updated.plan.withinRegularJoinBudget m cfg.maxRegularJoinStateRows) with
               | some (updated, pg', extraForExisting) => some (idx, updated, pg', extraForExisting)
               | none => tryAll (idx + 1)

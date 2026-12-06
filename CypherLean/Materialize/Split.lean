@@ -966,16 +966,64 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) (stats : Stat
       -- without a declared retention (that state would grow with all history).
       let sidesOk (l r : FlinkPlan) : Bool := (joinSideTtl m l).isSome && (joinSideTtl m r).isSome
       -- Absorption order: the drive, then every table it reaches by event-time temporal joins
-      -- (transitively: event -> state -> state), then the rest in FROM order. Moving an inner
-      -- join, or a LEFT JOIN whose ON reads only earlier tables, ahead of other joins does not
-      -- change the result (WHERE applies after all joins).
+      -- (transitively: event -> state -> state), then inner table joins ordered by ascending
+      -- `stats`-estimated post-filter size (selective / 1:1 joins first, expanding 1:N last),
+      -- then remaining items (LEFT JOINs, derived, etc.) in FROM order.
+      let innerJoinCost (p : Nat) (tName : String) : Float :=
+        let baseR := (stats.tableRows? m tName).getD 10000.0
+        let tblPreds := flatConjuncts.filter fun e => isFlinkSafeExpr e && exprOnlyUses (· == p) e
+        let sel := stats.filterSelectivity tName (tblPreds.map (rewriteLevel0Expr fun _ c => .col 0 0 c))
+        let fanout : Float :=
+          flatConjuncts.foldl (fun best e =>
+            match e with
+            | .cmp .eq (.col 0 p1 c1) (.col 0 p2 c2) =>
+              if p1 == p then
+                match stats.colMultiplicity? m tName c1 with
+                | some (avg, _) => min best avg
+                | none => best
+              else if p2 == p then
+                match stats.colMultiplicity? m tName c2 with
+                | some (avg, _) => min best avg
+                | none => best
+              else best
+            | _ => best) 100.0
+        baseR * sel * fanout
+      let sortByCost (xs : List (Nat × Sql.From)) : List (Nat × Sql.From) :=
+        if stats.tables.isEmpty then xs
+        else
+          let (inners, others) := xs.partition fun (_, f) => match f with | .item (.table _) => true | _ => false
+          let sortedInners := inners.mergeSort fun a b =>
+            let ca := match a with | (p, .item (.table t)) => innerJoinCost p t | _ => 1e18
+            let cb := match b with | (p, .item (.table t)) => innerJoinCost p t | _ => 1e18
+            ca <= cb
+          sortedInners ++ others
       let ordered : List (Nat × Sql.From) :=
         if hasDriveWm && !cfg.exactCurrentState then
           let deco := temporalDecorationOrder m flatConjuncts indexed drivePos
           let decoPos := deco.map (·.1)
-          indexed.filter (·.1 == drivePos) ++ deco ++
-            indexed.filter fun (p, _) => p != drivePos && !decoPos.contains p
-        else indexed
+          let rest := indexed.filter fun (p, _) => p != drivePos && !decoPos.contains p
+          indexed.filter (·.1 == drivePos) ++ deco ++ sortByCost rest
+        else
+          let rest := indexed.filter (·.1 != drivePos)
+          indexed.filter (·.1 == drivePos) ++ sortByCost rest
+      -- Guard against M:N Cartesian stream-join blowups when stats show high fan-out on both sides.
+      let isManyToManyBlowup (absTbls : List (Nat × String)) (bPos : Nat) (bTable : String)
+          (onPreds : List Sql.Expr) : Bool :=
+        !stats.tables.isEmpty &&
+        onPreds.any fun e =>
+          match e with
+          | .cmp .eq (.col 0 p1 c1) (.col 0 p2 c2) =>
+            let pair? :=
+              if p1 == bPos then (absTbls.find? (·.1 == p2)).map fun (_, lt) => (lt, c2, c1)
+              else if p2 == bPos then (absTbls.find? (·.1 == p1)).map fun (_, lt) => (lt, c1, c2)
+              else none
+            match pair? with
+            | some (lt, lc, rc) =>
+              match stats.joinCardinality? m lt bTable lc rc with
+              | some (_, lFan, rFan) => lFan > 20.0 && rFan > 20.0
+              | none => false
+            | none => false
+          | _ => false
       let (planAfterJoins, absorbedTbls, curColsAfterJoins, remFilters, remFromsRev, usedStreamJoin, sjCountAfterJoins) :=
         ordered.foldl (fun (st : FlinkPlan × List (Nat × String) × List String × List Sql.Expr × List (Nat × Sql.From) × Bool × Nat) (entry : Nat × Sql.From) =>
           let (curPlan, absTbls, curCols, curRem, keptFroms, usedSJ, sjCount) := st
@@ -998,7 +1046,7 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) (stats : Stat
                     sidesOk curPlan (.scan bTable) then
                   let (onPreds, remAfterOn) := curRem.partition fun e =>
                     isFlinkSafeExpr e && exprOnlyUses (fun p => p == pos || absPositions.contains p) e
-                  if !onPreds.isEmpty then
+                  if !onPreds.isEmpty && !isManyToManyBlowup absTbls pos bTable onPreds then
                     let onRewritten := onPreds.map (rewriteLevel0Expr fun p c =>
                       if p == pos then .col 0 1 c else .col 0 0 (matColName drivePos p c))
                     let joined := FlinkPlan.streamJoin false curPlan (.scan bTable) onRewritten probeOut buildOut
@@ -1243,6 +1291,24 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) (stats : Stat
                 let (ty, nul) := lookupColSchema m tblName c
                 (ty, nul || leftJoinedPositions.contains p, lookupColSqlType m tblName c)
               | none => (.text, true, none)
+            -- Adaptive time-bucket granularity from `Statistics`:
+            -- - High-volume streams (`>= 5M` rows, `>= 200x` compression): `minute` (60s)
+            -- - Low-volume tables (`< 10k` rows): `day` (86400s) for higher compression
+            -- - Default (or no stats): `hour` (3600s).
+            let driveSel0 : Float := stats.filterSelectivity driveTable drivePreds
+            let origGrpColNames : List String := grpExprs.filterMap fun e =>
+              match e with | .col 0 p c => if p == drivePos then some c else none | _ => none
+            let (tbUnit, tbMs) : String × Nat :=
+              match stats.tableRows? m driveTable with
+              | some r =>
+                if r >= 5000000.0 &&
+                   ((stats.groupCardinality? m driveTable origGrpColNames driveSel0).map (·.2) |>.getD 0.0) >= 200.0 then
+                  ("minute", 60000)
+                else if r < 10000.0 then
+                  ("day", 86400000)
+                else
+                  ("hour", 3600000)
+              | none => ("hour", 3600000)
             -- Build extra group specs: `(origPair, gName, optNullFlagName?, flinkKeys, sinkCols)`
             let extraSpecs? : Option (List ((Nat × String) × String × Option String × List (Sql.Expr × String) × List Column)) :=
               (extraParamExprs.zip (List.range extraParamExprs.length)).mapM fun ((p, c), j) =>
@@ -1253,9 +1319,9 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) (stats : Stat
                 let isTb := timeBoundPairs.contains (p, c)
                 let isOpt := optColPairs.contains (p, c)
                 if isTb then
-                  -- Time-bounded rollup: bucket by hour (`FLOOR(ts TO HOUR)` in Flink, `date_trunc('hour', ts)` in PG).
+                  -- Time-bounded rollup: adaptive bucket (`FLOOR(ts TO <tbUnit>)` in Flink, `date_trunc('<tbUnit>', ts)` in PG).
                   let tbName := s!"__tb_{idx}"
-                  let bucketExpr : Sql.Expr := .fn "date_trunc" [.lit (.string "hour"), ce]
+                  let bucketExpr : Sql.Expr := .fn "date_trunc" [.lit (.string tbUnit), ce]
                   some ((p, c), tbName, none,
                     [(rewriteAbsorbed bucketExpr, tbName)],
                     [{ name := tbName, type := .timestamp, nullable := false, sqlType := sqlTy }])
@@ -1388,10 +1454,10 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) (stats : Stat
                     (findSinkKey p c).map fun (tbName, _) =>
                       match op with
                       | .lt => .cmp .lt (.col 0 0 tbName) bound
-                      | .le => .cmp .le (.col 0 0 tbName) (.fn "date_trunc" [.lit (.string "hour"), bound])
-                      | _ => .cmp .ge (.col 0 0 tbName) (.fn "date_trunc" [.lit (.string "hour"), bound])
+                      | .le => .cmp .le (.col 0 0 tbName) (.fn "date_trunc" [.lit (.string tbUnit), bound])
+                      | _ => .cmp .ge (.col 0 0 tbName) (.fn "date_trunc" [.lit (.string tbUnit), bound])
               -- On append-only watermarked streams with time-bounds on the event-time column
-              -- and no other filters, prefer a bounded 1-hour `tumbleAgg` (append-only, watermark-gated)!
+              -- and no other filters, prefer a bounded `tumbleAgg` (append-only, watermark-gated)!
               let autoTumbleBounds? : Option (List (CmpOp × Sql.Expr)) :=
                 if planIsAppendOnly && hasTimeBound && !paramFilters.isEmpty &&
                    paramFilters.all (fun pf => match pf with
@@ -1404,7 +1470,7 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) (stats : Stat
               match effWindow, autoTumbleBounds? with
               | _, some bounds =>
                 let origFlinkKeys := origGrpNamed.map fun (e, n) => (rewriteAbsorbed e, n)
-                let rawFp := FlinkPlan.tumbleAgg planAfterJoins driveWm.column 3600000 origFlinkKeys partialAggs
+                let rawFp := FlinkPlan.tumbleAgg planAfterJoins driveWm.column tbMs origFlinkKeys partialAggs
                 let fp := if cfg.pruneColumns then pruneFlinkPlan m [] rawFp else rawFp
                 let winCols : List Column := [
                   { name := "window_start", type := .timestamp, nullable := false },

@@ -539,8 +539,130 @@ def main() -> None:
     )
     print("  ✓ 24. Multiplicity guard (maxJsonbFanout) blocked skewed JSONB rollup: VERIFIED!")
 
+    # 25. Auto-selected JSONB rollup+unroll from bounded multiplicity stats (without rollupDependentEntities=True)!
+    bounded_stats = {
+        "tables": [
+            {"name": "customers", "rows": 1000, "columns": [{"name": "id", "distinct": 1000, "nulls": 0}]},
+            {"name": "orders", "rows": 3000, "columns": [
+                {"name": "customer_id", "distinct": 1000, "nulls": 0, "avgMultiplicity": 3.0, "maxMultiplicity": 10}
+            ]},
+        ],
+        "relationships": [],
+    }
+    auto_dep_comp = optimize_pg_workload_resilient(
+        dep_mapping, [dep_sql],
+        config={
+            "sinkPrefix": "mat_autodep_", "pgSchema": SCHEMA, "residualDialect": "plain",
+            "allowUpsertAgg": True, "allowMutableDrive": True, "exactCurrentState": False,
+            "materializeResidualCounts": True, "rollupDependentEntities": False,
+            "requireBenefit": True, "optimizeSql": True,
+        },
+        statistics=bounded_stats,
+    )
+    auto_dep_rew = auto_dep_comp["residualQueries"][0]
+    assert "mat_autodep_" in auto_dep_rew and "jsonb_array_elements" in auto_dep_rew, (
+        f"Expected stats-driven auto JSONB rollup+unroll, got:\n{auto_dep_rew}"
+    )
+    apply_sinks_to_postgres(auto_dep_comp, database="postgres", schema=SCHEMA)
+    if psql_exec(dep_sql, fetch=True) != psql_exec(auto_dep_rew, fetch=True):
+        print("MISMATCH on 25. Auto JSONB rollup+unroll!")
+        sys.exit(1)
+    print("  ✓ 25. Auto-selected dependent-entity JSONB rollup+unroll (from multiplicity stats): EXACT MATCH!")
+
+    # 26. Selectivity-aware sink coalescing: refuse merging 0.1% hot slice with 90% broad slice!
+    sel_stats = {
+        "tables": [
+            {"name": "orders", "rows": 100000, "columns": [
+                {"name": "status", "distinct": 3, "nulls": 0, "frequent": [["paid", 90000], ["cancelled", 100]]}
+            ]},
+        ],
+        "relationships": [],
+    }
+    sel_q1 = "SELECT order_id, amount FROM orders WHERE status = 'cancelled'"
+    sel_q2 = "SELECT order_id, amount FROM orders WHERE status = 'paid'"
+    sel_comp = optimize_pg_workload_resilient(
+        res["analysis"]["mapping"], [sel_q1, sel_q2],
+        config={
+            "sinkPrefix": "mat_sel_", "pgSchema": SCHEMA, "residualDialect": "plain",
+            "allowUpsertAgg": True, "allowMutableDrive": True, "mergeDisjunctiveFilters": True,
+            "requireBenefit": False, "optimizeSql": True,
+        },
+        statistics=sel_stats,
+    )
+    assert sel_comp["dagSinks"] == 2, (
+        f"Expected selectivity guard to keep 0.1% and 90% slices in 2 separate sinks, got {sel_comp['dagSinks']}"
+    )
+    print("  ✓ 26. Selectivity-aware coalescing kept 0.1% hot slice separate from 90% slice: VERIFIED!")
+
+    # 27. Adaptive time-bucket granularity: low-volume table (< 10k rows) chooses DAY bucket!
+    low_vol_stats = {
+        "tables": [
+            {"name": "orders", "rows": 500, "columns": [
+                {"name": "status", "distinct": 3, "nulls": 0}
+            ]},
+        ],
+        "relationships": [],
+    }
+    tb_sql = """
+        SELECT status, COUNT(*) AS cnt
+        FROM orders
+        WHERE event_time >= $1::timestamp AND event_time < $2::timestamp
+        GROUP BY status
+        ORDER BY status
+    """
+    tb_comp = optimize_pg_workload_resilient(
+        dep_mapping, [tb_sql],
+        config={
+            "sinkPrefix": "mat_tb_", "pgSchema": SCHEMA, "residualDialect": "plain",
+            "allowUpsertAgg": True, "allowMutableDrive": True,
+            "requireBenefit": True, "optimizeSql": True,
+        },
+        statistics=low_vol_stats,
+    )
+    assert "date_trunc('day'" in tb_comp["residualQueries"][0], (
+        f"Expected adaptive DAY time-bucket for low-volume table, got:\n{tb_comp['residualQueries'][0]}"
+    )
+    apply_sinks_to_postgres(tb_comp, database="postgres", schema=SCHEMA)
+    tb_b = psql_exec(f"PREPARE q_tbo AS {tb_sql};\nEXECUTE q_tbo('2025-12-31 00:00:00', '2026-01-02 00:00:00');", fetch=True)
+    tb_m = psql_exec(f"PREPARE q_tbm AS {tb_comp['residualQueries'][0]};\nEXECUTE q_tbm('2025-12-31 00:00:00', '2026-01-02 00:00:00');", fetch=True)
+    if tb_b != tb_m:
+        print(f"MISMATCH on 27. Adaptive DAY time-bucket!\nBASE: {tb_b}\nMAT : {tb_m}")
+        sys.exit(1)
+    print("  ✓ 27. Adaptive time-bucket granularity (DAY bucket for low-volume table): EXACT MATCH!")
+
+    # 28. Multiplicity-gated agg pushdown: skip 1:1 LEFT JOIN agg factoring when avgMultiplicity = 1.0!
+    one_to_one_stats = {
+        "tables": [
+            {"name": "customers", "rows": 1000, "columns": [{"name": "id", "distinct": 1000, "nulls": 0}]},
+            {"name": "orders", "rows": 1000, "columns": [
+                {"name": "customer_id", "distinct": 1000, "nulls": 0, "avgMultiplicity": 1.0, "maxMultiplicity": 1}
+            ]},
+        ],
+        "relationships": [],
+    }
+    lj_agg_sql = """
+        SELECT c.id, c.name, COUNT(o.order_id)::bigint AS total_orders
+        FROM customers c
+        LEFT JOIN orders o ON o.customer_id = c.id
+        GROUP BY c.id
+        ORDER BY c.id
+    """
+    one_to_one_comp = optimize_pg_workload_resilient(
+        dep_mapping, [lj_agg_sql],
+        config={
+            "sinkPrefix": "mat_1to1_", "pgSchema": SCHEMA, "residualDialect": "plain",
+            "allowUpsertAgg": True, "allowMutableDrive": True, "materializeResidualCounts": True,
+            "requireBenefit": True, "optimizeSql": True,
+        },
+        statistics=one_to_one_stats,
+    )
+    assert "mat_1to1_" not in one_to_one_comp["residualQueries"][0], (
+        f"Expected 1:1 multiplicity gate to skip unnecessary upsertAgg factoring, got:\n{one_to_one_comp['residualQueries'][0]}"
+    )
+    print("  ✓ 28. Multiplicity-gated agg pushdown skipped 1:1 LEFT JOIN factoring: VERIFIED!")
+
     psql_exec(f"DROP SCHEMA IF EXISTS {SCHEMA} CASCADE;")
-    print(f"\nALL {len(test_cases) + 1 + len(extra_cases) + 2} POSTGRESQL SQL COVERAGE TESTS PASSED 100% EXACT!")
+    print(f"\nALL {len(test_cases) + 1 + len(extra_cases) + 6} POSTGRESQL SQL COVERAGE TESTS PASSED 100% EXACT!")
 
 
 if __name__ == "__main__":
