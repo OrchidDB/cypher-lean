@@ -1614,6 +1614,7 @@ theorem elaboration_correct_optional_hop_return
 /-- **End-to-End Correctness for `MATCH (p:L1) [WHERE p1] OPTIONAL MATCH (p)-[rv:R dir]->(e:L2) [WHERE p2] RETURN items [SKIP s] [LIMIT l]`:** -/
 theorem end_to_end_optional_hop_return
     (m : Mapping) (db : Tables CypherScalar) (hv : ValidDb m db) (href : RefIntegrity m db)
+    (hnn : NotNullDb m db)
     (hval : validateMapping m = .ok ())
     (params : List (String × Value)) (procs : Procs)
     (p e : String) (hep : e ≠ p) (rv : Option String) (hrv : rv ≠ some p ∧ rv ≠ some e)
@@ -1638,7 +1639,7 @@ theorem end_to_end_optional_hop_return
   have hu : (graphOf m db).UniqueNodeKeys :=
     graphOf_uniqueNodeKeys hv (validateMapping_nodup hval)
   obtain ⟨plan, helab⟩ := exists_elaboration_of_compileCypher hcomp
-  exact end_to_end m db hv href params procs _ helab hcomp
+  exact end_to_end m db hv href hnn params procs _ helab hcomp
     (fun hr => elaboration_correct_optional_hop_return (graphOf m db) hu params procs
       p e hep rv hrv ls1 ls2 rtypes dir hdir pred1 optPred items skip limit
       hnoAgg hnd hcorePred1 hcoreOpt hcoreItems helab hr)
@@ -2052,6 +2053,7 @@ theorem elaboration_correct_optional_node_return
 /-- **End-to-End Correctness for `MATCH (p:L1) [WHERE p1] OPTIONAL MATCH (e:L2) [WHERE p2] RETURN items [SKIP s] [LIMIT l]`:** -/
 theorem end_to_end_optional_node_return
     (m : Mapping) (db : Tables CypherScalar) (hv : ValidDb m db) (href : RefIntegrity m db)
+    (hnn : NotNullDb m db)
     (params : List (String × Value)) (procs : Procs)
     (p e : String) (hep : e ≠ p) (ls1 ls2 : List String)
     (pred1 optPred : Option Cypher.Expr)
@@ -2072,7 +2074,7 @@ theorem end_to_end_optional_node_return
     Sql.ResultContract m sql' ∧
     Forall2 (OutRowRel (graphOf m db)) rows ((Sql.evalQuery db sql').map outS) := by
   obtain ⟨plan, helab⟩ := exists_elaboration_of_compileCypher hcomp
-  exact end_to_end m db hv href params procs _ helab hcomp
+  exact end_to_end m db hv href hnn params procs _ helab hcomp
     (fun hr => elaboration_correct_optional_node_return (graphOf m db) params procs
       p e hep ls1 ls2 pred1 optPred items skip limit hnoAgg hnd hcorePred1 hcoreOpt hcoreItems helab hr)
     hrun
@@ -2808,6 +2810,7 @@ theorem elaboration_correct_match_agg_return
 /-- **End-to-End Correctness for `MATCH (v:L) [WHERE p] RETURN <group/count items> [SKIP s] [LIMIT l]`:** -/
 theorem end_to_end_match_agg_return
     (m : Mapping) (db : Tables CypherScalar) (hv : ValidDb m db) (href : RefIntegrity m db)
+    (hnn : NotNullDb m db)
     (hval : validateMapping m = .ok ())
     (params : List (String × Value)) (procs : Procs)
     (v : String) (ls : List String) (pred : Option Cypher.Expr)
@@ -2829,7 +2832,7 @@ theorem end_to_end_match_agg_return
   have hndG : (graphOf m db).nodes.Nodup :=
     uniqueNodeKeys_nodes_nodup (graphOf_uniqueNodeKeys hv (validateMapping_nodup hval))
   obtain ⟨plan, helab⟩ := exists_elaboration_of_compileCypher hcomp
-  exact end_to_end m db hv href params procs _ helab hcomp
+  exact end_to_end m db hv href hnn params procs _ helab hcomp
     (fun hr => elaboration_correct_match_agg_return (graphOf m db) hndG params procs
       v ls pred items skip limit hhasAgg hnd hcorePred hcoreItems helab hr)
     hrun
@@ -2959,6 +2962,7 @@ theorem elaboration_correct_optional_hop_count
 /-- **End-to-End Correctness for `MATCH (p:L1) [WHERE p1] OPTIONAL MATCH (p)-[rv:R dir]->(e:L2) [WHERE p2] RETURN <group/count items> [SKIP s] [LIMIT l]`:** -/
 theorem end_to_end_optional_match_agg
     (m : Mapping) (db : Tables CypherScalar) (hv : ValidDb m db) (href : RefIntegrity m db)
+    (hnn : NotNullDb m db)
     (hval : validateMapping m = .ok ())
     (params : List (String × Value)) (procs : Procs)
     (p e : String) (hep : e ≠ p) (rv : Option String) (hrv : rv ≠ some p ∧ rv ≠ some e)
@@ -2982,7 +2986,7 @@ theorem end_to_end_optional_match_agg
   have hu : (graphOf m db).UniqueNodeKeys :=
     graphOf_uniqueNodeKeys hv (validateMapping_nodup hval)
   obtain ⟨plan, helab⟩ := exists_elaboration_of_compileCypher hcomp
-  exact end_to_end m db hv href params procs _ helab hcomp
+  exact end_to_end m db hv href hnn params procs _ helab hcomp
     (fun hr => elaboration_correct_optional_hop_count (graphOf m db) hu params procs
       p e hep rv hrv ls1 ls2 rtypes dir hdir pred1 optPred items skip limit
       hhasAgg hnd hcorePred1 hcoreOpt hcoreItems helab hr)
@@ -3212,6 +3216,7 @@ Proves `Sql.ResultContract m sql'`, duplicate-freeness (`Nodup`), and exact mult
 (permutation) correspondence under `OutRowRel (graphOf m db)`. -/
 theorem end_to_end_match_distinct_return
     (m : Mapping) (db : Tables CypherScalar) (hv : ValidDb m db) (href : RefIntegrity m db)
+    (hnn : NotNullDb m db)
     (hval : validateMapping m = .ok ())
     (params : List (String × Value)) (procs : Procs)
     (v : String) (ls : List String) (pred : Option Cypher.Expr)
@@ -3246,8 +3251,8 @@ theorem end_to_end_match_distinct_return
   have hsql := lowerPlan_correct hv plan sql hlower
   rw [hgrun] at hsql; cases hsql
   refine ⟨Sql.ResultContract_optimizeFor (lowerPlan_resultContract hlower), ?_, ?_⟩
-  · rw [Sql.optimizeFor_correct m db hv href sql]; exact hgnodup
-  · rw [Sql.optimizeFor_correct m db hv href sql]; exact ⟨grows', hperm, hrel⟩
+  · rw [Sql.optimizeFor_correct m db hv href hnn sql]; exact hgnodup
+  · rw [Sql.optimizeFor_correct m db hv href hnn sql]; exact ⟨grows', hperm, hrel⟩
 
 /-- A plain WITH clause passes the same projected rows to the next clause on both sides. -/
 theorem plainWith_correct
@@ -3324,6 +3329,7 @@ theorem plainWith_correct
 /-- End-to-end correspondence for plain WITH followed by RETURN. -/
 theorem end_to_end_with_return
     (m : Mapping) (db : Tables CypherScalar) (hv : ValidDb m db) (href : RefIntegrity m db)
+    (hnn : NotNullDb m db)
     (params : List (String × Value)) (procs : Procs)
     (withItems returnItems : List Cypher.Item)
     (hwithPlain : itemsAgg withItems = false) (hreturnPlain : itemsAgg returnItems = false)
@@ -3343,7 +3349,7 @@ theorem end_to_end_with_return
     Sql.ResultContract m sql ∧
       Forall2 (OutRowRel (graphOf m db)) rows ((Sql.evalQuery db sql).map outS) := by
   obtain ⟨plan, helab⟩ := exists_elaboration_of_compileCypher hcomp
-  refine end_to_end m db hv href params procs _ helab hcomp (fun hr => ?_) hrun
+  refine end_to_end m db hv href hnn params procs _ helab hcomp (fun hr => ?_) hrun
   let project : Cypher.Item → Except String ProjectionItem :=
     fun | .mk e name _ => do pure ⟨name, ← elabExpr e⟩
   have hshape : ∃ witems ritems,
@@ -3387,6 +3393,7 @@ theorem end_to_end_with_return
 /-- On a standalone scalar projection, ORDER BY preserves the single projected row. -/
 theorem end_to_end_return_order
     (m : Mapping) (db : Tables CypherScalar) (hv : ValidDb m db) (href : RefIntegrity m db)
+    (hnn : NotNullDb m db)
     (params : List (String × Value)) (procs : Procs)
     (items : List Cypher.Item) (key : String) (dir : Cypher.SortDir)
     (hnoAgg : itemsAgg items = false)
@@ -3400,7 +3407,7 @@ theorem end_to_end_return_order
     Sql.ResultContract m sql ∧
       Forall2 (OutRowRel (graphOf m db)) rows ((Sql.evalQuery db sql).map outS) := by
   obtain ⟨plan, helab⟩ := exists_elaboration_of_compileCypher hcomp
-  refine end_to_end m db hv href params procs _ helab hcomp (fun hr => ?_) hrun
+  refine end_to_end m db hv href hnn params procs _ helab hcomp (fun hr => ?_) hrun
   let project : Cypher.Item → Except String ProjectionItem :=
     fun | .mk e name _ => do pure ⟨name, ← elabExpr e⟩
   have hshape : ∃ gs, items.mapM project = .ok gs ∧

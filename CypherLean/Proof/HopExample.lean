@@ -16,6 +16,7 @@ open GraphIR Sql
 /-- A small integer + array scalar domain, enough to run the example. -/
 inductive Val where
   | i (n : Int)
+  | s (str : String)
   | a (xs : List (Option Val))
 
 mutual
@@ -23,11 +24,14 @@ def Val.decEq : (x y : Val) → Decidable (x = y)
   | .i m, .i n => match Int.decEq m n with
     | .isTrue h => .isTrue (by subst h; rfl)
     | .isFalse h => .isFalse (by intro e; cases e; exact h rfl)
+  | .s m, .s n => match String.decEq m n with
+    | .isTrue h => .isTrue (by subst h; rfl)
+    | .isFalse h => .isFalse (by intro e; cases e; exact h rfl)
   | .a xs, .a ys => match Val.decEqList xs ys with
     | .isTrue h => .isTrue (by subst h; rfl)
     | .isFalse h => .isFalse (by intro e; cases e; exact h rfl)
-  | .i _, .a _ => .isFalse (by intro e; cases e)
-  | .a _, .i _ => .isFalse (by intro e; cases e)
+  | .i _, .s _ | .i _, .a _ | .s _, .i _ | .s _, .a _ | .a _, .i _ | .a _, .s _ =>
+    .isFalse (by intro e; cases e)
 
 def Val.decEqOpt : (x y : Option Val) → Decidable (x = y)
   | none, none => .isTrue rfl
@@ -53,19 +57,23 @@ instance : Scalar Val where
   ofLit
     | .int i => some (.i i)
     | .bool b => some (.i (if b then 1 else 0))
+    | .string str => some (.s str)
     | _ => none
   ofBool b := .i (if b then 1 else 0)
   truth
     | .i x => some (x != 0)
-    | .a _ => none
+    | _ => none
   ofNat n := .i n
   compare
     | .i x, .i y => some (Ord.compare x y)
     | _, _ => none
   order
     | .i x, .i y => Ord.compare x y
-    | .i _, .a _ => .lt
-    | .a _, .i _ => .gt
+    | .s x, .s y => Ord.compare x y
+    | .i _, _ => .lt
+    | _, .i _ => .gt
+    | .s _, .a _ => .lt
+    | .a _, .s _ => .gt
     | .a _, .a _ => .eq
   arith
     | .add, .i x, .i y => some (.i (x + y))
@@ -74,7 +82,7 @@ instance : Scalar Val where
     | .div, .i x, .i y => if y = 0 then none else some (.i (x / y))
     | .mod, .i x, .i y => if y = 0 then none else some (.i (x % y))
     | _, _, _ => none
-  sum xs := .i (xs.foldl (fun acc v => match v with | .i x => acc + x | .a _ => acc) 0)
+  sum xs := .i (xs.foldl (fun acc v => match v with | .i x => acc + x | _ => acc) 0)
   avg _ := none
   min _ := none
   max _ := none
@@ -86,12 +94,12 @@ instance : Scalar Val where
   size _ := none
   abs
     | .i x => some (.i x.natAbs)
-    | .a _ => none
+    | _ => none
   cypherEq x y := some (decide (x = y))
   equiv x y := decide (x = y)
   neg
     | .i x => some (.i (-x))
-    | .a _ => none
+    | _ => none
   strPred _ _ _ := none
   evalFn _ _ := none
   truth_ofBool b := by cases b <;> rfl
@@ -99,8 +107,10 @@ instance : Scalar Val where
   ofLit_bool b := by cases b <;> rfl
   ofLit_zero := rfl
   ofLit_one := rfl
+  ofLit_int_isSome _ := rfl
+  ofLit_string_isSome _ := rfl
   ofLit_int_inj _ _ _ h₁ h₂ := by cases h₁; cases h₂; rfl
-  ofLit_string_inj _ _ _ h₁ _ := by cases h₁
+  ofLit_string_inj _ _ _ h₁ h₂ := by cases h₁; cases h₂; rfl
   nullableList_inj _ _ h := by cases h; rfl
 
 def person : NodeMapping := ⟨"Person", "person", ["id"], [("name", "name")], none⟩

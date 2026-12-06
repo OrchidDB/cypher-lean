@@ -64,6 +64,7 @@ import CypherLean.Optimize.ConstProp
 import CypherLean.Optimize.ReachDistinct
 import CypherLean.Optimize.ReverseMagic
 import CypherLean.Optimize.DerivedFlatten
+import CypherLean.Optimize.CasePredicateInvert
 import CypherLean.Optimize.ColumnPrune
 import CypherLean.Optimize.RecTrailReduce
 import CypherLean.Optimize.Decorrelate
@@ -86,6 +87,7 @@ import CypherLean.Optimize.GroupByElim
 import CypherLean.Optimize.EmptyUnionElim
 import CypherLean.Optimize.SemiJoinReduce
 import CypherLean.Optimize.ExprSimplify
+import CypherLean.Optimize.NotNullFold
 import CypherLean.Optimize.LeftJoinPushdown
 import CypherLean.Optimize.ShortestPath
 import CypherLean.Optimize.CaseSimplify

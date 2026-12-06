@@ -2,7 +2,6 @@ import Lean.Data.Json.Parser
 import CypherLean
 import CypherLean.MappedResults
 import CypherLean.TemporalResults
-import CypherLean.Gremlin.Semantics
 import CypherLean.Sparql.Eval
 
 open Lean CypherLean
@@ -1480,26 +1479,7 @@ def partialMaterializationRegressions : IO Unit := do
 private def gremlinSparqlWriteRegressions : IO Unit := do
   let require (cond : Bool) (msg : String) : IO Unit :=
     if !cond then throw (IO.userError msg) else pure ()
-  -- 1) Gremlin reference evaluator writes: addV, property, addE, mergeV, drop, ReadOnlyStrategy
-  let runG (g : Gremlin.Graph) (src : String) (writable : Bool := true) :
-      Except String (Array Gremlin.Value × Gremlin.Graph) := do
-    let t ← Gremlin.Parser.parse src
-    let (rs, st) ← (Gremlin.evalTraversal t).run { graph := g, writable }
-    pure (rs, st.graph)
-  let (_, g1) ← IO.ofExcept (runG {} "g.addV('person').property('name', 'marko').as('a').addV('person').property('name', 'josh').addE('knows').from('a')")
-  require (g1.vertices.size == 2 && g1.edges.size == 1)
-    s!"expected 2 vertices and 1 edge after Gremlin addV/addE, got {g1.vertices.size}v/{g1.edges.size}e"
-  let (_, g2) ← IO.ofExcept (runG g1 "g.mergeV([(T.label): 'person', name: 'marko']).option(Merge.onMatch, [age: 29])")
-  require (g2.vertices.size == 2)
-    s!"expected mergeV to match existing marko vertex without duplicating, got {g2.vertices.size}"
-  let (_, g3) ← IO.ofExcept (runG g2 "g.V().has('name', 'josh').drop()")
-  require (g3.vertices.size == 1 && g3.edges.size == 0)
-    s!"expected drop() to remove vertex and incident edge, got {g3.vertices.size}v/{g3.edges.size}e"
-  match runG g3 "g.withStrategies(ReadOnlyStrategy).addV('person')" true with
-  | .error _ => pure ()
-  | .ok _ => throw (IO.userError "expected ReadOnlyStrategy to reject addV")
-
-  -- 2) SPARQL 1.1 Update reference evaluator: INSERT DATA, DELETE/INSERT WHERE, CLEAR
+  -- 1) SPARQL 1.1 Update reference evaluator: INSERT DATA, DELETE/INSERT WHERE, CLEAR
   let runU (ds : Sparql.Dataset) (src : String) : Except String Sparql.Dataset := do
     let req ← Sparql.Parser.parseUpdate src
     Sparql.runUpdate req ds
@@ -1802,6 +1782,60 @@ private def batch2OptimizationRegressions : IO Unit := IO.ofExcept do
   require (match qCorrWin' with | .mk _ [_, (.col 0 0 _, "cnt")] [.item (.windowAgg "orders" ["uid"] none _)] _ _ _ _ _ => true | _ => false)
     "windowRewrite should rewrite correlated COUNT(*) subquery to Item.windowAgg"
 
+private def casePredicateInvertRegressions : IO Unit := IO.ofExcept do
+  let m : Mapping := {
+    nodes := [
+      { label := "OffloadItem", table := "offload_item", key := ["id"],
+        properties := [("id", "id"), ("kind", "kind"), ("episode_id", "episode_id")] },
+      { label := "Episode", table := "episode", key := ["episode_id"],
+        properties := [("episode_id", "episode_id"), ("status", "status"), ("error_msg", "error_msg")] }
+    ]
+    edges := []
+    computed := []
+    tables := [
+      { name := "offload_item", columns := [
+          ⟨"id", .int64, false, none⟩, ⟨"kind", .text, true, none⟩, ⟨"episode_id", .text, true, none⟩] },
+      { name := "episode", columns := [
+          ⟨"episode_id", .text, false, none⟩, ⟨"status", .text, true, none⟩, ⟨"error_msg", .text, true, none⟩] }
+    ]
+  }
+  -- Exact shape of factory_os `ListOffloadRejectedItems`:
+  -- derived table with LEFT JOIN + 5-arm CASE, outer filter `WHERE i.status = 'rejected'`
+  let statusCase : Sql.Expr :=
+    .caseWhen [
+      (.or (.cmp .eq (.col 0 0 "kind") (.lit (.string "test")))
+           (.cmp .eq (.col 0 0 "kind") (.lit (.string "broken"))), .lit (.string "not_uploaded")),
+      (.isNull (.col 0 1 "episode_id"), .lit (.string "on_nas")),
+      (.cmp .eq (.col 0 1 "status") (.lit (.string "completed")), .lit (.string "processed")),
+      (.or (.cmp .eq (.col 0 1 "status") (.lit (.string "rejected")))
+           (.cmp .eq (.col 0 1 "status") (.lit (.string "failed"))), .lit (.string "rejected"))
+    ] (.lit (.string "processing"))
+  let inner : Sql.Select :=
+    .mk false
+      [(.col 0 0 "id", "id"), (.col 0 1 "error_msg", "ep_error_msg"), (statusCase, "status")]
+      [.item (.table "offload_item"),
+       .leftJoin [.table "episode"] (.cmp .eq (.col 0 1 "episode_id") (.col 0 0 "episode_id"))]
+      [] none [] 0 none
+  let outer : Sql.Query :=
+    .mk false
+      [(.col 0 0 "id", "id"), (.col 0 0 "ep_error_msg", "ep_error_msg"), (.col 0 0 "status", "status")]
+      [.item (.derived inner)]
+      [.cmp .eq (.col 0 0 "status") (.lit (.string "rejected"))]
+      none [(0, .desc, .last)] 0 (some 50)
+  let opt := Sql.optimizeFor m outer
+  -- Must have flattened the derived table, inverted the CASE, simplified SELECT status to 'rejected',
+  -- and converted LEFT JOIN episode to INNER JOIN episode!
+  match opt with
+  | .mk _ items froms _ _ _ _ _ =>
+    require (froms.all fun | .item (.table _) => true | _ => false)
+      "expected CasePredicateInvert + OuterToInner to convert LEFT JOIN to base-table INNER JOIN"
+    require (items.any fun (e, n) => n == "status" && (e matches .lit (.string "rejected")))
+      "expected CasePredicateInvert to simplify SELECT status CASE to literal 'rejected'"
+  | _ => throw "expected flat Select"
+  let pg ← Sql.renderPostgres m opt
+  require ((pg.splitOn "LEFT JOIN").length == 1 && (pg.splitOn "CASE").length == 1)
+    s!"expected no LEFT JOIN and no CASE in optimized PostgreSQL SQL:\n{pg}"
+
 def main : IO Unit := do
   let parser ← fixtures "tests/golden/parser.jsonl"
   for fixture in parser do
@@ -1822,4 +1856,5 @@ def main : IO Unit := do
   gremlinSparqlWriteRegressions
   batch1OptimizationRegressions
   batch2OptimizationRegressions
+  casePredicateInvertRegressions
   IO.println s!"Passed {parser.length} parser fixtures and {compiled} compilation fixtures"

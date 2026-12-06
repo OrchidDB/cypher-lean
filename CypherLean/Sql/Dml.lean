@@ -165,79 +165,82 @@ with `Sql.optimizeWith` produces the exact same updated tables on every valid da
 satisfying referential integrity. -/
 theorem Dml.optimizeWith_sound {α : Type} [Scalar α] [DecidableEq α]
     {m : Mapping} {db : Tables α} (hv : ValidDb m db) (href : RefIntegrity m db)
+    (hnn : NotNullDb m db)
     (choice : PlanChoice) (d : Dml) :
     evalDml db (d.optimizeWith m choice) = evalDml db d :=
   evalDml_mapQuery_eq db (Sql.optimizeWith m choice)
-    (fun q => Sql.optimizeWith_correct m db hv href choice q) d
+    (fun q => Sql.optimizeWith_correct m db hv href hnn choice q) d
 
 /-- **`Dml.optimizeWithContext_sound`**: context-parameterized optimizer soundness for DML. -/
 theorem Dml.optimizeWithContext_sound {α : Type} [Scalar α] [DecidableEq α]
     (ctx : OutputContext) {m : Mapping} {db : Tables α}
-    (hv : ValidDb m db) (href : RefIntegrity m db)
+    (hv : ValidDb m db) (href : RefIntegrity m db) (hnn : NotNullDb m db)
     (choice : PlanChoice) (d : Dml) :
     evalDml db (d.optimizeWithContext ctx m choice) = evalDml db d :=
   evalDml_mapQuery_eq db (Sql.optimizeWithContext ctx m choice)
-    (fun q => Sql.optimizeWithContext_correct ctx m db hv href choice q) d
+    (fun q => Sql.optimizeWithContext_correct ctx m db hv href hnn choice q) d
 
 /-- **`Dml.optimizeFor_sound`**: default-choice optimizer soundness for DML. -/
 theorem Dml.optimizeFor_sound {α : Type} [Scalar α] [DecidableEq α]
-    {m : Mapping} {db : Tables α} (hv : ValidDb m db) (href : RefIntegrity m db) (d : Dml) :
+    {m : Mapping} {db : Tables α} (hv : ValidDb m db) (href : RefIntegrity m db)
+    (hnn : NotNullDb m db) (d : Dml) :
     evalDml db (d.optimizeFor m) = evalDml db d :=
-  Dml.optimizeWith_sound hv href {} d
+  Dml.optimizeWith_sound hv href hnn {} d
 
-/-- **`evalDmlList_optimizeWith_sound`**: if each DML step preserves `ValidDb m` and
-`RefIntegrity m`, optimizing the entire sequence preserves the final database state. -/
+/-- **`evalDmlList_optimizeWith_sound`**: if each DML step preserves `ValidDb m`,
+`RefIntegrity m`, and `NotNullDb m`, optimizing the entire sequence preserves the final database state. -/
 theorem evalDmlList_optimizeWith_sound {α : Type} [Scalar α] [DecidableEq α]
     {m : Mapping} (choice : PlanChoice)
     (hpres : ∀ (db : Tables α) (d : Dml),
-      ValidDb m db → RefIntegrity m db →
-      ValidDb m (evalDml db d) ∧ RefIntegrity m (evalDml db d)) :
+      ValidDb m db → RefIntegrity m db → NotNullDb m db →
+      ValidDb m (evalDml db d) ∧ RefIntegrity m (evalDml db d) ∧ NotNullDb m (evalDml db d)) :
     ∀ (stmts : List Dml) (db : Tables α),
-      ValidDb m db → RefIntegrity m db →
+      ValidDb m db → RefIntegrity m db → NotNullDb m db →
       evalDmlList db (stmts.map (Dml.optimizeWith m choice)) = evalDmlList db stmts
-  | [], _, _, _ => rfl
-  | d :: rest, db, hv, href => by
+  | [], _, _, _, _ => rfl
+  | d :: rest, db, hv, href, hnn => by
     simp only [List.map_cons, evalDmlList, List.foldl_cons]
-    rw [Dml.optimizeWith_sound hv href choice d]
-    obtain ⟨hv', href'⟩ := hpres db d hv href
-    exact evalDmlList_optimizeWith_sound choice hpres rest (evalDml db d) hv' href'
+    rw [Dml.optimizeWith_sound hv href hnn choice d]
+    obtain ⟨hv', href', hnn'⟩ := hpres db d hv href hnn
+    exact evalDmlList_optimizeWith_sound choice hpres rest (evalDml db d) hv' href' hnn'
 
 /-- **`Statement.optimizeWith_sound`**: optimizing a `Statement` preserves both the
 updated database state and any returned rows whenever intermediate DML states preserve
-the mapping's key and referential-integrity invariants. -/
+the mapping's key, referential-integrity, and `NOT NULL` invariants. -/
 theorem Statement.optimizeWith_sound {α : Type} [Scalar α] [DecidableEq α]
     {m : Mapping} (choice : PlanChoice)
     (hpres : ∀ (db : Tables α) (d : Dml),
-      ValidDb m db → RefIntegrity m db →
-      ValidDb m (evalDml db d) ∧ RefIntegrity m (evalDml db d))
-    (db : Tables α) (hv : ValidDb m db) (href : RefIntegrity m db) (s : Statement) :
+      ValidDb m db → RefIntegrity m db → NotNullDb m db →
+      ValidDb m (evalDml db d) ∧ RefIntegrity m (evalDml db d) ∧ NotNullDb m (evalDml db d))
+    (db : Tables α) (hv : ValidDb m db) (href : RefIntegrity m db) (hnn : NotNullDb m db)
+    (s : Statement) :
     evalStatement db (s.optimizeWith m choice) = evalStatement db s := by
   cases s with
   | query q =>
     simp only [Statement.optimizeWith, Statement.mapQuery, evalStatement,
-      optimizeWith_correct m db hv href choice q]
+      optimizeWith_correct m db hv href hnn choice q]
   | dml stmts returning =>
     simp only [Statement.optimizeWith, Statement.mapQuery, evalStatement]
-    have hdb := evalDmlList_optimizeWith_sound choice hpres stmts db hv href
+    have hdb := evalDmlList_optimizeWith_sound choice hpres stmts db hv href hnn
     have hmap : Dml.mapQuery (Sql.optimizeWith m choice) = Dml.optimizeWith m choice := rfl
     rw [hmap, hdb]
     have hinv : ∀ (ds : List Dml) (t : Tables α),
-        ValidDb m t → RefIntegrity m t →
-        ValidDb m (evalDmlList t ds) ∧ RefIntegrity m (evalDmlList t ds) := by
+        ValidDb m t → RefIntegrity m t → NotNullDb m t →
+        ValidDb m (evalDmlList t ds) ∧ RefIntegrity m (evalDmlList t ds) ∧ NotNullDb m (evalDmlList t ds) := by
       intro ds
       induction ds with
-      | nil => intro t h1 h2; exact ⟨h1, h2⟩
+      | nil => intro t h1 h2 h3; exact ⟨h1, h2, h3⟩
       | cons d rest ih =>
-        intro t h1 h2
+        intro t h1 h2 h3
         simp only [evalDmlList, List.foldl_cons]
-        obtain ⟨h1', h2'⟩ := hpres t d h1 h2
-        exact ih (evalDml t d) h1' h2'
-    obtain ⟨hv', href'⟩ := hinv stmts db hv href
+        obtain ⟨h1', h2', h3'⟩ := hpres t d h1 h2 h3
+        exact ih (evalDml t d) h1' h2' h3'
+    obtain ⟨hv', href', hnn'⟩ := hinv stmts db hv href hnn
     cases returning with
     | none => rfl
     | some q =>
       dsimp only [Option.map]
-      rw [Sql.optimizeWith_correct m (evalDmlList db stmts) hv' href' choice q]
+      rw [Sql.optimizeWith_correct m (evalDmlList db stmts) hv' href' hnn' choice q]
 
 /-! ## Wire serialization -/
 

@@ -256,6 +256,7 @@ private def orderedReturn (items : List Cypher.Item) (alias : String) (dir : Cyp
 integer sort key and stable ordering of ties in the formal SQL evaluator. -/
 theorem end_to_end_match_order_nullableInt
     (m : Mapping) (db : Tables CypherScalar) (hv : ValidDb m db) (href : RefIntegrity m db)
+    (hnn : NotNullDb m db)
     (params : List (String × Value)) (procs : Procs)
     (v : String) (labels : List String) (items : List Cypher.Item) (alias : String) (dir : Cypher.SortDir)
     (hnoAgg : itemsAgg items = false)
@@ -272,7 +273,7 @@ theorem end_to_end_match_order_nullableInt
     Sql.ResultContract m sql ∧
       Forall2 (OutRowRel (graphOf m db)) rows ((Sql.evalQuery db sql).map outS) := by
   obtain ⟨plan, helab⟩ := exists_elaboration_of_compileCypher hcomp
-  refine end_to_end m db hv href params procs _ helab hcomp (fun hr => ?_) hrun
+  refine end_to_end m db hv href hnn params procs _ helab hcomp (fun hr => ?_) hrun
   let scan := Node.graphNodeScan "default" v (elabLabels labels)
   let project : Cypher.Item → Except String ProjectionItem :=
     fun | .mk e name _ => do pure ⟨name, ← elabExpr e⟩

@@ -507,6 +507,13 @@ def _lower_expr(
         # the PostgreSQL serving query.
         type_sql = RawStream()(node.typeName).strip()
         inner = _lower_expr(node.arg, alias_map, outer_scopes, table_cols, table_types, ctes, param_ty_hint)
+        # No-op `::text` on a CASE whose every branch is already a string literal.
+        if type_sql.lower() == "text" and isinstance(inner, dict) and "caseWhen" in inner:
+            cw = inner["caseWhen"]
+            def _is_str_lit(x: Any) -> bool:
+                return isinstance(x, dict) and "lit" in x and isinstance(x["lit"].get("value"), dict) and "string" in x["lit"]["value"]
+            if _is_str_lit(cw.get("else")) and all(_is_str_lit(a.get("then")) for a in cw.get("arms", [])):
+                return inner
         return {"fn": {"name": "__pg_cast", "args": [inner, {"lit": {"value": {"string": {"value": type_sql}}}}]}}
     if isinstance(node, pg_ast.SQLValueFunction):
         op = node.op

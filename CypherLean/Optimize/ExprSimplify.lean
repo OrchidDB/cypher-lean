@@ -223,7 +223,7 @@ def Expr.isBoolValued : Expr → Bool
 
 /-- Expressions guaranteed to evaluate to `some _` under every `Scalar` instance. -/
 def Expr.isAlwaysNonNull : Expr → Bool
-  | .lit (.bool _) | .lit (.int 0) | .lit (.int 1)
+  | .lit (.bool _) | .lit (.int _) | .lit (.string _)
   | .isNull _ | .isNotNull _ | .exists _ | .countStar | .array _ => true
   | _ => false
 
@@ -306,13 +306,9 @@ theorem evalExpr_isAlwaysNonNull {α : Type} [Scalar α] [DecidableEq α]
   | lit v =>
     cases v with
     | bool b => simp [evalExpr, Scalar.ofLit_bool]
-    | int i =>
-      match i with
-      | (0 : Int) => simp [evalExpr, Scalar.ofLit_zero]
-      | (1 : Int) => simp [evalExpr, Scalar.ofLit_one]
-      | .ofNat (n + 2) => cases hn
-      | .negSucc _ => cases hn
-    | null | float _ | string _ => cases hn
+    | int i => simp [evalExpr, Scalar.ofLit_int_isSome]
+    | string s => simp [evalExpr, Scalar.ofLit_string_isSome]
+    | null | float _ => cases hn
   | isNull _ | isNotNull _ | «exists» _ | countStar | array _ => simp [evalExpr]
   | _ => cases hn
 
@@ -340,11 +336,21 @@ def foldOr (a b : Expr) : Expr :=
 def foldNot : Expr → Expr
   | .lit (.bool b) => .lit (.bool (!b))
   | .lit .null => .lit .null
+  | .cmp .eq a b => .cmp .ne a b
+  | .cmp .ne a b => .cmp .eq a b
   | e => .not e
 
 /-- Local constant-folding step on `isNull`. -/
 def foldIsNull : Expr → Expr
   | .lit .null => .lit (.bool true)
+  | .cmp .eq a b =>
+    if b.isAlwaysNonNull then .isNull a
+    else if a.isAlwaysNonNull then .isNull b
+    else .isNull (.cmp .eq a b)
+  | .cmp .ne a b =>
+    if b.isAlwaysNonNull then .isNull a
+    else if a.isAlwaysNonNull then .isNull b
+    else .isNull (.cmp .ne a b)
   | e => if e.isAlwaysNonNull then .lit (.bool false) else .isNull e
 
 /-- Local constant-folding step on `isNotNull`. -/
@@ -461,6 +467,14 @@ private theorem evalExpr_foldNot (db : Tables α) (S : Stack α) (grp : List (Le
     | bool b => simp [foldNot, evalExpr, Scalar.ofLit_bool, notCell, boolCell, truthOf, Scalar.truth_ofBool, not3]
     | null => simp [foldNot, evalExpr, Scalar.ofLit_null, notCell, boolCell, truthOf, not3]
     | int _ | float _ | string _ => rfl
+  | cmp op x y =>
+    cases op <;> try rfl
+    · simp only [foldNot, evalExpr, notCell, cmpCell]
+      cases evalExpr db S grp x <;> cases evalExpr db S grp y <;>
+        simp [cmpVal, boolCell, truthOf, not3, Scalar.truth_ofBool]
+    · simp only [foldNot, evalExpr, notCell, cmpCell]
+      cases evalExpr db S grp x <;> cases evalExpr db S grp y <;>
+        simp [cmpVal, boolCell, truthOf, not3, Scalar.truth_ofBool]
   | _ => rfl
 
 private theorem evalExpr_foldIsNull (db : Tables α) (S : Stack α) (grp : List (Level α)) (a : Expr) :
@@ -468,6 +482,38 @@ private theorem evalExpr_foldIsNull (db : Tables α) (S : Stack α) (grp : List 
   unfold foldIsNull
   split
   · simp [evalExpr, Scalar.ofLit_null, Scalar.ofLit_bool]
+  · rename_i x y
+    split
+    · rename_i hy
+      have hsy := evalExpr_isAlwaysNonNull db S grp y hy
+      simp only [evalExpr, cmpCell]
+      cases he : evalExpr db S grp y with
+      | none => rw [he] at hsy; simp at hsy
+      | some _ => cases evalExpr db S grp x <;> simp [cmpVal]
+    · split
+      · rename_i hx
+        have hsx := evalExpr_isAlwaysNonNull db S grp x hx
+        simp only [evalExpr, cmpCell]
+        cases he : evalExpr db S grp x with
+        | none => rw [he] at hsx; simp at hsx
+        | some _ => cases evalExpr db S grp y <;> simp [cmpVal]
+      · rfl
+  · rename_i x y
+    split
+    · rename_i hy
+      have hsy := evalExpr_isAlwaysNonNull db S grp y hy
+      simp only [evalExpr, cmpCell]
+      cases he : evalExpr db S grp y with
+      | none => rw [he] at hsy; simp at hsy
+      | some _ => cases evalExpr db S grp x <;> simp [cmpVal]
+    · split
+      · rename_i hx
+        have hsx := evalExpr_isAlwaysNonNull db S grp x hx
+        simp only [evalExpr, cmpCell]
+        cases he : evalExpr db S grp x with
+        | none => rw [he] at hsx; simp at hsx
+        | some _ => cases evalExpr db S grp y <;> simp [cmpVal]
+      · rfl
   · split
     · rename_i hn
       have hs := evalExpr_isAlwaysNonNull db S grp a hn
@@ -960,6 +1006,12 @@ def asEqLit : Expr → Option (Expr × Lit)
   | .cmp .eq (.lit v) e => some (e, v)
   | _ => none
 
+/-- Extract `(e, v)` from `e <> lit v` or `lit v <> e`. -/
+def asNeLit : Expr → Option (Expr × Lit)
+  | .cmp .ne e (.lit v) => some (e, v)
+  | .cmp .ne (.lit v) e => some (e, v)
+  | _ => none
+
 /-- Directed pairwise contradiction check: `c₁` and `c₂` cannot both be `isTrue`. -/
 def contradictsDirected (c₁ c₂ : Expr) : Bool :=
   (match asEqLit c₁, asEqLit c₂ with
@@ -985,9 +1037,12 @@ def rangeHasContradiction : List Expr → Bool
   | [] => false
   | c :: rest => isAlwaysFalsePred c || rest.any (contradicts c) || rangeHasContradiction rest
 
-/-- Subsumption check: whenever `strong` is `isTrue`, `weak` is also `isTrue`. -/
-def subsumes (strong weak : Expr) : Bool :=
+/-- Atomic subsumption check: whenever `strong` is `isTrue`, `weak` is also `isTrue`. -/
+def subsumesAtom (strong weak : Expr) : Bool :=
   exprSynEq strong weak ||
+  (match asEqLit strong, asNeLit weak with
+   | some (e₁, v₁), some (e₂, v₂) => exprSynEq e₁ e₂ && rangeLitsConflict v₁ v₂
+   | _, _ => false) ||
   match strong, weak with
   | .cmp .lt a₁ b₁, .cmp .le a₂ b₂ => exprSynEq a₁ a₂ && exprSynEq b₁ b₂
   | .cmp .gt a₁ b₁, .cmp .ge a₂ b₂ => exprSynEq a₁ a₂ && exprSynEq b₁ b₂
@@ -995,6 +1050,16 @@ def subsumes (strong weak : Expr) : Bool :=
   | .cmp .ne a₁ b₁, .cmp .ne a₂ b₂ => exprSynEq a₁ b₂ && exprSynEq b₁ a₂
   | .cmp _ a₁ b₁, .isNotNull e => exprSynEq a₁ e || exprSynEq b₁ e
   | _, _ => false
+
+/-- Subsumption into a disjunction on the right: `strong → w₁ ∨ w₂`. -/
+def subsumesOrRight (strong : Expr) : Expr → Bool
+  | .or w₁ w₂ => subsumesOrRight strong w₁ || subsumesOrRight strong w₂
+  | w => subsumesAtom strong w
+
+/-- Subsumption check: whenever `strong` is `isTrue`, `weak` is also `isTrue`. -/
+def subsumes : Expr → Expr → Bool
+  | .or s₁ s₂, w => exprSynEq (.or s₁ s₂) w || (subsumes s₁ w && subsumes s₂ w)
+  | s, w => subsumesOrRight s w
 
 /-- Fuel-bounded helper for removing duplicate and subsumed conjuncts. -/
 def pruneSubsumedAux : Nat → List Expr → List Expr
@@ -1237,12 +1302,141 @@ private theorem rangeHasContradiction_sound (db : Tables α) (S : Stack α) :
         exact absurd (contradicts_sound db S hcon hres.1 (hres.2 c₂ hmem)) id
     · simp [holdsAll, rangeHasContradiction_sound db S rest hrest]
 
-private theorem subsumes_sound (db : Tables α) (S : Stack α) {s w : Expr}
-    (h : subsumes s w = true) (hs : isTrue (evalExpr db S [] s) = true) :
+private theorem isTrue_orCell_l (a b : Option α) (ha : isTrue a = true) :
+    isTrue (orCell a b) = true := by
+  simp only [isTrue] at ha ⊢
+  simp only [orCell, boolCell]
+  rw [show truthOf a = some true from by simpa using ha]
+  cases truthOf b <;> simp [or3, truthOf, Scalar.truth_ofBool]
+
+private theorem isTrue_orCell_r (a b : Option α) (hb : isTrue b = true) :
+    isTrue (orCell a b) = true := by
+  simp only [isTrue] at hb ⊢
+  simp only [orCell, boolCell]
+  rw [show truthOf b = some true from by simpa using hb]
+  cases truthOf a with
+  | none => simp [or3, truthOf, Scalar.truth_ofBool]
+  | some v => cases v <;> simp [or3, truthOf, Scalar.truth_ofBool]
+
+private theorem isTrue_orCell_mp (a b : Option α) (h : isTrue (orCell a b) = true) :
+    isTrue a = true ∨ isTrue b = true := by
+  simp only [isTrue] at h ⊢
+  simp only [orCell, boolCell] at h
+  cases ha : truthOf a with
+  | none =>
+    rw [ha] at h
+    cases hb : truthOf b with
+    | none => rw [hb] at h; simp [or3, truthOf] at h
+    | some vb =>
+      rw [hb] at h
+      cases vb with
+      | false => simp [or3, truthOf, Scalar.truth_ofBool] at h
+      | true => exact .inr (by simpa using hb)
+  | some va =>
+    rw [ha] at h
+    cases va with
+    | true => exact .inl (by simpa using ha)
+    | false =>
+      cases hb : truthOf b with
+      | none => rw [hb] at h; simp [or3, truthOf] at h
+      | some vb =>
+        rw [hb] at h
+        cases vb with
+        | false => simp [or3, truthOf, Scalar.truth_ofBool] at h
+        | true => exact .inr (by simpa using hb)
+
+private theorem rangeLitsConflict_isSome_right {v₁ v₂ : Lit} (hc : rangeLitsConflict v₁ v₂ = true) :
+    (Scalar.ofLit (α := α) v₂).isSome = true := by
+  cases v₁ <;> cases v₂ <;> simp [rangeLitsConflict] at hc
+  · simp [Scalar.ofLit_bool]
+  · exact Scalar.ofLit_int_isSome _
+  · exact Scalar.ofLit_string_isSome _
+
+private theorem rangeLitsConflict_ne {v₁ v₂ : Lit} {x y : α}
+    (hc : rangeLitsConflict v₁ v₂ = true)
+    (h₁ : Scalar.ofLit v₁ = some x) (h₂ : Scalar.ofLit v₂ = some y) : x ≠ y := by
+  intro heq; subst heq
+  cases v₁ <;> cases v₂ <;> simp [rangeLitsConflict] at hc
+  · rw [Scalar.ofLit_bool] at h₁ h₂
+    exact hc (ofBool_inj (Option.some.inj (h₁.trans h₂.symm)))
+  · exact hc (Scalar.ofLit_int_inj _ _ _ h₁ h₂)
+  · exact hc (Scalar.ofLit_string_inj _ _ _ h₁ h₂)
+
+private theorem isTrue_asEqLit {db : Tables α} {S : Stack α} {c e : Expr} {v : Lit}
+    (has : asEqLit c = some (e, v)) (h : isTrue (evalExpr db S [] c) = true) :
+    ∃ x, evalExpr db S [] e = some x ∧ Scalar.ofLit v = some x := by
+  cases c with
+  | cmp op a b =>
+    cases op <;> try (simp [asEqLit] at has)
+    cases b with
+    | lit vb =>
+      simp only [asEqLit, Option.some.injEq, Prod.mk.injEq] at has
+      obtain ⟨rfl, rfl⟩ := has
+      simp only [evalExpr] at h
+      obtain ⟨x, y, hx, hy⟩ := isTrue_cmpCell_some h
+      rw [hx, hy] at h
+      simp [cmpCell, cmpVal, isTrue_ofBool] at h
+      subst h
+      exact ⟨x, hx, hy⟩
+    | _ =>
+      cases a with
+      | lit va =>
+        simp only [asEqLit, Option.some.injEq, Prod.mk.injEq] at has
+        obtain ⟨rfl, rfl⟩ := has
+        simp only [evalExpr] at h
+        obtain ⟨x, y, hx, hy⟩ := isTrue_cmpCell_some h
+        rw [hx, hy] at h
+        simp [cmpCell, cmpVal, isTrue_ofBool] at h
+        subst h
+        exact ⟨x, hy, hx⟩
+      | _ => simp [asEqLit] at has
+  | _ => simp [asEqLit] at has
+
+private theorem isTrue_of_asNeLit {db : Tables α} {S : Stack α} {c e : Expr} {v : Lit} {x y : α}
+    (has : asNeLit c = some (e, v))
+    (he : evalExpr db S [] e = some x) (hv : Scalar.ofLit v = some y) (hne : x ≠ y) :
+    isTrue (evalExpr db S [] c) = true := by
+  cases c with
+  | cmp op a b =>
+    cases op <;> try (simp [asNeLit] at has)
+    cases b with
+    | lit vb =>
+      simp only [asNeLit, Option.some.injEq, Prod.mk.injEq] at has
+      obtain ⟨rfl, rfl⟩ := has
+      simp [evalExpr, he, hv, cmpCell, cmpVal, isTrue_ofBool, hne]
+    | _ =>
+      cases a with
+      | lit va =>
+        simp only [asNeLit, Option.some.injEq, Prod.mk.injEq] at has
+        obtain ⟨rfl, rfl⟩ := has
+        change isTrue (cmpCell .ne (Scalar.ofLit va) (evalExpr db S [] _)) = true
+        rw [he, hv]
+        simp [cmpCell, cmpVal, isTrue_ofBool, Ne.symm hne]
+      | _ => simp [asNeLit] at has
+  | _ => simp [asNeLit] at has
+
+private theorem subsumesAtom_sound (db : Tables α) (S : Stack α) {s w : Expr}
+    (h : subsumesAtom s w = true) (hs : isTrue (evalExpr db S [] s) = true) :
     isTrue (evalExpr db S [] w) = true := by
-  unfold subsumes at h
-  rcases Bool.or_eq_true_iff.mp h with heq | hpat
-  · rw [← exprSynEq_eq s w heq]; exact hs
+  unfold subsumesAtom at h
+  rcases Bool.or_eq_true_iff.mp h with h12 | hpat
+  · rcases Bool.or_eq_true_iff.mp h12 with heq | hne
+    · rw [← exprSynEq_eq s w heq]; exact hs
+    · cases h1 : asEqLit s with
+      | none => rw [h1] at hne; cases hne
+      | some p1 =>
+        cases h2 : asNeLit w with
+        | none => rw [h1, h2] at hne; cases hne
+        | some p2 =>
+          rw [h1, h2] at hne
+          rcases Bool.and_eq_true_iff.mp hne with ⟨he, hc⟩
+          obtain ⟨x, hx, hv1⟩ := isTrue_asEqLit h1 hs
+          rw [exprSynEq_eq p1.1 p2.1 he] at hx
+          have hsome := rangeLitsConflict_isSome_right (α := α) hc
+          cases hv2 : Scalar.ofLit (α := α) p2.2 with
+          | none => rw [hv2] at hsome; cases hsome
+          | some y =>
+            exact isTrue_of_asNeLit h2 hx hv2 (rangeLitsConflict_ne hc hv1 hv2)
   · split at hpat
     · -- lt subsumes le
       rename_i a1 b1 a2 b2
@@ -1291,6 +1485,40 @@ private theorem subsumes_sound (db : Tables α) (S : Stack α) {s w : Expr}
       · rw [exprSynEq_eq b1 e hb] at hy
         simp [hy, isTrue_ofBool]
     · cases hpat
+
+private theorem subsumesOrRight_sound (db : Tables α) (S : Stack α) (s : Expr) :
+    ∀ w : Expr, subsumesOrRight s w = true → isTrue (evalExpr db S [] s) = true →
+      isTrue (evalExpr db S [] w) = true
+  | .or w₁ w₂, h, hs => by
+    simp only [subsumesOrRight, Bool.or_eq_true] at h
+    simp only [evalExpr]
+    rcases h with h₁ | h₂
+    · exact isTrue_orCell_l _ _ (subsumesOrRight_sound db S s w₁ h₁ hs)
+    · exact isTrue_orCell_r _ _ (subsumesOrRight_sound db S s w₂ h₂ hs)
+  | .col .., h, hs | .lit _, h, hs | .cmp .., h, hs | .arith .., h, hs
+  | .and .., h, hs | .not _, h, hs | .isNull _, h, hs | .isNotNull _, h, hs
+  | .caseWhen .., h, hs | .size _, h, hs | .abs _, h, hs | .strPred .., h, hs
+  | .fn .., h, hs | .countStar, h, hs | .agg .., h, hs | .exists _, h, hs
+  | .sub _, h, hs | .array _, h, hs =>
+    subsumesAtom_sound db S h hs
+
+private theorem subsumes_sound (db : Tables α) (S : Stack α) :
+    ∀ {s w : Expr}, subsumes s w = true → isTrue (evalExpr db S [] s) = true →
+      isTrue (evalExpr db S [] w) = true
+  | .or s₁ s₂, w, h, hs => by
+    simp only [subsumes, Bool.or_eq_true, Bool.and_eq_true] at h
+    rcases h with heq | ⟨h₁, h₂⟩
+    · rw [← exprSynEq_eq (.or s₁ s₂) w heq]; exact hs
+    · simp only [evalExpr] at hs
+      rcases isTrue_orCell_mp _ _ hs with hs₁ | hs₂
+      · exact subsumes_sound db S h₁ hs₁
+      · exact subsumes_sound db S h₂ hs₂
+  | .col .., _, h, hs | .lit _, _, h, hs | .cmp .., _, h, hs | .arith .., _, h, hs
+  | .and .., _, h, hs | .not _, _, h, hs | .isNull _, _, h, hs | .isNotNull _, _, h, hs
+  | .caseWhen .., _, h, hs | .size _, _, h, hs | .abs _, _, h, hs | .strPred .., _, h, hs
+  | .fn .., _, h, hs | .countStar, _, h, hs | .agg .., _, h, hs | .exists _, _, h, hs
+  | .sub _, _, h, hs | .array _, _, h, hs =>
+    subsumesOrRight_sound db S _ _ h hs
 
 private theorem holdsAll_filter_subsumed (db : Tables α) (S : Stack α) (c : Expr) (rest : List Expr) :
     holdsAll db S (c :: rest.filter (fun w => !subsumes c w)) = holdsAll db S (c :: rest) := by

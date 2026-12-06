@@ -27,5 +27,9 @@ name = "gremlin-spec"
 root = "GremlinSpec"
 
 [[lean_exe]]
+name = "gremlin-tests"
+root = "GremlinTests"
+
+[[lean_exe]]
 name = "flink-workload"
 root = "FlinkWorkload"

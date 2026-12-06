@@ -156,13 +156,20 @@ def checkRefIntegrityDdl (m : Mapping) (ddl : SqlDdl) : Except String Unit :=
     .error "missing NOT NULL / FOREIGN KEY DDL constraint for an edge mapping endpoint"
   else .ok ()
 
+/-- Static check that `ddl` enforces every `NOT NULL` column declared in `m.tables`. -/
+def checkNotNullDdl (m : Mapping) (ddl : SqlDdl) : Except String Unit :=
+  if !m.tables.all (fun tm => tm.columns.all fun cm => cm.nullable || ddlHasNotNull ddl tm.name cm.name) then
+    .error "missing NOT NULL DDL constraint for a non-nullable table column"
+  else .ok ()
+
 /-- Combined executable static validator checking mapping well-formedness (`validateMapping`),
-key discipline (`checkValidDbDdl`), and foreign-key referential integrity
-(`checkRefIntegrityDdl`). -/
+key discipline (`checkValidDbDdl`), foreign-key referential integrity (`checkRefIntegrityDdl`),
+and table-level `NOT NULL` column constraints (`checkNotNullDdl`). -/
 def checkMappingDdl (m : Mapping) (ddl : SqlDdl) : Except String Unit := do
   validateMapping m
   checkValidDbDdl m ddl
   checkRefIntegrityDdl m ddl
+  checkNotNullDdl m ddl
 
 /-- Does `ddl` enforce uniqueness of an edge mapping's source key tuple `em.sourceKey`
 in `em.table` (guaranteeing at most one outgoing edge per source key)? -/
@@ -212,7 +219,19 @@ theorem checkMappingDdl_refIntegrity {m : Mapping} {ddl : SqlDdl}
   have hv := checkMappingDdl_validateMapping h
   have hdb := checkMappingDdl_validDb h
   unfold checkMappingDdl at h
-  simpa [hv, hdb, bind, Except.bind] using h
+  rw [hv, hdb] at h
+  cases href : checkRefIntegrityDdl m ddl with
+  | error e => simp [href, bind, Except.bind] at h
+  | ok u => cases u; rfl
+
+theorem checkMappingDdl_notNull {m : Mapping} {ddl : SqlDdl}
+    (h : checkMappingDdl m ddl = .ok ()) :
+    checkNotNullDdl m ddl = .ok () := by
+  have hv := checkMappingDdl_validateMapping h
+  have hdb := checkMappingDdl_validDb h
+  have href := checkMappingDdl_refIntegrity h
+  unfold checkMappingDdl at h
+  simpa [hv, hdb, href, bind, Except.bind] using h
 
 /-! ## Soundness of DDL checkers -/
 
@@ -444,6 +463,19 @@ theorem ddl_embedGraph_wellFormed
     (satisfiesDdl_validDb (checkMappingDdl_validDb hchk) hsat)
     (satisfiesDdl_refIntegrity (checkMappingDdl_refIntegrity hchk) hsat)
 
+theorem satisfiesDdl_notNullDb {α : Type} {m : Mapping} {ddl : SqlDdl} {db : Tables α}
+    (hchk : checkNotNullDdl m ddl = .ok ()) (hsat : SatisfiesDdl db ddl) :
+    NotNullDb m db := by
+  unfold checkNotNullDdl at hchk
+  split at hchk
+  · cases hchk
+  · rename_i h
+    simp only [Bool.not_eq_true', Bool.not_eq_false, List.all_eq_true] at h
+    intro tm htm row hrow col hcol hnull
+    have hc := h tm htm col hcol
+    rw [hnull, Bool.false_or] at hc
+    exact satisfiesDdl_notNull_of_ddlHasNotNull hc hsat row hrow
+
 /-- **DDL-discharged End-to-End Compiler Verification (`ddl_compileOptimized_verified`):**
 Discharges both `ValidDb req.mapping db` and `RefIntegrity req.mapping db` in
 `compileOptimized_verified` purely from `checkMappingDdl req.mapping ddl = .ok ()`
@@ -458,7 +490,8 @@ theorem ddl_compileOptimized_verified {req : Request} {ddl : SqlDdl} {q' : Sql.Q
   obtain ⟨hc, hn, heval⟩ := compileOptimized_verified hcomp
   refine ⟨hc, hn, fun db hsat => heval db
     (satisfiesDdl_validDb (checkMappingDdl_validDb hddl) hsat)
-    (satisfiesDdl_refIntegrity (checkMappingDdl_refIntegrity hddl) hsat)⟩
+    (satisfiesDdl_refIntegrity (checkMappingDdl_refIntegrity hddl) hsat)
+    (satisfiesDdl_notNullDb (checkMappingDdl_notNull hddl) hsat)⟩
 
 /-- **DDL-discharged Full Cypher-to-Optimized-SQL Composition:**
 Discharges `ValidDb m db` and `RefIntegrity m db` in `end_to_end` from
@@ -481,6 +514,7 @@ theorem ddl_end_to_end
   end_to_end m db
     (satisfiesDdl_validDb (checkMappingDdl_validDb hddl) hsat)
     (satisfiesDdl_refIntegrity (checkMappingDdl_refIntegrity hddl) hsat)
+    (satisfiesDdl_notNullDb (checkMappingDdl_notNull hddl) hsat)
     params procs q helab hcomp helabCorrect hrun
 
 /-! ## Concrete Multi-Tenant Composite-Key Example -/

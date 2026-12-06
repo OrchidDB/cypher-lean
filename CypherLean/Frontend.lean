@@ -60,6 +60,7 @@ theorem frontend_end_to_end
     {params : List (String × Cypher.Value)} {checkAst : Option WireValue}
     {query : Cypher.Query} {plan : GraphIR.Plan} {sql : Sql.Query}
     (db : Tables Elaborate.CypherScalar) (hv : ValidDb m db) (href : RefIntegrity m db)
+    (hnn : NotNullDb m db)
     (procs : Cypher.Procs)
     (hcore : Elaborate.frontendCoreAst ast procedures params = .ok (some query))
     (helab : elaborateCypher m ast procedures params checkAst = .ok plan)
@@ -73,7 +74,7 @@ theorem frontend_end_to_end
         (Cypher.run ⟨Elaborate.embedGraph (graphOf m db), params, procs⟩ query)
         (some ((Sql.evalQuery db sql).map outS)) := by
   obtain ⟨contract, names, hrun⟩ := compileOptimized_verified hcomp
-  exact ⟨contract, names, hrun db hv href ▸ hcorrect (elaborateCypher_core hcore helab)⟩
+  exact ⟨contract, names, hrun db hv href hnn ▸ hcorrect (elaborateCypher_core hcore helab)⟩
 
 def compileCypherResponse (value : WireValue) : Except String WireValue := do
   let ast ← Cypher.Wire.field value "query"

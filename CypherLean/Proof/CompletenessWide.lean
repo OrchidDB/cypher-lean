@@ -776,6 +776,7 @@ theorem compileCypher_complete_node_where_return
 combines `compileCypher_complete_node_where_return` with `end_to_end_match_where_return`. -/
 theorem compileCypher_complete_and_correct_node_where_return
     (m : Mapping) (db : Tables CypherScalar) (hv : ValidDb m db) (href : RefIntegrity m db)
+    (hnn : NotNullDb m db)
     (params : List (String × Cypher.Value)) (procs : Cypher.Procs)
     (a L : String) (nm : NodeMapping) (pred : Option Cypher.Expr)
     (items : List Cypher.Item) (skip limit : Option Cypher.Expr)
@@ -795,7 +796,7 @@ theorem compileCypher_complete_and_correct_node_where_return
   have hnoAgg := nodeItems_noAgg hitemsOk
   have hnd : (items.map fun | .mk _ n _ => n).Nodup := hok.aliases_nodup
   exact ⟨sql', hcomp, fun hrun =>
-    end_to_end_match_where_return m db hv href params procs a [L] pred items skip limit
+    end_to_end_match_where_return m db hv href hnn params procs a [L] pred items skip limit
       hnoAgg hnd hcorePred hcoreItems hcomp hrun⟩
 
 /-! ## 2. Single-Hop + `WHERE` + `RETURN` + optional `DISTINCT` + optional `SKIP`/`LIMIT` -/
@@ -1173,6 +1174,7 @@ theorem compileCypher_complete_hop_where_return
 combines `compileCypher_complete_hop_where_return` with `end_to_end_match_hop_where_return`. -/
 theorem compileCypher_complete_and_correct_hop_where_return
     (m : Mapping) (db : Tables CypherScalar) (hv : ValidDb m db) (href : RefIntegrity m db)
+    (hnn : NotNullDb m db)
     (hval : validateMapping m = .ok ())
     (params : List (String × Cypher.Value)) (procs : Cypher.Procs)
     (a b L1 L2 R : String) (snm tnm : NodeMapping) (em : EdgeMapping)
@@ -1195,7 +1197,7 @@ theorem compileCypher_complete_and_correct_hop_where_return
   have hnoAgg := hopItems_noAgg hitemsOk
   have hnd : (items.map fun | .mk _ n _ => n).Nodup := hok.aliases_nodup
   exact ⟨sql', hcomp, fun hrun =>
-    end_to_end_match_hop_where_return m db hv href hval params procs
+    end_to_end_match_hop_where_return m db hv href hnn hval params procs
       a b hok.b_ne_a none ⟨by simp, by simp⟩ [L1] [L2] [R] .right (Or.inl rfl)
       pred items skip limit hnoAgg hnd hcorePred hcoreItems hcomp hrun⟩
 
@@ -1500,6 +1502,7 @@ combines `compileCypher_complete_return` with `end_to_end_return` with no extra
 `CoreExpr` hypothesis (all literals are unconditionally core). -/
 theorem compileCypher_complete_and_correct_return
     (m : Mapping) (db : Tables CypherScalar) (hv : ValidDb m db) (href : RefIntegrity m db)
+    (hnn : NotNullDb m db)
     (params : List (String × Cypher.Value)) (procs : Cypher.Procs)
     (items : List Cypher.Item) (skip limit : Option Cypher.Expr)
     (hok : ReturnLitFragmentOk items skip limit) :
@@ -1520,7 +1523,7 @@ theorem compileCypher_complete_and_correct_return
     rw [hl]
     exact CoreExpr.lit l
   exact ⟨sql', hcomp, fun hrun =>
-    end_to_end_return m db hv href params procs items skip limit
+    end_to_end_return m db hv href hnn params procs items skip limit
       hnoAgg hnd hcoreItems hcomp hrun⟩
 
 /-- A standalone COUNT(*) with a valid output alias compiles on every mapping. -/
@@ -1845,6 +1848,7 @@ combines `compileCypher_complete_unwind_return` with `end_to_end_unwind_return` 
 `CoreExpr` hypothesis (all literals, `v`, `v IS NULL`, and `v IS NOT NULL` are unconditionally core). -/
 theorem compileCypher_complete_and_correct_unwind_return
     (m : Mapping) (db : Tables CypherScalar) (hv : ValidDb m db) (href : RefIntegrity m db)
+    (hnn : NotNullDb m db)
     (params : List (String × Cypher.Value)) (procs : Cypher.Procs)
     (ls : List Cypher.Literal) (v : String)
     (items : List Cypher.Item) (skip limit : Option Cypher.Expr)
@@ -1878,7 +1882,7 @@ theorem compileCypher_complete_and_correct_unwind_return
       | isNullVar => exact CoreExpr.isNull (CoreExpr.var v)
       | isNotNullVar => exact CoreExpr.isNotNull (CoreExpr.var v)
   exact ⟨sql', hcomp, fun hrun =>
-    end_to_end_unwind_return m db hv href params procs (ls.map Cypher.Expr.lit) v
+    end_to_end_unwind_return m db hv href hnn params procs (ls.map Cypher.Expr.lit) v
       items skip limit hnoAgg hnd hcoreEs hcoreItems hcomp hrun⟩
 
 end CypherLean
