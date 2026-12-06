@@ -460,11 +460,40 @@ def compile_full_workload(
     exact_current_state: bool | None = None,
     max_shapes: int | None = None,
     min_frequency: int = 1,
+    soft_delete: bool = False,
+    state_ttl: str | None = None,
 ) -> dict[str, Any]:
-    """Analyze a full DML + SELECT PostgreSQL workload and compile the optimal Flink DAG."""
+    """Analyze a full DML + SELECT PostgreSQL workload and compile the optimal Flink DAG.
+
+    When `soft_delete=True`, fact tables with soft-delete columns (`deleted_at` / `is_deleted`)
+    and a timestamp watermark are planned as append-only streams (`FOR SYSTEM_TIME AS OF`
+    temporal joins + `AppendOnlyTopNFunction` = `O(K)` state) rather than retracting stream joins.
+    """
     analysis = analyze_sql_workload(sql_texts, initial_profiles=initial_profiles)
+    if soft_delete:
+        # Promote soft-delete fact tables (with a timestamp column and no hard DELETEs) to appendStream
+        # so Flink uses bounded `FOR SYSTEM_TIME AS OF` temporal joins and `AppendOnlyTopN` (O(K) state)!
+        soft_cols = {"deleted_at", "is_deleted", "archived_at"}
+        for tbl_meta in analysis["mapping"]["tables"]:
+            prof = analysis["profiles"].get(tbl_meta["name"])
+            if prof is None:
+                continue
+            cnames = {c["name"].lower() for c in prof.columns}
+            if prof.deletes == 0 and (cnames & soft_cols) and prof.watermark_col and prof.pk_join_targets == 0:
+                tbl_meta["stream"]["kind"] = "appendStream"
+                tbl_meta["stream"]["watermark"] = {
+                    "column": prof.watermark_col,
+                    "outOfOrdernessMs": 5000,
+                }
+                prof.inferred_kind = "appendStream"
+                prof.flink_strategy = (
+                    f"soft-delete appendStream (WATERMARK on {prof.watermark_col} → bounded temporalJoin + O(K) AppendOnlyTopN)"
+                )
+
     use_exact_current = (
-        analysis["has_mutable_dims"] if exact_current_state is None else exact_current_state
+        (False if soft_delete else analysis["has_mutable_dims"])
+        if exact_current_state is None
+        else exact_current_state
     )
 
     compiled = optimize_pg_workload_resilient(
@@ -488,10 +517,32 @@ def compile_full_workload(
         max_shapes=max_shapes,
         min_frequency=min_frequency,
     )
+    if state_ttl:
+        cfg_stmts = [
+            s for s in compiled.get("flinkConfigStatements", [])
+            if "table.exec.state.ttl" not in s
+        ]
+        cfg_stmts.append(f"SET 'table.exec.state.ttl' = '{state_ttl}';")
+        compiled["flinkConfigStatements"] = cfg_stmts
+    if soft_delete:
+        # Append partial indexes `WHERE "deleted_at" IS NULL` on PostgreSQL sinks that carry `deleted_at`
+        extra_ddls = []
+        for ddl in compiled.get("targetSinkDDLs", []):
+            extra_ddls.append(ddl)
+            if '"deleted_at"' in ddl and "CREATE TABLE" in ddl:
+                import re as _re
+                m_tbl = _re.search(r'CREATE TABLE IF NOT EXISTS\s+"([^"]+)"', ddl)
+                if m_tbl:
+                    sname = m_tbl.group(1)
+                    extra_ddls.append(
+                        f'CREATE INDEX IF NOT EXISTS "idx_{sname}_active" ON "{sname}" ("deleted_at") WHERE "deleted_at" IS NULL;'
+                    )
+        compiled["targetSinkDDLs"] = extra_ddls
     return {
         "analysis": analysis,
         "compiled": compiled,
         "exactCurrentState": use_exact_current,
+        "softDelete": soft_delete,
     }
 
 
@@ -509,7 +560,9 @@ def write_workload_artifacts(result: dict[str, Any], out_dir: Path) -> None:
         f"{comp['stats']['uniqueCompiledShapes']} unique shapes, {comp['stats']['passthroughQueries']} passthrough)",
         f"-- DAG: {comp['dagNodes']} nodes → {comp['dagSinks']} coalesced sinks",
         "-- ============================================================================\n",
-        "-- 1. Postgres-CDC Source Tables",
+        "-- 0. Flink Runtime & RocksDB State-Hygiene Configuration",
+        *comp.get("flinkConfigStatements", []),
+        "\n-- 1. Postgres-CDC Source Tables",
         *comp["flinkSourceDDLs"],
         "\n-- 2. Shared Intermediate Views (CSE)",
         *comp["flinkViewDDLs"],
@@ -605,6 +658,8 @@ def main() -> None:
     parser.add_argument("--target", default="postgres", choices=["postgres", "iceberg-duckdb", "iceberg-trino", "kafka-ksql"])
     parser.add_argument("--max-shapes", type=int, default=None, help="Cost-based budget: materialize at most N highest-impact query shapes")
     parser.add_argument("--min-frequency", type=int, default=1, help="Only materialize query shapes appearing at least K times")
+    parser.add_argument("--soft-delete", action="store_true", help="Treat soft-delete fact tables as appendStream (enables bounded temporalJoin + O(K) AppendOnlyTopN)")
+    parser.add_argument("--state-ttl", type=str, default=None, help="Override Flink table.exec.state.ttl (e.g. '7 d', '24 h')")
     args = parser.parse_args()
 
     sql_texts: list[str] = []
@@ -634,6 +689,8 @@ def main() -> None:
         target=args.target,
         max_shapes=args.max_shapes,
         min_frequency=args.min_frequency,
+        soft_delete=args.soft_delete,
+        state_ttl=args.state_ttl,
     )
     write_workload_artifacts(res, args.out_dir)
 

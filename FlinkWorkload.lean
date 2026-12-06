@@ -354,17 +354,44 @@ private def handleWorkload (raw : String) : Except String Json := do
       | some (.temporalJoin _ _ _ _ _ _ _ _ _) => "temporalJoin"
       | some (.topN _ _ _ _) => "topN"
       | _ => "other"
+    let sp : StateProfile := match mp.dag.toPlan s.nodeId with
+      | some fp => fp.stateProfile m
+      | none => { stateClass := "unknown", bounded := true, streamJoinCount := 0, hasCountDistinct := false, note := "" }
     Json.mkObj [
       ("tableName", Json.str s.spec.tableName),
       ("changelog", Json.str modeStr),
       ("primaryKey", Json.arr (s.spec.primaryKey.map Json.str).toArray),
       ("rootOp", Json.str opKind),
-      ("numCols", Json.num s.spec.columns.length)
+      ("numCols", Json.num s.spec.columns.length),
+      ("stateClass", Json.str sp.stateClass),
+      ("stateBounded", Json.bool sp.bounded),
+      ("streamJoinCount", Json.num sp.streamJoinCount),
+      ("hasCountDistinct", Json.bool sp.hasCountDistinct),
+      ("stateNote", Json.str sp.note)
     ]
+  let anyUnbounded := mp.dag.sinks.any fun s =>
+    match mp.dag.toPlan s.nodeId with
+    | some fp => !(fp.stateProfile m).bounded
+    | none => false
+  let anyCountDistinct := mp.dag.sinks.any fun s =>
+    match mp.dag.toPlan s.nodeId with
+    | some fp => (fp.stateProfile m).hasCountDistinct
+    | none => false
+  let flinkConfigStmts : List String :=
+    [ "SET 'state.backend.type' = 'rocksdb';"
+    , "SET 'state.backend.incremental' = 'true';"
+    , "SET 'table.exec.mini-batch.enabled' = 'true';"
+    , "SET 'table.exec.mini-batch.allow-latency' = '1 s';"
+    , "SET 'table.exec.mini-batch.size' = '5000';"
+    , "SET 'table.optimizer.agg-phase-strategy' = 'TWO_PHASE';"
+    ] ++
+    (if anyCountDistinct then ["SET 'table.optimizer.distinct-agg.split.enabled' = 'true';"] else []) ++
+    (if anyUnbounded then ["SET 'table.exec.state.ttl' = '7 d';"] else [])
   pure (Json.mkObj [
     ("dagNodes", Json.num mp.dag.nodes.size),
     ("dagSinks", Json.num mp.dag.sinks.length),
     ("sinkSummaries", Json.arr sinkSummaries.toArray),
+    ("flinkConfigStatements", Json.arr (flinkConfigStmts.map Json.str).toArray),
     ("flinkSourceDDLs", Json.arr (rendered.flinkSourceDDLs.map Json.str).toArray),
     ("flinkViewDDLs", Json.arr (rendered.flinkViewDDLs.map Json.str).toArray),
     ("flinkSinkDDLs", Json.arr (rendered.flinkSinkDDLs.map Json.str).toArray),

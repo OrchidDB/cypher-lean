@@ -527,6 +527,78 @@ def SinkSpec.isValid (s : SinkSpec) : Bool :=
   | .upsert pk => !pk.isEmpty && s.primaryKey == pk
   | .retract => !s.primaryKey.isEmpty
 
+/-- Static Flink RocksDB state-complexity profile for a compiled `FlinkPlan`. -/
+structure StateProfile where
+  /-- State complexity class (e.g. `O(W)_window_bounded`, `O(K)_append_topN`, `O(G)_upsert_agg`,
+  `O(N)_retract_topN`, `O(N)_stream_join`). -/
+  stateClass : String
+  /-- `true` iff RocksDB state is inherently bounded without requiring a lossy state TTL. -/
+  bounded : Bool
+  /-- Number of regular `streamJoin` operators in the plan (each holds both sides in RocksDB). -/
+  streamJoinCount : Nat
+  /-- Whether the plan contains a `COUNT(DISTINCT ...)` aggregate (maintains a per-group MapView). -/
+  hasCountDistinct : Bool
+  /-- Operator-level state guidance / warning. -/
+  note : String
+  deriving Repr, DecidableEq
+
+/-- Count regular `streamJoin` nodes inside a `FlinkPlan`. -/
+def FlinkPlan.streamJoinCount : FlinkPlan → Nat
+  | .scan _ => 0
+  | .filter _ i | .project _ i | .dedup i _ _ _ | .tumbleAgg i _ _ _ _
+  | .windowAgg i _ _ _ _ | .upsertAgg i _ _ | .topN i _ _ _ => i.streamJoinCount
+  | .temporalJoin _ p _ _ _ _ _ _ _ => p.streamJoinCount
+  | .temporalJoinView _ p b _ _ _ _ _ _ => p.streamJoinCount + b.streamJoinCount
+  | .intervalJoin _ l r _ _ _ _ _ _ _ _ _ => l.streamJoinCount + r.streamJoinCount
+  | .streamJoin _ l r _ _ _ => 1 + l.streamJoinCount + r.streamJoinCount
+
+/-- Check whether a `FlinkPlan` contains any `COUNT(DISTINCT ...)` partial aggregate. -/
+def FlinkPlan.hasCountDistinct : FlinkPlan → Bool
+  | .scan _ => false
+  | .filter _ i | .project _ i | .dedup i _ _ _ | .topN i _ _ _ => i.hasCountDistinct
+  | .temporalJoin _ p _ _ _ _ _ _ _ => p.hasCountDistinct
+  | .temporalJoinView _ p b _ _ _ _ _ _ => p.hasCountDistinct || b.hasCountDistinct
+  | .intervalJoin _ l r _ _ _ _ _ _ _ _ _ => l.hasCountDistinct || r.hasCountDistinct
+  | .streamJoin _ l r _ _ _ => l.hasCountDistinct || r.hasCountDistinct
+  | .tumbleAgg i _ _ _ ag | .windowAgg i _ _ _ ag | .upsertAgg i _ ag =>
+    i.hasCountDistinct || ag.any fun (a, _) => match a with | .countDistinct _ => true | _ => false
+
+/-- Classify a `FlinkPlan`'s RocksDB state footprint and safety. -/
+def FlinkPlan.stateProfile (m : Mapping) (p : FlinkPlan) : StateProfile :=
+  let sj := p.streamJoinCount
+  let cd := p.hasCountDistinct
+  let meta? := (p.inferMeta m).toOption
+  let isAppend : Bool := match meta? with | some mt => mt.changelog == .appendOnly | none => false
+  match p with
+  | .tumbleAgg _ _ _ _ _ | .windowAgg _ _ _ _ _ =>
+    { stateClass := "O(W)_window_bounded", bounded := sj == 0, streamJoinCount := sj, hasCountDistinct := cd,
+      note := if sj == 0 then "Watermark-evicted window state (bounded)" else s!"Windowed agg over {sj} streamJoin(s); set state.ttl" }
+  | .topN input _ _ lim =>
+    let inAppend : Bool := match (input.inferMeta m).toOption with | some mt => mt.changelog == .appendOnly | none => false
+    if inAppend && sj == 0 then
+      { stateClass := "O(K)_append_topN", bounded := true, streamJoinCount := 0, hasCountDistinct := cd,
+        note := s!"AppendOnlyTopNFunction: holds at most {lim} rows/partition (bounded)" }
+    else
+      { stateClass := "O(N)_retract_topN", bounded := false, streamJoinCount := sj, hasCountDistinct := cd,
+        note := s!"RetractableTopNFunction buffers all rows/partition ({sj} streamJoin(s)); use soft-delete appendStream + temporalJoin or set state.ttl" }
+  | .upsertAgg _ _ _ =>
+    if sj == 0 then
+      { stateClass := "O(G)_upsert_agg", bounded := !cd, streamJoinCount := 0, hasCountDistinct := cd,
+        note := if cd then "Bounded by group keys, but COUNT(DISTINCT) holds per-group MapView; enable mini-batch + distinct-agg.split" else "Bounded by distinct group key cardinality; enable mini-batch + TWO_PHASE" }
+    else
+      { stateClass := "O(N)_join_O(G)_agg", bounded := false, streamJoinCount := sj, hasCountDistinct := cd,
+        note := s!"Output is O(G), but {sj} upstream streamJoin(s) hold both sides in RocksDB; set state.ttl or use soft-delete temporalJoin" }
+  | _ =>
+    if sj > 0 then
+      { stateClass := "O(N)_stream_join", bounded := false, streamJoinCount := sj, hasCountDistinct := cd,
+        note := s!"{sj} regular streamJoin(s) hold both sides in RocksDB; set state.ttl or use soft-delete temporalJoin" }
+    else if isAppend then
+      { stateClass := "O(D)_temporal_or_stateless", bounded := true, streamJoinCount := 0, hasCountDistinct := cd,
+        note := "Append-only stateless / temporal dimension lookup (bounded)" }
+    else
+      { stateClass := "O(1)_stateless", bounded := true, streamJoinCount := 0, hasCountDistinct := cd,
+        note := "Stateless scan/filter/project" }
+
 /-! ## Watermark-gated streaming operational semantics -/
 
 /-- Tumbling window start `[ws, ws + sz)` for event timestamp `t` (Euclidean floor division). -/

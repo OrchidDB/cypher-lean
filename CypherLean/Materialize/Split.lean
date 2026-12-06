@@ -72,7 +72,10 @@ partial def isFlinkSafeExpr : Sql.Expr → Bool
     arms.all (fun (c, v) => isFlinkSafeExpr c && isFlinkSafeExpr v) && isFlinkSafeExpr d
   | .fn name args =>
     if name == "__pg_param" || name == "now" || name == "current_timestamp" ||
-       name == "current_date" || name == "random" then
+       name == "current_date" || name == "random" || name.startsWith "__pg_" ||
+       name == "jsonb_build_object" || name == "jsonb_typeof" || name == "split_part" ||
+       name == "array_position" || name == "bool_or" || name == "array_agg" ||
+       name == "jsonb_agg" || name == "string_agg" then
       false
     else args.all isFlinkSafeExpr
   | .array args => args.all isFlinkSafeExpr
@@ -1137,6 +1140,17 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
             (FlinkPlan.topN guardedProj partCols ob lim,
              adjCols ++ [{ name := "__rn", type := .int64, nullable := false }])
           | none => (rawProjFp, baseSinkCols)
+        -- Guard against poor flat `project` plans: do NOT materialize a multi-table `streamJoin`
+        -- into a flat wide table when the residual PG query has a non-indexable dynamic LIKE/ILIKE
+        -- (forces a full seq-scan over a wider materialized table and blows up RocksDB join state!).
+        let rec exprHasDynLike : Sql.Expr → Bool
+          | .fn n _ => n == "__pg_like" || n == "__pg_ilike" || n == "__pg_regex" || n == "__pg_iregex"
+          | .and a b | .or a b => exprHasDynLike a || exprHasDynLike b
+          | .not a => exprHasDynLike a
+          | _ => false
+        if topNOrd?.isNone && usedStreamJoin && remFilters.any exprHasDynLike then
+          { flink := none, postgres := q }
+        else
         let flinkPlan := if cfg.pruneColumns then pruneFlinkPlan (sinkCols.map (·.name)) rawFp else rawFp
         let inferredSinkMeta := (flinkPlan.inferMeta m).toOption
         let sink : SinkSpec := {

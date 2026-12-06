@@ -1090,6 +1090,7 @@ def optimize_pg_workload_resilient(
             "dagNodes": 0,
             "dagSinks": 0,
             "sinkSummaries": [],
+            "flinkConfigStatements": [],
             "flinkSourceDDLs": [],
             "flinkViewDDLs": [],
             "flinkSinkDDLs": [],
