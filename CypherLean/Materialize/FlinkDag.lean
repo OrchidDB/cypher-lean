@@ -812,7 +812,12 @@ private def tryCoalesceSink (cfg : MultiSplitConfig) (m : Mapping)
           (ag1, keyRenames, colsAfterKeys)
       let mergedPlan := FlinkPlan.tumbleAgg in1 rt1 gSz mergedGks mergedAggs
       let mergedPk := ["window_start", "window_end"] ++ mergedGks.map (·.2)
-      let mergedSink := { existing.sink with columns := mergedCols, primaryKey := mergedPk }
+      -- Order sink columns to match exact SELECT output order:
+      -- [window_start, window_end, window_time] ++ mergedGks ++ mergedAggs (Flink INSERT matches by position!)
+      let orderedNames := ["window_start", "window_end", "window_time"] ++
+        mergedGks.map (·.2) ++ mergedAggs.map (·.2)
+      let orderedCols := orderedNames.filterMap fun n => mergedCols.find? (·.name == n)
+      let mergedSink := { existing.sink with columns := orderedCols, primaryKey := mergedPk }
       let candPg' := rewriteResidualSelect candSink.tableName existing.sink.tableName aggRenames [] candPg
       some ({ existing with plan := mergedPlan, sink := mergedSink }, candPg', [])
     else none

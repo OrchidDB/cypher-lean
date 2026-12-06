@@ -194,9 +194,10 @@ structure RenderedMultiSplit where
   postgresQuerySQLs : List String
   deriving Repr
 
-/-- Validate and render a `MultiSplitPlan` for any `MaterializeTarget`
-(PostgreSQL, DuckDB + Iceberg, Trino + Iceberg, or Kafka + ksqlDB). -/
-def renderMultiSplitPlanFor (target : MaterializeTarget) (m : Mapping) (mp : MultiSplitPlan) :
+/-- Validate and render a `MultiSplitPlan` for any `MaterializeTarget` and `SourceConnector`
+(e.g. `SourceConnector.postgresCdc` consuming PostgreSQL WAL → Flink DAG → PostgreSQL JDBC sinks). -/
+def renderMultiSplitPlanFor (target : MaterializeTarget) (m : Mapping) (mp : MultiSplitPlan)
+    (source : SourceConnector := .kafka) :
     Except String RenderedMultiSplit := do
   -- 1. Validate every sink's reconstructed FlinkPlan via `inferMeta` and `SinkSpec.isValid`.
   for s in mp.dag.sinks do
@@ -207,7 +208,7 @@ def renderMultiSplitPlanFor (target : MaterializeTarget) (m : Mapping) (mp : Mul
       throw s!"invalid Flink sink '{s.spec.tableName}': updating changelog requires a non-empty PRIMARY KEY"
   -- 2. Render source DDLs (deduplicated).
   let srcDDLs : List String := mp.dag.sourceTables.filterMap fun tName =>
-    (findTable m tName).map fun tbl => renderFlinkSourceDDL tbl
+    (findTable m tName).map fun tbl => renderFlinkSourceDDLFor source tbl
   -- 3. Identify shared internal nodes (fan-out ≥ 2) OR versioned-view build sides of
   --    `temporalJoinView` (which Flink requires to be named views for `FOR SYSTEM_TIME AS OF`).
   let counts := mp.dag.refCounts

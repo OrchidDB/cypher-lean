@@ -1406,6 +1406,16 @@ def partialMaterializationRegressions : IO Unit := do
     require (Materialize.evalMultiSplitAt m db tsOf none mpSub == [qMq3, qFine].map (Sql.evalQuery db))
       "group-key subsumption coalesced DAG did not match batch SQL for both queries"
 
+    -- 14) Postgres-CDC Flink Source Connector (`pgoutput` + replication slot + PK + watermark):
+    let rendCdc ← Materialize.renderMultiSplitPlanFor
+      (.postgres) m mp (.postgresCdc "pg.internal" 5432 "app" "secret" "shop" "public" "cdc_")
+    let cdcSrc := String.intercalate "\n" rendCdc.flinkSourceDDLs
+    require ((cdcSrc.splitOn "'connector' = 'postgres-cdc'").length >= 2 &&
+      (cdcSrc.splitOn "'decoding.plugin.name' = 'pgoutput'").length >= 2 &&
+      (cdcSrc.splitOn "'slot.name' = 'cdc_orders'").length >= 2 &&
+      (cdcSrc.splitOn "'hostname' = 'pg.internal'").length >= 2)
+      s!"expected postgres-cdc source DDL:\n{cdcSrc}"
+
 def main : IO Unit := do
   let parser ← fixtures "tests/golden/parser.jsonl"
   for fixture in parser do
