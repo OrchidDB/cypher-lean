@@ -1,0 +1,216 @@
+---
+permalink: index.html
+eleventyImport:
+  collections: ["opt", "section"]
+---
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Query Optimization Catalog — relational, graph & streaming</title>
+<link rel="stylesheet" href="assets/site.css">
+</head>
+<body>
+{%- set C = catalog -%}
+<aside class="toc" aria-label="Contents">
+  <div class="toc-head">
+    <a href="#top" class="brand">Optimization<br>Catalog</a>
+    <input id="q" type="search" aria-label="Filter optimizations" placeholder="Filter… (id, name, system, symbol)" autocomplete="off">
+    <div class="toggles">
+      <label><input type="checkbox" id="f-gaps"> cypher-lean gaps only</label>
+      <label><input type="checkbox" id="f-ours"> cypher-lean supports</label>
+      <label><input type="checkbox" id="f-new"> research-added ids</label>
+    </div>
+    <div class="count"><span id="shown">{{ C.total }}</span> / {{ C.total }} optimizations</div>
+  </div>
+  <nav>
+    <a href="#overview">Overview</a>
+    {%- for s in collections.section | placement("top") %}<a href="#{{ s.fileSlug }}">{{ s.data.title }}</a>{% endfor %}
+    <a href="#coverage">Coverage by category</a>
+    <a href="#matrix">Full matrix</a>
+    {%- for s in collections.section | placement("middle") %}<a href="#{{ s.fileSlug }}">{{ s.data.title }}</a>{% endfor %}
+    <div class="toc-cats">
+    {%- for c in C.categories %}
+      <details><summary><a href="#cat-{{ c.key }}">{{ c.name }}</a> <small>{{ c.ids.length }}</small></summary>
+        {%- for o in c.ids %}<a class="toc-opt" data-id="{{ o.id }}" href="#{{ o.id }}">{{ o.name }}</a>{% endfor %}
+      </details>
+    {%- endfor %}
+    </div>
+    <a href="#systems">Systems</a>
+    {%- for s in collections.section | placement("end") %}<a href="#{{ s.fileSlug }}">{{ s.data.title }}</a>{% endfor %}
+  </nav>
+</aside>
+
+<main id="top">
+<header class="hero">
+  <p class="eyebrow">Relational · Graph · Streaming</p>
+  <h1>Query optimization catalog</h1>
+  <p class="lede">{{ C.total }} optimizations with examples across seven database systems and the cypher-lean compiler.
+    Compare what each system does and follow the implementation to its pinned source revision.</p>
+  <div class="legend">
+    <span><i class="s full">●</i> full</span><span><i class="s partial">◐</i> partial</span>
+    <span><i class="s none">○</i> none</span><span><i class="s na">–</i> n/a</span>
+  </div>
+</header>
+
+<section id="overview" class="band">
+  <h2>Overview</h2>
+  <div class="sys-cards">
+  {%- for s in systems %}
+    {%- set st = C.stats[s.col] %}
+    {%- set denom = st.full + st.partial + st.absent %}
+    <a class="sys-card{% if s.ours %} ours{% endif %}" href="#sys-{{ s.col }}">
+      <div class="sys-name">{{ s.label }}{% if s.ours %} <em>ours</em>{% endif %}</div>
+      <div class="sys-kind">{{ s.kind | join(" · ") }}</div>
+      <div class="bar" title="{{ st.full }} full · {{ st.partial }} partial · {{ st.absent }} none">
+        {%- if denom > 0 %}<b class="full" style="width:{{ (st.full / denom * 100) | round(1) }}%"></b><b class="partial" style="width:{{ (st.partial / denom * 100) | round(1) }}%"></b>{% endif -%}
+      </div>
+      <div class="nums"><strong>{{ st.full }}</strong> full · {{ st.partial }} partial · {{ st.absent }} none{% if st.na %} · {{ st.na }} n/a{% endif %}{% if st.unknown %} · {{ st.unknown }} unknown{% endif %}</div>
+    </a>
+  {%- endfor %}
+  </div>
+</section>
+
+{%- for s in collections.section | placement("top") %}
+<section id="{{ s.fileSlug }}" class="prose-section">
+  <h2>{{ s.data.title }}</h2>
+  <div class="prose">{{ s.content | safe }}</div>
+</section>
+{%- endfor %}
+
+<section id="coverage">
+  <h2>Coverage by category</h2>
+  <p class="note">Score = (full + ½·partial) ÷ reviewed, applicable optimizations in the category. A dash indicates no reviewed, applicable entries.</p>
+  <div class="scroll">
+  <table class="heat">
+    <thead><tr><th>Category</th>{% for s in systems %}<th class="{% if s.ours %}ours{% endif %}">{{ s.label }}</th>{% endfor %}</tr></thead>
+    <tbody>
+    {%- for c in C.categories %}
+      <tr><th><a href="#cat-{{ c.key }}">{{ c.name }}</a></th>
+      {%- for s in systems %}
+        {%- set cs = C.catStats[c.key][s.col] %}
+        {%- if cs.n > 0 %}{% set v = cs.score / cs.n %}
+        <td class="{% if s.ours %}ours{% endif %}" style="--v:{{ v }}" title="{{ s.label }} · {{ c.name }}: {{ cs.score }} / {{ cs.n }}">{{ v | pct }}</td>
+        {%- else %}<td class="empty{% if s.ours %} ours{% endif %}">–</td>{% endif %}
+      {%- endfor %}</tr>
+    {%- endfor %}
+    </tbody>
+  </table>
+  </div>
+</section>
+
+<section id="matrix">
+  <h2>Full matrix</h2>
+  <p class="note">Click a row to jump to its entry. Rows follow the active filters.</p>
+  <div class="scroll tall">
+  <table class="matrix">
+    <thead><tr><th>Optimization</th>{% for s in systems %}<th class="{% if s.ours %}ours{% endif %}">{{ s.label }}</th>{% endfor %}</tr></thead>
+    {%- for c in C.categories %}
+    <tbody>
+      <tr class="cat-row"><th colspan="{{ systems.length + 1 }}">{{ c.name }}</th></tr>
+      {%- for o in c.ids %}
+      <tr class="m-row" data-id="{{ o.id }}"><th><a href="#{{ o.id }}">{{ o.name }}</a><code>{{ o.id }}</code></th>
+        {%- for s in systems %}{% set b = o.best[s.col] %}<td class="s {{ b | replace('/', '') }}{% if s.ours %} ours{% endif %}" title="{{ s.label }}: {{ b }}">{{ b | glyph }}</td>{% endfor %}
+      </tr>
+      {%- endfor %}
+    </tbody>
+    {%- endfor %}
+  </table>
+  </div>
+</section>
+
+{%- for s in collections.section | placement("middle") %}
+<section id="{{ s.fileSlug }}" class="prose-section">
+  <h2>{{ s.data.title }}</h2>
+  <div class="prose">{{ s.content | safe }}</div>
+</section>
+{%- endfor %}
+
+{%- for c in C.categories %}
+<section class="category" id="cat-{{ c.key }}">
+  <h2><span class="cat-key">{{ c.key }}</span> {{ c.name }}</h2>
+  {%- set intro = collections.opt | byId("_" + c.key) %}
+  {%- if intro %}<div class="prose cat-intro">{{ intro.content | safe }}</div>{% endif %}
+
+  {%- for o in c.ids %}
+  {%- set doc = collections.opt | byId(o.id) %}
+  {%- set gap = (o.oursBest == "none" or o.oursBest == "partial") and o.othersAny > 0 %}
+  <article class="opt" id="{{ o.id }}" data-id="{{ o.id }}" data-gap="{{ gap }}" data-ours="{{ o.oursBest }}" data-new="{{ o.isNew }}">
+    <header>
+      <div class="opt-title">
+        <h3><a href="#{{ o.id }}">{{ (doc and doc.data.title) or o.name }}</a></h3>
+        <code class="oid">{{ o.id }}</code>{% if o.isNew %}<span class="badge">added by research</span>{% endif %}
+      </div>
+      <ol class="strip">
+        {%- for s in systems %}{% set b = o.best[s.col] %}<li class="s {{ b | replace('/', '') }}{% if s.ours %} ours{% endif %}" title="{{ s.label }}: {{ b }}"><span>{{ b | glyph }}</span>{{ s.label }}</li>{% endfor %}
+      </ol>
+    </header>
+
+    {%- if doc %}<div class="prose">{{ doc.content | safe }}</div>
+    {%- elif o.scope %}<div class="prose"><p>{{ o.scope | mdInline | safe }}</p></div>{% endif %}
+
+    {%- if o.impls.length %}
+    <details class="implementation-details">
+    <summary>Implementations and sources</summary>
+    <div class="impls">
+      {%- for im in o.impls %}{% for e in im.entries %}
+      <div class="impl{% if im.ours %} ours{% endif %}">
+        <div class="impl-sys"><i class="s {{ e.support }}">{{ (e.support if e.verified != false else "unknown") | glyph }}</i> {{ im.label }}
+          {%- if e.per %}<div class="per">{% for x in e.per %}<span>{{ x.label }}: {{ x.support }}</span>{% endfor %}</div>{% endif %}</div>
+        <div class="impl-body">
+          <div class="impl-name">{{ e.name }}{% if e.default %} <span class="dflt">{{ e.default }}</span>{% endif %}
+            {%- if im.ours and e.proved is defined %} <span class="proof p-{{ e.proved }}">{% if e.proved == true %}proved{% elif e.proved == "partial" %}partly proved{% else %}unproved{% endif %}</span>{% endif %}</div>
+          {%- if e.verified == false %}<div class="impl-notes"><strong>Evidence pending</strong></div>{% endif %}
+          {%- if e.summary %}<div class="impl-sum">{{ e.summary | mdInline | safe }}</div>{% endif %}
+          {%- if e.conditions %}<div class="impl-cond"><b>When:</b> {{ e.conditions | mdInline | safe }}</div>{% endif %}
+          {%- if e.notes %}<div class="impl-notes">{{ e.notes | mdInline | safe }}</div>{% endif %}
+          {%- if e.whereLinks.length %}<div class="where">{% for w in e.whereLinks %}{% if w.url %}<a href="{{ w.url }}" target="_blank" rel="noopener">{{ w.path }}</a>{% if w.symbol %}<span class="sym">:{{ w.symbol }}</span>{% endif %}{% else %}<span class="sym">{{ w.symbol }}</span>{% endif %}{% endfor %}</div>{% endif %}
+          {%- if im.ours and e.proofLinks.length %}<div class="where proofs">{% for p in e.proofLinks %}<a href="{{ p.url }}" target="_blank" rel="noopener">{{ p.symbol or p.path }}</a>{% endfor %}</div>{% endif %}
+          {%- if e.example %}<details class="ex"><summary>{{ im.label }} example</summary>{{ e.example | code(im.key) | safe }}</details>{% endif %}
+        </div>
+      </div>
+      {%- endfor %}{% endfor %}
+    </div>
+    </details>
+    {%- endif %}
+
+    {%- set ours = o.systems["cypher-lean"] %}
+    {%- if gap %}
+    <div class="gapnote"><b>cypher-lean gap.</b>
+      {%- for e in ours %}{% if e.gap %} {{ e.gap | mdInline | safe }}{% endif %}{% endfor %}
+</div>
+    {%- endif %}
+  </article>
+  {%- endfor %}
+</section>
+{%- endfor %}
+
+<section id="systems">
+  <h2>Systems</h2>
+  {%- for s in systems %}{% if s.version != "15" %}
+  {%- set m = C.meta[s.key] %}
+  <article class="sys" id="sys-{{ s.col }}">
+    {%- if s.key == "postgres" %}<span id="sys-postgres-15"></span>{% endif %}
+    <h3>{{ (m and m.display) or s.label }}</h3>
+    <p class="rev">
+      {%- if m and m.revision %}{{ m.revision }} · {% endif -%}
+      <a href="{{ s.repo }}/tree/{{ s.sha }}" target="_blank" rel="noopener">{{ s.repo | replace("https://github.com/", "") }}@{{ s.sha | truncate(10, true, "") }}</a>
+      {%- if s.key == "postgres" %}{% for pg in systems %}{% if pg.version == "15" %} · <a href="{{ pg.repo }}/tree/{{ pg.sha }}">PG 15 @ {{ pg.sha | truncate(10, true, "") }}</a>{% endif %}{% endfor %}{% endif %}</p>
+    {%- if m and m.architecture %}<div class="prose">{{ m.architecture | md | safe }}</div>{% else %}<p class="note">Research pending.</p>{% endif %}
+  </article>
+  {%- endif %}{% endfor %}
+</section>
+
+{%- for s in collections.section | placement("end") %}
+<section id="{{ s.fileSlug }}" class="prose-section">
+  <h2>{{ s.data.title }}</h2>
+  <div class="prose">{{ s.content | safe }}</div>
+</section>
+{%- endfor %}
+
+<footer>Generated with Eleventy from composable markdown (<code>content/</code>) and source-grounded research data (<code>research/*.json</code>).</footer>
+</main>
+<script src="assets/site.js"></script>
+</body>
+</html>

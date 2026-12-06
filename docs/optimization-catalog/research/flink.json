@@ -1,0 +1,2897 @@
+{
+  "system": "flink",
+  "display": "Apache Flink SQL",
+  "kind": [
+    "streaming",
+    "relational"
+  ],
+  "checkout": "~/orchiddb/db-sources/flink",
+  "revision": "master @ b285dbd808 (2026-12-06)",
+  "architecture": "Flink SQL builds on Calcite and runs separate rule programs for batch and continuous queries. Its stream program lowers logical operators to physical stream nodes, infers changelog modes, and performs physical rewrites where the query and configuration permit them. Source capabilities govern scan pushdown, and sink capabilities govern the accepted changelog. Local/global aggregation and mini-batching reduce shuffle and state access at the cost of buffering latency.\n\nSee the [Flink SQL performance tuning guide](https://nightlies.apache.org/flink/flink-docs-stable/docs/dev/table/tuning/) for configuration examples.",
+  "entries": [
+    {
+      "id": "expr.const-fold",
+      "support": "full",
+      "name": "ReduceExpressionsRule + ExpressionReducer (code-generated constant evaluation)",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/FlinkStreamRuleSets.scala:REDUCE_EXPRESSION_RULES (FILTER/PROJECT/CALC/JOIN_REDUCE_EXPRESSIONS)",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/codegen/ExpressionReducer.scala"
+      ],
+      "summary": "Calcite's ReduceExpressionsRule family folds deterministic constant sub-expressions; Flink plugs in its own RexExecutor (ExpressionReducer) that code-generates and runs the constant expressions with Flink's runtime semantics.",
+      "conditions": "Deterministic calls only; runs in DEFAULT_REWRITE and again in PREDICATE_PUSHDOWN (FILTER_PREPARE_RULES).",
+      "default": "always",
+      "example": "-- before\nSELECT a FROM T WHERE b > 1 + 2 * 3\n-- after (Calc)\nCalc(select=[a], where=[>(b, 7)])",
+      "notes": "both. Calcite-inherited rule; Flink-specific executor.",
+      "verified": true
+    },
+    {
+      "id": "expr.bool-simplify",
+      "support": "full",
+      "name": "SimplifyFilterConditionRule / SimplifyJoinConditionRule (RexSimplify)",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/SimplifyFilterConditionRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/SimplifyJoinConditionRule.java"
+      ],
+      "summary": "Applies Calcite RexSimplify plus Flink's FlinkRexUtil.simplify on filter and join conditions (x = 1 AND FALSE -> FALSE, dedupe a=b AND b=a). SimplifyFilterConditionRule.EXTENDED also simplifies inside RexSubQuery before subquery removal.",
+      "conditions": "Runs in SEMI_JOIN_RULES (EXTENDED), DEFAULT_REWRITE and FILTER_PREPARE phases.",
+      "default": "always",
+      "notes": "both. Builds on Calcite RexSimplify.",
+      "verified": true
+    },
+    {
+      "id": "expr.null-simplify",
+      "support": "partial",
+      "name": "RexSimplify null handling + JoinDeriveNullFilterRule",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/SimplifyFilterConditionRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/JoinDeriveNullFilterRule.java"
+      ],
+      "summary": "IS NULL / IS NOT NULL folding on NOT NULL columns comes from Calcite RexSimplify (nullability-aware). Flink additionally injects IS NOT NULL on inner equi-join keys when stats say the null count is large (see pred.join-derive).",
+      "default": "always",
+      "notes": "both (null-filter derivation is batch only).",
+      "verified": true
+    },
+    {
+      "id": "expr.contradiction",
+      "support": "full",
+      "name": "ReduceExpressions -> empty Values + PruneEmptyRules",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/FlinkStreamRuleSets.scala:PRUNE_EMPTY_RULES",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/FlinkStreamRuleSets.scala:REDUCE_EXPRESSION_RULES"
+      ],
+      "summary": "Filters reduced to FALSE become empty Values (Calcite ReduceExpressionsRule), then PruneEmptyRules propagate emptiness through project/filter/union/intersect/minus/sort/aggregate/join; AGGREGATE_VALUES turns a global agg over empty input into default literals (COUNT(*)=0).",
+      "default": "always",
+      "example": "-- before\nSELECT COUNT(*) FROM T WHERE 1 = 0\n-- after\nValues(tuples=[[{ 0 }]])",
+      "notes": "both. Calcite rules.",
+      "verified": true
+    },
+    {
+      "id": "expr.redundant-pred",
+      "support": "full",
+      "name": "SimplifyJoinConditionRule / RexSimplify dedup",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/SimplifyJoinConditionRule.java"
+      ],
+      "summary": "Removes duplicate conjuncts such as a=b AND b=a in join conditions; RexSimplify removes duplicate conjuncts in filters.",
+      "default": "always",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "expr.transitive-pred",
+      "support": "partial",
+      "name": "JoinConditionEqualityTransferRule / RewriteMultiJoinConditionRule",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/logical/JoinConditionEqualityTransferRule.scala",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/RewriteMultiJoinConditionRule.java",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/FlinkBatchRuleSets.scala:JOIN_COND_EQUAL_TRANSFER_RULES"
+      ],
+      "summary": "JoinConditionEqualityTransferRule rewrites l_a = r_b AND l_a = r_c into l_a = r_b AND r_b = r_c so r_b = r_c can be pushed into the right input. RewriteMultiJoinConditionRule adds the transitive closure of equi-join predicates on a MultiJoin before join reorder. FlinkFilterJoinRule pushes a one-sided constant predicate across an equi-join to the other side (a1 = a2 AND a1 = 2 -> a2 = 2).",
+      "conditions": "Equality transfer phase is batch only (JOIN_REWRITE program); MultiJoin closure only when join reorder is enabled. Calcite's JoinPushTransitivePredicatesRule is not registered.",
+      "default": "always (batch); join-reorder closure: config table.optimizer.join-reorder-enabled",
+      "example": "-- before\nSELECT * FROM l JOIN r ON l.a = r.b AND l.a = r.c\n-- after\nJoin(cond=[=(a, b)])\n  Scan(l)\n  Calc(where=[=(b, c)]) -- pushed into right input\n    Scan(r)",
+      "notes": "batch for JoinConditionEqualityTransferRule; both for FlinkFilterJoinRule cross-side constant push.",
+      "verified": true
+    },
+    {
+      "id": "expr.in-list",
+      "support": "full",
+      "name": "ConvertToNotInOrInRule + SEARCH/Sarg codegen",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/logical/ConvertToNotInOrInRule.scala",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/codegen/calls/SearchOperatorGen.scala"
+      ],
+      "summary": "Converts cascades of OR'ed equalities on the same operand into IN and AND'ed inequalities into NOT IN; SEARCH(Sarg) predicates are code-generated as hash-set lookups / range checks.",
+      "conditions": "Threshold of number of disjuncts in rule (THRESHOLD constants in rule).",
+      "default": "always",
+      "example": "-- before\nWHERE (x = 1 OR x = 2 OR x = 3 OR x = 4) AND y = 5\n-- after\nWHERE x IN (1, 2, 3, 4) AND y = 5",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "expr.like-range",
+      "support": "partial",
+      "name": "LikeCallGen pattern specialisation",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/codegen/calls/LikeCallGen.scala"
+      ],
+      "summary": "No planner rewrite of LIKE to ranges, but codegen specialises simple patterns ('abc%' -> startsWith, '%abc' -> endsWith, '%abc%' -> contains, no wildcard -> equals) instead of regex.",
+      "conditions": "Only simple patterns without escapes in middle.",
+      "default": "always",
+      "notes": "both. Runtime/codegen only; no source range pushdown.",
+      "verified": true
+    },
+    {
+      "id": "expr.range-merge",
+      "support": "partial",
+      "name": "Calcite RexSimplify Sarg (SEARCH) building",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/SimplifyFilterConditionRule.java",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/FlinkStreamRuleSets.scala:REDUCE_EXPRESSION_RULES"
+      ],
+      "summary": "Range conjunctions/disjunctions on the same column are merged into SEARCH(Sarg) by Calcite RexSimplify/ReduceExpressions; Flink codegen evaluates Sarg.",
+      "default": "always",
+      "notes": "both. Calcite-inherited.",
+      "verified": true
+    },
+    {
+      "id": "expr.case-simplify",
+      "support": "full",
+      "name": "SimplifyCoalesceWithEquiJoinConditionRule + RexSimplify",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/SimplifyCoalesceWithEquiJoinConditionRule.java"
+      ],
+      "summary": "Calcite simplifies CASE/COALESCE; Flink adds a rule that drops redundant equi-join key references in COALESCE above outer/inner joins (common after USING / FULL-JOIN-style key merging).",
+      "conditions": "Project/Calc on top of a non-FULL equi-join.",
+      "default": "always",
+      "example": "-- ON a.k = b.k (LEFT JOIN)\n-- before\nSELECT COALESCE(b.k, a.k) ...\n-- after\nSELECT a.k ...",
+      "notes": "both. Task brief mentions RemoveUnreachableCoalesceArgumentsRule: no file of that name exists in this checkout; the COALESCE logic lives in SimplifyCoalesceWithEquiJoinConditionRule.",
+      "verified": true
+    },
+    {
+      "id": "expr.cast-simplify",
+      "support": "partial",
+      "name": "RexSimplify cast removal + JoinConditionTypeCoerceRule",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/JoinConditionTypeCoerceRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/SimplifyJoinConditionRule.java"
+      ],
+      "summary": "RexSimplify folds/removes redundant casts (CAST('123' AS INT) -> 123). JoinConditionTypeCoerceRule coerces join-key types so equi-conditions remain hashable equi-keys rather than casts.",
+      "default": "always",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "expr.cse",
+      "support": "partial",
+      "name": "Codegen reusable expressions; PythonCalcSplitRule.PROJECTION_CSE / CONDITION_PROJECTION_CSE",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/FlinkStreamRuleSets.scala:LOGICAL_REWRITE (PythonCalcSplitRule.PROJECTION_CSE, CONDITION_PROJECTION_CSE)",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/nodes/exec/utils/PythonCallDeduplicator.java"
+      ],
+      "summary": "Calc merging keeps shared sub-expressions in one RexProgram (computed once); for Python UDFs, identical deterministic calls shared by condition and projection are deduplicated. Remote-call CSE rules (RemoteCalcProjectionCseRule etc.) exist in the source tree.",
+      "conditions": "Deterministic calls only.",
+      "default": "always",
+      "notes": "both. RemoteCalc*Cse rules exist under plan/rules/logical but are not listed in the main stream/batch rule sets (registration not found).",
+      "verified": true
+    },
+    {
+      "id": "expr.arith-simplify",
+      "support": "partial",
+      "name": "Calcite RexSimplify",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/FlinkStreamRuleSets.scala:REDUCE_EXPRESSION_RULES"
+      ],
+      "summary": "Basic arithmetic identities via Calcite RexSimplify; no Flink-specific comparison rearrangement (x+1>5 -> x>4) found.",
+      "default": "always",
+      "notes": "both. Calcite-inherited only.",
+      "verified": true
+    },
+    {
+      "id": "expr.monotonic",
+      "support": "full",
+      "name": "FlinkRelMdModifiedMonotonicity",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/metadata/FlinkRelMdModifiedMonotonicity.scala",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/utils/RankProcessStrategy.java:analyzeRankProcessStrategies"
+      ],
+      "summary": "Derives per-column update monotonicity (CONSTANT / INCREASING / DECREASING / NOT_MONOTONIC) of a changelog through Calc, Agg (e.g. COUNT/SUM of positives increase), Join, Union etc. Used to choose UpdateFastStrategy for Top-N over updating input and in time-attribute reasoning.",
+      "default": "always",
+      "example": "-- input: SELECT cat, item, COUNT(*) cnt FROM clicks GROUP BY cat, item (cnt increasing)\nSELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY cat ORDER BY cnt DESC) rn FROM v) WHERE rn <= 3\n-- Rank(strategy=[UpdateFastStrategy[0,1]]) instead of RetractStrategy",
+      "notes": "stream",
+      "verified": true
+    },
+    {
+      "id": "expr.param-fold",
+      "support": "none",
+      "name": "Dynamic (query-start) functions in batch",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/codegen/ExpressionReducer.scala:reduce"
+      ],
+      "summary": "Batch evaluation of query-start expressions is separate from folding client bind parameters into an optimized plan. The covered planner rules did not expose a bind-parameter folding path.",
+      "default": "always",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-project",
+      "support": "full",
+      "name": "FlinkFilterProjectTransposeRule",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/FlinkFilterProjectTransposeRule.java",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/FlinkStreamRuleSets.scala:FILTER_RULES"
+      ],
+      "summary": "Pushes filters below projections (copy of Calcite's FilterProjectTransposeRule with Flink fixes for non-deterministic/time-indicator expressions).",
+      "default": "always",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-join",
+      "support": "full",
+      "name": "FlinkFilterJoinRule (FILTER_INTO_JOIN, JOIN_CONDITION_PUSH)",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/FlinkFilterJoinRule.java"
+      ],
+      "summary": "Copy of Calcite FilterJoinRule extended to push predicates that reference only the join-key side to the other side of inner/left/right joins (a1 = a2 AND a1 = 2 pushes a2 = 2 too). Does not push into event-time temporal joins.",
+      "conditions": "Outer-join aware (only suitable predicates to null-generating side).",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM T1 JOIN T2 ON a1 = a2 AND a1 = 2\n-- after\nJoin(cond=[=(a1, a2)])\n  Calc(where=[=(a1, 2)]) Scan(T1)\n  Calc(where=[=(a2, 2)]) Scan(T2)",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-agg",
+      "support": "full",
+      "name": "CoreRules.FILTER_AGGREGATE_TRANSPOSE",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/FlinkStreamRuleSets.scala:FILTER_RULES"
+      ],
+      "summary": "Calcite rule: filters on grouping keys are pushed below aggregates.",
+      "default": "always",
+      "notes": "both. Calcite-inherited.",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-setop",
+      "support": "full",
+      "name": "CoreRules.FILTER_SET_OP_TRANSPOSE",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/FlinkStreamRuleSets.scala:FILTER_RULES"
+      ],
+      "summary": "Calcite rule: filters pushed into UNION/INTERSECT/EXCEPT branches.",
+      "default": "always",
+      "notes": "both. Calcite-inherited.",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-window",
+      "support": "none",
+      "name": "-",
+      "where": [],
+      "summary": "No filter/over-window transpose rule is registered (Calcite FILTER_WINDOW_TRANSPOSE absent); Rank only gets projection transpose (CalcRankTransposeRule).",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-scan",
+      "support": "full",
+      "name": "PushFilterIntoTableSourceScanRule / PushFilterInCalcIntoTableSourceScanRule (SupportsFilterPushDown)",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/PushFilterIntoTableSourceScanRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/PushFilterIntoSourceScanRuleBase.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/PushFilterInCalcIntoTableSourceScanRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/abilities/source/FilterPushDownSpec.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/abilities/source/MetadataFilterPushDownSpec.java"
+      ],
+      "summary": "Converts conjuncts to ResolvedExpressions and offers them to a connector implementing SupportsFilterPushDown; accepted predicates are recorded as a FilterPushDownSpec in the source digest and remaining ones kept in a Filter/Calc. A late stream rewrite re-tries pushdown from Calc after watermark push-down; metadata-column filters have their own spec.",
+      "conditions": "Source must implement SupportsFilterPushDown; partition predicates are pushed first (PUSH_PARTITION_DOWN_RULES runs before PUSH_FILTER_DOWN_RULES).",
+      "default": "always (connector dependent)",
+      "example": "-- before\nCalc(where=[>(amount, 10)])\n  TableSourceScan(table=[[orders]])\n-- after\nTableSourceScan(table=[[orders, filter=[>(amount, 10)]]])",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-cte",
+      "support": "partial",
+      "name": "View / WITH inlining",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java:convertWith",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/FlinkStreamRuleSets.scala",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/FlinkBatchRuleSets.scala"
+      ],
+      "summary": "WITH references become relational subtrees. Ordinary filter pushdown applies to these inlined copies where the intervening operators permit it.",
+      "default": "always",
+      "notes": "Does not establish a plan rule that feeds consumer predicates into a shared, explicitly materialized CTE.",
+      "verified": true
+    },
+    {
+      "id": "pred.pullup",
+      "support": "partial",
+      "name": "SubQueryDecorrelator correlation-condition pull-up",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/SubQueryDecorrelator.java"
+      ],
+      "summary": "SubQueryDecorrelator pulls correlated (equi and non-equi) predicates out of a RexSubQuery tree so they become join conditions; no general filter pull-up.",
+      "default": "always",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "pred.join-derive",
+      "support": "full",
+      "name": "JoinDependentConditionDerivationRule + JoinDeriveNullFilterRule",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/JoinDependentConditionDerivationRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/JoinDeriveNullFilterRule.java"
+      ],
+      "summary": "Derives single-side OR filters from a disjunctive join condition so they push into inputs. In batch, JoinDeriveNullFilterRule adds IS NOT NULL on inner equi-join keys whose column null count (from stats) exceeds JOIN_NULL_FILTER_THRESHOLD (2,000,000) to avoid null-key skew.",
+      "conditions": "Null filter needs column statistics; batch only.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM A, B WHERE A.f1 = B.f1 AND ((A.f2 = 'aaa1' AND B.f2 = 'bbb1') OR (A.f2 = 'aaa2' AND B.f2 = 'bbb2'))\n-- after: additionally\n  AND (A.f2 = 'aaa1' OR A.f2 = 'aaa2') AND (B.f2 = 'bbb1' OR B.f2 = 'bbb2')",
+      "notes": "both (dependent condition); batch (null filter).",
+      "verified": true
+    },
+    {
+      "id": "pred.reorder",
+      "support": "none",
+      "name": "-",
+      "where": [],
+      "summary": "No selectivity-based conjunct reordering found.",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "pred.or-expansion",
+      "support": "partial",
+      "name": "JoinDependentConditionDerivationRule (OR factoring)",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/JoinDependentConditionDerivationRule.java"
+      ],
+      "summary": "Extracts per-side disjunctions from OR join conditions; no OR-to-UNION ALL expansion.",
+      "default": "always",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "proj.prune",
+      "support": "full",
+      "name": "Projection pushdown (Calcite transposes + PushProjectIntoTableSourceScanRule + PruneCountStarInputRule)",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/FlinkStreamRuleSets.scala:PROJECT_RULES",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/PushProjectIntoTableSourceScanRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/PruneCountStarInputRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/ProjectWindowTableFunctionTransposeRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/ProjectSemiAntiJoinTransposeRule.java"
+      ],
+      "summary": "Projects are pushed through filters, joins, semi/anti joins, MultiJoin, set ops, window TVFs and snapshots and finally into sources implementing SupportsProjectionPushDown (incl. nested fields and metadata columns). COUNT(*) without keys reads a constant column only.",
+      "default": "always",
+      "example": "-- before\nSELECT COUNT(*) FROM T\n-- after\nAggregate(COUNT())\n  Project($f0=[0])\n    TableSourceScan(table=[[T, project=[]]])",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "proj.merge",
+      "support": "full",
+      "name": "FlinkProjectMergeRule / FlinkCalcMergeRule / PROJECT_REMOVE / FlinkLogicalCalcRemoveRule",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/FlinkProjectMergeRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/FlinkCalcMergeRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/FlinkLogicalCalcRemoveRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/physical/stream/StreamPhysicalCalcRemoveRule.java"
+      ],
+      "summary": "Merges adjacent projections/calcs (refusing merges that would duplicate non-deterministic calls) and removes trivial calcs at logical and stream-physical level.",
+      "default": "always",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "proj.late-mat",
+      "support": "none",
+      "name": "-",
+      "where": [],
+      "summary": "No late materialization.",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "proj.unused-cte",
+      "support": "full",
+      "name": "Inlining + pruning",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java:convertWith"
+      ],
+      "summary": "The SQL-to-relational converter starts from the WITH body. An unused CTE has no producer in the converted relational plan.",
+      "default": "always",
+      "verified": true
+    },
+    {
+      "id": "proj.expr-pushdown",
+      "support": "full",
+      "name": "JOIN_PUSH_EXPRESSIONS, nested-field transposes, computed-column/watermark pushdown",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/FlinkStreamRuleSets.scala:PREDICATE_SIMPLIFY_EXPRESSION_RULES (CoreRules.JOIN_PUSH_EXPRESSIONS)",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/ProjectNestedFieldJoinTransposeRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/ProjectNestedFieldFilterTransposeRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/PushWatermarkIntoTableSourceScanAcrossCalcRule.java"
+      ],
+      "summary": "Join-key expressions are pushed into join inputs as computed columns; nested field accesses are flattened below joins/filters so only accessed leaves are shuffled and kept in state; rowtime computed columns are pushed into sources with the watermark.",
+      "default": "always",
+      "example": "-- before\nProject(x=[$1.a.b])\n  Join(=($0, $2))\n    Scan(id, s ROW(a ROW(b,c), d))\n-- after\nProject(x=[$1])\n  Join(=($0, $2))\n    Project(id, $f1=[$1.a.b])\n      Scan(...)",
+      "notes": "both (nested-field join transpose registered in stream PROJECT_RULES; batch has the filter variant).",
+      "verified": true
+    },
+    {
+      "id": "subq.exists-semijoin",
+      "support": "full",
+      "name": "FlinkSubQueryRemoveRule / FlinkRewriteSubQueryRule",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/logical/FlinkSubQueryRemoveRule.scala",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/FlinkRewriteSubQueryRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/SubQueryDecorrelator.java"
+      ],
+      "summary": "IN / EXISTS subqueries in WHERE become SEMI joins (correlated ones via SubQueryDecorrelator, supporting non-equi correlation). FlinkRewriteSubQueryRule first turns (SELECT COUNT(*) ...) > 0 into EXISTS.",
+      "conditions": "Subqueries in filter conditions; others go through Calcite *_SUB_QUERY_TO_CORRELATE + decorrelation.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM T1 WHERE (SELECT COUNT(*) FROM T2 WHERE T2.k = T1.k) > 0\n-- after\nJoin(joinType=[LeftSemiJoin], where=[=(k, k0)])",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "subq.notexists-antijoin",
+      "support": "full",
+      "name": "FlinkSubQueryRemoveRule (null-aware NOT IN)",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/logical/FlinkSubQueryRemoveRule.scala"
+      ],
+      "summary": "NOT EXISTS -> ANTI join; NOT IN -> null-aware ANTI join whose condition is expanded to (a=b OR (a=b) IS NULL) per key.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM A WHERE A.a1 NOT IN (SELECT B.b1 FROM B WHERE B.b2 = A.a2)\n-- after\nJoin(joinType=[LeftAntiJoin], where=[AND(OR(=(a1,b1), IS NULL(=(a1,b1))), =(b2,a2))])",
+      "notes": "both. Stream anti join keeps state for both sides (StreamingSemiAntiJoinOperator).",
+      "verified": true
+    },
+    {
+      "id": "subq.scalar-decorrelate",
+      "support": "full",
+      "name": "FlinkDecorrelateProgram (Calcite RelDecorrelator) + SubQueryDecorrelator",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/optimize/program/FlinkDecorrelateProgram.scala",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/SubQueryDecorrelator.java"
+      ],
+      "summary": "Correlated scalar subqueries are turned into Correlate (Calcite *_SUB_QUERY_TO_CORRELATE) and decorrelated with Calcite's RelDecorrelator into joins + aggregates.",
+      "default": "always",
+      "notes": "both. Mostly Calcite-inherited.",
+      "verified": true
+    },
+    {
+      "id": "subq.lateral-decorrelate",
+      "support": "partial",
+      "name": "FlinkDecorrelateProgram; Correlate kept for table functions",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/optimize/program/FlinkDecorrelateProgram.scala",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/JoinTableFunctionScanToCorrelateRule.java"
+      ],
+      "summary": "General LATERAL subqueries are decorrelated by RelDecorrelator; LATERAL TABLE(udtf) stays a Correlate operator (nested-loop per row), which is the intended physical form.",
+      "default": "always",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "subq.uncorrelated-once",
+      "support": "partial",
+      "name": "Single-row join (batch)",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/physical/batch/BatchPhysicalSingleRowJoinRule.scala"
+      ],
+      "summary": "Uncorrelated scalar subqueries become a join with a single-row input; batch plans it as a broadcast nested-loop join. In streaming it is a regular join that must handle updates of the scalar.",
+      "default": "always",
+      "notes": "batch (single-row NLJ); stream uses regular join.",
+      "verified": true
+    },
+    {
+      "id": "subq.cache",
+      "support": "none",
+      "name": "-",
+      "where": [],
+      "summary": "No per-parameter memoization of correlated subqueries.",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "subq.magic-decorrelate",
+      "support": "none",
+      "name": "-",
+      "where": [],
+      "summary": "Not implemented.",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "subq.any-all",
+      "support": "partial",
+      "name": "Calcite SubQueryRemoveRule for SOME/ALL",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/FlinkStreamRuleSets.scala:TABLE_SUBQUERY_RULES",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/FlinkBatchRuleSets.scala:TABLE_SUBQUERY_RULES"
+      ],
+      "summary": "Both rule sets register Calcite filter, project and join subquery conversion. Flink-specific semijoin rules handle supported IN/EXISTS shapes, with other quantified cases dependent on Calcite conversion and Flink decorrelation.",
+      "default": "always",
+      "verified": true
+    },
+    {
+      "id": "subq.exists-limit",
+      "support": "partial",
+      "name": "FlinkRewriteSubQueryRule",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/FlinkRewriteSubQueryRule.java"
+      ],
+      "summary": "COUNT(*)-based existence tests are converted to EXISTS; semi join naturally stops per match. ORDER BY inside subqueries is removed at conversion.",
+      "default": "always",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "merge.view",
+      "support": "full",
+      "name": "View expansion + Calcite merge rules",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/calcite/FlinkPlannerImpl.scala:expandView",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/FlinkStreamRuleSets.scala",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/FlinkBatchRuleSets.scala"
+      ],
+      "summary": "The planner expands view definitions during SQL conversion. Project and filter rules then merge eligible layers.",
+      "default": "always",
+      "verified": true
+    },
+    {
+      "id": "merge.cte-inline",
+      "support": "full",
+      "name": "Always inline, re-share by digest",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/reuse/SubplanReuser.scala"
+      ],
+      "summary": "CTEs are always inlined; duplicate copies are re-merged after optimization by digest-based subplan reuse, so no explicit inline-vs-materialize decision is made.",
+      "default": "always",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "merge.setop-flatten",
+      "support": "partial",
+      "name": "UNION_REMOVE; n-ary Union from SqlToRel",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/FlinkStreamRuleSets.scala:LOGICAL_RULES (CoreRules.UNION_REMOVE)"
+      ],
+      "summary": "Single-input unions are removed; Calcite UNION_MERGE is not registered.",
+      "default": "always",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "merge.cte-reuse",
+      "support": "full",
+      "name": "SubplanReuser (table.optimizer.reuse-sub-plan-enabled)",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/reuse/SubplanReuser.scala"
+      ],
+      "summary": "Identical physical sub-plans (by digest) are merged into one DAG node whose output is consumed multiple times (shown as Reused(reference_id)).",
+      "default": "config: table.optimizer.reuse-sub-plan-enabled (default true per docs)",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "join.elim-fk",
+      "support": "none",
+      "name": "-",
+      "where": [],
+      "summary": "No FK-based inner join elimination (Flink has no enforced foreign keys).",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "join.elim-outer-unique",
+      "support": "full",
+      "name": "CoreRules.PROJECT_JOIN_REMOVE / PROJECT_JOIN_JOIN_REMOVE / AGGREGATE_JOIN_REMOVE / AGGREGATE_JOIN_JOIN_REMOVE",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/FlinkStreamRuleSets.scala:LOGICAL_RULES"
+      ],
+      "summary": "Calcite rules remove LEFT joins whose right side is unique on the join key and unused above, and joins under DISTINCT aggregates that only use one side.",
+      "default": "always",
+      "example": "-- before (d.id unique)\nSELECT o.* FROM orders o LEFT JOIN dim d ON o.did = d.id\n-- after\nSELECT o.* FROM orders o",
+      "notes": "both. Calcite-inherited; uniqueness from FlinkRelMdUniqueKeys (primary keys).",
+      "verified": true
+    },
+    {
+      "id": "join.elim-self",
+      "support": "none",
+      "name": "-",
+      "where": [],
+      "summary": "No self-join elimination rule registered.",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "join.outer-to-inner",
+      "support": "full",
+      "name": "FlinkFilterJoinRule (RelOptUtil.simplifyJoin)",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/FlinkFilterJoinRule.java"
+      ],
+      "summary": "Null-rejecting predicates above an outer join convert it to inner/one-sided outer join.",
+      "default": "always",
+      "notes": "both. Calcite logic in Flink copy.",
+      "verified": true
+    },
+    {
+      "id": "join.full-to-left",
+      "support": "full",
+      "name": "FlinkFilterJoinRule (RelOptUtil.simplifyJoin)",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/FlinkFilterJoinRule.java"
+      ],
+      "summary": "FULL OUTER -> LEFT/RIGHT/INNER when filters reject nulls on a side.",
+      "default": "always",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "join.semi-reduce",
+      "support": "partial",
+      "name": "Semi/anti join transposes",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/FlinkSemiAntiJoinJoinTransposeRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/FlinkSemiAntiJoinProjectTransposeRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/FlinkSemiAntiJoinFilterTransposeRule.java"
+      ],
+      "summary": "Pushes SEMI/ANTI joins below inner joins, projects and filters to reduce rows early. No inner-join-to-semi-join conversion.",
+      "default": "always",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "join.empty-prune",
+      "support": "full",
+      "name": "PruneEmptyRules",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/FlinkStreamRuleSets.scala:PRUNE_EMPTY_RULES"
+      ],
+      "summary": "Join with empty input (left/right as appropriate), union branches, aggregates over empty inputs collapsed.",
+      "default": "always",
+      "notes": "both. Calcite rules; also SORT_FETCH_ZERO (LIMIT 0).",
+      "verified": true
+    },
+    {
+      "id": "join.cross-to-inner",
+      "support": "full",
+      "name": "FlinkFilterJoinRule FILTER_INTO_JOIN",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/FlinkFilterJoinRule.java"
+      ],
+      "summary": "WHERE equalities over a comma join become join conditions.",
+      "default": "always",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "join.redundant-distinct",
+      "support": "full",
+      "name": "FlinkAggregateRemoveRule; semi-join build-side distinct (batch)",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/FlinkAggregateRemoveRule.java",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/physical/batch/BatchPhysicalJoinRuleBase.scala:chooseSemiBuildDistinct"
+      ],
+      "summary": "Drops aggregates whose input is already unique on the group keys; in batch semi/anti joins, adds a local distinct hash-agg on the build side when NDV/rowcount is small.",
+      "default": "always",
+      "notes": "both / batch",
+      "verified": true
+    },
+    {
+      "id": "order.dp",
+      "support": "full",
+      "name": "FlinkBushyJoinReorderRule (level-based DP)",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/FlinkBushyJoinReorderRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/FlinkJoinReorderRule.java"
+      ],
+      "summary": "Level-wise dynamic programming over MultiJoin inner factors keeping the cheapest plan per input set (FlinkCost); outer-join factors are then added on top, cross-join factors last.",
+      "conditions": "Used when number of inputs <= TABLE_OPTIMIZER_BUSHY_JOIN_REORDER_THRESHOLD; otherwise LoptOptimizeJoinRule.",
+      "default": "config: table.optimizer.join-reorder-enabled (off by default per docs)",
+      "notes": "both (stream rule set has JOIN_REORDER phase too, but cost is meaningless without stats).",
+      "verified": true
+    },
+    {
+      "id": "order.greedy",
+      "support": "full",
+      "name": "LoptOptimizeJoinRule (via FlinkJoinReorderRule)",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/FlinkJoinReorderRule.java"
+      ],
+      "summary": "Calcite LOPT heuristic join ordering for large MultiJoins.",
+      "conditions": "Inputs above bushy threshold.",
+      "default": "config: table.optimizer.join-reorder-enabled",
+      "notes": "both. Calcite rule.",
+      "verified": true
+    },
+    {
+      "id": "order.genetic",
+      "support": "none",
+      "name": "-",
+      "where": [],
+      "summary": "No randomized search.",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "order.outer-reorder",
+      "support": "partial",
+      "name": "FlinkBushyJoinReorderRule outer factor placement",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/FlinkBushyJoinReorderRule.java"
+      ],
+      "summary": "Outer joins are not reordered among themselves; they are attached on top of the reordered inner core.",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "order.bushy",
+      "support": "full",
+      "name": "FlinkBushyJoinReorderRule",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/FlinkBushyJoinReorderRule.java"
+      ],
+      "summary": "Produces bushy trees.",
+      "default": "config",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "order.cardinality",
+      "support": "partial",
+      "name": "FlinkRelMdRowCount / Selectivity / DistinctRowCount / ColumnInterval",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/metadata/FlinkRelMdRowCount.scala",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/metadata/SelectivityEstimator.scala",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/metadata/FlinkRelMdColumnInterval.scala",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/metadata/FlinkRelMdDistinctRowCount.scala"
+      ],
+      "summary": "Row-count/selectivity from table stats (row count, NDV, null count, min/max) with uniform-distribution assumptions; SelectivityEstimator explicitly notes no histograms/sketches.",
+      "default": "always",
+      "notes": "batch mainly",
+      "verified": true
+    },
+    {
+      "id": "order.hints",
+      "support": "partial",
+      "name": "Join strategy hints (BROADCAST, SHUFFLE_HASH, SHUFFLE_MERGE, NEST_LOOP, LOOKUP, MULTI_JOIN)",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/hint/JoinStrategy.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/hint/FlinkHintStrategies.java"
+      ],
+      "summary": "Hints choose join algorithm/sides; join order follows written order unless join reorder is enabled (no LEADING-style order hint).",
+      "example": "SELECT /*+ BROADCAST(dim) */ * FROM fact JOIN dim ON fact.k = dim.k",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "phys.join-algo",
+      "support": "full",
+      "name": "Batch: hash / sort-merge / nested-loop / single-row / lookup; Stream: regular / interval / window / temporal / lookup / delta / multi-join",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/physical/batch/BatchPhysicalHashJoinRule.scala",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/physical/batch/BatchPhysicalSortMergeJoinRule.java",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/physical/batch/BatchPhysicalNestedLoopJoinRule.scala",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/physical/batch/BatchPhysicalJoinRuleBase.scala",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/physical/stream/StreamPhysicalJoinRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/physical/stream/StreamPhysicalIntervalJoinRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/physical/stream/StreamPhysicalWindowJoinRule.java"
+      ],
+      "summary": "Batch picks among hash (broadcast/shuffle), sort-merge and NLJ via Volcano cost + hints; streaming picks the operator family from join semantics (time bounds, window TVFs, temporal FOR SYSTEM_TIME AS OF, lookup sources).",
+      "default": "cost-based (batch); rule-based (stream)",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "phys.build-side",
+      "support": "full",
+      "name": "BatchPhysicalJoinRuleBase broadcast/build-side selection",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/physical/batch/BatchPhysicalJoinRuleBase.scala",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/physical/batch/BatchPhysicalHashJoinRule.scala"
+      ],
+      "summary": "Broadcast if one side's estimated size <= table.optimizer.join.broadcast-threshold (respecting outer-join side); for shuffle hash the smaller side is build. Hints override.",
+      "default": "cost-based",
+      "notes": "batch",
+      "verified": true
+    },
+    {
+      "id": "phys.runtime-filter",
+      "support": "full",
+      "name": "FlinkRuntimeFilterProgram + FlinkDynamicPartitionPruningProgram",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/optimize/program/FlinkRuntimeFilterProgram.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/optimize/program/FlinkDynamicPartitionPruningProgram.java",
+        "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/runtimefilter/LocalRuntimeFilterBuilderOperator.java",
+        "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/runtimefilter/GlobalRuntimeFilterBuilderOperator.java"
+      ],
+      "summary": "Injects two-phase (local then global) bloom-filter runtime filters from a hash-join build side to the probe side; separately, dynamic partition pruning/dynamic filtering sends build-side keys to a partitioned fact source.",
+      "conditions": "Runtime filter: build size <= max-build-data-size, probe >= min-probe-data-size, estimated filter ratio >= min-filter-ratio. DPP: fact source supports SupportsDynamicFiltering on partition keys, dim side has a filter.",
+      "default": "config: table.optimizer.runtime-filter.enabled (off by default per docs); table.optimizer.dynamic-filtering.enabled",
+      "example": "-- SELECT * FROM fact, dim WHERE x = a AND z = 2\nHashJoin(build=[right])\n  RuntimeFilter(select=[a])\n    Exchange(hash[a]) TableSourceScan(fact)\n    GlobalRuntimeFilterBuilder\n      LocalRuntimeFilterBuilder(select=[x])\n  Exchange(hash[x]) Calc(where z=2) Scan(dim)",
+      "notes": "batch",
+      "verified": true
+    },
+    {
+      "id": "phys.partitionwise",
+      "support": "none",
+      "name": "-",
+      "where": [],
+      "summary": "No partition-wise join; distribution-trait satisfaction only avoids redundant shuffles (see phys.distribution).",
+      "notes": "batch",
+      "verified": true
+    },
+    {
+      "id": "phys.bka-mrr",
+      "support": "partial",
+      "name": "Mini-batch join / lookup batching",
+      "where": [
+        "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/stream/MiniBatchStreamingJoinOperator.java",
+        "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/stream/bundle/BufferBundle.java"
+      ],
+      "summary": "Not BKA in the classic sense, but the mini-batch streaming join buffers a bundle of input records and folds them (by unique key) before state access.",
+      "default": "config: mini-batch",
+      "notes": "stream",
+      "verified": true
+    },
+    {
+      "id": "phys.memoize",
+      "support": "partial",
+      "name": "Lookup join caches",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/utils/LookupJoinUtil.java",
+        "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/deltajoin/DeltaJoinCache.java"
+      ],
+      "summary": "Lookup joins can use connector-provided partial (LRU) or full caches of the dimension table; delta join caches lookup results on both sides.",
+      "default": "connector / config",
+      "notes": "stream (lookup also batch)",
+      "verified": true
+    },
+    {
+      "id": "phys.parallel",
+      "support": "full",
+      "name": "Parallel dataflow with Exchange",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/physical/FlinkExpandConversionRule.scala"
+      ],
+      "summary": "Every plan is a parallel dataflow; distribution traits insert hash/broadcast/singleton exchanges.",
+      "default": "always",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "phys.adaptive",
+      "support": "full",
+      "name": "Adaptive broadcast join, adaptive skewed join, adaptive local hash agg",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/nodes/exec/processor/AdaptiveJoinProcessor.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/nodes/exec/batch/BatchExecAdaptiveJoin.java",
+        "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/adaptive/AdaptiveJoinOperatorFactory.java",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/codegen/agg/batch/HashAggCodeGenerator.scala"
+      ],
+      "summary": "Batch hash-shuffle joins are replaced by AdaptiveJoin nodes so the adaptive batch scheduler can switch to broadcast join or split skewed partitions using actual upstream sizes at runtime. Local hash aggregates sample their input and stop pre-aggregating when the distinct-value ratio is too high.",
+      "conditions": "Adaptive join only when all inputs are hash-shuffled and the scheduler supports dynamic graphs.",
+      "default": "config: table.optimizer.adaptive-broadcast-join.strategy / table.optimizer.skewed-join-optimization.strategy; table.exec.local-hash-agg.adaptive.enabled",
+      "notes": "batch",
+      "verified": true
+    },
+    {
+      "id": "phys.vectorize",
+      "support": "full",
+      "name": "Janino code generation + operator fusion codegen",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/codegen/",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/fusion/spec/HashAggFusionCodegenSpec.scala",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/nodes/exec/processor/MultipleInputNodeCreationProcessor.java"
+      ],
+      "summary": "All expressions, aggregates, joins and sorts are code-generated Java compiled at runtime; batch multiple-input regions can be fused into a single generated operator (whole-stage style).",
+      "default": "codegen always; fusion: table.exec.operator-fusion-codegen.enabled",
+      "notes": "both (fusion batch only)",
+      "verified": true
+    },
+    {
+      "id": "phys.distribution",
+      "support": "full",
+      "name": "Distribution traits, FlinkExpandConversionRule, ForwardHashExchangeProcessor, keyed sink shuffle",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/physical/FlinkExpandConversionRule.scala",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/nodes/exec/processor/ForwardHashExchangeProcessor.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/physical/batch/RemoveRedundantLocalHashAggRule.java",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/physical/batch/RemoveRedundantLocalSortAggRule.scala",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/physical/batch/RemoveRedundantLocalRankRule.java"
+      ],
+      "summary": "Volcano enforces hash/broadcast/singleton distributions and reuses satisfying input distributions (e.g. agg after join on same keys needs no shuffle, then redundant local agg/rank are removed). For adaptive batch scheduling, forward-hash edges get KEEP_INPUT_AS_IS exchanges.",
+      "default": "always",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "agg.eager",
+      "support": "full",
+      "name": "FlinkAggregateJoinTransposeRule.EXTENDED",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/FlinkAggregateJoinTransposeRule.java"
+      ],
+      "summary": "Copy of Calcite AggregateJoinTransposeRule (extended) pushing aggregates below joins; skips temporal/lookup joins; supports AUXILIARY_GROUP.",
+      "default": "always (in LOGICAL Volcano phase, cost-based)",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "agg.pullup",
+      "support": "none",
+      "name": "-",
+      "where": [],
+      "summary": "No aggregate pull-up rule.",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "agg.two-phase",
+      "support": "full",
+      "name": "Batch local/global hash & sort agg; stream local/global",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/physical/batch/BatchPhysicalHashAggRule.scala",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/physical/batch/BatchPhysicalSortAggRule.scala",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/physical/batch/BatchPhysicalAggRuleBase.scala",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/physical/batch/EnforceLocalAggRuleBase.scala"
+      ],
+      "summary": "Batch: hash or sort agg in one or two phases chosen by cost and table.optimizer.agg-phase-strategy (AUTO/ONE_PHASE/TWO_PHASE); EnforceLocal*AggRule forces two phase above Expand with constant group columns. Stream version: stream.local-global.",
+      "conditions": "All agg functions mergeable.",
+      "default": "config: table.optimizer.agg-phase-strategy=AUTO",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-split",
+      "support": "full",
+      "name": "FlinkAggregateExpandDistinctAggregatesRule (batch) / SplitAggregateRule (stream)",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/FlinkAggregateExpandDistinctAggregatesRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/DecomposeGroupingSetsRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/SplitAggregateRule.java"
+      ],
+      "summary": "Batch expands DISTINCT aggregates into grouping-set aggregates + Expand. Stream splits distinct aggregates into partial (bucketed by hash) + final aggregates to remove skew (see stream.split-distinct).",
+      "default": "batch: always; stream: config",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-reduce",
+      "support": "full",
+      "name": "AggregateReduceGroupingRule",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/AggregateReduceGroupingRule.java",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/metadata/FlinkRelMdUniqueGroups.scala"
+      ],
+      "summary": "Finds the minimal unique subset of grouping columns (FlinkRelMdUniqueGroups) and moves the other columns to AUXILIARY_GROUP aggregate calls.",
+      "default": "always",
+      "example": "-- (id unique)\n-- before\nGROUP BY id, name, addr\n-- after\nAggregate(group=[{id}], name=[AUXILIARY_GROUP(name)], addr=[AUXILIARY_GROUP(addr)])",
+      "notes": "batch only (not in stream rule set)",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-elim",
+      "support": "full",
+      "name": "FlinkAggregateRemoveRule",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/FlinkAggregateRemoveRule.java"
+      ],
+      "summary": "Removes an aggregate whose input is already distinct on the group keys when aggregate calls are SUM/MIN/MAX/AUXILIARY_GROUP without filters.",
+      "default": "always",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "agg.minmax-index",
+      "support": "partial",
+      "name": "PushLocalAggIntoScan (SupportsAggregatePushDown)",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/physical/batch/PushLocalAggIntoScanRuleBase.java"
+      ],
+      "summary": "Local aggregates (COUNT/SUM/MIN/MAX...) are pushed into sources that implement SupportsAggregatePushDown (e.g. file formats answering from metadata). No index-based MIN/MAX.",
+      "conditions": "No grouping sets, expressions in agg args, ordered or filtered aggs.",
+      "default": "config: table.optimizer.source.aggregate-pushdown-enabled (per docs)",
+      "notes": "batch. See new id access.agg-pushdown.",
+      "verified": true
+    },
+    {
+      "id": "agg.reuse",
+      "support": "full",
+      "name": "PruneAggregateCallRule + AGGREGATE_REDUCE_FUNCTIONS",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/PruneAggregateCallRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/WindowAggregateReduceFunctionsRule.java"
+      ],
+      "summary": "Removes unreferenced aggregate calls (also under window aggregates) and decomposes AVG/STDDEV etc. into SUM/COUNT sharing; duplicate calls are deduplicated by RelBuilder.",
+      "default": "always",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-to-groupby",
+      "support": "full",
+      "name": "UNION_TO_DISTINCT; DISTINCT as Aggregate",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/FlinkStreamRuleSets.scala:LOGICAL_RULES (CoreRules.UNION_TO_DISTINCT)"
+      ],
+      "summary": "SELECT DISTINCT and UNION are planned as group aggregates.",
+      "default": "always",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "agg.grouping-sets",
+      "support": "full",
+      "name": "DecomposeGroupingSetsRule (Expand + agg)",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/DecomposeGroupingSetsRule.java"
+      ],
+      "summary": "Grouping sets / ROLLUP / CUBE become an Expand operator that replicates rows with $e grouping id and one regular aggregate.",
+      "default": "always",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "agg.filter-extract",
+      "support": "partial",
+      "name": "FILTER-clause aggregates; distinct expansion uses FILTER",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/SplitAggregateRule.java",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/utils/aggregation.scala"
+      ],
+      "summary": "Aggregate FILTER (WHERE ...) is supported natively in codegen and used by split/expand rewrites; distinct aggs with different filters can share a distinct state view.",
+      "default": "always",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "agg.streaming",
+      "support": "full",
+      "name": "Sort aggregate on sorted input (batch)",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/physical/batch/BatchPhysicalSortAggRule.scala",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/physical/batch/RemoveRedundantLocalSortAggRule.scala"
+      ],
+      "summary": "Sort agg requires collation on group keys; Volcano elides sort when input already sorted (e.g. after sort-merge join).",
+      "default": "cost-based",
+      "notes": "batch",
+      "verified": true
+    },
+    {
+      "id": "agg.const-keys",
+      "support": "full",
+      "name": "CoreRules.AGGREGATE_PROJECT_PULL_UP_CONSTANTS",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/FlinkStreamRuleSets.scala:DEFAULT_REWRITE_RULES"
+      ],
+      "summary": "Removes constant grouping keys (FlinkProjectMergeRule follows so window aggregates still match).",
+      "default": "always",
+      "notes": "both. Calcite rule.",
+      "verified": true
+    },
+    {
+      "id": "sort.elim",
+      "support": "full",
+      "name": "CoreRules.SORT_REMOVE + collation traits",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/FlinkStreamRuleSets.scala:LOGICAL_RULES"
+      ],
+      "summary": "Removes sorts satisfied by input collation (batch Volcano traits).",
+      "default": "always",
+      "notes": "both (stream rarely has collation)",
+      "verified": true
+    },
+    {
+      "id": "sort.limit-pushdown",
+      "support": "partial",
+      "name": "PushLimitIntoTableSourceScanRule (SupportsLimitPushDown); SORT_PROJECT_TRANSPOSE",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/PushLimitIntoTableSourceScanRule.java"
+      ],
+      "summary": "Pushes LIMIT (offset+fetch) into sources; the limit is retained above the source. No limit push through union/outer join.",
+      "default": "always (connector dependent)",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "sort.topn",
+      "support": "full",
+      "name": "SortLimit / Rank",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/physical/batch/BatchPhysicalSortLimitRule.scala",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/physical/stream/StreamPhysicalSortLimitRule.scala"
+      ],
+      "summary": "Batch: local/global sort-limit (heap). Stream: ORDER BY + LIMIT becomes StreamPhysicalSortLimit using the Top-N rank functions (see stream.topn).",
+      "default": "always",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "sort.incremental",
+      "support": "none",
+      "name": "-",
+      "where": [],
+      "summary": "No incremental sort.",
+      "notes": "batch",
+      "verified": true
+    },
+    {
+      "id": "sort.subquery-drop",
+      "support": "full",
+      "name": "SqlToRelConverter remove-sort-in-subquery",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java:isRemoveSortInSubQuery"
+      ],
+      "summary": "Flink's patched copy of Calcite SqlToRelConverter drops ORDER BY without LIMIT in non-top-level queries.",
+      "default": "always",
+      "notes": "both. Calcite-inherited (copied into Flink).",
+      "verified": true
+    },
+    {
+      "id": "sort.key-reduce",
+      "support": "none",
+      "name": "-",
+      "where": [],
+      "summary": "SORT_REMOVE_CONSTANT_KEYS not registered.",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "setop.union-distinct",
+      "support": "none",
+      "name": "-",
+      "where": [],
+      "summary": "No UNION -> UNION ALL disjointness rewrite.",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "setop.intersect-except-join",
+      "support": "full",
+      "name": "ReplaceIntersectWithSemiJoinRule / ReplaceMinusWithAntiJoinRule / RewriteIntersectAllRule / RewriteMinusAllRule",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/ReplaceIntersectWithSemiJoinRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/ReplaceMinusWithAntiJoinRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/RewriteIntersectAllRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/RewriteMinusAllRule.java"
+      ],
+      "summary": "INTERSECT -> distinct agg over SEMI join; EXCEPT -> distinct over ANTI join; INTERSECT ALL / EXCEPT ALL -> UNION ALL + count aggregates + replicate table function.",
+      "default": "always",
+      "example": "-- SELECT c1 FROM ut1 INTERSECT ALL SELECT c1 FROM ut2\n-- becomes\nSELECT c1 FROM (SELECT c1, IF(lc > rc, rc, lc) AS n FROM (\n  SELECT c1, COUNT(lm) lc, COUNT(rm) rc FROM (... UNION ALL ...) GROUP BY c1)\n  WHERE lc >= 1 AND rc >= 1), LATERAL TABLE(replicate_rows(n, c1))",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "setop.merge",
+      "support": "partial",
+      "name": "UNION_REMOVE; CoerceInputsRule",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/FlinkStreamRuleSets.scala:DEFAULT_REWRITE_RULES"
+      ],
+      "summary": "Single-child unions removed; no common-filter pull-out.",
+      "default": "always",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "setop.agg-pushdown",
+      "support": "full",
+      "name": "AGGREGATE_UNION_AGGREGATE(_FIRST/_SECOND), PROJECT_SET_OP_TRANSPOSE",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/FlinkStreamRuleSets.scala:LOGICAL_RULES",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/FlinkStreamRuleSets.scala:PROJECT_RULES"
+      ],
+      "summary": "Pushes/merges aggregates and projections across UNION branches.",
+      "default": "always",
+      "notes": "both. Calcite rules.",
+      "verified": true
+    },
+    {
+      "id": "win.merge",
+      "support": "partial",
+      "name": "WindowGroupReorderRule + PROJECT_TO_LOGICAL_PROJECT_AND_WINDOW",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/WindowGroupReorderRule.java"
+      ],
+      "summary": "Over-window groups with the same partition/order keys are placed adjacently so batch over-agg shares a sort. Stream over aggregate supports one group per operator.",
+      "default": "always",
+      "notes": "batch (reorder rule only in batch set)",
+      "verified": true
+    },
+    {
+      "id": "win.topn",
+      "support": "full",
+      "name": "FlinkLogicalRankRule / CorrelateSortToRankRule",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/logical/FlinkLogicalRankRule.scala",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/CorrelateSortToRankRule.java"
+      ],
+      "summary": "Calc(rn <= N) over OVER(ROW_NUMBER/RANK/DENSE_RANK) becomes a Rank node (constant or variable range end); also a correlated ORDER BY/LIMIT subquery becomes Rank.",
+      "default": "always",
+      "example": "SELECT * FROM (SELECT a, b, ROW_NUMBER() OVER (PARTITION BY b ORDER BY a) rn FROM T) WHERE rn <= 2\n-- FlinkLogicalRank(rankType=[ROW_NUMBER], rankRange=[rankStart=1, rankEnd=2], partitionBy=[b], orderBy=[a ASC])",
+      "notes": "both (batch registers only CONSTANT_RANGE_INSTANCE).",
+      "verified": true
+    },
+    {
+      "id": "win.to-agg",
+      "support": "none",
+      "name": "-",
+      "where": [],
+      "summary": "No window/aggregate interconversion.",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "win.prune",
+      "support": "full",
+      "name": "ConstantRankNumberColumnRemoveRule / RedundantRankNumberColumnRemoveRule / CalcRankTransposeRule / PROJECT_WINDOW_TRANSPOSE",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/ConstantRankNumberColumnRemoveRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/RedundantRankNumberColumnRemoveRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/CalcRankTransposeRule.java"
+      ],
+      "summary": "Rank number column is not output when unused or fixed by rn = 1; unused input fields are projected away below Rank (smaller state).",
+      "default": "always",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "access.index-scan",
+      "support": "partial",
+      "name": "Lookup join keys / delta join index requirement",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/utils/LookupJoinUtil.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/physical/stream/DeltaJoinRewriteRule.java"
+      ],
+      "summary": "No index scans for normal sources; lookup and delta joins probe external tables by key (delta join requires join keys covering a complete index of each source).",
+      "notes": "stream (lookup also batch)",
+      "verified": true
+    },
+    {
+      "id": "access.index-only",
+      "support": "none",
+      "name": "-",
+      "where": [],
+      "summary": "Not applicable to connector model.",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "access.bitmap",
+      "support": "none",
+      "name": "-",
+      "where": [],
+      "summary": "None.",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "access.skip-scan",
+      "support": "none",
+      "name": "-",
+      "where": [],
+      "summary": "None.",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "access.icp",
+      "support": "partial",
+      "name": "SupportsFilterPushDown / MetadataFilterPushDownSpec",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/abilities/source/FilterPushDownSpec.java"
+      ],
+      "summary": "Storage-side predicate evaluation is delegated to connectors (see pred.pushdown-scan).",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "access.partition-prune",
+      "support": "full",
+      "name": "PushPartitionIntoTableSourceScanRule (static) + dynamic partition pruning",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/PushPartitionIntoTableSourceScanRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/optimize/program/FlinkDynamicPartitionPruningProgram.java"
+      ],
+      "summary": "Static: evaluates filter predicates on partition columns against catalog/source partitions (SupportsPartitionPushDown). Dynamic: build-side join keys prune fact partitions at runtime.",
+      "conditions": "Partitioned catalog tables.",
+      "default": "always (static); config (dynamic)",
+      "example": "-- before\nSELECT * FROM logs WHERE dt = '2024-01-01'\n-- after\nTableSourceScan(table=[[logs, partitions=[{dt=2024-01-01}]]])",
+      "notes": "both (dynamic: batch)",
+      "verified": true
+    },
+    {
+      "id": "access.zonemap",
+      "support": "none",
+      "name": "-",
+      "where": [],
+      "summary": "Delegated entirely to connectors/formats; no planner zone-map logic.",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "access.sample",
+      "support": "none",
+      "name": "-",
+      "where": [],
+      "summary": "The reviewed batch and stream physical rule sets did not contain a physical TableSample rule.",
+      "notes": "SQL parser acceptance alone does not establish an executable sampling plan.",
+      "verified": true
+    },
+    {
+      "id": "mat.mv-rewrite",
+      "support": "none",
+      "name": "-",
+      "where": [],
+      "summary": "The reviewed SQL rule sets do not substitute catalog materialized tables into unrelated queries. Refreshing a materialized table and rewriting another query to read it are separate mechanisms.",
+      "verified": true
+    },
+    {
+      "id": "mat.subplan-reuse",
+      "support": "full",
+      "name": "SubplanReuser / ScanReuser / SinkReuser",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/reuse/SubplanReuser.scala",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/reuse/ScanReuser.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/reuse/SinkReuser.java"
+      ],
+      "summary": "After optimization, physical sub-plans with identical digests are shared; sources differing only in projection/metadata pushdown are unified into one scan with the union of projections plus Calcs; identical sinks in a statement set are merged behind a Union.",
+      "default": "config: reuse-sub-plan / reuse-source / reuse-sink",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "mat.result-cache",
+      "support": "none",
+      "name": "-",
+      "where": [],
+      "summary": "No query result cache.",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "mat.plan-cache",
+      "support": "full",
+      "name": "Compiled plans (COMPILE PLAN / EXECUTE PLAN)",
+      "where": [
+        "flink-table/flink-table-api-java/src/main/java/org/apache/flink/table/api/internal/PlanCacheManager.java",
+        "flink-table/flink-sql-gateway/src/main/java/org/apache/flink/table/gateway/service/operation/OperationExecutor.java"
+      ],
+      "summary": "The SQL Gateway can reuse cached eligible plans by statement text inside a session. The cache has a size bound and TTL. Explicit COMPILE PLAN is a separate persistence facility.",
+      "notes": "Cache admission and use depend on the operation and session configuration.",
+      "verified": true
+    },
+    {
+      "id": "mat.partial",
+      "support": "n/a",
+      "name": "-",
+      "where": [],
+      "summary": "Engine is itself the continuous engine; no split with residual query.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.semi-naive",
+      "support": "n/a",
+      "name": "-",
+      "where": [],
+      "summary": "Flink SQL does not support recursive CTEs.",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "rec.pred-pushdown",
+      "support": "n/a",
+      "name": "-",
+      "where": [],
+      "summary": "Flink SQL does not support recursive CTEs.",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "rec.magic-sets",
+      "support": "n/a",
+      "name": "-",
+      "where": [],
+      "summary": "Flink SQL does not support recursive CTEs.",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "rec.reach",
+      "support": "n/a",
+      "name": "-",
+      "where": [],
+      "summary": "Flink SQL does not support recursive CTEs.",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "rec.direction",
+      "support": "n/a",
+      "name": "-",
+      "where": [],
+      "summary": "Flink SQL does not support recursive CTEs.",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "rec.unroll",
+      "support": "n/a",
+      "name": "-",
+      "where": [],
+      "summary": "Flink SQL does not support recursive CTEs.",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "rec.cycle-elide",
+      "support": "n/a",
+      "name": "-",
+      "where": [],
+      "summary": "Flink SQL does not support recursive CTEs.",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "rec.using-key",
+      "support": "n/a",
+      "name": "-",
+      "where": [],
+      "summary": "Flink SQL does not support recursive CTEs.",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "rec.late-mat",
+      "support": "n/a",
+      "name": "-",
+      "where": [],
+      "summary": "Flink SQL does not support recursive CTEs.",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "rec.distinct",
+      "support": "n/a",
+      "name": "-",
+      "where": [],
+      "summary": "Flink SQL does not support recursive CTEs.",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "graph.anchor",
+      "support": "n/a",
+      "name": "-",
+      "where": [],
+      "summary": "Not a graph engine.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.expand-order",
+      "support": "n/a",
+      "name": "-",
+      "where": [],
+      "summary": "Not a graph engine.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.expand-into",
+      "support": "n/a",
+      "name": "-",
+      "where": [],
+      "summary": "Not a graph engine.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.varlength-prune",
+      "support": "n/a",
+      "name": "-",
+      "where": [],
+      "summary": "Not a graph engine.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.shortest-path",
+      "support": "n/a",
+      "name": "-",
+      "where": [],
+      "summary": "Not a graph engine.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.label-infer",
+      "support": "n/a",
+      "name": "-",
+      "where": [],
+      "summary": "Not a graph engine.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.rel-uniqueness",
+      "support": "n/a",
+      "name": "-",
+      "where": [],
+      "summary": "Not a graph engine.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.count-store",
+      "support": "n/a",
+      "name": "-",
+      "where": [],
+      "summary": "Not a graph engine.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.optional-elim",
+      "support": "n/a",
+      "name": "-",
+      "where": [],
+      "summary": "Not a graph engine.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.eager",
+      "support": "n/a",
+      "name": "-",
+      "where": [],
+      "summary": "Not a graph engine.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.triadic",
+      "support": "n/a",
+      "name": "-",
+      "where": [],
+      "summary": "Not a graph engine.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.filter-into-expand",
+      "support": "n/a",
+      "name": "-",
+      "where": [],
+      "summary": "Not a graph engine.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.matrix-traverse",
+      "support": "n/a",
+      "name": "-",
+      "where": [],
+      "summary": "Not a graph engine.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.or-leaf",
+      "support": "n/a",
+      "name": "-",
+      "where": [],
+      "summary": "Not a graph engine.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.cartesian-to-join",
+      "support": "n/a",
+      "name": "-",
+      "where": [],
+      "summary": "Not a graph engine.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.ordered",
+      "support": "n/a",
+      "name": "-",
+      "where": [],
+      "summary": "Not a graph engine.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.cypher-to-sql",
+      "support": "n/a",
+      "name": "-",
+      "where": [],
+      "summary": "Not a graph engine.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.changelog-infer",
+      "support": "full",
+      "name": "FlinkChangelogModeInferenceProgram (ModifyKindSet / UpdateKind / DeleteKind traits)",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/optimize/program/FlinkChangelogModeInferenceProgram.scala",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/optimize/ChangelogNormalizeRequirementResolver.java",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/nodes/physical/stream/StreamPhysicalDropUpdateBefore.scala",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/nodes/physical/stream/StreamPhysicalChangelogFilter.java"
+      ],
+      "summary": "Three-pass trait inference over the physical plan: (1) bottom-up ModifyKindSet (insert/update/delete each node may emit); (2) top-down UpdateKind: try ONLY_UPDATE_AFTER first (upsert) and fall back to BEFORE_AND_AFTER (retract), so operators omit UPDATE_BEFORE when no consumer needs it, inserting DropUpdateBefore over sources that produce it; (3) DeleteKind: sinks try DELETE_BY_KEY (key-only deletes) before FULL_DELETE. Consumers that ignore retractions get a ChangelogFilter pushed as low as possible, removing ChangelogNormalize where safe.",
+      "conditions": "Per sink block (multi-sink DAG propagates required traits between blocks).",
+      "default": "always",
+      "example": "-- upsert sink with PK = group key\nINSERT INTO pk_sink SELECT user_id, COUNT(*) FROM clicks GROUP BY user_id\n-- GroupAggregate(changelogMode=[I,UA]) : no UPDATE_BEFORE produced\n-- vs. retract sink: GroupAggregate(changelogMode=[I,UB,UA])",
+      "notes": "stream. Core Flink-specific optimization; emits targeted error when a sink's requirement cannot be met.",
+      "verified": true
+    },
+    {
+      "id": "stream.upsert-key",
+      "support": "full",
+      "name": "FlinkRelMdUpsertKeys; ChangelogNormalize removal; SinkUpsertMaterializer AUTO decision",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/metadata/FlinkRelMdUpsertKeys.scala",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/optimize/program/FlinkChangelogModeInferenceProgram.scala:analyzeUpsertMaterializeStrategy",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/optimize/ChangelogNormalizeRequirementResolver.java",
+        "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/sink/SinkUpsertMaterializerV2.java",
+        "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/sink/WatermarkCompactingSinkMaterializer.java"
+      ],
+      "summary": "Derives upsert keys (keys by which a changelog's updates are identified) through every operator. If the sink PK contains the input upsert key (or extra PK columns are immutable), no SinkUpsertMaterializer is added (AUTO); otherwise a materializer (or FLIP-558 watermark-compacting variant / ON CONFLICT strategy) re-keys the changelog. ChangelogNormalize after upsert sources is removed when no filter is pushed into it, UPDATE_BEFORE is not needed, cdc-events-duplicate is off and consumer accepts key-only deletes.",
+      "conditions": "Sink must be an upsert sink with PK.",
+      "default": "config: table.exec.sink.upsert-materialize=AUTO",
+      "example": "-- sink PK (user_id); input upsert key {user_id}\nSink(table=[pk_sink]) -- no SinkMaterializer\n-- sink PK (item_id); input upsert key {user_id}\nSink(upsertMaterialize=[true])",
+      "notes": "stream",
+      "verified": true
+    },
+    {
+      "id": "stream.minibatch",
+      "support": "full",
+      "name": "MiniBatchIntervalInferRule + MiniBatch agg/join/dedup operators",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/physical/stream/MiniBatchIntervalInferRule.java",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/optimize/program/FlinkMiniBatchIntervalTraitInitProgram.scala",
+        "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/aggregate/MiniBatchGroupAggFunction.java",
+        "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/stream/MiniBatchStreamingJoinOperator.java",
+        "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/bundle/KeyedMapBundleOperator.java"
+      ],
+      "summary": "Infers a mini-batch interval trait top-down (merging intervals from multiple consumers, incl. across sink blocks) and inserts a MiniBatchAssigner (proc-time or rowtime/watermark based) near sources. Group agg, dedup, ChangelogNormalize and regular joins then buffer a bundle per key and access state once per bundle, folding records (joins fold by unique key).",
+      "default": "config: table.exec.mini-batch.enabled (off by default) + allow-latency + size",
+      "example": "SET 'table.exec.mini-batch.enabled' = 'true';\nSET 'table.exec.mini-batch.allow-latency' = '5 s';\n-- plan\nGroupAggregate(groupBy=[a], select=[a, COUNT(b)])\n  Exchange(hash[a])\n    MiniBatchAssigner(interval=[5000ms], mode=[ProcTime])",
+      "notes": "stream",
+      "verified": true
+    },
+    {
+      "id": "stream.local-global",
+      "support": "full",
+      "name": "TwoStageOptimizedAggregateRule / TwoStageOptimizedWindowAggregateRule",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/physical/stream/TwoStageOptimizedAggregateRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/physical/stream/TwoStageOptimizedWindowAggregateRule.java",
+        "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/aggregate/MiniBatchLocalGroupAggFunction.java",
+        "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/aggregate/window/LocalSlicingWindowAggOperator.java"
+      ],
+      "summary": "Rewrites GroupAggregate over Exchange into LocalGroupAggregate -> Exchange -> GlobalGroupAggregate so a mini-batch of records is pre-aggregated before shuffle (reduces skew and network). Window variant pre-aggregates per window slice before shuffle.",
+      "conditions": "Group agg: mini-batch enabled, agg-phase-strategy not ONE_PHASE, all aggs mergeable, input not already hash-distributed. Window agg: not proc-time windows.",
+      "default": "config: requires mini-batch + table.optimizer.agg-phase-strategy=AUTO|TWO_PHASE",
+      "example": "GlobalGroupAggregate(groupBy=[a], select=[a, COUNT(count$0)])\n  Exchange(hash[a])\n    LocalGroupAggregate(groupBy=[a], select=[a, COUNT(b) AS count$0])\n      MiniBatchAssigner(...)",
+      "notes": "stream",
+      "verified": true
+    },
+    {
+      "id": "stream.split-distinct",
+      "support": "full",
+      "name": "SplitAggregateRule (+ IncrementalAggregateRule)",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/SplitAggregateRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/physical/stream/IncrementalAggregateRule.java"
+      ],
+      "summary": "Splits COUNT(DISTINCT)/SUM(DISTINCT) aggregates into a partial aggregate grouped by (keys, MOD(HASH_CODE(distinct_col), bucket_num)) and a final aggregate, using Expand+FILTER for multiple distinct columns, to spread hot keys. With local-global on, IncrementalAggregateRule fuses the partial-global and final-local into an IncrementalGroupAggregate.",
+      "conditions": "Group aggregates with distinct aggs that support splitting.",
+      "default": "config: table.optimizer.distinct-agg.split.enabled (off by default), bucket-num (1024)",
+      "example": "-- SELECT a, COUNT(DISTINCT c) FROM T GROUP BY a\nAggregate(group=[a], $SUM0(cnt))\n  Aggregate(group=[a, $f3], cnt=[COUNT(DISTINCT c)])\n    Calc(select=[a, c, MOD(HASH_CODE(c), 1024) AS $f3])",
+      "notes": "stream (batch uses FlinkAggregateExpandDistinctAggregatesRule instead)",
+      "verified": true
+    },
+    {
+      "id": "stream.window-agg",
+      "support": "full",
+      "name": "Window TVF aggregation with slicing (StreamPhysicalWindowAggregate + SliceAssigners)",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/physical/stream/StreamPhysicalWindowAggregateRule.scala",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/physical/stream/PullUpWindowTableFunctionIntoWindowAggregateRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/physical/stream/ExpandWindowTableFunctionTransposeRule.java",
+        "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/window/tvf/slicing/SliceAssigners.java",
+        "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/aggregate/window/processors/SliceSharedSyncStateWindowAggProcessor.java",
+        "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/aggregate/window/processors/UnsliceSyncStateWindowAggProcessor.java"
+      ],
+      "summary": "GROUP BY window_start, window_end over TUMBLE/HOP/CUMULATE/SESSION TVFs becomes a WindowAggregate; the window TVF is pulled into the aggregate (no per-row window assignment). Runtime slices time: tumbling = unshared slices; HOP and CUMULATE = shared slices where each slice is aggregated once and merged into overlapping windows (pane sharing); session uses unslicing. Window buffers reduce state access; combines with local-global (slice-level pre-aggregation).",
+      "conditions": "HOP requires size % slide == 0 for slicing.",
+      "default": "always",
+      "example": "SELECT window_start, window_end, SUM(price)\nFROM TABLE(HOP(TABLE Bid, DESCRIPTOR(bidtime), INTERVAL '5' MINUTES, INTERVAL '10' MINUTES))\nGROUP BY window_start, window_end\n-- WindowAggregate(window=[HOP(slide=[5 min], size=[10 min])]) : 2 slices per window, each aggregated once",
+      "notes": "stream (batch: plain window agg). Legacy GROUP BY TUMBLE(...) uses StreamLogicalWindowAggregateRule -> group window agg without slicing.",
+      "verified": true
+    },
+    {
+      "id": "stream.window-join",
+      "support": "full",
+      "name": "StreamPhysicalWindowJoinRule / StreamPhysicalIntervalJoinRule",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/physical/stream/StreamPhysicalWindowJoinRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/physical/stream/StreamPhysicalIntervalJoinRule.java",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/utils/IntervalJoinUtil.scala",
+        "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/window/WindowJoinOperator.java",
+        "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/interval/RowTimeIntervalJoin.java"
+      ],
+      "summary": "A regular join whose condition bounds the time attributes of both sides (l.rt BETWEEN r.rt - INTERVAL .. AND r.rt + ..) is converted to an interval join that expires state by watermark; a join of two window TVFs on window_start/window_end becomes a window join that only keeps state for the current window. Both emit append-only output instead of updates.",
+      "conditions": "Interval join: time-attribute bounds extractable from the condition, non-SEMI/ANTI, append-only inputs. Window join: both inputs same window TVF.",
+      "default": "always",
+      "example": "SELECT * FROM Orders o, Shipments s\nWHERE o.id = s.order_id\n  AND s.ship_time BETWEEN o.order_time AND o.order_time + INTERVAL '4' HOUR\n-- IntervalJoin(windowBounds=[isRowTime=true, leftLowerBound=-14400000, leftUpperBound=0])",
+      "notes": "stream. EARLY_FIRE hint lets outer interval joins emit null-padded rows early.",
+      "verified": true
+    },
+    {
+      "id": "stream.temporal-join",
+      "support": "full",
+      "name": "Temporal join (event/processing time) and lookup join rewrite",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/logical/LogicalCorrelateToJoinFromTemporalTableRule.scala",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/TemporalJoinRewriteWithUniqueKeyRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/EventTimeTemporalJoinRewriteRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/physical/stream/StreamPhysicalTemporalJoinRule.java",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/physical/stream/StreamPhysicalLookupJoinRule.scala"
+      ],
+      "summary": "FOR SYSTEM_TIME AS OF joins become (a) lookup joins when the versioned table is a LookupTableSource and the period is proc-time, or (b) event-time temporal joins keyed on the versioned table's primary key; TemporalJoinRewriteWithUniqueKeyRule extracts the PK from a deduplicated view, and EventTimeTemporalJoinRewriteRule marks the versioned source so no ChangelogNormalize is generated. Only the latest version per key/time is kept in state, unlike a regular join.",
+      "conditions": "Versioned table needs PK + rowtime (event time) or lookup capability (proc time).",
+      "default": "always",
+      "example": "SELECT o.*, r.rate FROM orders o\nJOIN rates FOR SYSTEM_TIME AS OF o.order_time AS r ON o.currency = r.currency\n-- TemporalJoin(joinType=[InnerJoin], where=[AND(=(currency, currency0), __TEMPORAL_JOIN_CONDITION(order_time, rowtime, __TEMPORAL_JOIN_CONDITION_PRIMARY_KEY(currency0)))])",
+      "notes": "stream (batch supports only lookup joins; RejectTemporalJoinInBatchRule rejects others). New LATERAL SNAPSHOT join exists in both.",
+      "verified": true
+    },
+    {
+      "id": "stream.dedup",
+      "support": "full",
+      "name": "Rank -> Deduplicate (keep first/last row)",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/utils/RankUtil.scala:canConvertToDeduplicate",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/nodes/physical/stream/StreamPhysicalRank.scala:translateToExecNode",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/physical/stream/StreamPhysicalWindowDeduplicateRule.scala",
+        "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/deduplicate/ProcTimeDeduplicateKeepFirstRowFunction.java",
+        "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/deduplicate/RowTimeDeduplicateFunction.java"
+      ],
+      "summary": "ROW_NUMBER() OVER (PARTITION BY k ORDER BY <time attr> ASC|DESC) with rn = 1 (rank number not output) on insert-only input becomes StreamExecDeduplicate: keep-first stores only a flag per key and can be append-only; keep-last stores the last row and emits updates. On window TVFs it becomes WindowDeduplicate.",
+      "conditions": "ORDER BY a single proctime/rowtime attribute, rank range [1,1], ROW_NUMBER, insert-only input.",
+      "default": "always",
+      "example": "SELECT * FROM (\n  SELECT *, ROW_NUMBER() OVER (PARTITION BY order_id ORDER BY proctime ASC) rn FROM Orders)\nWHERE rn = 1\n-- Deduplicate(keep=[FirstRow], key=[order_id], order=[PROCTIME], outputInsertOnly=[true])",
+      "notes": "stream",
+      "verified": true
+    },
+    {
+      "id": "stream.topn",
+      "support": "full",
+      "name": "StreamPhysicalRank with RankProcessStrategy (AppendFast / UpdateFast / Retract)",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/utils/RankProcessStrategy.java:analyzeRankProcessStrategies",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/physical/stream/StreamPhysicalRankRule.scala",
+        "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/rank/AppendOnlyTopNFunction.java",
+        "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/rank/UpdatableTopNFunction.java",
+        "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/rank/RetractableTopNFunction.java",
+        "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/rank/FastTop1Function.java",
+        "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/rank/AppendOnlyFirstNFunction.java"
+      ],
+      "summary": "Strategy chosen from changelog + metadata: AppendFast for insert-only input (bounded heap per partition); UpdateFast when the input upsert key contains the partition key and the sort field is monotonic in the right direction (FlinkRelMdModifiedMonotonicity) - only top-N kept with a cache; otherwise Retract (keeps full input state). Specialized FastTop1 and FirstN functions; the rank-number column is dropped when unused to avoid update storms.",
+      "default": "always (strategy inferred)",
+      "notes": "stream. Window Top-N on TVFs uses StreamPhysicalWindowRank (state freed per window).",
+      "verified": true
+    },
+    {
+      "id": "stream.watermark-pushdown",
+      "support": "full",
+      "name": "PushWatermarkIntoTableSourceScanRule / AcrossCalcRule; watermark transposes",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/PushWatermarkIntoTableSourceScanRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/PushWatermarkIntoTableSourceScanAcrossCalcRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/ProjectWatermarkAssignerTransposeRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/physical/stream/WatermarkAssignerChangelogNormalizeTransposeRule.java"
+      ],
+      "summary": "Pushes the WatermarkAssigner (and the computed rowtime column) into sources implementing SupportsWatermarkPushDown/SupportsSourceWatermark so watermarks are generated per split/partition; otherwise transposes projections past it and moves it below ChangelogNormalize to sit next to the source.",
+      "default": "always (connector dependent)",
+      "example": "-- before\nWatermarkAssigner(rowtime=[ts], watermark=[-(ts, 5000)])\n  TableSourceScan(table=[[T]])\n-- after\nTableSourceScan(table=[[T, watermark=[-(ts, 5000)]]])",
+      "notes": "stream",
+      "verified": true
+    },
+    {
+      "id": "stream.state-ttl",
+      "support": "partial",
+      "name": "Idle state retention + STATE_TTL hint + per-operator state metadata",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/hint/StateTtlHint.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/hint/FlinkHintStrategies.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/nodes/exec/StateMetadata.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/physical/stream/PushCalcPastChangelogNormalizeRule.java"
+      ],
+      "summary": "Global table.exec.state.ttl applies to stateful operators; /*+ STATE_TTL('t' = '1d') */ sets per-input TTL on joins (and aggregates per hint strategies); compiled plans allow per-operator TTL edits. Planner-side state reduction: projections/PK-filters pushed below ChangelogNormalize, Calc pushed below Rank, nested-field flattening, unique-key-aware join state (new id stream.join-state-layout).",
+      "default": "config: table.exec.state.ttl (0 = never)",
+      "example": "SELECT /*+ STATE_TTL('o' = '12h', 'c' = '3d') */ * FROM orders o JOIN customers c ON o.cid = c.id",
+      "notes": "stream",
+      "verified": true
+    },
+    {
+      "id": "stream.multi-join",
+      "support": "full",
+      "name": "JoinToMultiJoinRule + StreamPhysicalMultiJoin; DeltaJoinRewriteRule",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/JoinToMultiJoinRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/physical/stream/StreamPhysicalMultiJoinRule.java",
+        "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/stream/StreamingMultiJoinOperator.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/physical/stream/DeltaJoinRewriteRule.java",
+        "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/deltajoin/StreamingDeltaJoinOperator.java"
+      ],
+      "summary": "Multi-way join: chains of INNER/LEFT regular joins sharing a common join key are merged into one StreamingMultiJoinOperator, eliminating intermediate join state. Delta join: an inner join whose inputs are append/upsert sources with async lookup indexes on the join keys becomes a stateless(ish) delta join that, for each change on one side, looks up the other side's source table (with optional caches), avoiding join state entirely.",
+      "conditions": "MultiJoin: no FULL/SEMI/ANTI, no interval/temporal joins, common join key. Delta join: INNER, inputs I or I/UA, downstream accepts duplicate changes (DuplicateChangesInferRule), join keys cover an index, sources support async lookup.",
+      "default": "MultiJoin: config table.optimizer.multi-join.enabled or /*+ MULTI_JOIN */ hint; Delta join: table.optimizer.delta-join.strategy",
+      "example": "SELECT /*+ MULTI_JOIN(o, p, s) */ *\nFROM orders o\nJOIN payments p ON o.id = p.order_id\nLEFT JOIN shipments s ON o.id = s.order_id\n-- MultiJoin(joinTypes=[INNER, LEFT], commonJoinKey=[id]) instead of two binary joins",
+      "notes": "stream",
+      "verified": true
+    },
+    {
+      "id": "stream.subplan-reuse",
+      "support": "full",
+      "name": "StreamCommonSubGraphBasedOptimizer (RelNodeBlock) + SubplanReuser",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/optimize/StreamCommonSubGraphBasedOptimizer.scala",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/optimize/RelNodeBlock.scala",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/optimize/CommonSubGraphBasedOptimizer.scala",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/reuse/SubplanReuser.scala",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/reuse/ScanReuser.java"
+      ],
+      "summary": "Statement sets with multiple INSERTs are optimized as one DAG: common sub-graphs are cut into RelNodeBlocks at nodes feeding multiple sinks, each block optimized separately with UPDATE_BEFORE requirement and mini-batch interval propagated from consumers, then identical physical sub-plans/scans/sinks are reused so a source is read once.",
+      "conditions": "UNION ALL is a break-point only if table.optimizer.union-all-as-breakpoint-enabled.",
+      "default": "config: table.optimizer.reuse-sub-plan-enabled / reuse-source-enabled (default true per docs)",
+      "example": "BEGIN STATEMENT SET;\nINSERT INTO s1 SELECT a, b FROM j WHERE a >= 70;\nINSERT INTO s2 SELECT a, c FROM j WHERE a < 70;\nEND;\n-- j's join and the source scan are computed once, two Calc+Sink branches",
+      "notes": "both (block optimization also in batch via BatchCommonSubGraphBasedOptimizer)",
+      "verified": true
+    },
+    {
+      "id": "stream.async-lookup",
+      "support": "full",
+      "name": "Async lookup join (+ retry, key-ordered, shuffle, caches)",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/utils/LookupJoinUtil.java",
+        "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/AsyncLookupJoinRunner.java",
+        "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/keyordered/TableAsyncExecutionController.java",
+        "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/lookup/RetryableAsyncLookupFunctionDelegator.java"
+      ],
+      "summary": "Lookup joins prefer an async lookup function when the source provides one (unless LOOKUP hint 'async'='false'), with ordered/unordered output, key-ordered async execution (preserves per-key order while allowing parallel keys), retry strategies, optional hash shuffle before lookup for cache locality, and connector partial/full caches.",
+      "default": "always if source supports async; options table.exec.async-lookup.*",
+      "example": "SELECT /*+ LOOKUP('table'='c', 'async'='true', 'output-mode'='allow_unordered', 'retry-predicate'='lookup_miss', 'retry-strategy'='fixed_delay', 'fixed-delay'='1s', 'max-attempts'='3') */ *\nFROM orders o JOIN customers FOR SYSTEM_TIME AS OF o.proc_time AS c ON o.cid = c.id",
+      "notes": "stream (batch lookup join also exists)",
+      "verified": true
+    },
+    {
+      "id": "stream.incremental",
+      "support": "full",
+      "name": "Changelog-based incremental view maintenance; IncrementalAggregateRule",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/optimize/program/FlinkChangelogModeInferenceProgram.scala",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/physical/stream/IncrementalAggregateRule.java",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/nodes/physical/stream/StreamPhysicalIncrementalGroupAggregate.scala"
+      ],
+      "summary": "Every streaming SQL query is maintained incrementally: each operator consumes and emits +I/-U/+U/-D changes (retractable aggregates, joins, ranks). IncrementalAggregateRule merges the partial-global/final-local pair of a split distinct aggregate into one incremental aggregate to avoid an extra state store.",
+      "default": "always",
+      "notes": "stream",
+      "verified": true
+    },
+    {
+      "id": "cost.histograms",
+      "support": "partial",
+      "name": "Catalog/connector table & column stats (no histograms)",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/metadata/SelectivityEstimator.scala",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/optimize/program/FlinkRecomputeStatisticsProgram.java"
+      ],
+      "summary": "Uses row count and per-column NDV, null count, min/max, avg/max length from catalogs or SupportsStatisticReport sources; recomputes stats after partition pruning/filter pushdown. SelectivityEstimator states histograms/sketches are not used (uniform assumption).",
+      "default": "always",
+      "notes": "batch mainly",
+      "verified": true
+    },
+    {
+      "id": "cost.extended-stats",
+      "support": "none",
+      "name": "-",
+      "where": [],
+      "summary": "No multi-column statistics.",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "cost.feedback",
+      "support": "partial",
+      "name": "Adaptive batch execution uses runtime sizes",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/nodes/exec/processor/AdaptiveJoinProcessor.java"
+      ],
+      "summary": "Runtime data sizes drive adaptive broadcast/skew decisions in batch; no cardinality feedback into the planner.",
+      "default": "config",
+      "notes": "batch",
+      "verified": true
+    },
+    {
+      "id": "cost.framework",
+      "support": "full",
+      "name": "FlinkChainedProgram of HEP and Volcano programs",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/optimize/program/FlinkStreamProgram.scala",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/optimize/program/FlinkBatchProgram.scala",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/optimize/program/FlinkChainedProgram.scala",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/cost/FlinkCost.scala"
+      ],
+      "summary": "Optimization is a fixed chain of named programs: subquery_rewrite -> temporal_join_rewrite -> decorrelate -> default_rewrite -> predicate_pushdown -> join_reorder -> (stream) multi_join / (batch) join_rewrite -> project_rewrite -> logical (Volcano, cost-based, converts to FlinkLogical*) -> logical_rewrite (HEP) -> time_indicator -> physical (Volcano) -> physical_rewrite (HEP; stream: changelog/mini-batch/duplicate-changes inference + two-stage agg + delta join; batch: local agg pushdown) -> (batch) dynamic partition pruning, runtime filter. Then ExecNode graph processors (batch: deadlock breakup, multiple input, forward-hash, adaptive join). FlinkCost has rowCount, cpu, io, network, memory.",
+      "default": "always",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "cost.metadata",
+      "support": "full",
+      "name": "Flink metadata handlers",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/metadata/FlinkDefaultRelMetadataProvider.scala",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/metadata/FlinkRelMdUpsertKeys.scala",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/metadata/FlinkRelMdUniqueKeys.scala",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/metadata/FlinkRelMdModifiedMonotonicity.scala",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/metadata/FlinkRelMdWindowProperties.scala",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/metadata/FlinkRelMdColumnInterval.scala",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/metadata/FlinkRelMdUniqueGroups.scala",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/metadata/FlinkRelMdImmutableColumns.java"
+      ],
+      "summary": "Adds stream-specific metadata on top of Calcite's: upsert keys, unique groups, modified monotonicity, window properties (which columns are window_start/end/time), column intervals, null counts, immutable columns, distribution and filtered column intervals.",
+      "default": "always",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "cost.proof",
+      "support": "none",
+      "name": "-",
+      "where": [],
+      "summary": "No formal verification.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.changelog-normalize-pushdown",
+      "support": "full",
+      "name": "Push Calc past / into ChangelogNormalize",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/physical/stream/PushCalcPastChangelogNormalizeRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/physical/stream/FlinkMarkChangelogNormalizeProgram.java"
+      ],
+      "summary": "ChangelogNormalize (which materializes an upsert source into a full changelog) keeps a row per key. Filters touching only PK columns and projections are moved below it; other filters are pushed into it so non-matching rows are not stored. When several ChangelogNormalize nodes share a source, common conditions are computed first so the normalize can still be reused.",
+      "conditions": "Filter in CNF, conjunct-by-conjunct PK check.",
+      "default": "always",
+      "example": "-- upsert source T(PK f1)\nSELECT * FROM T WHERE f1 < 0\n-- after\nChangelogNormalize(key=[f1])\n  Exchange(hash[f1])\n    Calc(where=[<(f1, 0)])\n      TableSourceScan(T)",
+      "notes": "stream",
+      "verified": true
+    },
+    {
+      "id": "stream.ndu-resolve",
+      "support": "full",
+      "name": "Non-deterministic update (NDU) resolution",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/optimize/StreamNonDeterministicPhysicalPlanResolver.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/optimize/StreamNonDeterministicUpdatePlanVisitor.java"
+      ],
+      "summary": "Post-optimization pass: when updates must be retracted by full row (no upsert key) and a column is produced by a non-deterministic function, a lookup join on an evolving table or CDC metadata, retractions may not match. The resolver turns on materialization for affected lookup joins and raises errors for the other cases.",
+      "default": "config: table.optimizer.non-deterministic-update.strategy (IGNORE default per docs, TRY_RESOLVE)",
+      "notes": "stream",
+      "verified": true
+    },
+    {
+      "id": "stream.join-state-layout",
+      "support": "full",
+      "name": "Unique-key-aware join state",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/utils/JoinUtil.scala:analyzeJoinInput",
+        "flink-table/flink-table-runtime/src/main/java/org/apache/flink/table/runtime/operators/join/stream/state/JoinRecordStateViews.java"
+      ],
+      "summary": "For each join input: if the join key contains a unique key, store one row per join key (ValueState); if the input has a unique key not in the join key, a MapState keyed by the smallest unique key; otherwise MapState<row, count>. Outer joins also store association counts. Upsert keys therefore directly shrink join state and speed retractions.",
+      "default": "always",
+      "notes": "stream",
+      "verified": true
+    },
+    {
+      "id": "stream.duplicate-changes",
+      "support": "full",
+      "name": "Duplicate-changes trait inference",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/physical/stream/DuplicateChangesInferRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/physical/stream/FlinkDuplicateChangesTraitInitProgram.java"
+      ],
+      "summary": "Top-down trait from sinks (idempotent upsert sinks accept duplicates) to sources; used to allow delta joins whose lookup-based output may contain duplicates.",
+      "default": "always",
+      "notes": "stream",
+      "verified": true
+    },
+    {
+      "id": "stream.temporal-sort",
+      "support": "full",
+      "name": "Time-ordered sort",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/physical/stream/StreamPhysicalTemporalSortRule.scala"
+      ],
+      "summary": "Streaming ORDER BY is only allowed when the first key is an ascending time attribute without fetch/offset; it is executed by buffering until the watermark passes.",
+      "default": "always",
+      "example": "SELECT * FROM T ORDER BY rowtime, a",
+      "notes": "stream",
+      "verified": true
+    },
+    {
+      "id": "stream.window-tvf-fusion",
+      "support": "full",
+      "name": "Window TVF fusion into window aggregate / rank / dedup / join",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/physical/stream/PullUpWindowTableFunctionIntoWindowAggregateRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/physical/stream/ExpandWindowTableFunctionTransposeRule.java",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/physical/stream/StreamPhysicalWindowRankRule.scala",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/rules/physical/stream/StreamPhysicalWindowDeduplicateRule.scala",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/metadata/FlinkRelMdWindowProperties.scala"
+      ],
+      "summary": "Window properties (window_start/end/time) are tracked as metadata so aggregates, Top-N, dedup and joins over window TVFs become window operators that free state at window end; Expand from distinct-split is transposed below the TVF so the TVF can be pulled into the aggregate; cascaded window aggregations reuse window_time without re-assignment.",
+      "default": "always",
+      "example": "SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY window_start, window_end ORDER BY price DESC) rn\n  FROM TABLE(TUMBLE(TABLE Bid, DESCRIPTOR(bidtime), INTERVAL '10' MINUTES))) WHERE rn <= 3\n-- WindowRank(window=[TUMBLE(...)], rankRange=[1,3])",
+      "notes": "stream",
+      "verified": true
+    },
+    {
+      "id": "stream.early-late-fire",
+      "support": "partial",
+      "name": "Early / late firing (emit strategies)",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/utils/WindowEmitStrategy.scala",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/hint/JoinStrategy.java"
+      ],
+      "summary": "Experimental table.exec.emit.early-fire.* / late-fire.* / allow-lateness for group window aggregates; EARLY_FIRE hint for outer interval joins to emit null-padded rows after a delay.",
+      "default": "off by default",
+      "notes": "stream",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-shared-state",
+      "support": "full",
+      "name": "Shared distinct state across distinct aggregates",
+      "where": [
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/utils/aggregation.scala:DistinctInfo",
+        "flink-table/flink-table-planner/src/main/scala/org/apache/flink/table/planner/plan/utils/AggregateUtil.scala"
+      ],
+      "summary": "COUNT(DISTINCT a), SUM(DISTINCT a), COUNT(DISTINCT a) FILTER (WHERE ...) share one distinct key view (with per-filter bitmasks) in state instead of one view each.",
+      "conditions": "Same distinct argument(s).",
+      "default": "always",
+      "example": "SELECT k, COUNT(DISTINCT u), COUNT(DISTINCT u) FILTER (WHERE flag), SUM(DISTINCT u) FROM T GROUP BY k\n-- one MapView<u, counts> shared by all three",
+      "notes": "both (state-backed in stream)",
+      "verified": true
+    },
+    {
+      "id": "access.agg-pushdown",
+      "support": "full",
+      "name": "Aggregate push-down into source",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/physical/batch/PushLocalAggIntoScanRuleBase.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/physical/batch/PushLocalHashAggIntoScanRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/physical/batch/PushLocalSortAggWithSortAndCalcIntoScanRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/abilities/source/AggregatePushDownSpec.java"
+      ],
+      "summary": "After two-phase aggregation is planned, the local hash/sort aggregate (optionally through Calc/Sort) is pushed into the source scan; the global agg remains.",
+      "conditions": "Simple group by, plain column args, no FILTER/ordered aggs/grouping sets.",
+      "default": "config (per docs table.optimizer.source.aggregate-pushdown-enabled)",
+      "notes": "batch",
+      "verified": true
+    },
+    {
+      "id": "phys.multiple-input",
+      "support": "full",
+      "name": "Multiple-input operator creation",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/nodes/exec/processor/MultipleInputNodeCreationProcessor.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/nodes/exec/processor/utils/InputPriorityConflictResolver.java"
+      ],
+      "summary": "Groups ExecNodes (e.g. chained hash joins / unions / aggs) into BatchExecMultipleInput nodes with input priorities so build sides are read first; works with operator fusion codegen.",
+      "default": "config: table.optimizer.multiple-input-enabled (default true per docs)",
+      "notes": "batch",
+      "verified": true
+    },
+    {
+      "id": "phys.deadlock-breakup",
+      "support": "full",
+      "name": "Pipeline deadlock breakup",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/nodes/exec/processor/DeadlockBreakupProcessor.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/nodes/exec/processor/utils/InputPriorityGraphGenerator.java"
+      ],
+      "summary": "When a reused sub-plan feeds both the build and probe sides of joins, the processor changes exchange modes to blocking (or inserts batch exchanges) on the conflicting edges.",
+      "default": "always",
+      "notes": "batch",
+      "verified": true
+    },
+    {
+      "id": "subq.correlate-topn-to-rank",
+      "support": "full",
+      "name": "Correlated ORDER BY/LIMIT subquery to Rank",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/CorrelateSortToRankRule.java"
+      ],
+      "summary": "Correlate(Aggregate(keys over scan), Sort(fetch N) over Filter(key = $cor)) on the same table becomes Rank(ROW_NUMBER, partitionBy=keys, rankEnd=N).",
+      "conditions": "LHS a global aggregate on a scan; RHS sort with equality filter on the same keys.",
+      "default": "always",
+      "example": "SELECT state, name FROM (SELECT DISTINCT state FROM cities) s,\n  LATERAL (SELECT name, pop FROM cities WHERE state = s.state ORDER BY pop DESC LIMIT 3)\n-- Rank(ROW_NUMBER, rankRange=[1,3], partitionBy=[state], orderBy=[pop DESC])",
+      "notes": "stream (PRE_DECORRELATION_RULES only in stream program)",
+      "verified": true
+    },
+    {
+      "id": "proj.nested-field-prune",
+      "support": "full",
+      "name": "Nested-field projection pruning",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/ProjectNestedFieldJoinTransposeRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/ProjectNestedFieldFilterTransposeRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/PushProjectIntoTableSourceScanRule.java"
+      ],
+      "summary": "Only accessed nested fields are carried, shuffled and stored in state; sources supporting nested projection read only those leaves.",
+      "default": "always",
+      "notes": "both (join transpose stream set only)",
+      "verified": true
+    },
+    {
+      "id": "mat.scan-reuse-union",
+      "support": "full",
+      "name": "Scan reuse with projection union",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/reuse/ScanReuser.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/reuse/ScanReuserUtils.java"
+      ],
+      "summary": "Finds scans of the same table that differ only in projection/metadata pushdown, creates one scan with the union of fields, and adds per-consumer Calcs.",
+      "conditions": "Same table and same other ability specs (filters, partitions, watermark).",
+      "default": "config: table.optimizer.reuse-source-enabled",
+      "example": "-- before\nTableSourceScan(MyTable, project=[a, b])\nTableSourceScan(MyTable, project=[a, c])\n-- after\nTableSourceScan(MyTable, project=[a, b, c]) (reused)\n  Calc(a, b) / Calc(a, c)",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "phys.async-udf",
+      "support": "full",
+      "name": "Async scalar/table function isolation",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/AsyncCalcSplitRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/AsyncCorrelateSplitRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/physical/stream/StreamPhysicalAsyncCalcRule.java"
+      ],
+      "summary": "A chain of AsyncCalcSplitRule variants pulls async calls out of conditions/projections (one async call per Calc) so they execute in an AsyncWaitOperator with bounded concurrency and retries.",
+      "default": "always when async UDFs are used",
+      "notes": "both (async correlate stream only)",
+      "verified": true
+    },
+    {
+      "id": "agg.reduce-functions",
+      "support": "full",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/calcite/rel/rules/AggregateReduceFunctionsRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/WindowAggregateReduceFunctionsRule.java"
+      ],
+      "summary": "Reduces supported composite aggregates in ordinary and windowed aggregation.",
+      "verified": true
+    },
+    {
+      "id": "agg.function-rewrite",
+      "support": "partial",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/calcite/rel/rules/AggregateReduceFunctionsRule.java"
+      ],
+      "summary": "Flink's reducer expands selected aggregate functions into simpler calls while preserving their result semantics.",
+      "verified": true
+    },
+    {
+      "id": "setop.union-streaming",
+      "support": "full",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/nodes/exec/common/CommonExecUnion.java"
+      ],
+      "summary": "The exec node joins independent input streams with a union transformation and performs no distinct pass.",
+      "verified": true
+    },
+    {
+      "id": "access.remote-pushdown",
+      "support": "partial",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/abilities/source/ProjectPushDownSpec.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/abilities/source/FilterPushDownSpec.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/abilities/source/AggregatePushDownSpec.java"
+      ],
+      "summary": "Connectors can accept delegated filters, projections and aggregation. Whether these are sent as remote SQL depends on the connector.",
+      "verified": true
+    },
+    {
+      "id": "subq.unnest-uncollect",
+      "support": "partial",
+      "where": [
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/LogicalUnnestRule.java",
+        "flink-table/flink-table-planner/src/main/java/org/apache/flink/table/planner/plan/rules/logical/UncollectToTableFunctionScanRule.java"
+      ],
+      "summary": "Recognizes supported UNNEST shapes and substitutes a specialized table function. Correlated execution still follows the Flink correlate path.",
+      "verified": true
+    },
+    {
+      "id": "access.constraint-exclusion",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "access.derived-keys",
+      "support": "n/a",
+      "summary": "This row describes an access path tied to a different kind of storage or temporary table.",
+      "verified": true
+    },
+    {
+      "id": "access.fulltext",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "access.index-extensions",
+      "support": "n/a",
+      "summary": "This row describes an access path tied to a different kind of storage or temporary table.",
+      "verified": true
+    },
+    {
+      "id": "access.partial-index",
+      "support": "n/a",
+      "summary": "This row describes an access path tied to a different kind of storage or temporary table.",
+      "verified": true
+    },
+    {
+      "id": "access.row-group-reorder",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "access.search-index",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "access.tid-scan",
+      "support": "n/a",
+      "summary": "This row describes an access path tied to a different kind of storage or temporary table.",
+      "verified": true
+    },
+    {
+      "id": "agg.domain-restriction",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-top-key",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "agg.limited-distinct",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "agg.measures",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "agg.merge-stacked",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "agg.scalar-aggregate-merge",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "cost.index-dives",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "cost.plan-choice",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "cost.support-functions",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "expr.date-extract-range",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "expr.decimal-reduce",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "expr.gc-substitute",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "expr.spatial-index",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "graph.anonymous-chain-fuse",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.bfs-depth-reuse",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.cartesian-index-seek",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.collect-distinct",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.degree-lookup",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.delta-mxm",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.edge-bind-elide",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.edge-multiplicity-collapse",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.id-seek",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.into-vs-all-heuristic",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.label-scan-join",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.limit-before-count",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.merge-specialize",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.multi-label-scan",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.optional-traverse-fuse",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.path-mat-elide",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.qpp-boundary-predicates",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.qpp-to-varexpand",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.redundant-label-check",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.selective-path-nfa",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.shortest-fixed-length",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.split-trail",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.tx-batching",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.undirected-union",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.varlen-anchor-promotion",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "join.const-table",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "join.inner-unique",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "join.self-join-to-aggregate",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "join.single-row-values",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "mat.batch-rollup",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "mat.lattice-tiles",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "mat.param-sink",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "mat.residual-agg-factor",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "mat.sink-coalesce",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "mat.stream-semijoin",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "merge.sql-function-inline",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "order.graph-simplify",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "phys.asof-join",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "phys.compressed-materialization",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "phys.hash-skew",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "phys.inequality-join",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "phys.materialize-inner",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "phys.perfect-hash-agg",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "phys.perfect-hash-join",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "phys.secondary-engine",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "phys.stats-range-partitioning",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "pred.security-barrier",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "proj.cached-properties",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "rec.invariant-build-side",
+      "support": "n/a",
+      "summary": "This row concerns physical execution of recursive SQL CTEs with the specified state representation.",
+      "verified": true
+    },
+    {
+      "id": "rec.key-state-join",
+      "support": "n/a",
+      "summary": "This row concerns physical execution of recursive SQL CTEs with the specified state representation.",
+      "verified": true
+    },
+    {
+      "id": "rec.schema-shape-reduce",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "setop.join-distribute",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "setop.to-filter",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "sort.interesting-orders-fsm",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "sort.ordered-append",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "stream.append-only-promotion",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.batched-apply",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.checked-output",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.delim-elim",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.hashed-subplan",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.in-to-exists",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.mark-join",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.mat-vs-exists",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.or-apply-multiplexer",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-dupsweedout",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-firstmatch",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-loosescan",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-materialization",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-table-pullout",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.table-to-derived",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "win.frame-optimize",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "win.join-pushdown",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "win.row-number-virtual-column",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "win.sum-to-sum0",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    }
+  ],
+  "new_ids": [
+    {
+      "id": "stream.changelog-normalize-pushdown",
+      "category": "stream",
+      "name": "Push Calc past / into ChangelogNormalize",
+      "description": "Push PK filters and projections below a ChangelogNormalize and other filters into it to shrink its keyed state."
+    },
+    {
+      "id": "stream.ndu-resolve",
+      "category": "stream",
+      "name": "Non-deterministic update (NDU) resolution",
+      "description": "Detect non-deterministic columns in update pipelines without upsert keys and auto-materialize lookup joins."
+    },
+    {
+      "id": "stream.join-state-layout",
+      "category": "stream",
+      "name": "Unique-key-aware join state",
+      "description": "Choose the streaming join state structure from the input's unique keys."
+    },
+    {
+      "id": "stream.duplicate-changes",
+      "category": "stream",
+      "name": "Duplicate-changes trait inference",
+      "description": "Infer whether each node may emit (and downstream may tolerate) duplicate changes."
+    },
+    {
+      "id": "stream.temporal-sort",
+      "category": "stream",
+      "name": "Time-ordered sort",
+      "description": "ORDER BY ascending time attribute becomes a watermark-driven temporal sort."
+    },
+    {
+      "id": "stream.window-tvf-fusion",
+      "category": "stream",
+      "name": "Window TVF fusion into window aggregate / rank / dedup / join",
+      "description": "Fold the window-assigning table function into the downstream window operator."
+    },
+    {
+      "id": "stream.early-late-fire",
+      "category": "stream",
+      "name": "Early / late firing (emit strategies)",
+      "description": "Emit speculative window/interval-join results before completion and late updates after."
+    },
+    {
+      "id": "agg.distinct-shared-state",
+      "category": "agg",
+      "name": "Shared distinct state across distinct aggregates",
+      "description": "Multiple DISTINCT aggregates over the same argument share one distinct MapView state."
+    },
+    {
+      "id": "access.agg-pushdown",
+      "category": "access",
+      "name": "Aggregate push-down into source",
+      "description": "Push local aggregates into connectors implementing SupportsAggregatePushDown."
+    },
+    {
+      "id": "phys.multiple-input",
+      "category": "phys",
+      "name": "Multiple-input operator creation",
+      "description": "Merge a region of forward-connected batch operators with several inputs into one operator to avoid shuffles/serialization and enable fusion codegen."
+    },
+    {
+      "id": "phys.deadlock-breakup",
+      "category": "phys",
+      "name": "Pipeline deadlock breakup",
+      "description": "Detect and break data-flow deadlocks caused by blocking build sides in batch DAGs with reuse."
+    },
+    {
+      "id": "subq.correlate-topn-to-rank",
+      "category": "subq",
+      "name": "Correlated ORDER BY/LIMIT subquery to Rank",
+      "description": "Rewrite correlated top-N subqueries into a partitioned Rank before decorrelation."
+    },
+    {
+      "id": "proj.nested-field-prune",
+      "category": "proj",
+      "name": "Nested-field projection pruning",
+      "description": "Push accessed leaves of ROW/struct columns below joins/filters and into sources."
+    },
+    {
+      "id": "mat.scan-reuse-union",
+      "category": "mat",
+      "name": "Scan reuse with projection union",
+      "description": "Reuse a source scanned several times with different pushed-down projections by reading the union of columns once."
+    },
+    {
+      "id": "phys.async-udf",
+      "category": "phys",
+      "name": "Async scalar/table function isolation",
+      "description": "Split Calcs/Correlates so async scalar and table UDF calls run in dedicated async operators."
+    }
+  ]
+}

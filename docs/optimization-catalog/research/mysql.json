@@ -1,0 +1,2843 @@
+{
+  "system": "mysql",
+  "display": "MySQL",
+  "kind": [
+    "relational"
+  ],
+  "checkout": "~/orchiddb/db-sources/mysql",
+  "revision": "trunk @ 4573da3722 (tag mysql-26.10.0.1)",
+  "architecture": "MySQL has **two optimizers sharing one front end**. The resolver (`sql/sql_resolver.cc`, `Query_block::prepare`) applies permanent, heuristic, mostly rule-based rewrites once per statement, before any costing. It flattens IN/EXISTS subqueries into semijoin or antijoin nests (`flatten_subqueries`, `convert_subquery_to_semijoin`), merges derived tables, views and CTE references (`merge_derived`), simplifies outer joins (`simplify_joins`), removes redundant subquery clauses, optionally turns scalar and table subqueries into joins with derived tables (`subquery_to_derived`, off by default), prunes partitions on constants, and pushes conditions into materialized derived tables (`sql_derived.cc:Condition_pushdown`, through window PARTITION BY and GROUP BY). `JOIN::optimize` (`sql_optimizer.cc`) then normalizes conditions (multiple-equality classes, constant propagation, `sql_const_folding.cc` type-range folding), substitutes generated columns, and dispatches to one of the two planners.\n\nThe **classic optimizer** (`sql_planner.cc` `Optimize_table_order`) is a left-deep, greedy, depth-limited branch-and-bound search (`greedy_search` / `best_extension_by_limited_search`, controlled by `optimizer_search_depth` and `optimizer_prune_level`). Const tables (unique-key = constant) are read and substituted at plan time. Each table gets an access method from `best_access_path` (ref/eq_ref/range/index merge/skip scan/loose index scan), and semijoin nests get one of five strategies (table pullout, FirstMatch, LooseScan, DuplicateWeedout, Materialization). The QEP_TAB plan is then turned into an iterator AccessPath tree (`sql_executor.cc`). Former BNL slots become hash joins, and BKA/MRR, ICP and filesort (with a priority queue for top-N) are added. MIN/MAX/COUNT(*) on implicitly grouped queries can be answered from indexes or engine metadata (`opt_sum.cc`).\n\nThe **hypergraph optimizer** (`sql/join_optimizer`) builds a join hypergraph (`make_join_hypergraph.cc`). It pushes predicates down as far as outer/semi/antijoin semantics allow, finds the hyperedges and conflict rules for reordering non-inner joins (CD-C style), and runs DPhyp (`subgraph_enumeration.h`), keeping a Pareto frontier of AccessPaths per subgraph over cost, interesting order and parameterization. Large queries are first cut down by Neumann-style graph simplification (`graph_simplification.cc`, `optimizer_max_subgraph_pairs`). Orders, groupings and functional dependencies are compiled into an NFSM/DFSM (`interesting_orders.cc`), so sorts are dropped throughout the plan. It has its own cost model (`cost_model.cc`) and selectivity estimator (`estimate_selectivity.cc`: histograms, index-prefix NDV, unique-key caps). It also does OR-factoring CSE, semijoin-to-inner rewrites with dedup, and planning subqueries both with and without IN-to-EXISTS. It does not use const tables, opt_sum, ICP or BKA. It is selected with the `hypergraph_optimizer` switch: on by default only in ENABLE_HYPERGRAPH_OPTIMIZER builds, and always used for secondary-engine (HeatWave) offload.\n\n**Statistics** are engine-provided row counts and per-index-prefix `rec_per_key`, index dives (`records_in_range`, limited by `eq_range_index_dive_limit`) and optional column histograms (`ANALYZE TABLE ... UPDATE HISTOGRAM`). Classic also applies a `condition_fanout_filter` to non-index predicates. Prepared statements are re-optimized at every execution with the actual parameter values; there is no plan cache and no query cache. There is no join elimination, no aggregate pushdown, no runtime filters, no merge join and no parallel query.\n\n**optimizer_switch** (sql_const.h / sys_vars.cc `OPTIMIZER_SWITCH_DEFAULT`). ON by default: index_merge, index_merge_union, index_merge_sort_union, index_merge_intersection (access.bitmap); engine_condition_pushdown (pred.pushdown-scan); index_condition_pushdown (access.icp); mrr, mrr_cost_based, block_nested_loop (phys.bka-mrr; in classic, BNL controls hash join); materialization, semijoin, loosescan, firstmatch, duplicateweedout (subq.*); subquery_materialization_cost_based (subq.mat-vs-exists); use_index_extensions (access.index-extensions); condition_fanout_filter (order.cardinality); derived_merge (merge.view); skip_scan (access.skip-scan); hash_join (accepted but read nowhere, so a no-op); prefer_ordering_index (sort.elim); derived_condition_pushdown (pred.pushdown-project); hash_set_operations (setop.intersect-except-join). OFF by default: batched_key_access (phys.bka-mrr), use_invisible_indexes (invisible indexes become visible to the planner), subquery_to_derived (subq.scalar-decorrelate, subq.table-to-derived). Build-dependent: hypergraph_optimizer (order.dp), on only with ENABLE_HYPERGRAPH_OPTIMIZER and deliberately undocumented.",
+  "entries": [
+    {
+      "id": "expr.const-fold",
+      "support": "full",
+      "name": "Constant item evaluation / remove_eq_conds",
+      "where": [
+        "sql/sql_optimizer.cc:optimize_cond",
+        "sql/sql_optimizer.cc:remove_eq_conds",
+        "sql/sql_resolver.cc:simplify_const_condition",
+        "sql/sql_optimizer.cc:evaluate_during_optimization",
+        "sql/item.h:Item::const_for_execution"
+      ],
+      "summary": "Items with used_tables()==0 are evaluated at prepare/optimize time; constant conjuncts/disjuncts are folded to TRUE/FALSE and removed. const_for_execution items (parameters, uncorrelated subqueries, deterministic stored functions) are evaluated once per execution after tables are locked.",
+      "conditions": "Not done while analysing a view. Under the hypergraph optimizer OPTION_NO_SUBQUERY_DURING_OPTIMIZATION is set, so constant subqueries are not executed at plan time.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM t WHERE 1+1=2 AND a>3;\n-- after\nSELECT * FROM t WHERE a>3;",
+      "notes": "both (resolver + JOIN::optimize run before the planner split)",
+      "verified": true
+    },
+    {
+      "id": "expr.bool-simplify",
+      "support": "partial",
+      "name": "AND/OR flattening, NOT push-down via truth_transformer",
+      "where": [
+        "sql/item_cmpfunc.cc:Item_func_not::truth_transformer",
+        "sql/sql_optimizer.cc:remove_eq_conds",
+        "sql/item_subselect.cc:Item_exists_subselect::truth_transformer"
+      ],
+      "summary": "Nested AND/OR lists are flattened, TRUE/FALSE arms are removed by remove_eq_conds, and NOT is pushed into comparisons and IN/EXISTS predicates through Item::truth_transformer (e.g. NOT a<5 becomes a>=5, NOT EXISTS gets value_transform BOOL_IS_FALSE so it can become an antijoin).",
+      "conditions": "No general CNF/DNF normalization or absorption.",
+      "default": "always",
+      "example": "-- before\nWHERE NOT (a < 5) AND TRUE\n-- after\nWHERE a >= 5",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "expr.null-simplify",
+      "support": "full",
+      "name": "IS NULL folding on non-nullable expressions",
+      "where": [
+        "sql/item_cmpfunc.cc:Item_func_isnull::update_used_tables",
+        "sql/sql_optimizer.cc:remove_eq_conds"
+      ],
+      "summary": "If the argument of IS NULL cannot be NULL, the predicate gets used_tables()==0, becomes a constant and is folded to FALSE (IS NOT NULL to TRUE). not_null_tables() / null-rejection information feeds outer-join simplification.",
+      "conditions": "Special legacy case: NOT NULL DATE/DATETIME `col IS NULL` becomes `col = 0` (Item_func_isnull::fix_fields).",
+      "default": "always",
+      "example": "-- t.id is NOT NULL\nSELECT * FROM t WHERE id IS NULL;\n-- => Impossible WHERE",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "expr.contradiction",
+      "support": "full",
+      "name": "Impossible WHERE / Impossible HAVING / impossible range",
+      "where": [
+        "sql/sql_optimizer.cc:JOIN::optimize",
+        "sql/sql_optimizer.cc:check_simple_equality",
+        "sql/sql_const_folding.cc:fold_condition",
+        "sql/range_optimizer/range_optimizer.cc:test_quick_select",
+        "sql/join_optimizer/make_join_hypergraph.cc:ClearImpossibleJoinConditions",
+        "sql/join_optimizer/join_optimizer.cc:CreateZeroRowsForEmptyJoin"
+      ],
+      "summary": "A WHERE that folds to FALSE gives a ZERO_ROWS access path ('Impossible WHERE'). A multiple equality that ends up with two different constants (a=1 AND a=2) is FALSE. The range optimizer finds empty SEL_ARG intervals ('Impossible WHERE noticed after reading const tables'). Constant folding finds comparisons that cannot hold for the column's type range (e.g. tinyint_col > 300).",
+      "conditions": "",
+      "default": "always",
+      "example": "EXPLAIN SELECT * FROM t WHERE a=1 AND a=2;\n-- -> Zero rows (Impossible WHERE)",
+      "notes": "both; the hypergraph optimizer also turns impossible join conditions into zero-row joins",
+      "verified": true
+    },
+    {
+      "id": "expr.redundant-pred",
+      "support": "full",
+      "name": "Ref-subsumed condition removal (test_if_ref) / sargable dedup",
+      "where": [
+        "sql/sql_optimizer.cc:test_if_ref",
+        "sql/sql_optimizer.cc:reduce_cond_for_table",
+        "sql/sql_optimizer.cc:eliminate_item_equal",
+        "sql/join_optimizer/join_optimizer.cc:CostingReceiver::RedundantThroughSargable",
+        "sql/join_optimizer/join_optimizer.cc:FindAbsorbedPredicatesForRangeScan"
+      ],
+      "summary": "Conjuncts that a ref/eq_ref lookup already guarantees are dropped from the table filter (test_if_ref). Multiple equalities are turned back into a minimal set of equalities (eliminate_item_equal). The hypergraph optimizer skips join predicates already applied as sargable index lookups, and skips filters that a range scan fully absorbs.",
+      "conditions": "test_if_ref only removes a predicate when the lookup gives exact equality, with no truncation or implicit cast (ref_lookup_subsumes_comparison).",
+      "default": "always",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "expr.transitive-pred",
+      "support": "full",
+      "name": "Multiple equalities (Item_multi_eq) and constant propagation",
+      "where": [
+        "sql/sql_optimizer.cc:build_equal_items",
+        "sql/sql_optimizer.cc:propagate_cond_constants",
+        "sql/sql_optimizer.cc:substitute_for_best_equal_field",
+        "sql/join_optimizer/make_join_hypergraph.cc:PropagateEqualities",
+        "sql/join_optimizer/make_join_hypergraph.cc:CompleteFullMeshForMultipleEqualities",
+        "sql/join_optimizer/make_join_hypergraph.cc:LateConcretizeMultipleEqualities"
+      ],
+      "summary": "Equalities are grouped into equivalence classes (Item_multi_eq), and constants are spread to every member. Later, each class is turned back into the cheapest concrete equalities for the chosen join order. The hypergraph optimizer adds a join edge for every pair in a multi-equality (a full mesh) so any join order can use it, and picks concrete predicates per join late.",
+      "conditions": "Equalities inside outer-join ON clauses form their own classes. Equalities with collation or type differences are not merged.",
+      "default": "always",
+      "example": "-- before\nWHERE t1.a=t2.b AND t2.b=t3.c AND t3.c=5\n-- after (multi-equality)\nmulti_eq(5, t1.a, t2.b, t3.c) -> t1.a=5, t2.b=5, t3.c=5",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "expr.in-list",
+      "support": "full",
+      "name": "IN-list sorted vector + range points",
+      "where": [
+        "sql/item_cmpfunc.cc:Item_func_in",
+        "sql/item_cmpfunc.h:in_vector",
+        "sql/range_optimizer/range_analysis.cc:get_func_mm_tree",
+        "sql/range_optimizer/index_range_scan_plan.cc:check_quick_select"
+      ],
+      "summary": "A constant IN list is stored as a sorted array and probed by binary search. The range optimizer turns `col IN (...)` into one point range per value. Estimates use index dives up to eq_range_index_dive_limit values, then index statistics.",
+      "conditions": "No IN-list to VALUES/derived-table join conversion.",
+      "default": "always (eq_range_index_dive_limit default 200)",
+      "example": "SELECT * FROM t WHERE k IN (3,1,2);\n-- range: k=1 OR k=2 OR k=3 (3 point ranges)",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "expr.like-range",
+      "support": "full",
+      "name": "LIKE prefix to range",
+      "where": [
+        "sql/range_optimizer/range_analysis.cc:get_mm_leaf (LIKE_FUNC, my_like_range)"
+      ],
+      "summary": "`col LIKE 'abc%'` on an indexed string column becomes the range ['abc', 'abc\\xff...'] using the collation's like_range.",
+      "conditions": "Pattern must not start with a wildcard; binary/collation compatible index.",
+      "default": "always",
+      "example": "SELECT * FROM t WHERE name LIKE 'abc%';\n-- range scan on idx_name: 'abc' <= name <= 'abc\\uffff'",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "expr.range-merge",
+      "support": "full",
+      "name": "SEL_TREE / SEL_ARG range analysis",
+      "where": [
+        "sql/range_optimizer/tree.cc:key_and",
+        "sql/range_optimizer/tree.cc:key_or",
+        "sql/range_optimizer/range_analysis.cc:get_mm_tree"
+      ],
+      "summary": "Predicates are turned into per-index SEL_ARG interval graphs that are ANDed and ORed together, which merges overlapping ranges, intersects bounds and builds multi-keypart ranges.",
+      "conditions": "Limited by range_optimizer_max_mem_size; complex trees are cut down.",
+      "default": "always",
+      "example": "WHERE a>1 AND a>3 AND (b=1 OR b=2)\n-- range on (a,b): a>3 (merged)",
+      "notes": "both (the hypergraph optimizer calls the same range analysis in CostingReceiver::FindRangeScans)",
+      "verified": true
+    },
+    {
+      "id": "expr.case-simplify",
+      "support": "none",
+      "summary": "No dedicated CASE/COALESCE/NULLIF simplification beyond generic constant folding.",
+      "verified": true,
+      "notes": "The classic and hypergraph inventories cover dedicated planning rules. Evaluation of a CASE item and generic constant folding are outside this specific row."
+    },
+    {
+      "id": "expr.cast-simplify",
+      "support": "partial",
+      "name": "Field-vs-constant comparison folding (sql_const_folding)",
+      "where": [
+        "sql/sql_const_folding.cc:fold_condition",
+        "sql/sql_const_folding.cc:analyze_field_constant",
+        "sql/sql_const_folding.cc:simplify_to_equal",
+        "sql/join_optimizer/join_optimizer.cc:InjectCastNodes"
+      ],
+      "summary": "When a column is compared to a constant of another type, the constant is checked against the column type's range (Range_placement RP_OUTSIDE_HIGH/LOW, RP_ON_MIN/MAX). The comparison is folded to TRUE/FALSE/IS NOT NULL, tightened to '=' at a boundary, or the constant is converted to the column type so there is no per-row cast.",
+      "conditions": "Integer, decimal, real, year, temporal fields. Not a general unwrap-cast rule.",
+      "default": "always",
+      "example": "-- tinyint col\nWHERE ti < 300   =>  WHERE ti IS NOT NULL (always true)\nWHERE ti <= -128 =>  WHERE ti = -128",
+      "notes": "both. The hypergraph optimizer also adds explicit CAST nodes (InjectCastNodes) so secondary engines see the types; that is the opposite direction.",
+      "verified": true
+    },
+    {
+      "id": "expr.cse",
+      "support": "partial",
+      "name": "Constant-expression caching",
+      "where": [
+        "sql/sql_optimizer.cc:JOIN::... (cache_const_expr_analyzer)",
+        "sql/join_optimizer/finalize_plan.cc:AddCachesAroundConstantConditions"
+      ],
+      "summary": "Constant subexpressions inside conditions are wrapped in Item_cache so they are evaluated once and not once per row. GROUP BY/ORDER BY items that refer to select-list expressions are bound to the same Item so they are computed once.",
+      "conditions": "Not a general CSE of non-constant row expressions (OR-factoring is under pred.or-expansion).",
+      "default": "always",
+      "notes": "both: classic via cache_const_expr_analyzer in sql_optimizer.cc, hypergraph via finalize_plan.cc",
+      "verified": true
+    },
+    {
+      "id": "expr.arith-simplify",
+      "support": "none",
+      "summary": "No rewriting of arithmetic comparisons (x+1>5 is not changed to x>4); only constant folding.",
+      "verified": true,
+      "notes": "The audited classic and hypergraph planning rules did not implement the general comparison rearrangement in this entry."
+    },
+    {
+      "id": "expr.monotonic",
+      "support": "partial",
+      "name": "Monotonic partitioning-function pruning",
+      "where": [
+        "sql/sql_partition.cc:get_part_iter_for_interval_via_mapping",
+        "sql/item_func.h:Item_func::get_monotonicity_info"
+      ],
+      "summary": "Partition pruning maps a column range through a monotonic partitioning function (YEAR(), TO_DAYS(), ...) to a partition-id interval.",
+      "conditions": "Only for partition pruning; MONOTONIC_*_NOT_NULL needs special NULL handling.",
+      "default": "always",
+      "example": "PARTITION BY RANGE (YEAR(d)) ...\nWHERE d BETWEEN '2020-01-01' AND '2020-06-30'\n-- pruned to partition p2020",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "expr.param-fold",
+      "support": "full",
+      "name": "Per-execution re-optimization with actual values",
+      "where": [
+        "sql/item.h:Item::const_for_execution",
+        "sql/sql_optimizer.cc:evaluate_during_optimization",
+        "sql/sql_prepare.cc"
+      ],
+      "summary": "Prepared statements keep the resolved, permanently transformed tree but are optimized again on every execution. Parameter values, NOW() and similar const_for_execution items are known constants to the range optimizer, constant folding and partition pruning. There are no generic plans.",
+      "conditions": "",
+      "default": "always",
+      "example": "PREPARE s FROM 'SELECT * FROM t WHERE k > ?';\nEXECUTE s USING @v;  -- range optimizer sees the value of @v",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-project",
+      "support": "full",
+      "name": "Derived condition pushdown",
+      "where": [
+        "sql/sql_resolver.cc:Query_block::push_conditions_to_derived_tables",
+        "sql/sql_derived.cc:Condition_pushdown::make_cond_for_derived",
+        "sql/sql_derived.cc:Condition_pushdown::replace_columns_in_cond",
+        "sql/sql_derived.cc:Table_ref::can_push_condition_to_derived"
+      ],
+      "summary": "Outer WHERE conjuncts that refer only to a materialized derived table are rewritten with the derived table's expressions and pushed into its query block or blocks. The part that cannot be pushed stays in the outer block.",
+      "conditions": "Not pushed if: the derived query has LIMIT; the table is the inner side of an outer join; it is a CTE with two or more references, or a recursive CTE; there are user-variable assignments; it came from scalar-to-derived (needs the cardinality check). Non-deterministic conditions are not pushed.",
+      "default": "config: optimizer_switch derived_condition_pushdown=on (hint DERIVED_CONDITION_PUSHDOWN / NO_DERIVED_CONDITION_PUSHDOWN)",
+      "example": "-- before\nSELECT * FROM (SELECT a, SUM(b) s FROM t GROUP BY a) d WHERE d.a>10 AND d.s>5;\n-- after\nSELECT * FROM (SELECT a, SUM(b) s FROM t WHERE a>10 GROUP BY a HAVING s>5) d;",
+      "notes": "both (resolver)",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-join",
+      "support": "full",
+      "name": "Condition attachment / PushDownCondition",
+      "where": [
+        "sql/sql_optimizer.cc:make_join_query_block",
+        "sql/sql_optimizer.cc:make_cond_for_table",
+        "sql/sql_optimizer.cc:JOIN::attach_join_conditions",
+        "sql/sql_optimizer.cc:add_found_match_trig_cond",
+        "sql/join_optimizer/make_join_hypergraph.cc:PushDownCondition",
+        "sql/join_optimizer/make_join_hypergraph.cc:PushDownAsMuchAsPossible",
+        "sql/join_optimizer/make_join_hypergraph.cc:PushDownJoinConditions"
+      ],
+      "summary": "Classic: once the join order is fixed, each conjunct is attached to the earliest table where all its columns are available. Outer-join ON conditions are wrapped in 'found match' trigger conditions. Hypergraph: WHERE and ON predicates are pushed down the relational-expression tree as far as outer/semi/antijoin semantics allow. Pushed-down predicates become hyperedges or table filters.",
+      "conditions": "Predicates are never pushed into the inner side of an outer join from WHERE unless null-rejecting (then the join is first simplified to inner).",
+      "default": "always",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-agg",
+      "support": "partial",
+      "name": "Push past GROUP BY (derived tables)",
+      "where": [
+        "sql/sql_derived.cc:Condition_pushdown::push_past_group_by"
+      ],
+      "summary": "When a condition is pushed into a grouped derived table, the conjuncts that use only GROUP BY columns go to the derived block's WHERE. The rest go to its HAVING.",
+      "conditions": "Only at derived-table / view / CTE boundaries. A HAVING in the same query block is not moved to WHERE.",
+      "default": "config: derived_condition_pushdown=on",
+      "example": "SELECT * FROM (SELECT a, COUNT(*) c FROM t GROUP BY a) d WHERE a=1;\n-- inner: SELECT a, COUNT(*) c FROM t WHERE a=1 GROUP BY a",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-window",
+      "support": "full",
+      "name": "Push past window functions (derived tables)",
+      "where": [
+        "sql/sql_derived.cc:Condition_pushdown::push_past_window_functions"
+      ],
+      "summary": "Conjuncts that use only columns in the PARTITION BY of every window in the derived block are pushed below windowing (into HAVING, then through GROUP BY into WHERE).",
+      "conditions": "Only at derived-table boundaries; every window must partition by the referenced columns.",
+      "default": "config: derived_condition_pushdown=on",
+      "example": "SELECT * FROM (SELECT a, ROW_NUMBER() OVER (PARTITION BY a ORDER BY b) rn FROM t) d WHERE a=5;\n-- inner WHERE a=5",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-setop",
+      "support": "full",
+      "name": "Condition pushdown into set-operation derived tables",
+      "where": [
+        "sql/sql_derived.cc:Condition_pushdown::make_cond_for_derived"
+      ],
+      "summary": "For a derived table defined by UNION/INTERSECT/EXCEPT, the pushable condition is cloned (Query_block::clone_expression) and pushed into every operand query block.",
+      "conditions": "Same restrictions as derived pushdown (no LIMIT on the set operation, etc.).",
+      "default": "config: derived_condition_pushdown=on",
+      "example": "SELECT * FROM (SELECT a FROM t1 UNION SELECT a FROM t2) u WHERE a>5;\n-- each branch gets WHERE a>5",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-scan",
+      "support": "full",
+      "name": "Index condition pushdown / engine condition pushdown",
+      "where": [
+        "sql/sql_select.cc:QEP_TAB::push_index_cond",
+        "sql/sql_optimizer.cc:JOIN::push_to_engines",
+        "sql/handler.cc:handler::idx_cond_push"
+      ],
+      "summary": "ICP passes the part of a table condition that index columns can evaluate to the storage engine, which filters before reading the full row. engine_condition_pushdown (NDB) and secondary engines get whole conditions or joins through handlerton push hooks.",
+      "conditions": "ICP: not on clustered PK in InnoDB and not with subqueries or stored functions in the condition. ICP is set up only in the classic make_join_readinfo path.",
+      "default": "config: index_condition_pushdown=on, engine_condition_pushdown=on (hints ICP/NO_ICP)",
+      "example": "SELECT * FROM t WHERE zip='95054' AND last LIKE '%son';  -- idx(zip,last)\n-- Using index condition: last LIKE '%son' evaluated in InnoDB",
+      "notes": "ICP: classic only. The checkout's join_optimizer code only prints pushed_idx_cond in EXPLAIN. Engine pushdown: both. In this checkout the engine_condition_pushdown switch is read only in sql_delete.cc/sql_update.cc; NDB reads it in storage code that is not in the sparse checkout.",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-cte",
+      "support": "full",
+      "name": "Derived pushdown into single-reference CTEs/views",
+      "where": [
+        "sql/sql_derived.cc:Table_ref::can_push_condition_to_derived"
+      ],
+      "summary": "Non-recursive CTEs and views that are materialized and referenced once take part in derived condition pushdown. Mergeable ones are merged instead (merge.view).",
+      "conditions": "Not for CTEs referenced two or more times (shared materialization) or recursive CTEs.",
+      "default": "config: derived_condition_pushdown=on",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "pred.pullup",
+      "support": "partial",
+      "name": "Semijoin condition pull-up / correlated predicate lifting",
+      "where": [
+        "sql/sql_resolver.cc:Query_block::convert_subquery_to_semijoin",
+        "sql/sql_resolver.cc:Query_block::build_sj_cond",
+        "sql/sql_resolver.cc:Query_block::decorrelate_condition",
+        "sql/sql_resolver.cc:Query_block::decorrelate_derived_scalar_subquery_pre"
+      ],
+      "summary": "When subqueries are flattened, their WHERE conjuncts become part of the outer join nest's semijoin condition. Correlated equalities are lifted out of subqueries so they become join conditions of the derived table they turn into.",
+      "conditions": "",
+      "default": "always (semijoin) / subquery_to_derived",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "pred.join-derive",
+      "support": "full",
+      "name": "Multi-equality join predicates + IS NOT NULL on ref keys",
+      "where": [
+        "sql/sql_optimizer.cc:add_not_null_conds",
+        "sql/sql_optimizer.cc:build_equal_items",
+        "sql/join_optimizer/make_join_hypergraph.cc:CompleteFullMeshForMultipleEqualities",
+        "sql/join_optimizer/make_join_hypergraph.cc:AddMultipleEqualityPredicate"
+      ],
+      "summary": "New join predicates are derived from equivalence classes. For null-rejecting ref lookups the classic optimizer adds `key IS NOT NULL` to the outer table's condition, so NULL keys are not looked up.",
+      "conditions": "",
+      "default": "always",
+      "example": "SELECT * FROM t1 JOIN t2 ON t2.k=t1.a;\n-- t1 gets attached filter: t1.a IS NOT NULL",
+      "notes": "both (add_not_null_conds is classic)",
+      "verified": true
+    },
+    {
+      "id": "pred.reorder",
+      "support": "partial",
+      "name": "SortPredicates",
+      "where": [
+        "sql/join_optimizer/make_join_hypergraph.cc:SortPredicates"
+      ],
+      "summary": "The hypergraph optimizer sorts filter predicates so the most selective and cheapest come first, using selectivity estimates and subquery costs.",
+      "conditions": "Static, at plan time. No adaptive reordering at runtime.",
+      "default": "always",
+      "notes": "hypergraph only",
+      "verified": true
+    },
+    {
+      "id": "pred.or-expansion",
+      "support": "partial",
+      "name": "OR factoring (CommonSubexpressionElimination)",
+      "where": [
+        "sql/join_optimizer/common_subexpression_elimination.cc:CommonSubexpressionElimination",
+        "sql/join_optimizer/make_join_hypergraph.cc:CSEConditions"
+      ],
+      "summary": "Rewrites (a AND b) OR (a AND c) into a AND (b OR c), so the common conjunct can be pushed down or used as a hash-join condition on its own. There is no OR-to-UNION-ALL expansion; OR on different indexes is handled by index_merge union (access.bitmap).",
+      "conditions": "Only descends through AND/OR trees.",
+      "default": "always",
+      "example": "-- before\nWHERE (t1.a=t2.a AND t2.x=1) OR (t1.a=t2.a AND t2.y=2)\n-- after\nWHERE t1.a=t2.a AND (t2.x=1 OR t2.y=2)",
+      "notes": "hypergraph only",
+      "verified": true
+    },
+    {
+      "id": "proj.prune",
+      "support": "full",
+      "name": "read_set column bitmaps / unused merged columns",
+      "where": [
+        "sql/sql_resolver.cc:Query_block::delete_unused_merged_columns",
+        "sql/join_optimizer/cost_model.cc:CalculateReadSetWidth",
+        "sql/sql_base.cc:mark_used_columns"
+      ],
+      "summary": "Only referenced columns are marked in TABLE::read_set, and engines (InnoDB) copy only those. When derived tables or views are merged, select-list columns nobody references are removed. Column width estimates follow read_set.",
+      "conditions": "",
+      "default": "always",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "proj.merge",
+      "support": "partial",
+      "name": "Derived/view merge flattens projections",
+      "where": [
+        "sql/sql_resolver.cc:Query_block::merge_derived"
+      ],
+      "summary": "Projections collapse as a side effect of derived-table and view merging. There is no separate projection operator in the plan, since select lists are evaluated at the root or at materialization.",
+      "conditions": "",
+      "default": "always",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "proj.late-mat",
+      "support": "partial",
+      "name": "Sort by row ID vs addon fields; ROR retrieval",
+      "where": [
+        "sql/filesort.cc:Sort_param::decide_addon_fields",
+        "sql/join_optimizer/join_optimizer.cc:ForceMaterializationBeforeSort",
+        "sql/range_optimizer/rowid_ordered_retrieval.cc"
+      ],
+      "summary": "filesort chooses between sorting whole rows (addon fields) and sorting (key, row ID) pairs and fetching rows afterwards, based on row width (max_length_for_sort_data heuristics, BLOBs). Index-merge and DS-MRR read rows in row-ID order after the index work is done.",
+      "conditions": "",
+      "default": "cost/heuristic",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "proj.unused-cte",
+      "support": "full",
+      "name": "Unreferenced CTEs are never resolved",
+      "where": [
+        "sql/parse_tree_nodes.cc:PT_common_table_expr::do_contextualize"
+      ],
+      "summary": "A CTE body is re-parsed and resolved only where the CTE is referenced as a table. A CTE that is never referenced is never prepared, optimized or materialized.",
+      "conditions": "",
+      "default": "always",
+      "example": "WITH unused AS (SELECT * FROM big) SELECT 1;  -- big never touched",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "proj.expr-pushdown",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "The inventory found generated-column substitution, a separate expression rewrite, and did not find general computed-expression pushdown below joins.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.exists-semijoin",
+      "support": "full",
+      "name": "Semijoin flattening (convert_subquery_to_semijoin)",
+      "where": [
+        "sql/sql_resolver.cc:Query_block::flatten_subqueries",
+        "sql/sql_resolver.cc:Query_block::convert_subquery_to_semijoin",
+        "sql/item_subselect.cc:Item_exists_subselect::is_semijoin_candidate",
+        "sql/sql_planner.cc:Optimize_table_order::advance_sj_state"
+      ],
+      "summary": "IN/=ANY/EXISTS subqueries in WHERE or ON, at top AND level, become semijoin nests in the outer join tree. The classic planner then picks a semijoin strategy per nest (table pullout, FirstMatch, LooseScan, DuplicateWeedout, Materialization; see new ids). The hypergraph optimizer treats SEMIJOIN as a join type: hash semijoin, nested-loop semijoin, or a semi-to-inner rewrite plus dedup.",
+      "conditions": "Subquery must be a simple query block: no UNION, no aggregate or HAVING, no windows. Semijoin and antijoin forms of IN need non-nullable operands on both sides unless the predicate is in IS TRUE / top-level context. Outer block must not be in the SELECT list. Limited by MAX_TABLES.",
+      "default": "config: semijoin=on (hint SEMIJOIN/NO_SEMIJOIN)",
+      "example": "-- before\nSELECT * FROM t1 WHERE a IN (SELECT b FROM t2);\n-- after (semijoin nest)\nSELECT * FROM t1 SEMI JOIN t2 ON t1.a=t2.b;",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "subq.notexists-antijoin",
+      "support": "partial",
+      "name": "Antijoin transformation",
+      "where": [
+        "sql/item_subselect.cc:Item_exists_subselect::use_anti_join_transform",
+        "sql/item_subselect.cc:Item_exists_subselect::allow_table_subquery_transform",
+        "sql/sql_resolver.cc:Query_block::convert_subquery_to_semijoin",
+        "sql/sql_optimizer.cc:antijoin IS NULL trig cond"
+      ],
+      "summary": "NOT EXISTS, NOT IN, <>ALL and IN IS FALSE become antijoin nests. Classic runs them as a LEFT JOIN plus a 'Not exists' early-out on a triggered IS NULL. The hypergraph optimizer has a native ANTIJOIN (hash antijoin, nested-loop antijoin).",
+      "conditions": "NOT IN becomes an antijoin only if both the left expression and the subquery's select list are non-nullable. Otherwise NOT IN goes through IN-to-EXISTS with trigger conditions. There is no null-aware antijoin operator.",
+      "default": "config: semijoin=on",
+      "example": "-- a, b NOT NULL\nSELECT * FROM t1 WHERE a NOT IN (SELECT b FROM t2);\n-- -> Nested loop antijoin / Hash antijoin (t1.a = t2.b)",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "subq.scalar-decorrelate",
+      "support": "partial",
+      "name": "Scalar subquery to derived table (subquery_to_derived)",
+      "where": [
+        "sql/sql_resolver.cc:Query_block::transform_scalar_subqueries_to_join_with_derived",
+        "sql/sql_resolver.cc:Query_block::supported_correlated_scalar_subquery",
+        "sql/sql_resolver.cc:Query_block::decorrelate_derived_scalar_subquery_pre",
+        "sql/sql_resolver.cc:Query_block::decorrelate_derived_scalar_subquery_post",
+        "sql/sql_resolver.cc:Query_block::transform_grouped_to_derived"
+      ],
+      "summary": "Scalar subqueries in SELECT, WHERE or HAVING become LEFT JOINs with a derived table. Correlated equality predicates are lifted into the join condition, and the subquery gets a GROUP BY on the correlated inner expressions. A COUNT or COUNT(*) OVER (...) column is added to check cardinality at run time (more than one row raises an error). Implicitly grouped outer queries are first moved into a derived table (transform_grouped_to_derived).",
+      "conditions": "Only equality correlation on simple column/function operands (is_correlated_predicate_eligible); no correlation in SELECT list of the subquery etc.",
+      "default": "off by default: optimizer_switch subquery_to_derived=off; always used when planning for a secondary engine",
+      "example": "-- before\nSELECT a, (SELECT MAX(b) FROM t2 WHERE t2.k=t1.k) FROM t1;\n-- after\nSELECT a, d.mx FROM t1 LEFT JOIN\n  (SELECT k, MAX(b) mx FROM t2 GROUP BY k) d ON d.k=t1.k;",
+      "notes": "both (resolver)",
+      "verified": true
+    },
+    {
+      "id": "subq.lateral-decorrelate",
+      "support": "none",
+      "summary": "LATERAL derived tables are not decorrelated. They are re-materialized per outer row (and only when the outer dependency changes; see subq.cache).",
+      "verified": true
+    },
+    {
+      "id": "subq.uncorrelated-once",
+      "support": "full",
+      "name": "Uncacheable flags / execute-once subqueries",
+      "where": [
+        "sql/item_subselect.cc:Item_subselect::exec",
+        "sql/sql_optimizer.cc:evaluate_during_optimization",
+        "sql/item.h:Item::const_for_execution"
+      ],
+      "summary": "Uncorrelated subqueries (no UNCACHEABLE_DEPENDENT) run once per execution and the result is cached in the Item. The classic optimizer may evaluate them during optimization and use the value as a constant (ref, range, partition pruning). Uncorrelated IN subqueries are materialized once (subq.materialization).",
+      "conditions": "Hypergraph sets OPTION_NO_SUBQUERY_DURING_OPTIMIZATION, so values are not used as plan-time constants, but subqueries still execute once.",
+      "default": "always",
+      "example": "SELECT * FROM t WHERE k = (SELECT MAX(k) FROM t2);\n-- classic: subquery evaluated during optimization, ref on k=const",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "subq.cache",
+      "support": "partial",
+      "name": "Lateral/derived rematerialization via CacheInvalidator",
+      "where": [
+        "sql/sql_executor.cc:NewInvalidatorAccessPathForTable",
+        "sql/join_optimizer/access_path.cc:CacheInvalidatorIterator",
+        "sql/join_optimizer/join_optimizer.cc:CostingReceiver::MakeMaterializePath (rematerialize)"
+      ],
+      "summary": "Lateral derived tables and correlated table functions are re-materialized only when a table they depend on has produced a new row (CacheInvalidatorIterator), so they keep the result for the last parameter values. There is no hash cache over all parameter values for correlated scalar subqueries; MariaDB has one, MySQL does not.",
+      "conditions": "Single-entry (last-value) reuse only.",
+      "default": "always",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "subq.magic-decorrelate",
+      "support": "none",
+      "summary": "No magic-set / distinct-outer-key pushdown into subqueries.",
+      "verified": true
+    },
+    {
+      "id": "subq.any-all",
+      "support": "full",
+      "name": "ANY/ALL to MIN/MAX (Item_maxmin_subselect)",
+      "where": [
+        "sql/item_subselect.cc:Item_in_subselect::single_value_transformer",
+        "sql/item_subselect.cc:Item_maxmin_subselect",
+        "sql/item_subselect.cc:Query_result_max_min_subquery"
+      ],
+      "summary": "`oe > ANY (SELECT ie ...)` and `oe > ALL (...)` become scalar comparisons with MIN/MAX: either by adding MAX() to an ungrouped subquery or with a streaming max/min finder over the subquery result. =ANY is treated as IN. ALL predicates that become antijoins use use_anti_join_transform (ALL_SUBQUERY always takes the anti path).",
+      "conditions": "MIN/MAX rewrite only when the subquery has no GROUP BY/HAVING/aggregates and NULL semantics allow (upper_item handles NULL).",
+      "default": "always",
+      "example": "-- before\nWHERE a > ALL (SELECT b FROM t2)\n-- after\nWHERE a > (SELECT MAX(b) FROM t2)  -- with NULL/empty handling",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "subq.exists-limit",
+      "support": "full",
+      "name": "remove_redundant_subquery_clauses",
+      "where": [
+        "sql/sql_resolver.cc:Query_block::remove_redundant_subquery_clauses",
+        "sql/item_subselect.cc:Query_result_exists_subquery::send_data"
+      ],
+      "summary": "For IN/ANY/ALL/EXISTS subqueries, ORDER BY, DISTINCT and (with no aggregates or HAVING) GROUP BY are removed permanently. For scalar subqueries without LIMIT, ORDER BY is removed. EXISTS stops at the first row.",
+      "conditions": "Done once at prepare (permanent for PS).",
+      "default": "always",
+      "example": "-- before\nWHERE EXISTS (SELECT DISTINCT b FROM t2 WHERE t2.k=t1.k ORDER BY b)\n-- after\nWHERE EXISTS (SELECT b FROM t2 WHERE t2.k=t1.k)",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "merge.view",
+      "support": "full",
+      "name": "Derived table / view merge",
+      "where": [
+        "sql/sql_resolver.cc:Query_block::merge_derived",
+        "sql/sql_lex.cc:Query_expression::is_mergeable",
+        "sql/sql_lex.cc:Query_expression::merge_heuristic",
+        "sql/sql_resolver.cc:Query_block::resolve_placeholder_tables"
+      ],
+      "summary": "A derived table, view or CTE reference whose query has no GROUP BY, HAVING, DISTINCT, LIMIT, windows or set operation, and has tables, is merged into the outer query block: its tables join the outer join nest and its WHERE is ANDed in.",
+      "conditions": "merge_heuristic refuses when the select list has dependent subqueries or there are user-variable assignments. Also limited by MAX_TABLES and by ALGORITHM=TEMPTABLE views.",
+      "default": "config: derived_merge=on (hints MERGE/NO_MERGE)",
+      "example": "-- before\nSELECT * FROM (SELECT * FROM t WHERE a>1) d JOIN u ON d.k=u.k;\n-- after\nSELECT * FROM t JOIN u ON t.k=u.k WHERE t.a>1;",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "merge.cte-inline",
+      "support": "full",
+      "name": "Per-reference CTE merge vs shared materialization",
+      "where": [
+        "sql/sql_resolver.cc:Query_block::merge_derived",
+        "sql/sql_derived.cc:Common_table_expr::clone_tmp_table",
+        "sql/table.cc:Table_ref::is_mergeable"
+      ],
+      "summary": "Each reference to a mergeable non-recursive CTE is merged like a derived table. Non-mergeable CTEs are materialized once and shared.",
+      "conditions": "Recursive CTEs are always materialized.",
+      "default": "config: derived_merge=on",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "merge.setop-flatten",
+      "support": "full",
+      "name": "Set-operation tree flattening",
+      "where": [
+        "sql/parse_tree_nodes.cc:PT_set_operation::merge_children",
+        "sql/parse_tree_nodes.cc:merge_descendants"
+      ],
+      "summary": "Nested UNION/INTERSECT/EXCEPT of the same kind with no LIMIT are merged into one n-ary Query_term_set_op. Mixed UNION ALL/DISTINCT is kept apart where that allows a streaming UNION ALL.",
+      "conditions": "Same operator kind only; no LIMIT/ORDER BY on the nested term.",
+      "default": "always",
+      "example": "-- (SELECT a FROM t1 UNION SELECT a FROM t2) UNION SELECT a FROM t3\n-- => UNION(t1, t2, t3) single level",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "merge.cte-reuse",
+      "support": "full",
+      "name": "Shared CTE materialization",
+      "where": [
+        "sql/sql_derived.cc:Common_table_expr::clone_tmp_table",
+        "sql/sql_optimizer.cc:JOIN::generate_derived_keys",
+        "sql/join_optimizer/derived_keys.cc:MakeDerivedKeys"
+      ],
+      "summary": "All references to a materialized CTE share one temporary table, filled once. Each reference opens its own cursor (clone_tmp_table). Auto-generated derived keys are unioned across references.",
+      "conditions": "",
+      "default": "always",
+      "example": "WITH c AS (SELECT k, SUM(v) s FROM t GROUP BY k)\nSELECT * FROM c c1 JOIN c c2 ON c1.k=c2.k+1;  -- c materialized once",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "join.elim-fk",
+      "support": "none",
+      "summary": "MySQL has no join elimination (MariaDB's table elimination is not present).",
+      "verified": true
+    },
+    {
+      "id": "join.elim-outer-unique",
+      "support": "none",
+      "summary": "No LEFT JOIN elimination. Nearest relative: classic const-table detection, see join.const-table.",
+      "verified": true
+    },
+    {
+      "id": "join.elim-self",
+      "support": "none",
+      "summary": "No self-join elimination.",
+      "verified": true
+    },
+    {
+      "id": "join.outer-to-inner",
+      "support": "full",
+      "name": "simplify_joins",
+      "where": [
+        "sql/sql_resolver.cc:Query_block::simplify_joins",
+        "sql/sql_resolver.cc:Query_block::apply_local_transforms"
+      ],
+      "summary": "An outer join becomes an inner join when a WHERE or upper ON predicate rejects NULLs for its inner tables (not_null_tables). Join nests whose parentheses no longer matter are flattened. RIGHT JOIN is turned into LEFT JOIN at parse time.",
+      "conditions": "Done once per query block on first execution (permanent). Pushed-down derived conditions arrive too late to help (comment in apply_local_transforms).",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM t1 LEFT JOIN t2 ON t2.a=t1.a WHERE t2.b < 5\n-- after\nSELECT * FROM t1, t2 WHERE t2.b < 5 AND t2.a=t1.a",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "join.full-to-left",
+      "support": "n/a",
+      "summary": "The parser does not support FULL OUTER JOIN. RelationalExpression::FULL_OUTER_JOIN exists only for the conflict detector and its unit tests.",
+      "verified": true
+    },
+    {
+      "id": "join.semi-reduce",
+      "support": "partial",
+      "name": "DISTINCT early-out ('Distinct' / not_used_in_distinct)",
+      "where": [
+        "sql/sql_executor.cc:JOIN::optimize_distinct",
+        "sql/sql_executor.cc:not_used_in_distinct"
+      ],
+      "summary": "For SELECT DISTINCT where trailing tables in the join order add no select-list columns, the executor stops after the first match in those tables. They act as semijoins.",
+      "conditions": "Classic only; trailing tables must not contribute to the select list.",
+      "default": "always",
+      "example": "SELECT DISTINCT t1.a FROM t1 JOIN t2 ON t2.k=t1.k;\n-- EXPLAIN Extra on t2: 'Distinct' (stop after first match)",
+      "notes": "classic",
+      "verified": true
+    },
+    {
+      "id": "join.empty-prune",
+      "support": "full",
+      "name": "Zero-rows propagation",
+      "where": [
+        "sql/sql_optimizer.cc:JOIN::create_access_paths_for_zero_rows",
+        "sql/join_optimizer/join_optimizer.cc:IsEmptyJoin",
+        "sql/join_optimizer/join_optimizer.cc:NewZeroRowsFromPrunedPath",
+        "sql/join_optimizer/join_optimizer.cc:CostingReceiver::ProposeZeroRowsAccessPath",
+        "sql/sql_resolver.cc:Query_block::apply_local_transforms (all_partitions_pruned_away)"
+      ],
+      "summary": "Impossible WHERE/HAVING, LIMIT 0, a const table with no matching row, and all partitions pruned each produce ZERO_ROWS paths. The hypergraph optimizer propagates empty inputs through inner, semi and anti joins (an inner join with an empty side is empty; an antijoin with an empty right side is its left side).",
+      "conditions": "",
+      "default": "always",
+      "example": "SELECT * FROM t1 JOIN (SELECT * FROM t2 WHERE 1=0) d ON ...;\n-- -> Zero rows (no matching row in const table / impossible filter)",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "join.cross-to-inner",
+      "support": "full",
+      "name": "WHERE equalities as join edges",
+      "where": [
+        "sql/join_optimizer/make_join_hypergraph.cc:MakeJoinGraphFromRelationalExpression",
+        "sql/join_optimizer/make_join_hypergraph.cc:PushDownCondition",
+        "sql/sql_optimizer.cc:update_ref_and_keys"
+      ],
+      "summary": "Comma joins with WHERE predicates are turned into join edges (hypergraph) or ref-access key uses (classic). Cartesian products are avoided unless no predicate connects the relations.",
+      "conditions": "",
+      "default": "always",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "join.redundant-distinct",
+      "support": "partial",
+      "name": "DISTINCT/GROUP BY removal on unique keys",
+      "where": [
+        "sql/sql_optimizer.cc:JOIN::optimize_distinct_group_order",
+        "sql/sql_optimizer.cc:list_contains_unique_index"
+      ],
+      "summary": "In a single-table plan with no aggregates, GROUP BY or DISTINCT is dropped when its columns cover all parts of a unique index with non-nullable parts ('distinct_is_on_unique').",
+      "conditions": "Single non-const table only; no ROLLUP; not with group skip scan.",
+      "default": "always",
+      "example": "SELECT DISTINCT pk, a FROM t;  -- DISTINCT removed",
+      "notes": "classic (hypergraph relies on functional dependencies in interesting orders instead)",
+      "verified": true
+    },
+    {
+      "id": "order.dp",
+      "support": "full",
+      "name": "DPhyp over a join hypergraph",
+      "where": [
+        "sql/join_optimizer/subgraph_enumeration.h:EnumerateAllConnectedPartitions",
+        "sql/join_optimizer/join_optimizer.cc:CostingReceiver::FoundSubgraphPair",
+        "sql/join_optimizer/make_join_hypergraph.cc:MakeJoinHypergraph",
+        "sql/join_optimizer/hypergraph.h"
+      ],
+      "summary": "The hypergraph optimizer enumerates all csg-cmp pairs with DPhyp (Neumann and Moerkotte). It keeps a Pareto set of access paths per subgraph over cost, order and parameterization. Outer, semi and anti joins and multi-table predicates are hyperedges.",
+      "conditions": "When the number of subgraph pairs exceeds optimizer_max_subgraph_pairs (default 100000), graph simplification limits the search first.",
+      "default": "config: optimizer_switch hypergraph_optimizer (on by default only in builds with ENABLE_HYPERGRAPH_OPTIMIZER; otherwise off)",
+      "notes": "hypergraph. The classic exhaustive search (search_depth >= #tables) is depth-first branch and bound, not DP.",
+      "verified": true
+    },
+    {
+      "id": "order.greedy",
+      "support": "full",
+      "name": "greedy_search / best_extension_by_limited_search",
+      "where": [
+        "sql/sql_planner.cc:Optimize_table_order::choose_table_order",
+        "sql/sql_planner.cc:Optimize_table_order::greedy_search",
+        "sql/sql_planner.cc:Optimize_table_order::best_extension_by_limited_search",
+        "sql/sql_planner.cc:Optimize_table_order::eq_ref_extension_by_limited_search",
+        "sql/sql_planner.cc:Optimize_table_order::determine_search_depth"
+      ],
+      "summary": "The classic optimizer builds left-deep plans by greedy depth-limited search. Each step does exhaustive branch-and-bound over the next optimizer_search_depth tables, picks the best first table, and repeats. Heuristic pruning (optimizer_prune_level=1) drops partial plans with many more rows; chains of eq_ref tables are added greedily. Tables are pre-sorted by dependencies and row count (Join_tab_compare_default).",
+      "conditions": "optimizer_search_depth default MAX_TABLES+1 (0 means auto); STRAIGHT_JOIN / JOIN_FIXED_ORDER skip the search (optimize_straight_join).",
+      "default": "always (optimizer_prune_level=1, optimizer_search_depth=62)",
+      "notes": "classic",
+      "verified": true
+    },
+    {
+      "id": "order.genetic",
+      "support": "none",
+      "summary": "No randomized or genetic search. Large joins use greedy search (classic) or graph simplification (hypergraph).",
+      "verified": true
+    },
+    {
+      "id": "order.outer-reorder",
+      "support": "full",
+      "name": "Conflict-detector reordering (hypergraph); nested-join interleaving rules (classic)",
+      "where": [
+        "sql/join_optimizer/make_join_hypergraph.cc:OperatorsAreAssociative",
+        "sql/join_optimizer/make_join_hypergraph.cc:OperatorsAreLeftAsscom",
+        "sql/join_optimizer/make_join_hypergraph.cc:OperatorsAreRightAsscom",
+        "sql/join_optimizer/make_join_hypergraph.cc:FindHyperedgeAndJoinConflicts",
+        "sql/join_optimizer/make_join_hypergraph.cc:AbsorbConflictRulesIntoTES",
+        "sql/sql_planner.cc:Optimize_table_order::check_interleaving_with_nj"
+      ],
+      "summary": "Hypergraph: a CD-C style conflict detector computes the total eligibility set and conflict rules for each join, so inner, left, semi and anti joins can be reordered whenever associativity and left/right asscom allow. Classic: the inner tables of an outer-join nest must stay contiguous and come after the outer tables (check_interleaving_with_nj). Semijoin tables may be interleaved and are handled by the semijoin strategies.",
+      "conditions": "",
+      "default": "always",
+      "notes": "full for hypergraph, partial for classic",
+      "verified": true
+    },
+    {
+      "id": "order.bushy",
+      "support": "full",
+      "name": "Bushy plans (hypergraph)",
+      "where": [
+        "sql/join_optimizer/subgraph_enumeration.h",
+        "sql/join_optimizer/join_optimizer.cc:CostingReceiver::FoundSubgraphPair"
+      ],
+      "summary": "DPhyp considers bushy trees, including hash joins of two composite inputs.",
+      "conditions": "",
+      "default": "always",
+      "notes": "hypergraph only; the classic optimizer is left-deep only (BKA and outer joins excepted)",
+      "verified": true
+    },
+    {
+      "id": "order.cardinality",
+      "support": "full",
+      "name": "Index statistics, index dives, histograms, condition fan-out filter",
+      "where": [
+        "sql/sql_planner.cc:calculate_condition_filter",
+        "sql/sql_planner.cc:Optimize_table_order::best_access_path",
+        "sql/range_optimizer/index_range_scan_plan.cc:check_quick_select",
+        "sql/join_optimizer/estimate_selectivity.cc:EstimateSelectivity",
+        "sql/join_optimizer/estimate_selectivity.cc:HistogramSelectivity",
+        "sql/join_optimizer/estimate_selectivity.cc:EstimateSelectivityFromIndexStatistics",
+        "sql/join_optimizer/estimate_selectivity.cc:FindSelectivityCap",
+        "sql/join_optimizer/cost_model.cc:EstimateAggregateRows",
+        "sql/join_optimizer/cost_model.cc:EstimateSemijoinFanOut"
+      ],
+      "summary": "Row estimates come from engine statistics (rows, rec_per_key per index prefix), index dives (records_in_range), and histograms. Classic condition_fanout_filter applies the selectivity of non-access-path predicates (Item::get_filtering_effect) to prefix fan-out. Hypergraph estimates per-predicate selectivity and caps it using unique indexes; it also estimates aggregate and distinct output rows from index or histogram NDV and semijoin fan-out.",
+      "conditions": "",
+      "default": "config: condition_fanout_filter=on (classic)",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "order.hints",
+      "support": "full",
+      "name": "Optimizer hints, index hints, STRAIGHT_JOIN",
+      "where": [
+        "sql/opt_hints.cc:opt_hint_info",
+        "sql/opt_hints.h:opt_hints_enum",
+        "sql/parse_tree_hints.cc",
+        "sql/sql_hints.yy"
+      ],
+      "summary": "/*+ ... */ hints from opt_hint_info: BKA, BNL, ICP, MRR, NO_RANGE_OPTIMIZATION, MAX_EXECUTION_TIME, QB_NAME, SEMIJOIN (strategies FIRSTMATCH/LOOSESCAN/MATERIALIZATION/DUPSWEEDOUT), SUBQUERY (INTOEXISTS/MATERIALIZATION), MERGE, JOIN_PREFIX, JOIN_SUFFIX, JOIN_ORDER, JOIN_FIXED_ORDER, INDEX_MERGE, RESOURCE_GROUP, SKIP_SCAN, HASH_JOIN, INDEX, JOIN_INDEX, GROUP_INDEX, ORDER_INDEX, DERIVED_CONDITION_PUSHDOWN, each with a NO_ form. SET_VAR sets HINT_UPDATEABLE system variables per statement. Also USE/FORCE/IGNORE INDEX, STRAIGHT_JOIN and optimizer_switch.",
+      "conditions": "Join-order hints also limit the hypergraph optimizer (e.g. no semi-to-inner rewrite when join order is hinted).",
+      "default": "n/a",
+      "example": "SELECT /*+ JOIN_ORDER(t2, t1) NO_HASH_JOIN(t1) SEMIJOIN(@sq FIRSTMATCH) */ ...",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "phys.join-algo",
+      "support": "full",
+      "name": "NLJ / index NLJ (ref, eq_ref) / hash join / BKA",
+      "where": [
+        "sql/sql_planner.cc:Optimize_table_order::best_access_path",
+        "sql/sql_executor.cc:UseHashJoin",
+        "sql/sql_executor.cc:CreateHashJoinAccessPath",
+        "sql/sql_executor.cc:CreateBKAAccessPath",
+        "sql/join_optimizer/join_optimizer.cc:CostingReceiver::ProposeHashJoin",
+        "sql/join_optimizer/join_optimizer.cc:CostingReceiver::ProposeNestedLoopJoin",
+        "sql/join_optimizer/cost_model.h:HashJoinCost"
+      ],
+      "summary": "Classic: each table gets ref, eq_ref, range or scan, plus optional join buffering. Since 8.0.20 every block-nested-loop slot becomes an in-memory or spilling hash join (UseHashJoin: op_type==OT_BNL), and BKA slots become BKA joins. Hypergraph: proposes nested-loop (incl. parameterized index lookups) and hash joins for every subgraph pair and picks by cost. No sort-merge join in either optimizer.",
+      "conditions": "Hash join requires an equi-join condition? No: non-equi conditions become extra filters; hash join is also used for cartesian products.",
+      "default": "config: block_nested_loop=on (governs hash join in classic), batched_key_access=off; the hash_join switch is a no-op (not read anywhere); hints HASH_JOIN/NO_HASH_JOIN, BNL/NO_BNL, BKA/NO_BKA",
+      "example": "EXPLAIN FORMAT=TREE SELECT * FROM t1 JOIN t2 ON t1.c=t2.c;\n-> Inner hash join (t2.c = t1.c)\n   -> Table scan on t2\n   -> Hash\n       -> Table scan on t1",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "phys.build-side",
+      "support": "partial",
+      "name": "Hash join input order",
+      "where": [
+        "sql/join_optimizer/join_optimizer.cc:CostingReceiver::ProposeHashJoin",
+        "sql/join_optimizer/cost_model.h:HashJoinCost",
+        "sql/sql_executor.cc:CreateHashJoinAccessPath"
+      ],
+      "summary": "Hypergraph: commutative joins are costed in both directions with an asymmetric build/probe cost, so the build side is chosen by cost. Classic: the build side is always the earlier prefix of the left-deep greedy order (the inner, buffered table is the probe side), so it is only influenced indirectly through join order.",
+      "conditions": "",
+      "default": "cost-based (hypergraph)",
+      "notes": "full for hypergraph, implicit for classic",
+      "verified": true
+    },
+    {
+      "id": "phys.runtime-filter",
+      "support": "none",
+      "summary": "No bloom, min/max or dynamic runtime filters in the server optimizer.",
+      "verified": true
+    },
+    {
+      "id": "phys.partitionwise",
+      "support": "none",
+      "summary": "No partition-wise join or aggregate.",
+      "verified": true
+    },
+    {
+      "id": "phys.bka-mrr",
+      "support": "full",
+      "name": "Batched Key Access, Multi-Range Read, (former) Block Nested Loop",
+      "where": [
+        "sql/sql_optimizer.cc:setup_join_buffering",
+        "sql/sql_optimizer.cc:revise_cache_usage",
+        "sql/sql_executor.cc:CreateBKAAccessPath",
+        "sql/handler.cc:handler::multi_range_read_info_const",
+        "sql/handler.cc:DsMrr_impl",
+        "sql/join_optimizer/join_optimizer.cc:CostingReceiver::FindIndexRangeScans (mrr_flags)"
+      ],
+      "summary": "BKA buffers outer rows and issues their keys as one MRR batch to the inner index. MRR/DS-MRR sorts the row IDs that range scans return, so base-table reads are sequential. The old BNL join buffer now feeds hash join.",
+      "conditions": "BKA needs mrr=on and an index lookup on the inner table. mrr_cost_based=on makes MRR use cost-based; off forces it wherever the engine supports it.",
+      "default": "config: mrr=on, mrr_cost_based=on, batched_key_access=off (default off), block_nested_loop=on; hints BKA/NO_BKA, MRR/NO_MRR",
+      "example": "SET optimizer_switch='batched_key_access=on,mrr_cost_based=off';\n-> Batched key access inner join\n   -> Batch input rows\n       -> Table scan on t1\n   -> Multi-range index lookup on t2 using idx (k=t1.k)",
+      "notes": "BKA: classic only (the hypergraph optimizer does not generate BKA). MRR for range scans: both.",
+      "verified": true
+    },
+    {
+      "id": "phys.memoize",
+      "support": "none",
+      "summary": "No parameterized inner-side result cache, apart from the last-value rematerialization skip for lateral derived tables (subq.cache).",
+      "verified": true
+    },
+    {
+      "id": "phys.parallel",
+      "support": "none",
+      "summary": "The server optimizer has no parallel plans. InnoDB's parallel clustered-index read for unfiltered COUNT(*) is in storage code outside this checkout.",
+      "verified": true,
+      "notes": "A storage-engine parallel read does not establish query-level parallel join or aggregate planning."
+    },
+    {
+      "id": "phys.adaptive",
+      "support": "partial",
+      "name": "Dynamic range ('Range checked for each record'); dual in2exists plan",
+      "where": [
+        "sql/sql_optimizer.cc:make_join_query_block (QS_DYNAMIC_RANGE)",
+        "sql/sql_executor.cc:using_dynamic_range",
+        "sql/sql_optimizer.cc:JOIN::optimize (m_root_access_path_no_in2exists)"
+      ],
+      "summary": "Classic: when no good access method exists for a table but the outer row values might allow a range scan, the range optimizer is re-run for every outer row ('Range checked for each record (index map: ...)'). Hypergraph: subqueries planned for IN-to-EXISTS are also planned without the in2exists conditions, so the outer block can pick materialization after costing both. Hash joins spill to disk in chunks when the build side does not fit in join_buffer_size (HashJoinIterator is not in the sparse checkout).",
+      "conditions": "",
+      "default": "always/cost-based",
+      "example": "EXPLAIN SELECT * FROM t1, t2 WHERE t2.a BETWEEN t1.x AND t1.y;\n-- t2: Range checked for each record (index map: 0x1)",
+      "notes": "dynamic range: classic. Dual plan: hypergraph.",
+      "verified": true
+    },
+    {
+      "id": "phys.vectorize",
+      "support": "none",
+      "summary": "The server uses row-at-a-time iterators with no JIT. Vectorized execution exists only in secondary engines (e.g. HeatWave), which are not in this checkout.",
+      "verified": true
+    },
+    {
+      "id": "phys.distribution",
+      "support": "n/a",
+      "summary": "Single-node optimizer; no exchange or distribution properties.",
+      "verified": true
+    },
+    {
+      "id": "agg.eager",
+      "support": "none",
+      "summary": "No aggregate pushdown below joins.",
+      "verified": true
+    },
+    {
+      "id": "agg.pullup",
+      "support": "none",
+      "summary": "No aggregate pull-up above joins.",
+      "verified": true
+    },
+    {
+      "id": "agg.two-phase",
+      "support": "none",
+      "summary": "No local/global aggregation in the server optimizer.",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-split",
+      "support": "none",
+      "summary": "No DISTINCT-aggregate splitting. COUNT(DISTINCT) uses a per-aggregate Unique tree (Aggregator_distinct) or loose index scan (is_indexed_agg_distinct).",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-reduce",
+      "support": "partial",
+      "name": "FD-based grouping/order reduction in interesting orders",
+      "where": [
+        "sql/join_optimizer/interesting_orders.cc:LogicalOrderings::RecanonicalizeGroupings",
+        "sql/join_optimizer/interesting_orders.cc:LogicalOrderings::ReduceOrdering",
+        "sql/join_optimizer/build_interesting_orders.cc:CollectFunctionalDependenciesFromUniqueIndexes"
+      ],
+      "summary": "The hypergraph optimizer uses functional dependencies (from equalities, constants and unique indexes) to reduce the ordering or grouping that a streaming aggregate needs, so an order on fewer keys can satisfy GROUP BY. GROUP BY keys are still evaluated.",
+      "conditions": "",
+      "default": "always",
+      "notes": "hypergraph. Classic uses FDs only to validate ONLY_FULL_GROUP_BY (aggregate_check.cc).",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-elim",
+      "support": "partial",
+      "name": "GROUP BY on unique key; single grouping set",
+      "where": [
+        "sql/sql_optimizer.cc:JOIN::optimize_distinct_group_order",
+        "sql/sql_optimizer.cc:list_contains_unique_index",
+        "sql/sql_resolver.cc:Query_block::resolve_rollup (GROUPING SETS with one set)"
+      ],
+      "summary": "GROUP BY is dropped in a single-table plan with no aggregates when the grouping columns contain a non-nullable unique key. GROUPING SETS with one grouping set becomes a plain GROUP BY, and `GROUP BY NULL` from that rewrite is dropped.",
+      "conditions": "No aggregates; single non-const table; no ROLLUP.",
+      "default": "always",
+      "example": "SELECT pk, a FROM t GROUP BY pk, a;  -- grouping removed",
+      "notes": "classic for the unique-key rule; the grouping-sets rewrite is in the resolver (both)",
+      "verified": true
+    },
+    {
+      "id": "agg.minmax-index",
+      "support": "full",
+      "name": "opt_sum: MIN/MAX/COUNT(*) to constants; group skip scan",
+      "where": [
+        "sql/opt_sum.cc:optimize_aggregated_query",
+        "sql/opt_sum.cc:find_key_for_maxmin",
+        "sql/opt_sum.cc:get_exact_record_count",
+        "sql/range_optimizer/group_index_skip_scan_plan.cc:get_best_group_skip_scan"
+      ],
+      "summary": "For implicitly grouped queries, MIN(k)/MAX(k) on an index prefix (with equality or range on earlier key parts) is found with one index lookup, and COUNT(*) comes from exact engine row counts (HA_COUNT_ROWS_INSTANT / HA_STATS_RECORDS_IS_EXACT). The whole query becomes 'Select tables optimized away'. Per-group MIN/MAX uses the loose index scan (group_index_skip_scan).",
+      "conditions": "Implicit grouping only; no outer-join inner tables; key part must be usable with the WHERE.",
+      "default": "always",
+      "example": "EXPLAIN SELECT MIN(k), MAX(k) FROM t;\n-- Select tables optimized away",
+      "notes": "opt_sum is classic only: hypergraph sets OPTION_NO_CONST_TABLES, which skips optimize_aggregated_query. Group skip scan is in both.",
+      "verified": true
+    },
+    {
+      "id": "agg.reuse",
+      "support": "none",
+      "summary": "No merging of duplicate aggregate calls was found in the optimizer.",
+      "verified": true,
+      "notes": "No dedicated rewrite for identical aggregate calls was found in the reviewed classic and hypergraph paths."
+    },
+    {
+      "id": "agg.distinct-to-groupby",
+      "support": "full",
+      "name": "DISTINCT to GROUP BY",
+      "where": [
+        "sql/sql_optimizer.cc:JOIN::optimize_distinct_group_order",
+        "sql/sql_optimizer.cc:create_order_from_distinct",
+        "sql/join_optimizer/join_optimizer.cc:ApplyDistinctParameters::ApplyDistinct"
+      ],
+      "summary": "Classic: a single-table SELECT DISTINCT becomes GROUP BY on the select-list columns when that grouping can use an index (no sort), or when the whole table is scanned without LIMIT ('changed_distinct_to_group_by'). Hypergraph: DISTINCT is planned as sort-based dedup or temp-table dedup, with interesting orders to reuse input order.",
+      "conditions": "Classic: not with LIMIT (temp-table dedup can stop early).",
+      "default": "always",
+      "example": "SELECT DISTINCT a, b FROM t;  -- idx(a,b)\n-- -> group via index, no temp table",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "agg.grouping-sets",
+      "support": "partial",
+      "name": "ROLLUP native; CUBE/GROUPING SETS secondary-engine only",
+      "where": [
+        "sql/sql_resolver.cc:Query_block::resolve_rollup",
+        "sql/sql_optimizer.cc:JOIN::optimize_rollup",
+        "sql/sql_lex.h:execute_only_in_secondary_reasons (CUBE)",
+        "sql/join_optimizer/interesting_orders.cc:LogicalOrderings::AddGroupingFromRollup"
+      ],
+      "summary": "WITH ROLLUP / GROUP BY ROLLUP(...) is computed in one sorted streaming pass that emits super-aggregate rows. CUBE and GROUPING SETS are parsed and resolved but marked execute-only-in-secondary-engine. A GROUPING SETS with one set becomes plain GROUP BY.",
+      "conditions": "ROLLUP requires sort-based (streaming) aggregation.",
+      "default": "always",
+      "example": "SELECT a, b, SUM(c) FROM t GROUP BY ROLLUP(a, b);\n-- one streaming aggregate over ORDER BY a,b",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "agg.filter-extract",
+      "support": "n/a",
+      "summary": "MySQL has no aggregate FILTER (WHERE ...) clause.",
+      "verified": true
+    },
+    {
+      "id": "agg.streaming",
+      "support": "full",
+      "name": "Streaming (ordered) aggregation vs temp-table aggregation",
+      "where": [
+        "sql/sql_optimizer.cc:test_if_skip_sort_order",
+        "sql/join_optimizer/join_optimizer.cc:CreateStreamingAggregationPath",
+        "sql/join_optimizer/join_optimizer.cc:CreateTemptableAggregationPath",
+        "sql/join_optimizer/cost_model.cc:EstimateTemptableAggregateCost"
+      ],
+      "summary": "If an index or earlier operation already gives the GROUP BY order, grouping streams with no sort. Otherwise the planner chooses sort plus streaming, or hash-style aggregation in a temp table. Hypergraph costs both and tracks order with the interesting-orders FSM.",
+      "conditions": "",
+      "default": "cost-based",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "agg.const-keys",
+      "support": "full",
+      "name": "remove_const on GROUP BY / FD from constants",
+      "where": [
+        "sql/sql_optimizer.cc:JOIN::remove_const",
+        "sql/join_optimizer/interesting_orders.cc:LogicalOrderings::AddFDsFromConstItems"
+      ],
+      "summary": "GROUP BY elements that are constant, or fixed by a WHERE equality to a constant, are removed (classic). Hypergraph adds {} -> x functional dependencies, so those elements drop out of required groupings and orderings.",
+      "conditions": "Not removed under ROLLUP.",
+      "default": "always",
+      "example": "SELECT a, b, COUNT(*) FROM t WHERE a=5 GROUP BY a, b;\n-- grouping on b only",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "sort.elim",
+      "support": "full",
+      "name": "test_if_skip_sort_order / interesting orders",
+      "where": [
+        "sql/sql_optimizer.cc:test_if_skip_sort_order",
+        "sql/sql_optimizer.cc:test_if_order_by_key",
+        "sql/sql_select.cc:test_if_cheaper_ordering",
+        "sql/join_optimizer/interesting_orders.cc:LogicalOrderings",
+        "sql/join_optimizer/build_interesting_orders.cc:BuildInterestingOrders"
+      ],
+      "summary": "Classic: ORDER BY/GROUP BY are satisfied by an index on the first non-const table (forward or reverse scan), possibly switching ref or range to an ordering index when LIMIT is low (test_if_cheaper_ordering, prefer_ordering_index). Hypergraph: a full interesting-orders framework (NFSM to DFSM with functional dependencies; see sort.interesting-orders-fsm) tracks which orders every path provides and drops sorts throughout the plan.",
+      "conditions": "",
+      "default": "config: prefer_ordering_index=on (classic low-LIMIT switch); hint ORDER_INDEX/NO_ORDER_INDEX",
+      "example": "SELECT * FROM t WHERE a>10 ORDER BY a LIMIT 5;  -- idx(a)\n-- -> Limit: 5 / Index range scan on t using idx_a (no sort)",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "sort.limit-pushdown",
+      "support": "partial",
+      "name": "LIMIT absorption into child query terms / filesort / FTS",
+      "where": [
+        "sql/query_term.cc:Query_term::pushdown_limit_order_by",
+        "sql/query_term.cc:Query_block::absorb_limit_of",
+        "sql/join_optimizer/join_optimizer.cc:IsLimitHintPushableToFullTextSearch",
+        "sql/join_optimizer/join_optimizer.cc:EffectiveDedupLimit"
+      ],
+      "summary": "Parenthesized query expressions that only add LIMIT/OFFSET push it into the inner block, e.g. (SELECT ... ORDER BY a LIMIT 4) LIMIT 2 becomes ... ORDER BY a LIMIT 2. LIMIT goes into filesort (top-N), into full-text index scans, and into dedup operations. Index scans stop early.",
+      "conditions": "LIMIT is not pushed into UNION branches or through joins.",
+      "default": "always",
+      "example": "-- before\n(SELECT a, c FROM t1 ORDER BY a LIMIT 4) LIMIT 2\n-- after\nSELECT a, c FROM t1 ORDER BY a LIMIT 2",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "sort.topn",
+      "support": "full",
+      "name": "Filesort priority queue",
+      "where": [
+        "sql/filesort.cc:check_if_pq_applicable",
+        "sql/filesort.cc:Bounded_queue"
+      ],
+      "summary": "ORDER BY ... LIMIT n sorts with a bounded priority queue holding n+offset rows when that is cheaper than a full merge sort.",
+      "conditions": "Rows must fit in sort_buffer_size; not with SQL_CALC_FOUND_ROWS needing all rows, etc.",
+      "default": "cost-based",
+      "example": "SELECT * FROM t ORDER BY x LIMIT 10;\n-- filesort with priority queue (optimizer trace: filesort_priority_queue_optimization)",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "sort.incremental",
+      "support": "none",
+      "summary": "No incremental or partial sort on a presorted prefix.",
+      "verified": true
+    },
+    {
+      "id": "sort.subquery-drop",
+      "support": "full",
+      "name": "ORDER BY removal in merged derived tables, subqueries, set-op operands",
+      "where": [
+        "sql/sql_resolver.cc:Query_block::merge_derived (empty_order_list)",
+        "sql/sql_resolver.cc:Query_block::remove_redundant_subquery_clauses",
+        "sql/query_term.cc:Query_term::redundant_order_by",
+        "sql/sql_resolver.cc:Query_block::empty_order_list"
+      ],
+      "summary": "ORDER BY in a merged derived table is dropped unless the outer query is a plain single-table SELECT that can inherit it. ORDER BY in IN/EXISTS/scalar subqueries without LIMIT is dropped. ORDER BY in set-operation operands without LIMIT is dropped.",
+      "conditions": "Kept when LIMIT is present.",
+      "default": "always",
+      "example": "SELECT * FROM (SELECT * FROM t ORDER BY a) d JOIN u USING (k);\n-- ORDER BY a removed ('removed_ordering' in trace)",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "sort.key-reduce",
+      "support": "full",
+      "name": "remove_const / RemoveRedundantOrderElements",
+      "where": [
+        "sql/sql_optimizer.cc:JOIN::remove_const",
+        "sql/join_optimizer/build_interesting_orders.cc:RemoveRedundantOrderElements",
+        "sql/join_optimizer/build_interesting_orders.cc:ReduceFinalOrdering"
+      ],
+      "summary": "ORDER BY elements that are constant or fixed to a constant by WHERE are removed; ORDER BY const means no sort at all. Hypergraph also removes duplicates and elements implied by functional dependencies.",
+      "conditions": "",
+      "default": "always",
+      "example": "SELECT * FROM t WHERE a=1 ORDER BY a, b;  -- sort on b only",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "setop.union-distinct",
+      "support": "none",
+      "summary": "No UNION to UNION ALL conversion from disjointness or uniqueness. A mixed UNION ALL/DISTINCT only follows the SQL last-DISTINCT semantics.",
+      "verified": true
+    },
+    {
+      "id": "setop.intersect-except-join",
+      "support": "partial",
+      "name": "INTERSECT/EXCEPT via counting temp table (hash_set_operations)",
+      "where": [
+        "sql/sql_union.cc:Query_result_union::prepare (use_setop_hashing)",
+        "sql/sql_tmp_table.cc:create_tmp_table",
+        "sql/query_term.cc:Query_term_set_op::make_set_op_access_path"
+      ],
+      "summary": "INTERSECT and EXCEPT [ALL] are not rewritten to semi- or antijoins. They run as a materialization into a hashed temporary table with per-row counters. hash_set_operations controls whether the in-memory hash table is used.",
+      "conditions": "",
+      "default": "config: hash_set_operations=on",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "setop.merge",
+      "support": "partial",
+      "name": "Same-kind set-op flattening; predicate pushdown into branches",
+      "where": [
+        "sql/parse_tree_nodes.cc:PT_set_operation::merge_children",
+        "sql/sql_derived.cc:Condition_pushdown::make_cond_for_derived"
+      ],
+      "summary": "Adjacent set operations of the same kind are merged into one n-ary node (see merge.setop-flatten), and outer filters are copied into every branch (pred.pushdown-setop). Common filters or projections are not pulled out of branches.",
+      "conditions": "",
+      "default": "always",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "setop.agg-pushdown",
+      "support": "partial",
+      "name": "LIMIT absorption only",
+      "where": [
+        "sql/query_term.cc:Query_term::pushdown_limit_order_by"
+      ],
+      "summary": "Only LIMIT/ORDER BY from unary wrappers is pushed into a child block. No aggregate or LIMIT is pushed into UNION branches.",
+      "conditions": "",
+      "default": "always",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "win.merge",
+      "support": "partial",
+      "name": "Window reordering and sort sharing",
+      "where": [
+        "sql/window.cc:Window::reorder_and_eliminate_sorts",
+        "sql/window.cc:Window::equal_sort",
+        "sql/join_optimizer/join_optimizer.cc:FindBestOrderingForWindow",
+        "sql/join_optimizer/join_optimizer.cc:MakeSortPathAndApplyWindows"
+      ],
+      "summary": "Windows with the same PARTITION BY/ORDER BY are placed next to each other so only the first needs a sort; windows are not sorted at all in implicitly grouped queries. Hypergraph uses interesting orders to choose the window evaluation order that needs the fewest sorts.",
+      "conditions": "Windows with equal ordering are not merged into one pass; each window step still buffers.",
+      "default": "always",
+      "example": "SELECT SUM(x) OVER w1, AVG(x) OVER w2, MAX(x) OVER w1 FROM t\n  WINDOW w1 AS (ORDER BY a), w2 AS (ORDER BY b);\n-- w1 windows evaluated adjacently: 2 sorts, not 3",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "win.topn",
+      "support": "none",
+      "summary": "No ROW_NUMBER/RANK filter to Top-N rewrite. Filters on window outputs in a derived table stay above the window.",
+      "verified": true
+    },
+    {
+      "id": "win.to-agg",
+      "support": "none",
+      "summary": "No window/aggregate interconversion. Window COUNT(*) is added only as a cardinality check by scalar-to-derived.",
+      "verified": true
+    },
+    {
+      "id": "win.prune",
+      "support": "partial",
+      "name": "eliminate_unused_objects",
+      "where": [
+        "sql/window.cc:Window::eliminate_unused_objects"
+      ],
+      "summary": "Named windows that no window function references are dropped after semantic checks, and their sorts are removed.",
+      "conditions": "Unreferenced window function calls in a derived table are not pruned.",
+      "default": "always",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "access.index-scan",
+      "support": "full",
+      "name": "Access methods: const/eq_ref/ref/ref_or_null/range/index/fulltext",
+      "where": [
+        "sql/sql_planner.cc:Optimize_table_order::best_access_path",
+        "sql/sql_planner.cc:Optimize_table_order::find_best_ref",
+        "sql/sql_optimizer.cc:update_ref_and_keys",
+        "sql/range_optimizer/range_optimizer.cc:test_quick_select",
+        "sql/join_optimizer/join_optimizer.cc:CostingReceiver::ProposeAccessPathForBaseTable",
+        "sql/join_optimizer/join_optimizer.cc:RefAccessBuilder::ProposePath",
+        "sql/range_optimizer/reverse_index_range_scan.cc"
+      ],
+      "summary": "Cost-based choice among table scan, full index scan, index range scan (forward or reverse), ref and eq_ref lookups (incl. parameterized on outer tables), ref_or_null (key=val OR key IS NULL in one lookup), unique-key constant lookups, full-text index scans and spatial distance scans.",
+      "conditions": "",
+      "default": "cost-based; hints INDEX/NO_INDEX, JOIN_INDEX, NO_RANGE_OPTIMIZATION; USE/FORCE/IGNORE INDEX",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "access.index-only",
+      "support": "full",
+      "name": "Covering index ('Using index')",
+      "where": [
+        "sql/sql_planner.cc:Optimize_table_order::best_access_path (covering_keys)",
+        "sql/join_optimizer/cost_model.cc:CoveringIndexAccessIOCost",
+        "sql/join_optimizer/join_optimizer.cc:EnableFullTextCoveringIndexes"
+      ],
+      "summary": "Indexes that contain every referenced column (TABLE::covering_keys) are read without base-row lookups. With use_index_extensions, InnoDB secondary indexes count the appended PK columns as covered.",
+      "conditions": "",
+      "default": "cost-based",
+      "example": "SELECT k, pk FROM t WHERE k > 5;  -- Using index",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "access.bitmap",
+      "support": "full",
+      "name": "Index merge: intersection, union, sort-union",
+      "where": [
+        "sql/range_optimizer/index_merge_plan.cc",
+        "sql/range_optimizer/rowid_ordered_retrieval_plan.cc:get_best_ror_intersect",
+        "sql/range_optimizer/range_optimizer.cc:test_quick_select",
+        "sql/join_optimizer/join_optimizer.cc:CostingReceiver::ProposeAllIndexMergeScans",
+        "sql/join_optimizer/join_optimizer.cc:CostingReceiver::ProposeRowIdOrderedIntersect",
+        "sql/join_optimizer/join_optimizer.cc:CostingReceiver::ProposeRowIdOrderedUnion"
+      ],
+      "summary": "Rows from several range scans are combined. Intersection and union merge row-ID-ordered (ROR) streams. Sort-union sorts row IDs from non-ROR scans before the union. This covers OR predicates on different indexes.",
+      "conditions": "Union needs every OR branch to be sargable on some index.",
+      "default": "config: index_merge=on, index_merge_union=on, index_merge_sort_union=on, index_merge_intersection=on; hint INDEX_MERGE/NO_INDEX_MERGE",
+      "example": "SELECT * FROM t WHERE a=1 OR b=2;\n-> Index merge union (idx_a, idx_b)",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "access.skip-scan",
+      "support": "full",
+      "name": "Index skip scan; group-min-max loose index scan",
+      "where": [
+        "sql/range_optimizer/index_skip_scan_plan.cc:get_best_skip_scan",
+        "sql/range_optimizer/index_skip_scan.cc",
+        "sql/range_optimizer/group_index_skip_scan_plan.cc:get_best_group_skip_scan",
+        "sql/range_optimizer/group_index_skip_scan.cc",
+        "sql/sql_optimizer.cc:add_loose_index_scan_and_skip_scan_keys",
+        "sql/join_optimizer/join_optimizer.cc:CostingReceiver::ProposeAllSkipScans"
+      ],
+      "summary": "Skip scan: when the leading key part has no predicate, scan each distinct prefix value and run a range on the following key part. Loose index scan (group skip scan): for GROUP BY/DISTINCT on an index prefix, possibly with MIN/MAX, jump to the next group instead of reading every row. Also used for COUNT(DISTINCT) on an index (is_indexed_agg_distinct).",
+      "conditions": "Single-table query; conditions only on key parts; no other aggregates.",
+      "default": "config: skip_scan=on (hint SKIP_SCAN/NO_SKIP_SCAN, GROUP_INDEX)",
+      "example": "-- idx(f1,f2)\nSELECT f1, f2 FROM t WHERE f2 > 40;\n-> Index range scan on t using idx over ... (skip scan)",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "access.icp",
+      "support": "full",
+      "name": "Index Condition Pushdown",
+      "where": [
+        "sql/sql_select.cc:QEP_TAB::push_index_cond",
+        "sql/sql_select.cc:make_cond_for_index",
+        "sql/sql_select.cc:make_cond_remainder"
+      ],
+      "summary": "The part of a table condition that uses only index columns is pushed to the storage engine and checked on index entries before the full row is read.",
+      "conditions": "Not for InnoDB clustered-PK access; no subqueries or stored functions; not for virtual generated columns in some cases.",
+      "default": "config: index_condition_pushdown=on (hint ICP/NO_ICP)",
+      "example": "SELECT * FROM people WHERE zip='95054' AND lastname LIKE '%etrunia%';\n-- Using index condition",
+      "notes": "classic only in this checkout",
+      "verified": true
+    },
+    {
+      "id": "access.partition-prune",
+      "support": "full",
+      "name": "Partition pruning (prepare-time lock pruning + optimize-time pruning)",
+      "where": [
+        "sql/range_optimizer/partition_pruning.cc:prune_partitions",
+        "sql/sql_resolver.cc:Query_block::apply_local_transforms",
+        "sql/sql_optimizer.cc:JOIN::prune_table_partitions",
+        "sql/sql_partition.cc:get_part_iter_for_interval_via_mapping"
+      ],
+      "summary": "Range analysis of WHERE/ON over the partitioning columns or expression keeps only the needed partitions (and subpartitions). Constant-only conditions prune at prepare time so only those partitions are locked. Conditions that become constant after const tables and parameters are read prune again at optimize. Monotonic partitioning functions map ranges.",
+      "conditions": "",
+      "default": "always",
+      "example": "SELECT * FROM t PARTITION BY RANGE(year) WHERE year=2024;\n-- partitions: p2024",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "access.zonemap",
+      "support": "none",
+      "summary": "No zone maps or min/max block pruning in the server (InnoDB has none).",
+      "verified": true
+    },
+    {
+      "id": "access.sample",
+      "support": "partial",
+      "name": "TABLESAMPLE (secondary engine only)",
+      "where": [
+        "sql/sql_yacc.yy:opt_tablesample_clause",
+        "sql/sql_resolver.cc:Query_block::setup_tables (validate_tablesample_clause)",
+        "sql/sql_lex.h:execute_only_in_secondary_reasons (TABLESAMPLE)"
+      ],
+      "summary": "TABLESAMPLE SYSTEM/BERNOULLI (pct) is parsed and resolved, but queries using it are marked execute-only-in-secondary-engine. Histograms are built from a sample bounded by histogram_generation_max_mem_size (sql/histograms is not in this checkout).",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "Primary engine: not executable.",
+      "verified": true
+    },
+    {
+      "id": "mat.mv-rewrite",
+      "support": "none",
+      "summary": "No materialized views and no MV query rewrite.",
+      "verified": true
+    },
+    {
+      "id": "mat.subplan-reuse",
+      "support": "partial",
+      "name": "Shared CTE materialization only",
+      "where": [
+        "sql/sql_derived.cc:Common_table_expr::clone_tmp_table"
+      ],
+      "summary": "The only reuse of a common subplan is a multiply-referenced CTE, materialized once (merge.cte-reuse). Identical derived tables or subqueries are not detected.",
+      "conditions": "",
+      "default": "always",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "mat.result-cache",
+      "support": "none",
+      "summary": "The query cache was removed in 8.0 (have_query_cache is always NO in mysqld.cc).",
+      "verified": true
+    },
+    {
+      "id": "mat.plan-cache",
+      "support": "partial",
+      "name": "Prepared statements keep the transformed tree, not the plan",
+      "where": [
+        "sql/sql_prepare.cc",
+        "sql/sql_resolver.cc:Query_block::prepare (first_execution permanent transforms)"
+      ],
+      "summary": "PREPARE resolves the statement once and applies permanent transforms (semijoin flattening, derived merge, outer-join simplification, subquery clause removal). Each EXECUTE runs the optimizer again with the current parameter values. No physical plan is cached.",
+      "conditions": "The statement is re-prepared when metadata changes (Reprepare_observer).",
+      "default": "always",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "mat.partial",
+      "support": "n/a",
+      "summary": "No continuous engine.",
+      "verified": true
+    },
+    {
+      "id": "rec.semi-naive",
+      "support": "full",
+      "name": "Iterative recursive CTE with FollowTail",
+      "where": [
+        "sql/sql_executor.cc:NewFollowTailAccessPath",
+        "sql/join_optimizer/access_path.cc:FollowTailIterator",
+        "sql/sql_derived.cc:Common_table_expr::substitute_recursive_reference",
+        "sql/join_optimizer/join_optimizer.cc:CostingReceiver::FoundSubgraphPair (forced_leftmost_table)"
+      ],
+      "summary": "Recursive CTEs materialize into one temporary table. Each round's recursive query block reads, through FollowTailIterator, only the rows added in the previous round (the delta), and stops when a round adds nothing or after cte_max_recursion_depth rounds.",
+      "conditions": "The recursive reference must be the leftmost table of the recursive block (enforced in both optimizers); no aggregates, windows or LIMIT in the recursive block (LIMIT is allowed on the whole CTE).",
+      "default": "always (cte_max_recursion_depth=1000)",
+      "example": "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<10)\nSELECT * FROM r;\n-> Materialize recursive CTE r\n   -> Rows fetched before execution\n   -> Repeat until convergence\n       -> Filter: (r.n < 10)\n           -> Scan new records on r",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "rec.pred-pushdown",
+      "support": "none",
+      "summary": "can_push_condition_to_derived refuses recursive CTEs, so outer predicates are not pushed into the anchor or recursive step.",
+      "verified": true
+    },
+    {
+      "id": "rec.magic-sets",
+      "support": "none",
+      "summary": "No magic-set rewriting.",
+      "verified": true
+    },
+    {
+      "id": "rec.reach",
+      "support": "none",
+      "summary": "No reachability-specific rewrite.",
+      "verified": true
+    },
+    {
+      "id": "rec.direction",
+      "support": "none",
+      "summary": "Recursion always runs as written (forward).",
+      "verified": true
+    },
+    {
+      "id": "rec.unroll",
+      "support": "none",
+      "summary": "No unrolling of bounded recursion.",
+      "verified": true
+    },
+    {
+      "id": "rec.cycle-elide",
+      "support": "none",
+      "summary": "No CYCLE clause or cycle-detection machinery to elide. UNION DISTINCT dedup serves as cycle termination.",
+      "verified": true
+    },
+    {
+      "id": "rec.using-key",
+      "support": "none",
+      "summary": "No USING KEY or keyed recursion.",
+      "verified": true
+    },
+    {
+      "id": "rec.late-mat",
+      "support": "none",
+      "summary": "No key-only recursion with late materialization.",
+      "verified": true
+    },
+    {
+      "id": "rec.distinct",
+      "support": "partial",
+      "name": "UNION DISTINCT recursive CTE dedup",
+      "where": [
+        "sql/sql_union.cc:Query_result_union::create_result_table",
+        "sql/sql_tmp_table.cc:create_tmp_table"
+      ],
+      "summary": "A recursive CTE written with UNION DISTINCT dedups every new row against the whole table through a unique index or hash on the temp table, which bounds the work and terminates on cyclic data.",
+      "conditions": "Only when the user writes UNION DISTINCT; never inferred.",
+      "default": "always",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "graph.anchor",
+      "support": "n/a",
+      "summary": "Relational engine; no graph pattern language.",
+      "verified": true
+    },
+    {
+      "id": "graph.expand-order",
+      "support": "n/a",
+      "summary": "Relational engine; no graph pattern language.",
+      "verified": true
+    },
+    {
+      "id": "graph.expand-into",
+      "support": "n/a",
+      "summary": "Relational engine; no graph pattern language.",
+      "verified": true
+    },
+    {
+      "id": "graph.varlength-prune",
+      "support": "n/a",
+      "summary": "Relational engine; no graph pattern language.",
+      "verified": true
+    },
+    {
+      "id": "graph.shortest-path",
+      "support": "n/a",
+      "summary": "Relational engine; no graph pattern language.",
+      "verified": true
+    },
+    {
+      "id": "graph.label-infer",
+      "support": "n/a",
+      "summary": "Relational engine; no graph pattern language.",
+      "verified": true
+    },
+    {
+      "id": "graph.rel-uniqueness",
+      "support": "n/a",
+      "summary": "Relational engine; no graph pattern language.",
+      "verified": true
+    },
+    {
+      "id": "graph.count-store",
+      "support": "n/a",
+      "summary": "Relational engine; no graph pattern language.",
+      "verified": true
+    },
+    {
+      "id": "graph.optional-elim",
+      "support": "n/a",
+      "summary": "Relational engine; no graph pattern language.",
+      "verified": true
+    },
+    {
+      "id": "graph.eager",
+      "support": "n/a",
+      "summary": "Relational engine; no graph pattern language.",
+      "verified": true
+    },
+    {
+      "id": "graph.triadic",
+      "support": "n/a",
+      "summary": "Relational engine; no graph pattern language.",
+      "verified": true
+    },
+    {
+      "id": "graph.filter-into-expand",
+      "support": "n/a",
+      "summary": "Relational engine; no graph pattern language.",
+      "verified": true
+    },
+    {
+      "id": "graph.matrix-traverse",
+      "support": "n/a",
+      "summary": "Relational engine; no graph pattern language.",
+      "verified": true
+    },
+    {
+      "id": "graph.or-leaf",
+      "support": "n/a",
+      "summary": "Relational engine; no graph pattern language.",
+      "verified": true
+    },
+    {
+      "id": "graph.cartesian-to-join",
+      "support": "n/a",
+      "summary": "Relational engine; no graph pattern language.",
+      "verified": true
+    },
+    {
+      "id": "graph.ordered",
+      "support": "n/a",
+      "summary": "Relational engine; no graph pattern language.",
+      "verified": true
+    },
+    {
+      "id": "graph.cypher-to-sql",
+      "support": "n/a",
+      "summary": "Relational engine; no graph pattern language.",
+      "verified": true
+    },
+    {
+      "id": "stream.changelog-infer",
+      "support": "n/a",
+      "summary": "Batch relational engine; no streaming queries.",
+      "verified": true
+    },
+    {
+      "id": "stream.upsert-key",
+      "support": "n/a",
+      "summary": "Batch relational engine; no streaming queries.",
+      "verified": true
+    },
+    {
+      "id": "stream.minibatch",
+      "support": "n/a",
+      "summary": "Batch relational engine; no streaming queries.",
+      "verified": true
+    },
+    {
+      "id": "stream.local-global",
+      "support": "n/a",
+      "summary": "Batch relational engine; no streaming queries.",
+      "verified": true
+    },
+    {
+      "id": "stream.split-distinct",
+      "support": "n/a",
+      "summary": "Batch relational engine; no streaming queries.",
+      "verified": true
+    },
+    {
+      "id": "stream.window-agg",
+      "support": "n/a",
+      "summary": "Batch relational engine; no streaming queries.",
+      "verified": true
+    },
+    {
+      "id": "stream.window-join",
+      "support": "n/a",
+      "summary": "Batch relational engine; no streaming queries.",
+      "verified": true
+    },
+    {
+      "id": "stream.temporal-join",
+      "support": "n/a",
+      "summary": "Batch relational engine; no streaming queries.",
+      "verified": true
+    },
+    {
+      "id": "stream.dedup",
+      "support": "n/a",
+      "summary": "Batch relational engine; no streaming queries.",
+      "verified": true
+    },
+    {
+      "id": "stream.topn",
+      "support": "n/a",
+      "summary": "Batch relational engine; no streaming queries.",
+      "verified": true
+    },
+    {
+      "id": "stream.watermark-pushdown",
+      "support": "n/a",
+      "summary": "Batch relational engine; no streaming queries.",
+      "verified": true
+    },
+    {
+      "id": "stream.state-ttl",
+      "support": "n/a",
+      "summary": "Batch relational engine; no streaming queries.",
+      "verified": true
+    },
+    {
+      "id": "stream.multi-join",
+      "support": "n/a",
+      "summary": "Batch relational engine; no streaming queries.",
+      "verified": true
+    },
+    {
+      "id": "stream.subplan-reuse",
+      "support": "n/a",
+      "summary": "Batch relational engine; no streaming queries.",
+      "verified": true
+    },
+    {
+      "id": "stream.async-lookup",
+      "support": "n/a",
+      "summary": "Batch relational engine; no streaming queries.",
+      "verified": true
+    },
+    {
+      "id": "stream.incremental",
+      "support": "n/a",
+      "summary": "Batch relational engine; no streaming queries.",
+      "verified": true
+    },
+    {
+      "id": "cost.histograms",
+      "support": "full",
+      "name": "Column histograms (singleton / equi-height)",
+      "where": [
+        "sql/join_optimizer/estimate_selectivity.cc:HistogramSelectivity",
+        "sql/item_cmpfunc.cc:get_filtering_effect via Table::find_histogram",
+        "sql/histograms/:not in sparse checkout"
+      ],
+      "summary": "ANALYZE TABLE ... UPDATE HISTOGRAM ON col builds singleton or equi-height histograms, from a sample bounded by memory. They are stored in the data dictionary and used for predicate selectivity on non-indexed columns and for NDV estimates. Index statistics (rec_per_key, records_in_range dives) cover indexed columns.",
+      "conditions": "Histograms are not maintained automatically (only on ANALYZE ... UPDATE HISTOGRAM, or AUTO UPDATE).",
+      "default": "config: explicit ANALYZE TABLE ... UPDATE HISTOGRAM",
+      "example": "ANALYZE TABLE t UPDATE HISTOGRAM ON c WITH 64 BUCKETS;",
+      "notes": "both. The histogram implementation (sql/histograms) is outside this sparse checkout; its use is verified in estimate_selectivity.cc and item_cmpfunc.cc.",
+      "verified": true
+    },
+    {
+      "id": "cost.extended-stats",
+      "support": "partial",
+      "name": "Index-prefix NDV as multi-column statistics",
+      "where": [
+        "sql/join_optimizer/estimate_selectivity.cc:EstimateSelectivityFromIndexStatistics",
+        "sql/join_optimizer/estimate_selectivity.cc:HasEarlierPermutedPrefix",
+        "sql/join_optimizer/estimate_selectivity.cc:EstimateEqualPredicateSelectivity"
+      ],
+      "summary": "There are no CREATE STATISTICS objects. Composite-index rec_per_key for each key prefix gives multi-column NDV. The hypergraph optimizer uses it to estimate a conjunction of equalities on index prefix columns as a group instead of assuming independence.",
+      "conditions": "",
+      "default": "always",
+      "notes": "mostly hypergraph",
+      "verified": true
+    },
+    {
+      "id": "cost.feedback",
+      "support": "none",
+      "summary": "No cardinality feedback or runtime statistics reuse.",
+      "verified": true
+    },
+    {
+      "id": "cost.framework",
+      "support": "full",
+      "name": "Classic greedy planner + hypergraph DPhyp planner on a shared rewrite pipeline",
+      "where": [
+        "sql/sql_resolver.cc:Query_block::prepare",
+        "sql/sql_optimizer.cc:JOIN::optimize",
+        "sql/sql_planner.cc:Optimize_table_order",
+        "sql/join_optimizer/join_optimizer.cc:FindBestQueryPlan",
+        "sql/join_optimizer/finalize_plan.cc:FinalizePlanForQueryBlock",
+        "sql/opt_costconstants.cc",
+        "sql/opt_costmodel.cc",
+        "sql/join_optimizer/cost_model.cc"
+      ],
+      "summary": "The resolver applies heuristic rewrites; JOIN::optimize normalizes conditions and then either runs the classic greedy planner (output converted to AccessPaths by sql_executor.cc) or the hypergraph DPhyp planner (AccessPaths built directly, then FinalizePlanForQueryBlock). Cost constants (server_cost/engine_cost tables) drive the classic model; the hypergraph optimizer has its own calibrated cost model (cost_model.cc, cost_constants.h).",
+      "conditions": "",
+      "default": "always",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "cost.metadata",
+      "support": "full",
+      "name": "Functional dependencies, companion sets, const tables, null-rejection",
+      "where": [
+        "sql/join_optimizer/build_interesting_orders.cc:CollectFunctionalDependenciesFromJoins",
+        "sql/join_optimizer/build_interesting_orders.cc:CollectFunctionalDependenciesFromPredicates",
+        "sql/join_optimizer/build_interesting_orders.cc:CollectFunctionalDependenciesFromUniqueIndexes",
+        "sql/join_optimizer/relational_expression.cc:CompanionSetCollection::Compute",
+        "sql/join_optimizer/make_join_hypergraph.cc:FindNullGuaranteedTables",
+        "sql/aggregate_check.cc"
+      ],
+      "summary": "The hypergraph optimizer derives functional dependencies (equalities, constants, unique keys, aggregates) that interesting orders use. Companion sets group tables whose equi-join conditions may be combined for selectivity. It also tracks null-guaranteed tables, row widths and parameterization. Classic tracks const tables, key uses, not_null_tables, dependency maps and FDs for ONLY_FULL_GROUP_BY.",
+      "conditions": "",
+      "default": "always",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "cost.proof",
+      "support": "none",
+      "summary": "No machine-checked rewrite correctness.",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-table-pullout",
+      "support": "full",
+      "name": "Semijoin table pullout",
+      "where": [
+        "sql/sql_optimizer.cc:pull_out_semijoin_tables",
+        "sql/sql_optimizer.cc:find_eq_ref_candidate"
+      ],
+      "summary": "Inner tables of a semijoin nest that are reached by eq_ref on outer tables (a unique key lookup, so at most one match) are moved out to the parent join as plain inner joins.",
+      "conditions": "Pulled-out tables may make the remaining nest correlated, which rules out Materialization and LooseScan.",
+      "default": "always (when semijoin=on)",
+      "example": "-- t2.pk is PRIMARY KEY\nSELECT * FROM t1 WHERE a IN (SELECT pk FROM t2);\n-- => SELECT t1.* FROM t1 JOIN t2 ON t2.pk=t1.a",
+      "notes": "classic",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-firstmatch",
+      "support": "full",
+      "name": "FirstMatch semijoin strategy",
+      "where": [
+        "sql/sql_planner.cc:Optimize_table_order::semijoin_firstmatch_loosescan_access_paths",
+        "sql/sql_planner.cc:Optimize_table_order::advance_sj_state",
+        "sql/join_optimizer/join_optimizer.cc:DeduplicateForSemijoin"
+      ],
+      "summary": "Classic: the semijoin inner tables are joined in place, and after the first match for an outer row execution jumps back to the outer table. Hypergraph: a semijoin becomes an inner join whose inner side is capped with LIMIT 1 (DeduplicateForSemijoin with an empty group), costed against hash or nested-loop semijoin.",
+      "conditions": "Classic: inner tables must directly follow the outer tables they correlate with.",
+      "default": "config: firstmatch=on (hint SEMIJOIN(FIRSTMATCH))",
+      "example": "SELECT * FROM t1 WHERE a IN (SELECT b FROM t2);\n-- EXPLAIN: t2 ... FirstMatch(t1)",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-loosescan",
+      "support": "full",
+      "name": "LooseScan semijoin strategy",
+      "where": [
+        "sql/sql_planner.cc:Optimize_table_order::semijoin_loosescan_fill_driving_table_position",
+        "sql/sql_planner.cc:Optimize_table_order::semijoin_firstmatch_loosescan_access_paths",
+        "sql/join_optimizer/join_optimizer.cc:DeduplicateForSemijoin"
+      ],
+      "summary": "Classic: the subquery table is read through an index in key order, taking only the first row of each distinct key value, and that drives the join to the outer tables. Hypergraph: the semijoin becomes an inner join with the inner side deduplicated on the semijoin group (sort or temp-table dedup).",
+      "conditions": "Needs an index whose prefix covers the subquery's select expressions (classic).",
+      "default": "config: loosescan=on (hint SEMIJOIN(LOOSESCAN))",
+      "example": "SELECT * FROM t1 WHERE a IN (SELECT k FROM t2);  -- idx on t2.k\n-- t2: Using index; LooseScan",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-dupsweedout",
+      "support": "full",
+      "name": "Duplicate Weedout semijoin strategy",
+      "where": [
+        "sql/sql_planner.cc:Optimize_table_order::semijoin_dupsweedout_access_paths",
+        "sql/sql_select.cc:setup_semijoin_dups_elimination",
+        "sql/sql_tmp_table.cc:create_duplicate_weedout_tmp_table",
+        "sql/sql_executor.cc:CreateWeedoutOrLimitAccessPath"
+      ],
+      "summary": "The semijoin runs as an ordinary inner join in any order. Duplicate outer rows are then removed by inserting the outer tables' row IDs into a weedout temporary table with a unique index. This is the catch-all strategy that allows any join order.",
+      "conditions": "",
+      "default": "config: duplicateweedout=on (hint SEMIJOIN(DUPSWEEDOUT))",
+      "example": "-- EXPLAIN: Start temporary ... End temporary\n-> Remove duplicate t1 rows using temporary table (weedout)\n   -> Nested loop inner join ...",
+      "notes": "classic",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-materialization",
+      "support": "full",
+      "name": "Semijoin materialization (MaterializeScan / MaterializeLookup)",
+      "where": [
+        "sql/sql_optimizer.cc:optimize_semijoin_nests_for_materialization",
+        "sql/sql_planner.cc:Optimize_table_order::semijoin_mat_scan_access_paths",
+        "sql/sql_planner.cc:Optimize_table_order::semijoin_mat_lookup_access_paths",
+        "sql/sql_select.cc:JOIN::setup_semijoin_materialized_table",
+        "sql/sql_optimizer.cc:semijoin_types_allow_materialization"
+      ],
+      "summary": "An uncorrelated semijoin nest is materialized into a deduplicated temp table with a unique index. The plan either scans the materialized table and looks up outer tables (MaterializeScan), or looks up the materialized table from each outer row (MaterializeLookup).",
+      "conditions": "Nest must be uncorrelated; column types must allow materialization (semijoin_types_allow_materialization).",
+      "default": "config: materialization=on (hint SEMIJOIN(MATERIALIZATION))",
+      "example": "-> Nested loop inner join\n   -> Table scan on t1\n   -> Single-row index lookup on <subquery2> using <auto_distinct_key> (b=t1.a)\n       -> Materialize with deduplication\n           -> Table scan on t2",
+      "notes": "classic (hypergraph does the same with a hash semijoin or materialized derived path)",
+      "verified": true
+    },
+    {
+      "id": "subq.in-to-exists",
+      "support": "full",
+      "name": "IN-to-EXISTS with pushed-down predicates and trigger conditions",
+      "where": [
+        "sql/item_subselect.cc:Item_in_subselect::single_value_in_to_exists_transformer",
+        "sql/item_subselect.cc:Item_in_subselect::row_value_transformer",
+        "sql/item_subselect.cc:Item_in_subselect::finalize_exists_transform",
+        "sql/sql_optimizer.cc:JOIN::replace_index_subquery",
+        "sql/sql_optimizer.cc:JOIN::create_access_paths_for_index_subquery"
+      ],
+      "summary": "IN subqueries that are not flattened become correlated EXISTS. `oe = ie` is pushed into the subquery's WHERE or HAVING, wrapped in trigger conditions (trig_cond) so NULL semantics stay correct. If the subquery reduces to one lookup on a unique or non-unique index it runs as unique_subquery or index_subquery, with no subquery JOIN at all.",
+      "conditions": "",
+      "default": "always (fallback) / cost-based vs materialization",
+      "example": "-- before\nWHERE oe IN (SELECT ie FROM t2 WHERE c>0)\n-- after\nWHERE EXISTS (SELECT 1 FROM t2 WHERE c>0 AND trigcond(oe=ie))\n-- -> <index_lookup>(oe in t2 on idx where c>0)",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "subq.mat-vs-exists",
+      "support": "full",
+      "name": "Cost-based subquery materialization vs IN-to-EXISTS",
+      "where": [
+        "sql/sql_optimizer.cc:JOIN::decide_subquery_strategy",
+        "sql/sql_optimizer.cc:JOIN::compare_costs_of_subquery_strategies",
+        "sql/sql_optimizer.cc:calculate_subquery_executions",
+        "sql/sql_lex.cc:Query_block::subquery_strategy",
+        "sql/item_subselect.cc:Item_in_subselect::finalize_materialization_transform",
+        "sql/sql_optimizer.cc:JOIN::optimize (m_root_access_path_no_in2exists)"
+      ],
+      "summary": "For non-flattened IN subqueries, the optimizer estimates how many times the subquery will run and compares materialize-once-then-lookup against per-row EXISTS. The hypergraph optimizer plans the subquery both with and without the in2exists conditions so the outer block can choose.",
+      "conditions": "",
+      "default": "config: materialization=on, subquery_materialization_cost_based=on (hint SUBQUERY(MATERIALIZATION|INTOEXISTS))",
+      "example": "SELECT a, a IN (SELECT b FROM t2) FROM t1;\n-- chooses <materialize> + hash lookup if t1 is large",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "subq.table-to-derived",
+      "support": "partial",
+      "name": "IN/EXISTS table subquery to join with derived table",
+      "where": [
+        "sql/sql_resolver.cc:Query_block::transform_table_subquery_to_join_with_derived",
+        "sql/item_subselect.cc:Item_exists_subselect::is_derived_candidate"
+      ],
+      "summary": "With subquery_to_derived, IN/EXISTS predicates that cannot become semijoins (e.g. in the SELECT list, or under OR) are rewritten to a LEFT JOIN with a grouped derived table. The predicate becomes a NULL test on the derived columns.",
+      "conditions": "",
+      "default": "off by default: subquery_to_derived=off (on for secondary engine)",
+      "example": "-- before\nSELECT a FROM t1 WHERE a IN (SELECT b FROM t2) OR c>0\n-- after\nSELECT a FROM t1 LEFT JOIN (SELECT DISTINCT b FROM t2) d ON t1.a=d.b\nWHERE d.b IS NOT NULL OR c>0",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "join.const-table",
+      "support": "full",
+      "name": "Const / system table detection",
+      "where": [
+        "sql/sql_optimizer.cc:JOIN::extract_const_tables",
+        "sql/sql_optimizer.cc:JOIN::extract_func_dependent_tables",
+        "sql/sql_optimizer.cc:JOIN::mark_const_table",
+        "sql/sql_executor.cc:join_read_const_table"
+      ],
+      "summary": "Tables with 0 or 1 rows (system), and tables matched by a full unique key equal to constants or to columns of other const tables (const via eq_ref), are read during optimization. Their columns become constants for propagation, range analysis and pruning. A missing row gives 'no matching row in const table' (empty result).",
+      "conditions": "Not for tables on the inner side of outer joins under some conditions; not with OPTION_NO_CONST_TABLES (hypergraph, some DML).",
+      "default": "always",
+      "example": "SELECT * FROM t1 JOIN t2 ON t2.x=t1.y WHERE t1.pk=7;\n-- t1: const (read once); t2.x=<t1.y value> becomes a constant ref",
+      "notes": "classic only (the hypergraph optimizer does not do const tables)",
+      "verified": true
+    },
+    {
+      "id": "access.derived-keys",
+      "support": "full",
+      "name": "Auto-generated indexes on materialized derived tables/CTEs",
+      "where": [
+        "sql/sql_optimizer.cc:JOIN::generate_derived_keys",
+        "sql/sql_optimizer.cc:JOIN::finalize_derived_keys",
+        "sql/join_optimizer/derived_keys.cc:MakeDerivedKeys",
+        "sql/join_optimizer/derived_keys.cc:FinalizeDerivedKeys"
+      ],
+      "summary": "When a materialized derived table or CTE is joined on equality, the optimizer creates candidate indexes (<auto_key0>...) on the join columns, costs ref access through them, and keeps only the used ones. This gives index nested-loop joins against materialized subqueries.",
+      "conditions": "Max 64 keys; unused keys removed (RemoveUnusedKeys).",
+      "default": "always",
+      "example": "SELECT * FROM t1 JOIN (SELECT k, SUM(v) s FROM t2 GROUP BY k) d ON d.k=t1.k;\n-> Index lookup on d using <auto_key0> (k=t1.k)",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "access.index-extensions",
+      "support": "full",
+      "name": "Use index extensions (secondary index + PK suffix)",
+      "where": [
+        "sql/sql_select.cc:actual_key_parts",
+        "sql/sql_select.cc:actual_key_flags",
+        "sql/field.cc"
+      ],
+      "summary": "InnoDB secondary indexes implicitly end with the primary key columns. With use_index_extensions, those extra parts are usable for ref, range, sorting and covering.",
+      "conditions": "",
+      "default": "config: use_index_extensions=on",
+      "example": "-- PK(i1,i2), KEY k_d(d)\nSELECT COUNT(*) FROM t WHERE i1=3 AND d='2000-01-01';\n-- ref on k_d using (d, i1) -- 2 key parts",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "expr.gc-substitute",
+      "support": "full",
+      "name": "Generated-column / functional-index substitution",
+      "where": [
+        "sql/sql_optimizer.cc:substitute_gc",
+        "sql/item_func.cc:Item_func::gc_subst_transformer"
+      ],
+      "summary": "Expressions in WHERE, GROUP BY and ORDER BY that match the expression of an indexed generated column (including hidden functional-index columns) are replaced by that column, so the index can be used for lookup, range or ordering.",
+      "conditions": "Expression and type must match exactly; index not disabled by hints.",
+      "default": "always",
+      "example": "-- ALTER TABLE t ADD INDEX ((a+1))\nSELECT * FROM t WHERE a+1 = 5;\n-- => uses functional index on hidden gc column",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "order.graph-simplify",
+      "support": "full",
+      "name": "Hypergraph graph simplification (Neumann 2009)",
+      "where": [
+        "sql/join_optimizer/graph_simplification.cc:SimplifyQueryGraph",
+        "sql/join_optimizer/graph_simplification.cc:GraphSimplifier::DoSimplificationStep",
+        "sql/join_optimizer/graph_simplification.cc:IsQueryGraphSimpleEnough"
+      ],
+      "summary": "When the number of csg-cmp pairs exceeds optimizer_max_subgraph_pairs, the optimizer repeatedly finds the neighbouring join pair whose ordering is most clearly bad by heuristic cost, and forbids it by widening the hyperedge, until DPhyp can run within budget. Search quality degrades gracefully, and the same DP and cost model are still used.",
+      "conditions": "",
+      "default": "config: optimizer_max_subgraph_pairs=100000",
+      "notes": "hypergraph",
+      "verified": true
+    },
+    {
+      "id": "sort.interesting-orders-fsm",
+      "support": "full",
+      "name": "Interesting orders as NFSM/DFSM with functional dependencies",
+      "where": [
+        "sql/join_optimizer/interesting_orders.cc:LogicalOrderings::Build",
+        "sql/join_optimizer/interesting_orders.cc:LogicalOrderings::BuildNFSM",
+        "sql/join_optimizer/interesting_orders.cc:LogicalOrderings::ConvertNFSMToDFSM",
+        "sql/join_optimizer/interesting_orders.cc:LogicalOrderings::CreateHomogenizedOrderings",
+        "sql/join_optimizer/build_interesting_orders.cc:BuildInterestingOrders"
+      ],
+      "summary": "Following Neumann/Moerkotte and Simmen, all interesting orderings and groupings (from ORDER BY, GROUP BY, DISTINCT, windows, semijoin dedup, sort-ahead, index orders) and the FDs that hold at each plan point are compiled into a DFSM. Each access path carries a state, so testing whether an order or grouping is satisfied, and applying an FD after a join, take O(1). Orders are homogenized onto other tables' columns through equalities to enable sort-ahead.",
+      "conditions": "",
+      "default": "always",
+      "notes": "hypergraph",
+      "verified": true
+    },
+    {
+      "id": "cost.index-dives",
+      "support": "full",
+      "name": "Index dives vs index statistics for range estimates",
+      "where": [
+        "sql/range_optimizer/index_range_scan_plan.cc:check_quick_select",
+        "sql/sql_optimizer.cc:check_skip_records_in_range_qualification"
+      ],
+      "summary": "Range estimates call handler::records_in_range ('index dives') for each range. When an equality-range list exceeds eq_range_index_dive_limit, rec_per_key statistics are used instead. Dives are skipped altogether for single-table FORCE INDEX queries with no subqueries.",
+      "conditions": "",
+      "default": "config: eq_range_index_dive_limit=200",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "setop.union-streaming",
+      "support": "full",
+      "name": "Streaming UNION ALL (no temp table)",
+      "where": [
+        "sql/sql_union.cc:Query_expression::can_materialize_directly_into_result",
+        "sql/query_term.cc:Query_term_set_op::make_set_op_access_path",
+        "sql/parse_tree_nodes.cc:PT_set_operation::merge_children"
+      ],
+      "summary": "UNION ALL whose result goes straight to the client (no outer ORDER BY or window) runs as an Append of streams with no temporary table. When the result is materialized anyway, operands are materialized directly into the result table. Set-op merging avoids mixing DISTINCT and ALL at the top level, to keep streaming possible.",
+      "conditions": "",
+      "default": "always",
+      "example": "SELECT * FROM t1 UNION DISTINCT SELECT * FROM t2 UNION ALL SELECT * FROM t3;\n-> Append\n   -> Stream results -> Union materialize with deduplication (t1,t2)\n   -> Stream results -> Table scan on t3",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "phys.secondary-engine",
+      "support": "partial",
+      "name": "Secondary engine (HeatWave) offload and re-optimization",
+      "where": [
+        "sql/sql_select.cc:optimize_secondary_engine",
+        "sql/sql_select.cc:retry_with_secondary_engine",
+        "sql/join_optimizer/join_optimizer.cc:SecondaryEngineCostHook",
+        "sql/join_optimizer/make_join_hypergraph.cc:SecondaryEngineCardinalityHook",
+        "sql/join_optimizer/join_optimizer.cc:CostingReceiver::evaluate_secondary_engine_optimizer_state_request"
+      ],
+      "summary": "If a query's estimated cost passes secondary_engine_cost_threshold and its tables are loaded in a secondary engine, it is prepared and optimized again with the hypergraph optimizer for that engine. Cost, cardinality and state-check hooks let the engine steer DPhyp; subquery_to_derived and other transforms are forced on; CUBE and TABLESAMPLE run only there.",
+      "conditions": "Secondary engine plugin required (not in this checkout).",
+      "default": "config: use_secondary_engine, secondary_engine_cost_threshold",
+      "notes": "hypergraph",
+      "verified": true
+    },
+    {
+      "id": "access.fulltext",
+      "support": "full",
+      "name": "Full-text index access with LIMIT/ordering pushdown",
+      "where": [
+        "sql/sql_optimizer.cc:JOIN::optimize_fts_query",
+        "sql/sql_optimizer.cc:JOIN::fts_index_access",
+        "sql/join_optimizer/join_optimizer.cc:CostingReceiver::ProposeAllFullTextIndexScans",
+        "sql/join_optimizer/join_optimizer.cc:IsLimitHintPushableToFullTextSearch"
+      ],
+      "summary": "MATCH ... AGAINST predicates use full-text index scans. Ordering by relevance and LIMIT are pushed into the FTS engine (rank-ordered top-k), and COUNT/covering can be answered from the index.",
+      "conditions": "",
+      "default": "always",
+      "example": "SELECT * FROM a WHERE MATCH(body) AGAINST('db') ORDER BY MATCH(body) AGAINST('db') DESC LIMIT 10;",
+      "notes": "both",
+      "verified": true
+    },
+    {
+      "id": "join.inner-unique",
+      "support": "full",
+      "where": [
+        "sql/sql_optimizer.cc:find_eq_ref_candidate",
+        "sql/join_optimizer/join_optimizer.cc"
+      ],
+      "summary": "The classic optimizer uses eq_ref for at-most-one-row access via suitable unique keys. The hypergraph optimizer also considers equivalent unique access paths.",
+      "verified": true
+    },
+    {
+      "id": "subq.hashed-subplan",
+      "support": "partial",
+      "where": [
+        "sql/item_subselect.cc:subselect_hash_sj_engine"
+      ],
+      "summary": "A noncorrelated IN subquery can use deduplicated hash materialization and correct handling of NULL.",
+      "verified": true
+    },
+    {
+      "id": "access.partial-index",
+      "support": "none",
+      "where": [],
+      "summary": "The audited access paths include matching functional/generated-column indexes. No general index predicate with implication matching was found.",
+      "verified": true
+    },
+    {
+      "id": "phys.materialize-inner",
+      "support": "partial",
+      "where": [
+        "sql/join_optimizer/join_optimizer.cc:ProposeNestedLoopJoin",
+        "sql/item_subselect.cc"
+      ],
+      "summary": "Materialized derived inputs and subqueries can be reread by later operations. This covers plan-specific materialization rather than a general rescannable inner path.",
+      "verified": true
+    },
+    {
+      "id": "agg.limited-distinct",
+      "support": "partial",
+      "where": [
+        "sql/sql_select.cc",
+        "sql/sql_executor.cc"
+      ],
+      "summary": "The DISTINCT temporary-table execution path can receive a limit when the optimizer can stop after producing enough distinct rows.",
+      "verified": true
+    },
+    {
+      "id": "access.agg-pushdown",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "access.constraint-exclusion",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "access.remote-pushdown",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "access.row-group-reorder",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "access.search-index",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "access.tid-scan",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-shared-state",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "agg.domain-restriction",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "agg.function-rewrite",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-top-key",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "agg.measures",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "agg.merge-stacked",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "agg.reduce-functions",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "agg.scalar-aggregate-merge",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "cost.plan-choice",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "cost.support-functions",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "expr.date-extract-range",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "expr.decimal-reduce",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "expr.spatial-index",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "graph.anonymous-chain-fuse",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.bfs-depth-reuse",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.cartesian-index-seek",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.collect-distinct",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.degree-lookup",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.delta-mxm",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.edge-bind-elide",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.edge-multiplicity-collapse",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.id-seek",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.into-vs-all-heuristic",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.label-scan-join",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.limit-before-count",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.merge-specialize",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.multi-label-scan",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.optional-traverse-fuse",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.path-mat-elide",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.qpp-boundary-predicates",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.qpp-to-varexpand",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.redundant-label-check",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.selective-path-nfa",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.shortest-fixed-length",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.split-trail",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.tx-batching",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.undirected-union",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.varlen-anchor-promotion",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "join.self-join-to-aggregate",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "join.single-row-values",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "mat.batch-rollup",
+      "support": "n/a",
+      "summary": "The row concerns continuous workload materialization with a separate residual query.",
+      "verified": true
+    },
+    {
+      "id": "mat.lattice-tiles",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "mat.param-sink",
+      "support": "n/a",
+      "summary": "The row concerns continuous workload materialization with a separate residual query.",
+      "verified": true
+    },
+    {
+      "id": "mat.residual-agg-factor",
+      "support": "n/a",
+      "summary": "The row concerns continuous workload materialization with a separate residual query.",
+      "verified": true
+    },
+    {
+      "id": "mat.scan-reuse-union",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "mat.sink-coalesce",
+      "support": "n/a",
+      "summary": "The row concerns continuous workload materialization with a separate residual query.",
+      "verified": true
+    },
+    {
+      "id": "mat.stream-semijoin",
+      "support": "n/a",
+      "summary": "The row concerns continuous workload materialization with a separate residual query.",
+      "verified": true
+    },
+    {
+      "id": "merge.sql-function-inline",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "phys.asof-join",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "phys.async-udf",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "phys.compressed-materialization",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "phys.deadlock-breakup",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "phys.hash-skew",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "phys.inequality-join",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "phys.multiple-input",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "phys.perfect-hash-agg",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "phys.perfect-hash-join",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "phys.stats-range-partitioning",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "pred.security-barrier",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "proj.cached-properties",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "proj.nested-field-prune",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "rec.invariant-build-side",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "rec.key-state-join",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "rec.schema-shape-reduce",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "setop.join-distribute",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "setop.to-filter",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "sort.ordered-append",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "stream.append-only-promotion",
+      "support": "n/a",
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.changelog-normalize-pushdown",
+      "support": "n/a",
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.duplicate-changes",
+      "support": "n/a",
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.early-late-fire",
+      "support": "n/a",
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.join-state-layout",
+      "support": "n/a",
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.ndu-resolve",
+      "support": "n/a",
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.temporal-sort",
+      "support": "n/a",
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.window-tvf-fusion",
+      "support": "n/a",
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
+    },
+    {
+      "id": "subq.batched-apply",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.checked-output",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.correlate-topn-to-rank",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.delim-elim",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.mark-join",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.or-apply-multiplexer",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.unnest-uncollect",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "win.frame-optimize",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "win.join-pushdown",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "win.row-number-virtual-column",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "win.sum-to-sum0",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    }
+  ],
+  "new_ids": [
+    {
+      "id": "subq.sj-table-pullout",
+      "category": "subq",
+      "name": "Semijoin table pullout",
+      "description": "Pull uniquely-matched (eq_ref) tables out of a semijoin nest into an ordinary inner join."
+    },
+    {
+      "id": "subq.sj-firstmatch",
+      "category": "subq",
+      "name": "FirstMatch semijoin",
+      "description": "Run a semijoin as a nested-loop join that skips to the next outer row after the first inner match."
+    },
+    {
+      "id": "subq.sj-loosescan",
+      "category": "subq",
+      "name": "LooseScan semijoin",
+      "description": "Drive a semijoin from distinct key values of an index on the subquery table (or dedup the inner side), then inner-join."
+    },
+    {
+      "id": "subq.sj-dupsweedout",
+      "category": "subq",
+      "name": "Duplicate Weedout",
+      "description": "Execute a semijoin as an inner join and remove duplicates afterwards by outer row IDs in a temporary table."
+    },
+    {
+      "id": "subq.sj-materialization",
+      "category": "subq",
+      "name": "Semijoin materialization",
+      "description": "Materialize the subquery into a deduplicated, indexed temp table, then scan it or look it up from the outer query."
+    },
+    {
+      "id": "subq.in-to-exists",
+      "category": "subq",
+      "name": "IN-to-EXISTS predicate pushdown",
+      "description": "Rewrite IN into a correlated EXISTS with oe=ie pushed into the subquery (NULL-safe via trigger conditions), possibly down to a single index lookup."
+    },
+    {
+      "id": "subq.mat-vs-exists",
+      "category": "subq",
+      "name": "Subquery materialization vs IN-to-EXISTS",
+      "description": "Cost-based choice between materializing an IN subquery once and running it per outer row as a correlated EXISTS."
+    },
+    {
+      "id": "subq.table-to-derived",
+      "category": "subq",
+      "name": "Table subquery to derived-table join",
+      "description": "Rewrite non-flattenable IN/EXISTS into an outer join with a deduplicated derived table."
+    },
+    {
+      "id": "join.const-table",
+      "category": "join",
+      "name": "Const-table extraction",
+      "description": "Read single-row tables (unique key = constant, or 0/1-row tables) at plan time and substitute their columns as constants."
+    },
+    {
+      "id": "access.derived-keys",
+      "category": "access",
+      "name": "Auto-indexes on materialized derived tables",
+      "description": "Generate candidate indexes on materialized derived tables / CTEs for the equi-join columns and keep the used ones."
+    },
+    {
+      "id": "access.index-extensions",
+      "category": "access",
+      "name": "Index extensions",
+      "description": "Treat a secondary index's implicit primary-key suffix as usable key parts for lookup, range, order and covering."
+    },
+    {
+      "id": "expr.gc-substitute",
+      "category": "expr",
+      "name": "Generated-column substitution",
+      "description": "Replace expressions matching an indexed generated column or functional index with that column so the index is usable."
+    },
+    {
+      "id": "order.graph-simplify",
+      "category": "order",
+      "name": "Query graph simplification",
+      "description": "Greedily add ordering constraints (hyperedge widening) to cut the DP search space for large joins (Neumann 2009)."
+    },
+    {
+      "id": "sort.interesting-orders-fsm",
+      "category": "sort",
+      "name": "Interesting-orders state machine",
+      "description": "Compile interesting orders/groupings and functional dependencies into a DFSM so order properties are tracked in O(1) per access path."
+    },
+    {
+      "id": "cost.index-dives",
+      "category": "cost",
+      "name": "Index dives",
+      "description": "Estimate range cardinalities by probing the index (records_in_range), falling back to statistics past a configurable number of ranges."
+    },
+    {
+      "id": "setop.union-streaming",
+      "category": "setop",
+      "name": "Streaming UNION ALL",
+      "description": "Execute UNION ALL as an append of streams without materializing into a temporary table."
+    },
+    {
+      "id": "phys.secondary-engine",
+      "category": "phys",
+      "name": "Secondary-engine offload",
+      "description": "Re-optimize and offload a statement to a columnar secondary engine, with engine hooks into the cost and cardinality model."
+    },
+    {
+      "id": "access.fulltext",
+      "category": "access",
+      "name": "Full-text index scan with top-k pushdown",
+      "description": "Use the full-text index for MATCH predicates and push relevance ordering and LIMIT into it."
+    }
+  ]
+}

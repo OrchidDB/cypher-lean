@@ -1,0 +1,8 @@
+---
+id: "_stream"
+title: "Streaming / continuous query optimizations"
+---
+
+A continuous query never finishes: every operator runs forever, holds keyed state between input events, and emits a changelog (inserts, and possibly update-before/update-after and delete messages) rather than a final result. Optimizing it is therefore less about the number of rows scanned once and more about three steady-state quantities: **state size** (what each operator must remember, and for how long), **changelog kind** (insert-only streams are cheap downstream, retract streams double the message volume and force every consumer to handle retractions), and **latency / emit behaviour** (per-record updates versus buffered or window-final results). Event time and watermarks are central: a watermark is the only signal that lets an operator declare a window complete, emit an append-only result, and drop state.
+
+The entries fall into groups. Changelog and key reasoning (`changelog-infer`, `upsert-key`) is a plan-wide property analysis that the other rules depend on. Aggregation rewrites (`minibatch`, `local-global`, `split-distinct`, `window-agg`) trade a little latency for throughput and skew resistance. Join rewrites (`window-join`, `temporal-join`, `async-lookup`, `multi-join`) replace an unbounded regular join, whose state grows with both inputs forever, by an operator whose state is bounded by time, by a version history, or by an external store. Pattern operators (`dedup`, `topn`) recognize ROW_NUMBER idioms. The rest are plumbing that decides overall cost: watermark placement, state TTL, sub-plan reuse across sinks, and the delta rules (`incremental`) that underlie all of it.

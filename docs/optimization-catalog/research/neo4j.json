@@ -1,0 +1,3240 @@
+{
+  "system": "neo4j",
+  "display": "Neo4j",
+  "kind": [
+    "graph"
+  ],
+  "checkout": "~/orchiddb/db-sources/neo4j",
+  "revision": "2026.10.1 @ 2994b43b44",
+  "architecture": "The Cypher front end normalizes the AST and builds a query graph. The cost-based planner selects index or scan anchors and uses iterative dynamic programming to plan pattern components and connect them. Logical-plan rewrites then specialize expansions, remove redundant work, infer ordering and cache property reads.",
+  "entries": [
+    {
+      "id": "expr.const-fold",
+      "support": "partial",
+      "name": "FoldConstants",
+      "where": [
+        "community/cypher/front-end/rewriting/src/main/scala/org/neo4j/cypher/internal/rewriting/rewriters/astRewriters/FoldConstants.scala:FoldConstants",
+        "community/cypher/front-end/frontend/src/main/scala/org/neo4j/cypher/internal/frontend/phases/rewriting/cnf/simplifyPredicates.scala:simplifyPredicates"
+      ],
+      "summary": "AST rewriter folding arithmetic on numeric literals (+,-,*,/,%,^, unary minus) with exact overflow checks; also reorders literal factors in nested multiplications (2*(x*3) -> x*6). Boolean TRUE/FALSE are folded by the CNF simplifyPredicates step.",
+      "conditions": "Only number literals; function calls on literals are not evaluated at plan time (see expr.param-fold for runtime constants). Folding aborts silently on ArithmeticException.",
+      "default": "always",
+      "example": "MATCH (n) WHERE n.age > 10 * 2 + 1 RETURN n\n// after FoldConstants\nMATCH (n) WHERE n.age > 21 RETURN n",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.bool-simplify",
+      "support": "full",
+      "name": "CNFNormalizer (deMorganRewriter, distributeLawsRewriter, flattenBooleanOperators, simplifyPredicates, normalizeInequalities)",
+      "where": [
+        "community/cypher/front-end/frontend/src/main/scala/org/neo4j/cypher/internal/frontend/phases/rewriting/cnf/CNFNormalizer.scala:CNFNormalizer.steps",
+        "community/cypher/front-end/frontend/src/main/scala/org/neo4j/cypher/internal/frontend/phases/rewriting/cnf/deMorganRewriter.scala",
+        "community/cypher/front-end/frontend/src/main/scala/org/neo4j/cypher/internal/frontend/phases/rewriting/cnf/distributeLawsRewriter.scala:distributeLawsRewriter",
+        "community/cypher/front-end/frontend/src/main/scala/org/neo4j/cypher/internal/frontend/phases/rewriting/cnf/flattenBooleanOperators.scala",
+        "community/cypher/front-end/frontend/src/main/scala/org/neo4j/cypher/internal/frontend/phases/rewriting/cnf/simplifyPredicates.scala:simplifyPredicates",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/simplifyPredicates.scala:simplifyPredicates",
+        "community/cypher/front-end/rewriting/src/main/scala/org/neo4j/cypher/internal/rewriting/rewriters/astRewriters/NormalizeNotEquals.scala"
+      ],
+      "summary": "All WHERE predicates are normalized into CNF: De Morgan (incl. XOR expansion), distribution of OR over AND, flattening And/Or into n-ary Ands/Ors, NOT NOT x -> x, NOT IS NULL -> IS NOT NULL, Ands containing FALSE -> FALSE, Ors containing TRUE -> TRUE, drop TRUE/FALSE identities. A post-planning simplifyPredicates rewriter also turns `x IN [v]` into `x = v`.",
+      "conditions": "distributeLawsRewriter is bounded: it aborts (monitor.abortedRewritingDueToLargeDNF) when the DNF size would exceed a limit, and will not duplicate subquery expressions unless allow_duplicating_subquery_expressions_in_cnf_normalizer.",
+      "default": "always",
+      "example": "MATCH (n) WHERE NOT (n.a = 1 OR n.b = 2) RETURN n\n// CNF\nWHERE NOT n.a = 1 AND NOT n.b = 2   -- Ands(...) -> two separate Selection predicates",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.null-simplify",
+      "support": "partial",
+      "name": "simplifyPredicates / RemoveRedundantIsNotNullPredicates / constraint-implied IS NOT NULL",
+      "where": [
+        "community/cypher/front-end/frontend/src/main/scala/org/neo4j/cypher/internal/frontend/phases/rewriting/cnf/RemoveRedundantIsNotNullPredicates.scala:RemoveRedundantIsNotNullPredicates",
+        "community/cypher/front-end/frontend/src/main/scala/org/neo4j/cypher/internal/frontend/phases/rewriting/cnf/simplifyPredicates.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/countStorePlanner.scala:findImpliedPredicates",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/index/IndexCompatiblePredicatesProvider.scala:implicitIndexCompatiblePredicates"
+      ],
+      "summary": "Removes `x.p IS NOT NULL` when ANDed with a null-rejecting comparison on the same property (before distribution to CNF). Property existence constraints (REQUIRE n.p IS NOT NULL) are used to treat `n.p IS NOT NULL` as implied for count-store planning and to justify index scans.",
+      "conditions": "Constraint-based reasoning only when transaction state has no changes (non-committed changes may violate constraints).",
+      "default": "always",
+      "example": "MATCH (n) WHERE (n.prop IS NOT NULL AND n.prop = $p) OR EXISTS {...}\n=> MATCH (n) WHERE n.prop = $p OR EXISTS {...}",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.contradiction",
+      "support": "full",
+      "name": "UnfulfillableQueryRewriter / MergeInPredicates / simplifySelections",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/UnfulfillableQueryRewriter.scala:UnfulfillableQueryRewriter",
+        "community/cypher/front-end/rewriting/src/main/scala/org/neo4j/cypher/internal/rewriting/rewriters/preparatoryRewriters/MergeInPredicates.scala:MergeInPredicates",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/simplifySelections.scala:simplifySelections"
+      ],
+      "summary": "A QueryGraph whose selections contain literal FALSE is replaced by an empty QG whose projection maps all pattern variables to NULL with LIMIT 0 (so nothing is scanned). MergeInPredicates intersects IN-lists of the same predicand and yields FALSE when the intersection is empty. simplifySelections removes Selection(FALSE) subtrees / TRUE filters after planning.",
+      "conditions": "Detects only syntactic FALSE after CNF/IN merging; no range-contradiction reasoning (x>5 AND x<3).",
+      "default": "always",
+      "example": "MATCH (n) WHERE n.prop IN [1,2,3] AND n.prop IN [4,5,6] RETURN n\n=> MATCH (n) WHERE FALSE ...\n=> plan: Limit(0) over Argument, no scan",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.redundant-pred",
+      "support": "full",
+      "name": "predicateRemovalThroughJoins / resolveImplicitlySolvedPredicates / pruneImpliedLabels",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/predicateRemovalThroughJoins.scala:predicateRemovalThroughJoins",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/resolveImplicitlySolvedPredicates.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/schema/GraphSchemaOptimizations.scala:pruneImpliedLabels",
+        "community/cypher/front-end/frontend/src/main/scala/org/neo4j/cypher/internal/frontend/phases/rewriting/cnf/RemoveRedundantIsNotNullPredicates.scala"
+      ],
+      "summary": "Predicates on join variables already applied on the LHS of a NodeHashJoin are removed from the RHS Selection. HasLabels predicates implied by label-implication / relationship-endpoint constraints (graph schema) are marked as implicitly solved and not filtered.",
+      "conditions": "predicateRemovalThroughJoins only for NodeHashJoin with a Selection directly on the RHS. Schema-based pruning only for read-only queries with empty tx state and planning_graph_schema_optimizations_enabled.",
+      "default": "always / config: planning_graph_schema_optimizations_enabled",
+      "example": "NodeHashJoin(n)\n  Selection(n:Person) <- NodeByLabelScan(n:Person)\n  Selection(n:Person) <- Expand(...)   -- RHS filter removed",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.transitive-pred",
+      "support": "partial",
+      "name": "transitiveEqualities",
+      "where": [
+        "community/cypher/front-end/frontend/src/main/scala/org/neo4j/cypher/internal/frontend/phases/transitiveEqualities.scala:transitiveEqualities"
+      ],
+      "summary": "Within a WHERE clause, property equivalences (a.p = b.p) combined with a property mapping (b.p = 42) produce a new equality (a.p = 42), run to fixpoint, so both sides become index-seekable.",
+      "conditions": "Only property-to-property equalities under AND; not across WITH boundaries; runs before Equals is rewritten to IN.",
+      "default": "always",
+      "example": "MATCH (a), (b) WHERE a.prop = b.prop AND b.prop = 42\n=> WHERE a.prop = 42 AND b.prop = 42\n-- plan: two NodeIndexSeek leaves + CartesianProduct/ValueHashJoin",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.in-list",
+      "support": "full",
+      "name": "rewriteEqualityToInPredicate / collapseMultipleInPredicates / MergeInPredicates / SimplifyIterablePredicates",
+      "where": [
+        "community/cypher/front-end/frontend/src/main/scala/org/neo4j/cypher/internal/frontend/phases/rewriting/cnf/rewriteEqualityToInPredicate.scala",
+        "community/cypher/front-end/frontend/src/main/scala/org/neo4j/cypher/internal/frontend/phases/collapseMultipleInPredicates.scala:collapseMultipleInPredicates",
+        "community/cypher/front-end/rewriting/src/main/scala/org/neo4j/cypher/internal/rewriting/rewriters/preparatoryRewriters/MergeInPredicates.scala",
+        "community/cypher/front-end/rewriting/src/main/scala/org/neo4j/cypher/internal/rewriting/rewriters/astRewriters/SimplifyIterablePredicates.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/simplifyPredicates.scala"
+      ],
+      "summary": "All `n.p = v` equalities are normalized to `n.p IN [v]` so that seekable predicates have one shape; ORed/ANDed IN-lists on the same predicand are merged (union/intersection); `any(x IN l WHERE x = 1)` becomes `1 IN l`. IN-lists drive multi-value index seeks (MultipleExactPredicate) and NodeByIdSeek. After planning `x IN [v]` is turned back into `x = v`.",
+      "conditions": "Merging requires list literals on the RHS.",
+      "default": "always",
+      "example": "MATCH (n) WHERE n.prop IN [1,2,3] OR n.prop IN [4,5,6] RETURN n\n=> WHERE n.prop IN [1,2,3,4,5,6]\n-- NodeIndexSeek(n:L(prop) IN [1..6])",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.like-range",
+      "support": "full",
+      "name": "STARTS WITH range seek, CONTAINS / ENDS WITH string-search scans",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/index/IndexCompatiblePredicatesProvider.scala:findExplicitCompatiblePredicates",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/index/nodeIndexStringSearchScanPlanProvider.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/index/RelationshipIndexStringSearchScanPlanProvider.scala"
+      ],
+      "summary": "`n.p STARTS WITH 'pre'` becomes a prefix range seek (AsStringRangeSeekable) on RANGE/TEXT indexes; `CONTAINS` and `ENDS WITH` become NodeIndexContainsScan / NodeIndexEndsWithScan on text indexes.",
+      "conditions": "Requires a matching index; non-text indexes are downgraded to a partial IS NOT NULL scan with the predicate as residual filter.",
+      "default": "cost-based",
+      "example": "MATCH (p:Person) WHERE p.name STARTS WITH 'And' RETURN p\n-- NodeIndexSeekByRange(p:Person(name STARTS WITH 'And'))\nMATCH (p:Person) WHERE p.name CONTAINS 'nd'\n-- NodeIndexContainsScan(p:Person(name))",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.range-merge",
+      "support": "full",
+      "name": "groupInequalityPredicates (AndedPropertyInequalities) / normalizeInequalities",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/ast/convert/plannerQuery/groupInequalityPredicates.scala",
+        "community/cypher/front-end/frontend/src/main/scala/org/neo4j/cypher/internal/frontend/phases/rewriting/cnf/normalizeInequalities.scala:normalizeInequalities",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/simplifyPredicates.scala"
+      ],
+      "summary": "Inequalities on the same property are grouped into one AndedPropertyInequalities predicate so a single range seek (both bounds) or composite seek can solve them; `a = b OR a < b` is fused into `a <= b`. After planning, single-element groups are unwrapped again.",
+      "conditions": "Grouping is per (variable, property).",
+      "default": "always",
+      "example": "MATCH (n:L) WHERE n.p > 34 AND n.p <= 50\n-- AndedPropertyInequalities(n, n.p, [n.p > 34, n.p <= 50])\n-- NodeIndexSeek(n:L(34 < p <= 50))",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.case-simplify",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No CASE/COALESCE simplification rewriter found; NullIfFunctionRewriter (preparatory) only desugars nullIf into CASE.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.cast-simplify",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No cast-unwrapping rewriter; Cypher has dynamic typing and comparisons are type-aware (normalizeSargablePredicates checks NaN/number types).",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.cse",
+      "support": "partial",
+      "name": "cached properties / runtime constants",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/InsertCachedProperties.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/extractRuntimeConstants.scala"
+      ],
+      "summary": "No general CSE. Repeated property reads are de-duplicated through cached properties (see proj.cached-properties) and runtime constants are extracted once (extractRuntimeConstants).",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.arith-simplify",
+      "support": "partial",
+      "name": "normalizeSargablePredicates / NormalizeComparisons / FoldConstants",
+      "where": [
+        "community/cypher/front-end/frontend/src/main/scala/org/neo4j/cypher/internal/frontend/phases/rewriting/cnf/normalizeSargablePredicates.scala:normalizeSargablePredicatesRewriter",
+        "community/cypher/front-end/rewriting/src/main/scala/org/neo4j/cypher/internal/rewriting/rewriters/astRewriters/NormalizeComparisons.scala",
+        "community/cypher/front-end/rewriting/src/main/scala/org/neo4j/cypher/internal/rewriting/rewriters/astRewriters/FoldConstants.scala"
+      ],
+      "summary": "NOT(a < b) is rewritten to a >= b when NaN semantics allow it (so the predicate stays sargable); multi-label HasLabels is split into single-label conjuncts; literal factors are reordered for folding.",
+      "conditions": "NOT-inequality flip only when operands cannot be NaN-carrying floats.",
+      "default": "always",
+      "example": "MATCH (n) WHERE NOT n.age < 18\n=> WHERE n.age >= 18   -- now a range-seekable predicate",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.monotonic",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No monotonic-function reasoning found.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.param-fold",
+      "support": "partial",
+      "name": "extractRuntimeConstants / literal auto-parameterization",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/extractRuntimeConstants.scala:extractRuntimeConstants",
+        "community/cypher/front-end/rewriting/src/main/scala/org/neo4j/cypher/internal/rewriting/rewriters/literalReplacement.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/ParameterToDefaultRewriter.scala"
+      ],
+      "summary": "Expressions that are constant for one execution (functions of parameters/literals, e.g. datetime({date:$date})) are wrapped in RuntimeConstant and evaluated once per query instead of per row. Literals are auto-parameterized for plan caching; parameter types/sizes are part of the cache key and normalized afterwards.",
+      "conditions": "Pure/deterministic expressions only.",
+      "default": "always",
+      "example": "MATCH (n) WHERE n.datetime < datetime({date: $date}) RETURN n\n=> WHERE n.datetime < RuntimeConstant(datetime({date: $date}))",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-project",
+      "support": "partial",
+      "name": "WITH folding into QueryGraph / MoveWithPastMatch",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/ast/convert/plannerQuery/ClauseConverters.scala:addWithToLogicalPlanInput",
+        "community/cypher/front-end/rewriting/src/main/scala/org/neo4j/cypher/internal/rewriting/rewriters/astRewriters/MoveWithPastMatch.scala"
+      ],
+      "summary": "A plain `WITH * WHERE p` (no DISTINCT/ORDER/LIMIT/aggregation/updates) is not an event horizon: its predicate is added to the current QueryGraph and planned together with the pattern. MoveWithPastMatch moves leading `WITH 1 AS foo` after the following MATCH.",
+      "conditions": "Predicates are not pushed through aggregating/limiting horizons.",
+      "default": "always",
+      "example": "MATCH (a)-->(b) WITH * WHERE a.x = 1 MATCH (b)-->(c)\n-- one QueryGraph: a.x = 1 can drive an index seek on a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-join",
+      "support": "full",
+      "name": "SelectionPlanner (selection on every IDP candidate)",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/SelectionPlanner.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/Selector.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/selectCovered.scala"
+      ],
+      "summary": "Predicates live as unordered QueryGraph selections; after each leaf/expand/join step the Selector applies every predicate whose dependencies are now bound, so filters land as low as possible in the plan.",
+      "conditions": "",
+      "default": "always",
+      "example": "MATCH (a:A)-[:R]->(b) WHERE a.x = 1 AND b.y = 2\n-- Selection(b.y=2) <- Expand(a)-[:R]->(b) <- Selection/IndexSeek(a.x=1)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-agg",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No HAVING-style push of WITH ... WHERE on grouping keys below an aggregating horizon found.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-setop",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No predicate push into UNION branches found.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-window",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Cypher has no window functions.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-scan",
+      "support": "full",
+      "name": "Index seek / scan leaf planners",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/index/IndexCompatiblePredicatesProvider.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/index/nodeIndexSeekPlanProvider.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/index/RelationshipIndexSeekPlanProvider.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/leafplanner/idSeekLeafPlanner.scala"
+      ],
+      "summary": "Equality/IN, range, STARTS WITH, point bounding-box/distance, CONTAINS/ENDS WITH and IS NOT NULL predicates are pushed into node or relationship RANGE/TEXT/POINT index seeks and scans; id()/elementId() predicates into NodeByIdSeek; composite indexes take multiple predicates.",
+      "conditions": "Point distance seeks are lossy: the predicate stays as residual Selection but is used for cardinality.",
+      "default": "cost-based",
+      "example": "MATCH (p:Person) WHERE p.name = $n AND p.age > 30\n-- NodeIndexSeek(p:Person(name, age) = $n, > 30)  (composite)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-cte",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Cypher has no CTEs/views; CALL subqueries are planned via Apply.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pullup",
+      "support": "partial",
+      "name": "UnnestApply selection pull-up",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/UnnestApply.scala:UnnestApply"
+      ],
+      "summary": "Selections on the RHS of an Apply are pulled above it (L Ax (σ R) => σ(L Ax R)) and selections not depending on the inner LHS are pulled to the outer side, enabling further unnesting.",
+      "conditions": "Read-only RHS only.",
+      "default": "always",
+      "example": "Apply(L, Selection(p, Expand(Argument)))\n=> Selection(p, Expand(L))",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.join-derive",
+      "support": "partial",
+      "name": "transitiveEqualities / ValueHashJoin predicates / implied endpoint labels",
+      "where": [
+        "community/cypher/front-end/frontend/src/main/scala/org/neo4j/cypher/internal/frontend/phases/transitiveEqualities.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/idp/ValueHashJoinComponentConnector.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/schema/GraphSchemaOptimizations.scala:impliedEndpointLabelsMap"
+      ],
+      "summary": "Property equalities across disconnected pattern components become ValueHashJoin keys; transitive equalities derive literal equalities; relationship-endpoint label constraints derive implied labels on endpoints.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.reorder",
+      "support": "full",
+      "name": "SortPredicatesBySelectivity",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/SortPredicatesBySelectivity.scala"
+      ],
+      "summary": "After planning, conjuncts inside each Selection are sorted by estimated selectivity and per-row evaluation cost (cheap & selective first).",
+      "conditions": "Runs after PlanRewriter (fuseSelections invalidates it, so it re-runs).",
+      "default": "always",
+      "example": "Selection([n.name =~ '.*x', n:Person])\n=> Selection([n:Person, n.name =~ '.*x'])",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.or-expansion",
+      "support": "full",
+      "name": "OrLeafPlanner (distinct union of leaf plans) / distributeLaws",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/leafplanner/OrLeafPlanner.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/LogicalPlanningContext.scala:predicatesAsUnionMaxSize"
+      ],
+      "summary": "A disjunction over one variable whose disjuncts are each solvable by a leaf plan (index seek, label scan, id seek, rel-type scan) is planned as Union of the leaf plans followed by Distinct (or OrderedUnion/OrderedDistinct to preserve index order). Related conjuncts are pushed into every branch.",
+      "conditions": "All disjuncts must refer to the same variable; bounded by predicates_as_union_max_size.",
+      "default": "cost-based",
+      "example": "MATCH (n:L) WHERE n.a = 1 OR n.b = 2 RETURN n\n-- Distinct\n--   Union\n--     NodeIndexSeek(n:L(a = 1))\n--     NodeIndexSeek(n:L(b = 2))",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.prune",
+      "support": "full",
+      "name": "RemoveUnusedVariables / RemoveUnusedGroupVariablesRewriter",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/RemoveUnusedVariables.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/RemoveUnusedVariablesRewriter.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/RemoveUnusedGroupVariablesRewriter.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/RemoveUnusedVariablesFromOption.scala"
+      ],
+      "summary": "After planning, variables declared by operators (projections, aggregations, group variables of Trail/Repeat/StatefulShortestPath) that are never referenced downstream are removed, so the runtime allocates fewer slots and builds no unused group lists.",
+      "conditions": "RemoveUnusedVariablesFromOption only for sharded (SPD) databases.",
+      "default": "always",
+      "example": ".trail((a) ((n)-[r]->(m))+ (b), nodeGroupVariables={n,m}, relationshipGroupVariables={r})\n=> nodeGroupVariables={}, relationshipGroupVariables={}  (when unused)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.merge",
+      "support": "partial",
+      "name": "fuseSelections / simple-WITH inlining / isolateAggregation",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/fuseSelections.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/ast/convert/plannerQuery/ClauseConverters.scala",
+        "community/cypher/front-end/frontend/src/main/scala/org/neo4j/cypher/internal/frontend/phases/isolateAggregation.scala"
+      ],
+      "summary": "Adjacent Selections are fused into one; non-horizon WITH clauses do not create projections at all (they are folded into the QueryGraph). No dedicated Projection-merge rewriter was found.",
+      "conditions": "",
+      "default": "always",
+      "example": "Selection(p1, Selection(p2, lhs)) => Selection(p1 AND p2, lhs)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.late-mat",
+      "support": "partial",
+      "name": "PushdownPropertyReads / CacheProperties",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/PushdownPropertyReads.scala:PushdownPropertyReads",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/InsertCachedProperties.scala"
+      ],
+      "summary": "Property reads are placed at the operator where the variable's effective cardinality is minimal (CacheProperties inserted there), so properties are read after filters/limits reduce rows or before an Expand multiplies them; values are then reused from the row cache.",
+      "conditions": "Only when pushdownPropertyReads pipeline flag is set (default true); not across Selections when co-reading would not help.",
+      "default": "cost-based (effective cardinality)",
+      "example": "MATCH (a:A)-[:R]->(b) RETURN a.name\n-- CacheProperties(cache[a.name]) placed below Expand (|a| < |a-->b|)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.unused-cte",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "No CTEs in Cypher; unused projections are handled by proj.prune.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.expr-pushdown",
+      "support": "partial",
+      "name": "PushdownPropertyReads / extractRuntimeConstants",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/PushdownPropertyReads.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/extractRuntimeConstants.scala"
+      ],
+      "summary": "Property lookups are pushed to the lowest-cardinality point; constant subexpressions are computed once per execution.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.exists-semijoin",
+      "support": "full",
+      "name": "SemiApply / LetSemiApply / SelectOrSemiApply / GetDegree",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/SelectPatternPredicates.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/ExistsSubqueryPlanner.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/getDegreeRewriter.scala"
+      ],
+      "summary": "EXISTS {…} / pattern predicates in WHERE are planned as SemiApply (stop on first RHS row); when ORed with other predicates, SelectOrSemiApply / LetSelectOrSemiApply; simple one-hop existence checks become HasDegreeGreaterThan(n, T, dir, 0) evaluated from the node's degree without expanding.",
+      "conditions": "",
+      "default": "cost-based",
+      "example": "MATCH (a:Person) WHERE EXISTS { (a)-[:KNOWS]->(:Person) }\n-- SemiApply\n--   Filter(b:Person) <- Expand(a)-[:KNOWS]->(b) <- Argument(a)\n--   NodeByLabelScan(a:Person)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.notexists-antijoin",
+      "support": "full",
+      "name": "AntiSemiApply / SelectOrAntiSemiApply / TriadicSelection(negative)",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/SelectPatternPredicates.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/triadicSelectionFinder.scala"
+      ],
+      "summary": "NOT EXISTS {…} is planned as AntiSemiApply (or LetAntiSemiApply / SelectOrAntiSemiApply under OR); friends-of-friends-not-friends patterns become TriadicSelection(negated).",
+      "conditions": "",
+      "default": "cost-based",
+      "example": "MATCH (a) WHERE NOT (a)-[:R]->() RETURN a\n-- Filter(NOT HasDegreeGreaterThan(a, R, OUT, 0))  -- via getDegreeRewriter",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.scalar-decorrelate",
+      "support": "partial",
+      "name": "RollUpApply / CountExpressionApply / NestedPlanExpression / GetDegree",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/SubqueryExpressionSolver.scala:SubqueryExpressionSolver",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/LogicalPlanProducer.scala:planCountExpressionApply",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/getDegreeRewriter.scala"
+      ],
+      "summary": "COUNT{}/COLLECT{}/pattern comprehensions are planned as correlated RollUpApply / Apply+Aggregation or as NestedPlanExpression; single-hop COUNT { (n)-[:T]->() } becomes GetDegree (O(1) from dense-node degree store). No join+group-by decorrelation.",
+      "conditions": "GetDegree only for single relationship, no predicates on the far node / relationship.",
+      "default": "always",
+      "example": "MATCH (n) RETURN COUNT { (n)-[:T]->() } AS c\n=> RETURN GetDegree(n, :T, OUTGOING) AS c",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.lateral-decorrelate",
+      "support": "partial",
+      "name": "UnnestApply (Galindo-Legaria nesting equivalences) / unnestCartesianProduct",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/UnnestApply.scala:UnnestApply",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/unnestCartesianProduct.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/unnestOptional.scala"
+      ],
+      "summary": "Apply (correlated nested loop) trees are unnested using equivalences from 'Parameterized Queries and Nesting Equivalences': Arg Ax R => R; L Ax Arg => L; L Ax (σ R) => σ(L Ax R); L Ax (π R) => π(L Ax R); L Ax (Expand R) => Expand(L Ax R); L Ax OptionalExpand(Arg) => OptionalExpand(L); nested Apply re-association.",
+      "conditions": "RHS must be read-only; unary plans only.",
+      "default": "always",
+      "example": "Apply(NodeByLabelScan(a), Expand(Argument(a))-[:R]->(b))\n=> Expand(NodeByLabelScan(a))-[:R]->(b)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.uncorrelated-once",
+      "support": "partial",
+      "name": "Uncorrelated CALL { } -> CartesianProduct",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/LogicalPlanProducer.scala:planSubquery"
+      ],
+      "summary": "A read-only uncorrelated CALL subquery is planned as CartesianProduct (RHS evaluated once and buffered) instead of Apply (re-evaluated per LHS row).",
+      "conditions": "Not correlated and RHS read-only.",
+      "default": "always",
+      "example": "MATCH (a) CALL () { MATCH (b:B) RETURN count(*) AS c } RETURN a, c\n-- CartesianProduct(AllNodesScan(a), Aggregation(...))",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.cache",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No memoization of correlated subquery results per outer value found in the planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.magic-decorrelate",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Not found.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.any-all",
+      "support": "partial",
+      "name": "SimplifyIterablePredicates",
+      "where": [
+        "community/cypher/front-end/rewriting/src/main/scala/org/neo4j/cypher/internal/rewriting/rewriters/astRewriters/SimplifyIterablePredicates.scala"
+      ],
+      "summary": "any()/none() list predicates with a simple equality are rewritten to IN / NOT IN (which in turn can use IN-list merging).",
+      "conditions": "",
+      "default": "always",
+      "example": "any(x IN list WHERE x = 1) => 1 IN list\nnone(x IN list WHERE x = 2) => NOT 2 IN list",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.exists-limit",
+      "support": "full",
+      "name": "EXISTS with implicit LIMIT 1 / LimitSelectivity",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/limit/LimitSelectivity.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/QueryPlanner.scala"
+      ],
+      "summary": "EXISTS subqueries are costed as needing a single output row (LimitSelectivity initial parent selectivity = 1 row) and can be planned as if they had LIMIT 1, so the planner prefers plans that find the first match fast.",
+      "conditions": "config: planning_exists_with_implicit_limit_enabled",
+      "default": "config: planning_exists_with_implicit_limit_enabled",
+      "example": "",
+      "notes": "Default value of the internal setting not visible in this checkout (GraphDatabaseInternalSettings not included).",
+      "verified": true
+    },
+    {
+      "id": "merge.view",
+      "support": "partial",
+      "name": "Non-horizon WITH folding",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/ast/convert/plannerQuery/ClauseConverters.scala:addWithToLogicalPlanInput",
+        "community/cypher/front-end/rewriting/src/main/scala/org/neo4j/cypher/internal/rewriting/rewriters/astRewriters/MoveWithPastMatch.scala"
+      ],
+      "summary": "Cypher queries are a chain of QueryGraph+horizon parts; WITH clauses that do not project/aggregate/limit are merged into the surrounding QueryGraph so the whole pattern is optimized jointly.",
+      "conditions": "",
+      "default": "always",
+      "example": "MATCH (a) WITH a MATCH (a)-->(b) RETURN b\n-- single QueryGraph {a, b, a-->b}",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.cte-inline",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Cypher has no CTEs.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.setop-flatten",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No UNION flattening rewriter found.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.cte-reuse",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Cypher has no CTEs.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.elim-fk",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "No foreign keys in the property graph model; relationship-endpoint label constraints are used for label implication instead (graph.label-infer).",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.elim-outer-unique",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No unique-key based outer-join elimination; OPTIONAL MATCH removal is duplicate-insensitivity based (graph.optional-elim).",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.elim-self",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Not found (OptionalMatchRemover drops an OPTIONAL MATCH that re-matches an already bound node, which is the only self-match elimination).",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.outer-to-inner",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No OPTIONAL MATCH -> MATCH conversion via null-rejecting predicates found.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.full-to-left",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Cypher has no FULL OUTER join construct.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.semi-reduce",
+      "support": "partial",
+      "name": "OptionalMatchRemover",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/OptionalMatchRemover.scala:OptionalMatchRemover"
+      ],
+      "summary": "When the horizon after an OPTIONAL MATCH is duplicate-insensitive (DISTINCT or aggregations that ignore duplicates) and the optional part only contributes label predicates, the optional pattern is turned into EXISTS predicates or dropped.",
+      "conditions": "config: optional_match_remover_enabled",
+      "default": "config: optional_match_remover_enabled",
+      "example": "MATCH (a) OPTIONAL MATCH (a)-[r]->(b:B) RETURN DISTINCT a\n=> MATCH (a) RETURN DISTINCT a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.empty-prune",
+      "support": "partial",
+      "name": "UnfulfillableQueryRewriter",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/UnfulfillableQueryRewriter.scala"
+      ],
+      "summary": "A QueryGraph with a FALSE predicate is replaced by a LIMIT 0 projection of NULLs.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.cross-to-inner",
+      "support": "full",
+      "name": "ComponentConnectorPlanner (ValueHashJoin / NestedIndexJoin via Apply)",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/idp/ComponentConnectorPlanner.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/idp/ValueHashJoinComponentConnector.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/idp/ApplyComponentConnector.scala"
+      ],
+      "summary": "Disconnected pattern components connected by a predicate are joined with ValueHashJoin (equality), ValueMergeJoin, or Apply with a parameterized index seek on the RHS (nested index join); CartesianProduct only as last resort.",
+      "conditions": "",
+      "default": "cost-based",
+      "example": "MATCH (a:A), (b:B) WHERE a.k = b.k\n-- ValueHashJoin(a.k = b.k)\n-- or Apply(NodeByLabelScan(a), NodeIndexSeek(b:B(k = a.k)))",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.redundant-distinct",
+      "support": "full",
+      "name": "Distinctness / planEmptyDistinct",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/distinct.scala",
+        "community/cypher/cypher-logical-plans/src/main/scala/org/neo4j/cypher/internal/logical/plans/Distinctness.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/LogicalPlanProducer.scala:planEmptyDistinct"
+      ],
+      "summary": "Every logical plan carries a Distinctness property (e.g. a node scan is distinct on its node, Distinct/Aggregation on keys); if already-distinct columns cover the DISTINCT columns, the Distinct operator is skipped (or replaced by a Projection).",
+      "conditions": "",
+      "default": "always",
+      "example": "MATCH (n) RETURN DISTINCT n\n-- AllNodesScan(n) already distinct on n: no Distinct operator",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.dp",
+      "support": "full",
+      "name": "IDPSolver (Iterative Dynamic Programming, IDP1)",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/idp/IDPSolver.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/idp/IDPSolverConfig.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/idp/IDPQueryGraphSolver.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/idp/SingleComponentPlanner.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/idp/expandSolverStep.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/idp/joinSolverStep.scala"
+      ],
+      "summary": "Each connected pattern component is planned with IDP1 (Kossmann & Stocker): DP over sets of pattern relationships, where solver steps extend a plan by an Expand/VarExpand/Repeat/StatefulShortestPath (expandSolverStep) or join two sub-plans with NodeHashJoin (joinSolverStep). When the table exceeds maxTableSize=128 or an iteration exceeds 1000 ms, the best partial plan is compacted and DP restarts (iterative).",
+      "conditions": "",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.greedy",
+      "support": "partial",
+      "name": "IDP compaction / planLotsOfCartesianProducts / cartesianProductsOrValueJoins",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/idp/IDPSolver.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/idp/cartesianProductsOrValueJoins.scala:planLotsOfCartesianProducts"
+      ],
+      "summary": "IDP degrades to greedy block selection when the DP table limit is hit; components with no connecting predicates are combined by a heuristic left-deep cartesian product ordering (by cardinality, execution-model aware); the legacy greedy cartesianProductsOrValueJoins connector still exists.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.genetic",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No randomized search.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.outer-reorder",
+      "support": "partial",
+      "name": "OptionalMatchConnector inside IDP",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/idp/OptionalMatchConnector.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/solveOptionalMatches.scala"
+      ],
+      "summary": "OPTIONAL MATCH query graphs are solved as part of component connection IDP, choosing between Apply+Optional (or OptionalExpand), LeftOuterHashJoin and RightOuterHashJoin and the position relative to other components.",
+      "conditions": "Respects dependencies between optional matches (GoalBitAllocation).",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.bushy",
+      "support": "partial",
+      "name": "joinSolverStep (NodeHashJoin of arbitrary IDP sub-plans)",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/idp/joinSolverStep.scala"
+      ],
+      "summary": "joinSolverStep joins any two IDP table entries that overlap on nodes, so bushy NodeHashJoin trees are considered in addition to left-deep expand chains.",
+      "conditions": "",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.cardinality",
+      "support": "full",
+      "name": "AssumeIndependenceQueryGraphCardinalityModel / count store statistics",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/cardinality/assumeIndependence/AssumeIndependenceQueryGraphCardinalityModel.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/cardinality/assumeIndependence/PatternRelationshipCardinalityModel.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/cardinality/ExpressionSelectivityCalculator.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/cardinality/CompositeExpressionSelectivityCalculator.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/cardinality/histogram/EstimateSelectivityUsingHistogram.scala"
+      ],
+      "summary": "Cardinalities come from the count store: |(:L)|, |(:A)-[:T]->()|, |()-[:T]->(:B)| (patternStepCardinality per direction), index unique-value and IS NOT NULL selectivity, and histograms for inequalities; independence is assumed between predicates; disjunctive label predicates are distributed; QPP/var-length cardinalities are modelled per repetition.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.hints",
+      "support": "full",
+      "name": "USING INDEX / USING SCAN / USING JOIN ON / USING EXPAND / USING STATEFUL SHORTEST",
+      "where": [
+        "community/cypher/front-end/ast/src/main/scala/org/neo4j/cypher/internal/ast/Hint.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/pickBestPlanUsingHintsAndCost.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/VerifyBestPlan.scala"
+      ],
+      "summary": "Plan choice is ordered by (most hints solved, lowest cost, tiebreak); hints force index seeks/scans, label scans, NodeHashJoin on given nodes, expand step order/mode (USING EXPAND, feature-gated), and StatefulShortestPath Into/All. Unfulfillable hints raise errors or warnings (cypher_hints_error).",
+      "conditions": "",
+      "default": "user hints",
+      "example": "MATCH (a:A)-->(b:B) USING JOIN ON b RETURN *\n-- NodeHashJoin(b)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.join-algo",
+      "support": "full",
+      "name": "Expand vs NodeHashJoin vs ValueHashJoin vs ValueMergeJoin vs Apply (nested index join) vs CartesianProduct",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/idp/expandSolverStep.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/idp/joinSolverStep.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/idp/ValueHashJoinComponentConnector.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/idp/ValueMergeJoinComponentConnector.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/idp/ApplyComponentConnector.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/CardinalityCostModel.scala"
+      ],
+      "summary": "Within a component, traversal (Expand = index-free adjacency, nested-loop over relationship chains) competes with NodeHashJoin on shared nodes; across components the planner chooses ValueHashJoin, ValueMergeJoin (on sorted inputs), Apply with a parameterized seek (nested index join), or CartesianProduct; OPTIONAL MATCH chooses Apply/Optional, OptionalExpand, LeftOuterHashJoin or RightOuterHashJoin.",
+      "conditions": "ValueMergeJoin gated by planning_merge_join_enabled.",
+      "default": "cost-based",
+      "example": "MATCH (a:A)-[:R]->(m)<-[:R]-(b:B)\n-- either Expand chain from a, or\n-- NodeHashJoin(m)\n--   Expand(a)-[:R]->(m) <- NodeByLabelScan(a:A)\n--   Expand(b)-[:R]->(m) <- NodeByLabelScan(b:B)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.build-side",
+      "support": "full",
+      "name": "joinSolverStep both orders / Left- vs RightOuterHashJoin",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/idp/joinSolverStep.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/solveOptionalMatches.scala"
+      ],
+      "summary": "joinSolverStep generates NodeHashJoin(lhs, rhs) and NodeHashJoin(rhs, lhs) (LHS is the build side) and lets cost decide; outer joins choose LeftOuterHashJoin vs RightOuterHashJoin to put the smaller side on the build side.",
+      "conditions": "",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.runtime-filter",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No runtime/bloom filters in the planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.partitionwise",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "No partitioning concept in a single-instance graph store.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.bka-mrr",
+      "support": "partial",
+      "name": "RemoteBatchProperties (sharded property databases)",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/RemoteBatchingStrategy.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/LogicalPlanProducer.scala:planRemoteBatchProperties"
+      ],
+      "summary": "For sharded property databases (SPD) the planner inserts RemoteBatchProperties operators that fetch properties for a batch of entities from property shards in one round trip, and can push filters/projections into the remote batch.",
+      "conditions": "Only for DatabaseMode.SHARDED; the runtime side is not in this checkout.",
+      "default": "config / cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.memoize",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No parameterized inner-result cache.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.parallel",
+      "support": "partial",
+      "name": "ExecutionModel.BatchedParallel awareness",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/ExecutionModel.scala",
+        "community/cypher/cypher-logical-plans/src/main/scala/org/neo4j/cypher/internal/logical/plans/LogicalPlan.scala"
+      ],
+      "summary": "The planner is execution-model aware: for the parallel runtime (BatchedParallel, providedOrderPreserving=false) it avoids order-dependent operators (PartialSort, OrderedAggregation, OrderedUnion, TriadicSelection, bfsDepthOrderer). Partitioned* leaf operators (PartitionedNodeByLabelScan, PartitionedNodeIndexSeek, PartitionedUnwindCollection ...) exist in the logical-plan vocabulary but are not produced by the community planner in this checkout.",
+      "conditions": "Parallel runtime is Enterprise-only and not in this checkout.",
+      "default": "runtime selection",
+      "example": "",
+      "notes": "Partitioned* operators are introduced by runtime-specific rewriting outside this checkout.",
+      "verified": true
+    },
+    {
+      "id": "phys.adaptive",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No adaptive re-optimization during execution; plans are replanned when statistics diverge (see mat.plan-cache).",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.vectorize",
+      "support": "partial",
+      "name": "Batched execution model / batch-size selection",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/ExecutionModel.scala:selectBatchSize",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/CardinalityCostModel.scala"
+      ],
+      "summary": "For the (Enterprise) pipelined runtime the planner selects small vs big morsel batch sizes based on cardinality and costs plans with batch-aware effective cardinalities; the community slotted runtime is row-at-a-time.",
+      "conditions": "",
+      "default": "runtime selection",
+      "example": "",
+      "notes": "Code generation / pipelined runtime and cypher-physical-planning (slot allocation) are not in this sparse checkout.",
+      "verified": true
+    },
+    {
+      "id": "phys.distribution",
+      "support": "partial",
+      "name": "Sharded property database pushdown (SPD)",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/ShardOperatorPushdownStrategy.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/ShardPredicatePushdownPartition.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/RemoteIndexSeekRewriter.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/SpdSelections.scala"
+      ],
+      "summary": "For sharded databases, predicates are partitioned into those evaluated before property fetch, those pushed to shards, and those needing remote properties; index seeks with arguments are rewritten to Remote*IndexSeek operators that batch requests to shards.",
+      "conditions": "DatabaseMode.SHARDED only.",
+      "default": "config",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.eager",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No aggregate push-down below Expand/joins.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.pullup",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Not found.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.two-phase",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No partial/final aggregation split in the logical planner (the parallel runtime may do this internally; not in checkout).",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-split",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Not found.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-reduce",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No FD-based grouping-key reduction found.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-elim",
+      "support": "partial",
+      "name": "planEmptyDistinct via Distinctness",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/distinct.scala"
+      ],
+      "summary": "DISTINCT is dropped when the input's Distinctness already covers the projected columns.",
+      "conditions": "Only DISTINCT, not aggregation.",
+      "default": "always",
+      "example": "MATCH (n) WITH DISTINCT n ... -- no Distinct operator",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.minmax-index",
+      "support": "full",
+      "name": "NodeCountFromCountStore / RelationshipCountFromCountStore / min-max via ordered index + Limit",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/countStorePlanner.scala:countStorePlanner",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/aggregation.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/LogicalPlanProducer.scala:planLimitForAggregation",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/index/IndexCompatiblePredicatesProvider.scala"
+      ],
+      "summary": "count(*)/count(n)/count(r) over a single node or single relationship pattern with at most one label is answered from the count store; count(n.prop) too if an existence constraint implies the property. A lone min()/max() over a property whose input is ordered ascending/descending by an index is planned as Limit 1 over the ordered index scan. Aggregations over n.prop justify an index scan (implicit IS NOT NULL).",
+      "conditions": "countStorePlanner: no grouping keys, single aggregation, no pagination, read-only, no hints/QPP/shortest/search, relationship counts only if at most one endpoint labelled.",
+      "default": "always",
+      "example": "MATCH (n:Person) RETURN count(n)\n-- NodeCountFromCountStore(count(n), [Person])\nMATCH ()-[r:KNOWS]->(:Person) RETURN count(*)\n-- RelationshipCountFromCountStore(count(*), None, [KNOWS], Some(Person))\nMATCH (n:P) RETURN min(n.age)\n-- Limit(1) <- NodeIndexScan(n:P(age), IndexOrderAscending)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.reuse",
+      "support": "partial",
+      "name": "groupPercentileFunctions / isolateAggregation",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/groupPercentileFunctions.scala",
+        "community/cypher/front-end/frontend/src/main/scala/org/neo4j/cypher/internal/frontend/phases/isolateAggregation.scala"
+      ],
+      "summary": "Several percentileDisc/percentileCont calls on the same input are computed by one Percentiles aggregation producing a map; aggregations embedded in expressions are isolated into a WITH so each is computed once.",
+      "conditions": "",
+      "default": "always",
+      "example": "percentileDisc(a,0.5) AS p1, percentileDisc(a,0.6) AS p2\n=> percentiles(a,[0.5,0.6],['p1','p2'],[true,true]) AS map1",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-to-groupby",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "DISTINCT is already represented as a grouping-only Distinct/Aggregation; no conversion rule.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.grouping-sets",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Cypher has no GROUPING SETS/ROLLUP.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.filter-extract",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Cypher has no aggregate FILTER clause.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.streaming",
+      "support": "full",
+      "name": "OrderedAggregation / OrderedDistinct (leverageOrder)",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/aggregation.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/distinct.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/leverageOrder.scala"
+      ],
+      "summary": "If the input's provided order is a prefix of the grouping keys (e.g. from an index scan or label scan in node-id order), an OrderedAggregation / OrderedDistinct is planned that emits groups as soon as the ordered prefix changes.",
+      "conditions": "Requires an order-preserving execution model (not parallel runtime).",
+      "default": "cost-based",
+      "example": "MATCH (p:Person) WHERE p.name > '' RETURN p.name, count(*)\n-- OrderedAggregation(orderToLeverage=[cache[p.name]])\n--   NodeIndexSeekByRange(p:Person(name > ''), IndexOrderAscending)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.const-keys",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Not found.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.elim",
+      "support": "full",
+      "name": "Interesting order / provided order (ResultOrdering, InterestingOrderConfig, RewriteOrderById)",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/ordering/ResultOrdering.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/ordering/InterestingOrderConfig.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/SortPlanner.scala",
+        "community/cypher/front-end/rewriting/src/main/scala/org/neo4j/cypher/internal/rewriting/rewriters/astRewriters/RewriteOrderById.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/selectHasLabelWithJoin.scala"
+      ],
+      "summary": "Every plan has a ProvidedOrder; leaf planners produce index plans with IndexOrderAscending/Descending and label/rel-type scans in id order when that satisfies the (possibly later) interesting order; ORDER BY is then dropped. ORDER BY id(n) is rewritten to ORDER BY n so token-index scan order can be used. Interesting order from later horizons is pushed to earlier query parts (InterestingOrderConfig.orderToSolve).",
+      "conditions": "Order can be invalidated by operators that do not preserve order or by the parallel runtime.",
+      "default": "cost-based",
+      "example": "MATCH (p:Person) WHERE p.age > 30 RETURN p ORDER BY p.age\n-- NodeIndexSeekByRange(p:Person(age > 30), IndexOrderAscending)  -- no Sort",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.limit-pushdown",
+      "support": "partial",
+      "name": "Effective cardinality / limitNestedPlanExpressions / LimitBeforeCountRewriter",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/recordEffectiveOutputCardinality.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/CardinalityCostModel.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/limitNestedPlanExpressions.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/LimitBeforeCountRewriter.scala"
+      ],
+      "summary": "LIMIT is not physically moved, but plans are costed with 'work reduction' from downstream LIMITs (lazy pipelines), so streaming plans are preferred under LIMIT; head()/[i]/slices over nested plan expressions get an inner Limit; count(...) compared to a constant gets a Limit before the aggregation.",
+      "conditions": "",
+      "default": "cost-based",
+      "example": "RETURN head(COLLECT { MATCH (n)-->(m) RETURN m })\n-- NestedPlanCollectExpression(Limit(1) <- ...)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.topn",
+      "support": "full",
+      "name": "useTop (Top / Top1WithTies / PartialTop)",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/useTop.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/LogicalPlanProducer.scala:planTop1WithTies"
+      ],
+      "summary": "Limit over Sort becomes Top (heap); Limit over PartialSort becomes PartialTop; allShortestPaths fallback uses Top1WithTies.",
+      "conditions": "",
+      "default": "always",
+      "example": "MATCH (n) RETURN n ORDER BY n.x LIMIT 10\n-- Top(n.x ASC, 10)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.incremental",
+      "support": "full",
+      "name": "PartialSort / PartialTop / skipInPartialSort",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/SortPlanner.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/skipInPartialSort.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/useTop.scala"
+      ],
+      "summary": "When the input is ordered by a prefix of the requested order, a PartialSort sorts only within prefix groups; with SKIP, whole prefix chunks are skipped before sorting.",
+      "conditions": "Requires providedOrderPreserving execution model.",
+      "default": "cost-based",
+      "example": "MATCH (p:Person) WHERE p.age > 0 RETURN p ORDER BY p.age, p.name\n-- PartialSort([p.age], [p.name]) <- NodeIndexSeekByRange(age, Ascending)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.subquery-drop",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Not found.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.key-reduce",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Not found.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.union-distinct",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Not found.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.intersect-except-join",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Cypher has only UNION / UNION ALL.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.merge",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Not found (OrderedUnion preserves order across branches instead, see graph.ordered).",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.agg-pushdown",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Not found.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.merge",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Cypher has no window functions.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.topn",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Cypher has no window functions.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.to-agg",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Cypher has no window functions.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.prune",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Cypher has no window functions.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.index-scan",
+      "support": "full",
+      "name": "Node/relationship index seek & scan leaf planners",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/QueryPlannerConfiguration.scala:leafPlannersUsedInOrLeafPlanner",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/leafplanner/index/NodeIndexLeafPlanner.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/leafplanner/index/RelationshipIndexLeafPlanner.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/index/nodeIndexSeekPlanProvider.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/index/nodeIndexScanPlanProvider.scala"
+      ],
+      "summary": "Range/text/point indexes on nodes and relationships yield NodeIndexSeek, NodeUniqueIndexSeek (unique constraint), NodeIndexScan, Directed/UndirectedRelationshipIndexSeek/Scan, composite seeks with partial-exact prefixes; implicit IS NOT NULL predicates from existence constraints or null-ignoring aggregations also justify scans.",
+      "conditions": "",
+      "default": "cost-based",
+      "example": "MATCH (p:Person {email: $e}) RETURN p\n-- NodeUniqueIndexSeek(p:Person(email = $e))",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.index-only",
+      "support": "full",
+      "name": "GetValue from index + cached properties",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/InsertCachedProperties.scala",
+        "community/cypher/cypher-logical-plans/src/main/scala/org/neo4j/cypher/internal/logical/plans/IndexedProperty.scala"
+      ],
+      "summary": "Index plans mark properties as CanGetValue; InsertCachedProperties turns them into GetValue and rewrites downstream n.prop reads into cache[n.prop], so values come from the index without touching the property store.",
+      "conditions": "Index must be able to return values (e.g. RANGE).",
+      "default": "always",
+      "example": "MATCH (p:Person) WHERE p.age > 3 RETURN p.age\n-- Projection(cache[p.age]) <- NodeIndexSeekByRange(p:Person(age > 3), getValue=GetValue)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.bitmap",
+      "support": "partial",
+      "name": "Intersection / union / subtraction label scans; union relationship type scans",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/leafplanner/intersectionLabelScanLeafPlanner.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/leafplanner/unionLabelScanLeafPlanner.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/leafplanner/subtractionLabelScanLeafPlanner.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/leafplanner/unionRelationshipTypeScanLeafPlanner.scala"
+      ],
+      "summary": "Multiple labels are combined at token-index level: IntersectionNodeByLabelsScan for n:A&B, UnionNodeByLabelsScan for n:A|B, SubtractionNodeByLabelsScan for n:A&!B, DirectedUnionRelationshipTypesScan for -[:R|S]->; property-index intersection is not done.",
+      "conditions": "config: planning_intersection_scans_enabled / planning_subtraction_scans_enabled",
+      "default": "cost-based",
+      "example": "MATCH (n:Person&Artist) RETURN n\n-- IntersectionNodeByLabelsScan(n, [Person, Artist])",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.skip-scan",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Not found.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.icp",
+      "support": "partial",
+      "name": "CONTAINS/ENDS WITH text-index scans; lossy point-distance seeks",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/index/IndexCompatiblePredicatesProvider.scala"
+      ],
+      "summary": "String-search predicates are evaluated inside text indexes; point distance predicates use a bounding-box index seek with the exact predicate as residual filter.",
+      "conditions": "",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.partition-prune",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "No partitioned storage.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.zonemap",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "No zone maps / min-max block stats.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.sample",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No sampling execution.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.mv-rewrite",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "No materialized views.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.subplan-reuse",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No common sub-plan sharing (removeIdenticalPlans actually copies identical sub-plans so each gets a unique id for PROFILE).",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.result-cache",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No query result cache in the planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.plan-cache",
+      "support": "partial",
+      "name": "Query plan cache with auto-parameterization and statistics-divergence replanning",
+      "where": [
+        "community/cypher/front-end/rewriting/src/main/scala/org/neo4j/cypher/internal/rewriting/rewriters/literalReplacement.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/ParameterToDefaultRewriter.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/StatsDivergenceCalculator.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/LogicalPlanningContext.scala"
+      ],
+      "summary": "Literals are replaced by auto-parameters so structurally equal queries share a cached plan; parameter types/sizes and settings that may influence the plan are part of the cache key; cached plans are evicted/replanned when underlying statistics diverge beyond a time-decaying threshold (StatsDivergenceCalculator).",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "The query cache itself lives in the cypher execution module, not in this sparse checkout.",
+      "verified": true
+    },
+    {
+      "id": "mat.partial",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "No continuous/incremental engine.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.semi-naive",
+      "support": "partial",
+      "name": "BFSPruningVarExpand (frontier-based BFS)",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/pruningVarExpander.scala",
+        "community/cypher/cypher-logical-plans/src/main/scala/org/neo4j/cypher/internal/logical/plans/LogicalPlan.scala:BFSPruningVarExpand"
+      ],
+      "summary": "When only distinct endpoints matter, var-length expansion is executed as a level-by-level BFS over the frontier with a visited set (delta-style) instead of enumerating every path by DFS.",
+      "conditions": "See graph.varlength-prune.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.pred-pushdown",
+      "support": "full",
+      "name": "Predicate inlining into VarExpand / Repeat / StatefulShortestPath",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/idp/expandSolverStep.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/idp/extractPredicates.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/convertToInlinedPredicates.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/ConvertToNFA.scala"
+      ],
+      "summary": "Predicates on all(r IN rels WHERE ...) / all(n IN nodes(p) WHERE ...) and QPP-inner predicates are extracted into per-step node/relationship predicates of VarExpand, the RHS of Repeat(Trail), or NFA transitions of StatefulShortestPath, pruning the traversal at each step.",
+      "conditions": "",
+      "default": "always",
+      "example": "MATCH p=(a)-[r:R*1..5]->(b) WHERE all(x IN r WHERE x.w > 0)\n-- VarExpand(a)-[r:R*1..5]->(b), relationshipPredicate: x.w > 0",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.magic-sets",
+      "support": "partial",
+      "name": "Anchored traversal",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/idp/expandSolverStep.scala"
+      ],
+      "summary": "Traversals are always seeded from bound nodes chosen by the leaf planner/IDP (graph.anchor), which is the graph analogue of binding-propagation; no explicit magic-set transformation.",
+      "conditions": "",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.reach",
+      "support": "full",
+      "name": "PruningVarExpand / BFSPruningVarExpand",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/pruningVarExpander.scala:pruningVarExpander"
+      ],
+      "summary": "Var-length expansions whose relationships/paths are not used downstream and that sit under a DISTINCT/duplicate-insensitive aggregation are rewritten to reachability operators that track visited nodes instead of enumerating paths.",
+      "conditions": "See graph.varlength-prune.",
+      "default": "always",
+      "example": "MATCH (n)-[r*]->(m) RETURN DISTINCT m\n-- Distinct <- BFSPruningVarExpand((n)-[*]->(m)) <- AllNodesScan(n)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.direction",
+      "support": "partial",
+      "name": "Expand direction choice / bidirectional shortest path",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/idp/expandSolverStep.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/planShortestRelationships.scala"
+      ],
+      "summary": "IDP may start a var-length or QPP expansion from either endpoint (whichever is bound/cheaper); FindShortestPaths with both endpoints bound uses a bidirectional BFS in the runtime.",
+      "conditions": "",
+      "default": "cost-based",
+      "example": "",
+      "notes": "Bidirectional BFS implementation is in the runtime, not in this checkout.",
+      "verified": true
+    },
+    {
+      "id": "rec.unroll",
+      "support": "partial",
+      "name": "FixedLengthShortestToAllRewriter / RewriteShortestPathWithFixedLengthRel / RepeatToVarExpandRewriter",
+      "where": [
+        "community/cypher/front-end/rewriting/src/main/scala/org/neo4j/cypher/internal/rewriting/rewriters/astRewriters/FixedLengthShortestToAllRewriter.scala",
+        "community/cypher/front-end/rewriting/src/main/scala/org/neo4j/cypher/internal/rewriting/rewriters/preparatoryRewriters/RewriteShortestPathWithFixedLengthRel.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/RepeatToVarExpandRewriter.scala"
+      ],
+      "summary": "Shortest-path selectors over fixed-length patterns are removed (ALL SHORTEST -> ALL; shortestPath over a single fixed-length relationship -> plain pattern + LIMIT 1); QPPs equivalent to var-length relationships become VarExpand.",
+      "conditions": "",
+      "default": "always",
+      "example": "MATCH p = shortestPath((a)-[r]->(b)) RETURN p\n=> MATCH p = (a)-[r]->(b) ... LIMIT 1",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.cycle-elide",
+      "support": "partial",
+      "name": "Overlap-aware uniqueness predicates / WALK, TRAIL, ACYCLIC repeat modes",
+      "where": [
+        "community/cypher/front-end/rewriting/src/main/scala/org/neo4j/cypher/internal/rewriting/rewriters/astRewriters/AddElementUniquenessPredicates.scala:overlaps",
+        "community/cypher/cypher-logical-plans/src/main/scala/org/neo4j/cypher/internal/logical/plans/TraversalPathMode.scala"
+      ],
+      "summary": "Relationship-uniqueness (trail) predicates are only generated between relationships whose type expressions can overlap; WALK mode adds none; RepeatWalk / RepeatTrail / RepeatAcyclic are chosen by path mode so only the necessary visited-tracking is done.",
+      "conditions": "",
+      "default": "always",
+      "example": "MATCH (a)-[r1:A]->(b)-[r2:B]->(c)\n-- no r1 <> r2 predicate: types A and B cannot overlap",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.using-key",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No keyed/aggregated recursion state.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.late-mat",
+      "support": "partial",
+      "name": "RemoveUnusedGroupVariablesRewriter",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/RemoveUnusedGroupVariablesRewriter.scala"
+      ],
+      "summary": "Trail/StatefulShortestPath stop materializing node/relationship group lists that are never used downstream, enabling RepeatToVarExpand rewriting.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.distinct",
+      "support": "full",
+      "name": "PruningVarExpand / BFSPruningVarExpand + bfsAggregationRemover",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/pruningVarExpander.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/bfsAggregationRemover.scala"
+      ],
+      "summary": "When only distinct endpoints are observed, expansion de-duplicates per node; once rewritten to BFSPruningVarExpand, the now-redundant Distinct/Aggregation above it is removed.",
+      "conditions": "Read-only queries for bfsAggregationRemover.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.anchor",
+      "support": "full",
+      "name": "Leaf planners (AllNodesScan, NodeByLabelScan, NodeIndexSeek/Scan, NodeByIdSeek, NodeByElementIdSeek, relationship type/index/id scans, Argument) + IDP",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/QueryPlannerConfiguration.scala:allLeafPlanners",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/leafplanner/labelScanLeafPlanner.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/leafplanner/idSeekLeafPlanner.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/leafplanner/allNodesLeafPlanner.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/leafplanner/relationshipTypeScanLeafPlanner.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/leafplanner/RelationshipLeafPlanner.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/leafplanner/index/NodeIndexLeafPlanner.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/leafplanner/LeafPlanFinder.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/leafplanner/DynamicLabelLookupLeafPlanner.scala"
+      ],
+      "summary": "Every pattern node and relationship gets candidate leaf plans (id seek, unique/regular index seek, index scan, label scan, multi-label set scans, relationship-type scan which binds both endpoints, relationship index seek, dynamic label lookup, all-nodes scan); LeafPlanFinder keeps the best sorted and unsorted plan per symbol set and IDP picks the anchor(s) by cost. Vector/fulltext SEARCH leaf planners have priority when present.",
+      "conditions": "",
+      "default": "cost-based",
+      "example": "MATCH (a:Person {name:'Ann'})-[:KNOWS]->(b:Person) RETURN b\n-- Filter(b:Person)\n--   Expand(All) (a)-[:KNOWS]->(b)\n--     NodeIndexSeek(a:Person(name = 'Ann'))",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.expand-order",
+      "support": "full",
+      "name": "IDP expandSolverStep (direction-agnostic expansions)",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/idp/expandSolverStep.scala:expandSolverStep",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/idp/IDPQueryGraphSolver.scala"
+      ],
+      "summary": "Each pattern relationship can be expanded from either endpoint (Expand with direction flipped as needed) or joined; IDP enumerates expansion orders and directions over the pattern graph and selects the cheapest using count-store step cardinalities per direction.",
+      "conditions": "",
+      "default": "cost-based",
+      "example": "MATCH (a:Rare)<-[:R]-(b:Common) RETURN *\n-- Expand(All) (a)<-[:R]-(b) <- NodeByLabelScan(a:Rare)   (expands against arrow direction)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.expand-into",
+      "support": "full",
+      "name": "Expand(Into) / VarExpand(Into) / Repeat Into / StatefulShortestPath(Into) with heuristics",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/idp/expandSolverStep.scala:produceExpandLogicalPlan",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/idp/expandSolverStep.scala:heuristicForExpandIntoVsAll",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/idp/expandSolverStep.scala:heuristicForStatefulShortestInto",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/mergeRewriter.scala"
+      ],
+      "summary": "When both endpoints of a relationship are already bound, the relationship is solved with Expand(Into) (checks connectivity between two bound nodes, using the smaller-degree side) instead of a join; var-length/QPP Into plans are de-prioritised when the source cardinality > 1 to avoid CartesianProduct+Into blow-ups; StatefulShortestPath(Into) is preferred only for single-row inputs under the cardinality heuristic.",
+      "conditions": "",
+      "default": "cost-based",
+      "example": "MATCH (a)-[:R]->(b)-[:R]->(c)-[:R]->(a) RETURN *\n-- Expand(Into) (c)-[:R]->(a)\n--   Expand(All) (b)-[:R]->(c)\n--     Expand(All) (a)-[:R]->(b) <- AllNodesScan(a)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.varlength-prune",
+      "support": "full",
+      "name": "pruningVarExpander (VarExpand -> PruningVarExpand / BFSPruningVarExpand)",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/pruningVarExpander.scala:pruningVarExpander",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/bfsAggregationRemover.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/bfsDepthOrderer.scala",
+        "community/cypher/cypher-logical-plans/src/main/scala/org/neo4j/cypher/internal/logical/plans/LogicalPlan.scala:PruningVarExpand"
+      ],
+      "summary": "Under a distinct horizon (DISTINCT, or aggregations that only use distinct values / min path length), a VarExpand whose relationship list is otherwise unused becomes BFSPruningVarExpand (min length <= 1, any max) or PruningVarExpand (bounded max, ExpandAll). BFSPruningVarExpand can also emit depth so min(length(p)) becomes min(depth), the Distinct/Aggregation above it can be removed and ORDER BY depth becomes unnecessary (bfsDepthOrderer).",
+      "conditions": "Read-only queries for bfsAggregationRemover / bfsDepthOrderer; VarExpand(Into) kept as DFS under the default PreferDFS policy.",
+      "default": "always",
+      "example": "MATCH (n)-[r*]->(m) RETURN DISTINCT m\n-- before: Distinct <- VarExpand((n)-[r*]->(m))\n-- after : Distinct <- BFSPruningVarExpand((n)-[*]->(m))\nMATCH p=(a)-[*1..2]-(b) RETURN min(length(p))\n=> min(depth) from BFSPruningVarExpand",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.shortest-path",
+      "support": "full",
+      "name": "shortestPath()/allShortestPaths() -> FindShortestPaths with VarExpand fallback; GQL SHORTEST k -> StatefulShortestPath (NFA)",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/planShortestRelationships.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/idp/expandSolverStep.scala:produceStatefulShortestLogicalPlan",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/ConvertToNFA.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/StatefulShortestToFindShortestRewriter.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/LimitRangesOnSelectivePathPattern.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/StatefulShortestPlanningHintsInserter.scala"
+      ],
+      "summary": "Legacy shortestPath is planned as FindShortestPaths (bidirectional BFS) inside Optional, with per-step predicates inlined; if predicates cannot be checked during BFS, a fallback branch (VarExpand(Into) + Filter + Top1WithTies/Sort) is added via AntiConditionalApply. GQL selective path patterns are compiled to an NFA and planned as StatefulShortestPath(All|Into); StatefulShortestToFindShortestRewriter turns them back into the faster FindShortestPaths when the 8 rules hold (SHORTEST 1/ALL SHORTEST, target bound, single var-length rel, inlinable predicates, ...). Large quantifier ranges are turned into path-length pre-filters to keep the NFA small.",
+      "conditions": "StatefulShortestToFindShortest gated by gpm_shortest_to_legacy_shortest_enabled; planning mode stateful_shortest_planning_mode.",
+      "default": "cost-based",
+      "example": "MATCH ANY SHORTEST (a:A {id:1})-[:R]-+(b:B {id:2}) RETURN *\n-- StatefulShortestPath(Into) or, after rewriting,\n-- FindShortestPaths((a)-[:R*1..]-(b)) over two NodeIndexSeeks",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.label-infer",
+      "support": "full",
+      "name": "GraphSchemaOptimizations / LabelInferenceStrategy",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/schema/GraphSchemaOptimizations.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/cardinality/assumeIndependence/LabelInferenceStrategy.scala:InferOnlyIfNoOtherLabel",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/leafplanner/intersectionLabelScanLeafPlanner.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/leafplanner/subtractionLabelScanLeafPlanner.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/leafplanner/index/NodeIndexLeafPlanner.scala"
+      ],
+      "summary": "With graph-type schema constraints (label implies label, relationship type implies endpoint label) the planner removes implied HasLabels filters, adds implied labels to tighten scans/index choice, and treats implied labels as solved. Independently, for cardinality estimation, if |(:A)-[:R]->()| == |()-[:R]->()| in the count store, label A is inferred on R's start node (InferOnlyIfNoOtherLabel).",
+      "conditions": "Schema optimizations only for read-only queries with empty tx state (constraints may be temporarily violated) and planning_graph_schema_optimizations_enabled; label inference for estimation is configurable.",
+      "default": "config",
+      "example": "// constraint: (:Employee) implies (:Person)\nMATCH (e:Employee:Person) RETURN e\n-- NodeByLabelScan(e:Employee)   -- no Filter(e:Person)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.rel-uniqueness",
+      "support": "full",
+      "name": "AddElementUniquenessPredicates / ElementUniquenessRewriter",
+      "where": [
+        "community/cypher/front-end/rewriting/src/main/scala/org/neo4j/cypher/internal/rewriting/rewriters/astRewriters/AddElementUniquenessPredicates.scala",
+        "community/cypher/front-end/rewriting/src/main/scala/org/neo4j/cypher/internal/rewriting/rewriters/ElementUniquenessRewriter.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/idp/expandSolverStep.scala"
+      ],
+      "summary": "Relationship isomorphism (TRAIL, default) / node uniqueness (ACYCLIC) / none (WALK) is expressed as synthetic Unique/Disjoint/DisjointNodes predicates that the planner can inline into Expand/VarExpand/Repeat (isRepeatTrailUnique) and that are rewritten into runtime-evaluable expressions after planning. Predicates are only generated for relationships whose type label-expressions can overlap, so -[:A]-> and -[:B]-> need no check.",
+      "conditions": "Across MATCH path patterns only for DIFFERENT RELATIONSHIPS match mode.",
+      "default": "always",
+      "example": "MATCH (a)-[r1:KNOWS]->(b)-[r2:KNOWS]->(c)\n-- Filter(NOT r2 = r1) (or inlined in Expand)\nMATCH (a)-[r1:KNOWS]->(b)-[r2:LIKES]->(c)\n-- no uniqueness filter",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.count-store",
+      "support": "full",
+      "name": "countStorePlanner -> NodeCountFromCountStore / RelationshipCountFromCountStore",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/countStorePlanner.scala:countStorePlanner",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/LogicalPlanProducer.scala:planCountStoreNodeAggregation"
+      ],
+      "summary": "Single-aggregation count queries over a node (with labels; cartesian of several node patterns multiplies counts) or a single directed relationship with at most one labelled endpoint are answered from the count store without scanning; count(n.prop) qualifies when an existence constraint guarantees the property.",
+      "conditions": "No grouping, no WHERE beyond implied predicates, no pagination, no hints, read-only, no QPP/shortest/SEARCH, pattern not depending on arguments.",
+      "default": "always",
+      "example": "MATCH (n:Person) RETURN count(*)\n-- NodeCountFromCountStore(count(*), [Some(Person)])\nMATCH (:Person)-[r:KNOWS]->() RETURN count(r)\n-- RelationshipCountFromCountStore(count(r), Some(Person), [KNOWS], None)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.optional-elim",
+      "support": "full",
+      "name": "OptionalMatchRemover / unnestOptional (OptionalExpand)",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/OptionalMatchRemover.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/unnestOptional.scala"
+      ],
+      "summary": "OPTIONAL MATCH whose variables are not used by a duplicate-insensitive horizon is removed or reduced to EXISTS label predicates; an OPTIONAL MATCH that re-matches already-bound nodes is dropped; Apply(L, Optional(Expand(Argument))) (optionally with a Selection) is collapsed into a single OptionalExpand(All|Into) with the predicate inlined.",
+      "conditions": "OptionalMatchRemover: config optional_match_remover_enabled; unnestOptional not applied when MERGE creates relationships (read-own-writes).",
+      "default": "always",
+      "example": "MATCH (a) OPTIONAL MATCH (a)-[r:R]->(b) WHERE b.x = 1 RETURN a, b\n-- OptionalExpand(All) (a)-[r:R]->(b) WHERE b.x = 1 <- AllNodesScan(a)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.eager",
+      "support": "full",
+      "name": "EagerRewriter (EagerWhereNeededRewriter, logical-plan based eagerness analysis)",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/eager/EagerRewriter.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/eager/EagerWhereNeededRewriter.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/eager/ConflictFinder.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/eager/CandidateListFinder.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/eager/BestPositionFinder.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/eager/ReadsAndWritesFinder.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/eager/EagerRewriterWithFallback.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/truncateDatabaseDeeagerizer.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/MarkStableLeafPlans.scala"
+      ],
+      "summary": "After logical planning, reads and writes of every plan are collected per label / property / rel type (with accessor variables and filter expressions to rule out conflicts on provably different entities); conflicting read-write pairs give candidate plan ranges, and BestPositionFinder places the minimum number of Eager operators at the lowest-cardinality positions, merging candidate lists. DETACH DELETE in transactions over the matched node is de-eagerized; stable leaf iterators on MVCC storage avoid some eagers.",
+      "conditions": "UpdateStrategy eagerUpdateStrategy forces EagerEverywhereRewriter; fallback rewriter on failure (cypher_lp_eager_analysis_fallback_enabled).",
+      "default": "always",
+      "example": "MATCH (a:A), (b:B) CREATE (:B)\n-- Create\n--   Eager(ReadCreateConflict(B))\n--     CartesianProduct(NodeByLabelScan(a:A), NodeByLabelScan(b:B))",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.triadic",
+      "support": "full",
+      "name": "triadicSelectionFinder -> TriadicSelection",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/triadicSelectionFinder.scala",
+        "community/cypher/cypher-logical-plans/src/main/scala/org/neo4j/cypher/internal/logical/plans/LogicalPlan.scala:TriadicSelection"
+      ],
+      "summary": "Pattern MATCH (a)-[:X]->(b)-[:X]->(c) WHERE [NOT] (a)-[:X]->(c) is planned as TriadicSelection: the a-neighbourhood is built once into a set and each c is checked against it, instead of a SemiApply/AntiSemiApply Expand(Into) per row.",
+      "conditions": "Only for order-preserving execution models (not parallel runtime); same rel types on inner and outer expand.",
+      "default": "cost-based",
+      "example": "MATCH (me)-[:FRIEND]-(f)-[:FRIEND]-(fof) WHERE NOT (me)-[:FRIEND]-(fof) RETURN fof\n-- TriadicSelection(positive=false, me, f, fof)\n--   Expand(f)-[:FRIEND]-(fof) <- Argument(me, f)\n--   Expand(me)-[:FRIEND]-(f)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.filter-into-expand",
+      "support": "full",
+      "name": "Predicate inlining into Expand / VarExpand / Repeat / OptionalExpand; InlineRelationshipTypePredicates; QPP predicate movement",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/idp/extractPredicates.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/InlineRelationshipTypePredicates.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/MoveQuantifiedPathPatternPredicates.scala",
+        "community/cypher/front-end/frontend/src/main/scala/org/neo4j/cypher/internal/frontend/phases/CopyQuantifiedPathPatternPredicatesToJuxtaposedNodesRewriter.scala",
+        "community/cypher/front-end/frontend/src/main/scala/org/neo4j/cypher/internal/frontend/phases/MoveBoundaryNodePredicates.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/unnestOptional.scala"
+      ],
+      "summary": "Type predicates (r:T) in WHERE are moved into the pattern relationship so Expand only follows those types; node/relationship predicates over all(...) of a var-length list are inlined into VarExpand as per-step predicates; QPP inner predicates on boundary nodes are copied to the juxtaposed outer nodes so they can be solved by the leaf/LHS before Trail.",
+      "conditions": "",
+      "default": "always",
+      "example": "MATCH (a)-[r]->(b) WHERE r:KNOWS OR r:LIKES\n=> MATCH (a)-[r:KNOWS|LIKES]->(b)\nMATCH (a) ((n)-[r]->(m) WHERE n.p = 0)+ (b)\n=> ... WHERE a.p = 0   -- solved before Trail",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.matrix-traverse",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No algebraic/sparse-matrix traversal; Neo4j uses index-free adjacency with record-level Expand.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.or-leaf",
+      "support": "full",
+      "name": "OrLeafPlanner / UnionNodeByLabelsScan / combineHasLabels",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/leafplanner/OrLeafPlanner.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/leafplanner/unionLabelScanLeafPlanner.scala",
+        "community/cypher/front-end/rewriting/src/main/scala/org/neo4j/cypher/internal/rewriting/rewriters/combineHasLabels.scala"
+      ],
+      "summary": "Disjunctions of label / relationship-type / property / id predicates on one variable become Union (or OrderedUnion) of the individual leaf plans + Distinct/OrderedDistinct; plain label disjunctions become a single UnionNodeByLabelsScan; residual n:A OR n:B filters become HasAnyLabel.",
+      "conditions": "Disjuncts must all be on the same variable; max predicates_as_union_max_size.",
+      "default": "cost-based",
+      "example": "MATCH (n) WHERE n:Person OR n:Animal RETURN n\n-- UnionNodeByLabelsScan(n, [Person, Animal])\nMATCH (n:L) WHERE n.a = 1 OR id(n) = 5\n-- Distinct <- Union(NodeIndexSeek, NodeByIdSeek)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.cartesian-to-join",
+      "support": "full",
+      "name": "ComponentConnectorPlanner (IDP over components)",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/idp/ComponentConnectorPlanner.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/idp/ValueHashJoinComponentConnector.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/idp/ApplyComponentConnector.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/idp/ValueMergeJoinComponentConnector.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/idp/CartesianProductComponentConnector.scala"
+      ],
+      "summary": "Disconnected pattern components are connected with a second IDP over components using ValueHashJoin, ValueMergeJoin, Apply+parameterized index seek (nested index join) or CartesianProduct; if no predicates remain and no ORDER BY, a cheap heuristic left-deep CartesianProduct order is used.",
+      "conditions": "",
+      "default": "cost-based",
+      "example": "MATCH (a:A), (b:B {k: a.k}) RETURN *\n-- Apply\n--   NodeIndexSeek(b:B(k = a.k))\n--   NodeByLabelScan(a:A)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.ordered",
+      "support": "full",
+      "name": "Provided-order planning: OrderedAggregation, OrderedDistinct, OrderedUnion, PartialSort, PartialTop, index order",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/ordering/InterestingOrderConfig.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/ordering/Ordering.scala:planUnionOrOrderedUnion",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/leverageOrder.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/SortPlanner.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/ProjectingSelector.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/OrderedIndexPlansUseCachedProperties.scala"
+      ],
+      "summary": "Interesting orders (including from later query parts) are carried into IDP; candidates satisfying them are kept separately (bestSortedResult) and costed against Sort; index seeks/scans with requested order, label/type scans in id order, Expand preserving LHS order, OrderedUnion for OR-leaf plans, OrderedAggregation/Distinct and PartialSort exploit it.",
+      "conditions": "Only for order-preserving execution models.",
+      "default": "cost-based",
+      "example": "MATCH (n:L) WHERE n.p > 0 RETURN n.p, count(*) ORDER BY n.p\n-- OrderedAggregation <- NodeIndexSeekByRange(..., Ascending)  -- no Sort",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.cypher-to-sql",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Native graph engine; patterns are not lowered to SQL.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.degree-lookup",
+      "support": "full",
+      "name": "getDegreeRewriter (GetDegree / HasDegreeGreaterThan / HasDegreeLessThan / HasDegree)",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/getDegreeRewriter.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/GetDegreeRewriterStep.scala"
+      ],
+      "summary": "Single-relationship COUNT { (n)-[:T]->() } / size of pattern comprehension becomes GetDegree(n,T,dir) (sum over types); EXISTS { (n)-[:T]->() } becomes HasDegreeGreaterThan(n,T,dir,0); comparisons GetDegree > k / >= / < / <= / = are fused into HasDegree* so the runtime can stop counting early on dense nodes.",
+      "conditions": "Only when the far node and relationship are unnamed/unconstrained (no labels, properties, or further pattern).",
+      "default": "always",
+      "example": "MATCH (n) WHERE COUNT { (n)-[:FOLLOWS]->() } > 10 RETURN n\n=> WHERE HasDegreeGreaterThan(n, :FOLLOWS, OUTGOING, 10)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.qpp-to-varexpand",
+      "support": "full",
+      "name": "RepeatToVarExpandRewriter / VarLengthQuantifierMerger",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/RepeatToVarExpandRewriter.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/VarLengthQuantifierMerger.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/LogicalPlanRewriter.scala:trailWithTwoFiltersToPruningVarExpand"
+      ],
+      "summary": "A Repeat(Trail) over a QPP with one relationship, unused node group variables, and inner predicates expressible as start/end node predicates is replaced by VarExpand (Expand with var-length), which can in turn become PruningVarExpand; Trails with two inner filters are rewritten only if the result is prunable. Repeated var-length relationship variables get the intersection of their length bounds.",
+      "conditions": "Conditions listed in RepeatToVarExpandRewriter scaladoc; RepeatAcyclic also when node groups only appear in NoneOfNodes predicates.",
+      "default": "always",
+      "example": ".repeat((a) ((n)-[r]->(m))+ (b))\n.|.filter(isRepeatTrailUnique(r))\n.|.expandAll((n)-[r]->(m))\n.|.argument(n)\n=> .expandAll((a)-[r*]->(b))",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.qpp-boundary-predicates",
+      "support": "full",
+      "name": "CopyQuantifiedPathPatternPredicatesToJuxtaposedNodes / MoveBoundaryNodePredicates",
+      "where": [
+        "community/cypher/front-end/frontend/src/main/scala/org/neo4j/cypher/internal/frontend/phases/CopyQuantifiedPathPatternPredicatesToJuxtaposedNodesRewriter.scala",
+        "community/cypher/front-end/frontend/src/main/scala/org/neo4j/cypher/internal/frontend/phases/MoveBoundaryNodePredicates.scala"
+      ],
+      "summary": "Because the juxtaposed node must equal the QPP's inner boundary node, single-node predicates inside the QPP are duplicated onto the outer node so leaf planning / LHS filtering can use them (e.g. index seek on a).",
+      "conditions": "Not for QPPs that can be empty (lower bound 0) or for cross-node predicates (no efficient TrailInto).",
+      "default": "always",
+      "example": "MATCH (a) ((n)-[r]->(m) WHERE n.p = 0)+ (b) RETURN *\n=> MATCH (a) ((n)-[r]->(m) WHERE n.p = 0)+ (b) WHERE a.p = 0",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.label-scan-join",
+      "support": "full",
+      "name": "selectHasLabelWithJoin",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/selectHasLabelWithJoin.scala"
+      ],
+      "summary": "As an alternative selection candidate, an unsolved n:L predicate on a pattern node is solved by NodeHashJoin(n) between the current plan and NodeByLabelScan(n:L); cost decides versus Filter.",
+      "conditions": "Requires a node token (label) index.",
+      "default": "cost-based",
+      "example": "NodeHashJoin(b)\n  Expand(a)-->(b) <- ...\n  NodeByLabelScan(b:Rare)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.multi-label-scan",
+      "support": "full",
+      "name": "IntersectionNodeByLabelsScan / UnionNodeByLabelsScan / SubtractionNodeByLabelsScan / DirectedUnionRelationshipTypesScan",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/leafplanner/intersectionLabelScanLeafPlanner.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/leafplanner/unionLabelScanLeafPlanner.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/leafplanner/subtractionLabelScanLeafPlanner.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/leafplanner/unionRelationshipTypeScanLeafPlanner.scala"
+      ],
+      "summary": "Label expressions n:A&B, n:A|B, n:A&!B and rel types :R|S are solved with a single sorted token-index scan that merges id lists, providing node-id order.",
+      "conditions": "config: planning_intersection_scans_enabled, planning_subtraction_scans_enabled.",
+      "default": "cost-based",
+      "example": "MATCH (n:Person&!Robot) RETURN n\n-- SubtractionNodeByLabelsScan(n, [Person], [Robot])",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.bfs-depth-reuse",
+      "support": "full",
+      "name": "pruningVarExpander RewriteToBfsWithDepth / bfsAggregationRemover / bfsDepthOrderer",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/pruningVarExpander.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/bfsAggregationRemover.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/bfsDepthOrderer.scala"
+      ],
+      "summary": "BFSPruningVarExpand emits each node once at its shortest depth; min(length(p)) / min(size(r)) become min(depth); Distinct/Aggregation above it become redundant and are removed; ORDER BY depth is satisfied by BFS order so Sort is removed or relaxed to PartialSort.",
+      "conditions": "Read-only queries; bfsDepthOrderer only with order-preserving execution models.",
+      "default": "always",
+      "example": "MATCH (a {id:1})-[*1..3]->(b) RETURN b, min(length(p)) AS d ORDER BY d\n-- BFSPruningVarExpand(..., depth) ; Aggregation and Sort removed",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.selective-path-nfa",
+      "support": "full",
+      "name": "ConvertToNFA / StatefulShortestPath / LimitRangesOnSelectivePathPattern / StatefulShortestToFindShortestRewriter",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/ConvertToNFA.scala",
+        "community/cypher/cypher-logical-plans/src/main/scala/org/neo4j/cypher/internal/logical/plans/NFA.scala",
+        "community/cypher/cypher-logical-plans/src/main/scala/org/neo4j/cypher/internal/logical/plans/NFABuilder.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/LimitRangesOnSelectivePathPattern.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/StatefulShortestToFindShortestRewriter.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/StatefulShortestPlanningHintsInserter.scala"
+      ],
+      "summary": "Selective path patterns are translated into an NFA whose transitions carry inlined node/relationship predicates; quantifier ranges above stateful_shortest_planning_rewrite_quantifiers_above are replaced by path-length predicates to bound NFA size; Into vs All is chosen by planning mode/hints/cardinality; simple cases are demoted to FindShortestPaths (benchmarked faster).",
+      "conditions": "",
+      "default": "cost-based / config: stateful_shortest_planning_mode",
+      "example": "MATCH SHORTEST 2 (a:A)((x)-[:R]->(y) WHERE y.ok)+(b:B) RETURN *\n-- StatefulShortestPath(All, NFA{...}) <- NodeByLabelScan(a:A)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.shortest-fixed-length",
+      "support": "full",
+      "name": "FixedLengthShortestToAllRewriter / RewriteShortestPathWithFixedLengthRelationship",
+      "where": [
+        "community/cypher/front-end/rewriting/src/main/scala/org/neo4j/cypher/internal/rewriting/rewriters/astRewriters/FixedLengthShortestToAllRewriter.scala",
+        "community/cypher/front-end/rewriting/src/main/scala/org/neo4j/cypher/internal/rewriting/rewriters/preparatoryRewriters/RewriteShortestPathWithFixedLengthRel.scala"
+      ],
+      "summary": "ALL SHORTEST and SHORTEST k GROUPS over a fixed-length pattern become ALL (every match is a shortest path); shortestPath()/allShortestPaths() over a single fixed-length relationship become an ordinary pattern (with LIMIT 1 for shortestPath).",
+      "conditions": "",
+      "default": "always",
+      "example": "MATCH ALL SHORTEST (a)-[r:R]->(b) RETURN *\n=> MATCH (a)-[r:R]->(b) RETURN *",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.merge-specialize",
+      "support": "full",
+      "name": "mergeRewriter (MergeInto / MergeUniqueNode) / CombineSetProperty",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/mergeRewriter.scala",
+        "community/cypher/front-end/rewriting/src/main/scala/org/neo4j/cypher/internal/rewriting/rewriters/astRewriters/CombineSetProperty.scala"
+      ],
+      "summary": "Merge(Expand(Into) over Argument) becomes MergeInto (single fused find-or-create relationship between two bound nodes); Merge(NodeUniqueIndexSeek) becomes MergeUniqueNode; contiguous SET n.a=..., n.b=... are combined into one SetPropertyItems write.",
+      "conditions": "config: merge_optimization_enabled; MergeInto requires storage with fast expand-into.",
+      "default": "config",
+      "example": "MATCH (a {id:1}), (b {id:2}) MERGE (a)-[r:R]->(b)\n-- MergeInto(a)-[r:R]->(b) instead of Merge(ExpandInto(...))",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.limit-before-count",
+      "support": "full",
+      "name": "LimitBeforeCountRewriter",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/LimitBeforeCountRewriter.scala"
+      ],
+      "summary": "count(...) / COUNT{} compared against a number gets LIMIT (threshold+1) planned below the aggregation (with IS NOT NULL for count(n.prop)), turning an exhaustive count into an early-terminating one.",
+      "conditions": "config: planning_limit_before_count_rewriter_enabled",
+      "default": "config",
+      "example": "COUNT { (n)-->(n) } > $param\n=> COUNT { MATCH (n)-->(n) LIMIT CASE WHEN $param >= 0 THEN $param + 1 ELSE 0 END } > $param",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.collect-distinct",
+      "support": "full",
+      "name": "collectDistinctRewriter",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/collectDistinctRewriter.scala"
+      ],
+      "summary": "collect(DISTINCT id(x)) becomes CollectDistinctIds; collect(DISTINCT e) becomes CollectDistinct; plain collect(e) whose result is only used as the RHS of IN (implicitly distinct) is also turned into CollectDistinct.",
+      "conditions": "Not when the list is indexed (ContainerIndex) downstream.",
+      "default": "always",
+      "example": "WITH collect(n.x) AS xs MATCH (m) WHERE m.x IN xs\n-- Aggregation(CollectDistinct(n.x))",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.into-vs-all-heuristic",
+      "support": "full",
+      "name": "LogicalPlanWithIntoVsAllHeuristic",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/idp/expandSolverStep.scala:heuristicForExpandIntoVsAll",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/idp/expandSolverStep.scala:heuristicForStatefulShortestInto"
+      ],
+      "summary": "Var-length/QPP plans in Into mode whose source cardinality > 1 are marked Avoid so IDP prefers Expand(All)+Filter; StatefulShortestPath(Into) is preferred for single-row inputs.",
+      "conditions": "plan_var_expand_into / stateful_shortest_planning_mode settings.",
+      "default": "heuristic + cost",
+      "example": "MATCH (a:A)-[r:R*]->(b:B)\n-- avoided: VarExpand(Into) <- CartesianProduct(scan a, scan b)\n-- chosen:  Filter(b:B) <- VarExpand(All) <- NodeByLabelScan(a:A)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.tx-batching",
+      "support": "partial",
+      "name": "TransactionDisjointBy / truncateDatabaseDeeagerizer",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/TransactionDisjointBy.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/TransactionDisjointByRewriter.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/truncateDatabaseDeeagerizer.scala"
+      ],
+      "summary": "Identifies TransactionApply/TransactionForeach plans whose batches touch disjoint entities (disjointBy) and removes all Eager when the query is MATCH (n) CALL (n) { DETACH DELETE n } IN TRANSACTIONS.",
+      "conditions": "",
+      "default": "always",
+      "example": "MATCH (n) CALL (n) { DETACH DELETE n } IN TRANSACTIONS\n-- no Eager operators",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.cached-properties",
+      "support": "full",
+      "name": "InsertCachedProperties / CacheProperties",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/InsertCachedProperties.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/PushdownPropertyReads.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/propertyRewriterBasedOnPreviouslyCachedProperty.scala"
+      ],
+      "summary": "Properties read more than once (or available from an index) are replaced by cache[n.prop] references, filled once by the first reader, an index GetValue, or an explicit CacheProperties operator; also respects writes so stale values are not reused.",
+      "conditions": "Can be disabled by debug option; planning_cache_properties_for_entities_enabled for whole-entity reads.",
+      "default": "always",
+      "example": "MATCH (n:L) WHERE n.p > 1 RETURN n.p\n-- Projection(cache[n.p]) <- Filter(cache[n.p] > 1) <- NodeByLabelScan",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.search-index",
+      "support": "full",
+      "name": "VectorSearchLeafPlanner / FulltextSearchLeafPlanner / PriorityLeafPlannerList",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/leafplanner/VectorSearchLeafPlanner.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/leafplanner/FulltextSearchLeafPlanner.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/LeafPlannerIterable.scala:PriorityLeafPlannerList",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/SearchImplicitPredicates.scala"
+      ],
+      "summary": "When a MATCH has a SEARCH sub-clause, vector/fulltext index search leaf plans (NodeVectorIndexSearch, NodeFulltextIndexSearch, ...) are tried exclusively first; other symbols are reached by expansion. Predicates implied by an index match (IS NOT NULL on indexed property) are marked solved.",
+      "conditions": "",
+      "default": "always",
+      "example": "MATCH (m:Movie) SEARCH m IN (VECTOR INDEX moviePlots FOR $emb LIMIT 10)\n-- NodeVectorIndexSearch(m, moviePlots, $emb, 10)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.changelog-infer",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Neo4j is not a streaming engine.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.upsert-key",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Neo4j is not a streaming engine.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.minibatch",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Neo4j is not a streaming engine.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.local-global",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Neo4j is not a streaming engine.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.split-distinct",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Neo4j is not a streaming engine.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.window-agg",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Neo4j is not a streaming engine.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.window-join",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Neo4j is not a streaming engine.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.temporal-join",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Neo4j is not a streaming engine.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.dedup",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Neo4j is not a streaming engine.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.topn",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Neo4j is not a streaming engine.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.watermark-pushdown",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Neo4j is not a streaming engine.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.state-ttl",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Neo4j is not a streaming engine.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.multi-join",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Neo4j is not a streaming engine.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.subplan-reuse",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Neo4j is not a streaming engine.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.async-lookup",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Neo4j is not a streaming engine.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.incremental",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Neo4j is not a streaming engine.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.histograms",
+      "support": "partial",
+      "name": "Index selectivity stats + histograms for inequalities",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/cardinality/ExpressionSelectivityCalculator.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/cardinality/histogram/EstimateSelectivityUsingHistogram.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/cardinality/CompositeExpressionSelectivityCalculator.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/PlannerDefaults.scala"
+      ],
+      "summary": "Equality selectivity comes from index uniqueValueSelectivity (sampled NDV) and indexPropertyIsNotNullSelectivity; range predicates use property histograms (bucket interpolation) when available, otherwise defaults (DEFAULT_RANGE_SELECTIVITY 0.3, DEFAULT_PREDICATE_SELECTIVITY 0.75, ...). Without an index, property predicates get default selectivities.",
+      "conditions": "Histogram path only when all inequalities of a seekable can be handled.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.extended-stats",
+      "support": "partial",
+      "name": "Count store pattern-step counts / composite index stats",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/cardinality/assumeIndependence/PatternRelationshipCardinalityModel.scala:patternStepCardinality",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/cardinality/CompositeExpressionSelectivityCalculator.scala"
+      ],
+      "summary": "The count store records |(:A)-[:T]->()| and |()-[:T]->(:B)| (label-type correlation per direction) and composite indexes give joint uniqueness over several properties; otherwise independence is assumed.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.feedback",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No runtime cardinality feedback; stale plans are only replanned on statistics divergence (mat.plan-cache).",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.framework",
+      "support": "full",
+      "name": "StepSequencer-ordered phases + IDP cost-based planning + fixpoint heuristic plan rewriting",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/phases/CompilationPhases.scala",
+        "community/cypher/front-end/frontend/src/main/scala/org/neo4j/cypher/internal/frontend/phases/ASTRewriter.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/QueryPlanner.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/idp/IDPSolver.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/LogicalPlanRewriter.scala:PlanRewriter",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/CardinalityCostModel.scala"
+      ],
+      "summary": "Pipeline: preparatory AST rewriting -> semantic analysis -> AST normalisation (StepSequencer orders rewriters by pre/post-conditions) -> CNF -> IR (PlannerQuery/QueryGraph) rewriters -> cost-based QueryPlanner (leaf planners + IDP per component + component IDP + horizon planning) -> PlanRewriter (heuristic rewriters run in fixedPoint, mergeable bottom-up/top-down rewriters fused into single passes) -> cached properties, cardinality, eagerness, unused-variable removal, predicate sorting.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.metadata",
+      "support": "full",
+      "name": "Planning attributes: Solveds, Cardinalities, EffectiveCardinalities, ProvidedOrders, LabelAndRelTypeInfos, Distinctness",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/LogicalPlanningContext.scala",
+        "community/cypher/cypher-logical-plans/src/main/scala/org/neo4j/cypher/internal/logical/plans/Distinctness.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/recordEffectiveOutputCardinality.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/CardinalityRewriter.scala"
+      ],
+      "summary": "Each plan carries what it solves (PlannerQuery), its estimated and LIMIT-adjusted effective cardinality, provided order, distinctness and known labels; rewriters (e.g. sort elimination, Distinct elimination, eager placement, property-read pushdown) consume these.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.proof",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No machine-checked correctness; rewriters validate StepSequencer conditions at runtime only.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.id-seek",
+      "support": "full",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/leafplanner/idSeekLeafPlanner.scala",
+        "community/cypher/interpreted-runtime/src/main/scala/org/neo4j/cypher/internal/runtime/interpreted/pipes/NodeByIdSeekPipe.scala"
+      ],
+      "summary": "Plans direct seeks for suitable entity-ID predicates and supplies logical and physical seek forms.",
+      "verified": true
+    },
+    {
+      "id": "graph.optional-traverse-fuse",
+      "support": "full",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/unnestOptional.scala",
+        "community/cypher/interpreted-runtime/src/main/scala/org/neo4j/cypher/internal/runtime/interpreted/pipes/OptionalExpandAllPipe.scala",
+        "community/cypher/interpreted-runtime/src/main/scala/org/neo4j/cypher/internal/runtime/interpreted/pipes/OptionalExpandIntoPipe.scala"
+      ],
+      "summary": "The logical rewriter can specialize optional single-hop traversal to OptionalExpand, and the runtime handles null padding.",
+      "verified": true
+    },
+    {
+      "id": "graph.edge-bind-elide",
+      "support": "partial",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/RemoveUnusedVariablesRewriter.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/RemoveUnusedVariables.scala"
+      ],
+      "summary": "Unused relationship variables can be pruned from live bindings. The expansion still respects the multiplicity that the query can observe.",
+      "verified": true
+    },
+    {
+      "id": "graph.path-mat-elide",
+      "support": "full",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/pruningVarExpander.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/RepeatToVarExpandRewriter.scala"
+      ],
+      "summary": "Pruning and repeat rewrites use specialized operators when intermediate path bindings are not consumed.",
+      "verified": true
+    },
+    {
+      "id": "graph.cartesian-index-seek",
+      "support": "partial",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/index/nodeIndexSeekPlanProvider.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/idp/joinSolverStep.scala"
+      ],
+      "summary": "Parameterized index seeks provide eligible dependent access alternatives for matching previously bound values.",
+      "verified": true
+    },
+    {
+      "id": "graph.redundant-label-check",
+      "support": "partial",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/LogicalPlanningContext.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/leafplanner/labelScanLeafPlanner.scala"
+      ],
+      "summary": "The planner tracks solved label predicates and can satisfy them through the leaf scan.",
+      "verified": true
+    },
+    {
+      "id": "access.fulltext",
+      "support": "partial",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/leafplanner/FulltextSearchLeafPlanner.scala",
+        "community/cypher/interpreted-runtime/src/main/scala/org/neo4j/cypher/internal/runtime/interpreted/pipes/NodeFulltextIndexSearchPipe.scala"
+      ],
+      "summary": "Explicit SEARCH clauses can plan a full-text index leaf. This is explicit search syntax rather than an automatic rewrite of general string predicates.",
+      "verified": true
+    },
+    {
+      "id": "subq.or-apply-multiplexer",
+      "support": "partial",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/SelectPatternPredicates.scala"
+      ],
+      "summary": "Uses SelectOrSemiApply and related plan shapes for disjunctions containing pattern predicates, without the FalkorDB multiplexer operator.",
+      "verified": true
+    },
+    {
+      "id": "setop.union-streaming",
+      "support": "full",
+      "where": [
+        "community/cypher/interpreted-runtime/src/main/scala/org/neo4j/cypher/internal/runtime/interpreted/pipes/UnionPipe.scala"
+      ],
+      "summary": "The interpreted runtime concatenates union inputs as iterators. Duplicate removal is handled separately when required.",
+      "verified": true
+    },
+    {
+      "id": "access.agg-pushdown",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "access.constraint-exclusion",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "access.derived-keys",
+      "support": "n/a",
+      "summary": "This row describes an access path tied to a different kind of storage or temporary table.",
+      "verified": true
+    },
+    {
+      "id": "access.index-extensions",
+      "support": "n/a",
+      "summary": "This row describes an access path tied to a different kind of storage or temporary table.",
+      "verified": true
+    },
+    {
+      "id": "access.partial-index",
+      "support": "n/a",
+      "summary": "This row describes an access path tied to a different kind of storage or temporary table.",
+      "verified": true
+    },
+    {
+      "id": "access.remote-pushdown",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "access.row-group-reorder",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "access.tid-scan",
+      "support": "n/a",
+      "summary": "This row describes an access path tied to a different kind of storage or temporary table.",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-shared-state",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "agg.domain-restriction",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "agg.function-rewrite",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-top-key",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "agg.limited-distinct",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "agg.measures",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "agg.merge-stacked",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "agg.reduce-functions",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "agg.scalar-aggregate-merge",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "cost.index-dives",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "cost.plan-choice",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "cost.support-functions",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "expr.date-extract-range",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "expr.decimal-reduce",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "expr.gc-substitute",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "expr.spatial-index",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "graph.anonymous-chain-fuse",
+      "support": "n/a",
+      "summary": "This row is specific to a sparse-matrix traversal representation.",
+      "verified": true
+    },
+    {
+      "id": "graph.delta-mxm",
+      "support": "n/a",
+      "summary": "This row is specific to a sparse-matrix traversal representation.",
+      "verified": true
+    },
+    {
+      "id": "graph.edge-multiplicity-collapse",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "graph.split-trail",
+      "support": "n/a",
+      "summary": "This optimization depends on lowering graph patterns to relational SQL.",
+      "verified": true
+    },
+    {
+      "id": "graph.undirected-union",
+      "support": "n/a",
+      "summary": "This optimization depends on lowering graph patterns to relational SQL.",
+      "verified": true
+    },
+    {
+      "id": "graph.varlen-anchor-promotion",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "join.const-table",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "join.inner-unique",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "join.self-join-to-aggregate",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "join.single-row-values",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "mat.batch-rollup",
+      "support": "n/a",
+      "summary": "The row concerns continuous workload materialization with a separate residual query.",
+      "verified": true
+    },
+    {
+      "id": "mat.lattice-tiles",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "mat.param-sink",
+      "support": "n/a",
+      "summary": "The row concerns continuous workload materialization with a separate residual query.",
+      "verified": true
+    },
+    {
+      "id": "mat.residual-agg-factor",
+      "support": "n/a",
+      "summary": "The row concerns continuous workload materialization with a separate residual query.",
+      "verified": true
+    },
+    {
+      "id": "mat.scan-reuse-union",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "mat.sink-coalesce",
+      "support": "n/a",
+      "summary": "The row concerns continuous workload materialization with a separate residual query.",
+      "verified": true
+    },
+    {
+      "id": "mat.stream-semijoin",
+      "support": "n/a",
+      "summary": "The row concerns continuous workload materialization with a separate residual query.",
+      "verified": true
+    },
+    {
+      "id": "merge.sql-function-inline",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "order.graph-simplify",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "phys.asof-join",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "phys.async-udf",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "phys.compressed-materialization",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "phys.deadlock-breakup",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "phys.hash-skew",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "phys.inequality-join",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "phys.materialize-inner",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "phys.multiple-input",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "phys.perfect-hash-agg",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "phys.perfect-hash-join",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "phys.secondary-engine",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "phys.stats-range-partitioning",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "pred.security-barrier",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "proj.nested-field-prune",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "rec.invariant-build-side",
+      "support": "n/a",
+      "summary": "This row concerns physical execution of recursive SQL CTEs with the specified state representation.",
+      "verified": true
+    },
+    {
+      "id": "rec.key-state-join",
+      "support": "n/a",
+      "summary": "This row concerns physical execution of recursive SQL CTEs with the specified state representation.",
+      "verified": true
+    },
+    {
+      "id": "rec.schema-shape-reduce",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "setop.join-distribute",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "setop.to-filter",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "sort.interesting-orders-fsm",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "sort.ordered-append",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "stream.append-only-promotion",
+      "support": "n/a",
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.changelog-normalize-pushdown",
+      "support": "n/a",
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.duplicate-changes",
+      "support": "n/a",
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.early-late-fire",
+      "support": "n/a",
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.join-state-layout",
+      "support": "n/a",
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.ndu-resolve",
+      "support": "n/a",
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.temporal-sort",
+      "support": "n/a",
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.window-tvf-fusion",
+      "support": "n/a",
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
+    },
+    {
+      "id": "subq.batched-apply",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.checked-output",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.correlate-topn-to-rank",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.delim-elim",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.hashed-subplan",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.in-to-exists",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.mark-join",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.mat-vs-exists",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-dupsweedout",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-firstmatch",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-loosescan",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-materialization",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-table-pullout",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.table-to-derived",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.unnest-uncollect",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "win.frame-optimize",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "win.join-pushdown",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "win.row-number-virtual-column",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "win.sum-to-sum0",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    }
+  ],
+  "new_ids": [
+    {
+      "id": "graph.degree-lookup",
+      "category": "graph",
+      "name": "Degree lookup instead of expansion",
+      "description": "Replace COUNT{}/size()/EXISTS over a single-hop pattern (and comparisons against it) with node-degree reads (GetDegree/HasDegree*) from the store."
+    },
+    {
+      "id": "graph.qpp-to-varexpand",
+      "category": "graph",
+      "name": "Quantified path pattern to VarExpand",
+      "description": "Rewrite Repeat(Trail/Walk/Acyclic) plans for single-relationship QPPs whose inner variables are not needed into the cheaper VarExpand (enabling pruning var-expand)."
+    },
+    {
+      "id": "graph.qpp-boundary-predicates",
+      "category": "graph",
+      "name": "QPP boundary predicate copying",
+      "description": "Copy predicates on QPP inner boundary nodes to the juxtaposed outer nodes (and move boundary-only predicates out of selective path patterns) so they can be solved before the traversal."
+    },
+    {
+      "id": "graph.label-scan-join",
+      "category": "graph",
+      "name": "Label check via hash join with label scan",
+      "description": "Solve a residual HasLabels predicate by NodeHashJoin with a NodeByLabelScan instead of filtering row by row."
+    },
+    {
+      "id": "graph.multi-label-scan",
+      "category": "graph",
+      "name": "Multi-label / multi-type token-index scans",
+      "description": "Intersection, union and subtraction label scans and union relationship-type scans executed directly on the token lookup index."
+    },
+    {
+      "id": "graph.bfs-depth-reuse",
+      "category": "graph",
+      "name": "BFS depth reuse",
+      "description": "Reuse the depth emitted by a BFS var-length expand to replace min(length(path)) aggregations and remove sorts / aggregations made redundant by BFS order."
+    },
+    {
+      "id": "graph.selective-path-nfa",
+      "category": "graph",
+      "name": "Selective path patterns via NFA",
+      "description": "Compile GQL SHORTEST/ANY selective path patterns (incl. QPPs) into an NFA executed by a StatefulShortestPath operator, with predicates inlined as transitions and large quantifiers turned into length pre-filters."
+    },
+    {
+      "id": "graph.shortest-fixed-length",
+      "category": "graph",
+      "name": "Fixed-length shortest-path elimination",
+      "description": "Drop shortest-path selectors/algorithms when the pattern is of fixed length."
+    },
+    {
+      "id": "graph.merge-specialize",
+      "category": "graph",
+      "name": "MERGE specialization",
+      "description": "Rewrite generic Merge plans into specialised operators for relationship MERGE between bound nodes and MERGE on a uniquely-indexed node."
+    },
+    {
+      "id": "graph.limit-before-count",
+      "category": "graph",
+      "name": "Limit before count comparison",
+      "description": "When a count is only compared against a constant, stop producing rows once the threshold is passed."
+    },
+    {
+      "id": "graph.collect-distinct",
+      "category": "graph",
+      "name": "Collect-distinct specialisation",
+      "description": "Use dedicated collect-distinct aggregators (incl. for node/relationship ids) and upgrade collect to collect(DISTINCT) when downstream use is order/duplicate-insensitive."
+    },
+    {
+      "id": "graph.into-vs-all-heuristic",
+      "category": "graph",
+      "name": "Expand(Into) vs Expand(All) cardinality heuristic",
+      "description": "Annotate VarExpand/Repeat/StatefulShortestPath Into plans to avoid them when the source has more than one row (prevents CartesianProduct+Into explosions under overestimation)."
+    },
+    {
+      "id": "graph.tx-batching",
+      "category": "graph",
+      "name": "Transactional batching analysis",
+      "description": "For CALL {...} IN TRANSACTIONS, detect disjointness so batches can run concurrently (disjointBy) and remove eagerness proven unnecessary."
+    },
+    {
+      "id": "proj.cached-properties",
+      "category": "proj",
+      "name": "Cached property reads",
+      "description": "Read each entity property at most once per row (or take it from an index) and reuse it via row-level cache slots."
+    },
+    {
+      "id": "access.search-index",
+      "category": "access",
+      "name": "Vector / fulltext SEARCH leaf planning",
+      "description": "Prioritised planning of ANN vector and fulltext index searches for SEARCH sub-clauses, with implied IS NOT NULL predicates solved by the index."
+    }
+  ]
+}
