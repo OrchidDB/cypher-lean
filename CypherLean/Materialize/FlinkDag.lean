@@ -1,0 +1,817 @@
+import CypherLean.Materialize.Split
+
+/-!
+# Multi-Query Flink DAG IR, Common Subplan Elimination, and Sink Coalescing
+
+Compiles multiple `Sql.Select` queries into **one unified, optimized Flink SQL DAG**
+(`FlinkDag`) plus a list of residual PostgreSQL queries (`MultiSplitPlan`):
+
+1. **Common Subplan Elimination (CSE / Hash-Consing)**:
+   Identical `scan`, `filter`, `project`, `temporalJoin`, `tumbleAgg`, and
+   `upsertAgg` subplans across queries share a single `NodeId` in `FlinkDag.nodes`.
+   Nodes with fan-out ≥ 2 are rendered as `CREATE TEMPORARY VIEW`s feeding a
+   single `BEGIN STATEMENT SET; ... END;` Flink job.
+2. **Column-Union Sink Coalescing**:
+   Multiple `project` sinks over the same upstream `FlinkPlan` merge into a single
+   shared materialized PostgreSQL table carrying the union of their columns
+   (preserving PKs and event time).
+3. **Disjunctive Filter Merging** (optional, enabled by default):
+   Two filtered streams `filter P1 base` and `filter P2 base` over the same base
+   merge into a single `filter (P1 OR P2) base` sink, pushing `P1` and `P2` into
+   each query's residual PostgreSQL `WHERE` clause.
+4. **Tumble-Window Aggregate Coalescing**:
+   Multiple `tumbleAgg` sinks sharing `(input, timeCol, windowSizeMs, groupKeys)`
+   merge into one Flink tumbling-window operator and one shared sink table,
+   deduplicating identical `PartialAgg`s across queries.
+-/
+
+namespace CypherLean.Materialize
+
+open CypherLean Sql
+
+abbrev NodeId := Nat
+
+/-! ## Complete structural equality for CSE -/
+
+mutual
+partial def sqlExprBeq : Sql.Expr → Sql.Expr → Bool
+  | .col l1 p1 c1, .col l2 p2 c2 => l1 == l2 && p1 == p2 && c1 == c2
+  | .lit v1, .lit v2 => v1 == v2
+  | .cmp o1 a1 b1, .cmp o2 a2 b2 => o1 == o2 && sqlExprBeq a1 a2 && sqlExprBeq b1 b2
+  | .arith o1 a1 b1, .arith o2 a2 b2 => o1 == o2 && sqlExprBeq a1 a2 && sqlExprBeq b1 b2
+  | .and a1 b1, .and a2 b2 => sqlExprBeq a1 a2 && sqlExprBeq b1 b2
+  | .or a1 b1, .or a2 b2 => sqlExprBeq a1 a2 && sqlExprBeq b1 b2
+  | .not a1, .not a2 => sqlExprBeq a1 a2
+  | .isNull a1, .isNull a2 => sqlExprBeq a1 a2
+  | .isNotNull a1, .isNotNull a2 => sqlExprBeq a1 a2
+  | .caseWhen arms1 d1, .caseWhen arms2 d2 =>
+    sqlExprPairListBeq arms1 arms2 && sqlExprBeq d1 d2
+  | .size a1, .size a2 => sqlExprBeq a1 a2
+  | .abs a1, .abs a2 => sqlExprBeq a1 a2
+  | .strPred o1 a1 b1, .strPred o2 a2 b2 => o1 == o2 && sqlExprBeq a1 a2 && sqlExprBeq b1 b2
+  | .fn n1 xs1, .fn n2 xs2 => n1 == n2 && sqlExprListBeq xs1 xs2
+  | .countStar, .countStar => true
+  | .agg f1 a1, .agg f2 a2 => f1 == f2 && sqlExprBeq a1 a2
+  | .array xs1, .array xs2 => sqlExprListBeq xs1 xs2
+  | _, _ => false
+
+partial def sqlExprListBeq : List Sql.Expr → List Sql.Expr → Bool
+  | [], [] => true
+  | a :: as, b :: bs => sqlExprBeq a b && sqlExprListBeq as bs
+  | _, _ => false
+
+partial def sqlExprPairListBeq : List (Sql.Expr × Sql.Expr) → List (Sql.Expr × Sql.Expr) → Bool
+  | [], [] => true
+  | (a1, b1) :: xs, (a2, b2) :: ys =>
+    sqlExprBeq a1 a2 && sqlExprBeq b1 b2 && sqlExprPairListBeq xs ys
+  | _, _ => false
+end
+
+def sqlNamedExprListBeq : List (Sql.Expr × String) → List (Sql.Expr × String) → Bool
+  | [], [] => true
+  | (e1, n1) :: xs, (e2, n2) :: ys =>
+    n1 == n2 && sqlExprBeq e1 e2 && sqlNamedExprListBeq xs ys
+  | _, _ => false
+
+def partialAggBeq : PartialAgg → PartialAgg → Bool
+  | .countStar, .countStar => true
+  | .count a, .count b => sqlExprBeq a b
+  | .sum a, .sum b => sqlExprBeq a b
+  | .min a, .min b => sqlExprBeq a b
+  | .max a, .max b => sqlExprBeq a b
+  | _, _ => false
+
+def partialAggNamedListBeq : List (PartialAgg × String) → List (PartialAgg × String) → Bool
+  | [], [] => true
+  | (a1, n1) :: xs, (a2, n2) :: ys =>
+    n1 == n2 && partialAggBeq a1 a2 && partialAggNamedListBeq xs ys
+  | _, _ => false
+
+def flinkPlanBeq : FlinkPlan → FlinkPlan → Bool
+  | .scan t1, .scan t2 => t1 == t2
+  | .filter p1 i1, .filter p2 i2 => sqlExprBeq p1 p2 && flinkPlanBeq i1 i2
+  | .project it1 i1, .project it2 i2 => sqlNamedExprListBeq it1 it2 && flinkPlanBeq i1 i2
+  | .temporalJoin l1 p1 b1 rt1 pk1 bk1 ex1 po1 bo1,
+    .temporalJoin l2 p2 b2 rt2 pk2 bk2 ex2 po2 bo2 =>
+    l1 == l2 && b1 == b2 && rt1 == rt2 && bk1 == bk2 &&
+    po1 == po2 && bo1 == bo2 &&
+    sqlExprListBeq pk1 pk2 && sqlExprListBeq ex1 ex2 && flinkPlanBeq p1 p2
+  | .tumbleAgg i1 rt1 sz1 gk1 ag1, .tumbleAgg i2 rt2 sz2 gk2 ag2 =>
+    rt1 == rt2 && sz1 == sz2 &&
+    sqlNamedExprListBeq gk1 gk2 && partialAggNamedListBeq ag1 ag2 && flinkPlanBeq i1 i2
+  | .upsertAgg i1 gk1 ag1, .upsertAgg i2 gk2 ag2 =>
+    sqlNamedExprListBeq gk1 gk2 && partialAggNamedListBeq ag1 ag2 && flinkPlanBeq i1 i2
+  | .dedup i1 pk1 rt1 kl1, .dedup i2 pk2 rt2 kl2 =>
+    pk1 == pk2 && rt1 == rt2 && kl1 == kl2 && flinkPlanBeq i1 i2
+  | .temporalJoinView l1 p1 b1 rt1 pk1 bk1 ex1 po1 bo1,
+    .temporalJoinView l2 p2 b2 rt2 pk2 bk2 ex2 po2 bo2 =>
+    l1 == l2 && rt1 == rt2 && bk1 == bk2 && po1 == po2 && bo1 == bo2 &&
+    sqlExprListBeq pk1 pk2 && sqlExprListBeq ex1 ex2 && flinkPlanBeq p1 p2 && flinkPlanBeq b1 b2
+  | .intervalJoin l1 p1 r1 lt1 rt1 lo1 hi1 lk1 rk1 ex1 po1 bo1,
+    .intervalJoin l2 p2 r2 lt2 rt2 lo2 hi2 lk2 rk2 ex2 po2 bo2 =>
+    l1 == l2 && lt1 == lt2 && rt1 == rt2 && lo1 == lo2 && hi1 == hi2 &&
+    po1 == po2 && bo1 == bo2 &&
+    sqlExprListBeq lk1 lk2 && sqlExprListBeq rk1 rk2 && sqlExprListBeq ex1 ex2 &&
+    flinkPlanBeq p1 p2 && flinkPlanBeq r1 r2
+  | .streamJoin l1 p1 r1 on1 po1 bo1, .streamJoin l2 p2 r2 on2 po2 bo2 =>
+    l1 == l2 && po1 == po2 && bo1 == bo2 && sqlExprListBeq on1 on2 &&
+    flinkPlanBeq p1 p2 && flinkPlanBeq r1 r2
+  | .windowAgg i1 rt1 sp1 gk1 ag1, .windowAgg i2 rt2 sp2 gk2 ag2 =>
+    rt1 == rt2 && sp1 == sp2 && sqlNamedExprListBeq gk1 gk2 &&
+    partialAggNamedListBeq ag1 ag2 && flinkPlanBeq i1 i2
+  | .topN i1 pk1 ob1 lim1, .topN i2 pk2 ob2 lim2 =>
+    pk1 == pk2 && ob1 == ob2 && lim1 == lim2 && flinkPlanBeq i1 i2
+  | _, _ => false
+
+/-! ## Shared Flink DAG Representation -/
+
+/-- A node operation in a shared Flink DAG, referencing upstream nodes by `NodeId`. -/
+inductive DagOp where
+  | scan (table : String)
+  | filter (pred : Sql.Expr) (input : NodeId)
+  | project (items : List (Sql.Expr × String)) (input : NodeId)
+  | temporalJoin
+      (isLeft : Bool)
+      (probe : NodeId)
+      (buildTable : String)
+      (probeTimeCol : String)
+      (probeKeys : List Sql.Expr)
+      (buildKeys : List String)
+      (extraOn : List Sql.Expr)
+      (probeOut : List (String × String))
+      (buildOut : List (String × String))
+  | tumbleAgg
+      (input : NodeId)
+      (timeCol : String)
+      (windowSizeMs : Nat)
+      (groupKeys : List (Sql.Expr × String))
+      (aggs : List (PartialAgg × String))
+  | upsertAgg
+      (input : NodeId)
+      (groupKeys : List (Sql.Expr × String))
+      (aggs : List (PartialAgg × String))
+  | dedup
+      (input : NodeId)
+      (partitionKeys : List String)
+      (timeCol : String)
+      (keepLast : Bool)
+  | temporalJoinView
+      (isLeft : Bool)
+      (probe : NodeId)
+      (build : NodeId)
+      (probeTimeCol : String)
+      (probeKeys : List Sql.Expr)
+      (buildKeys : List String)
+      (extraOn : List Sql.Expr)
+      (probeOut : List (String × String))
+      (buildOut : List (String × String))
+  | intervalJoin
+      (isLeft : Bool)
+      (left : NodeId)
+      (right : NodeId)
+      (leftTimeCol : String)
+      (rightTimeCol : String)
+      (lowerMs : Int)
+      (upperMs : Int)
+      (leftKeys : List Sql.Expr)
+      (rightKeys : List Sql.Expr)
+      (extraOn : List Sql.Expr)
+      (leftOut : List (String × String))
+      (rightOut : List (String × String))
+  | streamJoin
+      (isLeft : Bool)
+      (left : NodeId)
+      (right : NodeId)
+      (onPreds : List Sql.Expr)
+      (leftOut : List (String × String))
+      (rightOut : List (String × String))
+  | windowAgg
+      (input : NodeId)
+      (timeCol : String)
+      (spec : WindowSpec)
+      (groupKeys : List (Sql.Expr × String))
+      (aggs : List (PartialAgg × String))
+  | topN
+      (input : NodeId)
+      (partitionKeys : List String)
+      (orderBy : List (String × GraphIR.SortDir))
+      (limit : Nat)
+
+def dagOpBeq : DagOp → DagOp → Bool
+  | .scan t1, .scan t2 => t1 == t2
+  | .filter p1 i1, .filter p2 i2 => i1 == i2 && sqlExprBeq p1 p2
+  | .project it1 i1, .project it2 i2 => i1 == i2 && sqlNamedExprListBeq it1 it2
+  | .temporalJoin l1 p1 b1 rt1 pk1 bk1 ex1 po1 bo1,
+    .temporalJoin l2 p2 b2 rt2 pk2 bk2 ex2 po2 bo2 =>
+    l1 == l2 && p1 == p2 && b1 == b2 && rt1 == rt2 && bk1 == bk2 &&
+    po1 == po2 && bo1 == bo2 && sqlExprListBeq pk1 pk2 && sqlExprListBeq ex1 ex2
+  | .tumbleAgg i1 rt1 sz1 gk1 ag1, .tumbleAgg i2 rt2 sz2 gk2 ag2 =>
+    i1 == i2 && rt1 == rt2 && sz1 == sz2 &&
+    sqlNamedExprListBeq gk1 gk2 && partialAggNamedListBeq ag1 ag2
+  | .upsertAgg i1 gk1 ag1, .upsertAgg i2 gk2 ag2 =>
+    i1 == i2 && sqlNamedExprListBeq gk1 gk2 && partialAggNamedListBeq ag1 ag2
+  | .dedup i1 pk1 rt1 kl1, .dedup i2 pk2 rt2 kl2 =>
+    i1 == i2 && pk1 == pk2 && rt1 == rt2 && kl1 == kl2
+  | .temporalJoinView l1 p1 b1 rt1 pk1 bk1 ex1 po1 bo1,
+    .temporalJoinView l2 p2 b2 rt2 pk2 bk2 ex2 po2 bo2 =>
+    l1 == l2 && p1 == p2 && b1 == b2 && rt1 == rt2 && bk1 == bk2 &&
+    po1 == po2 && bo1 == bo2 && sqlExprListBeq pk1 pk2 && sqlExprListBeq ex1 ex2
+  | .intervalJoin l1 p1 r1 lt1 rt1 lo1 hi1 lk1 rk1 ex1 po1 bo1,
+    .intervalJoin l2 p2 r2 lt2 rt2 lo2 hi2 lk2 rk2 ex2 po2 bo2 =>
+    l1 == l2 && p1 == p2 && r1 == r2 && lt1 == lt2 && rt1 == rt2 &&
+    lo1 == lo2 && hi1 == hi2 && po1 == po2 && bo1 == bo2 &&
+    sqlExprListBeq lk1 lk2 && sqlExprListBeq rk1 rk2 && sqlExprListBeq ex1 ex2
+  | .streamJoin l1 p1 r1 on1 po1 bo1, .streamJoin l2 p2 r2 on2 po2 bo2 =>
+    l1 == l2 && p1 == p2 && r1 == r2 && po1 == po2 && bo1 == bo2 && sqlExprListBeq on1 on2
+  | .windowAgg i1 rt1 sp1 gk1 ag1, .windowAgg i2 rt2 sp2 gk2 ag2 =>
+    i1 == i2 && rt1 == rt2 && sp1 == sp2 &&
+    sqlNamedExprListBeq gk1 gk2 && partialAggNamedListBeq ag1 ag2
+  | .topN i1 pk1 ob1 lim1, .topN i2 pk2 ob2 lim2 =>
+    i1 == i2 && pk1 == pk2 && ob1 == ob2 && lim1 == lim2
+  | _, _ => false
+
+/-- Upstream `NodeId` inputs of a `DagOp`. -/
+def DagOp.inputs : DagOp → List NodeId
+  | .scan _ => []
+  | .filter _ i => [i]
+  | .project _ i => [i]
+  | .temporalJoin _ p _ _ _ _ _ _ _ => [p]
+  | .tumbleAgg i _ _ _ _ => [i]
+  | .upsertAgg i _ _ => [i]
+  | .dedup i _ _ _ => [i]
+  | .temporalJoinView _ p b _ _ _ _ _ _ => [p, b]
+  | .intervalJoin _ l r _ _ _ _ _ _ _ _ _ => [l, r]
+  | .streamJoin _ l r _ _ _ => [l, r]
+  | .windowAgg i _ _ _ _ => [i]
+  | .topN i _ _ _ => [i]
+
+/-- A materialized PostgreSQL sink fed by `nodeId` in the Flink DAG. -/
+structure DagSink where
+  nodeId : NodeId
+  spec : SinkSpec
+
+/-- A topologically-ordered, deduplicated Flink SQL DAG.
+Invariant: for every node at index `i`, every `j ∈ (nodes[i]).inputs` satisfies `j < i`. -/
+structure FlinkDag where
+  nodes : Array DagOp := #[]
+  sinks : List DagSink := []
+
+/-- Result of compiling multiple `Sql.Select` queries into one optimized Flink DAG
+plus residual PostgreSQL queries (1-to-1 with the input queries). -/
+structure MultiSplitPlan where
+  dag : FlinkDag
+  postgresQueries : List Sql.Select
+
+/-! ## Hash-Consing (Common Subplan Elimination) -/
+
+/-- Find an existing structurally-identical `DagOp` in `dag.nodes`. -/
+def FlinkDag.findOp? (dag : FlinkDag) (op : DagOp) : Option NodeId :=
+  dag.nodes.findIdx? (dagOpBeq · op)
+
+/-- Intern a `DagOp` into `dag`, returning its existing `NodeId` if already present
+(CSE) or appending it as a new node. -/
+def FlinkDag.intern (dag : FlinkDag) (op : DagOp) : FlinkDag × NodeId :=
+  match dag.findOp? op with
+  | some id => (dag, id)
+  | none =>
+    let id := dag.nodes.size
+    ({ dag with nodes := dag.nodes.push op }, id)
+
+/-- Insert a `FlinkPlan` bottom-up into `dag` with automatic CSE. -/
+def FlinkDag.insertPlan (dag : FlinkDag) : FlinkPlan → FlinkDag × NodeId
+  | .scan t => dag.intern (.scan t)
+  | .filter pred input =>
+    let (dag1, inId) := dag.insertPlan input
+    dag1.intern (.filter pred inId)
+  | .project items input =>
+    let (dag1, inId) := dag.insertPlan input
+    dag1.intern (.project items inId)
+  | .temporalJoin isLeft probe buildTable probeTimeCol probeKeys buildKeys extraOn probeOut buildOut =>
+    let (dag1, pId) := dag.insertPlan probe
+    dag1.intern (.temporalJoin isLeft pId buildTable probeTimeCol probeKeys buildKeys extraOn probeOut buildOut)
+  | .tumbleAgg input timeCol windowSizeMs groupKeys aggs =>
+    let (dag1, inId) := dag.insertPlan input
+    dag1.intern (.tumbleAgg inId timeCol windowSizeMs groupKeys aggs)
+  | .upsertAgg input groupKeys aggs =>
+    let (dag1, inId) := dag.insertPlan input
+    dag1.intern (.upsertAgg inId groupKeys aggs)
+  | .dedup input pk rt keepLast =>
+    let (dag1, inId) := dag.insertPlan input
+    dag1.intern (.dedup inId pk rt keepLast)
+  | .temporalJoinView isLeft probe build rt pk bk ex po bo =>
+    let (dag1, pId) := dag.insertPlan probe
+    let (dag2, bId) := dag1.insertPlan build
+    dag2.intern (.temporalJoinView isLeft pId bId rt pk bk ex po bo)
+  | .intervalJoin isLeft left right lt rt lo hi lk rk ex po bo =>
+    let (dag1, lId) := dag.insertPlan left
+    let (dag2, rId) := dag1.insertPlan right
+    dag2.intern (.intervalJoin isLeft lId rId lt rt lo hi lk rk ex po bo)
+  | .streamJoin isLeft left right onPreds po bo =>
+    let (dag1, lId) := dag.insertPlan left
+    let (dag2, rId) := dag1.insertPlan right
+    dag2.intern (.streamJoin isLeft lId rId onPreds po bo)
+  | .windowAgg input rt spec gk ag =>
+    let (dag1, inId) := dag.insertPlan input
+    dag1.intern (.windowAgg inId rt spec gk ag)
+  | .topN input pk ob lim =>
+    let (dag1, inId) := dag.insertPlan input
+    dag1.intern (.topN inId pk ob lim)
+
+/-- Count how many downstream nodes and sinks reference each `NodeId` (fan-out).
+Nodes with fan-out ≥ 2 are rendered as shared `CREATE TEMPORARY VIEW`s in Flink SQL. -/
+def FlinkDag.refCounts (dag : FlinkDag) : Array Nat :=
+  let init := Array.replicate dag.nodes.size 0
+  let afterNodes := dag.nodes.foldl (fun counts op =>
+    op.inputs.foldl (fun cs id =>
+      if h : id < cs.size then cs.set id (cs[id] + 1) else cs) counts) init
+  dag.sinks.foldl (fun cs s =>
+    if h : s.nodeId < cs.size then cs.set s.nodeId (cs[s.nodeId] + 1) else cs) afterNodes
+
+/-- Reconstruct the `FlinkPlan` denoted by `id` in `dag` (using `fuel` for termination). -/
+def FlinkDag.toPlanAux (dag : FlinkDag) : Nat → NodeId → Option FlinkPlan
+  | 0, _ => none
+  | fuel + 1, id =>
+    match dag.nodes[id]? with
+    | none => none
+    | some (.scan t) => some (.scan t)
+    | some (.filter pred inId) => do
+      let inp ← dag.toPlanAux fuel inId
+      pure (.filter pred inp)
+    | some (.project items inId) => do
+      let inp ← dag.toPlanAux fuel inId
+      pure (.project items inp)
+    | some (.temporalJoin isLeft pId bTbl rt pk bk ex po bo) => do
+      let inp ← dag.toPlanAux fuel pId
+      pure (.temporalJoin isLeft inp bTbl rt pk bk ex po bo)
+    | some (.tumbleAgg inId rt sz gk ag) => do
+      let inp ← dag.toPlanAux fuel inId
+      pure (.tumbleAgg inp rt sz gk ag)
+    | some (.upsertAgg inId gk ag) => do
+      let inp ← dag.toPlanAux fuel inId
+      pure (.upsertAgg inp gk ag)
+    | some (.dedup inId pk rt keepLast) => do
+      let inp ← dag.toPlanAux fuel inId
+      pure (.dedup inp pk rt keepLast)
+    | some (.temporalJoinView isLeft pId bId rt pk bk ex po bo) => do
+      let p ← dag.toPlanAux fuel pId
+      let b ← dag.toPlanAux fuel bId
+      pure (.temporalJoinView isLeft p b rt pk bk ex po bo)
+    | some (.intervalJoin isLeft lId rId lt rt lo hi lk rk ex po bo) => do
+      let l ← dag.toPlanAux fuel lId
+      let r ← dag.toPlanAux fuel rId
+      pure (.intervalJoin isLeft l r lt rt lo hi lk rk ex po bo)
+    | some (.streamJoin isLeft lId rId onPreds po bo) => do
+      let l ← dag.toPlanAux fuel lId
+      let r ← dag.toPlanAux fuel rId
+      pure (.streamJoin isLeft l r onPreds po bo)
+    | some (.windowAgg inId rt spec gk ag) => do
+      let inp ← dag.toPlanAux fuel inId
+      pure (.windowAgg inp rt spec gk ag)
+    | some (.topN inId pk ob lim) => do
+      let inp ← dag.toPlanAux fuel inId
+      pure (.topN inp pk ob lim)
+
+def FlinkDag.toPlan (dag : FlinkDag) (id : NodeId) : Option FlinkPlan :=
+  dag.toPlanAux (id + 1) id
+
+/-- All source table names referenced by `scan` and `temporalJoin` nodes in `dag` (deduplicated). -/
+def FlinkDag.sourceTables (dag : FlinkDag) : List String :=
+  dag.nodes.foldl (fun acc op =>
+    let add (xs : List String) (t : String) := if xs.contains t then xs else xs ++ [t]
+    match op with
+    | .scan t => add acc t
+    | .temporalJoin _ _ bTbl _ _ _ _ _ _ => add acc bTbl
+    | _ => acc) []
+
+/-! ## Single-Pass DAG Operational Semantics -/
+
+/-- Evaluate a single `DagOp` given the DAG nodes and already-computed outputs of earlier nodes `env`. -/
+def evalDagOp {α : Type} [Scalar α] [DecidableEq α]
+    (m : Mapping) (db : Tables α) (tsOf : Option α → Option Int) (watermark : Option Int)
+    (dagNodes : Array DagOp) (env : Array (List (Row α))) : DagOp → List (Row α)
+  | .scan table => db table
+  | .filter pred inId =>
+    let rows := env.getD inId []
+    rows.filter fun r => isTrue (Sql.evalExpr db [[r]] [] pred)
+  | .project items inId =>
+    let rows := env.getD inId []
+    rows.map fun r =>
+      rowOfPairs (items.map fun (e, name) => (name, Sql.evalExpr db [[r]] [] e))
+  | .temporalJoin isLeft pId buildTable probeTimeCol probeKeys buildKeys extraOn probeOut buildOut =>
+    let buildTimeCol := (tableStreamMeta m buildTable).watermark.map (·.column)
+    let pRows := env.getD pId []
+    pRows.flatMap fun p =>
+      let pkVals := probeKeys.map fun e => Sql.evalExpr db [[p]] [] e
+      let probeTs := tsOf (p probeTimeCol)
+      let candidates := temporalLookup (db buildTable) buildKeys pkVals buildTimeCol tsOf probeTs
+      let matched := candidates.filter fun b => Sql.holdsAll db [[p, b]] extraOn
+      if matched.isEmpty && isLeft then
+        [rowOfPairs (probeOut.map (fun (src, dst) => (dst, p src)) ++
+                     buildOut.map (fun (_, dst) => (dst, none)))]
+      else
+        matched.map fun b =>
+          rowOfPairs (probeOut.map (fun (src, dst) => (dst, p src)) ++
+                      buildOut.map (fun (src, dst) => (dst, b src)))
+  | .tumbleAgg inId timeCol windowSizeMs groupKeys aggs =>
+    let rows := env.getD inId []
+    let stamped : List (Int × Int × List (Option α) × Row α) :=
+      rows.filterMap fun r =>
+        match tsOf (r timeCol) with
+        | some t =>
+          let ws := winStart t windowSizeMs
+          let we := ws + Int.ofNat windowSizeMs
+          let gVals := groupKeys.map fun (e, _) => Sql.evalExpr db [[r]] [] e
+          some (ws, we, gVals, r)
+        | none => none
+    let groups := groupBy (fun x => (x.1, x.2.1, x.2.2.1)) stamped
+    groups.filterMap fun grp =>
+      match grp with
+      | [] => none
+      | (ws, we, gVals, _) :: _ =>
+        if windowClosed watermark we then
+          let gRows := grp.map (·.2.2.2)
+          let keyPairs := (groupKeys.map (·.2)).zip gVals
+          let aggPairs := aggs.map fun (a, name) => (name, evalPartialAgg db gRows a)
+          some (rowOfPairs (
+            [("window_start", Scalar.ofLit (.int ws)),
+             ("window_end", Scalar.ofLit (.int we)),
+             ("window_time", Scalar.ofLit (.int (we - 1)))] ++
+            keyPairs ++ aggPairs))
+        else none
+  | .upsertAgg inId groupKeys aggs =>
+    let rows := env.getD inId []
+    if groupKeys.isEmpty then
+      let aggPairs := aggs.map fun (a, name) => (name, evalPartialAgg db rows a)
+      [rowOfPairs ([("__pk", Scalar.ofLit (.int 1))] ++ aggPairs)]
+    else
+      let groups := groupBy (fun r => groupKeys.map fun (e, _) => Sql.evalExpr db [[r]] [] e) rows
+      groups.filterMap fun grp =>
+        match grp with
+        | [] => none
+        | r0 :: _ =>
+          let gVals := groupKeys.map fun (e, _) => Sql.evalExpr db [[r0]] [] e
+          let keyPairs := (groupKeys.map (·.2)).zip gVals
+          let aggPairs := aggs.map fun (a, name) => (name, evalPartialAgg db grp a)
+          some (rowOfPairs (keyPairs ++ aggPairs))
+  | .dedup inId partitionKeys timeCol keepLast =>
+    let rows := env.getD inId []
+    let groups := groupBy (fun r => partitionKeys.map r) rows
+    groups.filterMap fun grp =>
+      grp.foldl (fun best r =>
+        match best, tsOf (r timeCol) with
+        | none, some rt => some (rt, r)
+        | some (bestT, _), some rt =>
+          if keepLast then (if bestT ≤ rt then some (rt, r) else best)
+          else (if rt < bestT then some (rt, r) else best)
+        | none, none => some (0, r)
+        | some _, none => best) none |>.map (·.2)
+  | .temporalJoinView isLeft pId bId probeTimeCol probeKeys buildKeys extraOn probeOut buildOut =>
+    let (buildRows, buildTimeCol) :=
+      match dagNodes[bId]? with
+      | some (.dedup rawId _ btc true) => (env.getD rawId [], some btc)
+      | _ => (env.getD bId [], none)
+    evalTemporalJoinRows db tsOf isLeft (env.getD pId []) buildRows
+      probeTimeCol buildTimeCol probeKeys buildKeys extraOn probeOut buildOut
+  | .intervalJoin isLeft lId rId leftTimeCol rightTimeCol lowerMs upperMs leftKeys rightKeys extraOn leftOut rightOut =>
+    let lRows := env.getD lId []
+    let rRows := env.getD rId []
+    lRows.flatMap fun l =>
+      let lKeyVals := leftKeys.map fun e => Sql.evalExpr db [[l]] [] e
+      let lTs := tsOf (l leftTimeCol)
+      let matched := rRows.filter fun r =>
+        let rKeyVals := rightKeys.map fun e => Sql.evalExpr db [[r]] [] e
+        let keyOk := keyEq lKeyVals rKeyVals
+        let timeOk :=
+          match lTs, tsOf (r rightTimeCol) with
+          | some lt, some rt => decide (lt + lowerMs ≤ rt && rt ≤ lt + upperMs)
+          | _, _ => false
+        keyOk && timeOk && Sql.holdsAll db [[l, r]] extraOn
+      if matched.isEmpty && isLeft then
+        [rowOfPairs (leftOut.map (fun (src, dst) => (dst, l src)) ++
+                     rightOut.map (fun (_, dst) => (dst, none)))]
+      else
+        matched.map fun r =>
+          rowOfPairs (leftOut.map (fun (src, dst) => (dst, l src)) ++
+                      rightOut.map (fun (src, dst) => (dst, r src)))
+  | .streamJoin isLeft lId rId onPreds leftOut rightOut =>
+    let lRows := env.getD lId []
+    let rRows := env.getD rId []
+    lRows.flatMap fun l =>
+      let matched := rRows.filter fun r => Sql.holdsAll db [[l, r]] onPreds
+      if matched.isEmpty && isLeft then
+        [rowOfPairs (leftOut.map (fun (src, dst) => (dst, l src)) ++
+                     rightOut.map (fun (_, dst) => (dst, none)))]
+      else
+        matched.map fun r =>
+          rowOfPairs (leftOut.map (fun (src, dst) => (dst, l src)) ++
+                      rightOut.map (fun (src, dst) => (dst, r src)))
+  | .windowAgg inId timeCol spec groupKeys aggs =>
+    let rows := env.getD inId []
+    let stamped : List (Int × Int × List (Option α) × Row α) :=
+      rows.flatMap fun r =>
+        match tsOf (r timeCol) with
+        | some t =>
+          let gVals := groupKeys.map fun (e, _) => Sql.evalExpr db [[r]] [] e
+          (spec.windowsFor t).map fun (ws, we) => (ws, we, gVals, r)
+        | none => []
+    let groups := groupBy (fun x => (x.1, x.2.1, x.2.2.1)) stamped
+    groups.filterMap fun grp =>
+      match grp with
+      | [] => none
+      | (ws, we, gVals, _) :: _ =>
+        if windowClosed watermark we then
+          let gRows := grp.map (·.2.2.2)
+          let keyPairs := (groupKeys.map (·.2)).zip gVals
+          let aggPairs := aggs.map fun (a, name) => (name, evalPartialAgg db gRows a)
+          some (rowOfPairs (
+            [("window_start", Scalar.ofLit (.int ws)),
+             ("window_end", Scalar.ofLit (.int we)),
+             ("window_time", Scalar.ofLit (.int (we - 1)))] ++
+            keyPairs ++ aggPairs))
+        else none
+  | .topN inId partitionKeys orderBy limit =>
+    let rows := env.getD inId []
+    let groups := groupBy (fun r => partitionKeys.map r) rows
+    let sortDirs := orderBy.map fun (_, d) => (d, GraphIR.NullsOrder.last)
+    groups.flatMap fun grp =>
+      let sorted := sortBy (fun a b =>
+        cmpKeys sortDirs (orderBy.map fun (c, _) => a c) (orderBy.map fun (c, _) => b c) == .lt) grp
+      let top := sorted.take limit
+      (top.zip (List.range top.length)).map fun (r, idx) =>
+        fun c => if c == "__rn" then some (Scalar.ofNat (idx + 1)) else r c
+
+/-- Evaluate every node in `dag` once in topological order. -/
+def evalDagAt {α : Type} [Scalar α] [DecidableEq α]
+    (m : Mapping) (db : Tables α) (tsOf : Option α → Option Int) (watermark : Option Int)
+    (dag : FlinkDag) : Array (List (Row α)) :=
+  dag.nodes.foldl (fun env op => env.push (evalDagOp m db tsOf watermark dag.nodes env op)) #[]
+
+/-- Materialize all sinks of `dag` into `db`. -/
+def withMaterializedDag {α : Type} [Scalar α] [DecidableEq α]
+    (m : Mapping) (db : Tables α) (tsOf : Option α → Option Int) (watermark : Option Int)
+    (dag : FlinkDag) : Tables α :=
+  let env := evalDagAt m db tsOf watermark dag
+  dag.sinks.foldl (fun curDb s => withMaterialized curDb s.spec.tableName (env.getD s.nodeId [])) db
+
+/-- Evaluate a `MultiSplitPlan` at `watermark`:
+1. Execute the single unified `FlinkDag` once and write all materialized sinks into Postgres.
+2. Evaluate each residual PostgreSQL query against the updated database. -/
+def evalMultiSplitAt {α : Type} [Scalar α] [DecidableEq α]
+    (m : Mapping) (db : Tables α) (tsOf : Option α → Option Int) (watermark : Option Int)
+    (mp : MultiSplitPlan) : List (List (Sql.OutRow α)) :=
+  let db' := withMaterializedDag m db tsOf watermark mp.dag
+  mp.postgresQueries.map (Sql.evalQuery db')
+
+/-! ## Multi-Query Optimization: Sink Coalescing & DAG Compilation -/
+
+/-- Configuration for multi-query partial materialization. -/
+structure MultiSplitConfig where
+  /-- Prefix for shared materialized sink tables. -/
+  sinkPrefix : String := "flink_mat_"
+  /-- Optional tumbling window size (ms) for `GROUP BY` queries. -/
+  tumbleWindowMs : Option Nat := none
+  /-- Optional generalized Windowing TVF (`TUMBLE`, `HOP`, `CUMULATE`). -/
+  windowSpec : Option WindowSpec := none
+  /-- Allow unwindowed `upsertAgg` when no window is configured. -/
+  allowUpsertAgg : Bool := false
+  /-- Allow stream-to-stream joins inside Flink (`intervalJoin` / `streamJoin`). -/
+  allowStreamToStreamJoin : Bool := false
+  /-- Merge two filtered streams `filter P1 base` and `filter P2 base` into one
+  `filter (P1 OR P2) base` sink, pushing `P1`/`P2` into residual Postgres `WHERE`. -/
+  mergeDisjunctiveFilters : Bool := true
+  deriving Repr, DecidableEq
+
+/-- Replace table name `oldTbl` with `newTbl` and optionally rename level-0 pos-0 columns
+and prepend extra `WHERE` predicates in a residual PostgreSQL `Sql.Select`. -/
+def rewriteResidualSelect (oldTbl newTbl : String)
+    (colRenames : List (String × String) := [])
+    (extraWhere : List Sql.Expr := []) : Sql.Select → Sql.Select
+  | .unionAll ns a b => .unionAll ns a b
+  | .mk d items froms filter grp ord off lim =>
+    let renameCol (p : Nat) (c : String) : Sql.Expr :=
+      if p == 0 then
+        match colRenames.find? (·.1 == c) with
+        | some (_, c') => .col 0 0 c'
+        | none => .col 0 0 c
+      else .col 0 p c
+    let froms' := froms.map fun f =>
+      match f with
+      | .item (.table t) =>
+        if t == oldTbl then .item (.table newTbl) else .item (.table t)
+      | other => rewriteFrom renameCol other
+    let items' := items.map fun (e, n) => (rewriteLevel0Expr renameCol e, n)
+    let filter' := extraWhere ++ filter.map (rewriteLevel0Expr renameCol)
+    let grp' := grp.map fun ks => ks.map (rewriteLevel0Expr renameCol)
+    .mk d items' froms' filter' grp' ord off lim
+
+/-- Merge two lists of `Column`s by name, preserving order and avoiding duplicates. -/
+private def mergeSinkCols (a b : List Column) : List Column :=
+  b.foldl (fun acc c => if acc.any (·.name == c.name) then acc else acc ++ [c]) a
+
+/-- Merge two lists of `FlinkPlan.project` items by output column name. -/
+private def mergeProjItems (a b : List (Sql.Expr × String)) : List (Sql.Expr × String) :=
+  b.foldl (fun acc it => if acc.any (·.2 == it.2) then acc else acc ++ [it]) a
+
+/-- Extract `(preds, base)` from a stack of `FlinkPlan.filter`s above `base`. -/
+private def peelFilters : FlinkPlan → List Sql.Expr × FlinkPlan
+  | .filter p inner =>
+    let (ps, base) := peelFilters inner
+    (ps ++ [p], base)
+  | other => ([], other)
+
+/-- Combine a list of conjuncts into a single `Sql.Expr` (or `none` if empty). -/
+private def conjoinExprs : List Sql.Expr → Option Sql.Expr
+  | [] => none
+  | [e] => some e
+  | e :: es =>
+    match conjoinExprs es with
+    | none => some e
+    | some rest => some (.and e rest)
+
+/-- Wrap `base` with a single `FlinkPlan.filter` if `pred? = some p`. -/
+private def wrapFilter (base : FlinkPlan) : Option Sql.Expr → FlinkPlan
+  | none => base
+  | some p => .filter p base
+
+/-- Ensure all level-0 pos-0 columns referenced in `e` are present in a `project`
+item list and sink column list. -/
+private def ensureCarriedCols (m : Mapping) (e : Sql.Expr)
+    (proj : List (Sql.Expr × String)) (cols : List Column) :
+    List (Sql.Expr × String) × List Column :=
+  let needed := (collectLevel0Cols e).filterMap fun (p, c) => if p == 0 then some c else none
+  needed.foldl (fun (pAcc, cAcc) col =>
+    if pAcc.any (·.2 == col) then (pAcc, cAcc)
+    else
+      let ty := (m.tables.findSome? fun t => t.columns.find? (·.name == col)).map (·.type) |>.getD .int64
+      (pAcc ++ [(.col 0 0 col, col)], cAcc ++ [{ name := col, type := ty, nullable := true }]))
+    (proj, cols)
+
+/-- An accumulator entry representing a coalesced sink during multi-query optimization.
+`queryIdxs` records which input queries read from this sink (along with their residual `Select`s). -/
+private structure CoalescedSink where
+  plan : FlinkPlan
+  sink : SinkSpec
+  /-- Optional filter predicates already peeled when this sink is a `project` over a `filter`-stack. -/
+  hasDisjunctiveMerge : Bool := false
+
+/-- Try to merge a candidate `(candPlan, candSink, candPg)` into an existing `CoalescedSink`
+at index `idx`, returning the updated `CoalescedSink`, updated `candPg`, and optional
+extra `WHERE` predicate to push into earlier queries that already point at `existing`. -/
+private def tryCoalesceSink (cfg : MultiSplitConfig) (m : Mapping)
+    (existing : CoalescedSink) (candPlan : FlinkPlan) (candSink : SinkSpec) (candPg : Sql.Select) :
+    Option (CoalescedSink × Sql.Select × List Sql.Expr) :=
+  match existing.plan, candPlan with
+  -- Case 1: Both are `project` over upstream plans!
+  | .project proj1 in1, .project proj2 in2 =>
+    -- Case 1a: Identical upstream plan → Column-Union Sink Merging!
+    if flinkPlanBeq in1 in2 then
+      let mergedProj := mergeProjItems proj1 proj2
+      let mergedCols := mergeSinkCols existing.sink.columns candSink.columns
+      let mergedSink := { existing.sink with columns := mergedCols }
+      let candPg' := rewriteResidualSelect candSink.tableName existing.sink.tableName [] [] candPg
+      some ({ existing with plan := .project mergedProj in1, sink := mergedSink }, candPg', [])
+    else if cfg.mergeDisjunctiveFilters then
+      -- Case 1b: Disjunctive Filter Merging (`filter P1 base` + `filter P2 base` → `filter (P1 OR P2) base`)!
+      let (ps1, base1) := peelFilters in1
+      let (ps2, base2) := peelFilters in2
+      if flinkPlanBeq base1 base2 then
+        match conjoinExprs ps1, conjoinExprs ps2 with
+        | some p1, some p2 =>
+          let combinedPred := Sql.Expr.or p1 p2
+          let mergedProj0 := mergeProjItems proj1 proj2
+          let mergedCols0 := mergeSinkCols existing.sink.columns candSink.columns
+          let (mergedProj1, mergedCols1) := ensureCarriedCols m p1 mergedProj0 mergedCols0
+          let (mergedProj2, mergedCols2) := ensureCarriedCols m p2 mergedProj1 mergedCols1
+          let mergedSink := { existing.sink with columns := mergedCols2 }
+          let mergedPlan := FlinkPlan.project mergedProj2 (.filter combinedPred base1)
+          let candPg' := rewriteResidualSelect candSink.tableName existing.sink.tableName [] [p2] candPg
+          -- If `existing` was not previously disjunctively merged, earlier queries also need `p1` in Postgres WHERE.
+          let extraForExisting := if existing.hasDisjunctiveMerge then [] else [p1]
+          some ({ plan := mergedPlan, sink := mergedSink, hasDisjunctiveMerge := true },
+                candPg', extraForExisting)
+        | none, some p2 =>
+          -- `existing` is unfiltered `base1`, `cand` is `filter p2 base1` → reuse unfiltered sink + Postgres `WHERE p2`!
+          let mergedProj0 := mergeProjItems proj1 proj2
+          let mergedCols0 := mergeSinkCols existing.sink.columns candSink.columns
+          let (mergedProj1, mergedCols1) := ensureCarriedCols m p2 mergedProj0 mergedCols0
+          let mergedSink := { existing.sink with columns := mergedCols1 }
+          let candPg' := rewriteResidualSelect candSink.tableName existing.sink.tableName [] [p2] candPg
+          some ({ existing with plan := .project mergedProj1 base1, sink := mergedSink }, candPg', [])
+        | _, _ => none
+      else
+        -- Case 1c: Both are `temporalJoin` over filtered probes of the SAME base stream!
+        -- Merge `temporalJoin (filter P1 base) dim` + `temporalJoin (filter P2 base) dim`
+        -- into `temporalJoin (filter (P1 OR P2) base) dim` + per-query residual Postgres WHERE!
+        match in1, in2 with
+        | .temporalJoin l1 p1 b1 rt1 pk1 bk1 ex1 po1 bo1,
+          .temporalJoin l2 p2 b2 rt2 pk2 bk2 ex2 po2 bo2 =>
+          if l1 == l2 && b1 == b2 && rt1 == rt2 && bk1 == bk2 &&
+             po1 == po2 && bo1 == bo2 && sqlExprListBeq pk1 pk2 && sqlExprListBeq ex1 ex2 then
+            let (ps1, tBase1) := peelFilters p1
+            let (ps2, tBase2) := peelFilters p2
+            if flinkPlanBeq tBase1 tBase2 then
+              match conjoinExprs ps1, conjoinExprs ps2 with
+              | some pred1, some pred2 =>
+                let combinedPred := Sql.Expr.or pred1 pred2
+                let mergedJoin := FlinkPlan.temporalJoin l1 (.filter combinedPred tBase1) b1 rt1 pk1 bk1 ex1 po1 bo1
+                let mergedProj0 := mergeProjItems proj1 proj2
+                let mergedCols0 := mergeSinkCols existing.sink.columns candSink.columns
+                let (mergedProj1, mergedCols1) := ensureCarriedCols m pred1 mergedProj0 mergedCols0
+                let (mergedProj2, mergedCols2) := ensureCarriedCols m pred2 mergedProj1 mergedCols1
+                let mergedSink := { existing.sink with columns := mergedCols2 }
+                let candPg' := rewriteResidualSelect candSink.tableName existing.sink.tableName [] [pred2] candPg
+                let extraForExisting := if existing.hasDisjunctiveMerge then [] else [pred1]
+                some ({ plan := .project mergedProj2 mergedJoin, sink := mergedSink, hasDisjunctiveMerge := true },
+                      candPg', extraForExisting)
+              | _, _ => none
+            else none
+          else none
+        | _, _ => none
+    else none
+  -- Case 2: Both are `tumbleAgg` on the SAME `(input, timeCol, windowSizeMs, groupKeys)` → Merge PartialAggs!
+  | .tumbleAgg in1 rt1 sz1 gk1 ag1, .tumbleAgg in2 rt2 sz2 gk2 ag2 =>
+    if rt1 == rt2 && sz1 == sz2 && flinkPlanBeq in1 in2 && sqlNamedExprListBeq gk1 gk2 then
+      -- Deduplicate identical PartialAggs; rename any colliding output names from `ag2`.
+      let initState : List (PartialAgg × String) × List (String × String) × List Column :=
+        (ag1, [], existing.sink.columns)
+      let (mergedAggs, renames, mergedCols) :=
+        ag2.foldl (fun (accAggs, accRen, accCols) (pa, name2) =>
+          match accAggs.find? (fun (pa1, _) => partialAggBeq pa1 pa) with
+          | some (_, name1) =>
+            -- Already computed by `existing`! Just point Query 2 to `name1`.
+            let accRen' := if name1 == name2 then accRen else (name2, name1) :: accRen
+            (accAggs, accRen', accCols)
+          | none =>
+            -- New aggregate: ensure its name doesn't collide with existing names.
+            let freshName :=
+              if accAggs.any (·.2 == name2) then s!"{name2}_m{accAggs.length}" else name2
+            let accRen' := if freshName == name2 then accRen else (name2, freshName) :: accRen
+            let colSchema :=
+              (candSink.columns.find? (·.name == name2)).map (fun c => { c with name := freshName })
+              |>.getD { name := freshName, type := .int64, nullable := true }
+            (accAggs ++ [(pa, freshName)], accRen', accCols ++ [colSchema]))
+          initState
+      let mergedPlan := FlinkPlan.tumbleAgg in1 rt1 sz1 gk1 mergedAggs
+      let mergedSink := { existing.sink with columns := mergedCols }
+      let candPg' := rewriteResidualSelect candSink.tableName existing.sink.tableName renames [] candPg
+      some ({ existing with plan := mergedPlan, sink := mergedSink }, candPg', [])
+    else none
+  | _, _ => none
+
+/-- Compile multiple `Sql.Select` queries into **one unified, optimized `FlinkDag`**
+plus their corresponding residual PostgreSQL queries (`MultiSplitPlan`). -/
+def compileMultiQuery (cfg : MultiSplitConfig) (m : Mapping) (queries : List Sql.Select) :
+    MultiSplitPlan :=
+  -- Step 1: Split each query individually.
+  let individual : List (Nat × SplitPlan) :=
+    (queries.zip (List.range queries.length)).map fun (q, i) =>
+      let qCfg : SplitConfig := {
+        sinkTable := s!"{cfg.sinkPrefix}{i}"
+        tumbleWindowMs := cfg.tumbleWindowMs
+        windowSpec := cfg.windowSpec
+        allowUpsertAgg := cfg.allowUpsertAgg
+        allowStreamToStreamJoin := cfg.allowStreamToStreamJoin
+      }
+      (i, splitSelect qCfg m q)
+  -- Step 2: Coalesce compatible sinks (column-union, disjunctive filter, tumble-window agg merging).
+  -- Track `(coalescedSinks, pgQueriesWithOwnerSinkIdx)`.
+  let initSinks : Array CoalescedSink := #[]
+  let initPgs : Array (Option Nat × Sql.Select) := #[]
+  let (finalSinks, finalPgs) :=
+    individual.foldl (fun (sinks, pgs) (_, sp) =>
+      match sp.flink with
+      | none => (sinks, pgs.push (none, sp.postgres))
+      | some (fp, sink) =>
+        -- Try to coalesce into an existing sink.
+        let rec tryAll (idx : Nat) : Option (Nat × CoalescedSink × Sql.Select × List Sql.Expr) :=
+          if h : idx < sinks.size then
+            match tryCoalesceSink cfg m sinks[idx] fp sink sp.postgres with
+            | some (updated, pg', extraForExisting) => some (idx, updated, pg', extraForExisting)
+            | none => tryAll (idx + 1)
+          else none
+        match tryAll 0 with
+        | some (idx, updated, pg', extraForExisting) =>
+          let sinks' := if h : idx < sinks.size then sinks.set idx updated else sinks
+          -- If disjunctive filter merge added a residual filter for earlier queries on `idx`, apply it.
+          let pgs' :=
+            if extraForExisting.isEmpty then pgs
+            else
+              pgs.map fun (owner?, pq) =>
+                if owner? == some idx then
+                  (owner?, rewriteResidualSelect updated.sink.tableName updated.sink.tableName [] extraForExisting pq)
+                else (owner?, pq)
+          (sinks', pgs'.push (some idx, pg'))
+        | none =>
+          let newIdx := sinks.size
+          let newSinkName := s!"{cfg.sinkPrefix}{newIdx}"
+          let renamedSink := { sink with tableName := newSinkName }
+          let pg' := rewriteResidualSelect sink.tableName newSinkName [] [] sp.postgres
+          (sinks.push { plan := fp, sink := renamedSink }, pgs.push (some newIdx, pg')))
+      (initSinks, initPgs)
+  -- Step 3: Intern all coalesced sink plans into one shared `FlinkDag` (CSE!).
+  let dag := finalSinks.foldl (fun (d : FlinkDag) (cs : CoalescedSink) =>
+    let (d1, nodeId) := d.insertPlan cs.plan
+    { d1 with sinks := d1.sinks ++ [{ nodeId, spec := cs.sink }] }) {}
+  { dag, postgresQueries := finalPgs.toList.map (·.2) }
+
+end CypherLean.Materialize

@@ -804,6 +804,27 @@ ORDER BY 1 ASC NULLS LAST, 2 ASC NULLS LAST, 3 ASC NULLS LAST
 
 </details>
 
+## Partial Materialization (Apache Flink SQL + PostgreSQL / Iceberg / Kafka)
+
+`CypherLean/Materialize/` splits `Sql.Select` plans—or multi-query workloads (`List Sql.Select`)—into a **single optimized Apache Flink SQL DAG** (`CREATE TEMPORARY VIEW`s + `BEGIN STATEMENT SET; ... END;`) paired with residual queries on a target serving engine (`MaterializeTarget`):
+
+| Target (`MaterializeTarget`) | Flink Sink Connector | Residual Query Engine |
+|---|---|---|
+| `.postgres` | JDBC (`'connector' = 'jdbc'`) with `PRIMARY KEY (...) NOT ENFORCED` | PostgreSQL (`Sql.renderPostgres`) |
+| `.icebergDuckdb` | Apache Iceberg v2 (`'connector' = 'iceberg'`, `'format-version' = '2'`, `'write.upsert.enabled' = 'true'`) | DuckDB (`iceberg_scan` views + `Sql.renderPortable .duckdb`) |
+| `.icebergTrino` | Apache Iceberg v2 (`'connector' = 'iceberg'`, `'format-version' = '2'`, `'write.upsert.enabled' = 'true'`) | Trino Iceberg catalog (`Sql.renderPortable .trino`) |
+| `.kafkaKsql` | Kafka (`'connector' = 'kafka'`) for append-only streams; Upsert-Kafka (`'connector' = 'upsert-kafka'`) for updating sinks | ksqlDB (`CREATE STREAM` / `CREATE TABLE` + `EMIT CHANGES` queries) |
+
+Key capabilities and verified theorems (zero `sorry` in `CypherLean/Materialize/{Proof,DagProof,Analyze}.lean`):
+- **Event-time & changelog tracking (`FlinkPlan.inferMeta`)**: tracks `ROWTIME` / `window_time` and `ChangelogMode` (`appendOnly`, `upsert`, `retract`) across `scan`, `filter`, `project`, `dedup`, `temporalJoin`, `temporalJoinView`, `intervalJoin`, `streamJoin`, `tumbleAgg`, `windowAgg` (`TUMBLE`, `HOP`, `CUMULATE`), `upsertAgg`, and `topN`.
+- **Event-time temporal joins & deduplicated versioned views**: joins against `versionedTable`s or `SELECT DISTINCT ... FROM <appendStream>` subqueries compile to `ROW_NUMBER() ... = 1` versioned views + `FOR SYSTEM_TIME AS OF`.
+- **Stream-to-stream join control**: avoids unbounded stream-to-stream joins by default (pushing them to the serving engine), or compiles them in Flink as bounded-state `intervalJoin` (preserving `ROWTIME` & `appendOnly`) or regular `streamJoin` (synthesizing composite sink PKs) when enabled.
+- **Multi-query DAG optimization (`compileMultiQuery`)**: performs hash-consing CSE into shared `CREATE TEMPORARY VIEW`s, column-union sink coalescing, disjunctive filter merging (`P1 OR P2` in Flink + per-query residual `WHERE`), and tumbling-window aggregate merging (`evalDagAt_toPlan_eq`, `evalFlink_filter_or_left`/`right`).
+- **Plan tradeoff analyzer (`compileWithTradeoffs`)**: chooses between stateful Flink deduplication (`flinkDedupTemporal`) and stateless Flink pass-through into a PK-keyed upsert table (`postgresUpsertSink`), with `postgresUpsert_eq_flinkDedup_of_ordered` proving equivalence for in-order streams.
+- **Over-time (watermark-closed) equivalence**: models delayed tumbling-window emission (`tumble_not_emitted_before_windowEnd`) and proves eventual equivalence once watermarks pass window ends (`tumble_eq_quiescent_after_watermark`, `tumble_count_rollup_eq`, `tumble_int_sum_rollup_eq`).
+
+See [PARTIAL_MATERIALIZATION.md](PARTIAL_MATERIALIZATION.md) for architecture details, Flink SQL nuances, and the full list of proved theorems.
+
 ## Building
 
 Use the pinned Lean `v4.19.0` toolchain via `elan`. Lake builds optimized

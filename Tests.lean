@@ -415,7 +415,7 @@ private def regressions : IO Unit := do
     let _ ← Sql.renderPostgres mapping (temporal [dateText])
     let functionMapping : Mapping := {
       nodes := [], edges := [], computed := []
-      tables := [⟨"f", [⟨"arg", .int64, false⟩]⟩]
+      tables := [{ name := "f", columns := [⟨"arg", .int64, false⟩] }]
       tableFunctions := [⟨"f", "f", [⟨"arg", none, none, false⟩]⟩] }
     let inner (filters : List Sql.Expr) : Sql.Query :=
       .mk false [(.col 1 0 "arg", "x")] [.item (.table "f")] filters none [] 0 none
@@ -979,6 +979,391 @@ def columnPruneRegressions : IO Unit := do
     require ((rowsOf eagerOpt).Perm (rowsOf eagerRaw))
       "eager aggregation changed result rows"
 
+def partialMaterializationRegressions : IO Unit := do
+  IO.ofExcept do
+    let m : Mapping := {
+      nodes := [], edges := [], computed := []
+      tables := [
+        { name := "orders"
+          columns := [
+            ⟨"order_id", .int64, false⟩,
+            ⟨"user_id", .int64, false⟩,
+            ⟨"amount", .int64, false⟩,
+            ⟨"event_time", .timestamp, false⟩
+          ]
+          stream := some {
+            kind := .appendStream
+            primaryKey := ["order_id"]
+            watermark := some { column := "event_time", outOfOrdernessMs := 5000 }
+          } },
+        { name := "users"
+          columns := [
+            ⟨"id", .int64, false⟩,
+            ⟨"name", .text, false⟩,
+            ⟨"updated_at", .timestamp, false⟩
+          ]
+          stream := some {
+            kind := .versionedTable
+            primaryKey := ["id"]
+            watermark := some { column := "updated_at", outOfOrdernessMs := 0 }
+          } },
+        { name := "clicks"
+          columns := [
+            ⟨"click_id", .int64, false⟩,
+            ⟨"user_id", .int64, false⟩,
+            ⟨"click_time", .timestamp, false⟩
+          ]
+          stream := some {
+            kind := .appendStream
+            primaryKey := ["click_id"]
+            watermark := some { column := "click_time", outOfOrdernessMs := 1000 }
+          } },
+        { name := "regions"
+          columns := [
+            ⟨"user_id", .int64, false⟩,
+            ⟨"region", .text, false⟩
+          ]
+          stream := some { kind := .static } },
+        { name := "user_updates"
+          columns := [
+            ⟨"id", .int64, false⟩,
+            ⟨"name", .text, false⟩,
+            ⟨"updated_at", .timestamp, false⟩
+          ]
+          stream := some {
+            kind := .appendStream
+            primaryKey := ["id"]
+            watermark := some { column := "updated_at", outOfOrdernessMs := 0 }
+          } }
+      ]
+    }
+    let row (cols : List (String × Elaborate.CypherScalar)) : Row Elaborate.CypherScalar :=
+      fun c => cols.lookup c
+    let tsOf : Option Elaborate.CypherScalar → Option Int
+      | some (.int i) => some i
+      | _ => none
+    let db : Tables Elaborate.CypherScalar := fun tbl =>
+      match tbl with
+      | "orders" => [
+          row [("order_id", .int 101), ("user_id", .int 1), ("amount", .int 50), ("event_time", .int 10000)],
+          row [("order_id", .int 102), ("user_id", .int 1), ("amount", .int 70), ("event_time", .int 20000)],
+          row [("order_id", .int 103), ("user_id", .int 2), ("amount", .int 40), ("event_time", .int 70000)],
+          row [("order_id", .int 104), ("user_id", .int 1), ("amount", .int 30), ("event_time", .int 80000)]
+        ]
+      | "users" => [
+          row [("id", .int 1), ("name", .string "Alice"), ("updated_at", .int 0)],
+          row [("id", .int 2), ("name", .string "Bob"), ("updated_at", .int 0)]
+        ]
+      | "clicks" => [
+          row [("click_id", .int 1), ("user_id", .int 1), ("click_time", .int 15000)],
+          row [("click_id", .int 2), ("user_id", .int 2), ("click_time", .int 75000)]
+        ]
+      | "regions" => [
+          row [("user_id", .int 1), ("region", .string "US")],
+          row [("user_id", .int 2), ("region", .string "EU")]
+        ]
+      | "user_updates" => [
+          row [("id", .int 1), ("name", .string "Alice_v1"), ("updated_at", .int 0)],
+          row [("id", .int 2), ("name", .string "Bob_v1"), ("updated_at", .int 0)],
+          row [("id", .int 1), ("name", .string "Alice_v2"), ("updated_at", .int 50000)]
+        ]
+      | _ => []
+
+    -- 1) Stream × Versioned Table → Event-Time Temporal Join (FOR SYSTEM_TIME AS OF)
+    --    User only selects `users.name` and `orders.amount`, but Flink sink also carries
+    --    `order_id` (PK) and `event_time` (ROWTIME)!
+    let qTemporal : Sql.Select :=
+      .mk false
+        [(.col 0 1 "name", "user_name"), (.col 0 0 "amount", "amount")]
+        [.item (.table "orders"), .item (.table "users")]
+        [.cmp .eq (.col 0 0 "user_id") (.col 0 1 "id"),
+         .cmp .gt (.col 0 0 "amount") (.lit (.int 35))]
+        none [] 0 none
+    let spTemporal := Materialize.splitSelect { sinkTable := "mat_order_users" } m qTemporal
+    let rendTemporal ← Materialize.renderSplitPlan m spTemporal
+    let flinkIns1 := rendTemporal.flinkInsertSQL.getD ""
+    let flinkDdl1 := rendTemporal.flinkSinkDDL.getD ""
+    require ((flinkIns1.splitOn "FOR SYSTEM_TIME AS OF `p`.`event_time`").length >= 2)
+      s!"expected event-time temporal join in Flink SQL:\n{flinkIns1}"
+    require ((flinkDdl1.splitOn "`order_id`").length >= 2 &&
+      (flinkDdl1.splitOn "`event_time`").length >= 2 &&
+      (flinkDdl1.splitOn "PRIMARY KEY (`order_id`) NOT ENFORCED").length >= 2)
+      s!"expected synthesized PK & event_time in Flink sink DDL:\n{flinkDdl1}"
+    let resTemporal := Materialize.evalSplitAt m db tsOf none spTemporal
+    let batchTemporal := Sql.evalQuery db qTemporal
+    require (resTemporal == batchTemporal)
+      s!"temporal join split mismatch: got {resTemporal.length} rows vs batch {batchTemporal.length}"
+
+    -- 2) Stream × Stream Join (`orders` × `clicks`) → Avoided in Flink, pushed to Postgres!
+    let qStreamStream : Sql.Select :=
+      .mk false
+        [(.col 0 0 "order_id", "oid"), (.col 0 1 "click_id", "cid")]
+        [.item (.table "orders"), .item (.table "clicks")]
+        [.cmp .eq (.col 0 0 "user_id") (.col 0 1 "user_id"),
+         .cmp .ge (.col 0 0 "amount") (.lit (.int 50))]
+        none [] 0 none
+    let spSS := Materialize.splitSelect { sinkTable := "mat_orders_only" } m qStreamStream
+    let rendSS ← Materialize.renderSplitPlan m spSS
+    let flinkIns2 := rendSS.flinkInsertSQL.getD ""
+    require ((flinkIns2.splitOn "clicks").length == 1)
+      s!"stream-to-stream join should NOT appear in Flink SQL:\n{flinkIns2}"
+    require ((rendSS.postgresQuerySQL.splitOn "\"clicks\"").length >= 2 &&
+      (rendSS.postgresQuerySQL.splitOn "\"mat_orders_only\"").length >= 2)
+      s!"residual Postgres query should join mat_orders_only with clicks:\n{rendSS.postgresQuerySQL}"
+    require (Materialize.evalSplitAt m db tsOf none spSS == Sql.evalQuery db qStreamStream)
+      "stream-to-stream pushdown split did not match batch result"
+
+    -- 3) Tumbling-Window Pre-Aggregation (`TABLE(TUMBLE(...))`) + Postgres Rollup + Watermark Lag!
+    --    Windows of 60_000 ms: [0, 60000) has orders 101, 102 (user 1: 2 orders, sum 120);
+    --    [60000, 120000) has orders 103 (user 2: 1 order, sum 40) and 104 (user 1: 1 order, sum 30).
+    let qTumble : Sql.Select :=
+      .mk false
+        [(.col 0 0 "user_id", "uid"), (.countStar, "cnt"), (.agg .sum (.col 0 0 "amount"), "total")]
+        [.item (.table "orders")]
+        []
+        (some [.col 0 0 "user_id"])
+        [(0, .asc, .last)] 0 none
+    let spTumble := Materialize.splitSelect
+      { sinkTable := "mat_orders_tumble", tumbleWindowMs := some 60000 } m qTumble
+    let rendTumble ← Materialize.renderSplitPlan m spTumble
+    let flinkIns3 := rendTumble.flinkInsertSQL.getD ""
+    let flinkDdl3 := rendTumble.flinkSinkDDL.getD ""
+    require ((flinkIns3.splitOn "TABLE(TUMBLE(").length >= 2 &&
+      (flinkIns3.splitOn "DESCRIPTOR(`event_time`)").length >= 2)
+      s!"expected TUMBLE window TVF in Flink SQL:\n{flinkIns3}"
+    require ((flinkDdl3.splitOn "PRIMARY KEY (`window_start`, `window_end`, `__g_0`) NOT ENFORCED").length >= 2)
+      s!"expected window PK in tumble sink DDL:\n{flinkDdl3}"
+    -- At finite watermark w = 60000: only window [0, 60000) has closed, NOT yet equal to batch!
+    let atW60 := Materialize.evalSplitAt m db tsOf (some 60000) spTumble
+    let batchTumble := Sql.evalQuery db qTumble
+    require (atW60 != batchTumble)
+      "expected tumble window at watermark 60000 to lag behind batch (second window still open)"
+    -- Once watermark advances to w = 120000 (past all window ends), matches quiescent & batch!
+    let atW120 := Materialize.evalSplitAt m db tsOf (some 120000) spTumble
+    let atQuiescent := Materialize.evalSplitAt m db tsOf none spTumble
+    require (atW120 == atQuiescent && atW120 == batchTumble)
+      "expected tumble window + Postgres rollup to equal batch once watermark reaches 120000"
+
+    -- 4) Static Flink validator rejects stream-to-stream temporal join!
+    let badSSJoin : Materialize.FlinkPlan :=
+      .temporalJoin false (.scan "orders") "clicks" "event_time"
+        [.col 0 0 "user_id"] ["click_id"] [] [("order_id", "order_id")] [("click_id", "click_id")]
+    require (!(badSSJoin.inferMeta m).isOk)
+      "Flink inferMeta should reject temporalJoin against an appendStream (stream-to-stream join)"
+
+    -- 5) Multi-Query Optimization: 4 queries → 1 unified Flink DAG!
+    --    Q1 & Q2: filtered `orders ⋈ users` with different predicates (`> 35` vs `>= 60`) & projections
+    --             → merged into ONE disjunctive-filter sink (`> 35 OR >= 60`) + per-query Postgres WHERE!
+    --    Q3 & Q4: 60s tumble-window `COUNT(*)` and `SUM(amount)` over `orders ⋈ users`
+    --             → merged into ONE tumble-window sink computing both aggregates!
+    --    Shared `orders ⋈ users` temporal join has fan-out ≥ 2 → emitted as `CREATE TEMPORARY VIEW`!
+    let qMq1 : Sql.Select := qTemporal
+    let qMq2 : Sql.Select :=
+      .mk false
+        [(.col 0 0 "order_id", "oid"), (.col 0 1 "name", "user_name")]
+        [.item (.table "orders"), .item (.table "users")]
+        [.cmp .eq (.col 0 0 "user_id") (.col 0 1 "id"),
+         .cmp .ge (.col 0 0 "amount") (.lit (.int 60))]
+        none [] 0 none
+    let qMq3 : Sql.Select :=
+      .mk false
+        [(.col 0 0 "user_id", "uid"), (.countStar, "cnt")]
+        [.item (.table "orders"), .item (.table "users")]
+        [.cmp .eq (.col 0 0 "user_id") (.col 0 1 "id")]
+        (some [.col 0 0 "user_id"])
+        [(0, .asc, .last)] 0 none
+    let qMq4 : Sql.Select :=
+      .mk false
+        [(.col 0 0 "user_id", "uid"), (.agg .sum (.col 0 0 "amount"), "total")]
+        [.item (.table "orders"), .item (.table "users")]
+        [.cmp .eq (.col 0 0 "user_id") (.col 0 1 "id")]
+        (some [.col 0 0 "user_id"])
+        [(0, .asc, .last)] 0 none
+    let multiQueries := [qMq1, qMq2, qMq3, qMq4]
+    let mp := Materialize.compileMultiQuery
+      { sinkPrefix := "mat_mq_", tumbleWindowMs := some 60000, mergeDisjunctiveFilters := true }
+      m multiQueries
+    require (mp.dag.sinks.length == 2)
+      s!"expected 4 queries to coalesce into 2 shared Flink sinks, got {mp.dag.sinks.length}"
+    let rendMq ← Materialize.renderMultiSplitPlan m mp
+    require (!rendMq.flinkViewDDLs.isEmpty)
+      "expected at least one shared CREATE TEMPORARY VIEW for the common temporal-join subplan"
+    let stmtSet := rendMq.flinkStatementSet.getD ""
+    require ((stmtSet.splitOn "BEGIN STATEMENT SET;").length >= 2 &&
+      (stmtSet.splitOn "END;").length >= 2)
+      s!"expected unified BEGIN STATEMENT SET ... END; block:\n{stmtSet}"
+    -- At watermark w = 60000: Q1 & Q2 match batch immediately, Q3 & Q4 lag (2nd window open).
+    let resAt60 := Materialize.evalMultiSplitAt m db tsOf (some 60000) mp
+    let batchAll := multiQueries.map (Sql.evalQuery db)
+    require (resAt60[0]? == batchAll[0]? && resAt60[1]? == batchAll[1]?)
+      "expected non-windowed multi-query results Q1 & Q2 to match batch at watermark 60000"
+    require (resAt60[2]? != batchAll[2]? && resAt60[3]? != batchAll[3]?)
+      "expected tumble-window multi-query results Q3 & Q4 to lag at watermark 60000"
+    -- At watermark w = 120000 (and quiescent): ALL 4 queries match batch exactly!
+    let resAt120 := Materialize.evalMultiSplitAt m db tsOf (some 120000) mp
+    let resQuiescent := Materialize.evalMultiSplitAt m db tsOf none mp
+    require (resAt120 == resQuiescent && resAt120 == batchAll)
+      "expected all 4 queries in the unified Flink DAG to match batch once watermark reaches 120000"
+
+    -- 6) DISTINCT on append-only stream (`user_updates`) → Flink Deduplicated Versioned View
+    --    → Event-Time Temporal Join (`FOR SYSTEM_TIME AS OF`):
+    --    Order 101 (t=10000) must get Alice_v1 (t=0); Order 104 (t=80000) must get Alice_v2 (t=50000)!
+    let distinctUsersSub : Sql.Select :=
+      .mk true
+        [(.col 0 0 "id", "id"), (.col 0 0 "name", "name"), (.col 0 0 "updated_at", "updated_at")]
+        [.item (.table "user_updates")] [] none [] 0 none
+    let qDedupTemporal : Sql.Select :=
+      .mk false
+        [(.col 0 0 "order_id", "oid"), (.col 0 1 "name", "user_name")]
+        [.item (.table "orders"), .item (.derived distinctUsersSub)]
+        [.cmp .eq (.col 0 0 "user_id") (.col 0 1 "id")]
+        none [(0, .asc, .last)] 0 none
+    let mpDedup := Materialize.compileMultiQuery { sinkPrefix := "mat_dedup_" } m [qDedupTemporal]
+    let rendDedup ← Materialize.renderMultiSplitPlan m mpDedup
+    let allDedupViews := String.intercalate "\n" rendDedup.flinkViewDDLs
+    let dedupStmt := rendDedup.flinkStatementSet.getD ""
+    require ((allDedupViews.splitOn "ROW_NUMBER() OVER (PARTITION BY `id` ORDER BY `updated_at` DESC)").length >= 2)
+      s!"expected deduplicated versioned view DDL:\n{allDedupViews}"
+    require ((dedupStmt.splitOn "FOR SYSTEM_TIME AS OF `p`.`event_time`").length >= 2)
+      s!"expected temporal join against deduplicated versioned view:\n{dedupStmt}"
+    let dedupRows := (Materialize.evalMultiSplitAt m db tsOf none mpDedup).headD []
+    let expectedDedup : List (Sql.OutRow Elaborate.CypherScalar) := [
+      [("oid", some (.int 101)), ("user_name", some (.string "Alice_v1"))],
+      [("oid", some (.int 102)), ("user_name", some (.string "Alice_v1"))],
+      [("oid", some (.int 103)), ("user_name", some (.string "Bob_v1"))],
+      [("oid", some (.int 104)), ("user_name", some (.string "Alice_v2"))]
+    ]
+    require (dedupRows == expectedDedup)
+      "dedup versioned-view temporal join did not pick point-in-time versions (Alice_v1 at t=10000, Alice_v2 at t=80000)"
+
+    -- 7) Event-Time Interval Join (`orders` × `clicks` within [-5000ms, +10000ms]):
+    --    Bounded state, preserves ROWTIME & appendOnly, matches batch SQL!
+    let qInterval : Sql.Select :=
+      .mk false
+        [(.col 0 0 "order_id", "oid"), (.col 0 1 "click_id", "cid")]
+        [.item (.table "orders"), .item (.table "clicks")]
+        [.cmp .eq (.col 0 0 "user_id") (.col 0 1 "user_id"),
+         .cmp .ge (.col 0 1 "click_time") (.arith .sub (.col 0 0 "event_time") (.lit (.int 5000))),
+         .cmp .le (.col 0 1 "click_time") (.arith .add (.col 0 0 "event_time") (.lit (.int 10000)))]
+        none [(0, .asc, .last)] 0 none
+    let spInterval := Materialize.splitSelect
+      { sinkTable := "mat_interval", allowStreamToStreamJoin := true } m qInterval
+    let rendInterval ← Materialize.renderSplitPlan m spInterval
+    let insInterval := rendInterval.flinkInsertSQL.getD ""
+    require ((insInterval.splitOn "BETWEEN `l`.`event_time` - INTERVAL '5000' MILLISECOND AND `l`.`event_time` + INTERVAL '10000' MILLISECOND").length >= 2)
+      s!"expected event-time interval join BETWEEN clause:\n{insInterval}"
+    require (Materialize.evalSplitAt m db tsOf none spInterval == Sql.evalQuery db qInterval)
+      "interval join split did not match batch SQL"
+
+    -- 8) Regular Stream-to-Stream Join (`orders` × `clicks`, allowStreamToStreamJoin := true):
+    let spStreamJoin := Materialize.splitSelect
+      { sinkTable := "mat_ss_flink", allowStreamToStreamJoin := true } m qStreamStream
+    let rendSJ ← Materialize.renderSplitPlan m spStreamJoin
+    let insSJ := rendSJ.flinkInsertSQL.getD ""
+    let ddlSJ := rendSJ.flinkSinkDDL.getD ""
+    require ((insSJ.splitOn "`clicks`").length >= 2)
+      s!"expected stream-to-stream join inside Flink when enabled:\n{insSJ}"
+    require ((ddlSJ.splitOn "PRIMARY KEY (`order_id`, `__t1_click_id`) NOT ENFORCED").length >= 2)
+      s!"expected composite PK on stream-to-stream join sink:\n{ddlSJ}"
+    require (Materialize.evalSplitAt m db tsOf none spStreamJoin == Sql.evalQuery db qStreamStream)
+      "Flink stream-to-stream join did not match batch SQL"
+
+    -- 9) HOP (Sliding) and CUMULATE Windowing TVFs:
+    let spHop := Materialize.splitSelect
+      { sinkTable := "mat_hop", windowSpec := some (.hop 30000 60000) } m qTumble
+    let rendHop ← Materialize.renderSplitPlan m spHop
+    require (((rendHop.flinkInsertSQL.getD "").splitOn "TABLE(HOP(").length >= 2)
+      s!"expected HOP Windowing TVF:\n{rendHop.flinkInsertSQL.getD ""}"
+    let spCumulate := Materialize.splitSelect
+      { sinkTable := "mat_cumulate", windowSpec := some (.cumulate 30000 60000) } m qTumble
+    let rendCum ← Materialize.renderSplitPlan m spCumulate
+    require (((rendCum.flinkInsertSQL.getD "").splitOn "TABLE(CUMULATE(").length >= 2)
+      s!"expected CUMULATE Windowing TVF:\n{rendCum.flinkInsertSQL.getD ""}"
+
+    -- 10) Flink Top-N (`ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY amount DESC) <= 2`):
+    let topNPlan : Materialize.FlinkPlan :=
+      .topN (.scan "orders") ["user_id"] [("amount", .desc)] 2
+    let topNMeta ← topNPlan.inferMeta m
+    require (topNMeta.changelog == .upsert ["user_id", "__rn"] && topNMeta.eventTime == .absent)
+      "Top-N should yield upsert (partitionKeys ++ [__rn]) and drop ROWTIME"
+    let topNSql ← Materialize.renderFlinkSelect topNPlan
+    require ((topNSql.splitOn "ROW_NUMBER() OVER (PARTITION BY `user_id` ORDER BY `amount` DESC) AS `__rn`").length >= 2 &&
+      (topNSql.splitOn "WHERE `__rn` <= 2").length >= 2)
+      s!"unexpected Top-N SQL:\n{topNSql}"
+    let topNRows := Materialize.evalFlinkAt m db tsOf none topNPlan
+    -- User 1 has amounts 50, 70, 30 → top 2 are 70 (__rn=1) and 50 (__rn=2); User 2 has 40 (__rn=1) → 3 rows total!
+    require (topNRows.length == 3)
+      s!"expected 3 rows from Top-2 per user, got {topNRows.length}"
+
+    -- 11) Plan Analyzer: Flink Dedup vs. Stateless PostgreSQL Upsert Sink!
+    --     (a) Current-state semantics + in-order `user_updates` (outOfOrdernessMs=0)
+    --         → chooses `postgresUpsertSink` (ZERO Flink RocksDB state: 2 stateless sinks, join in Postgres!)
+    let (mpPgUpsert, analysesPg) := Materialize.compileWithTradeoffs
+      { requirePointInTime := false, preferStatelessFlink := true } {}
+      { sinkPrefix := "mat_tr_" } m [qDedupTemporal]
+    require (analysesPg.length == 1 &&
+      match analysesPg[0]?.map (·.strategy) with | some (Materialize.DistinctStrategy.postgresUpsertSink _) => true | _ => false)
+      "expected analyzer to pick postgresUpsertSink for in-order current-state distinct stream"
+    let rendPgUpsert ← Materialize.renderMultiSplitPlan m mpPgUpsert
+    let upsertStmt := rendPgUpsert.flinkStatementSet.getD ""
+    require ((upsertStmt.splitOn "ROW_NUMBER()").length == 1 &&
+      (upsertStmt.splitOn "mat_tr_upsert_user_updates").length >= 2)
+      s!"expected stateless Flink pass-through into Postgres upsert sink:\n{upsertStmt}"
+    require (((rendPgUpsert.postgresQuerySQLs.headD "").splitOn "\"mat_tr_upsert_user_updates\"").length >= 2)
+      s!"expected residual Postgres query to join against upserted table:\n{rendPgUpsert.postgresQuerySQLs.headD ""}"
+    --     (b) Point-in-time semantics (`requirePointInTime := true`)
+    --         → forces `flinkDedupTemporal` (FOR SYSTEM_TIME AS OF)!
+    let (mpFlinkDedup, analysesFlink) := Materialize.compileWithTradeoffs
+      { requirePointInTime := true, preferStatelessFlink := true } {}
+      { sinkPrefix := "mat_tr_" } m [qDedupTemporal]
+    require (analysesFlink.length == 1 &&
+      match analysesFlink[0]?.map (·.strategy) with | some (Materialize.DistinctStrategy.flinkDedupTemporal _) => true | _ => false)
+      "expected analyzer to force flinkDedupTemporal when requirePointInTime=true"
+    let rendFlinkDedup ← Materialize.renderMultiSplitPlan m mpFlinkDedup
+    require (((rendFlinkDedup.flinkStatementSet.getD "").splitOn "FOR SYSTEM_TIME AS OF").length >= 2)
+      "expected FOR SYSTEM_TIME AS OF when analyzer chooses flinkDedupTemporal"
+    --     (c) Ordered-stream Postgres upsert matches Flink dedup (`keepLast = true`)!
+    let pgUpserted := Materialize.evalPostgresUpsert ["id"] (db "user_updates")
+    let flinkDeduped := Materialize.evalFlinkAt m db tsOf none
+      (.dedup (.scan "user_updates") ["id"] "updated_at" true)
+    require (pgUpserted.length == flinkDeduped.length && pgUpserted.length == 2)
+      s!"expected ordered Postgres upsert (len={pgUpserted.length}) to match Flink dedup (len={flinkDeduped.length})"
+
+    -- 12) Multi-Target Sinks & Residual Query Engines:
+    --     (a) Flink → Apache Iceberg v2 → DuckDB (`iceberg_scan`)
+    let rendDuck ← Materialize.renderMultiSplitPlanFor (.icebergDuckdb "lake" "s3://bucket/wh") m mp
+    let duckFlinkDdl := String.intercalate "\n" rendDuck.flinkSinkDDLs
+    let duckTargetDdl := String.intercalate "\n" rendDuck.postgresSinkDDLs
+    require ((duckFlinkDdl.splitOn "'connector' = 'iceberg'").length >= 2 &&
+      (duckFlinkDdl.splitOn "'format-version' = '2'").length >= 2 &&
+      (duckFlinkDdl.splitOn "'write.upsert.enabled' = 'true'").length >= 2)
+      s!"expected Iceberg v2 sink DDL for DuckDB:\n{duckFlinkDdl}"
+    require ((duckTargetDdl.splitOn "iceberg_scan('s3://bucket/wh/").length >= 2)
+      s!"expected DuckDB iceberg_scan view DDL:\n{duckTargetDdl}"
+    --     (b) Flink → Apache Iceberg v2 → Trino
+    let rendTrino ← Materialize.renderMultiSplitPlanFor (.icebergTrino "iceberg" "analytics" "s3://bucket/wh") m mp
+    let trinoFlinkDdl := String.intercalate "\n" rendTrino.flinkSinkDDLs
+    let trinoTargetDdl := String.intercalate "\n" rendTrino.postgresSinkDDLs
+    require ((trinoFlinkDdl.splitOn "'catalog-database' = 'analytics'").length >= 2 &&
+      (trinoTargetDdl.splitOn "\"iceberg\".\"analytics\"").length >= 2)
+      s!"expected Trino Iceberg catalog DDL:\n{trinoFlinkDdl}\n{trinoTargetDdl}"
+    --     (c) Flink → Kafka / Upsert-Kafka → ksqlDB (`CREATE STREAM` + `CREATE TABLE` + `EMIT CHANGES`)
+    let rendKsql ← Materialize.renderMultiSplitPlanFor (.kafkaKsql "kafka:9092" "mat_") m mp
+    let ksqlFlinkDdl := String.intercalate "\n" rendKsql.flinkSinkDDLs
+    let ksqlTargetDdl := String.intercalate "\n" rendKsql.postgresSinkDDLs
+    let ksqlQuery0 := rendKsql.postgresQuerySQLs.headD ""
+    require ((ksqlFlinkDdl.splitOn "'connector' = 'kafka'").length >= 2 &&
+      (ksqlTargetDdl.splitOn "CREATE STREAM").length >= 2 &&
+      (ksqlQuery0.splitOn "EMIT CHANGES").length >= 2)
+      s!"expected Kafka + ksqlDB STREAM DDL & EMIT CHANGES query:\n{ksqlFlinkDdl}\n{ksqlTargetDdl}\n{ksqlQuery0}"
+    --     Upsert aggregation sink → `'connector' = 'upsert-kafka'` + ksqlDB `CREATE TABLE`!
+    let spUpsertKsql := Materialize.splitSelect
+      { sinkTable := "mat_upsert_ksql", allowUpsertAgg := true } m qTumble
+    let rendUpsertKsql ← Materialize.renderSplitPlanFor (.kafkaKsql "kafka:9092" "up_") m spUpsertKsql
+    require (((rendUpsertKsql.flinkSinkDDL.getD "").splitOn "'connector' = 'upsert-kafka'").length >= 2 &&
+      ((rendUpsertKsql.postgresSinkDDL.getD "").splitOn "CREATE TABLE").length >= 2)
+      s!"expected upsert-kafka + ksqlDB CREATE TABLE for updating sink:\n{rendUpsertKsql.flinkSinkDDL.getD ""}\n{rendUpsertKsql.postgresSinkDDL.getD ""}"
+
 def main : IO Unit := do
   let parser ← fixtures "tests/golden/parser.jsonl"
   for fixture in parser do
@@ -995,4 +1380,5 @@ def main : IO Unit := do
   optimizationRegressions
   derivedFlattenRegressions
   columnPruneRegressions
+  partialMaterializationRegressions
   IO.println s!"Passed {parser.length} parser fixtures and {compiled} compilation fixtures"

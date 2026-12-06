@@ -23,12 +23,74 @@ structure Column where
 
 wire_struct Column [name, type, nullable]
 
+/-- How a physical table behaves in a streaming / partial-materialization topology.
+- `static`: resident in PostgreSQL only (not ingested through Flink).
+- `appendStream`: append-only event stream in Flink with an event-time column and watermark.
+- `versionedTable`: distinct / primary-keyed changelog or upsert table in Flink with an
+  event-time column, eligible as the build side of `FOR SYSTEM_TIME AS OF` temporal joins. -/
+inductive TableKind where
+  | static
+  | appendStream
+  | versionedTable
+  deriving Repr, DecidableEq
+
+wire_enum TableKind [static, appendStream, versionedTable]
+
+/-- Watermark declaration for a Flink streaming table:
+`WATERMARK FOR <column> AS <column> - INTERVAL '<outOfOrdernessMs>' MILLISECOND`. -/
+structure WatermarkSpec where
+  column : String
+  outOfOrdernessMs : Nat := 0
+  deriving Repr, DecidableEq
+
+instance : ToWire WatermarkSpec where
+  toWire w := WireValue.mkObj
+    [("column", toWire w.column), ("outOfOrdernessMs", toWire w.outOfOrdernessMs)]
+
+instance : FromWire WatermarkSpec where
+  fromWire? j := do
+    let column ← j.getObjValAs? String "column"
+    let outOfOrdernessMs := (j.getObjValAs? Nat "outOfOrdernessMs").toOption.getD 0
+    pure { column, outOfOrdernessMs }
+
+/-- Optional streaming metadata attached to a `Table` in `Mapping`. -/
+structure StreamMeta where
+  kind : TableKind := .static
+  /-- Primary key columns (for Flink `PRIMARY KEY (...) NOT ENFORCED`, versioned tables, and upsert sinks). -/
+  primaryKey : List String := []
+  /-- Event-time column and watermark strategy (when the table has a Flink `ROWTIME` attribute). -/
+  watermark : Option WatermarkSpec := none
+  deriving Repr, DecidableEq
+
+instance : ToWire StreamMeta where
+  toWire s := WireValue.mkObj
+    [("kind", toWire s.kind), ("primaryKey", toWire s.primaryKey), ("watermark", toWire s.watermark)]
+
+instance : FromWire StreamMeta where
+  fromWire? j := do
+    let kind := (j.getObjValAs? TableKind "kind").toOption.getD .static
+    let primaryKey := (j.getObjValAs? (List String) "primaryKey").toOption.getD []
+    let watermark := (j.getObjValAs? (Option WatermarkSpec) "watermark").toOption.join
+    pure { kind, primaryKey, watermark }
+
 structure Table where
   name : String
   columns : List Column
+  stream : Option StreamMeta := none
   deriving Repr
 
-wire_struct Table [name, columns]
+instance : ToWire Table where
+  toWire t :=
+    match t.stream with
+    | none => WireValue.mkObj [("name", toWire t.name), ("columns", toWire t.columns)]
+    | some s => WireValue.mkObj [("name", toWire t.name), ("columns", toWire t.columns), ("stream", toWire s)]
+
+instance : FromWire Table where
+  fromWire? j := do
+    let name ← j.getObjValAs? String "name"
+    let columns ← j.getObjValAs? (List Column) "columns"
+    let stream := (j.getObjValAs? (Option StreamMeta) "stream").toOption.join
+    pure { name, columns, stream }
 
 structure SubtypeSpec where
   column : String
