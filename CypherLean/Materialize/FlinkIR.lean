@@ -252,8 +252,15 @@ def projectedKey (items : List (Sql.Expr × String)) (pk : List String) : Option
   if pk.isEmpty then none
   else pk.mapM (projectedPassThrough items)
 
-/-- Infer and validate Flink SQL streaming metadata (`columns`, `changelog`, `eventTime`, `primaryKey`).
-Enforces Flink's rules for temporal joins, tumbling windows, and time-attribute propagation. -/
+/-- Whether the equality predicates bind every primary-key column on a join input. -/
+def joinBindsKey (preds : List Sql.Expr) (side : Nat) (key : List String) : Bool :=
+  let cols := preds.flatMap fun e => match e with
+    | .cmp .eq (.col 0 0 l) (.col 0 1 r) | .cmp .eq (.col 0 1 r) (.col 0 0 l) =>
+      [if side == 0 then l else r]
+    | _ => []
+  !key.isEmpty && key.all cols.contains
+
+/-- Infer and validate columns, changelog, event time and primary key for a Flink plan. -/
 def FlinkPlan.inferMeta (m : Mapping) : FlinkPlan → Except String StreamPlanMeta
   | .scan table => do
     let some tbl := findTable m table
@@ -473,10 +480,7 @@ def FlinkPlan.inferMeta (m : Mapping) : FlinkPlan → Except String StreamPlanMe
     -- Right columns equated to left columns: when they cover the right side's key, each left
     -- row matches at most one right row and the left key stays a key (lookups, semi-/anti-
     -- joins against a deduplicated side, LEFT JOIN of a per-key aggregate).
-    let rJoinCols := onPreds.filterMap fun e => match e with
-      | .cmp .eq (.col 0 1 c) (.col 0 0 _) | .cmp .eq (.col 0 0 _) (.col 0 1 c) => some c
-      | _ => none
-    let rightUnique := !rMeta.primaryKey.isEmpty && rMeta.primaryKey.all rJoinCols.contains
+    let rightUnique := joinBindsKey onPreds 1 rMeta.primaryKey
     -- Otherwise a left row may match many right rows: only an inner join has a key (both keys);
     -- a LEFT JOIN's right key is nullable, so it has none.
     let outPk :=
@@ -637,6 +641,55 @@ def FlinkPlan.joinStateTables : FlinkPlan → List String
   | .temporalJoinView _ p b _ _ _ _ _ _ => p.joinStateTables ++ b.joinStateTables
   | .intervalJoin _ l r _ _ _ _ _ _ _ _ _ => l.joinStateTables ++ r.joinStateTables
   | .streamJoin _ l r _ _ _ => l.rowSources ++ r.rowSources ++ l.joinStateTables ++ r.joinStateTables
+
+/-- Estimated output rows for costing regular join inputs. Filters receive no reduction without
+selectivity evidence. Unique equijoins bound fan-out, while other joins use a worst-case product
+of the estimated input cardinalities. -/
+def FlinkPlan.estimatedRows (m : Mapping) : FlinkPlan → Option Nat
+  | .scan t => (tableStreamMeta m t).estimatedRows
+  | .filter _ i | .project _ i | .dedup i _ _ _ | .topN i _ _ _ => i.estimatedRows m
+  | .temporalJoin _ p _ _ _ _ _ _ _ | .temporalJoinView _ p _ _ _ _ _ _ _ =>
+    p.estimatedRows m
+  | .upsertAgg i keys _ =>
+    if keys.isEmpty then some 1
+    else do
+      let rows ← i.estimatedRows m
+      let groups := match i, keys with
+        | .scan t, [(.col 0 0 c, _)] =>
+          ((tableStreamMeta m t).distinctValues.lookup c).map (· + 1)
+        | _, _ => none
+      pure (min rows (groups.getD rows))
+  | .tumbleAgg .. | .windowAgg .. => none
+  | .intervalJoin isLeft l r _ _ _ _ _ _ _ _ _ => do
+    let nl ← l.estimatedRows m
+    let nr ← r.estimatedRows m
+    pure (nl * if isLeft then max 1 nr else nr)
+  | .streamJoin isLeft l r on _ _ => do
+    let nl ← l.estimatedRows m
+    let nr ← r.estimatedRows m
+    let lKey := ((l.inferMeta m).toOption.map (·.primaryKey)).getD []
+    let rKey := ((r.inferMeta m).toOption.map (·.primaryKey)).getD []
+    if joinBindsKey on 1 rKey then pure (if !isLeft && joinBindsKey on 0 lKey then min nl nr else nl)
+    else if joinBindsKey on 0 lKey then pure (if isLeft then nl + nr else nr)
+    else pure (nl * if isLeft then max 1 nr else nr)
+
+/-- Sum estimated rows held by regular joins, including intermediate inputs kept by another
+join. Temporal joins and window operators have their own state and are outside this budget. -/
+def FlinkPlan.regularJoinStateRows (m : Mapping) : FlinkPlan → Option Nat
+  | .scan _ => some 0
+  | .filter _ i | .project _ i | .dedup i _ _ _ | .topN i _ _ _ | .tumbleAgg i _ _ _ _
+  | .windowAgg i _ _ _ _ | .upsertAgg i _ _ => i.regularJoinStateRows m
+  | .temporalJoin _ p _ _ _ _ _ _ _ => p.regularJoinStateRows m
+  | .temporalJoinView _ l r _ _ _ _ _ _ | .intervalJoin _ l r _ _ _ _ _ _ _ _ _ => do
+    pure ((← l.regularJoinStateRows m) + (← r.regularJoinStateRows m))
+  | .streamJoin _ l r _ _ _ => do
+    pure ((← l.regularJoinStateRows m) + (← r.regularJoinStateRows m) +
+      (← l.estimatedRows m) + (← r.estimatedRows m))
+
+/-- With a positive budget, unknown regular join input sizes are ineligible. -/
+def FlinkPlan.withinRegularJoinBudget (m : Mapping) (limit : Nat) (p : FlinkPlan) : Bool :=
+  limit == 0 || p.joinStateTables.isEmpty ||
+    ((p.regularJoinStateRows m).any (· ≤ limit) && (p.estimatedRows m).any (· ≤ limit))
 
 /-- What a plan's regular joins keep, and whether that is bounded: state tables' live rows are,
 event tables' rows only within a declared retention (`STATE_TTL`). -/

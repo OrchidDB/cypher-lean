@@ -136,12 +136,20 @@ def compare(ex):
 
 
 rep = json.loads((PLAN / 'workload_report.json').read_text())
+standalone = PLAN / "postgres_workload.sql"
+standalone_queries = {}
+if standalone.is_file():
+    sections = re.split(r"^-- Source: (.+)\n", standalone.read_text(), flags=re.M)
+    standalone_queries = dict(zip(sections[1::2], sections[2::2]))
 results = []
 for q in rep['queries']:
     if q['status'] != 'materialized' or (SELECTED and q['name'] not in SELECTED):
         continue
     orig = grab((ROOT / q['file']).read_text(), q['name'])
-    new = grab((PLAN / 'queries' / q['file']).read_text(), q['name'])
+    if standalone_queries:
+        new = grab(standalone_queries[q['file']], q['name'])
+    else:
+        new = grab((PLAN / 'queries' / q['file']).read_text(), q['name'])
     orig = re.sub(r"sqlc\.embed\((\w+)\)", r"\1.*", orig)
     params = fb._params(orig)
     entry = {"name": q['name'], "file": q['file'], "reads": q.get('reads')}

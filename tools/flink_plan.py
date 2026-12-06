@@ -558,8 +558,9 @@ def load_stats(w: Workload, cfg: dict[str, Any]) -> None:
     if st.get("postgresDsn"):
         import subprocess
         schema = cfg["source"].get("schema", "public")
-        q = ("SELECT c.relname, GREATEST(c.reltuples, 0)::bigint FROM pg_class c "
-             f"JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = '{schema}' AND c.relkind IN ('r','p')")
+        q = ("SELECT c.relname, c.reltuples::bigint FROM pg_class c "
+             f"JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = '{schema}' "
+             "AND c.relkind IN ('r','p') AND c.reltuples >= 0")
         proc = subprocess.run(["psql", st["postgresDsn"], "-AtF", "\t", "-c", q], capture_output=True, text=True)
         if proc.returncode != 0:
             raise RuntimeError(f"stats introspection failed: {proc.stderr}")
@@ -735,7 +736,9 @@ def compile_plan(w: Workload, cfg: dict[str, Any]) -> tuple[dict[str, Any], list
         "exactCurrentState": False,
         "requireBenefit": bool(policy.get("requireBenefit", True)),
         "minAggregateRows": int(policy.get("minAggregateRows", 10000)),
-        # Regular (retracting) joins only within this many total input rows held in state.
+        "maxStreamJoinDepth": int(policy.get("maxStreamJoinDepth", 0)),
+        "maxRegularJoinStateRows": int(policy.get("maxRegularJoinStateRows", 0)),
+        "materializeResidualCounts": bool(policy.get("materializeResidualCounts", False)),
         "pushTopN": True,
         "mergeDisjunctiveFilters": True,
         "optimizeSql": True,
@@ -758,6 +761,9 @@ def compile_plan(w: Workload, cfg: dict[str, Any]) -> tuple[dict[str, Any], list
         "flinkSettings": settings,
         "target": "postgres",
     }
+    for key in ("maxStreamJoinDepth", "maxRegularJoinStateRows"):
+        if config[key] < 0:
+            raise ValueError(f"policy.{key} must be non-negative")
     mapping = mapping_json(w)
     sqls = [q.sql for q in w.queries]
     excluded: set[int] = set()
@@ -862,19 +868,29 @@ def write_outputs(w: Workload, cfg: dict[str, Any], res: dict[str, Any], sqls: l
                                     "primary-key lookup" if r == q.sql else "no beneficial materialization")
         decisions.append({"file": str(rel), "name": q.name, "status": status,
                           **({"reads": uses} if uses else {}), **({"reason": why} if why else {})})
-    if qdir.exists():
-        for f in qdir.rglob("*.sql"):
-            f.unlink()
-    for path in sorted({q.file for q in w.queries}):
-        rel = path.relative_to(root) if path.is_relative_to(root) else Path(path.name)
-        data = path.read_text()
-        for q, r in sorted(by_file.get(path, []), key=lambda x: -x[0].start):
-            data = data[: q.start] + r + data[q.end:]
-        dest = qdir / rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(data)
-
-    (out / "WORKLOAD.md").write_text(render_workload_doc(res, w, by_file, root))
+    if cfg["output"].get("rewritesOnly"):
+        statements = ["-- PostgreSQL serving queries for the materialized workload.", ""]
+        for path, queries in by_file.items():
+            rel = path.relative_to(root) if path.is_relative_to(root) else Path(path.name)
+            statements += [f"-- Source: {rel}", ""]
+            for q, rewritten in queries:
+                if q.name and q.sqlc_kind:
+                    statements.append(f"-- name: {q.name} {q.sqlc_kind}")
+                statements += [rewritten.strip().rstrip(";") + ";", ""]
+        (out / "postgres_workload.sql").write_text("\n".join(statements))
+    else:
+        if qdir.exists():
+            for f in qdir.rglob("*.sql"):
+                f.unlink()
+        for path in sorted({q.file for q in w.queries}):
+            rel = path.relative_to(root) if path.is_relative_to(root) else Path(path.name)
+            data = path.read_text()
+            for q, r in sorted(by_file.get(path, []), key=lambda x: -x[0].start):
+                data = data[: q.start] + r + data[q.end:]
+            dest = qdir / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(data)
+        (out / "WORKLOAD.md").write_text(render_workload_doc(res, w, by_file, root))
 
     # Report
     kinds: dict[str, int] = {}
@@ -983,6 +999,7 @@ def render_readme(report: dict[str, Any], cfg: dict[str, Any]) -> str:
     ops: dict[str, int] = {}
     for k in report["sinks"]:
         ops[k.get("rootOp", "?")] = ops.get(k.get("rootOp", "?"), 0) + 1
+    budget = int(cfg["policy"].get("maxRegularJoinStateRows", 0))
     return "\n".join([
         "# Flink materialization plan",
         "",
@@ -995,6 +1012,9 @@ def render_readme(report: dict[str, Any], cfg: dict[str, Any]) -> str:
         f"- Captured source tables: {len(s['capturedTables'])} (one postgres-cdc replication slot each)",
         f"- Joins in Flink: {s['temporalJoins']} event-time temporal, {s['intervalJoinSinks']} interval-join sinks,"
         f" {s['regularStreamJoins']} regular",
+        *([f"- Regular join budget: {budget:,} estimated rows per plan. Inputs without estimates stay in PostgreSQL."] if budget else []),
+        *(["- Flink maintains eligible per-key counts for joins served by PostgreSQL."]
+          if cfg["policy"].get("materializeResidualCounts") else []),
         "",
         "| file | contents |",
         "|---|---|",
@@ -1002,8 +1022,13 @@ def render_readme(report: dict[str, Any], cfg: dict[str, Any]) -> str:
         "| `pg_setup.sql` | REPLICA IDENTITY FULL for captured tables + the shared publication |",
         "| `pg_sinks.sql` | PostgreSQL DDL + indexes for the materialized tables |",
         "| `pg_backfill.sql` | Each materialized table's contents computed from the source tables (initial load / verification) |",
-        "| `WORKLOAD.md` | Each materialized table: its Flink SQL, its state, and the PostgreSQL queries it serves (original and rewritten) |",
-        "| `queries/` | The sqlc query files with each served SELECT rewritten to read materialized tables |",
+        *(
+            ["| `postgres_workload.sql` | Rewritten PostgreSQL SELECTs |"]
+            if cfg["output"].get("rewritesOnly") else [
+                "| `WORKLOAD.md` | Flink SQL, state and serving queries for each materialized table |",
+                "| `queries/` | The sqlc query files with each served SELECT rewritten to read materialized tables |",
+            ]
+        ),
         "| `EVENT_TIME.md` | Event time of every captured table and why |",
         "| `proposed_event_time.sql` | Proposed (not applied) migration adding `event_time` where a table has none |",
         "| `workload_report.json` | Per-table classification, per-sink state profile, per-query decision and reason |",

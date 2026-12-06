@@ -64,6 +64,9 @@ structure SplitConfig where
   /-- Hard cap on the number of stateful regular `streamJoin` operators per Flink plan
   (`0` = unlimited). Excess joins stay in PostgreSQL to prevent RocksDB state blowup. -/
   maxStreamJoinDepth : Nat := 0
+  /-- Estimated regular join state rows per plan, including intermediate inputs.
+  Zero disables the budget. A positive value requires estimates for joined inputs. -/
+  maxRegularJoinStateRows : Nat := 0
   /-- Only lower a join into a `FOR SYSTEM_TIME AS OF` temporal join when it is exactly
   equivalent to the current-state SQL join: every build-side column the query touches is
   immutable after insert and the build table is never hard-deleted. -/
@@ -619,10 +622,7 @@ def pruneFlinkPlan (m : Mapping) (needed : List String) : FlinkPlan → FlinkPla
     let keyOf (p : FlinkPlan) : List String := ((p.inferMeta m).toOption.map (·.primaryKey)).getD []
     let lKey := keyOf left
     let rKey := keyOf right
-    let rJoinCols := onPreds.filterMap fun e => match e with
-      | .cmp .eq (.col 0 1 c) (.col 0 0 _) | .cmp .eq (.col 0 0 _) (.col 0 1 c) => some c
-      | _ => none
-    let rightUnique := !rKey.isEmpty && rKey.all rJoinCols.contains
+    let rightUnique := joinBindsKey onPreds 1 rKey
     let lKept0 := loOut.filter fun (src, dst) => needed.isEmpty || needed.contains dst || lKey.contains src
     let rKept := roOut.filter fun (src, dst) =>
       needed.isEmpty || needed.contains dst || (!rightUnique && rKey.contains src)
@@ -860,6 +860,7 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
         (planAfterDrive, [(drivePos, driveTable)], driveCols, remAfterDrive, [], false, 0)
       let canAddStreamJoin (sjCount : Nat) : Bool :=
         cfg.maxStreamJoinDepth == 0 || sjCount < cfg.maxStreamJoinDepth
+      let fitsJoinBudget := FlinkPlan.withinRegularJoinBudget m cfg.maxRegularJoinStateRows
       -- A regular join keeps both sides in state: neither may carry an event table's rows
       -- without a declared retention (that state would grow with all history).
       let sidesOk (l r : FlinkPlan) : Bool := (joinSideTtl m l).isSome && (joinSideTtl m r).isSome
@@ -900,7 +901,9 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
                     let onRewritten := onPreds.map (rewriteLevel0Expr fun p c =>
                       if p == pos then .col 0 1 c else .col 0 0 (matColName drivePos p c))
                     let joined := FlinkPlan.streamJoin false curPlan (.scan bTable) onRewritten probeOut buildOut
-                    (joined, absTbls ++ [(pos, bTable)], curCols', remAfterOn, keptFroms, true, sjCount + 1)
+                    if fitsJoinBudget joined then
+                      (joined, absTbls ++ [(pos, bTable)], curCols', remAfterOn, keptFroms, true, sjCount + 1)
+                    else keep
                   else keep
                 else keep
               -- Event decorated with state: event-time temporal join on the state's PRIMARY KEY.
@@ -984,7 +987,9 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
                   let onRewritten := onConjs.map (rewriteLevel0Expr fun p c =>
                     if p == pos then .col 0 1 c else .col 0 0 (matColName drivePos p c))
                   let joined := FlinkPlan.streamJoin true curPlan (.scan bTable) onRewritten probeOut buildOut
-                  (joined, absTbls ++ [(pos, bTable)], curCols', curRem, keptFroms, true, sjCount + 1)
+                  if fitsJoinBudget joined then
+                    (joined, absTbls ++ [(pos, bTable)], curCols', curRem, keptFroms, true, sjCount + 1)
+                  else keep
                 else keep
               let temporal? : Option (List Sql.Expr × List Sql.Expr) :=
                 if hasDriveWm && !cfg.exactCurrentState && !usedSJ && isVersionedTable m bTable &&
@@ -1019,7 +1024,10 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
                   let joined := FlinkPlan.streamJoin true curPlan aggPlan onRewritten probeOut buildOut
                   let absTbls' := absTbls ++ [(pos, bTable)]
                   let curCols' := curCols ++ buildOut.map (·.2)
-                  (joined, absTbls', curCols', curRem, keptFroms, true, sjCount + 1)
+                  if fitsJoinBudget joined then
+                    (joined, absTbls', curCols', curRem, keptFroms, true, sjCount + 1)
+                  else
+                    (curPlan, absTbls, curCols, curRem, entry :: keptFroms, usedSJ, sjCount)
                 else
                   (curPlan, absTbls, curCols, curRem, entry :: keptFroms, usedSJ, sjCount)
               else
@@ -1054,7 +1062,8 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
                 if !isNot then
                   -- Streaming semi-join (rightOut = [] preserves left PK & row multiplicity!)
                   let sj := FlinkPlan.streamJoin false curP childDedup onPreds probeOut []
-                  (sj, keptF, true, sjCount + 1)
+                  if fitsJoinBudget sj then (sj, keptF, true, sjCount + 1)
+                  else (curP, keptF ++ [e], usedSJ, sjCount)
                 else
                   -- Streaming anti-join (LEFT JOIN + IS NULL on non-null build key)
                   match childKeys.head? with
@@ -1063,7 +1072,8 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
                     let lj := FlinkPlan.streamJoin true curP childDedup onPreds probeOut [(firstCk, antiCol)]
                     let filtered := FlinkPlan.filter (.isNull (.col 0 0 antiCol)) lj
                     let projBack := FlinkPlan.project (curColsAfterJoins.map fun c => (.col 0 0 c, c)) filtered
-                    (projBack, keptF, true, sjCount + 1)
+                    if fitsJoinBudget lj then (projBack, keptF, true, sjCount + 1)
+                    else (curP, keptF ++ [e], usedSJ, sjCount)
                   | none => (curP, keptF ++ [e], usedSJ, sjCount)
               | none => (curP, keptF ++ [e], usedSJ, sjCount))
             (planAfterJoins, [], usedStreamJoin, sjCountAfterJoins)

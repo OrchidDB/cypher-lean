@@ -361,6 +361,8 @@ private def handleWorkload (raw : String) : Except String Json := do
     pushTopN := pushTopN
     skipSingleTableProject := skipSingleTbl
     maxStreamJoinDepth := maxSJDepth
+    maxRegularJoinStateRows := (cfgObj.getObjValAs? Nat "maxRegularJoinStateRows").toOption.getD 0
+    materializeResidualCounts := (cfgObj.getObjValAs? Bool "materializeResidualCounts").toOption.getD false
     exactTemporalJoins := (cfgObj.getObjValAs? Bool "exactTemporalJoins").toOption.getD false
     requireBenefit := (cfgObj.getObjValAs? Bool "requireBenefit").toOption.getD false
     minAggregateRows := (cfgObj.getObjValAs? Nat "minAggregateRows").toOption.getD 0
@@ -389,7 +391,8 @@ private def handleWorkload (raw : String) : Except String Json := do
       | some (.temporalJoin _ _ _ _ _ _ _ _ _) => "temporalJoin"
       | some (.topN _ _ _ _) => "topN"
       | _ => "other"
-    let sp : StateProfile := match mp.dag.toPlan s.nodeId with
+    let plan := mp.dag.toPlan s.nodeId
+    let sp : StateProfile := match plan with
       | some fp => fp.stateProfile m
       | none => { stateClass := "unknown", bounded := true, streamJoinCount := 0, hasCountDistinct := false, note := "" }
     Json.mkObj [
@@ -401,6 +404,7 @@ private def handleWorkload (raw : String) : Except String Json := do
       ("stateClass", Json.str sp.stateClass),
       ("stateBounded", Json.bool sp.bounded),
       ("streamJoinCount", Json.num sp.streamJoinCount),
+      ("estimatedRegularJoinStateRows", ((plan.bind (·.regularJoinStateRows m)).map Json.num).getD Json.null),
       ("hasCountDistinct", Json.bool sp.hasCountDistinct),
       ("stateNote", Json.str sp.note),
       ("temporalJoins", Json.num (match mp.dag.toPlan s.nodeId with | some fp => fp.temporalJoinCount | none => 0)),

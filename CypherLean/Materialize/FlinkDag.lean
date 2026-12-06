@@ -590,6 +590,8 @@ structure MultiSplitConfig where
   pushTopN : Bool := false
   skipSingleTableProject : Bool := false
   maxStreamJoinDepth : Nat := 0
+  maxRegularJoinStateRows : Nat := 0
+  materializeResidualCounts : Bool := false
   exactTemporalJoins : Bool := false
   requireBenefit : Bool := false
   minAggregateRows : Nat := 0
@@ -608,6 +610,7 @@ def MultiSplitConfig.toSplit (cfg : MultiSplitConfig) (sinkTable : String) : Spl
   pushTopN := cfg.pushTopN
   skipSingleTableProject := cfg.skipSingleTableProject
   maxStreamJoinDepth := cfg.maxStreamJoinDepth
+  maxRegularJoinStateRows := cfg.maxRegularJoinStateRows
   exactTemporalJoins := cfg.exactTemporalJoins
   requireBenefit := cfg.requireBenefit
   minAggregateRows := cfg.minAggregateRows
@@ -948,7 +951,8 @@ private def registerQuery (cfg : MultiSplitConfig) (m : Mapping)
     | some (fp, sink) =>
       let rec tryAll (idx : Nat) : Option (Nat × CoalescedSink × Sql.Select × List Sql.Expr) :=
         if h : idx < sinks.size then
-          match tryCoalesceSink cfg m sinks[idx] fp sink sp.postgres with
+          match (tryCoalesceSink cfg m sinks[idx] fp sink sp.postgres).filter
+              (fun (updated, _, _) => updated.plan.withinRegularJoinBudget m cfg.maxRegularJoinStateRows) with
           | some (updated, pg', extraForExisting) => some (idx, updated, pg', extraForExisting)
           | none => tryAll (idx + 1)
         else none
@@ -969,6 +973,31 @@ private def registerQuery (cfg : MultiSplitConfig) (m : Mapping)
         let renamedSink := { sink with tableName := newSinkName }
         let pg' := rewriteResidualSelect sink.tableName newSinkName [] [] sp.postgres
         (sinks.push { plan := fp, sink := renamedSink }, pgs, pg')
+
+/-- Maintain reusable per-key counts in Flink while PostgreSQL serves the residual LEFT JOIN.
+Only consider independent grouped counts over a single source, which have their own query root. -/
+private def materializeResidualCounts (cfg : MultiSplitConfig) (m : Mapping)
+    (sinks : Array CoalescedSink) (q : Sql.Select) : Array CoalescedSink × Sql.Select :=
+  match q with
+  | .mk distinct items froms filter group order offset limit =>
+    let (sinks', froms', _) := froms.foldl (fun (acc, built, pos) fr =>
+      let next := pos + fr.width
+      match fr with
+      | .leftJoin [.derived (child@(.mk false [(.col 0 0 fk, keyName), (.countStar, _)]
+          [.item (.table _)] [] (some [.col 0 0 gk]) [] 0 none))] on =>
+        -- The Flink sink key drops the NULL group. Equality guarantees it cannot match.
+        let keyEq := (splitConjuncts on).any fun e => match e with
+          | .cmp .eq (.col 0 a x) (.col 0 b y) =>
+            (a == pos && x == keyName && b < pos) || (b == pos && y == keyName && a < pos)
+          | _ => false
+        if fk == gk && keyEq then
+          let countCfg := { cfg with mergeDisjunctiveFilters := false }
+          let (acc', _, child') := registerQuery countCfg m acc #[] child
+          (acc', (.leftJoin [.derived child'] on) :: built, next)
+        else (acc, fr :: built, next)
+      | _ => (acc, fr :: built, next)) (sinks, [], 0)
+    (sinks', .mk distinct items froms'.reverse filter group order offset limit)
+  | _ => (sinks, q)
 
 /-- Compile multiple `Sql.Select` queries into **one unified, optimized `FlinkDag`**
 plus their corresponding residual PostgreSQL queries (`MultiSplitPlan`). -/
@@ -991,7 +1020,8 @@ def compileMultiQuery (cfg : MultiSplitConfig) (m : Mapping) (queries : List Sql
         | some (fp, sink) =>
           let rec tryAll (idx : Nat) : Option (Nat × CoalescedSink × Sql.Select × List Sql.Expr) :=
             if h : idx < sinks.size then
-              match tryCoalesceSink cfg m sinks[idx] fp sink sp.postgres with
+              match (tryCoalesceSink cfg m sinks[idx] fp sink sp.postgres).filter
+                  (fun (updated, _, _) => updated.plan.withinRegularJoinBudget m cfg.maxRegularJoinStateRows) with
               | some (updated, pg', extraForExisting) => some (idx, updated, pg', extraForExisting)
               | none => tryAll (idx + 1)
             else none
@@ -1013,11 +1043,18 @@ def compileMultiQuery (cfg : MultiSplitConfig) (m : Mapping) (queries : List Sql
             let pg' := rewriteResidualSelect sink.tableName newSinkName [] [] sp.postgres
             (sinks.push { plan := fp, sink := renamedSink }, pgs.push (some newIdx, pg')))
       (initSinks, initPgs)
+  let (finalSinks, postgresQueries) :=
+    if cfg.materializeResidualCounts then
+      let (ss, qs) := finalPgs.foldl (fun (ss, qs) (_, q) =>
+        let (ss', q') := materializeResidualCounts cfg m ss q
+        (ss', q' :: qs)) (finalSinks, [])
+      (ss, qs.reverse)
+    else (finalSinks, finalPgs.toList.map (·.2))
   -- Step 3: Run projection pushdown (`pruneFlinkPlan`) on each coalesced sink, then intern into `FlinkDag` (CSE!).
   let dag := finalSinks.foldl (fun (d : FlinkDag) (cs : CoalescedSink) =>
     let prunedPlan := pruneFlinkPlan m (cs.sink.columns.map (·.name)) cs.plan
     let (d1, nodeId) := d.insertPlan prunedPlan
     { d1 with sinks := d1.sinks ++ [{ nodeId, spec := cs.sink }] }) {}
-  { dag, postgresQueries := finalPgs.toList.map (·.2) }
+  { dag, postgresQueries }
 
 end CypherLean.Materialize

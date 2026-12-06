@@ -1297,6 +1297,36 @@ def partialMaterializationRegressions : IO Unit := do
     require (Materialize.evalSplitAt m db tsOf none spStreamJoin == Sql.evalQuery db qStreamStream)
       "Flink stream-to-stream join did not match batch SQL"
 
+    let budgetCfg : Materialize.SplitConfig :=
+      { sinkTable := "mat_budget", allowStreamToStreamJoin := true, maxRegularJoinStateRows := 8 }
+    let estimated := { m with tables := m.tables.map fun t =>
+      if t.name == "orders" || t.name == "clicks" then
+        { t with stream := t.stream.map fun sm =>
+          { sm with estimatedRows := some (if t.name == "orders" then 5 else 3) } }
+      else t }
+    let admitted := Materialize.splitSelect { budgetCfg with maxRegularJoinStateRows := 15 } estimated qStreamStream
+    require ((admitted.flink.bind fun (p, _) => p.regularJoinStateRows estimated) == some 8)
+      "expected known join inputs under the budget to remain in Flink"
+    for (mapping, config) in [(m, budgetCfg), (estimated, budgetCfg)] do
+      let rejected := Materialize.splitSelect config mapping qStreamStream
+      require ((rejected.flink.map fun (p, _) => p.joinStateTables.isEmpty).getD true)
+        "expected unknown join size or excessive fan-out to stay in PostgreSQL"
+      require (Materialize.evalSplitAt mapping db tsOf none rejected == Sql.evalQuery db qStreamStream)
+        "regular join budget changed the query result"
+
+    let counts : Sql.Select := .mk false [(.col 0 0 "user_id", "uid"), (.countStar, "cnt")]
+      [.item (.table "orders")] [] (some [.col 0 0 "user_id"]) [] 0 none
+    let qCounts : Sql.Select := .mk false [(.col 0 0 "id", "uid"), (.col 0 1 "cnt", "cnt")]
+      [.item (.table "users"), .leftJoin [.derived counts] (.cmp .eq (.col 0 0 "id") (.col 0 1 "uid"))]
+      [] none [(0, .asc, .last)] 0 none
+    let countPlan := Materialize.compileMultiQuery
+      { allowUpsertAgg := true, allowMutableDrive := true, skipSingleTableProject := true,
+        maxRegularJoinStateRows := 1, materializeResidualCounts := true } m [qCounts, qCounts]
+    require (countPlan.dag.sinks.length == 1)
+      "expected both residual queries to share the same Flink count sink"
+    require (Materialize.evalMultiSplitAt m db tsOf none countPlan == [Sql.evalQuery db qCounts, Sql.evalQuery db qCounts])
+      "replacing the residual grouped count with a Flink sink changed the query result"
+
     -- 9) HOP (Sliding) and CUMULATE Windowing TVFs:
     let spHop := Materialize.splitSelect
       { sinkTable := "mat_hop", windowSpec := some (.hop 30000 60000) } m qTumble
