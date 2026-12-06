@@ -34,6 +34,10 @@ import CypherLean.Optimize.CaseSimplify
 import CypherLean.Optimize.SortElim
 import CypherLean.Optimize.SetOpFlatten
 import CypherLean.Optimize.WindowRewrite
+import CypherLean.Optimize.ArithCastCse
+import CypherLean.Optimize.AggPullupOrExpand
+import CypherLean.Optimize.OuterReorder
+import CypherLean.Optimize.GraphOpt
 
 /-!
 # The certified SQL optimization pipeline
@@ -618,7 +622,9 @@ def optimizeWithContext (ctx : OutputContext) (m : Mapping) (choice : PlanChoice
   let de := checkedQueryCtx ctx oe (distinctElim m oe)
   let ude := checkedQueryCtx ctx de (unionDistinctElim m de)
   let sjr := checkedQueryCtx ctx ude (semiJoinReduce ude)
-  let cp := checkedQueryCtx ctx sjr (constProp sjr)
+  let tp := checkedQueryCtx ctx sjr (triadicProbe sjr)
+  let ap := checkedQueryCtx ctx tp (aggPullup m tp)
+  let cp := checkedQueryCtx ctx ap (constProp ap)
   let cf1 := checkedQueryCtx ctx cp (constFold cp)
   let nn := checkedQueryCtx ctx cf1 (notNullFold m cf1)
   let cf := checkedQueryCtx ctx nn (constFold nn)
@@ -626,8 +632,10 @@ def optimizeWithContext (ctx : OutputContext) (m : Mapping) (choice : PlanChoice
   let rm := checkedQueryCtx ctx cs (rangeMerge cs)
   let ep := checkedQueryCtx ctx rm (emptyPrune rm)
   let sf := checkedQueryCtx ctx ep (setOpFlatten ep)
-  let se := checkedQueryCtx ctx sf (sortElim sf)
-  let rp := checkedQueryCtx ctx se (reorderPredicatesWith choice.predScore se)
+  let sfp := checkedQueryCtx ctx sf (setOpFilterPush sf)
+  let se := checkedQueryCtx ctx sfp (sortElim sfp)
+  let ore := checkedQueryCtx ctx se (outerReorderExists se)
+  let rp := checkedQueryCtx ctx ore (reorderPredicatesWith choice.predScore ore)
   let simplified := checkedQueryCtx ctx rp (optimizeSql rp)
   let cnt := checkedQueryCtx ctx simplified (joinOrderCount choice.join simplified)
   checkedQueryCtx ctx cnt (joinOrderExists choice.join cnt)
@@ -642,7 +650,9 @@ theorem optimizeWithContext_correct {α : Type} [Scalar α] [DecidableEq α]
     checkedQueryCtx_preserves (evalQuery db) (joinOrderCount_sound db _ _),
     checkedQueryCtx_preserves (evalQuery db) (optimization_correct db _),
     checkedQueryCtx_preserves (evalQuery db) (reorderPredicatesWith_sound _ db _),
+    checkedQueryCtx_preserves (evalQuery db) (outerReorderExists_sound db _),
     checkedQueryCtx_preserves (evalQuery db) (sortElim_sound db _),
+    checkedQueryCtx_preserves (evalQuery db) (setOpFilterPush_sound db _),
     checkedQueryCtx_preserves (evalQuery db) (setOpFlatten_sound db _),
     checkedQueryCtx_preserves (evalQuery db) (emptyPrune_sound db _),
     checkedQueryCtx_preserves (evalQuery db) (rangeMerge_sound db _),
@@ -651,6 +661,8 @@ theorem optimizeWithContext_correct {α : Type} [Scalar α] [DecidableEq α]
     checkedQueryCtx_preserves (evalQuery db) (notNullFold_sound m db hnn _),
     checkedQueryCtx_preserves (evalQuery db) (constFold_sound db _),
     checkedQueryCtx_preserves (evalQuery db) (constProp_sound db _),
+    checkedQueryCtx_preserves (evalQuery db) (aggPullup_sound m db hv _),
+    checkedQueryCtx_preserves (evalQuery db) (triadicProbe_sound db _),
     checkedQueryCtx_preserves (evalQuery db) (semiJoinReduce_sound db _),
     checkedQueryCtx_preserves (evalQuery db) (unionDistinctElim_sound hv _),
     checkedQueryCtx_preserves (evalQuery db) (distinctElim_sound hv _),
@@ -684,7 +696,9 @@ theorem optimizeWithContext_outputNames (ctx : OutputContext) (m : Mapping) (cho
     checkedQueryCtx_preserves Select.outputNames (joinOrderCount_outputNames _ _),
     checkedQueryCtx_preserves Select.outputNames (optimizeSql_outputNames _),
     checkedQueryCtx_preserves Select.outputNames (reorderPredicatesWith_outputNames _ _),
+    checkedQueryCtx_preserves Select.outputNames (outerReorderExists_outputNames _),
     checkedQueryCtx_preserves Select.outputNames (sortElim_outputNames _),
+    checkedQueryCtx_preserves Select.outputNames (setOpFilterPush_outputNames _),
     checkedQueryCtx_preserves Select.outputNames (setOpFlatten_outputNames _),
     checkedQueryCtx_preserves Select.outputNames (emptyPrune_outputNames _),
     checkedQueryCtx_preserves Select.outputNames (rangeMerge_outputNames _),
@@ -693,6 +707,8 @@ theorem optimizeWithContext_outputNames (ctx : OutputContext) (m : Mapping) (cho
     checkedQueryCtx_preserves Select.outputNames (notNullFold_outputNames m _),
     checkedQueryCtx_preserves Select.outputNames (constFold_outputNames _),
     checkedQueryCtx_preserves Select.outputNames (constProp_outputNames _),
+    checkedQueryCtx_preserves Select.outputNames (aggPullup_outputNames m _),
+    checkedQueryCtx_preserves Select.outputNames (triadicProbe_outputNames _),
     checkedQueryCtx_preserves Select.outputNames (semiJoinReduce_outputNames _),
     checkedQueryCtx_preserves Select.outputNames (unionDistinctElim_outputNames _ _),
     checkedQueryCtx_preserves Select.outputNames (distinctElim_outputNames _ _),
@@ -752,7 +768,9 @@ def optimizeWith (m : Mapping) (choice : PlanChoice) (q : Query) : Query :=
   let de := checkedQuery m oe (distinctElim m oe)
   let ude := checkedQuery m de (unionDistinctElim m de)
   let sjr := checkedQuery m ude (semiJoinReduce ude)
-  let cp := checkedQuery m sjr (constProp sjr)
+  let tp := checkedQuery m sjr (triadicProbe sjr)
+  let ap := checkedQuery m tp (aggPullup m tp)
+  let cp := checkedQuery m ap (constProp ap)
   let cf1 := checkedQuery m cp (constFold cp)
   let nn := checkedQuery m cf1 (notNullFold m cf1)
   let cf := checkedQuery m nn (constFold nn)
@@ -760,8 +778,10 @@ def optimizeWith (m : Mapping) (choice : PlanChoice) (q : Query) : Query :=
   let rm := checkedQuery m cs (rangeMerge cs)
   let ep := checkedQuery m rm (emptyPrune rm)
   let sf := checkedQuery m ep (setOpFlatten ep)
-  let se := checkedQuery m sf (sortElim sf)
-  let rp := checkedQuery m se (reorderPredicatesWith choice.predScore se)
+  let sfp := checkedQuery m sf (setOpFilterPush sf)
+  let se := checkedQuery m sfp (sortElim sfp)
+  let ore := checkedQuery m se (outerReorderExists se)
+  let rp := checkedQuery m ore (reorderPredicatesWith choice.predScore ore)
   let simplified := optimizeSql rp
   let ordered := checkedQuery m simplified (joinOrderCount choice.join simplified)
   checkedQuery m ordered (joinOrderExists choice.join ordered)
@@ -779,7 +799,9 @@ theorem optimizeWith_correct {α : Type} [Scalar α] [DecidableEq α]
     checkedQuery_preserves (evalQuery db) (joinOrderCount_sound db _ _),
     optimization_correct,
     checkedQuery_preserves (evalQuery db) (reorderPredicatesWith_sound _ db _),
+    checkedQuery_preserves (evalQuery db) (outerReorderExists_sound db _),
     checkedQuery_preserves (evalQuery db) (sortElim_sound db _),
+    checkedQuery_preserves (evalQuery db) (setOpFilterPush_sound db _),
     checkedQuery_preserves (evalQuery db) (setOpFlatten_sound db _),
     checkedQuery_preserves (evalQuery db) (emptyPrune_sound db _),
     checkedQuery_preserves (evalQuery db) (rangeMerge_sound db _),
@@ -788,6 +810,8 @@ theorem optimizeWith_correct {α : Type} [Scalar α] [DecidableEq α]
     checkedQuery_preserves (evalQuery db) (notNullFold_sound m db hnn _),
     checkedQuery_preserves (evalQuery db) (constFold_sound db _),
     checkedQuery_preserves (evalQuery db) (constProp_sound db _),
+    checkedQuery_preserves (evalQuery db) (aggPullup_sound m db hv _),
+    checkedQuery_preserves (evalQuery db) (triadicProbe_sound db _),
     checkedQuery_preserves (evalQuery db) (semiJoinReduce_sound db _),
     checkedQuery_preserves (evalQuery db) (unionDistinctElim_sound hv _),
     checkedQuery_preserves (evalQuery db) (distinctElim_sound hv _),
@@ -820,7 +844,9 @@ theorem optimizeWith_outputNames (m : Mapping) (choice : PlanChoice) (q : Query)
     checkedQuery_preserves Select.outputNames (joinOrderCount_outputNames _ _),
     optimizeSql_outputNames,
     checkedQuery_preserves Select.outputNames (reorderPredicatesWith_outputNames _ _),
+    checkedQuery_preserves Select.outputNames (outerReorderExists_outputNames _),
     checkedQuery_preserves Select.outputNames (sortElim_outputNames _),
+    checkedQuery_preserves Select.outputNames (setOpFilterPush_outputNames _),
     checkedQuery_preserves Select.outputNames (setOpFlatten_outputNames _),
     checkedQuery_preserves Select.outputNames (emptyPrune_outputNames _),
     checkedQuery_preserves Select.outputNames (rangeMerge_outputNames _),
@@ -829,6 +855,8 @@ theorem optimizeWith_outputNames (m : Mapping) (choice : PlanChoice) (q : Query)
     checkedQuery_preserves Select.outputNames (notNullFold_outputNames m _),
     checkedQuery_preserves Select.outputNames (constFold_outputNames _),
     checkedQuery_preserves Select.outputNames (constProp_outputNames _),
+    checkedQuery_preserves Select.outputNames (aggPullup_outputNames m _),
+    checkedQuery_preserves Select.outputNames (triadicProbe_outputNames _),
     checkedQuery_preserves Select.outputNames (semiJoinReduce_outputNames _),
     checkedQuery_preserves Select.outputNames (unionDistinctElim_outputNames _ _),
     checkedQuery_preserves Select.outputNames (distinctElim_outputNames _ _),

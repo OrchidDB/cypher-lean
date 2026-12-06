@@ -1919,6 +1919,118 @@ private def casePredicateInvertRegressions : IO Unit := IO.ofExcept do
   require ((pg.splitOn "LEFT JOIN").length == 1 && (pg.splitOn "CASE").length == 1)
     s!"expected no LEFT JOIN and no CASE in optimized PostgreSQL SQL:\n{pg}"
 
+private def batch3OptimizationRegressions : IO Unit := IO.ofExcept do
+  let m : Mapping := {
+    nodes := [
+      { label := "User", table := "users", key := ["id"], properties := [("id", "id"), ("name", "name")] },
+      { label := "Order", table := "orders", key := ["id"], properties := [("id", "id"), ("uid", "uid"), ("region", "region"), ("amt", "amt")] }
+    ]
+    edges := [{ relationship := "KNOWS", table := "knows", id := ["eid"], sourceLabel := "User", targetLabel := "User", sourceKey := ["src"], targetKey := ["dst"], properties := [] }]
+    computed := []
+    tables := [
+      { name := "users", columns := [⟨"id", .int64, false, none⟩, ⟨"name", .text, false, none⟩] },
+      { name := "orders", columns := [⟨"id", .int64, false, none⟩, ⟨"uid", .int64, false, none⟩, ⟨"region", .text, false, none⟩, ⟨"amt", .int64, false, none⟩] },
+      { name := "knows", columns := [⟨"eid", .int64, false, none⟩, ⟨"src", .int64, false, none⟩, ⟨"dst", .int64, false, none⟩] }
+    ]
+  }
+  -- 1. WindowRewrite: composite partition keys & NOT EXISTS top-1 -> MAX() OVER
+  let gComp : Sql.Select :=
+    .mk false [(.col 0 0 "uid", "uid"), (.col 0 0 "region", "region"), (.agg .max (.col 0 0 "amt"), "m")]
+      [.item (.table "orders")] [] (some [.col 0 0 "uid", .col 0 0 "region"]) [] 0 none
+  let qCompWin := Sql.windowRewrite
+    (.mk false [(.col 0 0 "id", "id"), (.col 0 1 "m", "m")]
+      [.item (.table "orders"), .item (.derived gComp)]
+      [.cmp .eq (.col 0 0 "uid") (.col 0 1 "uid"), .cmp .eq (.col 0 0 "region") (.col 0 1 "region")]
+      none [] 0 none)
+  require (match qCompWin with | .mk _ _ [.item (.windowAgg "orders" ["uid", "region"] (some (.max, "amt")) _)] _ _ _ _ _ => true | _ => false)
+    "windowRewrite should handle composite partition keys"
+  let qTop1NotExists : Sql.Query :=
+    .mk false [(.col 0 0 "id", "id")] [.item (.table "orders")]
+      [.isNotNull (.col 0 0 "uid"), .isNotNull (.col 0 0 "amt"),
+       .not (.exists (.mk false [(.lit (.int 1), "_")] [.item (.table "orders")]
+         [.cmp .eq (.col 1 0 "uid") (.col 0 0 "uid"), .cmp .gt (.col 1 0 "amt") (.col 0 0 "amt")]
+         none [] 0 none))] none [] 0 none
+  let qTop1Win := Sql.notExistsTop1ToWindow qTop1NotExists
+  require (match qTop1Win with | .mk _ _ [.item (.windowAgg "orders" ["uid"] (some (.max, "amt")) _)] _ _ _ _ _ => true | _ => false)
+    "notExistsTop1ToWindow should rewrite NOT EXISTS top-1 to MAX() OVER"
+  -- 2. ArithCastCse: cseQuery, arithSimplify, castSimplify, likePrefixToRange
+  let bigExpr : Sql.Expr := .arith .add (.col 0 0 "amt") (.lit (.int 10))
+  let qCse := Sql.cseQuery (.mk false [(bigExpr, "a"), (.arith .mul bigExpr (.lit (.int 2)), "b")]
+    [.item (.table "orders")] [] none [] 0 none)
+  require (match qCse with | .mk _ _ [.item (.derived _)] _ _ _ _ _ => true | _ => false)
+    "cseQuery should lift repeated subexpression into derived table"
+  let qArith := Sql.arithSimplify (.mk false [(.arith .add (.col 0 0 "amt") (.lit (.int 0)), "a"),
+    (.abs (.abs (.col 0 0 "amt")), "b")] [.item (.table "orders")] [] none [] 0 none)
+  require (match qArith with | .mk _ [(.col 0 0 "amt", "a"), (.abs (.col 0 0 "amt"), "b")] _ _ _ _ _ _ => true | _ => false)
+    "arithSimplify should fold + 0 and abs(abs(x))"
+  let qCast := Sql.castSimplify (.mk false [(.fn "__pg_cast" [.fn "__pg_cast" [.col 0 0 "amt", .lit (.string "bigint")], .lit (.string "bigint")], "a")]
+    [.item (.table "orders")] [] none [] 0 none)
+  require (match qCast with | .mk _ [(.fn "__pg_cast" [.col 0 0 "amt", .lit (.string "bigint")], "a")] _ _ _ _ _ _ => true | _ => false)
+    "castSimplify should eliminate redundant nested cast"
+  require (Sql.nextPrefix "abc" == some "abd") "nextPrefix should increment last ASCII byte"
+  let qLike := Sql.likePrefixToRange (.mk false [(.col 0 0 "name", "name")] [.item (.table "users")]
+    [.strPred .startsWith (.col 0 0 "name") (.lit (.string "abc"))] none [] 0 none)
+  require (match qLike with | .mk _ _ _ [.and (.cmp .ge _ _) (.cmp .lt _ _)] _ _ _ _ => true | _ => false)
+    "likePrefixToRange should rewrite STARTS WITH prefix to >= AND < range"
+  -- 3. AggPullupOrExpand: orExpand, setOpFilterPush
+  let qOr := Sql.orExpand (.mk false [(.col 0 0 "id", "id")] [.item (.table "orders")]
+    [.or (.cmp .eq (.col 0 0 "uid") (.lit (.int 1))) (.cmp .eq (.col 0 0 "amt") (.lit (.int 5)))]
+    none [] 0 none)
+  require (match qOr with | .unionAll _ _ _ => true | _ => false)
+    "orExpand should split OR into disjoint UNION ALL"
+  let uBranch : Sql.Select := .mk false [(.col 0 0 "id", "id")] [.item (.table "orders")] [] none [] 0 none
+  let qSetPush := Sql.setOpFilterPush (.mk false [(.col 0 0 "id", "id")]
+    [.item (.derived (.unionAll ["id"] uBranch uBranch))]
+    [.cmp .eq (.col 0 0 "id") (.lit (.int 1))] none [] 0 none)
+  require (match qSetPush with
+    | .mk _ _ [.item (.derived (.unionAll _ (.mk _ _ _ [_] _ _ _ _) (.mk _ _ _ [_] _ _ _ _)))] [] _ _ _ _ => true
+    | _ => false)
+    "setOpFilterPush should push outer WHERE into both UNION ALL branches"
+  -- 4. OuterReorder, Bushy DP, Bushy Leading hints
+  let qOuter := Sql.outerReorderTop (.mk false [(.col 0 0 "id", "id")]
+    [.item (.table "users"),
+     .leftJoin [.table "orders"] (.cmp .eq (.col 0 0 "id") (.col 0 1 "uid")),
+     .item (.table "knows")]
+    [.cmp .eq (.col 0 2 "src") (.lit (.int 1))] none [] 0 none)
+  require (match qOuter with | .mk _ _ [.item (.table "users"), .item (.table "knows"), .leftJoin _ _] _ _ _ _ _ => true | _ => false)
+    "outerReorderTop should commute selective inner table before LEFT JOIN"
+  let bTree := Statistics.bushyDpJoinTree 4 [100.0, 200.0, 150.0, 250.0]
+    [([0, 1], 0.01), ([2, 3], 0.01), ([1, 2], 0.1)]
+  require (bTree.leaves.length == 4) "bushyDpJoinTree should cover all 4 tables"
+  let bHint := Optimize.Hints.renderPgHint (.leadingTree bTree ["t0", "t1", "t2", "t3"])
+  require ((bHint.splitOn "Leading(").length >= 2) s!"expected bushy Leading hint: {bHint}"
+  -- 5. MultiWay full DBSP multilinear delta + async lookup hints
+  let mw2 : Materialize.MultiWayJoin := {
+    branches := [
+      { alias := "o", table := "orders", isStream := true },
+      { alias := "u", table := "users", isStream := false }
+    ]
+    joinPreds := [.cmp .eq (.col 0 0 "uid") (.col 0 1 "id")]
+    outItems := [(.col 0 0 "id", "oid"), (.col 0 1 "name", "uname")]
+  }
+  require ((Materialize.multiWayFullDeltaTerms mw2).length == 3)
+    "2-way DBSP full delta should have 2^2 - 1 = 3 bilinear terms"
+  let fullDeltaSql ← Materialize.renderFelderaFullDeltaViews m "v_ou" mw2
+  require ((fullDeltaSql.splitOn "__delta_orders").length >= 2 && (fullDeltaSql.splitOn "__delta_users").length >= 2)
+    s!"expected full DBSP delta SQL:\n{fullDeltaSql}"
+  let mwAsync := Materialize.attachAsyncLookupHints m mw2
+  require (mwAsync.hints.any fun h => (h.splitOn "LOOKUP").length >= 2)
+    "attachAsyncLookupHints should attach Flink LOOKUP hint for non-stream branch"
+  -- 6. GraphOpt: countStoreRewrite, detectTriangle, chooseAnchor
+  let qCnt : Sql.Query := .mk false [(.countStar, "n")] [.item (.table "users")] [] (some []) [] 0 none
+  let qCnt' := Sql.countStoreRewrite [("users", 42)] qCnt
+  require (match qCnt' with | .mk _ [(.lit (.int 42), "n")] [] [] none _ _ _ => true | _ => false)
+    "countStoreRewrite should replace COUNT(*) with literal from count store"
+  let qTri : Sql.Query := .mk true [(.col 0 0 "src", "a"), (.col 0 1 "dst", "c")]
+    [.item (.table "knows"), .item (.table "knows"), .item (.table "knows")]
+    [.cmp .eq (.col 0 0 "dst") (.col 0 1 "src"),
+     .cmp .eq (.col 0 2 "src") (.col 0 0 "src"),
+     .cmp .eq (.col 0 2 "dst") (.col 0 1 "dst")] none [] 0 none
+  require ((Sql.detectTriangle qTri).isSome) "detectTriangle should detect 3-edge triangle"
+  let qTri' := Sql.triadicProbe qTri
+  require (match qTri' with | .mk true _ [_, _] _ none _ _ _ => true | _ => false)
+    "triadicProbe should convert closing triangle edge to EXISTS probe"
+
 def main : IO Unit := do
   let parser ← fixtures "tests/golden/parser.jsonl"
   for fixture in parser do
@@ -1940,4 +2052,5 @@ def main : IO Unit := do
   batch1OptimizationRegressions
   batch2OptimizationRegressions
   casePredicateInvertRegressions
+  batch3OptimizationRegressions
   IO.println s!"Passed {parser.length} parser fixtures and {compiled} compilation fixtures"

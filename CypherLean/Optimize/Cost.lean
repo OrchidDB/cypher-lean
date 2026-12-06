@@ -250,6 +250,23 @@ enumeration (`UNION ALL`), capped at `cap`. -/
 def trailWork (degree cap : Float) : Float :=
   if degree >= 1 then cap else min cap (degree / (1 - degree))
 
+/-- Binary join tree produced by bushy DP join-order enumeration (`order.bushy`). -/
+inductive JoinTree where
+  | leaf (idx : Nat)
+  | node (left right : JoinTree)
+  deriving Repr, DecidableEq, Inhabited
+
+/-- Leaf indices of a `JoinTree` in left-to-right order. -/
+def JoinTree.leaves : JoinTree → List Nat
+  | .leaf i => [i]
+  | .node l r => l.leaves ++ r.leaves
+
+/-- Left-deep identity join tree `(((0 1) 2) ... (n-1))` over `n` tables. -/
+def leftDeepJoinTree : Nat → JoinTree
+  | 0 | 1 => .leaf 0
+  | k + 2 =>
+    (List.range (k + 1)).foldl (fun acc i => .node acc (.leaf (i + 1))) (.leaf 0)
+
 end Cost
 
 namespace Statistics
@@ -377,6 +394,67 @@ def dpJoinOrder (n : Nat) (rows : List Float) (conjuncts : List (List Nat × Flo
       dp.set! mask best) init1
   let (_, _, revOrd) := finalDp.getD (totalMasks - 1) (inf, 1.0, [])
   if revOrd.length == n then revOrd.reverse else List.range n
+
+/-- Bushy dynamic-programming (bitmask) join-tree enumeration (`order.bushy`) for
+`2 ≤ n ≤ 10` base tables. Iterates over all non-empty proper submasks `sub` of
+each subset `mask`, computing `cost(sub) + cost(mask ^^^ sub) + card(mask)` and
+selecting the minimum-cost binary split `.node leftTree rightTree`.
+Falls back to the left-deep identity tree when `n < 2` or `n > 10`. -/
+def bushyDpJoinTree (n : Nat) (rows : List Float) (conjuncts : List (List Nat × Float)) : JoinTree :=
+  if !(2 ≤ n && n ≤ 10) then leftDeepJoinTree n
+  else
+    let totalMasks := 1 <<< n
+    let inf : Float := 1.0e300
+    let maskContains (mask t : Nat) : Bool := (mask &&& (1 <<< t)) != 0
+    let subsetCard (mask : Nat) : Float :=
+      let base := (List.range n).foldl (fun acc t =>
+        if maskContains mask t then acc * rows.getD t 1.0 else acc) 1.0
+      let applies := conjuncts.filter fun (ps, _) =>
+        !ps.isEmpty && ps.all (maskContains mask)
+      base * (applies.map (·.2)).foldl (· * ·) 1.0
+    let init : Array (Float × JoinTree) := Array.replicate totalMasks (inf, .leaf 0)
+    let init1 := (List.range n).foldl (fun dp t =>
+      let m := 1 <<< t
+      dp.set! m (subsetCard m, .leaf t)) init
+    let rec bestSplit (dp : Array (Float × JoinTree)) (mask : Nat) (mCard : Float)
+        (fuel sub : Nat) (acc : Float × JoinTree) : Float × JoinTree :=
+      match fuel with
+      | 0 => acc
+      | fuel + 1 =>
+        if sub == 0 then acc
+        else
+          let other := mask ^^^ sub
+          let acc' :=
+            if sub < other then
+              let (cL, tL) := dp.getD sub (inf, .leaf 0)
+              let (cR, tR) := dp.getD other (inf, .leaf 0)
+              let c := cL + cR + mCard
+              if c < acc.1 then (c, .node tL tR) else acc
+            else acc
+          bestSplit dp mask mCard fuel ((sub - 1) &&& mask) acc'
+    let finalDp := (List.range totalMasks).foldl (fun dp mask =>
+      if mask == 0 || (mask &&& (mask - 1)) == 0 then dp
+      else
+        let mCard := subsetCard mask
+        let best := bestSplit dp mask mCard mask ((mask - 1) &&& mask) (inf, .leaf 0)
+        dp.set! mask best) init1
+    let (_, tree) := finalDp.getD (totalMasks - 1) (inf, leftDeepJoinTree n)
+    if tree.leaves.length == n then tree else leftDeepJoinTree n
+
+/-- Compute a bushy join tree for a `JoinSite` using `bushyDpJoinTree` when
+`2 ≤ n ≤ 10` and row counts are available for every table, falling back to the
+left-deep identity tree otherwise. -/
+def bushyJoinTree (s : Statistics) (site : JoinSite) : JoinTree :=
+  let n := site.tables.length
+  if !(2 ≤ n && n ≤ 10) then leftDeepJoinTree n
+  else
+    let sc : Scope := ⟨s, site.lvl, site.tables.map some⟩
+    match (List.range n).mapM sc.rows? with
+    | none => leftDeepJoinTree n
+    | some rows =>
+      let conjuncts := (site.filter.flatMap flattenAnd).filterMap fun e =>
+        (colRefs site.lvl e).map fun refs => (refs.map (·.1), sc.selectivity e)
+      bushyDpJoinTree n rows conjuncts
 
 /-- Order the base tables of a `SELECT`: uses exact bitmask DP (`dpJoinOrder`) for
 `2 ≤ n ≤ 10` tables, and greedy selection for larger joins. Conjuncts that connect

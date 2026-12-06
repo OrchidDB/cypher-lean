@@ -131,6 +131,55 @@ def renderFelderaViews (m : Mapping) (viewName : String) (mw : MultiWayJoin)
     pure s!"-- Delta view for {b.alias} ({b.table})\nCREATE VIEW {pgIdentMW dViewName} AS\n{dSql};"
   pure (String.intercalate "\n\n" (fullView :: deltaViews))
 
+/-! ### Full DBSP Bilinear / Multilinear Delta Expansion -/
+
+/-- Apply bitmask `mask` to `branches`: bit `i = 1` selects the delta table
+`deltaPrefix ++ b.table`, while bit `i = 0` keeps the base table `b.table`. -/
+def maskBranches (bs : List MultiWayBranch) (mask : Nat) (deltaPrefix : String := "__delta_") :
+    List MultiWayBranch :=
+  bs.mapIdx fun i b =>
+    if mask.testBit i then { b with table := deltaPrefix ++ b.table } else b
+
+/-- Multilinear DBSP delta term selected by bitmask `mask`: bit `i = 1` selects `ΔR_i`
+(`deltaPrefix ++ b.table`) and bit `i = 0` selects `R_i` (`b.table`).
+Mask `0` reproduces `mw` unchanged; masks `1 .. 2^n - 1` give all `2^n - 1` delta terms. -/
+def multiWayDeltaMaskJoin (mw : MultiWayJoin) (mask : Nat) (deltaPrefix : String := "__delta_") :
+    MultiWayJoin :=
+  { mw with branches := maskBranches mw.branches mask deltaPrefix }
+
+/-- All `2^n - 1` non-empty multilinear DBSP delta terms for `mask ∈ 1 .. (1 <<< n) - 1`,
+where `n = mw.branches.length`. For `n = 2`, this produces the classic bilinear expansion
+`Δ(A ⋈ B) = (ΔA ⋈ B) + (A ⋈ ΔB) + (ΔA ⋈ ΔB)`. -/
+def multiWayFullDeltaTerms (mw : MultiWayJoin) (deltaPrefix : String := "__delta_") :
+    List MultiWayJoin :=
+  (List.range ((1 <<< mw.branches.length) - 1)).map fun k =>
+    multiWayDeltaMaskJoin mw (k + 1) deltaPrefix
+
+/-- Extend `m` with delta table schemas for every branch in `branches`. -/
+private def withAllDeltaTables (m : Mapping) (branches : List MultiWayBranch)
+    (deltaPrefix : String) : Mapping :=
+  branches.foldl (fun acc b => withDeltaTable acc b.table deltaPrefix) m
+
+/-- Render the full declarative `CREATE VIEW <viewName>` plus all `2^n - 1` multilinear
+DBSP delta SQL queries combined via `UNION ALL` as a standard SQL delta view. -/
+def renderFelderaFullDeltaViews (m : Mapping) (viewName : String) (mw : MultiWayJoin)
+    (deltaPrefix : String := "__delta_") : Except String String := do
+  let fullSql ← renderMultiWaySql m mw
+  let fullView := s!"CREATE VIEW {pgIdentMW viewName} AS\n{fullSql};"
+  let mDelta := withAllDeltaTables m mw.branches deltaPrefix
+  let terms := multiWayFullDeltaTerms mw deltaPrefix
+  let deltaSqls ← terms.mapM fun term =>
+    Sql.renderPortable .postgres mDelta (multiWayToSql term)
+  if deltaSqls.isEmpty then
+    pure fullView
+  else
+    let deltaViewName := s!"{viewName}_delta"
+    let unionSql := String.intercalate "\nUNION ALL\n" deltaSqls
+    let deltaView :=
+      s!"-- Full multilinear DBSP delta view ({deltaSqls.length} terms)\n" ++
+      s!"CREATE VIEW {pgIdentMW deltaViewName} AS\n{unionSql};"
+    pure s!"{fullView}\n\n{deltaView}"
+
 /-! ## Quiescent Multi-Way Semantics -/
 
 section Semantics
@@ -657,7 +706,284 @@ theorem multiWayDeltaQuery_additive (db : Tables α) (mw : MultiWayJoin)
     List.map_congr_left fun lv _ => hitems₂ lv
   exact hpermMap.trans (by rw [hm1, hm2])
 
+/-! ### Full DBSP Multilinear Expansion Proof (Zero `sorry`) -/
+
+private theorem perm_range_two_mul :
+    ∀ k : Nat,
+      List.Perm (List.range (2 * k))
+        ((List.range k).map (fun m => 2 * m) ++ (List.range k).map (fun m => 2 * m + 1))
+  | 0 => by simp
+  | k + 1 => by
+    have hmul : 2 * (k + 1) = (2 * k + 1) + 1 := by omega
+    rw [hmul, List.range_succ, List.range_succ, List.range_succ,
+      List.map_append, List.map_append, List.map_singleton, List.map_singleton]
+    have ih := perm_range_two_mul k
+    have h1 : List.Perm (List.range (2 * k) ++ [2 * k] ++ [2 * k + 1])
+        (((List.range k).map (fun m => 2 * m) ++ (List.range k).map (fun m => 2 * m + 1)) ++
+          [2 * k] ++ [2 * k + 1]) :=
+      (ih.append_right [2 * k]).append_right [2 * k + 1]
+    have h2 : List.Perm
+        (((List.range k).map (fun m => 2 * m) ++ (List.range k).map (fun m => 2 * m + 1)) ++
+          [2 * k] ++ [2 * k + 1])
+        (((List.range k).map (fun m => 2 * m) ++ [2 * k]) ++
+          ((List.range k).map (fun m => 2 * m + 1) ++ [2 * k + 1])) := by
+      simp only [List.append_assoc]
+      apply List.Perm.append_left
+      rw [← List.append_assoc, ← List.append_assoc]
+      exact List.Perm.append_right [2 * k + 1] List.perm_append_comm
+    exact h1.trans h2
+
+private theorem mapIdx_cons_eq {β γ : Type} (f : Nat → β → γ) (x : β) (xs : List β) :
+    (x :: xs).mapIdx f = f 0 x :: xs.mapIdx (fun i y => f (i + 1) y) := by
+  apply List.ext_getElem
+  · simp
+  · intro i hi _
+    cases i with
+    | zero => simp
+    | succ j => simp
+
+private theorem maskBranches_cons_even (b : MultiWayBranch) (rest : List MultiWayBranch)
+    (m : Nat) (deltaPrefix : String) :
+    maskBranches (b :: rest) (2 * m) deltaPrefix = b :: maskBranches rest m deltaPrefix := by
+  unfold maskBranches
+  rw [mapIdx_cons_eq]
+  have h0 : (2 * m).testBit 0 = false := by
+    simp [Nat.testBit, Nat.shiftRight_zero]
+  simp only [h0, Bool.false_eq_true, ↓reduceIte]
+  congr 1
+  apply List.ext_getElem
+  · simp
+  · intro i hi _
+    simp only [List.getElem_mapIdx]
+    have hbit : (2 * m).testBit (i + 1) = m.testBit i := by
+      rw [Nat.testBit_succ]
+      have : (2 * m) / 2 = m := by omega
+      rw [this]
+    rw [hbit]
+
+private theorem maskBranches_cons_odd (b : MultiWayBranch) (rest : List MultiWayBranch)
+    (m : Nat) (deltaPrefix : String) :
+    maskBranches (b :: rest) (2 * m + 1) deltaPrefix =
+      { b with table := deltaPrefix ++ b.table } :: maskBranches rest m deltaPrefix := by
+  unfold maskBranches
+  rw [mapIdx_cons_eq]
+  have h0 : (2 * m + 1).testBit 0 = true := by
+    simp [Nat.testBit, Nat.shiftRight_zero]
+  simp only [h0, ↓reduceIte]
+  congr 1
+  apply List.ext_getElem
+  · simp
+  · intro i hi _
+    simp only [List.getElem_mapIdx]
+    have hbit : (2 * m + 1).testBit (i + 1) = m.testBit i := by
+      rw [Nat.testBit_succ]
+      have : (2 * m + 1) / 2 = m := by omega
+      rw [this]
+    rw [hbit]
+
+private theorem maskBranches_zero (bs : List MultiWayBranch) (deltaPrefix : String) :
+    maskBranches bs 0 deltaPrefix = bs := by
+  unfold maskBranches
+  apply List.ext_getElem
+  · simp
+  · intro i hi _
+    simp [Nat.zero_testBit]
+
+/-- **Multilinear Branch Expansion Theorem**: when every branch `b ∈ bs` has
+`dbCombined b.table = dbEnv b.table ++ dbEnv (deltaPrefix ++ b.table)` and all branch
+filters are scalar, evaluating `evalMultiWayBranches dbCombined bs acc` is bag-equivalent
+(`List.Perm`) to the flatMap over all `2^|bs|` bitmasks `mask ∈ 0 .. 2^|bs| - 1` of
+`evalMultiWayBranches dbEnv (maskBranches bs mask deltaPrefix) acc`. -/
+theorem evalMultiWayBranches_append_perm (dbCombined dbEnv : Tables α)
+    (deltaPrefix : String := "__delta_") :
+    ∀ (bs : List MultiWayBranch) (acc : List (Sql.Level α)),
+      (∀ b ∈ bs, dbCombined b.table = dbEnv b.table ++ dbEnv (deltaPrefix ++ b.table)) →
+      bs.all (fun b => exprsAreScalar b.filter) = true →
+      List.Perm
+        (evalMultiWayBranches dbCombined bs acc)
+        ((List.range (2 ^ bs.length)).flatMap fun mask =>
+          evalMultiWayBranches dbEnv (maskBranches bs mask deltaPrefix) acc)
+  | [], acc, _, _ => by
+    simp [evalMultiWayBranches, maskBranches, List.range_succ]
+  | b :: rest, acc, hComb, hsc => by
+    simp only [List.all_cons, Bool.and_eq_true] at hsc
+    have hbComb := hComb b (List.mem_cons_self ..)
+    have hrestComb : ∀ b' ∈ rest,
+        dbCombined b'.table = dbEnv b'.table ++ dbEnv (deltaPrefix ++ b'.table) :=
+      fun b' hb' => hComb b' (List.mem_cons_of_mem _ hb')
+    let rows0 := (dbEnv b.table).filter fun r => Sql.holdsAll dbEnv [[r]] b.filter
+    let rows1 := (dbEnv (deltaPrefix ++ b.table)).filter fun r => Sql.holdsAll dbEnv [[r]] b.filter
+    let acc0 := acc.flatMap fun lv => rows0.map fun r => lv ++ [r]
+    let acc1 := acc.flatMap fun lv => rows1.map fun r => lv ++ [r]
+    have hrows :
+        (dbCombined b.table).filter (fun r => Sql.holdsAll dbCombined [[r]] b.filter) =
+        rows0 ++ rows1 := by
+      rw [hbComb, List.filter_append]
+      congr 1
+      · exact List.filter_congr fun r _ => holdsAll_db_indep dbCombined dbEnv [[r]] b.filter hsc.1
+      · exact List.filter_congr fun r _ => holdsAll_db_indep dbCombined dbEnv [[r]] b.filter hsc.1
+    have hstep :
+        List.Perm
+          (acc.flatMap fun lv => (rows0 ++ rows1).map fun r => lv ++ [r])
+          (acc0 ++ acc1) := by
+      simpa only [List.map_append] using perm_flatMap_append
+        (fun lv => rows0.map fun r => lv ++ [r])
+        (fun lv => rows1.map fun r => lv ++ [r])
+        acc
+    simp only [evalMultiWayBranches]
+    rw [hrows]
+    have hp1 := evalMultiWayBranches_perm_acc dbCombined rest hstep
+    rw [evalMultiWayBranches_append_acc] at hp1
+    have ih0 := evalMultiWayBranches_append_perm dbCombined dbEnv deltaPrefix rest acc0 hrestComb hsc.2
+    have ih1 := evalMultiWayBranches_append_perm dbCombined dbEnv deltaPrefix rest acc1 hrestComb hsc.2
+    have hp2 : List.Perm
+        (evalMultiWayBranches dbCombined rest acc0 ++ evalMultiWayBranches dbCombined rest acc1)
+        (((List.range (2 ^ rest.length)).flatMap fun m =>
+            evalMultiWayBranches dbEnv (maskBranches rest m deltaPrefix) acc0) ++
+         ((List.range (2 ^ rest.length)).flatMap fun m =>
+            evalMultiWayBranches dbEnv (maskBranches rest m deltaPrefix) acc1)) :=
+      ih0.append ih1
+    have heven :
+        ((List.range (2 ^ rest.length)).flatMap fun m =>
+          evalMultiWayBranches dbEnv (maskBranches rest m deltaPrefix) acc0) =
+        ((List.range (2 ^ rest.length)).map (fun m => 2 * m)).flatMap fun mask =>
+          evalMultiWayBranches dbEnv (maskBranches (b :: rest) mask deltaPrefix) acc := by
+      rw [List.flatMap_map]
+      apply congrArg List.flatten
+      apply List.map_congr_left
+      intro m _
+      rw [maskBranches_cons_even]
+      rfl
+    have hodd :
+        ((List.range (2 ^ rest.length)).flatMap fun m =>
+          evalMultiWayBranches dbEnv (maskBranches rest m deltaPrefix) acc1) =
+        ((List.range (2 ^ rest.length)).map (fun m => 2 * m + 1)).flatMap fun mask =>
+          evalMultiWayBranches dbEnv (maskBranches (b :: rest) mask deltaPrefix) acc := by
+      rw [List.flatMap_map]
+      apply congrArg List.flatten
+      apply List.map_congr_left
+      intro m _
+      rw [maskBranches_cons_odd]
+      rfl
+    have hpow : 2 ^ (b :: rest).length = 2 * 2 ^ rest.length := by
+      simp [Nat.pow_succ, Nat.mul_comm]
+    rw [heven, hodd, ← List.flatMap_append] at hp2
+    have hp3 := perm_flatMap
+      (fun mask => evalMultiWayBranches dbEnv (maskBranches (b :: rest) mask deltaPrefix) acc)
+      (perm_range_two_mul (2 ^ rest.length)).symm
+    rw [hpow]
+    exact (hp1.trans hp2).trans hp3
+
+/-- **Exact DBSP Multilinear Incrementalization Theorem (Zero `sorry`)**:
+Given combined tables `dbCombined` and split environment `dbEnv` where every branch
+`b ∈ mw.branches` satisfies `dbCombined b.table = dbEnv b.table ++ dbEnv (deltaPrefix ++ b.table)`,
+evaluating `mw` on `dbCombined` is bag-equivalent (`List.Perm`) to appending the old state
+`evalMultiWay dbEnv mw` (mask `0`) with all `2^n - 1` non-empty multilinear delta terms
+`(multiWayFullDeltaTerms mw deltaPrefix).flatMap (evalMultiWay dbEnv)`. -/
+theorem multiWayFullDelta_sound (dbCombined dbEnv : Tables α) (mw : MultiWayJoin)
+    (deltaPrefix : String := "__delta_")
+    (hComb : ∀ b ∈ mw.branches,
+      dbCombined b.table = dbEnv b.table ++ dbEnv (deltaPrefix ++ b.table))
+    (hDistinct : mw.distinct = false)
+    (hScalar : mw.isScalar = true) :
+    List.Perm
+      (evalMultiWay dbCombined mw)
+      (evalMultiWay dbEnv mw ++
+       (multiWayFullDeltaTerms mw deltaPrefix).flatMap (evalMultiWay dbEnv)) := by
+  simp only [MultiWayJoin.isScalar, Bool.and_eq_true] at hScalar
+  have hbr := evalMultiWayBranches_append_perm dbCombined dbEnv deltaPrefix mw.branches [[]]
+    hComb hScalar.1.1
+  have hfilt := hbr.filter (fun lv => Sql.holdsAll dbCombined [lv] mw.joinPreds)
+  have hfiltCon :
+      (((List.range (2 ^ mw.branches.length)).flatMap fun mask =>
+          evalMultiWayBranches dbEnv (maskBranches mw.branches mask deltaPrefix) [[]]).filter
+        fun lv => Sql.holdsAll dbCombined [lv] mw.joinPreds) =
+      (((List.range (2 ^ mw.branches.length)).flatMap fun mask =>
+          evalMultiWayBranches dbEnv (maskBranches mw.branches mask deltaPrefix) [[]]).filter
+        fun lv => Sql.holdsAll dbEnv [lv] mw.joinPreds) :=
+    List.filter_congr fun lv _ => holdsAll_db_indep dbCombined dbEnv [lv] mw.joinPreds hScalar.1.2
+  rw [hfiltCon] at hfilt
+  have hmap := hfilt.map (fun lv => Sql.evalItems dbCombined [lv] [lv] mw.outItems)
+  have hmapCon :
+      ((((List.range (2 ^ mw.branches.length)).flatMap fun mask =>
+          evalMultiWayBranches dbEnv (maskBranches mw.branches mask deltaPrefix) [[]]).filter
+        fun lv => Sql.holdsAll dbEnv [lv] mw.joinPreds).map
+        fun lv => Sql.evalItems dbCombined [lv] [lv] mw.outItems) =
+      ((((List.range (2 ^ mw.branches.length)).flatMap fun mask =>
+          evalMultiWayBranches dbEnv (maskBranches mw.branches mask deltaPrefix) [[]]).filter
+        fun lv => Sql.holdsAll dbEnv [lv] mw.joinPreds).map
+        fun lv => Sql.evalItems dbEnv [lv] [lv] mw.outItems) :=
+    List.map_congr_left fun lv _ => evalItems_db_indep dbCombined dbEnv [lv] [lv] mw.outItems hScalar.2
+  rw [hmapCon, List.filter_flatMap, List.map_flatMap] at hmap
+  have hshift : 1 <<< mw.branches.length = 2 ^ mw.branches.length := by
+    simp [Nat.shiftLeft_eq]
+  have hpos : 0 < 2 ^ mw.branches.length := Nat.pow_pos (by omega)
+  have hrange :
+      List.range (2 ^ mw.branches.length) =
+        0 :: (List.range ((1 <<< mw.branches.length) - 1)).map (· + 1) := by
+    have hsucc : (2 ^ mw.branches.length - 1) + 1 = 2 ^ mw.branches.length := by omega
+    have h := @List.range_succ_eq_map (2 ^ mw.branches.length - 1)
+    rw [hsucc, ← hshift] at h
+    rw [← hshift]
+    exact h
+  have hrhs :
+      ((List.range (2 ^ mw.branches.length)).flatMap fun mask =>
+        ((evalMultiWayBranches dbEnv (maskBranches mw.branches mask deltaPrefix) [[]]).filter
+          fun lv => Sql.holdsAll dbEnv [lv] mw.joinPreds).map
+          fun lv => Sql.evalItems dbEnv [lv] [lv] mw.outItems) =
+      evalMultiWay dbEnv mw ++
+        (multiWayFullDeltaTerms mw deltaPrefix).flatMap (evalMultiWay dbEnv) := by
+    rw [hrange, List.flatMap_cons, List.flatMap_map]
+    congr 1
+    · unfold evalMultiWay
+      simp [hDistinct, maskBranches_zero]
+    · unfold multiWayFullDeltaTerms
+      rw [List.flatMap_map]
+      apply congrArg List.flatten
+      apply List.map_congr_left
+      intro k _
+      unfold evalMultiWay multiWayDeltaMaskJoin
+      simp [hDistinct]
+  rw [← hrhs]
+  unfold evalMultiWay
+  simp only [hDistinct, Bool.false_eq_true, ↓reduceIte]
+  exact hmap
+
 end Semantics
+
+/-! ## `stream.async-lookup` & Flink/MultiWay Bridge -/
+
+/-- Configuration for Flink SQL's `LOOKUP` async/cached dimension-table join hint
+(`stream.async-lookup`). -/
+structure AsyncLookupConfig where
+  table : String
+  async : Bool := true
+  capacity : Nat := 100
+  timeoutMs : Nat := 30000
+  cacheType : String := "PARTIAL"
+  cacheMaxRows : Nat := 10000
+  cacheTtl : String := "10min"
+  deriving Repr, DecidableEq
+
+/-- Render the inner Flink SQL `LOOKUP(...)` hint clause (for embedding inside `/*+ ... */`). -/
+def renderFlinkAsyncLookupClause (cfg : AsyncLookupConfig) : String :=
+  s!"LOOKUP('table'='{cfg.table}', 'async'='{if cfg.async then "true" else "false"}', 'capacity'='{cfg.capacity}', 'timeout'='{cfg.timeoutMs}ms', 'cache'='{cfg.cacheType}', 'max-rows'='{cfg.cacheMaxRows}', 'ttl'='{cfg.cacheTtl}')"
+
+/-- Render Flink SQL's full async lookup hint comment:
+`/*+ LOOKUP('table'='...', 'async'='true', 'capacity'='100', 'timeout'='30000ms', 'cache'='PARTIAL', 'max-rows'='10000', 'ttl'='10min') */`. -/
+def renderFlinkAsyncLookupHint (cfg : AsyncLookupConfig) : String :=
+  s!"/*+ {renderFlinkAsyncLookupClause cfg} */"
+
+/-- Attach Flink SQL `LOOKUP(...)` async lookup hints to `mw.hints` for every non-stream
+branch (`isStream = false`, or `tableStreamMeta` kind `.static` / `.versionedTable`). -/
+def attachAsyncLookupHints (m : Mapping) (mw : MultiWayJoin) : MultiWayJoin :=
+  let lookupHints := mw.branches.filterMap fun b =>
+    let kind := (tableStreamMeta m b.table).kind
+    if !b.isStream || kind == .static || kind == .versionedTable then
+      some (renderFlinkAsyncLookupClause { table := b.table })
+    else
+      none
+  { mw with hints := mw.hints ++ lookupHints }
 
 /-! ## Extractor from `Sql.Select` -/
 

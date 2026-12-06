@@ -37,6 +37,8 @@ inductive PgHint where
   | noMergeJoin (tables : List String)
   /-- Force join order across `order`: `Leading((t0_0 t0_1 ...))`. -/
   | leading (order : List String)
+  /-- Force a bushy join tree across `aliases`: `Leading(((t0_0 t0_1) (t0_2 t0_3)))`. -/
+  | leadingTree (tree : Cost.JoinTree) (aliases : List String)
   /-- Force a sequential scan on `table`: `SeqScan(t0_0)`. -/
   | seqScan (table : String)
   /-- Force an index scan on `table`, optionally naming an index: `IndexScan(t0_0 [idx])`. -/
@@ -49,6 +51,12 @@ inductive PgHint where
   | parallel (table : String) (workers : Nat)
   deriving Repr, DecidableEq, Inhabited
 
+/-- Render a `Cost.JoinTree` as a nested `pg_hint_plan` join-order expression,
+e.g. `((t0_0 t0_1) (t0_2 t0_3))`. -/
+def renderJoinTree (aliases : List String) : Cost.JoinTree → String
+  | .leaf i => aliases.getD i s!"t0_{i}"
+  | .node l r => s!"({renderJoinTree aliases l} {renderJoinTree aliases r})"
+
 /-- Render one `PgHint` in `pg_hint_plan` syntax. -/
 def renderPgHint : PgHint → String
   | .hashJoin tables => s!"HashJoin({String.intercalate " " tables})"
@@ -58,6 +66,7 @@ def renderPgHint : PgHint → String
   | .noNestLoop tables => s!"NoNestLoop({String.intercalate " " tables})"
   | .noMergeJoin tables => s!"NoMergeJoin({String.intercalate " " tables})"
   | .leading order => s!"Leading(({String.intercalate " " order}))"
+  | .leadingTree tree aliases => s!"Leading({renderJoinTree aliases tree})"
   | .seqScan table => s!"SeqScan({table})"
   | .indexScan table none => s!"IndexScan({table})"
   | .indexScan table (some idx) => s!"IndexScan({table} {idx})"
@@ -227,6 +236,103 @@ def choosePgHints (stats : Statistics) (m : Mapping) (q : Sql.Select) : List PgH
       else
         []
     scanHints ++ joinHints ++ leadingHints
+
+/-- Choose bushy `pg_hint_plan` hints for a top-level `Sql.Select` using
+`Statistics.bushyJoinTree`:
+- Emits `indexScan` / `seqScan` scan hints for base tables.
+- Emits per-node join-algorithm hints (`nestLoop`, `mergeJoin`, or `hashJoin`)
+  for every internal node of the bushy `Cost.JoinTree`.
+- Emits a bushy `Leading(((...)))` hint via `PgHint.leadingTree` when two or
+  more base tables appear in the top-level `FROM`. -/
+def choosePgBushyHints (stats : Statistics) (m : Mapping) (q : Sql.Select) : List PgHint :=
+  match q with
+  | .unionAll _ _ _ => []
+  | .mk _ items froms filters _ orderBy _ _ =>
+    let tables := Cost.fromTables froms
+    let sc : Cost.Scope := { stats := stats, lvl := 0, tables := tables }
+    let conjuncts := collectConjuncts froms filters
+    let baseTables : List (Nat × String × String) :=
+      (tables.zipIdx).filterMap fun
+        | (some tbl, pos) => some (pos, tbl, topAlias pos)
+        | (none, _) => none
+    let tableInfo (pos : Nat) (tbl : String) : Option (Float × Float × Bool) := do
+      let baseRows ← stats.tableRows? m tbl
+      let own := conjuncts.filter fun e =>
+        match Cost.colRefs 0 e with
+        | some refs => !refs.isEmpty && refs.all (·.1 == pos)
+        | none => false
+      let sel := (own.map sc.selectivity).foldl (· * ·) 1.0
+      let hasEq := own.any (isSingleTableEq pos)
+      pure (baseRows, sel, hasEq)
+    let scanHints : List PgHint :=
+      baseTables.filterMap fun (pos, tbl, al) =>
+        match tableInfo pos tbl with
+        | some (baseRows, sel, hasEq) =>
+          if baseRows >= 10000.0 && hasEq && sel <= 0.05 then
+            some (.indexScan al)
+          else if baseRows <= 500.0 || sel >= 0.5 then
+            some (.seqScan al)
+          else
+            none
+        | none => none
+    if baseTables.length < 2 then
+      scanHints
+    else
+      let posToIdx (pos : Nat) : Option Nat :=
+        (baseTables.zipIdx).findSome? fun ((p, _, _), idx) =>
+          if p == pos then some idx else none
+      let remappedConjuncts : List Sql.Expr :=
+        conjuncts.map fun e =>
+          e.mapCols (some 0) (fun l p c =>
+            if l == 0 then .col 0 ((posToIdx p).getD p) c else .col l p c) 1
+      let site : Sql.JoinSite :=
+        { lvl := 0, tables := baseTables.map (·.2.1), filter := remappedConjuncts }
+      let tree := stats.bushyJoinTree site
+      let aliases := baseTables.map (·.2.2)
+      let orderCols : List (Nat × String) :=
+        orderBy.filterMap fun (idx, _, _) =>
+          match items[idx]? with
+          | some (.col 0 p c, _) => some (p, c)
+          | _ => none
+      let subsetCard (idxs : List Nat) : Option Float := do
+        let origPos := idxs.filterMap fun i => baseTables[i]?.map (·.1)
+        let rows ← idxs.mapM fun i =>
+          match baseTables[i]? with
+          | some (pos, tbl, _) => do
+            let (r, _, _) ← tableInfo pos tbl
+            pure r
+          | none => none
+        let applies := conjuncts.filter fun e =>
+          match Cost.colRefs 0 e with
+          | some refs => !refs.isEmpty && refs.all (fun (p, _) => origPos.contains p)
+          | none => false
+        let sel := (applies.map sc.selectivity).foldl (· * ·) 1.0
+        pure (rows.foldl (· * ·) 1.0 * sel)
+      let rec nodeJoinHints : Cost.JoinTree → List PgHint
+        | .leaf _ => []
+        | .node l r =>
+          let leftIdxs := l.leaves
+          let rightIdxs := r.leaves
+          let leftPos := leftIdxs.filterMap fun i => baseTables[i]?.map (·.1)
+          let rightPos := rightIdxs.filterMap fun i => baseTables[i]?.map (·.1)
+          let nodeAliases := (leftIdxs ++ rightIdxs).map fun i => aliases.getD i (topAlias i)
+          let crossKeys : List (Nat × String) :=
+            leftPos.flatMap fun p₁ => rightPos.flatMap fun p₂ => equiJoinKeys p₁ p₂ conjuncts
+          let orderedOnJoinKey := orderCols.any fun oc => crossKeys.contains oc
+          let jHint : PgHint :=
+            match subsetCard leftIdxs, subsetCard rightIdxs with
+            | some cL, some cR =>
+              let smaller := min cL cR
+              let larger := max cL cR
+              if smaller <= 100.0 && larger >= 10000.0 then
+                .nestLoop nodeAliases
+              else if cL >= 10000.0 && cR >= 10000.0 && orderedOnJoinKey then
+                .mergeJoin nodeAliases
+              else
+                .hashJoin nodeAliases
+            | _, _ => .hashJoin nodeAliases
+          nodeJoinHints l ++ nodeJoinHints r ++ [jHint]
+      scanHints ++ nodeJoinHints tree ++ [.leadingTree tree aliases]
 
 /-! ## Statistics-Driven Flink SQL Hint Selection -/
 

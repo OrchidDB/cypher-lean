@@ -94,6 +94,10 @@ import CypherLean.Optimize.CaseSimplify
 import CypherLean.Optimize.SortElim
 import CypherLean.Optimize.SetOpFlatten
 import CypherLean.Optimize.WindowRewrite
+import CypherLean.Optimize.ArithCastCse
+import CypherLean.Optimize.AggPullupOrExpand
+import CypherLean.Optimize.OuterReorder
+import CypherLean.Optimize.GraphOpt
 import CypherLean.Optimize.Pipeline
 import CypherLean.Optimize.Hints
 import CypherLean.Proof.EndToEnd
