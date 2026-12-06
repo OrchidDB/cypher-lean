@@ -1,0 +1,3 @@
+pglast>=8
+pyyaml>=6
+psycopg[binary]>=3.2

@@ -464,7 +464,6 @@ def compile_full_workload(
     state_ttl: str | None = None,
     skip_single_table_project: bool = True,
     max_stream_join_depth: int = 2,
-    keep_left_joins_in_pg: bool = True,
 ) -> dict[str, Any]:
     """Analyze a full DML + SELECT PostgreSQL workload and compile the optimal Flink DAG.
 
@@ -511,7 +510,6 @@ def compile_full_workload(
             "mergeDisjunctiveFilters": True,
             "skipSingleTableProject": skip_single_table_project,
             "maxStreamJoinDepth": max_stream_join_depth,
-            "keepLeftJoinsInPg": keep_left_joins_in_pg,
             "optimizeSql": True,
             "source": "postgres-cdc",
             "pgHost": pg_host,

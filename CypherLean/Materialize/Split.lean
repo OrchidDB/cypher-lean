@@ -64,10 +64,23 @@ structure SplitConfig where
   /-- Hard cap on the number of stateful regular `streamJoin` operators per Flink plan
   (`0` = unlimited). Excess joins stay in PostgreSQL to prevent RocksDB state blowup. -/
   maxStreamJoinDepth : Nat := 0
-  /-- Keep `LEFT JOIN`s that would otherwise require a stateful retracting `streamJoin`
-  in PostgreSQL (only absorb `LEFT JOIN`s in Flink when they compile to bounded
-  `FOR SYSTEM_TIME AS OF` temporal joins). -/
-  keepLeftJoinsInPg : Bool := false
+  /-- State budget for regular (retracting) joins: a join chain is placed in PostgreSQL instead
+  when the row estimates of the tables it holds in keyed state sum above this (0 = no
+  budget). Tables without an estimate do not count against it. -/
+  maxJoinStateRows : Nat := 0
+  /-- Only lower a join into a `FOR SYSTEM_TIME AS OF` temporal join when it is exactly
+  equivalent to the current-state SQL join: every build-side column the query touches is
+  immutable after insert and the build table is never hard-deleted. -/
+  exactTemporalJoins : Bool := false
+  /-- Only emit a sink when it beats PostgreSQL serving the query from its source tables:
+  aggregates, append-only Top-N and denormalized joins whose residual filter/order spans
+  several tables. Single-table reads, retracting Top-N and retracting `MIN`/`MAX`/
+  `COUNT(DISTINCT)` stay in PostgreSQL. -/
+  requireBenefit : Bool := false
+  /-- With `requireBenefit`: an aggregate over a mutable (retracting) table is only worth a sink
+  when the table is known to hold at least this many rows (`0` disables the check; tables
+  without an estimate are kept). Append-only streams grow without bound and always qualify. -/
+  minAggregateRows : Nat := 0
   deriving Repr, DecidableEq
 
 /-! ## Expression inspection and rewriting helpers -/
@@ -163,6 +176,44 @@ partial def rewriteLevel0Select (f : Nat → String → Sql.Expr) : Sql.Select �
       ord off lim
 end
 
+mutual
+/-- Collect `(pos, col)` references to the scope `depth` levels above `e`'s own level
+(`depth = 0` is the current query), descending into subqueries. -/
+partial def refsAtDepth (depth : Nat) : Sql.Expr → List (Nat × String)
+  | .col l p c => if l == depth then [(p, c)] else []
+  | .lit _ | .countStar => []
+  | .cmp _ a b | .arith _ a b | .and a b | .or a b | .strPred _ a b =>
+    refsAtDepth depth a ++ refsAtDepth depth b
+  | .not a | .isNull a | .isNotNull a | .size a | .abs a | .agg _ a => refsAtDepth depth a
+  | .caseWhen arms d =>
+    arms.flatMap (fun (c, v) => refsAtDepth depth c ++ refsAtDepth depth v) ++ refsAtDepth depth d
+  | .fn _ args | .array args => args.flatMap (refsAtDepth depth)
+  | .exists q | .sub q => refsAtDepthSelect (depth + 1) q
+
+partial def refsAtDepthItem (depth : Nat) : Sql.Item → List (Nat × String)
+  | .derived q | .lateral q => refsAtDepthSelect (depth + 1) q
+  | .unnest e => refsAtDepth depth e
+  | i => if depth == 0 then collectItemColsShallow i else []
+
+partial def refsAtDepthSelect (depth : Nat) : Sql.Select → List (Nat × String)
+  | .unionAll _ a b => refsAtDepthSelect depth a ++ refsAtDepthSelect depth b
+  | .mk _ items froms filter grp _ _ _ =>
+    items.flatMap (fun (e, _) => refsAtDepth depth e) ++
+    froms.flatMap (fun f => match f with
+      | .item i => refsAtDepthItem depth i
+      | .leftJoin is on => is.flatMap (refsAtDepthItem depth) ++ refsAtDepth depth on) ++
+    filter.flatMap (refsAtDepth depth) ++
+    (grp.getD []).flatMap (refsAtDepth depth)
+
+/-- Level-0 references inside graph-only items (`recTrail`, `reach`); conservative. -/
+partial def collectItemColsShallow : Sql.Item → List (Nat × String)
+  | .recTrail _ _ _ _ _ _ _ _ sk sc prior kf =>
+    sk.flatMap (refsAtDepth 0) ++ sc.flatMap (fun p => refsAtDepth 0 p.2) ++
+    prior.flatMap (fun xs => xs.flatMap (refsAtDepth 0)) ++ kf.flatMap (fun p => refsAtDepth 0 p.2)
+  | .reach _ _ _ _ _ sk => sk.flatMap (refsAtDepth 0)
+  | _ => []
+end
+
 /-- Split a conjunction tree `a AND b` into a flat list of conjuncts. -/
 partial def splitConjuncts : Sql.Expr → List Sql.Expr
   | .and a b => splitConjuncts a ++ splitConjuncts b
@@ -187,15 +238,16 @@ def indexFroms (froms : List Sql.From) (startPos : Nat := 0) : List (Nat × Sql.
 /-- Check if an expression is a PK equality `probeExpr = bPos.pkCol` (or symmetric)
 where `probeExpr` is Flink-safe and only references absorbed positions. -/
 def matchPkEq (absorbed : List Nat) (bPos : Nat) (pkCol : String) (e : Sql.Expr) : Option Sql.Expr :=
+  -- The build column may be on either side (`dim.pk = event.fk` or `event.fk = dim.pk`).
+  let side (bc other : Sql.Expr) : Option Sql.Expr :=
+    match bc with
+    | .col 0 p c =>
+      if p == bPos && c == pkCol && isFlinkSafeExpr other && exprOnlyUses absorbed.contains other then
+        some other
+      else none
+    | _ => none
   match e with
-  | .cmp .eq a (.col 0 p c) =>
-    if p == bPos && c == pkCol && isFlinkSafeExpr a && exprOnlyUses absorbed.contains a then
-      some a
-    else none
-  | .cmp .eq (.col 0 p c) b =>
-    if p == bPos && c == pkCol && isFlinkSafeExpr b && exprOnlyUses absorbed.contains b then
-      some b
-    else none
+  | .cmp .eq a b => (side b a).orElse fun _ => side a b
   | _ => none
 
 /-- Extract probe key expressions for every `pkCol ∈ bPk` from a list of conjuncts,
@@ -228,6 +280,30 @@ def lookupColSchema (m : Mapping) (tableName colName : String) : Ty × Bool :=
     | some c => (c.type, c.nullable)
     | none => (.text, true)
   | none => (.text, true)
+
+/-- Estimated rows PostgreSQL reads from `sm`'s table per call when `boundCols` are bound by
+equality to parameters: the table's rows divided by the distinct values of the bound leading
+columns of its best index (no usable index: the whole table). `none` without a row estimate. -/
+def perCallRows (sm : StreamMeta) (boundCols : List String) : Option Nat :=
+  sm.estimatedRows.map fun n =>
+    let selectivity (cs : List String) : Nat := cs.foldl (fun acc c =>
+      match sm.distinctValues.lookup c with
+      | some d => if d > 1 then acc * d else acc
+      | none => acc) 1
+    let pkSel : Nat := if !sm.primaryKey.isEmpty && sm.primaryKey.all boundCols.contains then n else 1
+    let divisor : Nat :=
+      if sm.indexes.isEmpty then max pkSel (selectivity boundCols)
+      else max pkSel (sm.indexes.foldl (fun best idx =>
+        max best (selectivity (idx.takeWhile boundCols.contains))) 1)
+    n / max divisor 1
+
+/-- Declared SQL type of a source column, when the mapping carries it. -/
+def lookupColSqlType (m : Mapping) (tableName colName : String) : Option String :=
+  (findTable m tableName).bind fun t => (t.columns.find? (·.name == colName)).bind (·.sqlType)
+
+/-- `CAST(e AS ty)` in a PostgreSQL serving query (rendered by the plain renderer only). -/
+def pgCast (e : Sql.Expr) (ty : String) : Sql.Expr :=
+  .fn "__pg_cast" [e, .lit (.string ty)]
 
 /-- Collect level-0 column references inside a residual `Sql.Item`. -/
 def collectItemCols : Sql.Item → List (Nat × String)
@@ -283,19 +359,48 @@ partial def exprBeq : Sql.Expr → Sql.Expr → Bool
   | .agg f1 a1, .agg f2 a2 => f1 == f2 && exprBeq a1 a2
   | _, _ => false
 
+/-- Type of a simple scalar expression: a column (typed by `colTy`), or integer arithmetic /
+`CASE` over integer operands. `none` when the type is not certain. -/
+partial def simpleExprTy (colTy : Nat → String → Option Ty) : Sql.Expr → Option Ty
+  | .col 0 p c => colTy p c
+  | .lit (.int _) => some .int64
+  | .arith op a b =>
+    if op != .div && op != .pow && simpleExprTy colTy a == some .int64 &&
+       simpleExprTy colTy b == some .int64 then some .int64 else none
+  | .abs a => if simpleExprTy colTy a == some .int64 then some .int64 else none
+  | .caseWhen arms d =>
+    if simpleExprTy colTy d == some .int64 &&
+       arms.all (fun (_, v) => simpleExprTy colTy v == some .int64) then some .int64 else none
+  | _ => none
+
 /-- Plan a single `SELECT` item for Flink partial-aggregation + Postgres rollup.
 Returns `(flinkPartialAggs, postgresRollupExpr, sinkColumns)`. -/
 def decomposeAggItem (idx : Nat) (isGlobal : Bool) (allowCountDistinct : Bool)
     (groupKeys : List (Sql.Expr × String))
     (rewriteToFlink : Sql.Expr → Sql.Expr)
-    (item : Sql.Expr × String) :
+    (item : Sql.Expr × String)
+    (exprTy : Sql.Expr → Option Ty := fun _ => some .int64)
+    (exactTypes : Bool := false)
+    (exprSqlType : Sql.Expr → Option String := fun _ => none) :
     Option (List (PartialAgg × String) × (Sql.Expr × String) × List Column) :=
-  let (e, outName) := item
+  let (e0, outName) := item
+  -- A cast around an aggregate (`count(*)::integer`) is applied to the PostgreSQL rollup.
+  let (e, outerCast) : Sql.Expr × Option String :=
+    match e0 with
+    | .fn "__pg_cast" [inner, .lit (.string ty)] => (inner, some ty)
+    | _ => (e0, none)
+  let castOut (r : Option (List (PartialAgg × String) × (Sql.Expr × String) × List Column)) :=
+    r.map fun (aggs, (pe, n), cols) =>
+      (aggs, ((match outerCast with | some ty => pgCast pe ty | none => pe), n), cols)
+  -- PostgreSQL `count` is `bigint`; the rollup `SUM` of partial counts is `numeric`.
+  let cntOut (pe : Sql.Expr) : Sql.Expr := if exactTypes then pgCast pe "bigint" else pe
+  castOut <|
   -- 1) Does `e` match one of the GROUP BY keys?
   match groupKeys.find? (fun (ke, _) => exprBeq ke e) with
   | some (_, kName) =>
     some ([], (.col 0 0 kName, outName), [])
   | none =>
+    if outerCast.isSome && !(match e with | .countStar | .agg _ _ => true | _ => false) then none else
     -- 2) Decomposable algebraic aggregate?
     match e with
     | .countStar =>
@@ -306,7 +411,7 @@ def decomposeAggItem (idx : Nat) (isGlobal : Bool) (allowCountDistinct : Bool)
             (.agg .sum (.col 0 0 col))
         else
           .agg .sum (.col 0 0 col)
-      some ([(.countStar, col)], (pgExpr, outName), [{ name := col, type := .int64, nullable := false }])
+      some ([(.countStar, col)], (cntOut pgExpr, outName), [{ name := col, type := .int64, nullable := false }])
     | .agg .countStar _ =>
       let col := s!"__cnt_{idx}"
       let pgExpr :=
@@ -315,7 +420,7 @@ def decomposeAggItem (idx : Nat) (isGlobal : Bool) (allowCountDistinct : Bool)
             (.agg .sum (.col 0 0 col))
         else
           .agg .sum (.col 0 0 col)
-      some ([(.countStar, col)], (pgExpr, outName), [{ name := col, type := .int64, nullable := false }])
+      some ([(.countStar, col)], (cntOut pgExpr, outName), [{ name := col, type := .int64, nullable := false }])
     | .agg .count arg =>
       if isFlinkSafeExpr arg then
         let col := s!"__cnt_{idx}"
@@ -325,7 +430,7 @@ def decomposeAggItem (idx : Nat) (isGlobal : Bool) (allowCountDistinct : Bool)
               (.agg .sum (.col 0 0 col))
           else
             .agg .sum (.col 0 0 col)
-        some ([(.count (rewriteToFlink arg), col)], (pgExpr, outName),
+        some ([(.count (rewriteToFlink arg), col)], (cntOut pgExpr, outName),
           [{ name := col, type := .int64, nullable := false }])
       else none
     | .agg .countDistinct arg =>
@@ -337,30 +442,41 @@ def decomposeAggItem (idx : Nat) (isGlobal : Bool) (allowCountDistinct : Bool)
               (.agg .sum (.col 0 0 col))
           else
             .agg .sum (.col 0 0 col)
-        some ([(.countDistinct (rewriteToFlink arg), col)], (pgExpr, outName),
+        some ([(.countDistinct (rewriteToFlink arg), col)], (cntOut pgExpr, outName),
           [{ name := col, type := .int64, nullable := false }])
       else none
     | .agg .sum arg =>
-      if isFlinkSafeExpr arg then
+      -- Exact mode: only integer sums (Flink BIGINT = PostgreSQL integer sum); `numeric`
+      -- columns would be summed in floating point and stay in PostgreSQL instead.
+      if isFlinkSafeExpr arg && (!exactTypes || exprTy arg == some .int64) then
         let col := s!"__sum_{idx}"
-        some ([(.sum (rewriteToFlink arg), col)], (.agg .sum (.col 0 0 col), outName),
-          [{ name := col, type := .int64, nullable := true }])
+        -- PostgreSQL: sum(int2/int4) is bigint, sum(int8) is numeric.
+        let sumTy : String :=
+          match exprSqlType arg with
+          | some t => if t == "int2" || t == "int4" || t == "smallint" || t == "integer" || t == "int" then "bigint" else "numeric"
+          | none => "numeric"
+        let pe : Sql.Expr := .agg .sum (.col 0 0 col)
+        some ([(.sum (rewriteToFlink arg), col)], ((if exactTypes then pgCast pe sumTy else pe), outName),
+          [{ name := col, type := .int64, nullable := true, sqlType := if exactTypes then some sumTy else none }])
       else none
     | .agg .min arg =>
-      if isFlinkSafeExpr arg then
+      if isFlinkSafeExpr arg && (!exactTypes || (exprTy arg).isSome) then
         let col := s!"__min_{idx}"
         some ([(.min (rewriteToFlink arg), col)], (.agg .min (.col 0 0 col), outName),
-          [{ name := col, type := .int64, nullable := true }])
+          [{ name := col, type := (if exactTypes then (exprTy arg).getD .int64 else .int64), nullable := true,
+             sqlType := if exactTypes then exprSqlType arg else none }])
       else none
     | .agg .max arg =>
-      if isFlinkSafeExpr arg then
+      if isFlinkSafeExpr arg && (!exactTypes || (exprTy arg).isSome) then
         let col := s!"__max_{idx}"
         some ([(.max (rewriteToFlink arg), col)], (.agg .max (.col 0 0 col), outName),
-          [{ name := col, type := .int64, nullable := true }])
+          [{ name := col, type := (if exactTypes then (exprTy arg).getD .int64 else .int64), nullable := true,
+             sqlType := if exactTypes then exprSqlType arg else none }])
       else none
     | .agg .avg arg =>
       -- Decompose AVG(x) → Flink computes (SUM(x), COUNT(x)), Postgres computes SUM(s) / SUM(c).
-      if isFlinkSafeExpr arg then
+      -- Not in exact mode: a one-row-per-group read divides two integers.
+      if isFlinkSafeExpr arg && !exactTypes then
         let sCol := s!"__avg_sum_{idx}"
         let cCol := s!"__avg_cnt_{idx}"
         let arg' := rewriteToFlink arg
@@ -448,6 +564,7 @@ def extractStreamJoinKeys (absPositions : List Nat) (rPos : Nat) (conjuncts : Li
 already-grouped Flink `upsertAgg` sink table (1 row per group key → no `GROUP BY` needed!). -/
 private partial def stripRollupAgg : Sql.Expr → Sql.Expr
   | .agg _ a => stripRollupAgg a
+  | .fn n args => .fn n (args.map stripRollupAgg)
   | .caseWhen arms d =>
     .caseWhen (arms.map fun (c, v) => (stripRollupAgg c, stripRollupAgg v)) (stripRollupAgg d)
   | .cmp op a b => .cmp op (stripRollupAgg a) (stripRollupAgg b)
@@ -662,6 +779,17 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
       let driveWm := driveSm.watermark.getD { column := "" }
       let hasDriveWm := driveSm.watermark.isSome && !driveIsMutable
       let flatConjuncts := filter.flatMap splitConjuncts
+      -- Every (pos, col) this query touches at its own level (including correlated references).
+      let queryRefs : List (Nat × String) := refsAtDepthSelect 0 q
+      -- A temporal join against `bTable` at `bPos` is exactly the current-state join when
+      -- nothing it reads can change after insert and its rows are never deleted.
+      let temporalExact (bPos : Nat) (bTable : String) : Bool :=
+        if !cfg.exactTemporalJoins then true
+        else
+          let bSm := tableStreamMeta m bTable
+          let used := (queryRefs.filter (·.1 == bPos)).map (·.2) ++ bSm.primaryKey ++
+            (bSm.watermark.map (·.column)).toList
+          !bSm.hardDeletes && used.all bSm.isImmutableCol
       -- Helper: rewrite level-0 cols from absorbed positions to single Flink row (0, 0, matColName).
       let rewriteAbsorbed (e : Sql.Expr) : Sql.Expr :=
         rewriteLevel0Expr (fun p c => .col 0 0 (matColName drivePos p c)) e
@@ -683,6 +811,12 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
         (planAfterDrive, [(drivePos, driveTable)], driveCols, remAfterDrive, [], false, 0)
       let canAddStreamJoin (sjCount : Nat) : Bool :=
         cfg.maxStreamJoinDepth == 0 || sjCount < cfg.maxStreamJoinDepth
+      -- Regular joins: unrestricted, or within the state budget over every table the join chain
+      -- holds (the tables already absorbed plus the new one).
+      let regularJoinOk (absTbls : List (Nat × String)) (bTable : String) : Bool :=
+        cfg.maxJoinStateRows == 0 ||
+          ((bTable :: absTbls.map (·.2)).filterMap (fun t => (tableStreamMeta m t).estimatedRows)).foldl
+            (· + ·) 0 ≤ cfg.maxJoinStateRows
       let (planAfterJoins, absorbedTbls, curColsAfterJoins, remFilters, remFromsRev, usedStreamJoin, sjCountAfterJoins) :=
         indexed.foldl (fun (st : FlinkPlan × List (Nat × String) × List String × List Sql.Expr × List (Nat × Sql.From) × Bool × Nat) (entry : Nat × Sql.From) =>
           let (curPlan, absTbls, curCols, curRem, keptFroms, usedSJ, sjCount) := st
@@ -693,7 +827,8 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
             match f with
             | .item (.table bTable) =>
               let bSm := tableStreamMeta m bTable
-              if hasDriveWm && !cfg.exactCurrentState && !usedSJ && isVersionedTable m bTable then
+              if hasDriveWm && !cfg.exactCurrentState && !usedSJ && isVersionedTable m bTable &&
+                  temporalExact pos bTable then
                 let bPk := bSm.primaryKey
                 match extractTemporalJoinKeys absPositions pos bPk curRem with
                 | some (probeKeyExprs, remAfterKeys) =>
@@ -736,7 +871,7 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
                   else
                     (curPlan, absTbls, curCols, curRem, entry :: keptFroms, usedSJ, sjCount)
                 | none =>
-                  if canAddStreamJoin sjCount then
+                  if regularJoinOk absTbls bTable && canAddStreamJoin sjCount then
                     let (onPreds, remAfterOn) := curRem.partition fun e =>
                       isFlinkSafeExpr e && exprOnlyUses (fun p => p == pos || absPositions.contains p) e
                     if !onPreds.isEmpty then
@@ -749,7 +884,8 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
                       (curPlan, absTbls, curCols, curRem, entry :: keptFroms, usedSJ, sjCount)
                   else
                     (curPlan, absTbls, curCols, curRem, entry :: keptFroms, usedSJ, sjCount)
-              else if (driveIsMutable || cfg.exactCurrentState || usedSJ || !hasDriveWm) &&
+              else if regularJoinOk absTbls bTable &&
+                      (driveIsMutable || cfg.exactCurrentState || usedSJ || !hasDriveWm) &&
                       bSm.kind != .static && !bSm.primaryKey.isEmpty && canAddStreamJoin sjCount then
                 -- Retract-capable changelog `streamJoin` for mutable tables (bounded by `maxStreamJoinDepth`)!
                 let (onPreds, remAfterOn) := curRem.partition fun e =>
@@ -771,7 +907,7 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
             | .item (.derived (.mk true _ [.item (.table bTable)] [] none [] 0 none)) =>
               -- `SELECT DISTINCT ... FROM <appendStream>` → promote to Flink Deduplicated Versioned View
               -- and join via `FOR SYSTEM_TIME AS OF` (`temporalJoinView`)!
-              if hasDriveWm && !usedSJ then
+              if hasDriveWm && !usedSJ && temporalExact pos bTable then
                 match matchDistinctStreamView m f with
                 | some (_, bSm) =>
                   let bWm := bSm.watermark.getD { column := "" }
@@ -797,7 +933,8 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
                 (curPlan, absTbls, curCols, curRem, entry :: keptFroms, usedSJ, sjCount)
             | .leftJoin [.table bTable] onExpr =>
               let bSm := tableStreamMeta m bTable
-              if hasDriveWm && !cfg.exactCurrentState && !usedSJ && isVersionedTable m bTable then
+              if hasDriveWm && !cfg.exactCurrentState && !usedSJ && isVersionedTable m bTable &&
+                  temporalExact pos bTable then
                 let bPk := bSm.primaryKey
                 let onConjs := splitConjuncts onExpr
                 match extractTemporalJoinKeys absPositions pos bPk onConjs with
@@ -819,7 +956,7 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
                   else
                     (curPlan, absTbls, curCols, curRem, entry :: keptFroms, usedSJ, sjCount)
                 | none => (curPlan, absTbls, curCols, curRem, entry :: keptFroms, usedSJ, sjCount)
-              else if !cfg.keepLeftJoinsInPg &&
+              else if regularJoinOk absTbls bTable &&
                       (driveIsMutable || cfg.exactCurrentState || usedSJ || !hasDriveWm) &&
                       bSm.kind != .static && !bSm.primaryKey.isEmpty && canAddStreamJoin sjCount then
                 let onConjs := splitConjuncts onExpr
@@ -844,7 +981,8 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
               -- as `streamJoin true curPlan (upsertAgg (scan child) ...)`!
               let bSm := tableStreamMeta m bTable
               if fkCol == gkCol && bSm.kind != .static && !bSm.primaryKey.isEmpty &&
-                 (cfg.allowMutableDrive || cfg.allowUpsertAgg) && canAddStreamJoin sjCount then
+                 (cfg.allowMutableDrive || cfg.allowUpsertAgg) && regularJoinOk absTbls bTable &&
+                 canAddStreamJoin sjCount then
                 let onConjs := splitConjuncts onExpr
                 let allSafe := onConjs.all fun e =>
                   isFlinkSafeExpr e && exprOnlyUses (fun p => p == pos || absPositions.contains p) e
@@ -869,13 +1007,16 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
       -- 3b. Absorb correlated `EXISTS` / `NOT EXISTS` into Flink streaming semi-join / anti-join!
       --     `EXISTS` → INNER `streamJoin` against `upsertAgg(child, childKeys)` (1 row/key → exact multiplicity).
       --     `NOT EXISTS` → LEFT `streamJoin` against `upsertAgg(child, childKeys)` + `WHERE __anti_i IS NULL`.
-      let (planAfterExists, remFilters, usedStreamJoin) :=
+      let (planAfterExists, remFilters, usedStreamJoin, _) :=
         if cfg.allowMutableDrive || cfg.allowUpsertAgg then
           (remFilters.zip (List.range remFilters.length)).foldl
-            (fun (acc : FlinkPlan × List Sql.Expr × Bool) (entry : Sql.Expr × Nat) =>
-              let (curP, keptF, usedSJ) := acc
+            (fun (acc : FlinkPlan × List Sql.Expr × Bool × Nat) (entry : Sql.Expr × Nat) =>
+              let (curP, keptF, usedSJ, sjCount) := acc
               let (e, idx) := entry
-              match extractCorrelatedExists m absPositions e with
+              match (if canAddStreamJoin sjCount then
+                       (extractCorrelatedExists m absPositions e).filter
+                         fun (_, cTable, _, _) => regularJoinOk absorbedTbls cTable
+                     else none) with
               | some (isNot, cTable, corrPairs, pureChildPreds) =>
                 let childKeys := dedupList (corrPairs.map fun (_, _, cc) => cc)
                 let baseChild := pureChildPreds.foldl (fun p cp => .filter cp p) (.scan cTable)
@@ -889,7 +1030,7 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
                 if !isNot then
                   -- Streaming semi-join (rightOut = [] preserves left PK & row multiplicity!)
                   let sj := FlinkPlan.streamJoin false curP childDedup onPreds probeOut []
-                  (sj, keptF, true)
+                  (sj, keptF, true, sjCount + 1)
                 else
                   -- Streaming anti-join (LEFT JOIN + IS NULL on non-null build key)
                   match childKeys.head? with
@@ -898,12 +1039,12 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
                     let lj := FlinkPlan.streamJoin true curP childDedup onPreds probeOut [(firstCk, antiCol)]
                     let filtered := FlinkPlan.filter (.isNull (.col 0 0 antiCol)) lj
                     let projBack := FlinkPlan.project (curColsAfterJoins.map fun c => (.col 0 0 c, c)) filtered
-                    (projBack, keptF, true)
-                  | none => (curP, keptF ++ [e], usedSJ)
-              | none => (curP, keptF ++ [e], usedSJ))
-            (planAfterJoins, [], usedStreamJoin)
+                    (projBack, keptF, true, sjCount + 1)
+                  | none => (curP, keptF ++ [e], usedSJ, sjCount)
+              | none => (curP, keptF ++ [e], usedSJ, sjCount))
+            (planAfterJoins, [], usedStreamJoin, sjCountAfterJoins)
         else
-          (planAfterJoins, remFilters, usedStreamJoin)
+          (planAfterJoins, remFilters, usedStreamJoin, sjCountAfterJoins)
       let planAfterJoins := planAfterExists
       let planIsAppendOnly := hasDriveWm && !usedStreamJoin
       -- Track positions that came from a `LEFT JOIN` (their columns are always nullable and not in PK).
@@ -944,11 +1085,34 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
               grpNamed.map fun (e, n) => (rewriteAbsorbed e, n)
             let isGlobal := grpExprs.isEmpty
             let allowCD := effWindow.isNone && (cfg.allowUpsertAgg || !planIsAppendOnly)
+            let exprTy := simpleExprTy fun p c =>
+              (absorbedTbls.find? (fun (q : Nat × String) => q.1 == p)).map fun (_, t) => (lookupColSchema m t c).1
             let decomposed? := (items.zip (List.range items.length)).mapM fun (it, i) =>
-              decomposeAggItem i isGlobal allowCD grpNamed rewriteAbsorbed it
+              decomposeAggItem i isGlobal allowCD grpNamed rewriteAbsorbed it exprTy cfg.requireBenefit
+                (fun (e : Sql.Expr) => match e with
+                  | .col 0 p c => (absorbedTbls.find? (fun (q : Nat × String) => q.1 == p)).bind
+                      fun (_, t) => lookupColSqlType m t c
+                  | _ => none)
+            -- Retracting MIN / MAX / COUNT(DISTINCT) keep every input value per group in state.
+            let heavyOnRetract (parts : List (List (PartialAgg × String) × (Sql.Expr × String) × List Column)) : Bool :=
+              cfg.requireBenefit && !planIsAppendOnly && parts.any fun p => p.1.any fun (a, _) =>
+                match a with
+                | .min _ | .max _ | .countDistinct _ => true
+                | _ => false
+            -- Rows PostgreSQL aggregates per call of the source query: the table's rows, divided
+            -- by the distinct values of each column bound to a parameter (an index lookup reads
+            -- one group). Below `minAggregateRows` PostgreSQL answers from the index about as
+            -- fast as from a materialized row, so the sink only adds state.
+            let tooSmall : Bool :=
+              cfg.requireBenefit && !planIsAppendOnly && cfg.minAggregateRows > 0 &&
+                absorbedTbls.length == 1 &&
+                match perCallRows driveSm (dedupList (paramEqs.map fun (_, c, _) => c)) with
+                | some n => n < cfg.minAggregateRows
+                | none => false
             match decomposed? with
             | none => none
             | some parts =>
+              if heavyOnRetract parts || tooSmall then none else
               let partialAggs := parts.flatMap (·.1)
               let pgItems := parts.map (·.2.1)
               let aggSinkCols := parts.flatMap (·.2.2)
@@ -956,13 +1120,18 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
                 let (ty, nul) :=
                   match e with
                   | .col 0 p c =>
-                    match absorbedTbls.find? (·.1 == p) with
+                    match absorbedTbls.find? (fun (q : Nat × String) => q.1 == p) with
                     | some (_, tblName) => lookupColSchema m tblName c
                     | none => (.text, true)
                   | _ => (.text, true)
                 -- Filter-equality columns are guarded by IS NOT NULL in Flink.
                 let isParamCol := paramEqs.any fun (pp, pc, _) => exprBeq e (.col 0 pp pc)
-                { name := n, type := ty, nullable := if isParamCol then false else nul }
+                let sqlTy : Option String :=
+                  match e with
+                  | .col 0 p c => (absorbedTbls.find? (fun (q : Nat × String) => q.1 == p)).bind
+                      fun (_, t) => lookupColSqlType m t c
+                  | _ => none
+                { name := n, type := ty, nullable := if isParamCol then false else nul, sqlType := sqlTy }
               -- Rewrite residual `col = param` filters to `__g_k = param` on the sink table!
               let pgParamFilters : List Sql.Expr :=
                 paramEqs.filterMap fun (p, c, rhs) =>
@@ -1040,7 +1209,7 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
                   -- When `grpExprs` is empty AND parameterized, keep `pgItems` (with `COALESCE(SUM(...), 0)`)
                   -- so non-existent parameter values still return 1 row with `0` instead of 0 rows!
                   let (finalPgItems, finalPgGroupBy) :=
-                    if isGlobal && !pgParamFilters.isEmpty then
+                    if isGlobal && (!pgParamFilters.isEmpty || cfg.requireBenefit) then
                       (pgItems, some [])
                     else
                       (pgItems.map fun (e, n) => (stripRollupAgg e, n), none)
@@ -1057,7 +1226,7 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
               match e with
               | .col 0 p c =>
                 absPositions.contains p && !leftJoinedPositions.contains p &&
-                match absorbedTbls.find? (·.1 == p) with
+                match absorbedTbls.find? (fun (q : Nat × String) => q.1 == p) with
                 | some (_, tblName) => !(lookupColSchema m tblName c).2
                 | none => false
               | _ => false
@@ -1068,11 +1237,16 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
               let grpSinkCols : List Column := grpNamed.map fun (e, n) =>
                 let ty := match e with
                   | .col 0 p c =>
-                    match absorbedTbls.find? (·.1 == p) with
+                    match absorbedTbls.find? (fun (q : Nat × String) => q.1 == p) with
                     | some (_, tblName) => (lookupColSchema m tblName c).1
                     | none => .text
                   | _ => .text
-                { name := n, type := ty, nullable := false }
+                let sqlTy : Option String :=
+                  match e with
+                  | .col 0 p c => (absorbedTbls.find? (fun (q : Nat × String) => q.1 == p)).bind
+                      fun (_, t) => lookupColSqlType m t c
+                  | _ => none
+                { name := n, type := ty, nullable := false, sqlType := sqlTy }
               let rawFp := FlinkPlan.upsertAgg planAfterJoins flinkGrpKeys []
               let fp := if cfg.pruneColumns then pruneFlinkPlan [] rawFp else rawFp
               let pkCols := grpNamed.map (·.2)
@@ -1121,10 +1295,12 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
             let (ty, nul) :=
               if c == "__cnt" then (.int64, true)
               else
-                match absorbedTbls.find? (·.1 == p) with
+                match absorbedTbls.find? (fun (q : Nat × String) => q.1 == p) with
                 | some (_, tblName) => lookupColSchema m tblName c
                 | none => (.text, true)
-            { name := mc, type := ty, nullable := nul || leftJoinedPositions.contains p }
+            let sqlTy : Option String :=
+              (absorbedTbls.find? (fun (q : Nat × String) => q.1 == p)).bind fun (_, t) => lookupColSqlType m t c
+            { name := mc, type := ty, nullable := nul || leftJoinedPositions.contains p, sqlType := sqlTy }
         -- Push global OR partitioned `ORDER BY ... LIMIT K` (K ≤ 200) into Flink `TopN`!
         -- When `remFilters` are pure equality predicates `col = $1`, partition by those columns
         -- (with an IS NOT NULL guard) so Flink maintains only K rows per partition key!
@@ -1164,7 +1340,32 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
           | .and a b | .or a b => exprHasDynLike a || exprHasDynLike b
           | .not a => exprHasDynLike a
           | _ => false
-        if topNOrd?.isNone && usedStreamJoin && remFilters.any exprHasDynLike then
+        -- Benefit model: a flat (non-aggregated) sink only pays off when PostgreSQL could not
+        -- serve the query from one index on its source tables: an interval join (event
+        -- correlation), or a join whose residual filter / ORDER BY spans several tables.
+        let orderPositions : List Nat := orderBy.flatMap fun (ord, _, _) =>
+          match items[ord]? with
+          | some (e, _) => (collectLevel0Cols e).map (·.1)
+          | none => []
+        let accessPositions : List Nat :=
+          dedupList ((remFilters.flatMap collectLevel0Cols).map (·.1) ++ orderPositions ++
+            (remFroms.flatMap fun (_, f) => collectFromCols f).map (·.1))
+        let crossTableAccess := (accessPositions.filter absPositions.contains).length ≥ 2
+        let joinedInFlink := absorbedTbls.length ≥ 2
+        -- A parameter-bound index on any joined table narrows the call to a few rows, which
+        -- PostgreSQL joins through its indexes: pre-joining in Flink only adds join state.
+        let boundEqs := remFilters.filterMap (matchParamEq absPositions)
+        let narrowCall : Bool := cfg.minAggregateRows > 0 && absorbedTbls.any fun (p, t) =>
+          match perCallRows (tableStreamMeta m t)
+              (dedupList ((boundEqs.filter (·.1 == p)).map (·.2.1))) with
+          | some n => n < cfg.minAggregateRows
+          | none => false
+        let flatBeneficial :=
+          planAfterJoins.hasIntervalJoin ||
+          (joinedInFlink && crossTableAccess && !narrowCall && (topNOrd?.isNone || planIsAppendOnly))
+        if cfg.requireBenefit && !flatBeneficial then
+          { flink := none, postgres := q }
+        else if topNOrd?.isNone && usedStreamJoin && remFilters.any exprHasDynLike then
           { flink := none, postgres := q }
         else if topNOrd?.isNone && cfg.skipSingleTableProject && absorbedTbls.length <= 1 && !usedStreamJoin then
           -- Never duplicate a single PostgreSQL table into a flat Flink `project` sink!

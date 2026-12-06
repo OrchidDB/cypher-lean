@@ -590,8 +590,30 @@ structure MultiSplitConfig where
   pushTopN : Bool := false
   skipSingleTableProject : Bool := false
   maxStreamJoinDepth : Nat := 0
-  keepLeftJoinsInPg : Bool := false
+  exactTemporalJoins : Bool := false
+  requireBenefit : Bool := false
+  minAggregateRows : Nat := 0
+  maxJoinStateRows : Nat := 0
   deriving Repr, DecidableEq
+
+/-- Per-query `SplitConfig` derived from a `MultiSplitConfig`. -/
+def MultiSplitConfig.toSplit (cfg : MultiSplitConfig) (sinkTable : String) : SplitConfig := {
+  sinkTable := sinkTable
+  tumbleWindowMs := cfg.tumbleWindowMs
+  windowSpec := cfg.windowSpec
+  allowUpsertAgg := cfg.allowUpsertAgg
+  allowStreamToStreamJoin := cfg.allowStreamToStreamJoin
+  pruneColumns := false
+  allowMutableDrive := cfg.allowMutableDrive
+  exactCurrentState := cfg.exactCurrentState
+  pushTopN := cfg.pushTopN
+  skipSingleTableProject := cfg.skipSingleTableProject
+  maxStreamJoinDepth := cfg.maxStreamJoinDepth
+  exactTemporalJoins := cfg.exactTemporalJoins
+  requireBenefit := cfg.requireBenefit
+  minAggregateRows := cfg.minAggregateRows
+  maxJoinStateRows := cfg.maxJoinStateRows
+}
 
 /-- Replace table name `oldTbl` with `newTbl` and optionally rename level-0 pos-0 columns
 and prepend extra `WHERE` predicates in a residual PostgreSQL `Sql.Select`. -/
@@ -921,20 +943,7 @@ private def registerQuery (cfg : MultiSplitConfig) (m : Mapping)
     let (s2, p2, b') := registerQuery cfg m s1 p1 b
     (s2, p2, .unionAll ns a' b')
   | _ =>
-    let qCfg : SplitConfig := {
-      sinkTable := s!"{cfg.sinkPrefix}{sinks.size}"
-      tumbleWindowMs := cfg.tumbleWindowMs
-      windowSpec := cfg.windowSpec
-      allowUpsertAgg := cfg.allowUpsertAgg
-      allowStreamToStreamJoin := cfg.allowStreamToStreamJoin
-      pruneColumns := false
-      allowMutableDrive := cfg.allowMutableDrive
-      exactCurrentState := cfg.exactCurrentState
-      pushTopN := cfg.pushTopN
-      skipSingleTableProject := cfg.skipSingleTableProject
-      maxStreamJoinDepth := cfg.maxStreamJoinDepth
-      keepLeftJoinsInPg := cfg.keepLeftJoinsInPg
-    }
+    let qCfg : SplitConfig := cfg.toSplit s!"{cfg.sinkPrefix}{sinks.size}"
     let sp := splitSelect qCfg m q
     match sp.flink with
     | none => (sinks, pgs, sp.postgres)
@@ -977,20 +986,7 @@ def compileMultiQuery (cfg : MultiSplitConfig) (m : Mapping) (queries : List Sql
         let (s2, p2, b') := registerQuery cfg m s1 p1 b
         (s2, p2.push (none, .unionAll ns a' b'))
       | _ =>
-        let qCfg : SplitConfig := {
-          sinkTable := s!"{cfg.sinkPrefix}{sinks.size}"
-          tumbleWindowMs := cfg.tumbleWindowMs
-          windowSpec := cfg.windowSpec
-          allowUpsertAgg := cfg.allowUpsertAgg
-          allowStreamToStreamJoin := cfg.allowStreamToStreamJoin
-          pruneColumns := false
-          allowMutableDrive := cfg.allowMutableDrive
-          exactCurrentState := cfg.exactCurrentState
-          pushTopN := cfg.pushTopN
-          skipSingleTableProject := cfg.skipSingleTableProject
-          maxStreamJoinDepth := cfg.maxStreamJoinDepth
-          keepLeftJoinsInPg := cfg.keepLeftJoinsInPg
-        }
+        let qCfg : SplitConfig := cfg.toSplit s!"{cfg.sinkPrefix}{sinks.size}"
         let sp := splitSelect qCfg m q
         match sp.flink with
         | none => (sinks, pgs.push (none, sp.postgres))

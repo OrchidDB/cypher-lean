@@ -107,8 +107,8 @@ def knows : EdgeMapping := ⟨"KNOWS", "knows", "Person", "Person", ["src"], ["d
 
 def mapping : Mapping :=
   ⟨[person], [knows], [],
-    [{ name := "person", columns := [⟨"id", .int64, false⟩, ⟨"name", .int64, true⟩] },
-     { name := "knows", columns := [⟨"kid", .int64, false⟩, ⟨"src", .int64, false⟩, ⟨"dst", .int64, false⟩] }],
+    [{ name := "person", columns := [⟨"id", .int64, false, none⟩, ⟨"name", .int64, true, none⟩] },
+     { name := "knows", columns := [⟨"kid", .int64, false, none⟩, ⟨"src", .int64, false, none⟩, ⟨"dst", .int64, false, none⟩] }],
     [], [], []⟩
 
 def personRow (id name : Int) : Row Val := fun c =>

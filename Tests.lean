@@ -415,7 +415,7 @@ private def regressions : IO Unit := do
     let _ ← Sql.renderPostgres mapping (temporal [dateText])
     let functionMapping : Mapping := {
       nodes := [], edges := [], computed := []
-      tables := [{ name := "f", columns := [⟨"arg", .int64, false⟩] }]
+      tables := [{ name := "f", columns := [⟨"arg", .int64, false, none⟩] }]
       tableFunctions := [⟨"f", "f", [⟨"arg", none, none, false⟩]⟩] }
     let inner (filters : List Sql.Expr) : Sql.Query :=
       .mk false [(.col 1 0 "arg", "x")] [.item (.table "f")] filters none [] 0 none
@@ -986,10 +986,10 @@ def partialMaterializationRegressions : IO Unit := do
       tables := [
         { name := "orders"
           columns := [
-            ⟨"order_id", .int64, false⟩,
-            ⟨"user_id", .int64, false⟩,
-            ⟨"amount", .int64, false⟩,
-            ⟨"event_time", .timestamp, false⟩
+            ⟨"order_id", .int64, false, none⟩,
+            ⟨"user_id", .int64, false, none⟩,
+            ⟨"amount", .int64, false, none⟩,
+            ⟨"event_time", .timestamp, false, none⟩
           ]
           stream := some {
             kind := .appendStream
@@ -998,9 +998,9 @@ def partialMaterializationRegressions : IO Unit := do
           } },
         { name := "users"
           columns := [
-            ⟨"id", .int64, false⟩,
-            ⟨"name", .text, false⟩,
-            ⟨"updated_at", .timestamp, false⟩
+            ⟨"id", .int64, false, none⟩,
+            ⟨"name", .text, false, none⟩,
+            ⟨"updated_at", .timestamp, false, none⟩
           ]
           stream := some {
             kind := .versionedTable
@@ -1009,9 +1009,9 @@ def partialMaterializationRegressions : IO Unit := do
           } },
         { name := "clicks"
           columns := [
-            ⟨"click_id", .int64, false⟩,
-            ⟨"user_id", .int64, false⟩,
-            ⟨"click_time", .timestamp, false⟩
+            ⟨"click_id", .int64, false, none⟩,
+            ⟨"user_id", .int64, false, none⟩,
+            ⟨"click_time", .timestamp, false, none⟩
           ]
           stream := some {
             kind := .appendStream
@@ -1020,15 +1020,15 @@ def partialMaterializationRegressions : IO Unit := do
           } },
         { name := "regions"
           columns := [
-            ⟨"user_id", .int64, false⟩,
-            ⟨"region", .text, false⟩
+            ⟨"user_id", .int64, false, none⟩,
+            ⟨"region", .text, false, none⟩
           ]
           stream := some { kind := .static } },
         { name := "user_updates"
           columns := [
-            ⟨"id", .int64, false⟩,
-            ⟨"name", .text, false⟩,
-            ⟨"updated_at", .timestamp, false⟩
+            ⟨"id", .int64, false, none⟩,
+            ⟨"name", .text, false, none⟩,
+            ⟨"updated_at", .timestamp, false, none⟩
           ]
           stream := some {
             kind := .appendStream
@@ -1250,7 +1250,7 @@ def partialMaterializationRegressions : IO Unit := do
       { sinkTable := "mat_interval", allowStreamToStreamJoin := true } m qInterval
     let rendInterval ← Materialize.renderSplitPlan m spInterval
     let insInterval := rendInterval.flinkInsertSQL.getD ""
-    require ((insInterval.splitOn "BETWEEN `l`.`event_time` - INTERVAL '5000' MILLISECOND AND `l`.`event_time` + INTERVAL '10000' MILLISECOND").length >= 2)
+    require ((insInterval.splitOn "BETWEEN `l`.`event_time` - INTERVAL '0 00:00:05.000' DAY TO SECOND(3) AND `l`.`event_time` + INTERVAL '0 00:00:10.000' DAY TO SECOND(3)").length >= 2)
       s!"expected event-time interval join BETWEEN clause:\n{insInterval}"
     require (Materialize.evalSplitAt m db tsOf none spInterval == Sql.evalQuery db qInterval)
       "interval join split did not match batch SQL"

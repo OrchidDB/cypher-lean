@@ -1,0 +1,42 @@
+# Local production-shaped stack for the generated Flink materialization plan.
+name: flink-plan-bench
+services:
+  postgres:
+    image: postgres:16-bookworm
+    command: ["postgres", "-c", "wal_level=logical", "-c", "max_replication_slots=64",
+              "-c", "max_wal_senders=64", "-c", "shared_buffers=512MB", "-c", "max_connections=200"]
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: factoryos
+    ports: ["127.0.0.1:15440:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d factoryos"]
+      interval: 2s
+      retries: 30
+  jobmanager:
+    build: .
+    image: flink-plan-bench:2.2.1
+    command: jobmanager
+    ports: ["127.0.0.1:18081:8081"]
+    environment: &flinkenv
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: jobmanager
+        taskmanager.numberOfTaskSlots: 8
+        parallelism.default: 2
+        state.backend.type: rocksdb
+        execution.checkpointing.interval: 10s
+        execution.checkpointing.dir: file:///tmp/flink-checkpoints
+        taskmanager.memory.process.size: 4096m
+        jobmanager.memory.process.size: 1600m
+        metrics.latency.interval: 0
+    volumes: ["ckpt:/tmp/flink-checkpoints", "./work:/work"]
+    depends_on: [postgres]
+  taskmanager:
+    image: flink-plan-bench:2.2.1
+    command: taskmanager
+    environment: *flinkenv
+    volumes: ["ckpt:/tmp/flink-checkpoints", "./work:/work"]
+    depends_on: [jobmanager]
+volumes:
+  ckpt: {}

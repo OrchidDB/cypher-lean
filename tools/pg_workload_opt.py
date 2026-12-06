@@ -40,6 +40,7 @@ from typing import Any
 
 import pglast
 from pglast import ast as pg_ast
+from pglast.stream import RawStream
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 FLINK_WORKLOAD_BIN = REPO_ROOT / ".lake" / "build" / "bin" / "flink-workload"
@@ -302,16 +303,60 @@ def _shift_expr_lvl(e: dict[str, Any], delta: int = 1) -> dict[str, Any]:
     return out
 
 
-def _lower_param(node: pg_ast.ParamRef, ty_hint: str = "int") -> dict[str, Any]:
+def _param_ir(num: int, ty_hint: str, raw: str) -> dict[str, Any]:
+    """Bind parameter: `(number, type hint, original source text)`. The source text lets the
+    serving query be re-emitted with the workload's own parameter syntax (`$1`, `@name`,
+    `sqlc.arg(name)`, `sqlc.narg(ids)::uuid[]`, ...), and keeps distinct parameters distinct."""
     return {
         "fn": {
             "name": "__pg_param",
             "args": [
-                {"lit": {"value": {"int": {"value": node.number}}}},
+                {"lit": {"value": {"int": {"value": num}}}},
                 {"lit": {"value": {"string": {"value": ty_hint}}}},
+                {"lit": {"value": {"string": {"value": raw}}}},
             ],
         }
     }
+
+
+def _named_param_num(name: str) -> int:
+    return 1 + (sum(ord(ch) * (i + 1) for i, ch in enumerate(name)) % 99)
+
+
+def _lower_param(node: pg_ast.ParamRef, ty_hint: str = "int") -> dict[str, Any]:
+    return _param_ir(node.number, ty_hint, f"${node.number}")
+
+
+def _sqlc_param_name(node: Any) -> str | None:
+    """Name of a sqlc named parameter (`@name`, `sqlc.arg(name)`, `sqlc.narg('name')`), else None."""
+    if isinstance(node, pg_ast.A_Expr) and node.lexpr is None and node.name and _sval(node.name[0]) == "@":
+        if isinstance(node.rexpr, pg_ast.ColumnRef) and node.rexpr.fields:
+            return _sval(node.rexpr.fields[-1])
+        return "p"
+    if (
+        isinstance(node, pg_ast.FuncCall)
+        and len(node.funcname) == 2
+        and _sval(node.funcname[0]).lower() == "sqlc"
+        and _sval(node.funcname[1]).lower() in ("arg", "narg")
+        and node.args
+    ):
+        a = node.args[0]
+        if isinstance(a, pg_ast.A_Const):
+            return _sval(a.val)
+        if isinstance(a, pg_ast.ColumnRef) and a.fields:
+            return _sval(a.fields[-1])
+    return None
+
+
+def _is_param_node(node: Any) -> bool:
+    return isinstance(node, pg_ast.ParamRef) or _sqlc_param_name(node) is not None
+
+
+# Casts that do not change comparison / ordering semantics of the operand.
+_BENIGN_CASTS = {
+    "text", "varchar", "bpchar", "uuid", "int2", "int4", "int8", "int", "integer", "bigint",
+    "smallint", "numeric", "float8", "float4", "bool", "boolean", "citext",
+}
 
 
 def _lower_expr(
@@ -328,7 +373,16 @@ def _lower_expr(
     if isinstance(node, pg_ast.ParamRef):
         return _lower_param(node, param_ty_hint)
     if isinstance(node, pg_ast.TypeCast):
-        return _lower_expr(node.arg, alias_map, outer_scopes, table_cols, table_types, ctes, param_ty_hint)
+        # A cast bind parameter keeps its cast in the serving SQL (sqlc infers types from it).
+        if _is_param_node(node.arg):
+            num = node.arg.number if isinstance(node.arg, pg_ast.ParamRef) else _named_param_num(_sqlc_param_name(node.arg) or "p")
+            return _param_ir(num, param_ty_hint, RawStream()(node).strip())
+        # Every other cast is kept: it decides result types (`count(*)::integer`) and semantics
+        # (`ts::date`). Flink never evaluates `__pg_cast`, so a cast keeps its expression in
+        # the PostgreSQL serving query.
+        type_sql = RawStream()(node.typeName).strip()
+        inner = _lower_expr(node.arg, alias_map, outer_scopes, table_cols, table_types, ctes, param_ty_hint)
+        return {"fn": {"name": "__pg_cast", "args": [inner, {"lit": {"value": {"string": {"value": type_sql}}}}]}}
     if isinstance(node, pg_ast.SQLValueFunction):
         op = node.op
         if op in (pglast.enums.SQLValueFunctionOp.SVFOP_CURRENT_TIMESTAMP, pglast.enums.SQLValueFunctionOp.SVFOP_LOCALTIMESTAMP):
@@ -442,19 +496,8 @@ def _lower_expr(
             return {"not": {"a": pred}} if neg else pred
         # Unary `@param` (sqlc named parameter syntax): lower as typed bind parameter!
         if node.lexpr is None and op == "@":
-            pname = "p"
-            if isinstance(node.rexpr, pg_ast.ColumnRef) and node.rexpr.fields:
-                pname = _sval(node.rexpr.fields[-1])
-            pnum = 1 + (sum(ord(ch) * (i + 1) for i, ch in enumerate(pname)) % 99)
-            return {
-                "fn": {
-                    "name": "__pg_param",
-                    "args": [
-                        {"lit": {"value": {"int": {"value": pnum}}}},
-                        {"lit": {"value": {"string": {"value": param_ty_hint}}}},
-                    ],
-                }
-            }
+            pname = _sqlc_param_name(node) or "p"
+            return _param_ir(_named_param_num(pname), param_ty_hint, f"@{pname}")
         # String concatenation `||`, JSONB `->>` / `->`, regex `~` / `~*`
         if op == "||":
             return {
@@ -477,6 +520,37 @@ def _lower_expr(
                     ],
                 }
             }
+        # NULLIF(a, b) = CASE WHEN a = b THEN NULL ELSE a END
+        if kind == pglast.enums.A_Expr_Kind.AEXPR_NULLIF:
+            hint = _infer_col_ty(node.lexpr, alias_map, outer_scopes)
+            a = _lower_expr(node.lexpr, alias_map, outer_scopes, table_cols, table_types, ctes)
+            b = _lower_expr(node.rexpr, alias_map, outer_scopes, table_cols, table_types, ctes, hint)
+            return {"caseWhen": {"arms": [{"when": {"cmp": {"op": "eq", "a": a, "b": b}},
+                                           "then": {"lit": {"value": "null"}}}], "else": a}}
+        # `x op ANY (array)` / `x op ALL (array)`: evaluated by PostgreSQL only (never as plain `op`).
+        if kind in (pglast.enums.A_Expr_Kind.AEXPR_OP_ANY, pglast.enums.A_Expr_Kind.AEXPR_OP_ALL):
+            quant = "ANY" if kind == pglast.enums.A_Expr_Kind.AEXPR_OP_ANY else "ALL"
+            a = _lower_expr(node.lexpr, alias_map, outer_scopes, table_cols, table_types, ctes)
+            b = _lower_expr(node.rexpr, alias_map, outer_scopes, table_cols, table_types, ctes)
+            return {"fn": {"name": "__pg_quant", "args": [
+                a, b, {"lit": {"value": {"string": {"value": f"{op} {quant}"}}}}]}}
+        # `a IS [NOT] DISTINCT FROM b` parses as `=` / `<>` with a DISTINCT kind: lower it to
+        # the two-valued, null-safe form (never to plain `=` / `<>`).
+        if kind in (pglast.enums.A_Expr_Kind.AEXPR_DISTINCT, pglast.enums.A_Expr_Kind.AEXPR_NOT_DISTINCT):
+            l_hint = _infer_col_ty(node.rexpr, alias_map, outer_scopes)
+            r_hint = _infer_col_ty(node.lexpr, alias_map, outer_scopes)
+            a = _lower_expr(node.lexpr, alias_map, outer_scopes, table_cols, table_types, ctes, l_hint)
+            b = _lower_expr(node.rexpr, alias_map, outer_scopes, table_cols, table_types, ctes, r_hint)
+            both_set = {"and": {"a": {"isNotNull": {"a": a}}, "b": {"isNotNull": {"a": b}}}}
+            same = {"or": {
+                "a": {"and": {"a": both_set, "b": {"cmp": {"op": "eq", "a": a, "b": b}}}},
+                "b": {"and": {"a": {"isNull": {"a": a}}, "b": {"isNull": {"a": b}}}},
+            }}
+            return same if kind == pglast.enums.A_Expr_Kind.AEXPR_NOT_DISTINCT else {"not": {"a": same}}
+        # Every remaining kind (NULLIF, SIMILAR TO, BETWEEN SYMMETRIC, ...) shares an operator
+        # name with a plain comparison; lowering it as one would change its meaning.
+        if kind != pglast.enums.A_Expr_Kind.AEXPR_OP:
+            raise ValueError(f"unsupported expression kind {pglast.enums.A_Expr_Kind(kind).name}")
         # Lexicographic RowExpr tuple comparisons: `(a1, a2) < (b1, b2)` (keyset pagination)!
         if op in CMP_OPS and isinstance(node.lexpr, pg_ast.RowExpr) and isinstance(node.rexpr, pg_ast.RowExpr):
             largs = list(node.lexpr.args or ())
@@ -623,17 +697,8 @@ def _lower_expr(
             raise ValueError(f"unsupported FILTER aggregate '{fname}'")
         # Handle sqlc.arg('name') and sqlc.narg('name') as typed bind parameters!
         if len(node.funcname) == 2 and _sval(node.funcname[0]).lower() == "sqlc" and fname in ("arg", "narg"):
-            arg_name = _sval(node.args[0].val) if (node.args and isinstance(node.args[0], pg_ast.A_Const)) else "p"
-            pnum = 1 + (sum(ord(ch) * (i + 1) for i, ch in enumerate(arg_name)) % 99)
-            return {
-                "fn": {
-                    "name": "__pg_param",
-                    "args": [
-                        {"lit": {"value": {"int": {"value": pnum}}}},
-                        {"lit": {"value": {"string": {"value": param_ty_hint}}}},
-                    ],
-                }
-            }
+            arg_name = _sqlc_param_name(node) or "p"
+            return _param_ir(_named_param_num(arg_name), param_ty_hint, RawStream()(node).strip())
         if fname == "count" and node.agg_star:
             return {"countStar": {}}
         if fname in AGG_FNS:
@@ -700,6 +765,11 @@ def lower_pg_select(
 ) -> dict[str, Any]:
     t_types = table_types or {}
     o_scopes = outer_scopes or []
+
+    # Row locks (FOR UPDATE / NO KEY UPDATE / SHARE / KEY SHARE) belong to the source rows and need
+    # their current values: a locking read can never be served from a materialized copy.
+    if stmt.lockingClause:
+        raise ValueError("locking clause (FOR UPDATE / FOR SHARE) must read the source tables")
 
     # Handle UNION ALL (both branches compiled into the shared Flink DAG!)
     if stmt.op != pglast.enums.SetOperation.SETOP_NONE:
@@ -810,15 +880,27 @@ def lower_pg_select(
         if ordinal is None:
             raise ValueError(f"could not resolve ORDER BY item to output ordinal: {sb.node}")
         direction = "desc" if sb.sortby_dir == pglast.enums.SortByDir.SORTBY_DESC else "asc"
-        nulls = "first" if sb.sortby_nulls == pglast.enums.SortByNulls.SORTBY_NULLS_FIRST else "last"
+        if sb.sortby_nulls == pglast.enums.SortByNulls.SORTBY_NULLS_FIRST:
+            nulls = "first"
+        elif sb.sortby_nulls == pglast.enums.SortByNulls.SORTBY_NULLS_LAST:
+            nulls = "last"
+        else:
+            nulls = "providerDefined"  # PostgreSQL default: ASC NULLS LAST, DESC NULLS FIRST
         order_by.append({"ordinal": ordinal, "dir": direction, "nulls": nulls})
 
-    limit = None
-    if stmt.limitCount is not None and isinstance(stmt.limitCount, pg_ast.A_Const):
-        limit = stmt.limitCount.val.ival
-    offset = 0
-    if stmt.limitOffset is not None and isinstance(stmt.limitOffset, pg_ast.A_Const):
-        offset = stmt.limitOffset.val.ival
+    # LIMIT / OFFSET must be integer constants: a parameter (`FETCH FIRST $n ROWS ONLY`) cannot
+    # be represented, and dropping it would change the result. `LIMIT ALL` / `LIMIT NULL` = none.
+    def _const_int(node: Any, what: str) -> int | None:
+        if node is None:
+            return None
+        if isinstance(node, pg_ast.A_Const):
+            if node.isnull:
+                return None
+            if isinstance(node.val, pg_ast.Integer):
+                return node.val.ival
+        raise ValueError(f"non-constant {what} is not supported")
+    limit = _const_int(stmt.limitCount, "LIMIT")
+    offset = _const_int(stmt.limitOffset, "OFFSET") or 0
 
     # Lower HAVING by wrapping the inner GROUP BY in a derived table so Flink materializes the GROUP BY!
     if stmt.havingClause is not None:
@@ -1021,6 +1103,34 @@ def _is_trivial_pk_lookup(ir: dict[str, Any], table_pks: dict[str, list[str]]) -
     return any(_filter_has_pk_eq(f, pk_set) for f in filters)
 
 
+def _is_const_limit(node: Any) -> bool:
+    return node is None or (isinstance(node, pg_ast.A_Const) and (node.isnull or isinstance(node.val, pg_ast.Integer)))
+
+
+def _param_limit_suffix(stmt: pg_ast.SelectStmt) -> str | None:
+    """`LIMIT x OFFSET y` text for a top-level SELECT whose LIMIT / OFFSET is not a constant."""
+    if stmt.op != pglast.enums.SetOperation.SETOP_NONE:
+        return None
+    if _is_const_limit(stmt.limitCount) and _is_const_limit(stmt.limitOffset):
+        return None
+    if stmt.limitOption == pglast.enums.LimitOption.LIMIT_OPTION_WITH_TIES:
+        return None
+    parts = []
+    if stmt.limitCount is not None:
+        parts.append(f"LIMIT {RawStream()(stmt.limitCount)}")
+    if stmt.limitOffset is not None:
+        parts.append(f"OFFSET {RawStream()(stmt.limitOffset)}")
+    return " ".join(parts)
+
+
+def _without_limit(stmt: pg_ast.SelectStmt) -> pg_ast.SelectStmt:
+    d = stmt(skip_none=True)
+    d.pop("limitCount", None)
+    d.pop("limitOffset", None)
+    d.pop("limitOption", None)
+    return pg_ast.SelectStmt(d)
+
+
 def optimize_pg_workload_resilient(
     mapping: dict[str, Any],
     sql_queries: list[str],
@@ -1028,6 +1138,7 @@ def optimize_pg_workload_resilient(
     max_shapes: int | None = None,
     min_frequency: int = 1,
     skip_trivial_pk_lookups: bool = True,
+    exclude: set[int] | None = None,
 ) -> dict[str, Any]:
     """
     Scalable, production-grade workload compiler for hundreds of real PostgreSQL queries:
@@ -1048,15 +1159,27 @@ def optimize_pg_workload_resilient(
     unique_freqs: list[int] = []
     ir_key_to_idx: dict[str, int] = {}
     query_map: list[tuple[str, Any]] = []
+    limit_suffix: dict[int, str] = {}
     passthrough_reasons: list[dict[str, Any]] = []
     skipped_pk_lookups = 0
 
     for q_idx, raw_sql in enumerate(sql_queries):
+        if exclude and q_idx in exclude:
+            query_map.append(("passthrough", raw_sql))
+            continue
         try:
             parsed = pglast.parse_sql(raw_sql)
             if len(parsed) != 1 or not isinstance(parsed[0].stmt, pg_ast.SelectStmt):
                 raise ValueError("not a single SELECT statement")
-            ir = lower_pg_select(parsed[0].stmt, table_cols, table_types)
+            stmt = parsed[0].stmt
+            # A parameterized top-level LIMIT / OFFSET (keyset / page-size feeds) is applied by
+            # PostgreSQL on top of the rewritten query, whose top level keeps the ORDER BY.
+            suffix = _param_limit_suffix(stmt)
+            if suffix:
+                stmt = _without_limit(stmt)
+            ir = lower_pg_select(stmt, table_cols, table_types)
+            if suffix:
+                limit_suffix[q_idx] = suffix
             if skip_trivial_pk_lookups and _is_trivial_pk_lookup(ir, table_pks):
                 query_map.append(("passthrough", raw_sql))
                 skipped_pk_lookups += 1
@@ -1129,7 +1252,10 @@ def optimize_pg_workload_resilient(
     compiled_count = 0
     for q_idx, (kind, val) in enumerate(query_map):
         if kind == "compiled" and val in uid_to_active:
-            mapped_residuals.append(unique_residuals[uid_to_active[val]])
+            r = unique_residuals[uid_to_active[val]]
+            if q_idx in limit_suffix and not r.lstrip().startswith("--"):
+                r = r.rstrip().rstrip(";") + "\n" + limit_suffix[q_idx]
+            mapped_residuals.append(r)
             compiled_count += 1
         elif kind == "compiled":
             mapped_residuals.append(sql_queries[q_idx])

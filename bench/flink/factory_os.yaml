@@ -1,0 +1,32 @@
+# Local bench rendering of the factory_os plan: same workload, local connections.
+project:
+  root: ~/factory_os
+  schema: [db/migrations]
+  queries: [cloud/api/internal/store/queries]
+  writers: [cloud, edge, data-lake, ml, forge, lib, scripts]
+  exclude: ["**/*_test.go", "**/tests/**", "**/testdata/**", "**/node_modules/**", "**/vendor/**"]
+source:
+  hostname: postgres
+  port: 5432
+  database: factoryos
+  schema: public
+  username: postgres
+  password: postgres
+  slotPrefix: flink_mat_      # one replication slot per captured table: flink_mat_<table>
+  publication: flink_materialize
+sink:
+  jdbcUrl: "jdbc:postgresql://postgres:5432/factoryos"
+  username: postgres
+  password: postgres
+  tablePrefix: mat_
+flink:
+  jobName: factoryos-materialize
+  appendOutOfOrdernessMs: 30000
+  sourceIdleTimeout: 30 s
+policy:
+  requireBenefit: true
+output:
+  dir: work/plan
+stats:
+  # Row counts / distinct values from the bench database (production: point at a replica).
+  postgresDsn: postgresql://postgres:postgres@127.0.0.1:15440/factoryos

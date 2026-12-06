@@ -552,6 +552,26 @@ def FlinkPlan.streamJoinCount : FlinkPlan → Nat
   | .intervalJoin _ l r _ _ _ _ _ _ _ _ _ => l.streamJoinCount + r.streamJoinCount
   | .streamJoin _ l r _ _ _ => 1 + l.streamJoinCount + r.streamJoinCount
 
+/-- Whether a `FlinkPlan` contains a bounded event-time `intervalJoin`. -/
+def FlinkPlan.hasIntervalJoin : FlinkPlan → Bool
+  | .scan _ => false
+  | .filter _ i | .project _ i | .dedup i _ _ _ | .tumbleAgg i _ _ _ _
+  | .windowAgg i _ _ _ _ | .upsertAgg i _ _ | .topN i _ _ _ => i.hasIntervalJoin
+  | .temporalJoin _ p _ _ _ _ _ _ _ => p.hasIntervalJoin
+  | .temporalJoinView _ p b _ _ _ _ _ _ => p.hasIntervalJoin || b.hasIntervalJoin
+  | .intervalJoin _ _ _ _ _ _ _ _ _ _ _ _ => true
+  | .streamJoin _ l r _ _ _ => l.hasIntervalJoin || r.hasIntervalJoin
+
+/-- Count event-time temporal joins (`FOR SYSTEM_TIME AS OF`) inside a `FlinkPlan`. -/
+def FlinkPlan.temporalJoinCount : FlinkPlan → Nat
+  | .scan _ => 0
+  | .filter _ i | .project _ i | .dedup i _ _ _ | .tumbleAgg i _ _ _ _
+  | .windowAgg i _ _ _ _ | .upsertAgg i _ _ | .topN i _ _ _ => i.temporalJoinCount
+  | .temporalJoin _ p _ _ _ _ _ _ _ => 1 + p.temporalJoinCount
+  | .temporalJoinView _ p b _ _ _ _ _ _ => 1 + p.temporalJoinCount + b.temporalJoinCount
+  | .intervalJoin _ l r _ _ _ _ _ _ _ _ _ => l.temporalJoinCount + r.temporalJoinCount
+  | .streamJoin _ l r _ _ _ => l.temporalJoinCount + r.temporalJoinCount
+
 /-- Check whether a `FlinkPlan` contains any `COUNT(DISTINCT ...)` partial aggregate. -/
 def FlinkPlan.hasCountDistinct : FlinkPlan → Bool
   | .scan _ => false

@@ -19,9 +19,24 @@ structure Column where
   name : String
   type : Ty
   nullable : Bool
+  /-- The column's declared SQL type in the source database (e.g. `uuid`, `timestamptz`,
+  a user enum), when known. Materialized tables reuse it so serving queries keep the
+  source's parameter and result types. -/
+  sqlType : Option String := none
   deriving Repr
 
-wire_struct Column [name, type, nullable]
+instance : ToWire Column where
+  toWire v := WireValue.mkObj
+    ([("name", toWire v.name), ("type", toWire v.type), ("nullable", toWire v.nullable)] ++
+      (match v.sqlType with | some t => [("sqlType", toWire t)] | none => []))
+
+instance : FromWire Column where
+  fromWire? value := do
+    let name ← value.getObjValAs? String "name"
+    let type ← value.getObjValAs? Ty "type"
+    let nullable ← value.getObjValAs? Bool "nullable"
+    let sqlType := (value.getObjValAs? (Option String) "sqlType").toOption.join
+    pure { name, type, nullable, sqlType }
 
 /-- How a physical table behaves in a streaming / partial-materialization topology.
 - `static`: resident in PostgreSQL only (not ingested through Flink).
@@ -37,21 +52,31 @@ inductive TableKind where
 wire_enum TableKind [static, appendStream, versionedTable]
 
 /-- Watermark declaration for a Flink streaming table:
-`WATERMARK FOR <column> AS <column> - INTERVAL '<outOfOrdernessMs>' MILLISECOND`. -/
+`WATERMARK FOR <column> AS <column> - <outOfOrdernessMs as an interval>`. -/
 structure WatermarkSpec where
   column : String
   outOfOrdernessMs : Nat := 0
+  /-- When set, `column` is not a table column but the source connector's metadata field of
+  this name (e.g. CDC `op_ts`, the change's commit time): a state table's version time. -/
+  metadata : Option String := none
+  /-- When set, `column` is a computed column with this Flink SQL expression over the
+  table's columns (e.g. ``COALESCE(`modified`, `created`)``). -/
+  computed : Option String := none
   deriving Repr, DecidableEq
 
 instance : ToWire WatermarkSpec where
   toWire w := WireValue.mkObj
-    [("column", toWire w.column), ("outOfOrdernessMs", toWire w.outOfOrdernessMs)]
+    ([("column", toWire w.column), ("outOfOrdernessMs", toWire w.outOfOrdernessMs)] ++
+      (match w.metadata with | some md => [("metadata", toWire md)] | none => []) ++
+      (match w.computed with | some e => [("computed", toWire e)] | none => []))
 
 instance : FromWire WatermarkSpec where
   fromWire? j := do
     let column ← j.getObjValAs? String "column"
     let outOfOrdernessMs := (j.getObjValAs? Nat "outOfOrdernessMs").toOption.getD 0
-    pure { column, outOfOrdernessMs }
+    let metadata := (j.getObjValAs? (Option String) "metadata").toOption.join
+    let computed := (j.getObjValAs? (Option String) "computed").toOption.join
+    pure { column, outOfOrdernessMs, metadata, computed }
 
 /-- Optional streaming metadata attached to a `Table` in `Mapping`. -/
 structure StreamMeta where
@@ -60,18 +85,47 @@ structure StreamMeta where
   primaryKey : List String := []
   /-- Event-time column and watermark strategy (when the table has a Flink `ROWTIME` attribute). -/
   watermark : Option WatermarkSpec := none
+  /-- Columns the workload may change after insert (`UPDATE ... SET`, `ON CONFLICT DO UPDATE SET`,
+  trigger assignments). `none` means unknown: every column is treated as mutable. -/
+  mutableColumns : Option (List String) := none
+  /-- Whether rows of this table may be hard-deleted (`DELETE` / `TRUNCATE`). -/
+  hardDeletes : Bool := true
+  /-- Estimated row count (e.g. `pg_class.reltuples`), when known. -/
+  estimatedRows : Option Nat := none
+  /-- Estimated distinct values per column (e.g. from `pg_stats.n_distinct`), when known. -/
+  distinctValues : List (String × Nat) := []
+  /-- Column lists of the table's plain btree indexes (PK first), when known. -/
+  indexes : List (List String) := []
   deriving Repr, DecidableEq
+
+/-- Whether `col` is never changed after its row is inserted. -/
+def StreamMeta.isImmutableCol (s : StreamMeta) (col : String) : Bool :=
+  match s.mutableColumns with
+  | some cs => !cs.contains col
+  | none => s.kind == .appendStream
 
 instance : ToWire StreamMeta where
   toWire s := WireValue.mkObj
-    [("kind", toWire s.kind), ("primaryKey", toWire s.primaryKey), ("watermark", toWire s.watermark)]
+    [("kind", toWire s.kind), ("primaryKey", toWire s.primaryKey), ("watermark", toWire s.watermark),
+     ("mutableColumns", toWire s.mutableColumns), ("hardDeletes", toWire s.hardDeletes),
+     ("estimatedRows", toWire s.estimatedRows),
+     ("distinctValues", WireValue.mkObj (s.distinctValues.map fun (c, n) => (c, toWire n))),
+     ("indexes", toWire s.indexes)]
 
 instance : FromWire StreamMeta where
   fromWire? j := do
     let kind := (j.getObjValAs? TableKind "kind").toOption.getD .static
     let primaryKey := (j.getObjValAs? (List String) "primaryKey").toOption.getD []
     let watermark := (j.getObjValAs? (Option WatermarkSpec) "watermark").toOption.join
-    pure { kind, primaryKey, watermark }
+    let mutableColumns := (j.getObjValAs? (Option (List String)) "mutableColumns").toOption.join
+    let hardDeletes := (j.getObjValAs? Bool "hardDeletes").toOption.getD true
+    let estimatedRows := (j.getObjValAs? (Option Nat) "estimatedRows").toOption.join
+    let distinctValues : List (String × Nat) :=
+      match j.getObjVal? "distinctValues" with
+      | .ok (.obj kvs) => kvs.filterMap fun (k, v) => (fromWire? (α := Nat) v).toOption.map (k, ·)
+      | _ => []
+    let indexes := (j.getObjValAs? (List (List String)) "indexes").toOption.getD []
+    pure { kind, primaryKey, watermark, mutableColumns, hardDeletes, estimatedRows, distinctValues, indexes }
 
 structure Table where
   name : String

@@ -1,0 +1,1057 @@
+#!/usr/bin/env python3
+"""
+Config-driven Flink partial-materialization planner for a PostgreSQL application.
+
+    .venv/bin/python tools/flink_plan.py --config path/to/flink_plan.yaml
+
+Reads one YAML config (connections + where the workload lives), analyzes the whole
+application workload, compiles the SELECT queries through the Lean `flink-workload`
+lowering, and writes a deployable bundle:
+
+  pg_setup.sql        REPLICA IDENTITY FULL for captured tables (UPDATE/DELETE carry
+                      before-images, so Flink retracts exactly and needs no
+                      ChangelogNormalize state) + one publication shared by all slots.
+  flink_pipeline.sql  Flink SQL job: postgres-cdc sources (one logical replication slot
+                      per captured table, pgoutput) with event-time watermarks, shared
+                      views, JDBC sinks, one STATEMENT SET.
+  pg_sinks.sql        PostgreSQL DDL + indexes for the materialized tables.
+  queries/...         The application's sqlc query files, mirrored: each SELECT that
+                      a materialized table serves faster is rewritten to read it
+                      (named parameters preserved); every other statement is unchanged.
+  workload_report.json  Per-table event-time classification, per-sink state profile,
+                      per-query decision (materialized / source tables + reason).
+
+Event-time model (what makes the plan production-safe):
+  * Column-level mutability is inferred from every runtime writer: sqlc query files,
+    inline SQL in application code (Go / Python string literals), and trigger / function
+    bodies. Migration DML is history, not workload, and is ignored.
+  * appendStream: insert-only tables (never updated / deleted at runtime) with a NOT NULL
+    insert-time column -> WATERMARK with bounded out-of-orderness.
+  * versionedTable: keyed state tables; a version per committed change at its commit time
+    (CDC op_ts metadata), so every source has event time.
+  * Joins: event tables are decorated with state as of their event time (event-time temporal
+    joins, FOR SYSTEM_TIME AS OF), bounded interval joins between
+    append streams, otherwise regular joins; a join chain whose tables' row estimates exceed
+    policy.maxJoinStateRows stays in PostgreSQL.
+  * A sink is emitted only when it beats PostgreSQL serving the query from its source
+    tables (aggregates, append-only Top-N, cross-table filter/order over a temporal join).
+"""
+
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import json
+import re
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import pglast
+import yaml
+from pglast import ast as pg_ast
+from pglast import enums as pg_enums
+from pglast.stream import RawStream
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pg_workload_opt import optimize_pg_workload_resilient  # noqa: E402
+
+ALL = "*"  # sentinel: every column of the table may change
+
+# Columns that record a row's last change (preferred event time of state tables, in order).
+UPDATE_TIME_NAMES = (
+    "event_time", "updated_at", "modified_at", "modified", "updated", "last_modified",
+    "last_updated", "last_modified_at", "changed_at",
+)
+# Name of the column proposed for tables without a usable event time.
+PROPOSED_EVENT_TIME = "event_time"
+
+INSERT_TIME_NAMES = (
+    "event_time", "occurred_at", "recorded_at", "observed_at", "created_at", "created",
+    "inserted_at", "ts", "timestamp", "received_at", "started_at",
+)
+
+TRIGGER_TYPE_INSERT = 1 << 2
+TRIGGER_TYPE_DELETE = 1 << 3
+TRIGGER_TYPE_UPDATE = 1 << 4
+TRIGGER_TYPE_TRUNCATE = 1 << 5
+
+
+# --------------------------------------------------------------------------- config
+
+def load_config(path: Path) -> dict[str, Any]:
+    cfg = yaml.safe_load(path.read_text()) or {}
+    base = path.resolve().parent
+    proj = cfg.setdefault("project", {})
+    root = Path(proj.get("root", ".")).expanduser()
+    if not root.is_absolute():
+        root = (base / root).resolve()
+    proj["root"] = root
+    out = Path(cfg.get("output", {}).get("dir", "generated")).expanduser()
+    if not out.is_absolute():
+        out = (base / out).resolve()
+    cfg.setdefault("output", {})["dir"] = out
+    for key in ("source", "sink", "flink", "policy", "stats"):
+        cfg.setdefault(key, {})
+    return cfg
+
+
+def _resolve_paths(root: Path, entries: list[str]) -> list[Path]:
+    return [(root / e).resolve() if not Path(e).is_absolute() else Path(e) for e in entries]
+
+
+def _iter_files(paths: list[Path], suffixes: tuple[str, ...], excludes: list[str], root: Path) -> list[Path]:
+    out: list[Path] = []
+    for p in paths:
+        cands = [p] if p.is_file() else sorted(x for x in p.rglob("*") if x.is_file())
+        for f in cands:
+            if not f.name.endswith(suffixes):
+                continue
+            rel = str(f.relative_to(root)) if f.is_relative_to(root) else str(f)
+            if any(fnmatch.fnmatch(rel, pat) for pat in excludes):
+                continue
+            out.append(f)
+    return out
+
+
+# --------------------------------------------------------------------------- model
+
+@dataclass
+class TableInfo:
+    name: str
+    columns: list[dict[str, Any]] = field(default_factory=list)
+    primary_key: list[str] = field(default_factory=list)
+    mutable: set[str] | str = field(default_factory=set)   # set of columns, or ALL
+    hard_deletes: bool = False
+    inserts: int = 0
+    writers: set[str] = field(default_factory=set)
+    kind: str = "static"
+    time_col: str | None = None
+    est_rows: int | None = None
+    distinct: dict[str, int] = field(default_factory=dict)
+    # Plain-column btree-usable indexes (PK, UNIQUE, CREATE INDEX without WHERE), by name;
+    # an index's columns stop at its first expression key.
+    indexes: dict[str, list[str]] = field(default_factory=dict)
+    notes: list[str] = field(default_factory=list)
+    # Columns each runtime UPDATE path sets (ALL: unknown), by writer; columns BEFORE UPDATE
+    # triggers assign on every update.
+    update_sets: list[tuple[str, set[str] | str]] = field(default_factory=list)
+    trigger_sets: set[str] = field(default_factory=set)
+    # Event time: ("column", c) | ("coalesce", (update_col, insert_col)) | ("proposed", c) | None
+    event_time: tuple[str, Any] | None = None
+    event_time_reason: str = ""
+
+    def col(self, name: str) -> dict[str, Any] | None:
+        return next((c for c in self.columns if c["name"] == name), None)
+
+    def mark_mutable(self, cols: list[str] | str, origin: str) -> None:
+        self.writers.add(origin)
+        if origin.startswith("trigger "):
+            self.trigger_sets |= set(cols) if cols != ALL else set()
+        else:
+            self.update_sets.append((origin, ALL if cols == ALL else set(cols)))
+        if self.mutable == ALL:
+            return
+        if cols == ALL:
+            self.mutable = ALL
+        else:
+            self.mutable |= set(cols)
+
+
+@dataclass
+class QueryStmt:
+    file: Path
+    name: str | None
+    sqlc_kind: str | None
+    start: int          # character offset in the file (pglast offsets are characters)
+    end: int
+    sql: str
+
+
+def _sval(node: Any) -> str:
+    if isinstance(node, pg_ast.String):
+        return node.sval
+    return str(node)
+
+
+def _map_pg_type(type_name: str, is_array: bool) -> str:
+    if is_array:
+        return "text"
+    t = type_name.lower()
+    if t in ("int2", "int4", "int8", "smallint", "integer", "int", "bigint", "serial", "bigserial", "smallserial"):
+        return "int64"
+    if t in ("float4", "float8", "real", "double precision", "numeric", "decimal"):
+        return "double"
+    if t in ("bool", "boolean"):
+        return "boolean"
+    if t in ("timestamp", "timestamptz"):
+        return "timestamp"
+    if t == "date":
+        return "date"
+    return "text"
+
+
+def _type_of(tn: pg_ast.TypeName) -> tuple[str, bool]:
+    names = [_sval(n) for n in (tn.names or ()) if _sval(n) != "pg_catalog"]
+    return (names[-1] if names else "text", bool(tn.arrayBounds))
+
+
+def _sql_type(tn: pg_ast.TypeName) -> str:
+    """Declared type as PostgreSQL spells it (`uuid`, `timestamptz`, `numeric(12, 2)`, `text[]`)."""
+    sql = re.sub(r"^pg_catalog\.", "", RawStream()(tn).strip())
+    return {"serial": "integer", "bigserial": "bigint", "smallserial": "smallint",
+            "serial4": "integer", "serial8": "bigint", "serial2": "smallint"}.get(sql.lower(), sql)
+
+
+def _strip_goose_down(text: str) -> str:
+    m = re.search(r"^\s*--\s*\+goose\s+Down\b", text, flags=re.IGNORECASE | re.MULTILINE)
+    return text[: m.start()] if m else text
+
+
+# --------------------------------------------------------------------------- schema
+
+class Workload:
+    def __init__(self) -> None:
+        self.tables: dict[str, TableInfo] = {}
+        self.functions: dict[str, str] = {}             # name -> body
+        self.triggers: list[tuple[str, str, int]] = []  # (table, function, events)
+        # (child, child_cols, parent, parent_cols, on_delete, on_update); actions per pg: c/n/d/a/r
+        self.fks: list[tuple[str, list[str], str, list[str], str, str]] = []
+        self.queries: list[QueryStmt] = []
+        self.warnings: list[str] = []
+        self.runtime_dml = 0
+
+    def table(self, name: str) -> TableInfo:
+        return self.tables.setdefault(name, TableInfo(name=name))
+
+    # ---- DDL
+    def apply_schema_file(self, path: Path) -> None:
+        text = _strip_goose_down(path.read_text())
+        try:
+            stmts = pglast.parse_sql(text)
+        except pglast.parser.ParseError as exc:
+            self.warnings.append(f"{path}: schema parse error: {exc}")
+            return
+        for raw in stmts:
+            self._apply_ddl(raw.stmt, path)
+
+    def _apply_ddl(self, stmt: Any, path: Path) -> None:
+        if isinstance(stmt, pg_ast.CreateStmt):
+            t = TableInfo(name=stmt.relation.relname)
+            self.tables[t.name] = t
+            for elt in stmt.tableElts or ():
+                if isinstance(elt, pg_ast.ColumnDef):
+                    self._add_column(t, elt)
+                elif isinstance(elt, pg_ast.Constraint) and elt.contype == pg_enums.ConstrType.CONSTR_PRIMARY:
+                    self._set_pk(t, [_sval(k) for k in elt.keys or ()])
+                elif isinstance(elt, pg_ast.Constraint) and elt.contype == pg_enums.ConstrType.CONSTR_UNIQUE:
+                    t.indexes[elt.conname or f"{t.name}_uq{len(t.indexes)}"] = [_sval(k) for k in elt.keys or ()]
+                elif isinstance(elt, pg_ast.Constraint) and elt.contype == pg_enums.ConstrType.CONSTR_FOREIGN:
+                    self._add_fk(t.name, None, elt)
+        elif isinstance(stmt, pg_ast.AlterTableStmt) and stmt.relation is not None:
+            t = self.tables.get(stmt.relation.relname)
+            if t is None:
+                return
+            for cmd in stmt.cmds or ():
+                if not isinstance(cmd, pg_ast.AlterTableCmd):
+                    continue
+                st = cmd.subtype
+                if st == pg_enums.AlterTableType.AT_AddColumn and isinstance(cmd.def_, pg_ast.ColumnDef):
+                    if t.col(cmd.def_.colname) is None:
+                        self._add_column(t, cmd.def_)
+                elif st == pg_enums.AlterTableType.AT_DropColumn and cmd.name:
+                    t.columns = [c for c in t.columns if c["name"] != cmd.name]
+                    t.indexes = {n: cs for n, cs in t.indexes.items() if cmd.name not in cs}
+                    t.primary_key = [k for k in t.primary_key if k != cmd.name]
+                elif st == pg_enums.AlterTableType.AT_AlterColumnType and cmd.name and isinstance(cmd.def_, pg_ast.ColumnDef):
+                    c = t.col(cmd.name)
+                    if c is not None and cmd.def_.typeName is not None:
+                        c["type"] = _map_pg_type(*_type_of(cmd.def_.typeName))
+                        c["sqlType"] = _sql_type(cmd.def_.typeName)
+                elif st == pg_enums.AlterTableType.AT_SetNotNull and cmd.name:
+                    c = t.col(cmd.name)
+                    if c is not None:
+                        c["nullable"] = False
+                elif st == pg_enums.AlterTableType.AT_DropNotNull and cmd.name:
+                    c = t.col(cmd.name)
+                    if c is not None and cmd.name not in t.primary_key:
+                        c["nullable"] = True
+                elif isinstance(cmd.def_, pg_ast.Constraint) and cmd.def_.contype == pg_enums.ConstrType.CONSTR_PRIMARY:
+                    self._set_pk(t, [_sval(k) for k in cmd.def_.keys or ()])
+                elif isinstance(cmd.def_, pg_ast.Constraint) and cmd.def_.contype == pg_enums.ConstrType.CONSTR_UNIQUE:
+                    t.indexes[cmd.def_.conname or f"{t.name}_uq{len(t.indexes)}"] = [_sval(k) for k in cmd.def_.keys or ()]
+                elif isinstance(cmd.def_, pg_ast.Constraint) and cmd.def_.contype == pg_enums.ConstrType.CONSTR_FOREIGN:
+                    self._add_fk(t.name, None, cmd.def_)
+        elif isinstance(stmt, pg_ast.IndexStmt) and stmt.relation is not None:
+            t = self.tables.get(stmt.relation.relname)
+            if t is not None and stmt.whereClause is None and (stmt.accessMethod or "btree") == "btree":
+                cols: list[str] = []
+                for el in stmt.indexParams or ():
+                    if not isinstance(el, pg_ast.IndexElem) or not el.name:
+                        break
+                    cols.append(el.name)
+                if cols:
+                    t.indexes[stmt.idxname or f"{t.name}_idx{len(t.indexes)}"] = cols
+        elif isinstance(stmt, pg_ast.DropStmt) and stmt.removeType == pg_enums.ObjectType.OBJECT_INDEX:
+            for obj in stmt.objects or ():
+                parts = [_sval(x) for x in obj] if isinstance(obj, (list, tuple)) else [_sval(obj)]
+                for t in self.tables.values():
+                    t.indexes.pop(parts[-1], None)
+        elif isinstance(stmt, pg_ast.DropStmt) and stmt.removeType == pg_enums.ObjectType.OBJECT_TABLE:
+            for obj in stmt.objects or ():
+                parts = [_sval(x) for x in obj] if isinstance(obj, (list, tuple)) else [_sval(obj)]
+                self.tables.pop(parts[-1], None)
+        elif isinstance(stmt, pg_ast.RenameStmt):
+            if stmt.renameType == pg_enums.ObjectType.OBJECT_TABLE and stmt.relation is not None:
+                t = self.tables.pop(stmt.relation.relname, None)
+                if t is not None:
+                    t.name = stmt.newname
+                    self.tables[t.name] = t
+            elif stmt.renameType == pg_enums.ObjectType.OBJECT_COLUMN and stmt.relation is not None:
+                t = self.tables.get(stmt.relation.relname)
+                if t is not None:
+                    c = t.col(stmt.subname)
+                    if c is not None:
+                        c["name"] = stmt.newname
+                    t.primary_key = [stmt.newname if k == stmt.subname else k for k in t.primary_key]
+                    t.indexes = {n: [stmt.newname if k == stmt.subname else k for k in cs] for n, cs in t.indexes.items()}
+            elif stmt.renameType == pg_enums.ObjectType.OBJECT_INDEX and stmt.relation is not None:
+                for t in self.tables.values():
+                    if stmt.relation.relname in t.indexes:
+                        t.indexes[stmt.newname] = t.indexes.pop(stmt.relation.relname)
+        elif isinstance(stmt, pg_ast.CreateFunctionStmt):
+            name = _sval(stmt.funcname[-1])
+            body = ""
+            for opt in stmt.options or ():
+                if isinstance(opt, pg_ast.DefElem) and opt.defname == "as":
+                    arg = opt.arg
+                    parts = arg if isinstance(arg, (list, tuple)) else [arg]
+                    body = "\n".join(_sval(p) for p in parts)
+            if stmt.sql_body is not None:
+                body = RawStream()(stmt.sql_body)
+            self.functions[name] = body
+        elif isinstance(stmt, pg_ast.CreateTrigStmt) and stmt.relation is not None:
+            self.triggers.append((stmt.relation.relname, _sval(stmt.funcname[-1]), stmt.events or 0))
+
+    def _add_column(self, t: TableInfo, cd: pg_ast.ColumnDef) -> None:
+        ty, arr = _type_of(cd.typeName)
+        nullable = True
+        is_pk = False
+        for cons in cd.constraints or ():
+            if cons.contype == pg_enums.ConstrType.CONSTR_NOTNULL:
+                nullable = False
+            elif cons.contype == pg_enums.ConstrType.CONSTR_PRIMARY:
+                nullable = False
+                is_pk = True
+            elif cons.contype == pg_enums.ConstrType.CONSTR_UNIQUE:
+                t.indexes[cons.conname or f"{t.name}_{cd.colname}_key"] = [cd.colname]
+        for cons in cd.constraints or ():
+            if cons.contype == pg_enums.ConstrType.CONSTR_FOREIGN:
+                self._add_fk(t.name, cd.colname, cons)
+        t.columns.append({"name": cd.colname, "type": _map_pg_type(ty, arr), "nullable": nullable,
+                          "sqlType": _sql_type(cd.typeName)})
+        if is_pk and cd.colname not in t.primary_key:
+            t.primary_key.append(cd.colname)
+
+    def _add_fk(self, child: str, col: str | None, c: pg_ast.Constraint) -> None:
+        cols = [col] if col else [_sval(x) for x in c.fk_attrs or ()]
+        parent = c.pktable.relname if c.pktable is not None else ""
+        pcols = [_sval(x) for x in c.pk_attrs or ()]
+        self.fks.append((child, cols, parent, pcols, c.fk_del_action or "a", c.fk_upd_action or "a"))
+
+    def propagate_fk_actions(self) -> None:
+        """Referential actions are writes too: a CASCADE / SET NULL / SET DEFAULT foreign key
+        turns deletes (or key updates) of the parent into deletes / column updates of the child.
+        Iterate to a fixpoint so cascades chain through grandchildren."""
+        changed = True
+        while changed:
+            changed = False
+            for child, cols, parent, pcols, on_del, on_upd in self.fks:
+                ct, pt = self.tables.get(child), self.tables.get(parent)
+                if ct is None or pt is None:
+                    continue
+                before = (ct.hard_deletes, ct.mutable if ct.mutable == ALL else frozenset(ct.mutable))
+                if pt.hard_deletes:
+                    if on_del == "c":
+                        ct.hard_deletes = True
+                        ct.writers.add(f"fk cascade from {parent}")
+                    elif on_del in ("n", "d"):
+                        ct.mark_mutable(cols, f"fk set-null from {parent}")
+                keys = pcols or pt.primary_key
+                parent_key_mutable = pt.mutable == ALL or bool(set(keys) & set(pt.mutable))
+                if parent_key_mutable and on_upd in ("c", "n", "d"):
+                    ct.mark_mutable(cols, f"fk on-update from {parent}")
+                after = (ct.hard_deletes, ct.mutable if ct.mutable == ALL else frozenset(ct.mutable))
+                changed |= before != after
+
+    def _set_pk(self, t: TableInfo, keys: list[str]) -> None:
+        t.primary_key = keys
+        for c in t.columns:
+            if c["name"] in keys:
+                c["nullable"] = False
+
+    # ---- runtime DML
+    def record_dml(self, stmt: Any, origin: str) -> None:
+        """Record the mutation effect of one runtime statement (recursing into CTEs)."""
+        with_clause = getattr(stmt, "withClause", None)
+        if with_clause is not None:
+            for cte in with_clause.ctes or ():
+                if isinstance(cte, pg_ast.CommonTableExpr):
+                    self.record_dml(cte.ctequery, origin)
+        if isinstance(stmt, pg_ast.UpdateStmt):
+            self.runtime_dml += 1
+            t = self.tables.get(stmt.relation.relname)
+            if t is not None:
+                t.mark_mutable([rt.name for rt in stmt.targetList or () if isinstance(rt, pg_ast.ResTarget)], origin)
+        elif isinstance(stmt, pg_ast.InsertStmt):
+            self.runtime_dml += 1
+            t = self.tables.get(stmt.relation.relname)
+            if t is not None:
+                t.inserts += 1
+                oc = stmt.onConflictClause
+                if oc is not None and oc.action == pg_enums.OnConflictAction.ONCONFLICT_UPDATE:
+                    t.mark_mutable([rt.name for rt in oc.targetList or () if isinstance(rt, pg_ast.ResTarget)], origin)
+            if stmt.selectStmt is not None:
+                self.record_dml(stmt.selectStmt, origin)
+        elif isinstance(stmt, pg_ast.DeleteStmt):
+            self.runtime_dml += 1
+            t = self.tables.get(stmt.relation.relname)
+            if t is not None:
+                t.hard_deletes = True
+                t.writers.add(origin)
+        elif isinstance(stmt, pg_ast.TruncateStmt):
+            self.runtime_dml += 1
+            for rel in stmt.relations or ():
+                t = self.tables.get(getattr(rel, "relname", ""))
+                if t is not None:
+                    t.hard_deletes = True
+                    t.writers.add(origin)
+        elif isinstance(stmt, pg_ast.MergeStmt):
+            self.runtime_dml += 1
+            t = self.tables.get(stmt.relation.relname)
+            if t is not None:
+                t.inserts += 1
+                t.hard_deletes = True
+                t.mark_mutable(ALL, origin)
+
+    def record_dml_text(self, sql: str, origin: str) -> None:
+        """Record DML from a SQL fragment; unparseable fragments degrade to table-level marks."""
+        try:
+            for raw in pglast.parse_sql(sql):
+                self.record_dml(raw.stmt, origin)
+            return
+        except Exception:
+            pass
+        for m in re.finditer(r"\bUPDATE\s+(?:ONLY\s+)?\"?(\w+)\"?", sql, re.IGNORECASE):
+            t = self.tables.get(m.group(1))
+            if t is not None:
+                t.mark_mutable(ALL, origin)
+        for m in re.finditer(r"\bDELETE\s+FROM\s+(?:ONLY\s+)?\"?(\w+)\"?", sql, re.IGNORECASE):
+            t = self.tables.get(m.group(1))
+            if t is not None:
+                t.hard_deletes = True
+                t.writers.add(origin)
+        for m in re.finditer(r"\bINSERT\s+INTO\s+\"?(\w+)\"?", sql, re.IGNORECASE):
+            t = self.tables.get(m.group(1))
+            if t is not None:
+                t.inserts += 1
+                if re.search(r"ON\s+CONFLICT[^;]*DO\s+UPDATE", sql[m.end():], re.IGNORECASE):
+                    t.mark_mutable(ALL, origin)
+        for m in re.finditer(r"\bTRUNCATE\s+(?:TABLE\s+)?\"?(\w+)\"?", sql, re.IGNORECASE):
+            t = self.tables.get(m.group(1))
+            if t is not None:
+                t.hard_deletes = True
+
+    # ---- query files
+    def load_query_file(self, path: Path) -> None:
+        text = path.read_text()
+        try:
+            stmts = pglast.parse_sql(text)
+        except pglast.parser.ParseError as exc:
+            self.warnings.append(f"{path}: query file parse error: {exc}")
+            return
+        prev_end = 0
+        for raw in stmts:
+            start, end = raw.stmt_location, raw.stmt_location + raw.stmt_len
+            head = text[prev_end:start]
+            prev_end = end
+            names = re.findall(r"--\s*name:\s*(\w+)\s+(:\w+)", head)
+            name, kind = names[-1] if names else (None, None)
+            sql = text[start:end]
+            if isinstance(raw.stmt, pg_ast.SelectStmt) and not _has_modifying_cte(raw.stmt):
+                self.queries.append(QueryStmt(path, name, kind, start, end, sql))
+            else:
+                self.record_dml(raw.stmt, f"{path.name}:{name or start}")
+
+    # ---- application code
+    def scan_writer_file(self, path: Path) -> None:
+        text = path.read_text(errors="replace")
+        for lit in _string_literals(text, path.suffix):
+            if not re.match(r"\s*(WITH|INSERT|UPDATE|DELETE|MERGE|TRUNCATE)\b", lit, re.IGNORECASE):
+                continue
+            sql = re.sub(r"%\[?\d*\]?[sdvq]", "__fmt", lit)
+            sql = re.sub(r"\{[^{}]*\}", "__fmt", sql) if path.suffix == ".py" else sql
+            self.record_dml_text(sql, f"{path.name}")
+
+    # ---- triggers / functions
+    def apply_functions(self) -> None:
+        for name, body in self.functions.items():
+            for frag in re.findall(r"\b(?:INSERT|UPDATE|DELETE|TRUNCATE)\b[^;]*", body, re.IGNORECASE | re.DOTALL):
+                self.record_dml_text(frag, f"function {name}")
+        for table, fn, events in self.triggers:
+            if not events & TRIGGER_TYPE_UPDATE:
+                continue
+            body = self.functions.get(fn, "")
+            assigned = set(re.findall(r"\bNEW\.(\w+)\s*:?=", body, re.IGNORECASE))
+            t = self.tables.get(table)
+            if t is not None and assigned:
+                t.mark_mutable(sorted(assigned), f"trigger {fn}")
+
+
+def _has_modifying_cte(stmt: Any) -> bool:
+    wc = getattr(stmt, "withClause", None)
+    if wc is None:
+        return False
+    return any(
+        isinstance(c, pg_ast.CommonTableExpr) and not isinstance(c.ctequery, pg_ast.SelectStmt)
+        for c in wc.ctes or ()
+    )
+
+
+def _unescape(s: str) -> str:
+    return re.sub(r"\\(.)", lambda m: {"n": "\n", "t": "\t"}.get(m.group(1), m.group(1)), s)
+
+
+def _string_literals(text: str, suffix: str) -> list[str]:
+    out: list[str] = []
+    if suffix == ".go":
+        out += re.findall(r"`([^`]*)`", text)
+        out += [_unescape(s) for s in re.findall(r'"((?:[^"\\\n]|\\.)*)"', text)]
+    elif suffix == ".py":
+        out += re.findall(r'"""(.*?)"""', text, re.DOTALL)
+        out += re.findall(r"'''(.*?)'''", text, re.DOTALL)
+        out += re.findall(r'"((?:[^"\\\n]|\\.)*)"', text)
+        out += re.findall(r"'((?:[^'\\\n]|\\.)*)'", text)
+    return out
+
+
+# --------------------------------------------------------------------------- classification
+
+def load_stats(w: Workload, cfg: dict[str, Any]) -> None:
+    """Row estimates (`pg_class.reltuples`) and per-column distinct values (`pg_stats.n_distinct`):
+    inline `stats.tableRows` / `stats.distinct`, a JSON file ({"tableRows": .., "distinct":
+    {table: {col: n}}}, or a flat {table: rows} map), and/or a live `stats.postgresDsn`."""
+    st = cfg["stats"]
+    rows: dict[str, int] = {}
+    distinct: dict[str, dict[str, int]] = {}
+    if st.get("file"):
+        f = Path(st["file"]).expanduser()
+        data = json.loads(f.read_text())
+        if "tableRows" in data or "distinct" in data:
+            rows.update(data.get("tableRows") or {})
+            distinct.update(data.get("distinct") or {})
+        else:
+            rows.update(data)
+    if st.get("postgresDsn"):
+        import subprocess
+        schema = cfg["source"].get("schema", "public")
+        q = ("SELECT c.relname, GREATEST(c.reltuples, 0)::bigint FROM pg_class c "
+             f"JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = '{schema}' AND c.relkind IN ('r','p')")
+        proc = subprocess.run(["psql", st["postgresDsn"], "-AtF", "\t", "-c", q], capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise RuntimeError(f"stats introspection failed: {proc.stderr}")
+        for line in proc.stdout.splitlines():
+            name, n = line.split("\t")
+            rows[name] = int(n)
+        # n_distinct < 0 is a fraction of the row count.
+        q = ("SELECT s.tablename, s.attname, CASE WHEN s.n_distinct < 0 THEN "
+             "(-s.n_distinct * GREATEST(c.reltuples, 0))::bigint ELSE s.n_distinct::bigint END "
+             "FROM pg_stats s JOIN pg_namespace n ON n.nspname = s.schemaname "
+             "JOIN pg_class c ON c.relname = s.tablename AND c.relnamespace = n.oid "
+             f"WHERE s.schemaname = '{schema}'")
+        proc = subprocess.run(["psql", st["postgresDsn"], "-AtF", "\t", "-c", q], capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise RuntimeError(f"stats introspection failed: {proc.stderr}")
+        for line in proc.stdout.splitlines():
+            tname, col, n = line.split("\t")
+            distinct.setdefault(tname, {})[col] = int(n)
+    rows.update({k: int(v) for k, v in (st.get("tableRows") or {}).items()})
+    for tname, cols in (st.get("distinct") or {}).items():
+        distinct.setdefault(tname, {}).update({c: int(n) for c, n in cols.items()})
+    for name, n in rows.items():
+        if name in w.tables:
+            w.tables[name].est_rows = n
+    for name, cols in distinct.items():
+        if name in w.tables:
+            w.tables[name].distinct = cols
+
+
+def _pick_event_time(t: TableInfo) -> tuple[tuple[str, Any], str]:
+    """The row's event time: when the row (this version of it) came to be.
+
+    Insert-only rows: their NOT NULL insert-time column. Rows that change: a column every
+    runtime UPDATE path sets (or a BEFORE UPDATE trigger assigns), so each version carries the
+    time of its change; a nullable one is completed by the insert time (COALESCE). Otherwise
+    a proposed `event_time` column (DEFAULT now(), set on every update)."""
+    ts = [c for c in t.columns if c["type"] == "timestamp"]
+    immutable = (lambda c: t.mutable != ALL and c not in t.mutable)
+    insert_cols = [c["name"] for c in ts if not c["nullable"] and immutable(c["name"])]
+    insert_col = next((n for n in INSERT_TIME_NAMES if n in insert_cols), None)
+    updates = t.update_sets
+    if not updates:
+        if insert_col:
+            return ("column", insert_col), f"never updated: insert time {insert_col}"
+        return ("proposed", PROPOSED_EVENT_TIME), "no NOT NULL insert-time column"
+
+    def covered(col: str) -> bool:
+        return col in t.trigger_sets or all(s != ALL and col in s for _, s in updates)
+
+    order = {n: i for i, n in enumerate(UPDATE_TIME_NAMES)}
+    cands = sorted((c for c in ts if covered(c["name"])), key=lambda c: order.get(c["name"], len(order)))
+    for c in cands:
+        how = "a BEFORE UPDATE trigger" if c["name"] in t.trigger_sets else f"all {len(updates)} update paths"
+        if not c["nullable"]:
+            return ("column", c["name"]), f"{c['name']} set by {how}"
+        if insert_col:
+            return ("coalesce", (c["name"], insert_col)), \
+                f"COALESCE({c['name']}, {insert_col}): {c['name']} set by {how}, NULL until first update"
+    missing = sorted({o for o, s in updates if s == ALL or not any(n in s for n in UPDATE_TIME_NAMES)})
+    return ("proposed", PROPOSED_EVENT_TIME), \
+        "no column set on every update" + (f" (not set by: {', '.join(missing[:4])}" + (" ..." if len(missing) > 4 else "") + ")" if missing else "")
+
+
+def classify(w: Workload, cfg: dict[str, Any]) -> None:
+    proj = cfg["project"]
+    overrides = proj.get("mutations") or {}
+    for tname, cols in overrides.items():
+        t = w.tables.get(tname)
+        if t is not None:
+            t.mark_mutable(ALL if cols in (ALL, None) else list(cols), "config")
+    ooo_ms = int(cfg["flink"].get("appendOutOfOrdernessMs", 30000))
+    for t in w.tables.values():
+        insert_only = t.mutable != ALL and not t.mutable and not t.hard_deletes
+        if insert_only and t.inserts > 0:
+            t.kind = "appendStream"
+        elif t.primary_key:
+            t.kind = "versionedTable"
+        else:
+            t.kind = "static"
+        if t.kind == "static":
+            continue
+        t.event_time, t.event_time_reason = _pick_event_time(t)
+        t.time_col = t.event_time[1] if t.event_time[0] == "column" else None
+        if t.event_time[0] == "proposed" and t.col(PROPOSED_EVENT_TIME) is None:
+            t.columns.append({"name": PROPOSED_EVENT_TIME, "type": "timestamp", "nullable": False,
+                              "sqlType": "timestamptz", "proposed": True})
+        if t.hard_deletes and t.kind == "versionedTable":
+            t.notes.append("hard deletes: a delete takes effect at the row's last event time")
+    w.append_ooo_ms = ooo_ms  # type: ignore[attr-defined]
+
+
+def mapping_json(w: Workload) -> dict[str, Any]:
+    tables = []
+    for t in w.tables.values():
+        stream: dict[str, Any] = {
+            "kind": t.kind,
+            "primaryKey": t.primary_key,
+            "mutableColumns": None if t.mutable == ALL else sorted(t.mutable),
+            "hardDeletes": t.hard_deletes,
+            "estimatedRows": t.est_rows,
+            "distinctValues": t.distinct,
+            "indexes": ([t.primary_key] if t.primary_key else []) + list(t.indexes.values()),
+        }
+        # Every row has an event time (see _pick_event_time). Writers stamp it with their
+        # transaction's now(); transactions commit out of start order, hence the bound.
+        ooo = w.append_ooo_ms  # type: ignore[attr-defined]
+        if t.event_time is not None:
+            how, val = t.event_time
+            if how == "coalesce":
+                stream["watermark"] = {"column": "__event_time", "outOfOrdernessMs": ooo,
+                                       "computed": f"COALESCE(`{val[0]}`, `{val[1]}`)"}
+            else:
+                stream["watermark"] = {"column": val, "outOfOrdernessMs": ooo}
+        tables.append({"name": t.name, "columns": t.columns, "stream": stream})
+    return {"nodes": [], "edges": [], "computed": [], "tables": tables}
+
+
+# --------------------------------------------------------------------------- compile
+
+def compile_plan(w: Workload, cfg: dict[str, Any]) -> tuple[dict[str, Any], list[str], set[int]]:
+    src, sink, flink, policy = cfg["source"], cfg["sink"], cfg["flink"], cfg["policy"]
+    prefix = sink.get("tablePrefix", "mat_")
+    jdbc_props = {k: str(v) for k, v in (sink.get("properties") or {}).items()}
+    jdbc_url = str(sink.get("jdbcUrl", "jdbc:postgresql://localhost:5432/postgres"))
+    if "stringtype=" not in jdbc_url:
+        # Flink writes uuid / enum / jsonb sink columns as STRING; let PostgreSQL infer the type.
+        jdbc_url += ("&" if "?" in jdbc_url else "?") + "stringtype=unspecified"
+    if sink.get("username") is not None:
+        jdbc_props.setdefault("username", str(sink["username"]))
+    if sink.get("password") is not None:
+        jdbc_props.setdefault("password", str(sink["password"]))
+    cdc_props = {"debezium.slot.drop.on.stop": "false",
+                 # numeric without a declared scale arrives as a variable-scale struct; exact
+                 # numeric aggregates stay in PostgreSQL, Flink only filters / keys on these.
+                 "debezium.decimal.handling.mode": "double",
+                 "debezium.heartbeat.interval.ms": "10000",
+                 **{k: str(v) for k, v in (src.get("options") or {}).items()}}
+    settings = {
+        "pipeline.name": flink.get("jobName", "materialize"),
+        # Rowtimes derived from TIMESTAMP_LTZ metadata (op_ts) and timestamptz columns agree in UTC.
+        "table.local-time-zone": "UTC",
+        **({"parallelism.default": str(flink["parallelism"])} if flink.get("parallelism") else {}),
+        **{k: str(v) for k, v in (flink.get("settings") or {}).items()},
+    }
+    config = {
+        "sinkPrefix": prefix,
+        "tumbleWindowMs": None,
+        "allowUpsertAgg": True,
+        "allowMutableDrive": True,
+        "allowStreamToStreamJoin": True,
+        # false: an event is decorated with the state as of its event time (temporal join);
+        # true: only when that equals the current state (immutable, never-deleted dimension).
+        "exactTemporalJoins": bool(policy.get("exactTemporalJoins", False)),
+        "exactCurrentState": False,
+        "requireBenefit": bool(policy.get("requireBenefit", True)),
+        "minAggregateRows": int(policy.get("minAggregateRows", 10000)),
+        # Regular (retracting) joins only within this many total input rows held in state.
+        "maxJoinStateRows": int(policy.get("maxJoinStateRows", 1_000_000)),
+        "pushTopN": True,
+        "mergeDisjunctiveFilters": True,
+        "optimizeSql": True,
+        "residualDialect": "plain",
+        "source": "postgres-cdc",
+        "pgHost": str(src.get("hostname", "localhost")),
+        "pgPort": int(src.get("port", 5432)),
+        "pgUser": str(src.get("username", "postgres")),
+        "pgPassword": str(src.get("password", "")),
+        "pgDatabase": str(src.get("database", "postgres")),
+        "pgSchema": str(src.get("schema", "public")),
+        "postgresCdc": {
+            "slotPrefix": str(src.get("slotPrefix", "flink_mat_")),
+            "publication": str(src.get("publication", "flink_materialize")),
+            "changelogMode": "all",
+            "properties": cdc_props,
+        },
+        "jdbc": {"url": jdbc_url, "properties": jdbc_props},
+        "sourceIdleTimeout": str(flink.get("sourceIdleTimeout", "30 s")),
+        "flinkSettings": settings,
+        "target": "postgres",
+    }
+    mapping = mapping_json(w)
+    sqls = [q.sql for q in w.queries]
+    excluded: set[int] = set()
+    sink_re = re.compile(rf"\b{re.escape(prefix)}\d+\b")
+    for _ in range(4):
+        res = optimize_pg_workload_resilient(
+            mapping, sqls, config=config, exclude=excluded,
+            skip_trivial_pk_lookups=True,
+        )
+        bad = {
+            i for i, r in enumerate(res["residualQueries"])
+            if r.lstrip().startswith("-- unrenderable") and i not in excluded
+        }
+        if not bad:
+            break
+        excluded |= bad
+    return res, sqls, excluded
+
+
+# --------------------------------------------------------------------------- outputs
+
+def render_pg_setup(cfg: dict[str, Any], tables: list[str]) -> str:
+    src = cfg["source"]
+    schema = src.get("schema", "public")
+    pub = src.get("publication", "flink_materialize")
+    out = [
+        "-- Generated by cypher-lean tools/flink_plan.py.",
+        "-- postgres-cdc sources run with changelog-mode 'all': UPDATE/DELETE need full",
+        "-- before-images (REPLICA IDENTITY FULL) so Flink retracts exactly without keeping",
+        "-- a ChangelogNormalize copy of each table. Each source creates its own slot",
+        f"-- ({src.get('slotPrefix', 'flink_mat_')}<table>) on first start; all share this publication.",
+    ]
+    out += [f"ALTER TABLE {schema}.{t} REPLICA IDENTITY FULL;" for t in tables]
+    out.append(f"DROP PUBLICATION IF EXISTS {pub};")
+    out.append(f"CREATE PUBLICATION {pub} FOR TABLE " + ", ".join(f"{schema}.{t}" for t in tables) + ";")
+    return "\n".join(out) + "\n"
+
+
+def write_outputs(w: Workload, cfg: dict[str, Any], res: dict[str, Any], sqls: list[str], excluded: set[int]) -> dict[str, Any]:
+    out: Path = cfg["output"]["dir"]
+    root: Path = cfg["project"]["root"]
+    out.mkdir(parents=True, exist_ok=True)
+    prefix = cfg["sink"].get("tablePrefix", "mat_")
+    sink_re = re.compile(rf"\b{re.escape(prefix)}\d+\b")
+    sinks = res.get("sinkSummaries", [])
+    captured = sorted({t for s in sinks for t in s.get("sourceTables", [])})
+    for s in sinks:
+        unknown = [t for t in s.get("sourceTables", [])
+                   if t in w.tables and w.tables[t].kind != "appendStream" and w.tables[t].est_rows is None]
+        if unknown:
+            s["sizeUnknown"] = unknown
+
+    # Flink SQL job
+    header = [
+        "-- ============================================================================",
+        "-- Generated by cypher-lean tools/flink_plan.py",
+        f"-- Captured tables: {len(captured)} (one postgres-cdc source / replication slot each)",
+        f"-- Materialized tables: {len(sinks)}",
+        "-- ============================================================================",
+    ]
+    flink_parts = header + [
+        "\n-- 0. Runtime configuration",
+        *res.get("flinkConfigStatements", []),
+        "\n-- 1. postgres-cdc sources (one replication slot per captured table)",
+        *res.get("flinkSourceDDLs", []),
+        "\n-- 2. Shared views",
+        *res.get("flinkViewDDLs", []),
+        "\n-- 3. Materialized sinks (PostgreSQL JDBC upsert)",
+        *res.get("flinkSinkDDLs", []),
+    ]
+    if res.get("flinkStatementSet"):
+        flink_parts += ["\n-- 4. Statement set", res["flinkStatementSet"]]
+    (out / "flink_pipeline.sql").write_text("\n\n".join(flink_parts) + "\n")
+    (out / "pg_sinks.sql").write_text("\n\n".join(res.get("targetSinkDDLs", [])) + "\n")
+    # The same sink contents computed directly from the source tables: initial load without
+    # replaying history through Flink, and the oracle for verifying Flink's output.
+    (out / "pg_backfill.sql").write_text("\n\n".join(res.get("backfillSqls", [])) + "\n")
+    if captured:
+        (out / "pg_setup.sql").write_text(render_pg_setup(cfg, captured))
+        (out / "cdc_pipeline.yaml").unlink(missing_ok=True)
+    else:
+        for stale in ("cdc_pipeline.yaml", "pg_setup.sql"):
+            (out / stale).unlink(missing_ok=True)
+
+    # Query workload mirror
+    residuals: list[str] = res["residualQueries"]
+    qdir = out / "queries"
+    by_file: dict[Path, list[tuple[QueryStmt, str]]] = {}
+    decisions: list[dict[str, Any]] = []
+    reasons = {r["queryIndex"]: r["reason"] for r in res.get("passthroughReasons", [])}
+    for i, q in enumerate(w.queries):
+        r = residuals[i] if i < len(residuals) else q.sql
+        uses = sorted(set(sink_re.findall(r))) if i not in excluded and not r.lstrip().startswith("--") else []
+        rel = q.file.relative_to(root) if q.file.is_relative_to(root) else Path(q.file.name)
+        if uses:
+            by_file.setdefault(q.file, []).append((q, r))
+            status = "materialized"
+            why = None
+        else:
+            status = "source"
+            why = reasons.get(i) or ("unrenderable serving query" if i in excluded else
+                                    "primary-key lookup" if r == q.sql else "no beneficial materialization")
+        decisions.append({"file": str(rel), "name": q.name, "status": status,
+                          **({"reads": uses} if uses else {}), **({"reason": why} if why else {})})
+    if qdir.exists():
+        for f in qdir.rglob("*.sql"):
+            f.unlink()
+    for path in sorted({q.file for q in w.queries}):
+        rel = path.relative_to(root) if path.is_relative_to(root) else Path(path.name)
+        data = path.read_text()
+        for q, r in sorted(by_file.get(path, []), key=lambda x: -x[0].start):
+            data = data[: q.start] + r + data[q.end:]
+        dest = qdir / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(data)
+
+    # Report
+    kinds: dict[str, int] = {}
+    for t in w.tables.values():
+        kinds[t.kind] = kinds.get(t.kind, 0) + 1
+    report = {
+        "summary": {
+            "tables": len(w.tables),
+            "tableKinds": kinds,
+            "queries": len(w.queries),
+            "materializedQueries": sum(1 for d in decisions if d["status"] == "materialized"),
+            "sinks": len(sinks),
+            "capturedTables": captured,
+            "temporalJoins": sum(s.get("temporalJoins", 0) for s in sinks),
+            "intervalJoinSinks": sum(1 for s in sinks if s.get("intervalJoin")),
+            "regularStreamJoins": sum(s.get("streamJoinCount", 0) for s in sinks),
+            "runtimeDmlStatements": w.runtime_dml,
+        },
+        "sinks": sinks,
+        "tables": {
+            t.name: {
+                "kind": t.kind,
+                "primaryKey": t.primary_key,
+                "eventTime": _event_time_sql(t),
+                "eventTimeSource": t.event_time[0] if t.event_time else None,
+                "eventTimeReason": t.event_time_reason or None,
+                "mutableColumns": ALL if t.mutable == ALL else sorted(t.mutable),
+                "hardDeletes": t.hard_deletes,
+                "runtimeInserts": t.inserts,
+                "estimatedRows": t.est_rows,
+                "writers": sorted(t.writers),
+                "notes": t.notes,
+            }
+            for t in sorted(w.tables.values(), key=lambda x: x.name)
+        },
+        "queries": decisions,
+        "warnings": w.warnings,
+    }
+    (out / "workload_report.json").write_text(json.dumps(report, indent=2) + "\n")
+    (out / "EVENT_TIME.md").write_text(render_event_time_doc(w, captured, cfg))
+    (out / "README.md").write_text(render_readme(report, cfg))
+    proposed = [t for t in sorted(w.tables.values(), key=lambda x: x.name)
+                if t.event_time and t.event_time[0] == "proposed" and t.name in captured]
+    if proposed:
+        (out / "proposed_event_time.sql").write_text(render_proposed_migration(proposed))
+    else:
+        (out / "proposed_event_time.sql").unlink(missing_ok=True)
+    return report
+
+
+def render_readme(report: dict[str, Any], cfg: dict[str, Any]) -> str:
+    s = report["summary"]
+    by_status: dict[str, int] = {}
+    for d in report["queries"]:
+        by_status[d["status"]] = by_status.get(d["status"], 0) + 1
+    ops: dict[str, int] = {}
+    for k in report["sinks"]:
+        ops[k.get("rootOp", "?")] = ops.get(k.get("rootOp", "?"), 0) + 1
+    return "\n".join([
+        "# Flink materialization plan",
+        "",
+        "Generated by cypher-lean `tools/flink_plan.py` from `flink_plan.yaml` (regenerate with",
+        "`.venv/bin/python tools/flink_plan.py --config <this dir>/flink_plan.yaml` in cypher-lean).",
+        "",
+        f"- Queries analyzed: {s['queries']}; served from materialized tables: {s['materializedQueries']}",
+        f"  ({', '.join(f'{k}: {v}' for k, v in sorted(by_status.items()))})",
+        f"- Materialized tables: {s['sinks']} ({', '.join(f'{k}: {v}' for k, v in sorted(ops.items()))})",
+        f"- Captured source tables: {len(s['capturedTables'])} (one postgres-cdc replication slot each)",
+        f"- Joins in Flink: {s['temporalJoins']} event-time temporal, {s['intervalJoinSinks']} interval-join sinks,"
+        f" {s['regularStreamJoins']} regular",
+        "",
+        "| file | contents |",
+        "|---|---|",
+        "| `flink_pipeline.sql` | Flink SQL job: settings, postgres-cdc sources with event-time watermarks, views, JDBC sinks, one statement set |",
+        "| `pg_setup.sql` | REPLICA IDENTITY FULL for captured tables + the shared publication |",
+        "| `pg_sinks.sql` | PostgreSQL DDL + indexes for the materialized tables |",
+        "| `pg_backfill.sql` | Each materialized table's contents computed from the source tables (initial load / verification) |",
+        "| `queries/` | The sqlc query files with each served SELECT rewritten to read materialized tables |",
+        "| `EVENT_TIME.md` | Event time of every captured table and why |",
+        "| `proposed_event_time.sql` | Proposed (not applied) migration adding `event_time` where a table has none |",
+        "| `workload_report.json` | Per-table classification, per-sink state profile, per-query decision and reason |",
+        "",
+    ])
+
+
+def _event_time_sql(t: TableInfo) -> str | None:
+    if not t.event_time:
+        return None
+    how, val = t.event_time
+    return f"COALESCE({val[0]}, {val[1]})" if how == "coalesce" else val
+
+
+def render_proposed_migration(tables: list[TableInfo]) -> str:
+    out = [
+        "-- Generated by cypher-lean tools/flink_plan.py. NOT APPLIED: a proposed migration.",
+        "-- Captured tables with no usable event time get an `event_time` column: the time of the",
+        "-- row's latest change, set to the writing transaction's now() on insert and on every",
+        "-- update (a BEFORE UPDATE trigger, so no update path can miss it). The Flink plan in",
+        "-- flink_pipeline.sql already declares these columns as the tables' rowtime.",
+        "",
+        "CREATE OR REPLACE FUNCTION set_event_time() RETURNS trigger LANGUAGE plpgsql AS $$",
+        "BEGIN",
+        "  NEW.event_time := now();",
+        "  RETURN NEW;",
+        "END $$;",
+        "",
+    ]
+    for t in tables:
+        out.append(f"-- {t.name}: {t.event_time_reason}")
+        out.append(f"ALTER TABLE {t.name} ADD COLUMN event_time timestamptz NOT NULL DEFAULT now();")
+        if t.kind != "appendStream":
+            out.append(f"CREATE TRIGGER {t.name}_event_time BEFORE UPDATE ON {t.name}")
+            out.append("  FOR EACH ROW EXECUTE FUNCTION set_event_time();")
+        out.append("")
+    return "\n".join(out)
+
+
+def render_event_time_doc(w: Workload, captured: list[str], cfg: dict[str, Any]) -> str:
+    ooo = cfg["flink"].get("appendOutOfOrdernessMs", 30000)
+    lines = [
+        "# Event time",
+        "",
+        "Generated by cypher-lean `tools/flink_plan.py`. Every captured row has an event time: the",
+        "time the row, as this version of it, came to be. Flink uses it as the table's rowtime:",
+        "",
+        "- **Event tables** (insert-only) use their insert time. Their rows are the events.",
+        "- **State tables** (updated) are versioned tables keyed by primary key. Each version's time",
+        "  is the time of the change that produced it, so an event joined `FOR SYSTEM_TIME AS OF`",
+        "  its own event time sees the state as of that moment (event decorated with state).",
+        "- Writers stamp event time with their transaction's `now()`. An event and a state change",
+        "  written in one transaction share that time, so the event sees the change.",
+        f"- Transactions commit out of start order: watermarks allow {ooo} ms of out-of-orderness.",
+        "",
+        "A state table's event-time column must be set by every update. That is verified against",
+        "every runtime writer the analysis found (sqlc queries, inline SQL in application code,",
+        "trigger and function bodies, foreign-key actions). A column that is NULL until the first",
+        "update is completed with the insert time (`COALESCE(modified, created)`).",
+        "",
+        "Tables with no such column get a proposed `event_time` column (`proposed_event_time.sql`,",
+        "not applied). The Flink plan already reads it, so apply the migration before deploying.",
+        "",
+        "Hard-deleted state tables: Flink applies a delete at the deleted row's last event time.",
+        "Soft deletes (an update that stamps the event time) keep deletes on the event timeline.",
+        "",
+        "## Captured tables",
+        "",
+        "| table | kind | event time | source | why |",
+        "|---|---|---|---|---|",
+    ]
+    for name in captured:
+        t = w.tables[name]
+        lines.append(f"| `{name}` | {t.kind} | `{_event_time_sql(t)}` | "
+                     f"{t.event_time[0] if t.event_time else ''} | {t.event_time_reason} |")
+    others = [t for t in sorted(w.tables.values(), key=lambda x: x.name)
+              if t.name not in captured and t.event_time and t.event_time[0] == "proposed"]
+    lines += ["", f"## Other tables without an event time ({len(others)})", "",
+              "Not read by this plan; they would need the same column if a later plan captures them.", ""]
+    lines += [f"- `{t.name}` ({t.kind}): {t.event_time_reason}" for t in others]
+    return "\n".join(lines) + "\n"
+
+
+# --------------------------------------------------------------------------- main
+
+def build(cfg: dict[str, Any]) -> dict[str, Any]:
+    proj = cfg["project"]
+    root: Path = proj["root"]
+    excludes = list(proj.get("exclude") or ["**/*_test.go", "**/tests/**", "**/testdata/**", "**/node_modules/**"])
+    w = Workload()
+    for f in _iter_files(_resolve_paths(root, proj.get("schema") or []), (".sql",), excludes, root):
+        w.apply_schema_file(f)
+    for f in _iter_files(_resolve_paths(root, proj.get("queries") or []), (".sql",), excludes, root):
+        w.load_query_file(f)
+    for f in _iter_files(_resolve_paths(root, proj.get("writers") or []), (".go", ".py"), excludes, root):
+        w.scan_writer_file(f)
+    w.apply_functions()
+    w.propagate_fk_actions()
+    load_stats(w, cfg)
+    classify(w, cfg)
+    res, sqls, excluded = compile_plan(w, cfg)
+    return write_outputs(w, cfg, res, sqls, excluded)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--config", type=Path, required=True)
+    ap.add_argument("--out-dir", type=Path, default=None, help="override output.dir")
+    args = ap.parse_args()
+    cfg = load_config(args.config)
+    if args.out_dir is not None:
+        cfg["output"]["dir"] = args.out_dir.resolve()
+    rep = build(cfg)
+    s = rep["summary"]
+    print(f"tables: {s['tables']} {s['tableKinds']}")
+    print(f"queries: {s['queries']} -> {s['materializedQueries']} served by {s['sinks']} materialized tables")
+    print(f"captured tables (one slot each): {len(s['capturedTables'])}")
+    print(f"temporal joins: {s['temporalJoins']}, interval-join sinks: {s['intervalJoinSinks']}, "
+          f"regular stream joins: {s['regularStreamJoins']}")
+    print(f"output: {cfg['output']['dir']}")
+
+
+if __name__ == "__main__":
+    main()

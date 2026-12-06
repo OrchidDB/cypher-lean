@@ -521,21 +521,21 @@ def multiTenantMapping : Mapping :=
     tables :=
       [ { name := "people"
           columns :=
-            [ ⟨"tenant", .int64, false⟩
-            , ⟨"id", .int64, false⟩
-            , ⟨"name", .text, true⟩ ] }
+            [ ⟨"tenant", .int64, false, none⟩
+            , ⟨"id", .int64, false, none⟩
+            , ⟨"name", .text, true, none⟩ ] }
       , { name := "employees"
           columns :=
-            [ ⟨"tenant", .int64, false⟩
-            , ⟨"id", .int64, false⟩
-            , ⟨"role", .text, true⟩ ] }
+            [ ⟨"tenant", .int64, false, none⟩
+            , ⟨"id", .int64, false, none⟩
+            , ⟨"role", .text, true, none⟩ ] }
       , { name := "links"
           columns :=
-            [ ⟨"tenant", .int64, false⟩
-            , ⟨"edge_id", .int64, false⟩
-            , ⟨"src_id", .int64, false⟩
-            , ⟨"dst_id", .int64, false⟩
-            , ⟨"weight", .int64, true⟩ ] } ] }
+            [ ⟨"tenant", .int64, false, none⟩
+            , ⟨"edge_id", .int64, false, none⟩
+            , ⟨"src_id", .int64, false, none⟩
+            , ⟨"dst_id", .int64, false, none⟩
+            , ⟨"weight", .int64, true, none⟩ ] } ] }
 
 /-- SQL DDL constraints for the multi-tenant composite-key schema:
 - `people`: `PRIMARY KEY (tenant, id)`

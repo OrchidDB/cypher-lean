@@ -288,6 +288,16 @@ private partial def jsonToWire : Json → WireValue
   | .arr xs => .arr (xs.map jsonToWire)
   | .obj m => .obj (m.fold (fun acc k v => (k, jsonToWire v) :: acc) []).reverse
 
+/-- String-valued entries of a JSON object (`{"k": "v", ...}`); non-strings are skipped. -/
+private def strPairs (v : WireValue) : List (String × String) :=
+  match v with
+  | .obj fs => fs.filterMap fun (k, x) => match x with
+    | .str s => some (k, s)
+    | .num n => some (k, toString (Json.num ⟨n.mantissa, n.exponent⟩).compress)
+    | .bool b => some (k, if b then "true" else "false")
+    | _ => none
+  | _ => []
+
 private def handleWorkload (raw : String) : Except String Json := do
   let json ← Json.parse raw
   let wv := jsonToWire json
@@ -304,7 +314,6 @@ private def handleWorkload (raw : String) : Except String Json := do
   let pushTopN := (cfgObj.getObjValAs? Bool "pushTopN").toOption.getD true
   let skipSingleTbl := (cfgObj.getObjValAs? Bool "skipSingleTableProject").toOption.getD false
   let maxSJDepth := (cfgObj.getObjValAs? Nat "maxStreamJoinDepth").toOption.getD 0
-  let keepLeftInPg := (cfgObj.getObjValAs? Bool "keepLeftJoinsInPg").toOption.getD false
   let runSqlOpt := (cfgObj.getObjValAs? Bool "optimizeSql").toOption.getD true
   let srcStr := (cfgObj.getObjValAs? String "source").toOption.getD "postgres-cdc"
   let pgHost := (cfgObj.getObjValAs? String "pgHost").toOption.getD "localhost"
@@ -313,16 +322,34 @@ private def handleWorkload (raw : String) : Except String Json := do
   let pgPass := (cfgObj.getObjValAs? String "pgPassword").toOption.getD "postgres"
   let pgDb := (cfgObj.getObjValAs? String "pgDatabase").toOption.getD "postgres"
   let pgSchema := (cfgObj.getObjValAs? String "pgSchema").toOption.getD "public"
+  let kafkaObj := (cfgObj.getObjVal? "kafka").toOption.getD (WireValue.mkObj [])
+  let kStr (k d : String) := (kafkaObj.getObjValAs? String k).toOption.getD d
   let source : SourceConnector :=
     if srcStr == "kafka" then .kafka
-    else .postgresCdc pgHost pgPort pgUser pgPass pgDb pgSchema "flink_cdc_"
+    else if srcStr == "kafka-debezium" then
+      .kafkaDebezium (kStr "bootstrapServers" "localhost:9092") (kStr "topicPrefix" "")
+        (kStr "groupId" "flink-materialize") (kStr "startupMode" "earliest-offset")
+        (strPairs ((kafkaObj.getObjVal? "properties").toOption.getD .null))
+    else
+      let cdcObj := (cfgObj.getObjVal? "postgresCdc").toOption.getD (WireValue.mkObj [])
+      let cStr (k d : String) := (cdcObj.getObjValAs? String k).toOption.getD d
+      .postgresCdc pgHost pgPort pgUser pgPass pgDb pgSchema (cStr "slotPrefix" "flink_cdc_")
+        (cStr "publication" "") (cStr "changelogMode" "")
+        (strPairs ((cdcObj.getObjVal? "properties").toOption.getD .null))
+  let jdbcObj := (cfgObj.getObjVal? "jdbc").toOption.getD (WireValue.mkObj [])
+  let jdbcUrl := (jdbcObj.getObjValAs? String "url").toOption.getD s!"jdbc:postgresql://{pgHost}:{pgPort}/{pgDb}"
+  let sinkProps := strPairs ((jdbcObj.getObjVal? "properties").toOption.getD .null)
+  let plainResiduals := (cfgObj.getObjValAs? String "residualDialect").toOption == some "plain"
+  let idleTimeout := (cfgObj.getObjValAs? String "sourceIdleTimeout").toOption.getD "10 s"
+  let flinkSettings := strPairs ((cfgObj.getObjVal? "flinkSettings").toOption.getD .null)
+  let tuning : FlinkTuningConfig := { sourceIdleTimeout := some idleTimeout }
   let tgtStr := (cfgObj.getObjValAs? String "target").toOption.getD "postgres"
   let target : MaterializeTarget :=
     match tgtStr with
     | "iceberg-duckdb" => .icebergDuckdb
     | "iceberg-trino" => .icebergTrino
     | "kafka-ksql" => .kafkaKsql
-    | _ => .postgres s!"jdbc:postgresql://{pgHost}:{pgPort}/{pgDb}"
+    | _ => .postgres jdbcUrl
   let mCfg : MultiSplitConfig := {
     sinkPrefix := sinkPrefix
     tumbleWindowMs := tumbleMs
@@ -334,13 +361,16 @@ private def handleWorkload (raw : String) : Except String Json := do
     pushTopN := pushTopN
     skipSingleTableProject := skipSingleTbl
     maxStreamJoinDepth := maxSJDepth
-    keepLeftJoinsInPg := keepLeftInPg
+    exactTemporalJoins := (cfgObj.getObjValAs? Bool "exactTemporalJoins").toOption.getD false
+    requireBenefit := (cfgObj.getObjValAs? Bool "requireBenefit").toOption.getD false
+    minAggregateRows := (cfgObj.getObjValAs? Nat "minAggregateRows").toOption.getD 0
+    maxJoinStateRows := (cfgObj.getObjValAs? Nat "maxJoinStateRows").toOption.getD 0
   }
   -- Run the certified SQL optimization pipeline (`decorrelateAll`, `outerToInner`, `constProp`,
   -- `joinElim`, `derivedFlatten`, `columnPrune`, `optimizeSql`) BEFORE Flink DAG splitting!
   let optQueries := if runSqlOpt then queries.map (Sql.optimizeFor m) else queries
   let mp := compileMultiQuery mCfg m optQueries
-  let rendered ← renderMultiSplitPlanFor target m mp source
+  let rendered ← renderMultiSplitPlanFor target m mp source sinkProps plainResiduals tuning
   let backfillSqls : List String ← mp.dag.sinks.mapM fun s => do
     let some fp := mp.dag.toPlan s.nodeId
       | throw s!"missing nodeId {s.nodeId}"
@@ -373,7 +403,12 @@ private def handleWorkload (raw : String) : Except String Json := do
       ("stateBounded", Json.bool sp.bounded),
       ("streamJoinCount", Json.num sp.streamJoinCount),
       ("hasCountDistinct", Json.bool sp.hasCountDistinct),
-      ("stateNote", Json.str sp.note)
+      ("stateNote", Json.str sp.note),
+      ("temporalJoins", Json.num (match mp.dag.toPlan s.nodeId with | some fp => fp.temporalJoinCount | none => 0)),
+      ("intervalJoin", Json.bool (match mp.dag.toPlan s.nodeId with | some fp => fp.hasIntervalJoin | none => false)),
+      ("sourceTables", Json.arr ((match mp.dag.toPlan s.nodeId with
+          | some fp => (FlinkDag.insertPlan {} fp).1.sourceTables
+          | none => []).map Json.str).toArray)
     ]
   let anyUnbounded := mp.dag.sinks.any fun s =>
     match mp.dag.toPlan s.nodeId with
@@ -392,6 +427,7 @@ private def handleWorkload (raw : String) : Except String Json := do
     , "SET 'table.optimizer.agg-phase-strategy' = 'TWO_PHASE';"
     ] ++
     (if anyCountDistinct then ["SET 'table.optimizer.distinct-agg.split.enabled' = 'true';"] else []) ++
+    flinkSettings.map (fun (k, v) => s!"SET {flinkOptLit k} = {flinkOptLit v};") ++
     (if anyUnbounded then
       ["-- WARNING: Some sinks contain stateful streamJoin or RetractableTopN operators. Do NOT apply a blanket state.ttl to slowly-changing dimension joins (it silently drops old dimension rows); prefer bounded temporalJoin, upsertAgg, or AppendOnlyTopN, or pass --state-ttl explicitly for ephemeral streams."]
      else [])

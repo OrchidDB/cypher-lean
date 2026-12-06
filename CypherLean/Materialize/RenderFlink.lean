@@ -7,13 +7,13 @@ import CypherLean.Sql.Portable
 
 Renders a `SplitPlan` into executable SQL artifacts:
 - Flink SQL source `CREATE TABLE` DDLs (backtick identifiers, Flink SQL types,
-  `WATERMARK FOR <col> AS <col> - INTERVAL '<ms>' MILLISECOND`, and
+  `WATERMARK FOR <col> AS <col> - <interval>`, and
   `PRIMARY KEY (...) NOT ENFORCED` for versioned tables),
 - Flink SQL JDBC sink `CREATE TABLE` DDL (carrying synthesized PKs and
   event-time columns, with `PRIMARY KEY (...) NOT ENFORCED` for upsert sinks),
 - Flink SQL continuous `INSERT INTO <sink> SELECT ...` query, including:
   - Event-time temporal joins (`[LEFT] JOIN <table> FOR SYSTEM_TIME AS OF <p>.<rt>`),
-  - Tumbling window TVFs (`FROM TABLE(TUMBLE(TABLE (...), DESCRIPTOR(<rt>), INTERVAL '<ms>' MILLISECOND))`),
+  - Tumbling window TVFs (`FROM TABLE(TUMBLE(TABLE (...), DESCRIPTOR(<rt>), <interval>))`),
   - Unwindowed upsert aggregations (`GROUP BY ...`),
 - PostgreSQL `CREATE TABLE` DDL for the materialized sink table, and
 - Residual PostgreSQL query rendered via `Sql.renderPostgres`.
@@ -108,6 +108,19 @@ partial def renderFlinkExpr (colRef : Nat → String → String) : Sql.Expr → 
   | .countStar | .agg _ _ => throw "aggregate expression outside Flink aggregation operator"
   | .exists _ | .sub _ => throw "subquery expression is not supported inside Flink operator"
 
+/-- A millisecond duration as a Flink SQL interval literal. Flink's parser has no MILLISECOND
+unit, and a plain `SECOND` field is limited to 2 digits, so render `DAY TO SECOND(3)`:
+`INTERVAL '0 00:00:30.000' DAY TO SECOND(3)`. -/
+def flinkIntervalMs (ms : Int) : String :=
+  let n := ms.natAbs
+  let pad (k w : Nat) : String := (String.mk (List.replicate (w - (toString k).length) '0')) ++ toString k
+  let d := n / 86400000
+  let h := n / 3600000 % 24
+  let mi := n / 60000 % 60
+  let s := n / 1000 % 60
+  let f := n % 1000
+  s!"INTERVAL '{d} {pad h 2}:{pad mi 2}:{pad s 2}.{pad f 3}' DAY TO SECOND(3)"
+
 /-- Render a `PartialAgg` inside a Flink `SELECT`. -/
 def renderPartialAgg (colRef : Nat → String → String) : PartialAgg → Except String String
   | .countStar => pure "COUNT(*)"
@@ -150,7 +163,7 @@ def renderFlinkSelect : FlinkPlan → Except String String
       pure s!"{← renderPartialAgg (fun _ c => backtick c) a} AS {backtick outName}"
     let keyGrp ← groupKeys.mapM fun (e, _) => renderFlinkExpr (fun _ c => backtick c) e
     let grpCols := winSelect ++ keyGrp
-    pure s!"SELECT {String.intercalate ", " (winSelect ++ keySelect ++ aggSelect)} FROM TABLE(TUMBLE(TABLE ({sub}), DESCRIPTOR({backtick timeCol}), INTERVAL '{windowSizeMs}' MILLISECOND)) GROUP BY {String.intercalate ", " grpCols}"
+    pure s!"SELECT {String.intercalate ", " (winSelect ++ keySelect ++ aggSelect)} FROM TABLE(TUMBLE(TABLE ({sub}), DESCRIPTOR({backtick timeCol}), {flinkIntervalMs (windowSizeMs)})) GROUP BY {String.intercalate ", " grpCols}"
   | .upsertAgg input groupKeys aggs => do
     let sub ← renderFlinkSelect input
     let aggSelect ← aggs.mapM fun (a, outName) => do
@@ -193,8 +206,8 @@ def renderFlinkSelect : FlinkPlan → Except String String
       pure s!"{ls} = {rs}"
     let offsetStr (ms : Int) : String :=
       if ms == 0 then s!"`l`.{backtick leftTimeCol}"
-      else if ms > 0 then s!"`l`.{backtick leftTimeCol} + INTERVAL '{ms}' MILLISECOND"
-      else s!"`l`.{backtick leftTimeCol} - INTERVAL '{-ms}' MILLISECOND"
+      else if ms > 0 then s!"`l`.{backtick leftTimeCol} + {flinkIntervalMs (ms)}"
+      else s!"`l`.{backtick leftTimeCol} - {flinkIntervalMs (-ms)}"
     let timePred := s!"`r`.{backtick rightTimeCol} BETWEEN {offsetStr lowerMs} AND {offsetStr upperMs}"
     let extraPreds ← extraOn.mapM fun oe =>
       renderFlinkExpr (fun pos c => if pos == 0 then s!"`l`.{backtick c}" else s!"`r`.{backtick c}") oe
@@ -220,9 +233,9 @@ def renderFlinkSelect : FlinkPlan → Except String String
     let keyGrp ← groupKeys.mapM fun (e, _) => renderFlinkExpr (fun _ c => backtick c) e
     let grpCols := winSelect ++ keyGrp
     let tvf := match spec with
-      | .tumble sz => s!"TUMBLE(TABLE ({sub}), DESCRIPTOR({backtick timeCol}), INTERVAL '{sz}' MILLISECOND)"
-      | .hop slide sz => s!"HOP(TABLE ({sub}), DESCRIPTOR({backtick timeCol}), INTERVAL '{slide}' MILLISECOND, INTERVAL '{sz}' MILLISECOND)"
-      | .cumulate step sz => s!"CUMULATE(TABLE ({sub}), DESCRIPTOR({backtick timeCol}), INTERVAL '{step}' MILLISECOND, INTERVAL '{sz}' MILLISECOND)"
+      | .tumble sz => s!"TUMBLE(TABLE ({sub}), DESCRIPTOR({backtick timeCol}), {flinkIntervalMs (sz)})"
+      | .hop slide sz => s!"HOP(TABLE ({sub}), DESCRIPTOR({backtick timeCol}), {flinkIntervalMs (slide)}, {flinkIntervalMs (sz)})"
+      | .cumulate step sz => s!"CUMULATE(TABLE ({sub}), DESCRIPTOR({backtick timeCol}), {flinkIntervalMs (step)}, {flinkIntervalMs (sz)})"
     pure s!"SELECT {String.intercalate ", " (winSelect ++ keySelect ++ aggSelect)} FROM TABLE({tvf}) GROUP BY {String.intercalate ", " grpCols}"
   | .topN input partitionKeys orderBy limit => do
     let sub ← renderFlinkSelect input
@@ -265,7 +278,31 @@ inductive SourceConnector where
       (databaseName : String := "postgres")
       (schemaName : String := "public")
       (slotPrefix : String := "flink_cdc_")
+      -- Existing publication shared by every table's slot (`""`: Debezium's default).
+      (publication : String := "")
+      -- `changelog-mode`: `""` picks `upsert` for keyed tables (legacy); `all` needs
+      -- `REPLICA IDENTITY FULL` and gives retractions with before-images, so Flink adds no
+      -- `ChangelogNormalize` (a full keyed copy of the table) after the source.
+      (changelogMode : String := "")
+      (props : List (String × String) := [])
+  /-- Kafka topics carrying Debezium-JSON change events with full before-images (written by a
+  single-slot Flink CDC pipeline): one replication slot for every table, retract-capable
+  changelog without upsert normalization state. Topic is `topicPrefix ++ table`. -/
+  | kafkaDebezium
+      (bootstrapServers : String)
+      (topicPrefix : String)
+      (groupId : String)
+      (startupMode : String := "earliest-offset")
+      (props : List (String × String) := [])
   deriving Repr, DecidableEq
+
+/-- Quote a Flink SQL `WITH (...)` option value. -/
+def flinkOptLit (v : String) : String :=
+  "'" ++ v.replace "'" "''" ++ "'"
+
+/-- Render `WITH (...)` option lines. -/
+def renderWithOpts (opts : List (String × String)) : String :=
+  String.intercalate ",\n" (opts.map fun (k, v) => s!"  {flinkOptLit k} = {flinkOptLit v}")
 
 /-- Render a Flink source `CREATE TABLE` DDL from a `Mapping.Table` using `SourceConnector`. -/
 def renderFlinkSourceDDLFor (src : SourceConnector) (tbl : Table) : String :=
@@ -273,21 +310,53 @@ def renderFlinkSourceDDLFor (src : SourceConnector) (tbl : Table) : String :=
   let colDefs := tbl.columns.map fun c =>
     let nullStr := if c.nullable && !sm.primaryKey.contains c.name then "" else " NOT NULL"
     s!"  {backtick c.name} {flinkTypeName c.type}{nullStr}"
+  -- A metadata version time (CDC `op_ts`, TIMESTAMP_LTZ) is exposed as a TIMESTAMP(3) rowtime,
+  -- the type of the tables' own event-time columns (temporal joins need equal rowtime types;
+  -- the job runs with `table.local-time-zone = UTC`).
+  let mdDefs := match sm.watermark with
+    | some { column := col, metadata := some md, .. } =>
+      [s!"  {backtick (col ++ "_ltz")} TIMESTAMP_LTZ(3) METADATA FROM '{md}' VIRTUAL",
+       s!"  {backtick col} AS CAST({backtick (col ++ "_ltz")} AS TIMESTAMP(3))"]
+    | some { column := col, computed := some e, .. } => [s!"  {backtick col} AS {e}"]
+    | _ => []
   let wmDef := match sm.watermark with
     | some wm =>
       if wm.outOfOrdernessMs == 0 then
         [s!"  WATERMARK FOR {backtick wm.column} AS {backtick wm.column}"]
       else
-        [s!"  WATERMARK FOR {backtick wm.column} AS {backtick wm.column} - INTERVAL '{wm.outOfOrdernessMs}' MILLISECOND"]
+        [s!"  WATERMARK FOR {backtick wm.column} AS {backtick wm.column} - {flinkIntervalMs (wm.outOfOrdernessMs)}"]
     | none => []
   let pkDef := if sm.primaryKey.isEmpty then [] else
     [s!"  PRIMARY KEY ({String.intercalate ", " (sm.primaryKey.map backtick)}) NOT ENFORCED"]
-  let body := String.intercalate ",\n" (colDefs ++ wmDef ++ pkDef)
+  let body := String.intercalate ",\n" (colDefs ++ mdDefs ++ wmDef ++ pkDef)
   match src with
   | .kafka bootstrapServers fmt =>
     s!"CREATE TABLE {backtick tbl.name} (\n{body}\n) WITH (\n  'connector' = 'kafka',\n  'topic' = '{tbl.name}',\n  'properties.bootstrap.servers' = '{bootstrapServers}',\n  'format' = '{fmt.flinkFormat}'\n);"
-  | .postgresCdc hostname port username password dbName schemaName slotPrefix =>
-    let cmMode := if sm.kind == .versionedTable && !sm.primaryKey.isEmpty then "upsert" else "all"
+  | .kafkaDebezium bootstrapServers topicPrefix groupId startupMode props =>
+    let opts : List (String × String) :=
+      [("connector", "kafka"),
+       ("topic", s!"{topicPrefix}{tbl.name}"),
+       ("properties.bootstrap.servers", bootstrapServers),
+       ("properties.group.id", groupId),
+       ("properties.isolation.level", "read_committed"),
+       ("scan.startup.mode", startupMode),
+       ("format", "debezium-json")] ++ props
+    s!"CREATE TABLE {backtick tbl.name} (\n{body}\n) WITH (\n{renderWithOpts opts}\n);"
+  | .postgresCdc hostname port username password dbName schemaName slotPrefix publication changelogMode props =>
+    let cmMode := if !changelogMode.isEmpty then changelogMode
+      else if sm.kind == .versionedTable && !sm.primaryKey.isEmpty then "upsert" else "all"
+    if !publication.isEmpty || !props.isEmpty || !changelogMode.isEmpty then
+      let opts : List (String × String) :=
+        [("connector", "postgres-cdc"), ("hostname", hostname), ("port", toString port),
+         ("username", username), ("password", password), ("database-name", dbName),
+         ("schema-name", schemaName), ("table-name", tbl.name),
+         ("decoding.plugin.name", "pgoutput"), ("slot.name", s!"{slotPrefix}{tbl.name}"),
+         ("changelog-mode", cmMode)] ++
+        (if publication.isEmpty then []
+         else [("debezium.publication.name", publication),
+               ("debezium.publication.autocreate.mode", "disabled")]) ++ props
+      s!"CREATE TABLE {backtick tbl.name} (\n{body}\n) WITH (\n{renderWithOpts opts}\n);"
+    else
     s!"CREATE TABLE {backtick tbl.name} (\n{body}\n) WITH (\n  'connector' = 'postgres-cdc',\n  'hostname' = '{hostname}',\n  'port' = '{port}',\n  'username' = '{username}',\n  'password' = '{password}',\n  'database-name' = '{dbName}',\n  'schema-name' = '{schemaName}',\n  'table-name' = '{tbl.name}',\n  'decoding.plugin.name' = 'pgoutput',\n  'slot.name' = '{slotPrefix}{tbl.name}',\n  'changelog-mode' = '{cmMode}'\n);"
 
 /-- Render a Flink source `CREATE TABLE` DDL from a `Mapping.Table` (Kafka shorthand). -/
@@ -304,7 +373,7 @@ def renderFlinkSourceDDL (tbl : Table) (connector : String := "kafka") : String 
         if wm.outOfOrdernessMs == 0 then
           [s!"  WATERMARK FOR {backtick wm.column} AS {backtick wm.column}"]
         else
-          [s!"  WATERMARK FOR {backtick wm.column} AS {backtick wm.column} - INTERVAL '{wm.outOfOrdernessMs}' MILLISECOND"]
+          [s!"  WATERMARK FOR {backtick wm.column} AS {backtick wm.column} - {flinkIntervalMs (wm.outOfOrdernessMs)}"]
       | none => []
     let pkDef := if sm.primaryKey.isEmpty then [] else
       [s!"  PRIMARY KEY ({String.intercalate ", " (sm.primaryKey.map backtick)}) NOT ENFORCED"]
@@ -373,7 +442,7 @@ Respects Flink connector & storage performance nuances:
   `'connector' = 'upsert-kafka'` (with `PRIMARY KEY (...) NOT ENFORCED` and key/value formats)
   for updating sinks. -/
 def renderFlinkSinkDDLFor (target : MaterializeTarget) (sink : SinkSpec)
-    (tuning : FlinkTuningConfig := {}) : String :=
+    (tuning : FlinkTuningConfig := {}) (sinkProps : List (String × String) := []) : String :=
   let includePk := match target, sink.changelog with
     | .kafkaKsql _ _ _, .appendOnly => false
     | _, _ => !sink.primaryKey.isEmpty
@@ -391,7 +460,11 @@ def renderFlinkSinkDDLFor (target : MaterializeTarget) (sink : SinkSpec)
     | .upsert _ | .retract => "true"
   match target with
   | .postgres jdbcUrl =>
-    s!"CREATE TABLE {backtick sink.tableName} (\n{body}\n) WITH (\n  'connector' = 'jdbc',\n  'url' = '{jdbcUrl}',\n  'table-name' = '{sink.tableName}',\n  'sink.buffer-flush.max-rows' = '{tuning.jdbcFlushMaxRows}',\n  'sink.buffer-flush.interval' = '{tuning.jdbcFlushInterval}'\n);"
+    let opts : List (String × String) :=
+      [("connector", "jdbc"), ("url", jdbcUrl), ("table-name", sink.tableName),
+       ("sink.buffer-flush.max-rows", toString tuning.jdbcFlushMaxRows),
+       ("sink.buffer-flush.interval", tuning.jdbcFlushInterval)] ++ sinkProps
+    s!"CREATE TABLE {backtick sink.tableName} (\n{body}\n) WITH (\n{renderWithOpts opts}\n);"
   | .icebergDuckdb catalogName warehouse =>
     s!"CREATE TABLE {backtick sink.tableName} (\n{body}\n){partClause} WITH (\n  'connector' = 'iceberg',\n  'catalog-name' = '{catalogName}',\n  'warehouse' = '{warehouse}',\n  'format-version' = '2',\n  'write.upsert.enabled' = '{icebergUpsert}'\n);"
   | .icebergTrino catalogName schemaName warehouse =>
@@ -415,7 +488,9 @@ indexes natively match `Render.lean`'s `::TEXT COLLATE "C"` predicates. -/
 def renderPostgresSinkDDL (sink : SinkSpec) : String :=
   let colDefs := sink.columns.map fun c =>
     let nullStr := if c.nullable && !sink.primaryKey.contains c.name then "" else " NOT NULL"
-    let tyStr := if c.type == .text then "TEXT COLLATE \"C\"" else pgTypeName c.type
+    let tyStr := match c.sqlType with
+      | some t => t
+      | none => if c.type == Ty.text then "TEXT COLLATE \"C\"" else pgTypeName c.type
     s!"  {pgIdent c.name} {tyStr}{nullStr}"
   let pkDef := if sink.primaryKey.isEmpty then [] else
     [s!"  PRIMARY KEY ({String.intercalate ", " (sink.primaryKey.map pgIdent)})"]

@@ -253,7 +253,6 @@ def main() -> None:
         pg_schema=SCHEMA,
         exact_current_state=False,
         skip_single_table_project=False,
-        keep_left_joins_in_pg=False,
     )
     comp = res["compiled"]
     print(f"Compiled {comp['stats']['compiledQueries']}/{comp['stats']['totalQueries']} coverage queries "

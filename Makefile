@@ -28,6 +28,9 @@ SPARQL_PYTHON ?= $(if $(wildcard .venv/bin/python),.venv/bin/python,python3)
 sparql-spec:
 	$(LAKE_ENV) $(LAKE) build sparql-spec
 
+flink-workload:
+	$(LAKE_ENV) $(LAKE) build flink-workload
+
 conformance-sparql: sparql-spec
 	$(SPARQL_PYTHON) tools/sparql_spec.py --out target/sparql-w3c.json
 

@@ -1,5 +1,7 @@
+import Std.Data.HashSet
 import CypherLean.Materialize.FlinkDag
 import CypherLean.Materialize.RenderFlink
+import CypherLean.Materialize.RenderPlainPg
 
 /-!
 # Unified Flink SQL DAG Renderer (`CREATE TEMPORARY VIEW` + `STATEMENT SET`)
@@ -75,7 +77,7 @@ def renderDagOp (renderedNodes : Array String) (isView : Array Bool) :
       pure s!"{← renderPartialAgg (fun _ c => dagBacktick c) a} AS {dagBacktick outName}"
     let keyGrp ← groupKeys.mapM fun (e, _) => renderFlinkExpr (fun _ c => dagBacktick c) e
     let grpCols := winSelect ++ keyGrp
-    pure s!"SELECT {String.intercalate ", " (winSelect ++ keySelect ++ aggSelect)} FROM TABLE(TUMBLE(TABLE {inRef}, DESCRIPTOR({dagBacktick timeCol}), INTERVAL '{windowSizeMs}' MILLISECOND)) GROUP BY {String.intercalate ", " grpCols}"
+    pure s!"SELECT {String.intercalate ", " (winSelect ++ keySelect ++ aggSelect)} FROM TABLE(TUMBLE(TABLE {inRef}, DESCRIPTOR({dagBacktick timeCol}), {flinkIntervalMs (windowSizeMs)})) GROUP BY {String.intercalate ", " grpCols}"
   | .upsertAgg inId groupKeys aggs => do
     let inRef :=
       if isView.getD inId false then dagBacktick (viewName inId)
@@ -129,8 +131,8 @@ def renderDagOp (renderedNodes : Array String) (isView : Array Bool) :
       pure s!"{ls} = {rs}"
     let offsetStr (ms : Int) : String :=
       if ms == 0 then s!"`l`.{dagBacktick leftTimeCol}"
-      else if ms > 0 then s!"`l`.{dagBacktick leftTimeCol} + INTERVAL '{ms}' MILLISECOND"
-      else s!"`l`.{dagBacktick leftTimeCol} - INTERVAL '{-ms}' MILLISECOND"
+      else if ms > 0 then s!"`l`.{dagBacktick leftTimeCol} + {flinkIntervalMs (ms)}"
+      else s!"`l`.{dagBacktick leftTimeCol} - {flinkIntervalMs (-ms)}"
     let timePred := s!"`r`.{dagBacktick rightTimeCol} BETWEEN {offsetStr lowerMs} AND {offsetStr upperMs}"
     let extraPreds ← extraOn.mapM fun oe =>
       renderFlinkExpr (fun pos c => if pos == 0 then s!"`l`.{dagBacktick c}" else s!"`r`.{dagBacktick c}") oe
@@ -162,9 +164,9 @@ def renderDagOp (renderedNodes : Array String) (isView : Array Bool) :
     let keyGrp ← groupKeys.mapM fun (e, _) => renderFlinkExpr (fun _ c => dagBacktick c) e
     let grpCols := winSelect ++ keyGrp
     let tvf := match spec with
-      | .tumble sz => s!"TUMBLE(TABLE {inRef}, DESCRIPTOR({dagBacktick timeCol}), INTERVAL '{sz}' MILLISECOND)"
-      | .hop slide sz => s!"HOP(TABLE {inRef}, DESCRIPTOR({dagBacktick timeCol}), INTERVAL '{slide}' MILLISECOND, INTERVAL '{sz}' MILLISECOND)"
-      | .cumulate step sz => s!"CUMULATE(TABLE {inRef}, DESCRIPTOR({dagBacktick timeCol}), INTERVAL '{step}' MILLISECOND, INTERVAL '{sz}' MILLISECOND)"
+      | .tumble sz => s!"TUMBLE(TABLE {inRef}, DESCRIPTOR({dagBacktick timeCol}), {flinkIntervalMs (sz)})"
+      | .hop slide sz => s!"HOP(TABLE {inRef}, DESCRIPTOR({dagBacktick timeCol}), {flinkIntervalMs (slide)}, {flinkIntervalMs (sz)})"
+      | .cumulate step sz => s!"CUMULATE(TABLE {inRef}, DESCRIPTOR({dagBacktick timeCol}), {flinkIntervalMs (step)}, {flinkIntervalMs (sz)})"
     pure s!"SELECT {String.intercalate ", " (winSelect ++ keySelect ++ aggSelect)} FROM TABLE({tvf}) GROUP BY {String.intercalate ", " grpCols}"
   | .topN inId partitionKeys orderBy limit => do
     let inRef :=
@@ -194,10 +196,19 @@ structure RenderedMultiSplit where
   postgresQuerySQLs : List String
   deriving Repr
 
+/-- Every `` `identifier` `` in rendered Flink SQL. -/
+def backtickIdents (sql : String) : List String :=
+  let parts := sql.splitOn "`"
+  -- Odd-indexed parts are inside backticks (rendered identifiers never contain a backtick).
+  (parts.zip (List.range parts.length)).filterMap fun (p, i) => if i % 2 == 1 then some p else none
+
 /-- Validate and render a `MultiSplitPlan` for any `MaterializeTarget` and `SourceConnector`
 (e.g. `SourceConnector.postgresCdc` consuming PostgreSQL WAL → Flink DAG → PostgreSQL JDBC sinks). -/
 def renderMultiSplitPlanFor (target : MaterializeTarget) (m : Mapping) (mp : MultiSplitPlan)
-    (source : SourceConnector := .kafka) :
+    (source : SourceConnector := .kafka)
+    (sinkProps : List (String × String) := [])
+    (plainResiduals : Bool := false)
+    (tuning : FlinkTuningConfig := {}) :
     Except String RenderedMultiSplit := do
   -- 1. Validate every sink's reconstructed FlinkPlan via `inferMeta` and `SinkSpec.isValid`.
   for s in mp.dag.sinks do
@@ -206,9 +217,6 @@ def renderMultiSplitPlanFor (target : MaterializeTarget) (m : Mapping) (mp : Mul
     let _ ← fp.inferMeta m
     if !s.spec.isValid then
       throw s!"invalid Flink sink '{s.spec.tableName}': updating changelog requires a non-empty PRIMARY KEY"
-  -- 2. Render source DDLs (deduplicated).
-  let srcDDLs : List String := mp.dag.sourceTables.filterMap fun tName =>
-    (findTable m tName).map fun tbl => renderFlinkSourceDDLFor source tbl
   -- 3. Identify shared internal nodes (fan-out ≥ 2) OR versioned-view build sides of
   --    `temporalJoinView` (which Flink requires to be named views for `FOR SYSTEM_TIME AS OF`).
   let counts := mp.dag.refCounts
@@ -226,11 +234,26 @@ def renderMultiSplitPlanFor (target : MaterializeTarget) (m : Mapping) (mp : Mul
       renderedNodes := renderedNodes.push sql
       if isView.getD idx false then
         viewDDLs := viewDDLs ++ [s!"CREATE TEMPORARY VIEW {dagBacktick (viewName idx)} AS\n{sql};"]
+  -- 2. Render source DDLs (deduplicated) declaring only the columns the job can read: a
+  --    column whose name appears in no rendered operator is never decoded or kept in state.
+  --    Primary key and watermark columns are always kept.
+  let referenced : Std.HashSet String :=
+    renderedNodes.foldl (fun acc sql => (backtickIdents sql).foldl (·.insert ·) acc) {}
+  let srcDDLs : List String := mp.dag.sourceTables.filterMap fun tName =>
+    (findTable m tName).map fun tbl =>
+      let sm := tbl.stream.getD {}
+      -- A computed rowtime (`COALESCE(`modified`, `created`)`) reads its own columns.
+      let wmCols : List String := match sm.watermark with
+        | some wm => wm.column :: (wm.computed.map backtickIdents).getD []
+        | none => []
+      let keep (c : Column) : Bool :=
+        referenced.contains c.name || sm.primaryKey.contains c.name || wmCols.contains c.name
+      renderFlinkSourceDDLFor source { tbl with columns := tbl.columns.filter keep }
   -- 4. Render target-specific Flink sink DDLs, target engine DDLs (with auto-indexes for Postgres),
   --    Flink runtime tuning hints, and `BEGIN STATEMENT SET; ... END;`.
-  let flinkSinkDDLs := mp.dag.sinks.map fun s => renderFlinkSinkDDLFor target s.spec
+  let flinkSinkDDLs := mp.dag.sinks.map fun s => renderFlinkSinkDDLFor target s.spec tuning sinkProps
   let targetSinkDDLs := mp.dag.sinks.map fun s => renderTargetSinkDDL target s.spec mp.postgresQueries
-  let tuningBlock := String.intercalate "\n" (renderFlinkTuningHints {})
+  let tuningBlock := String.intercalate "\n" (renderFlinkTuningHints tuning)
   let stmtSet : Option String :=
     if mp.dag.sinks.isEmpty then none
     else
@@ -244,7 +267,13 @@ def renderMultiSplitPlanFor (target : MaterializeTarget) (m : Mapping) (mp : Mul
   let sinkTables : List Table := mp.dag.sinks.map fun s =>
     { name := s.spec.tableName, columns := s.spec.columns }
   let m' : Mapping := { m with tables := sinkTables ++ m.tables }
-  let targetSQLs ← mp.postgresQueries.mapM (renderResidualQueryFor target m')
+  let targetSQLs ← mp.postgresQueries.mapM fun q =>
+    if plainResiduals then
+      -- A query that cannot be rendered stays on its source tables (the caller keeps its text).
+      match PlainPg.render q with
+      | .ok sql => pure sql
+      | .error e => pure s!"-- unrenderable: {e}"
+    else renderResidualQueryFor target m' q
   pure {
     flinkSourceDDLs := srcDDLs
     flinkViewDDLs := viewDDLs
