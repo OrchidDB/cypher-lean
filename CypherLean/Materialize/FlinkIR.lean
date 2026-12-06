@@ -64,6 +64,7 @@ def EventTimeAttr.timeCol? : EventTimeAttr → Option String
 inductive PartialAgg where
   | countStar
   | count (arg : Sql.Expr)
+  | countDistinct (arg : Sql.Expr)
   | sum (arg : Sql.Expr)
   | min (arg : Sql.Expr)
   | max (arg : Sql.Expr)
@@ -469,9 +470,9 @@ def FlinkPlan.inferMeta (m : Mapping) : FlinkPlan → Except String StreamPlanMe
     let rPk := rMeta.primaryKey.filterMap fun k => (rightOut.find? (·.1 == k)).map (·.2)
     let hasLeftPk := !lMeta.primaryKey.isEmpty && lPk.length == lMeta.primaryKey.length
     let hasCompositePk := hasLeftPk && !rMeta.primaryKey.isEmpty && rPk.length == rMeta.primaryKey.length
-    -- For LEFT JOIN, right-side columns (including rPk) can be NULL, so never include rPk in PRIMARY KEY!
+    -- For LEFT JOIN or semi-join (rightOut empty), right-side columns are nullable or omitted, so never include rPk in PRIMARY KEY!
     let outPk :=
-      if isLeft then (if hasLeftPk then lPk else [])
+      if isLeft || rightOut.isEmpty then (if hasLeftPk then lPk else [])
       else (if hasCompositePk then lPk ++ rPk else [])
     let outChangelog : ChangelogMode :=
       if !isLeft && lMeta.changelog == .appendOnly && rMeta.changelog == .appendOnly then
@@ -570,6 +571,9 @@ def evalPartialAgg {α : Type} [Scalar α] [DecidableEq α]
   | .countStar => some (Scalar.ofNat rows.length)
   | .count e =>
     let vals := rows.filterMap fun r => Sql.evalExpr db [[r]] [] e
+    some (Scalar.ofNat vals.length)
+  | .countDistinct e =>
+    let vals := (rows.filterMap fun r => Sql.evalExpr db [[r]] [] e).eraseDups
     some (Scalar.ofNat vals.length)
   | .sum e =>
     let vals := rows.filterMap fun r => Sql.evalExpr db [[r]] [] e

@@ -205,6 +205,7 @@ private partial def renderPgExpr (colRef : Nat → String → String) : Sql.Expr
 private def renderPgPartialAgg (colRef : Nat → String → String) : PartialAgg → Except String String
   | .countStar => pure "COUNT(*)"
   | .count e => do pure s!"COUNT({← renderPgExpr colRef e})"
+  | .countDistinct e => do pure s!"COUNT(DISTINCT {← renderPgExpr colRef e})"
   | .sum e => do pure s!"SUM({← renderPgExpr colRef e})"
   | .min e => do pure s!"MIN({← renderPgExpr colRef e})"
   | .max e => do pure s!"MAX({← renderPgExpr colRef e})"

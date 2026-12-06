@@ -76,6 +76,7 @@ def sqlNamedExprListBeq : List (Sql.Expr × String) → List (Sql.Expr × String
 def partialAggBeq : PartialAgg → PartialAgg → Bool
   | .countStar, .countStar => true
   | .count a, .count b => sqlExprBeq a b
+  | .countDistinct a, .countDistinct b => sqlExprBeq a b
   | .sum a, .sum b => sqlExprBeq a b
   | .min a, .min b => sqlExprBeq a b
   | .max a, .max b => sqlExprBeq a b

@@ -186,6 +186,63 @@ def main() -> None:
             """,
             None,
         ),
+        (
+            "9. Parameterized upsertAgg + COUNT(DISTINCT)",
+            """
+            SELECT o.status AS status, COUNT(*) AS cnt, COUNT(DISTINCT o.customer_id) AS uniq_cust, SUM(o.amount) AS total
+            FROM orders o
+            INNER JOIN customers c ON o.customer_id = c.id
+            WHERE c.tier = $1
+            GROUP BY o.status
+            ORDER BY total DESC, status ASC
+            """,
+            "('vip')",
+        ),
+        (
+            "10. Partitioned Flink TopN (WHERE tier = $1 ORDER BY amount DESC LIMIT 2)",
+            """
+            SELECT o.order_id AS oid, c.name AS customer, o.amount AS amount
+            FROM orders o
+            INNER JOIN customers c ON o.customer_id = c.id
+            WHERE c.tier = $1
+            ORDER BY amount DESC, oid ASC
+            LIMIT 2
+            """,
+            "('vip')",
+        ),
+        (
+            "11. Streaming SELECT DISTINCT pushdown",
+            """
+            SELECT DISTINCT c.tier AS tier, o.status AS status
+            FROM orders o
+            INNER JOIN customers c ON o.customer_id = c.id
+            ORDER BY tier ASC, status ASC
+            """,
+            None,
+        ),
+        (
+            "12. Correlated NOT EXISTS (Flink streaming anti-join)",
+            """
+            SELECT o.order_id AS oid, o.amount AS amount
+            FROM orders o
+            WHERE NOT EXISTS (
+                SELECT 1 FROM customers c WHERE c.id = o.customer_id AND c.tier = 'vip'
+            )
+            ORDER BY oid ASC
+            """,
+            None,
+        ),
+        (
+            "13. RowExpr keyset pagination + dynamic ILIKE + || concat",
+            """
+            SELECT o.order_id AS oid, c.name || ':' || c.tier AS label, o.amount AS amount
+            FROM orders o
+            INNER JOIN customers c ON o.customer_id = c.id
+            WHERE (o.amount, o.order_id) < ($1, $2) AND c.name ILIKE '%' || $3 || '%'
+            ORDER BY amount DESC, oid DESC
+            """,
+            "(1500, 105, 'a')",
+        ),
     ]
 
     full_script = ddl_load + "\n" + "\n".join(sql.strip() + ";" for _, sql, _ in test_cases)
@@ -246,7 +303,7 @@ def main() -> None:
         print(f"  ✓ {label}: EXACT MATCH!")
 
     psql_exec(f"DROP SCHEMA IF EXISTS {SCHEMA} CASCADE;")
-    print("\nALL 8 POSTGRESQL SQL COVERAGE TESTS PASSED 100% EXACT!")
+    print(f"\nALL {len(test_cases)} POSTGRESQL SQL COVERAGE TESTS PASSED 100% EXACT!")
 
 
 if __name__ == "__main__":

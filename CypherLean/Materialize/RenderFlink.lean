@@ -112,6 +112,7 @@ partial def renderFlinkExpr (colRef : Nat → String → String) : Sql.Expr → 
 def renderPartialAgg (colRef : Nat → String → String) : PartialAgg → Except String String
   | .countStar => pure "COUNT(*)"
   | .count e => do pure s!"COUNT({← renderFlinkExpr colRef e})"
+  | .countDistinct e => do pure s!"COUNT(DISTINCT {← renderFlinkExpr colRef e})"
   | .sum e => do pure s!"SUM({← renderFlinkExpr colRef e})"
   | .min e => do pure s!"MIN({← renderFlinkExpr colRef e})"
   | .max e => do pure s!"MAX({← renderFlinkExpr colRef e})"

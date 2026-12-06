@@ -445,6 +445,22 @@ private def renderFunction (m : Mapping) (name : String) (args : List String)
   match name, args with
   | "__pg_param", [idx] => pure s!"${idx}"
   | "__pg_param", [idx, _] => pure s!"${idx}"
+  | "__pg_like", [a, b] => pure s!"({a} LIKE {b})"
+  | "__pg_ilike", [a, b] => pure s!"({a} ILIKE {b})"
+  | "__pg_concat", [a, b] => pure s!"({a} || {b})"
+  | "__pg_jsonb_text", [a, b] => pure s!"({a} ->> {b})"
+  | "__pg_jsonb_get", [a, b] => pure s!"({a} -> {b})"
+  | "__pg_regex", [a, b] => pure s!"({a} ~ {b})"
+  | "__pg_iregex", [a, b] => pure s!"({a} ~* {b})"
+  | "jsonb_build_object", xs => pure (call "JSONB_BUILD_OBJECT" xs)
+  | "jsonb_typeof", [a] => pure (call "JSONB_TYPEOF" [a])
+  | "split_part", [a, b, c] => pure (call "SPLIT_PART" [a, b, c])
+  | "array_position", [a, b] => pure (call "ARRAY_POSITION" [a, b])
+  | "cardinality", [a] => pure (call "CARDINALITY" [a])
+  | "bool_or", [a] => pure (call "BOOL_OR" [a])
+  | "array_agg", [a] => pure (call "ARRAY_AGG" [a])
+  | "jsonb_agg", [a] => pure (call "JSONB_AGG" [a])
+  | "string_agg", [a, b] => pure (call "STRING_AGG" [a, b])
   | "now", [] | "current_timestamp", [] => pure "NOW()"
   | "current_date", [] => pure "CURRENT_DATE"
   | "date_trunc", [u, a] => pure (call "DATE_TRUNC" [u, a])

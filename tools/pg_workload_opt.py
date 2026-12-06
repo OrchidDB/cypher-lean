@@ -90,6 +90,15 @@ SUPPORTED_SCALAR_FNS = {
     "reverse": "reverse",
     "round": "round",
     "floor": "floor",
+    "jsonb_build_object": "jsonb_build_object",
+    "jsonb_typeof": "jsonb_typeof",
+    "split_part": "split_part",
+    "array_position": "array_position",
+    "cardinality": "cardinality",
+    "bool_or": "bool_or",
+    "array_agg": "array_agg",
+    "jsonb_agg": "jsonb_agg",
+    "string_agg": "string_agg",
     "ceil": "ceil",
     "ceiling": "ceil",
     "sqrt": "sqrt",
@@ -425,7 +434,79 @@ def _lower_expr(
                     else:
                         pred = {"cmp": {"op": "eq", "a": lhs, "b": {"lit": {"value": {"string": {"value": pat}}}}}}
                     return {"not": {"a": pred}} if neg else pred
-            raise ValueError(f"unsupported LIKE/ILIKE pattern: {node.rexpr}")
+            # Dynamic LIKE/ILIKE pattern (e.g. `ILIKE '%' || $1 || '%'`): keep in residual PG!
+            neg = op in ("!~~", "!~~*")
+            rhs = _lower_expr(node.rexpr, alias_map, outer_scopes, table_cols, table_types, ctes, "text")
+            fn_name = "__pg_ilike" if is_ilike else "__pg_like"
+            pred = {"fn": {"name": fn_name, "args": [lhs, rhs]}}
+            return {"not": {"a": pred}} if neg else pred
+        # Unary `@param` (sqlc named parameter syntax): lower as typed bind parameter!
+        if node.lexpr is None and op == "@":
+            pname = "p"
+            if isinstance(node.rexpr, pg_ast.ColumnRef) and node.rexpr.fields:
+                pname = _sval(node.rexpr.fields[-1])
+            pnum = 1 + (sum(ord(ch) * (i + 1) for i, ch in enumerate(pname)) % 99)
+            return {
+                "fn": {
+                    "name": "__pg_param",
+                    "args": [
+                        {"lit": {"value": {"int": {"value": pnum}}}},
+                        {"lit": {"value": {"string": {"value": param_ty_hint}}}},
+                    ],
+                }
+            }
+        # String concatenation `||`, JSONB `->>` / `->`, regex `~` / `~*`
+        if op == "||":
+            return {
+                "fn": {
+                    "name": "__pg_concat",
+                    "args": [
+                        _lower_expr(node.lexpr, alias_map, outer_scopes, table_cols, table_types, ctes, "text"),
+                        _lower_expr(node.rexpr, alias_map, outer_scopes, table_cols, table_types, ctes, "text"),
+                    ],
+                }
+            }
+        if op in ("->>", "->", "~", "~*"):
+            fn_map = {"->>": "__pg_jsonb_text", "->": "__pg_jsonb_get", "~": "__pg_regex", "~*": "__pg_iregex"}
+            return {
+                "fn": {
+                    "name": fn_map[op],
+                    "args": [
+                        _lower_expr(node.lexpr, alias_map, outer_scopes, table_cols, table_types, ctes),
+                        _lower_expr(node.rexpr, alias_map, outer_scopes, table_cols, table_types, ctes, "text"),
+                    ],
+                }
+            }
+        # Lexicographic RowExpr tuple comparisons: `(a1, a2) < (b1, b2)` (keyset pagination)!
+        if op in CMP_OPS and isinstance(node.lexpr, pg_ast.RowExpr) and isinstance(node.rexpr, pg_ast.RowExpr):
+            largs = list(node.lexpr.args or ())
+            rargs = list(node.rexpr.args or ())
+            if len(largs) == len(rargs) and largs:
+                l_low = [_lower_expr(a, alias_map, outer_scopes, table_cols, table_types, ctes, _infer_col_ty(b, alias_map, outer_scopes)) for a, b in zip(largs, rargs)]
+                r_low = [_lower_expr(b, alias_map, outer_scopes, table_cols, table_types, ctes, _infer_col_ty(a, alias_map, outer_scopes)) for a, b in zip(largs, rargs)]
+                cop = CMP_OPS[op]
+                if cop == "eq":
+                    acc = {"cmp": {"op": "eq", "a": l_low[0], "b": r_low[0]}}
+                    for la, rb in zip(l_low[1:], r_low[1:]):
+                        acc = {"and": {"a": acc, "b": {"cmp": {"op": "eq", "a": la, "b": rb}}}}
+                    return acc
+                if cop == "ne":
+                    acc = {"cmp": {"op": "ne", "a": l_low[0], "b": r_low[0]}}
+                    for la, rb in zip(l_low[1:], r_low[1:]):
+                        acc = {"or": {"a": acc, "b": {"cmp": {"op": "ne", "a": la, "b": rb}}}}
+                    return acc
+                strict_op = {"lt": "lt", "le": "lt", "gt": "gt", "ge": "gt"}[cop]
+                disj: list[dict[str, Any]] = []
+                for idx in range(len(l_low)):
+                    cmp_i = {"cmp": {"op": cop if idx == len(l_low) - 1 else strict_op, "a": l_low[idx], "b": r_low[idx]}}
+                    term = cmp_i
+                    for prev in range(idx - 1, -1, -1):
+                        term = {"and": {"a": {"cmp": {"op": "eq", "a": l_low[prev], "b": r_low[prev]}}, "b": term}}
+                    disj.append(term)
+                acc = disj[0]
+                for d in disj[1:]:
+                    acc = {"or": {"a": acc, "b": d}}
+                return acc
         if node.lexpr is None and op == "-":
             if isinstance(node.rexpr, pg_ast.A_Const) and isinstance(node.rexpr.val, pg_ast.Integer):
                 return {"lit": {"value": {"int": {"value": -node.rexpr.val.ival}}}}
@@ -497,9 +578,20 @@ def _lower_expr(
     if isinstance(node, pg_ast.FuncCall):
         if node.over is not None:
             raise ValueError("window functions (OVER ...) are not supported in Flink lowering")
-        if node.agg_distinct:
-            raise ValueError("DISTINCT aggregates are not supported in Flink lowering")
         fname = _sval(node.funcname[-1]).lower()
+        if node.agg_distinct:
+            if fname == "count" and node.args:
+                inner_arg = _lower_expr(node.args[0], alias_map, outer_scopes, table_cols, table_types, ctes)
+                if node.agg_filter is not None:
+                    cond = _lower_expr(node.agg_filter, alias_map, outer_scopes, table_cols, table_types, ctes)
+                    inner_arg = {
+                        "caseWhen": {
+                            "arms": [{"when": cond, "then": inner_arg}],
+                            "else": {"lit": {"value": "null"}},
+                        }
+                    }
+                return {"agg": {"fn": "countDistinct", "arg": inner_arg}}
+            raise ValueError("DISTINCT aggregates other than COUNT(DISTINCT) are not supported in Flink lowering")
         # Lower `AGG(...) FILTER (WHERE cond)` → `AGG(CASE WHEN cond THEN ... ELSE ... END)`!
         if node.agg_filter is not None:
             cond = _lower_expr(node.agg_filter, alias_map, outer_scopes, table_cols, table_types, ctes)

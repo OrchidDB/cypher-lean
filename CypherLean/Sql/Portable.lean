@@ -704,6 +704,49 @@ partial def renderFn (d : Dialect) (m : Mapping) (ctx : AggCtx) (s : Stack) (nam
     pure ⟨cast s!"EXTRACT({field} FROM {x.sql})" "BIGINT", .int⟩
   | "now", [] | "current_timestamp", [] => pure ⟨"NOW()", .localdatetime⟩
   | "current_date", [] => pure ⟨"CURRENT_DATE", .date⟩
+  | "__pg_like", [a, b] => do
+    let xa ← render a; let xb ← render b
+    pure ⟨s!"({xa.sql} LIKE {xb.sql})", .bool⟩
+  | "__pg_ilike", [a, b] => do
+    let xa ← render a; let xb ← render b
+    pure ⟨s!"({xa.sql} ILIKE {xb.sql})", .bool⟩
+  | "__pg_concat", [a, b] => do
+    let xa ← render a; let xb ← render b
+    pure ⟨s!"({xa.sql} || {xb.sql})", .text⟩
+  | "__pg_jsonb_text", [a, b] => do
+    let xa ← render a; let xb ← render b
+    pure ⟨s!"({xa.sql} ->> {xb.sql})", .text⟩
+  | "__pg_jsonb_get", [a, b] => do
+    let xa ← render a; let xb ← render b
+    pure ⟨s!"({xa.sql} -> {xb.sql})", .text⟩
+  | "__pg_regex", [a, b] => do
+    let xa ← render a; let xb ← render b
+    pure ⟨s!"({xa.sql} ~ {xb.sql})", .bool⟩
+  | "__pg_iregex", [a, b] => do
+    let xa ← render a; let xb ← render b
+    pure ⟨s!"({xa.sql} ~* {xb.sql})", .bool⟩
+  | "jsonb_build_object", xs => do
+    let rs ← xs.mapM render
+    pure ⟨s!"JSONB_BUILD_OBJECT({comma (rs.map (·.sql))})", .text⟩
+  | "jsonb_typeof", [a] => do
+    let x ← render a; pure ⟨s!"JSONB_TYPEOF({x.sql})", .text⟩
+  | "split_part", [a, b, c] => do
+    let xa ← render a; let xb ← render b; let xc ← render c
+    pure ⟨s!"SPLIT_PART({xa.sql}, {xb.sql}, {xc.sql})", .text⟩
+  | "array_position", [a, b] => do
+    let xa ← render a; let xb ← render b
+    pure ⟨s!"ARRAY_POSITION({xa.sql}, {xb.sql})", .int⟩
+  | "cardinality", [a] => do
+    let x ← render a; pure ⟨s!"CARDINALITY({x.sql})", .int⟩
+  | "bool_or", [a] => do
+    let x ← render a; pure ⟨s!"BOOL_OR({x.sql})", .bool⟩
+  | "array_agg", [a] => do
+    let x ← render a; pure ⟨s!"ARRAY_AGG({x.sql})", .text⟩
+  | "jsonb_agg", [a] => do
+    let x ← render a; pure ⟨s!"JSONB_AGG({x.sql})", .text⟩
+  | "string_agg", [a, b] => do
+    let xa ← render a; let xb ← render b
+    pure ⟨s!"STRING_AGG({xa.sql}, {xb.sql})", .text⟩
   | "map", entries =>
     let some fields := mapFields entries | unsupported d "map with computed keys"
     let fields ← (normalizeFields fields).mapM fun (k, e) => do pure (k, ← render e)

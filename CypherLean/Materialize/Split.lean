@@ -272,7 +272,7 @@ partial def exprBeq : Sql.Expr → Sql.Expr → Bool
 
 /-- Plan a single `SELECT` item for Flink partial-aggregation + Postgres rollup.
 Returns `(flinkPartialAggs, postgresRollupExpr, sinkColumns)`. -/
-def decomposeAggItem (idx : Nat) (isGlobal : Bool)
+def decomposeAggItem (idx : Nat) (isGlobal : Bool) (allowCountDistinct : Bool)
     (groupKeys : List (Sql.Expr × String))
     (rewriteToFlink : Sql.Expr → Sql.Expr)
     (item : Sql.Expr × String) :
@@ -313,6 +313,18 @@ def decomposeAggItem (idx : Nat) (isGlobal : Bool)
           else
             .agg .sum (.col 0 0 col)
         some ([(.count (rewriteToFlink arg), col)], (pgExpr, outName),
+          [{ name := col, type := .int64, nullable := false }])
+      else none
+    | .agg .countDistinct arg =>
+      if allowCountDistinct && isFlinkSafeExpr arg then
+        let col := s!"__cntd_{idx}"
+        let pgExpr :=
+          if isGlobal then
+            .caseWhen [(.isNull (.agg .sum (.col 0 0 col)), .lit (.int 0))]
+              (.agg .sum (.col 0 0 col))
+          else
+            .agg .sum (.col 0 0 col)
+        some ([(.countDistinct (rewriteToFlink arg), col)], (pgExpr, outName),
           [{ name := col, type := .int64, nullable := false }])
       else none
     | .agg .sum arg =>
@@ -482,21 +494,21 @@ def pruneFlinkPlan (needed : List String) : FlinkPlan → FlinkPlan
     let aggCols := ag.flatMap fun (a, _) =>
       match a with
       | .countStar => []
-      | .count e | .sum e | .min e | .max e => colsAtPos 0 e
+      | .count e | .countDistinct e | .sum e | .min e | .max e => colsAtPos 0 e
     let childNeed := dedupList (rt :: gk.flatMap (fun (e, _) => colsAtPos 0 e) ++ aggCols)
     .tumbleAgg (pruneFlinkPlan childNeed input) rt sz gk ag
   | .windowAgg input rt sp gk ag =>
     let aggCols := ag.flatMap fun (a, _) =>
       match a with
       | .countStar => []
-      | .count e | .sum e | .min e | .max e => colsAtPos 0 e
+      | .count e | .countDistinct e | .sum e | .min e | .max e => colsAtPos 0 e
     let childNeed := dedupList (rt :: gk.flatMap (fun (e, _) => colsAtPos 0 e) ++ aggCols)
     .windowAgg (pruneFlinkPlan childNeed input) rt sp gk ag
   | .upsertAgg input gk ag =>
     let aggCols := ag.flatMap fun (a, _) =>
       match a with
       | .countStar => []
-      | .count e | .sum e | .min e | .max e => colsAtPos 0 e
+      | .count e | .countDistinct e | .sum e | .min e | .max e => colsAtPos 0 e
     let childNeed := dedupList (gk.flatMap (fun (e, _) => colsAtPos 0 e) ++ aggCols)
     .upsertAgg (pruneFlinkPlan childNeed input) gk ag
   | .dedup input pk rt kl => .dedup input pk rt kl
@@ -505,6 +517,86 @@ def pruneFlinkPlan (needed : List String) : FlinkPlan → FlinkPlan
       if needed.isEmpty then []
       else dedupList ((needed.filter (· != "__rn")) ++ pk ++ ob.map (·.1))
     .topN (pruneFlinkPlan childNeed input) pk ob lim
+
+/-! ## Parameterized filter, EXISTS semi/anti-join, and DISTINCT helpers -/
+
+/-- Match a residual equality filter `col = param` (or symmetric) on an absorbed column
+where the other side references no level-0 columns (e.g. a bind parameter `$1`). -/
+private def matchParamEq (absPositions : List Nat) (e : Sql.Expr) : Option (Nat × String × Sql.Expr) :=
+  match e with
+  | .cmp .eq (.col 0 p c) rhs =>
+    if absPositions.contains p && (collectLevel0Cols rhs).isEmpty then some (p, c, rhs) else none
+  | .cmp .eq lhs (.col 0 p c) =>
+    if absPositions.contains p && (collectLevel0Cols lhs).isEmpty then some (p, c, lhs) else none
+  | _ => none
+
+/-- Check whether an expression inside a level-1 subquery references only `(lvl=1, pos=0)` columns
+and uses only Flink-safe operators (no level-0 refs, no nested subqueries, no params). -/
+private partial def isPureLevel1FlinkSafe : Sql.Expr → Bool
+  | .col lvl pos _ => lvl == 1 && pos == 0
+  | .lit _ => true
+  | .cmp _ a b => isPureLevel1FlinkSafe a && isPureLevel1FlinkSafe b
+  | .arith _ a b => isPureLevel1FlinkSafe a && isPureLevel1FlinkSafe b
+  | .and a b => isPureLevel1FlinkSafe a && isPureLevel1FlinkSafe b
+  | .or a b => isPureLevel1FlinkSafe a && isPureLevel1FlinkSafe b
+  | .not a => isPureLevel1FlinkSafe a
+  | .isNull a => isPureLevel1FlinkSafe a
+  | .isNotNull a => isPureLevel1FlinkSafe a
+  | .caseWhen arms d =>
+    arms.all (fun (c, v) => isPureLevel1FlinkSafe c && isPureLevel1FlinkSafe v) && isPureLevel1FlinkSafe d
+  | .abs a => isPureLevel1FlinkSafe a
+  | .strPred _ a b => isPureLevel1FlinkSafe a && isPureLevel1FlinkSafe b
+  | _ => false
+
+/-- Shift `(lvl=1, pos=0, c)` to `(lvl=0, pos=0, c)` for a child Flink scan filter. -/
+private partial def shiftLevel1To0 : Sql.Expr → Sql.Expr
+  | .col 1 0 c => .col 0 0 c
+  | .cmp op a b => .cmp op (shiftLevel1To0 a) (shiftLevel1To0 b)
+  | .arith op a b => .arith op (shiftLevel1To0 a) (shiftLevel1To0 b)
+  | .and a b => .and (shiftLevel1To0 a) (shiftLevel1To0 b)
+  | .or a b => .or (shiftLevel1To0 a) (shiftLevel1To0 b)
+  | .not a => .not (shiftLevel1To0 a)
+  | .isNull a => .isNull (shiftLevel1To0 a)
+  | .isNotNull a => .isNotNull (shiftLevel1To0 a)
+  | .caseWhen arms d =>
+    .caseWhen (arms.map fun (c, v) => (shiftLevel1To0 c, shiftLevel1To0 v)) (shiftLevel1To0 d)
+  | .abs a => .abs (shiftLevel1To0 a)
+  | .strPred op a b => .strPred op (shiftLevel1To0 a) (shiftLevel1To0 b)
+  | e => e
+
+/-- Try to extract a correlated `EXISTS` / `NOT EXISTS` subquery into:
+`(isNot, childTable, corrPairs [(parentPos, parentCol, childCol)], pureChildPreds)`. -/
+private def extractCorrelatedExists (m : Mapping) (absPositions : List Nat) (e : Sql.Expr) :
+    Option (Bool × String × List (Nat × String × String) × List Sql.Expr) :=
+  let (isNot, subQ?) :=
+    match e with
+    | .exists q => (false, some q)
+    | .not (.exists q) => (true, some q)
+    | _ => (false, none)
+  match subQ? with
+  | some (.mk _ _ [.item (.table cTable)] cFilters none [] 0 none) =>
+    let cSm := tableStreamMeta m cTable
+    if cSm.kind == .static || cSm.primaryKey.isEmpty then none
+    else
+      let flat := cFilters.flatMap splitConjuncts
+      let rec classify (xs : List Sql.Expr) (corr : List (Nat × String × String)) (pureC : List Sql.Expr) :
+          Option (List (Nat × String × String) × List Sql.Expr) :=
+        match xs with
+        | [] => some (corr.reverse, pureC.reverse)
+        | x :: rest =>
+          match x with
+          | .cmp .eq (.col 0 p pc) (.col 1 0 cc) =>
+            if absPositions.contains p then classify rest ((p, pc, cc) :: corr) pureC else none
+          | .cmp .eq (.col 1 0 cc) (.col 0 p pc) =>
+            if absPositions.contains p then classify rest ((p, pc, cc) :: corr) pureC else none
+          | _ =>
+            if isPureLevel1FlinkSafe x then classify rest corr (shiftLevel1To0 x :: pureC)
+            else none
+      match classify flat [] [] with
+      | some (corr, pureC) =>
+        if corr.isEmpty then none else some (isNot, cTable, corr, pureC)
+      | none => none
+  | _ => none
 
 /-! ## Main splitter -/
 
@@ -576,7 +668,7 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
       --    - Static tables stay in PostgreSQL.
       let initState : FlinkPlan × List (Nat × String) × List String × List Sql.Expr × List (Nat × Sql.From) × Bool :=
         (planAfterDrive, [(drivePos, driveTable)], driveCols, remAfterDrive, [], false)
-      let (planAfterJoins, absorbedTbls, _, remFilters, remFromsRev, usedStreamJoin) :=
+      let (planAfterJoins, absorbedTbls, curColsAfterJoins, remFilters, remFromsRev, usedStreamJoin) :=
         indexed.foldl (fun (st : FlinkPlan × List (Nat × String) × List String × List Sql.Expr × List (Nat × Sql.From) × Bool) (entry : Nat × Sql.From) =>
           let (curPlan, absTbls, curCols, curRem, keptFroms, usedSJ) := st
           let (pos, f) := entry
@@ -755,20 +847,86 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
         ) initState
       let remFroms := remFromsRev.reverse
       let absPositions := absorbedTbls.map (·.1)
+      -- 3b. Absorb correlated `EXISTS` / `NOT EXISTS` into Flink streaming semi-join / anti-join!
+      --     `EXISTS` → INNER `streamJoin` against `upsertAgg(child, childKeys)` (1 row/key → exact multiplicity).
+      --     `NOT EXISTS` → LEFT `streamJoin` against `upsertAgg(child, childKeys)` + `WHERE __anti_i IS NULL`.
+      let (planAfterExists, remFilters, usedStreamJoin) :=
+        if cfg.allowMutableDrive || cfg.allowUpsertAgg then
+          (remFilters.zip (List.range remFilters.length)).foldl
+            (fun (acc : FlinkPlan × List Sql.Expr × Bool) (entry : Sql.Expr × Nat) =>
+              let (curP, keptF, usedSJ) := acc
+              let (e, idx) := entry
+              match extractCorrelatedExists m absPositions e with
+              | some (isNot, cTable, corrPairs, pureChildPreds) =>
+                let childKeys := dedupList (corrPairs.map fun (_, _, cc) => cc)
+                let baseChild := pureChildPreds.foldl (fun p cp => .filter cp p) (.scan cTable)
+                let nonNullChild := childKeys.foldl (fun p ck => .filter (.isNotNull (.col 0 0 ck)) p) baseChild
+                let childDedup := FlinkPlan.upsertAgg nonNullChild
+                  (childKeys.map fun ck => (.col 0 0 ck, ck))
+                  [(.countStar, "__ex_cnt")]
+                let onPreds := corrPairs.map fun (p, pc, cc) =>
+                  Sql.Expr.cmp .eq (.col 0 0 (matColName drivePos p pc)) (.col 0 1 cc)
+                let probeOut := curColsAfterJoins.map fun c => (c, c)
+                if !isNot then
+                  -- Streaming semi-join (rightOut = [] preserves left PK & row multiplicity!)
+                  let sj := FlinkPlan.streamJoin false curP childDedup onPreds probeOut []
+                  (sj, keptF, true)
+                else
+                  -- Streaming anti-join (LEFT JOIN + IS NULL on non-null build key)
+                  match childKeys.head? with
+                  | some firstCk =>
+                    let antiCol := s!"__anti_{idx}"
+                    let lj := FlinkPlan.streamJoin true curP childDedup onPreds probeOut [(firstCk, antiCol)]
+                    let filtered := FlinkPlan.filter (.isNull (.col 0 0 antiCol)) lj
+                    let projBack := FlinkPlan.project (curColsAfterJoins.map fun c => (.col 0 0 c, c)) filtered
+                    (projBack, keptF, true)
+                  | none => (curP, keptF ++ [e], usedSJ)
+              | none => (curP, keptF ++ [e], usedSJ))
+            (planAfterJoins, [], usedStreamJoin)
+        else
+          (planAfterJoins, remFilters, usedStreamJoin)
+      let planAfterJoins := planAfterExists
       let planIsAppendOnly := hasDriveWm && !usedStreamJoin
-      -- 4. Check for Tumble-Window Pre-Aggregation or Upsert Aggregation when all FROMs & WHEREs are absorbed.
+      -- Track positions that came from a `LEFT JOIN` (their columns are always nullable and not in PK).
+      let leftJoinedPositions : List Nat :=
+        indexed.filterMap fun (pos, f) =>
+          match f with
+          | .leftJoin _ _ => some pos
+          | _ => none
+      -- Check if all residual filters are simple equality predicates `col = param` on absorbed cols.
+      let paramEqMatches? : Option (List (Nat × String × Sql.Expr)) :=
+        if remFilters.isEmpty then some []
+        else remFilters.mapM (matchParamEq absPositions)
+      -- 4. Check for Tumble-Window Pre-Aggregation, Upsert Aggregation (including parameterized
+      --    `WHERE col = $1` folded into GROUP BY + `COUNT(DISTINCT)`), or Streaming `SELECT DISTINCT`.
       let aggSplit? : Option SplitPlan :=
         match groupBy with
         | some grpExprs =>
-          if remFroms.isEmpty && remFilters.isEmpty &&
+          let effWindow : Option WindowSpec :=
+            if !planIsAppendOnly || !remFilters.isEmpty then none
+            else
+              match cfg.windowSpec with
+              | some ws => some ws
+              | none => cfg.tumbleWindowMs.map WindowSpec.tumble
+          let canUseParamEq := effWindow.isNone && (cfg.allowUpsertAgg || !planIsAppendOnly) && paramEqMatches?.isSome
+          if remFroms.isEmpty && (remFilters.isEmpty || canUseParamEq) &&
              grpExprs.all (fun e => isFlinkSafeExpr e && exprOnlyUses absPositions.contains e) then
+            let paramEqs := paramEqMatches?.getD []
+            -- Extra equality-filter columns not already in `grpExprs` (folded into Flink GROUP BY!).
+            let extraParamExprs : List (Nat × String) :=
+              dedupList (paramEqs.filterMap fun (p, c, _) =>
+                let ce := Sql.Expr.col 0 p c
+                if grpExprs.any (exprBeq ce) then none else some (p, c))
+            let allGrpExprs : List Sql.Expr :=
+              grpExprs ++ extraParamExprs.map fun (p, c) => .col 0 p c
             let grpNamed : List (Sql.Expr × String) :=
-              (grpExprs.zip (List.range grpExprs.length)).map fun (e, i) => (e, s!"__g_{i}")
+              (allGrpExprs.zip (List.range allGrpExprs.length)).map fun (e, i) => (e, s!"__g_{i}")
             let flinkGrpKeys : List (Sql.Expr × String) :=
               grpNamed.map fun (e, n) => (rewriteAbsorbed e, n)
             let isGlobal := grpExprs.isEmpty
+            let allowCD := effWindow.isNone && (cfg.allowUpsertAgg || !planIsAppendOnly)
             let decomposed? := (items.zip (List.range items.length)).mapM fun (it, i) =>
-              decomposeAggItem i isGlobal grpNamed rewriteAbsorbed it
+              decomposeAggItem i isGlobal allowCD grpNamed rewriteAbsorbed it
             match decomposed? with
             | none => none
             | some parts =>
@@ -783,13 +941,15 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
                     | some (_, tblName) => lookupColSchema m tblName c
                     | none => (.text, true)
                   | _ => (.text, true)
-                { name := n, type := ty, nullable := nul }
-              let effWindow : Option WindowSpec :=
-                if !planIsAppendOnly then none
-                else
-                  match cfg.windowSpec with
-                  | some ws => some ws
-                  | none => cfg.tumbleWindowMs.map WindowSpec.tumble
+                -- Filter-equality columns are guarded by IS NOT NULL in Flink.
+                let isParamCol := paramEqs.any fun (pp, pc, _) => exprBeq e (.col 0 pp pc)
+                { name := n, type := ty, nullable := if isParamCol then false else nul }
+              -- Rewrite residual `col = param` filters to `__g_k = param` on the sink table!
+              let pgParamFilters : List Sql.Expr :=
+                paramEqs.filterMap fun (p, c, rhs) =>
+                  match grpNamed.find? (fun (ke, _) => exprBeq ke (.col 0 p c)) with
+                  | some (_, gName) => some (.cmp .eq (.col 0 0 gName) rhs)
+                  | none => none
               match effWindow with
               | some (.tumble sz) =>
                 if sz > 0 then
@@ -839,7 +999,11 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
                 else none
               | none =>
                 if cfg.allowUpsertAgg || !planIsAppendOnly then
-                  let rawFp := FlinkPlan.upsertAgg planAfterJoins flinkGrpKeys partialAggs
+                  -- Guard param-equality columns with IS NOT NULL (rows with NULL never match `col = $1`).
+                  let guardedInput := (dedupList (paramEqs.map fun (p, c, _) => (p, c))).foldl
+                    (fun acc (p, c) => .filter (.isNotNull (.col 0 0 (matColName drivePos p c))) acc)
+                    planAfterJoins
+                  let rawFp := FlinkPlan.upsertAgg guardedInput flinkGrpKeys partialAggs
                   let fp := if cfg.pruneColumns then pruneFlinkPlan [] rawFp else rawFp
                   let (pkCols, extraPkCols) :=
                     if grpNamed.isEmpty then
@@ -853,14 +1017,59 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
                     eventTimeCol := none
                     changelog := .upsert pkCols
                   }
-                  -- Already 1 row per group key in Flink `upsertAgg` → NO redundant GROUP BY in serving DB!
-                  let directItems := pgItems.map fun (e, n) => (stripRollupAgg e, n)
+                  -- When `grpExprs` is non-empty, there is at most 1 row per `(param, groupKey)` → direct read!
+                  -- When `grpExprs` is empty AND parameterized, keep `pgItems` (with `COALESCE(SUM(...), 0)`)
+                  -- so non-existent parameter values still return 1 row with `0` instead of 0 rows!
+                  let (finalPgItems, finalPgGroupBy) :=
+                    if isGlobal && !pgParamFilters.isEmpty then
+                      (pgItems, some [])
+                    else
+                      (pgItems.map fun (e, n) => (stripRollupAgg e, n), none)
                   let pgSelect : Sql.Select :=
-                    .mk distinct directItems [.item (.table cfg.sinkTable)] [] none orderBy offset limit
+                    .mk distinct finalPgItems [.item (.table cfg.sinkTable)] pgParamFilters finalPgGroupBy orderBy offset limit
                   some { flink := some (fp, sink), postgres := pgSelect }
                 else none
           else none
-        | none => none
+        | none =>
+          -- Streaming `SELECT DISTINCT` pushdown into Flink `upsertAgg` (when all projected cols are non-nullable)!
+          if distinct && remFroms.isEmpty && remFilters.isEmpty && !items.isEmpty &&
+             (cfg.allowUpsertAgg || !planIsAppendOnly) then
+            let allNonNullSafe := items.all fun (e, _) =>
+              match e with
+              | .col 0 p c =>
+                absPositions.contains p && !leftJoinedPositions.contains p &&
+                match absorbedTbls.find? (·.1 == p) with
+                | some (_, tblName) => !(lookupColSchema m tblName c).2
+                | none => false
+              | _ => false
+            if allNonNullSafe then
+              let grpNamed : List (Sql.Expr × String) :=
+                (items.zip (List.range items.length)).map fun ((e, _), i) => (e, s!"__d_{i}")
+              let flinkGrpKeys := grpNamed.map fun (e, n) => (rewriteAbsorbed e, n)
+              let grpSinkCols : List Column := grpNamed.map fun (e, n) =>
+                let ty := match e with
+                  | .col 0 p c =>
+                    match absorbedTbls.find? (·.1 == p) with
+                    | some (_, tblName) => (lookupColSchema m tblName c).1
+                    | none => .text
+                  | _ => .text
+                { name := n, type := ty, nullable := false }
+              let rawFp := FlinkPlan.upsertAgg planAfterJoins flinkGrpKeys []
+              let fp := if cfg.pruneColumns then pruneFlinkPlan [] rawFp else rawFp
+              let pkCols := grpNamed.map (·.2)
+              let sink : SinkSpec := {
+                tableName := cfg.sinkTable
+                columns := grpSinkCols
+                primaryKey := pkCols
+                eventTimeCol := none
+                changelog := .upsert pkCols
+              }
+              let pgItems := (items.zip grpNamed).map fun ((_, outName), (_, dName)) => (.col 0 0 dName, outName)
+              let pgSelect : Sql.Select :=
+                .mk false pgItems [.item (.table cfg.sinkTable)] [] none orderBy offset limit
+              some { flink := some (fp, sink), postgres := pgSelect }
+            else none
+          else none
       match aggSplit? with
       | some sp => sp
       | none =>
@@ -871,12 +1080,6 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
           remFroms.flatMap (fun (_, f) => collectFromCols f) ++
           (groupBy.getD []).flatMap collectLevel0Cols
         let absorbedRefs := referencedCols.filter fun (p, _) => absPositions.contains p
-        -- Track positions that came from a `LEFT JOIN` (their columns are always nullable and not in PK).
-        let leftJoinedPositions : List Nat :=
-          indexed.filterMap fun (pos, f) =>
-            match f with
-            | .leftJoin _ _ => some pos
-            | _ => none
         -- Synthesize extra metadata columns:
         -- - If `usedStreamJoin`: carry PKs of non-left-joined absorbed tables so Flink can maintain a composite upsert PK.
         -- - Otherwise: carry PKs of absorbed appendStreams (and the driving table) + event_time if present.
@@ -903,28 +1106,36 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
                 | some (_, tblName) => lookupColSchema m tblName c
                 | none => (.text, true)
             { name := mc, type := ty, nullable := nul || leftJoinedPositions.contains p }
-        -- Push unfiltered `ORDER BY ... LIMIT K` (K ≤ 200) into Flink `TopN`!
-        let topNOrd? : Option (List (String × GraphIR.SortDir) × Nat) :=
-          if cfg.pushTopN && !distinct && remFroms.isEmpty && remFilters.isEmpty &&
+        -- Push global OR partitioned `ORDER BY ... LIMIT K` (K ≤ 200) into Flink `TopN`!
+        -- When `remFilters` are pure equality predicates `col = $1`, partition by those columns
+        -- (with an IS NOT NULL guard) so Flink maintains only K rows per partition key!
+        let topNOrd? : Option (List String × List (String × GraphIR.SortDir) × Nat) :=
+          if cfg.pushTopN && !distinct && remFroms.isEmpty && paramEqMatches?.isSome &&
              groupBy.isNone && offset == 0 && !orderBy.isEmpty then
             match limit with
             | some lim =>
               if lim > 0 && lim <= 200 then
+                let partCols := dedupList ((paramEqMatches?.getD []).map fun (p, c, _) => matColName drivePos p c)
                 match orderBy.mapM (fun (ord, dir, _) =>
                   match items[ord]? with
                   | some (.col 0 p c, _) =>
                     if absPositions.contains p then some (matColName drivePos p c, dir) else none
                   | _ => none) with
-                | some ob => some (ob, lim)
+                | some ob => some (partCols, ob, lim)
                 | none => none
               else none
             | none => none
           else none
         let (rawFp, sinkCols) : FlinkPlan × List Column :=
           match topNOrd? with
-          | some (ob, lim) =>
-            (FlinkPlan.topN rawProjFp [] ob lim,
-             baseSinkCols ++ [{ name := "__rn", type := .int64, nullable := false }])
+          | some (partCols, ob, lim) =>
+            let guardedProj := partCols.foldl
+              (fun acc pc => .filter (.isNotNull (.col 0 0 pc)) acc)
+              rawProjFp
+            let adjCols := baseSinkCols.map fun col =>
+              if partCols.contains col.name then { col with nullable := false } else col
+            (FlinkPlan.topN guardedProj partCols ob lim,
+             adjCols ++ [{ name := "__rn", type := .int64, nullable := false }])
           | none => (rawProjFp, baseSinkCols)
         let flinkPlan := if cfg.pruneColumns then pruneFlinkPlan (sinkCols.map (·.name)) rawFp else rawFp
         let inferredSinkMeta := (flinkPlan.inferMeta m).toOption
