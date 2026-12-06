@@ -654,6 +654,44 @@ private structure CoalescedSink where
   /-- Optional filter predicates already peeled when this sink is a `project` over a `filter`-stack. -/
   hasDisjunctiveMerge : Bool := false
 
+/-- Simplify `p1 OR p2` using integer range subsumption and syntactic equality.
+Returns `(mergedPred, needP1Residual, needP2Residual)`:
+when `p1` subsumes `p2` (e.g. `amount > 35 OR amount >= 60 → amount > 35`),
+`needP1Residual = false` so Query 1 drops its redundant residual `WHERE`! -/
+def simplifyOr (p1 p2 : Sql.Expr) : Sql.Expr × Bool × Bool :=
+  if sqlExprBeq p1 p2 then (p1, false, false)
+  else
+    match p1, p2 with
+    | .cmp .gt e1 (.lit (.int a)), .cmp .gt e2 (.lit (.int b)) =>
+      if sqlExprBeq e1 e2 then
+        if a ≤ b then (p1, false, true) else (p2, true, false)
+      else (.or p1 p2, true, true)
+    | .cmp .gt e1 (.lit (.int a)), .cmp .ge e2 (.lit (.int b)) =>
+      if sqlExprBeq e1 e2 then
+        if a < b then (p1, false, true) else (p2, true, false)
+      else (.or p1 p2, true, true)
+    | .cmp .ge e1 (.lit (.int a)), .cmp .gt e2 (.lit (.int b)) =>
+      if sqlExprBeq e1 e2 then
+        if a ≤ b then (p1, false, true) else (p2, true, false)
+      else (.or p1 p2, true, true)
+    | .cmp .ge e1 (.lit (.int a)), .cmp .ge e2 (.lit (.int b)) =>
+      if sqlExprBeq e1 e2 then
+        if a ≤ b then (p1, false, true) else (p2, true, false)
+      else (.or p1 p2, true, true)
+    | .cmp .lt e1 (.lit (.int a)), .cmp .lt e2 (.lit (.int b)) =>
+      if sqlExprBeq e1 e2 then
+        if b ≤ a then (p1, false, true) else (p2, true, false)
+      else (.or p1 p2, true, true)
+    | .cmp .le e1 (.lit (.int a)), .cmp .le e2 (.lit (.int b)) =>
+      if sqlExprBeq e1 e2 then
+        if b ≤ a then (p1, false, true) else (p2, true, false)
+      else (.or p1 p2, true, true)
+    | _, _ => (.or p1 p2, true, true)
+
+/-- Check if every group-key expression in `sub` appears in `sup`. -/
+private def groupKeysSubset (sub sup : List (Sql.Expr × String)) : Bool :=
+  sub.all fun (e, _) => sup.any fun (e', _) => sqlExprBeq e e'
+
 /-- Try to merge a candidate `(candPlan, candSink, candPg)` into an existing `CoalescedSink`
 at index `idx`, returning the updated `CoalescedSink`, updated `candPg`, and optional
 extra `WHERE` predicate to push into earlier queries that already point at `existing`. -/
@@ -677,17 +715,19 @@ private def tryCoalesceSink (cfg : MultiSplitConfig) (m : Mapping)
       if flinkPlanBeq base1 base2 then
         match conjoinExprs ps1, conjoinExprs ps2 with
         | some p1, some p2 =>
-          let combinedPred := Sql.Expr.or p1 p2
+          let (combinedPred, need1, need2) := simplifyOr p1 p2
           let mergedProj0 := mergeProjItems proj1 proj2
           let mergedCols0 := mergeSinkCols existing.sink.columns candSink.columns
-          let (mergedProj1, mergedCols1) := ensureCarriedCols m p1 mergedProj0 mergedCols0
-          let (mergedProj2, mergedCols2) := ensureCarriedCols m p2 mergedProj1 mergedCols1
+          let (mergedProj1, mergedCols1) :=
+            if need1 then ensureCarriedCols m p1 mergedProj0 mergedCols0 else (mergedProj0, mergedCols0)
+          let (mergedProj2, mergedCols2) :=
+            if need2 then ensureCarriedCols m p2 mergedProj1 mergedCols1 else (mergedProj1, mergedCols1)
           let mergedSink := { existing.sink with columns := mergedCols2 }
           let mergedPlan := FlinkPlan.project mergedProj2 (.filter combinedPred base1)
-          let candPg' := rewriteResidualSelect candSink.tableName existing.sink.tableName [] [p2] candPg
-          -- If `existing` was not previously disjunctively merged, earlier queries also need `p1` in Postgres WHERE.
-          let extraForExisting := if existing.hasDisjunctiveMerge then [] else [p1]
-          some ({ plan := mergedPlan, sink := mergedSink, hasDisjunctiveMerge := true },
+          let candExtra := if need2 then [p2] else []
+          let candPg' := rewriteResidualSelect candSink.tableName existing.sink.tableName [] candExtra candPg
+          let extraForExisting := if need1 && !existing.hasDisjunctiveMerge then [p1] else []
+          some ({ plan := mergedPlan, sink := mergedSink, hasDisjunctiveMerge := existing.hasDisjunctiveMerge || need1 },
                 candPg', extraForExisting)
         | none, some p2 =>
           -- `existing` is unfiltered `base1`, `cand` is `filter p2 base1` → reuse unfiltered sink + Postgres `WHERE p2`!
@@ -712,37 +752,56 @@ private def tryCoalesceSink (cfg : MultiSplitConfig) (m : Mapping)
             if flinkPlanBeq tBase1 tBase2 then
               match conjoinExprs ps1, conjoinExprs ps2 with
               | some pred1, some pred2 =>
-                let combinedPred := Sql.Expr.or pred1 pred2
+                let (combinedPred, need1, need2) := simplifyOr pred1 pred2
                 let mergedJoin := FlinkPlan.temporalJoin l1 (.filter combinedPred tBase1) b1 rt1 pk1 bk1 ex1 po1 bo1
                 let mergedProj0 := mergeProjItems proj1 proj2
                 let mergedCols0 := mergeSinkCols existing.sink.columns candSink.columns
-                let (mergedProj1, mergedCols1) := ensureCarriedCols m pred1 mergedProj0 mergedCols0
-                let (mergedProj2, mergedCols2) := ensureCarriedCols m pred2 mergedProj1 mergedCols1
+                let (mergedProj1, mergedCols1) :=
+                  if need1 then ensureCarriedCols m pred1 mergedProj0 mergedCols0 else (mergedProj0, mergedCols0)
+                let (mergedProj2, mergedCols2) :=
+                  if need2 then ensureCarriedCols m pred2 mergedProj1 mergedCols1 else (mergedProj1, mergedCols1)
                 let mergedSink := { existing.sink with columns := mergedCols2 }
-                let candPg' := rewriteResidualSelect candSink.tableName existing.sink.tableName [] [pred2] candPg
-                let extraForExisting := if existing.hasDisjunctiveMerge then [] else [pred1]
-                some ({ plan := .project mergedProj2 mergedJoin, sink := mergedSink, hasDisjunctiveMerge := true },
+                let candExtra := if need2 then [pred2] else []
+                let candPg' := rewriteResidualSelect candSink.tableName existing.sink.tableName [] candExtra candPg
+                let extraForExisting := if need1 && !existing.hasDisjunctiveMerge then [pred1] else []
+                some ({ plan := .project mergedProj2 mergedJoin, sink := mergedSink, hasDisjunctiveMerge := existing.hasDisjunctiveMerge || need1 },
                       candPg', extraForExisting)
               | _, _ => none
             else none
           else none
         | _, _ => none
     else none
-  -- Case 2: Both are `tumbleAgg` on the SAME `(input, timeCol, windowSizeMs, groupKeys)` → Merge PartialAggs!
+  -- Case 2: Both are `tumbleAgg` on the SAME `(input, timeCol)`:
+  --   Supports BOTH **Window-Size GCD Coalescing** (`Nat.gcd sz1 sz2`, e.g. 60s + 300s → 60s)
+  --   AND **Group-Key Subsumption** (`gk1 ⊆ gk2` or `gk2 ⊆ gk1`, e.g. `(user_id)` + `(user_id, region)` → `(user_id, region)`)!
   | .tumbleAgg in1 rt1 sz1 gk1 ag1, .tumbleAgg in2 rt2 sz2 gk2 ag2 =>
-    if rt1 == rt2 && sz1 == sz2 && flinkPlanBeq in1 in2 && sqlNamedExprListBeq gk1 gk2 then
+    let gSz := Nat.gcd sz1 sz2
+    let keysCompatible := groupKeysSubset gk2 gk1 || groupKeysSubset gk1 gk2
+    if rt1 == rt2 && gSz > 0 && flinkPlanBeq in1 in2 && keysCompatible then
+      -- Build the finer group-key list by keeping `gk1`'s names intact and appending any new keys from `gk2`.
+      let (mergedGks, keyRenames, colsAfterKeys) :=
+        gk2.foldl (fun (accGks, accRen, accCols) (e2, name2) =>
+          match accGks.find? (fun (e1, _) => sqlExprBeq e1 e2) with
+          | some (_, name1) =>
+            let accRen' := if name1 == name2 then accRen else (name2, name1) :: accRen
+            (accGks, accRen', accCols)
+          | none =>
+            let freshName :=
+              if accGks.any (·.2 == name2) then s!"{name2}_k{accGks.length}" else name2
+            let accRen' := if freshName == name2 then accRen else (name2, freshName) :: accRen
+            let colSchema :=
+              (candSink.columns.find? (·.name == name2)).map (fun c => { c with name := freshName })
+              |>.getD { name := freshName, type := .text, nullable := true }
+            (accGks ++ [(e2, freshName)], accRen', accCols ++ [colSchema]))
+          (gk1, [], existing.sink.columns)
       -- Deduplicate identical PartialAggs; rename any colliding output names from `ag2`.
-      let initState : List (PartialAgg × String) × List (String × String) × List Column :=
-        (ag1, [], existing.sink.columns)
-      let (mergedAggs, renames, mergedCols) :=
+      let (mergedAggs, aggRenames, mergedCols) :=
         ag2.foldl (fun (accAggs, accRen, accCols) (pa, name2) =>
           match accAggs.find? (fun (pa1, _) => partialAggBeq pa1 pa) with
           | some (_, name1) =>
-            -- Already computed by `existing`! Just point Query 2 to `name1`.
             let accRen' := if name1 == name2 then accRen else (name2, name1) :: accRen
             (accAggs, accRen', accCols)
           | none =>
-            -- New aggregate: ensure its name doesn't collide with existing names.
             let freshName :=
               if accAggs.any (·.2 == name2) then s!"{name2}_m{accAggs.length}" else name2
             let accRen' := if freshName == name2 then accRen else (name2, freshName) :: accRen
@@ -750,10 +809,11 @@ private def tryCoalesceSink (cfg : MultiSplitConfig) (m : Mapping)
               (candSink.columns.find? (·.name == name2)).map (fun c => { c with name := freshName })
               |>.getD { name := freshName, type := .int64, nullable := true }
             (accAggs ++ [(pa, freshName)], accRen', accCols ++ [colSchema]))
-          initState
-      let mergedPlan := FlinkPlan.tumbleAgg in1 rt1 sz1 gk1 mergedAggs
-      let mergedSink := { existing.sink with columns := mergedCols }
-      let candPg' := rewriteResidualSelect candSink.tableName existing.sink.tableName renames [] candPg
+          (ag1, keyRenames, colsAfterKeys)
+      let mergedPlan := FlinkPlan.tumbleAgg in1 rt1 gSz mergedGks mergedAggs
+      let mergedPk := ["window_start", "window_end"] ++ mergedGks.map (·.2)
+      let mergedSink := { existing.sink with columns := mergedCols, primaryKey := mergedPk }
+      let candPg' := rewriteResidualSelect candSink.tableName existing.sink.tableName aggRenames [] candPg
       some ({ existing with plan := mergedPlan, sink := mergedSink }, candPg', [])
     else none
   | _, _ => none
@@ -771,6 +831,7 @@ def compileMultiQuery (cfg : MultiSplitConfig) (m : Mapping) (queries : List Sql
         windowSpec := cfg.windowSpec
         allowUpsertAgg := cfg.allowUpsertAgg
         allowStreamToStreamJoin := cfg.allowStreamToStreamJoin
+        pruneColumns := false
       }
       (i, splitSelect qCfg m q)
   -- Step 2: Coalesce compatible sinks (column-union, disjunctive filter, tumble-window agg merging).
@@ -808,9 +869,10 @@ def compileMultiQuery (cfg : MultiSplitConfig) (m : Mapping) (queries : List Sql
           let pg' := rewriteResidualSelect sink.tableName newSinkName [] [] sp.postgres
           (sinks.push { plan := fp, sink := renamedSink }, pgs.push (some newIdx, pg')))
       (initSinks, initPgs)
-  -- Step 3: Intern all coalesced sink plans into one shared `FlinkDag` (CSE!).
+  -- Step 3: Run projection pushdown (`pruneFlinkPlan`) on each coalesced sink, then intern into `FlinkDag` (CSE!).
   let dag := finalSinks.foldl (fun (d : FlinkDag) (cs : CoalescedSink) =>
-    let (d1, nodeId) := d.insertPlan cs.plan
+    let prunedPlan := pruneFlinkPlan (cs.sink.columns.map (·.name)) cs.plan
+    let (d1, nodeId) := d.insertPlan prunedPlan
     { d1 with sinks := d1.sinks ++ [{ nodeId, spec := cs.sink }] }) {}
   { dag, postgresQueries := finalPgs.toList.map (·.2) }
 

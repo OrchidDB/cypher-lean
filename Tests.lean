@@ -1330,14 +1330,15 @@ def partialMaterializationRegressions : IO Unit := do
       s!"expected ordered Postgres upsert (len={pgUpserted.length}) to match Flink dedup (len={flinkDeduped.length})"
 
     -- 12) Multi-Target Sinks & Residual Query Engines:
-    --     (a) Flink → Apache Iceberg v2 → DuckDB (`iceberg_scan`)
+    --     (a) Flink → Apache Iceberg v2 → DuckDB (`iceberg_scan`, append-only `write.upsert.enabled = false`, `PARTITIONED BY`)
     let rendDuck ← Materialize.renderMultiSplitPlanFor (.icebergDuckdb "lake" "s3://bucket/wh") m mp
     let duckFlinkDdl := String.intercalate "\n" rendDuck.flinkSinkDDLs
     let duckTargetDdl := String.intercalate "\n" rendDuck.postgresSinkDDLs
     require ((duckFlinkDdl.splitOn "'connector' = 'iceberg'").length >= 2 &&
       (duckFlinkDdl.splitOn "'format-version' = '2'").length >= 2 &&
-      (duckFlinkDdl.splitOn "'write.upsert.enabled' = 'true'").length >= 2)
-      s!"expected Iceberg v2 sink DDL for DuckDB:\n{duckFlinkDdl}"
+      (duckFlinkDdl.splitOn "'write.upsert.enabled' = 'false'").length >= 2 &&
+      (duckFlinkDdl.splitOn "PARTITIONED BY").length >= 2)
+      s!"expected append-only Iceberg v2 partitioned sink DDL for DuckDB:\n{duckFlinkDdl}"
     require ((duckTargetDdl.splitOn "iceberg_scan('s3://bucket/wh/").length >= 2)
       s!"expected DuckDB iceberg_scan view DDL:\n{duckTargetDdl}"
     --     (b) Flink → Apache Iceberg v2 → Trino
@@ -1347,22 +1348,63 @@ def partialMaterializationRegressions : IO Unit := do
     require ((trinoFlinkDdl.splitOn "'catalog-database' = 'analytics'").length >= 2 &&
       (trinoTargetDdl.splitOn "\"iceberg\".\"analytics\"").length >= 2)
       s!"expected Trino Iceberg catalog DDL:\n{trinoFlinkDdl}\n{trinoTargetDdl}"
-    --     (c) Flink → Kafka / Upsert-Kafka → ksqlDB (`CREATE STREAM` + `CREATE TABLE` + `EMIT CHANGES`)
-    let rendKsql ← Materialize.renderMultiSplitPlanFor (.kafkaKsql "kafka:9092" "mat_") m mp
+    --     (c) Flink → Kafka / Upsert-Kafka → ksqlDB (`CREATE STREAM` + `CREATE TABLE` + `EMIT CHANGES` + Avro)
+    let rendKsql ← Materialize.renderMultiSplitPlanFor (.kafkaKsql "kafka:9092" "mat_" .avro) m mp
     let ksqlFlinkDdl := String.intercalate "\n" rendKsql.flinkSinkDDLs
     let ksqlTargetDdl := String.intercalate "\n" rendKsql.postgresSinkDDLs
     let ksqlQuery0 := rendKsql.postgresQuerySQLs.headD ""
     require ((ksqlFlinkDdl.splitOn "'connector' = 'kafka'").length >= 2 &&
+      (ksqlFlinkDdl.splitOn "'format' = 'avro-confluent'").length >= 2 &&
       (ksqlTargetDdl.splitOn "CREATE STREAM").length >= 2 &&
+      (ksqlTargetDdl.splitOn "VALUE_FORMAT = 'AVRO'").length >= 2 &&
       (ksqlQuery0.splitOn "EMIT CHANGES").length >= 2)
-      s!"expected Kafka + ksqlDB STREAM DDL & EMIT CHANGES query:\n{ksqlFlinkDdl}\n{ksqlTargetDdl}\n{ksqlQuery0}"
-    --     Upsert aggregation sink → `'connector' = 'upsert-kafka'` + ksqlDB `CREATE TABLE`!
+      s!"expected Kafka Avro + ksqlDB STREAM DDL & EMIT CHANGES query:\n{ksqlFlinkDdl}\n{ksqlTargetDdl}\n{ksqlQuery0}"
+    --     Upsert aggregation sink → `'connector' = 'upsert-kafka'` + ksqlDB `CREATE TABLE` + NO redundant GROUP BY!
     let spUpsertKsql := Materialize.splitSelect
       { sinkTable := "mat_upsert_ksql", allowUpsertAgg := true } m qTumble
     let rendUpsertKsql ← Materialize.renderSplitPlanFor (.kafkaKsql "kafka:9092" "up_") m spUpsertKsql
     require (((rendUpsertKsql.flinkSinkDDL.getD "").splitOn "'connector' = 'upsert-kafka'").length >= 2 &&
-      ((rendUpsertKsql.postgresSinkDDL.getD "").splitOn "CREATE TABLE").length >= 2)
-      s!"expected upsert-kafka + ksqlDB CREATE TABLE for updating sink:\n{rendUpsertKsql.flinkSinkDDL.getD ""}\n{rendUpsertKsql.postgresSinkDDL.getD ""}"
+      ((rendUpsertKsql.postgresSinkDDL.getD "").splitOn "CREATE TABLE").length >= 2 &&
+      (rendUpsertKsql.postgresQuerySQL.splitOn "GROUP BY").length == 1)
+      s!"expected upsert-kafka + ksqlDB CREATE TABLE with NO redundant GROUP BY:\n{rendUpsertKsql.flinkSinkDDL.getD ""}\n{rendUpsertKsql.postgresQuerySQL}"
+
+    -- 13) Efficiency Optimizations Verification:
+    --     (a) Range subsumption: `(amount > 35) OR (amount >= 60)` simplified to `amount > 35`,
+    --         and Q1 drops its redundant residual `WHERE` in Postgres!
+    require ((stmtSet.splitOn " OR ").length == 1)
+      s!"expected disjunctive range `(amount > 35) OR (amount >= 60)` to simplify without OR:\n{stmtSet}"
+    require (((rendMq.postgresQuerySQLs[0]?.getD "").splitOn "WHERE").length == 1 &&
+      ((rendMq.postgresQuerySQLs[1]?.getD "").splitOn "WHERE").length >= 2)
+      s!"expected Q1 to drop redundant WHERE and Q2 to keep WHERE:\nQ1: {rendMq.postgresQuerySQLs[0]?.getD ""}\nQ2: {rendMq.postgresQuerySQLs[1]?.getD ""}"
+    --     (b) Projection pushdown: unused `updated_at` pruned from `temporalJoin` output!
+    require ((stmtSet.splitOn "__t1_updated_at").length == 1)
+      s!"expected projection pushdown to prune unused __t1_updated_at from temporalJoin:\n{stmtSet}"
+    --     (c) Flink SET runtime tuning hints + JDBC batching + Postgres auto-index!
+    require ((stmtSet.splitOn "table.exec.mini-batch.enabled").length >= 2 &&
+      (stmtSet.splitOn "TWO_PHASE").length >= 2 &&
+      (stmtSet.splitOn "table.exec.source.idle-timeout").length >= 2)
+      s!"expected Flink SET runtime hints in statement set:\n{stmtSet}"
+    let pgSinkAll := String.intercalate "\n" rendMq.postgresSinkDDLs
+    require ((pgSinkAll.splitOn "CREATE INDEX IF NOT EXISTS").length >= 2)
+      s!"expected Postgres auto-index on residual filter/group column:\n{pgSinkAll}"
+    let flinkSinkAll := String.intercalate "\n" rendMq.flinkSinkDDLs
+    require ((flinkSinkAll.splitOn "sink.buffer-flush.max-rows").length >= 2)
+      s!"expected JDBC buffer-flush batching options:\n{flinkSinkAll}"
+    --     (d) Group-key subsumption: `GROUP BY user_id` + `GROUP BY user_id, users.name`
+    --         coalesce into ONE shared tumble-window sink and BOTH match batch SQL!
+    let qFine : Sql.Select :=
+      .mk false
+        [(.col 0 0 "user_id", "uid"), (.col 0 1 "name", "uname"), (.countStar, "cnt")]
+        [.item (.table "orders"), .item (.table "users")]
+        [.cmp .eq (.col 0 0 "user_id") (.col 0 1 "id")]
+        (some [.col 0 0 "user_id", .col 0 1 "name"])
+        [(0, .asc, .last)] 0 none
+    let mpSub := Materialize.compileMultiQuery
+      { sinkPrefix := "mat_sub_", tumbleWindowMs := some 60000 } m [qMq3, qFine]
+    require (mpSub.dag.sinks.length == 1)
+      s!"expected coarse + fine GROUP BY tumble queries to coalesce into 1 sink, got {mpSub.dag.sinks.length}"
+    require (Materialize.evalMultiSplitAt m db tsOf none mpSub == [qMq3, qFine].map (Sql.evalQuery db))
+      "group-key subsumption coalesced DAG did not match batch SQL for both queries"
 
 def main : IO Unit := do
   let parser ← fixtures "tests/golden/parser.jsonl"

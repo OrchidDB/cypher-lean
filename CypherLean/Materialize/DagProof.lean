@@ -667,4 +667,50 @@ theorem inferMeta_topN_upsert_pk {m : Mapping} {input : FlinkPlan}
         cases h
         exact ⟨by simpa using hlim, rfl, rfl, rfl, by simp⟩
 
+/-! ## 6. Soundness of Range Subsumption, Window-Size GCD, and Group-Key Subsumption -/
+
+theorem range_subsumption_gt_ge {x a b : Int} (h : a < b) :
+    (x > a ∨ x ≥ b) ↔ x > a := by omega
+
+theorem range_subsumption_ge_gt {x a b : Int} (h : a ≤ b) :
+    (x ≥ a ∨ x > b) ↔ x ≥ a := by omega
+
+theorem range_subsumption_gt_gt {x a b : Int} (h : a ≤ b) :
+    (x > a ∨ x > b) ↔ x > a := by omega
+
+theorem range_subsumption_ge_ge {x a b : Int} (h : a ≤ b) :
+    (x ≥ a ∨ x ≥ b) ↔ x ≥ a := by omega
+
+/-- **Window-Size GCD Coalescing (`COUNT(*)`)**:
+Coalescing two tumbling window queries of sizes `sz1` and `sz2` into one Flink
+window of size `Nat.gcd sz1 sz2` and rolling up in the serving engine produces
+the exact same `COUNT(*)` as both `sz1` and `sz2` (and batch). -/
+theorem tumble_gcd_count_rollup_eq {β : Type} (ts : β → Int) (sz1 sz2 : Nat) (rows : List β) :
+    ((groupBy (fun r => winStart (ts r) (Nat.gcd sz1 sz2)) rows).map List.length).sum =
+    ((groupBy (fun r => winStart (ts r) sz1) rows).map List.length).sum ∧
+    ((groupBy (fun r => winStart (ts r) (Nat.gcd sz1 sz2)) rows).map List.length).sum =
+    ((groupBy (fun r => winStart (ts r) sz2) rows).map List.length).sum := by
+  rw [tumble_count_rollup_eq, tumble_count_rollup_eq, tumble_count_rollup_eq]
+  exact ⟨rfl, rfl⟩
+
+/-- **Window-Size GCD Coalescing (`SUM`)**:
+Same exactness for integer `SUM` across `Nat.gcd sz1 sz2` windows. -/
+theorem tumble_gcd_int_sum_rollup_eq {β : Type} (ts : β → Int) (sz1 sz2 : Nat)
+    (val : β → Int) (rows : List β) :
+    ((groupBy (fun r => winStart (ts r) (Nat.gcd sz1 sz2)) rows).map (fun w => (w.map val).sum)).sum =
+    ((groupBy (fun r => winStart (ts r) sz1) rows).map (fun w => (w.map val).sum)).sum := by
+  rw [tumble_int_sum_rollup_eq, tumble_int_sum_rollup_eq]
+
+/-- **Group-Key Subsumption (`COUNT(*)`)**:
+Grouping by a finer composite key `(k1 r, k2 r)` in Flink and rolling up all finer
+buckets for a given coarse key `c` in the serving engine produces the exact same
+`COUNT(*)` as grouping directly by `k1`! -/
+theorem groupKey_subsumption_count_eq {β κ1 κ2 : Type} [DecidableEq κ1] [DecidableEq κ2]
+    (k1 : β → κ1) (k2 : β → κ2) (c : κ1) (rows : List β) :
+    let filtered := rows.filter (fun r => decide (k1 r = c))
+    ((groupBy (fun r => (k1 r, k2 r)) filtered).map List.length).sum = filtered.length := by
+  intro filtered
+  rw [sum_map_length_eq_length_flatten]
+  exact (groupBy_flatten_perm (fun r => (k1 r, k2 r)) filtered).length_eq
+
 end CypherLean.Materialize

@@ -251,6 +251,50 @@ def renderFlinkSourceDDL (tbl : Table) (connector : String := "kafka") : String 
   let body := String.intercalate ",\n" (colDefs ++ wmDef ++ pkDef)
   s!"CREATE TABLE {backtick tbl.name} (\n{body}\n) WITH (\n  'connector' = '{connector}'\n);"
 
+/-- Wire format for Kafka / Upsert-Kafka sinks and ksqlDB. -/
+inductive KafkaFormat where
+  | json
+  | avro
+  | protobuf
+  deriving Repr, DecidableEq
+
+def KafkaFormat.flinkFormat : KafkaFormat → String
+  | .json => "json"
+  | .avro => "avro-confluent"
+  | .protobuf => "protobuf"
+
+def KafkaFormat.ksqlFormat : KafkaFormat → String
+  | .json => "JSON"
+  | .avro => "AVRO"
+  | .protobuf => "PROTOBUF"
+
+/-- Flink SQL runtime execution tuning hints emitted before `BEGIN STATEMENT SET`. -/
+structure FlinkTuningConfig where
+  miniBatchEnabled : Bool := true
+  miniBatchLatency : String := "1 s"
+  miniBatchSize : Nat := 5000
+  twoPhaseAgg : Bool := true
+  sourceIdleTimeout : Option String := some "10 s"
+  jdbcFlushMaxRows : Nat := 5000
+  jdbcFlushInterval : String := "1s"
+  deriving Repr, DecidableEq
+
+/-- Render Flink `SET` runtime hints (mini-batching, local-global two-phase aggregation,
+and idle-source watermark timeout). -/
+def renderFlinkTuningHints (cfg : FlinkTuningConfig := {}) : List String :=
+  let mb := if cfg.miniBatchEnabled then
+      [s!"SET 'table.exec.mini-batch.enabled' = 'true';",
+       s!"SET 'table.exec.mini-batch.allow-latency' = '{cfg.miniBatchLatency}';",
+       s!"SET 'table.exec.mini-batch.size' = '{cfg.miniBatchSize}';"]
+    else []
+  let tp := if cfg.twoPhaseAgg then
+      ["SET 'table.optimizer.agg-phase-strategy' = 'TWO_PHASE';"]
+    else []
+  let idle := match cfg.sourceIdleTimeout with
+    | some t => [s!"SET 'table.exec.source.idle-timeout' = '{t}';"]
+    | none => []
+  mb ++ tp ++ idle
+
 /-- Target storage & residual query engine paired with Apache Flink SQL:
 - `postgres`: Flink JDBC sink → PostgreSQL residual queries
 - `icebergDuckdb`: Flink Apache Iceberg v2 sink → DuckDB Iceberg connector residual queries
@@ -260,7 +304,7 @@ inductive MaterializeTarget where
   | postgres (jdbcUrl : String := "jdbc:postgresql://localhost:5432/postgres")
   | icebergDuckdb (catalogName : String := "iceberg_cat") (warehouse : String := "s3://warehouse/iceberg")
   | icebergTrino (catalogName : String := "iceberg") (schemaName : String := "default") (warehouse : String := "s3://warehouse/iceberg")
-  | kafkaKsql (bootstrapServers : String := "localhost:9092") (topicPrefix : String := "")
+  | kafkaKsql (bootstrapServers : String := "localhost:9092") (topicPrefix : String := "") (format : KafkaFormat := .json)
   deriving Repr, DecidableEq
 
 /-- Map `CypherLean.Ty` to a ksqlDB physical type. -/
@@ -276,35 +320,47 @@ def ksqlTypeName : Ty → String
   | .list elem => s!"ARRAY<{ksqlTypeName elem}>"
 
 /-- Render the Flink sink `CREATE TABLE` DDL for a `SinkSpec` targeting `MaterializeTarget`.
-Respects Flink connector nuances:
-- PostgreSQL: `'connector' = 'jdbc'`
+Respects Flink connector & storage performance nuances:
+- PostgreSQL: `'connector' = 'jdbc'` with batched flush (`sink.buffer-flush.max-rows`, `interval`)
 - Apache Iceberg (DuckDB / Trino): `'connector' = 'iceberg'`, `'format-version' = '2'`,
-  `'write.upsert.enabled' = 'true'` when `PRIMARY KEY` / upsert mode is used
-- Kafka / ksqlDB: `'connector' = 'kafka'` for append-only streams, or
-  `'connector' = 'upsert-kafka'` (with `'key.format' = 'json'`) for upsert/keyed tables! -/
-def renderFlinkSinkDDLFor (target : MaterializeTarget) (sink : SinkSpec) : String :=
+  `'write.upsert.enabled' = 'false'` for append-only sinks (avoiding equality-delete files!),
+  `'write.upsert.enabled' = 'true'` only for `upsert`/`retract` sinks, and `PARTITIONED BY (<et>)`
+  when an event-time column is present for partition pruning!
+- Kafka / ksqlDB: `'connector' = 'kafka'` (no PK clause needed) for append-only streams, or
+  `'connector' = 'upsert-kafka'` (with `PRIMARY KEY (...) NOT ENFORCED` and key/value formats)
+  for updating sinks. -/
+def renderFlinkSinkDDLFor (target : MaterializeTarget) (sink : SinkSpec)
+    (tuning : FlinkTuningConfig := {}) : String :=
+  let includePk := match target, sink.changelog with
+    | .kafkaKsql _ _ _, .appendOnly => false
+    | _, _ => !sink.primaryKey.isEmpty
   let colDefs := sink.columns.map fun c =>
-    let nullStr := if c.nullable && !sink.primaryKey.contains c.name then "" else " NOT NULL"
+    let nullStr := if c.nullable && !(includePk && sink.primaryKey.contains c.name) then "" else " NOT NULL"
     s!"  {backtick c.name} {flinkTypeName c.type}{nullStr}"
-  let pkDef := if sink.primaryKey.isEmpty then [] else
+  let pkDef := if !includePk then [] else
     [s!"  PRIMARY KEY ({String.intercalate ", " (sink.primaryKey.map backtick)}) NOT ENFORCED"]
   let body := String.intercalate ",\n" (colDefs ++ pkDef)
+  let partClause := match sink.eventTimeCol with
+    | some et => s!"\nPARTITIONED BY ({backtick et})"
+    | none => ""
+  let icebergUpsert := match sink.changelog with
+    | .appendOnly => "false"
+    | .upsert _ | .retract => "true"
   match target with
   | .postgres jdbcUrl =>
-    s!"CREATE TABLE {backtick sink.tableName} (\n{body}\n) WITH (\n  'connector' = 'jdbc',\n  'url' = '{jdbcUrl}',\n  'table-name' = '{sink.tableName}'\n);"
+    s!"CREATE TABLE {backtick sink.tableName} (\n{body}\n) WITH (\n  'connector' = 'jdbc',\n  'url' = '{jdbcUrl}',\n  'table-name' = '{sink.tableName}',\n  'sink.buffer-flush.max-rows' = '{tuning.jdbcFlushMaxRows}',\n  'sink.buffer-flush.interval' = '{tuning.jdbcFlushInterval}'\n);"
   | .icebergDuckdb catalogName warehouse =>
-    let upsertFlag := if sink.changelog == .appendOnly && sink.primaryKey.isEmpty then "false" else "true"
-    s!"CREATE TABLE {backtick sink.tableName} (\n{body}\n) WITH (\n  'connector' = 'iceberg',\n  'catalog-name' = '{catalogName}',\n  'warehouse' = '{warehouse}',\n  'format-version' = '2',\n  'write.upsert.enabled' = '{upsertFlag}'\n);"
+    s!"CREATE TABLE {backtick sink.tableName} (\n{body}\n){partClause} WITH (\n  'connector' = 'iceberg',\n  'catalog-name' = '{catalogName}',\n  'warehouse' = '{warehouse}',\n  'format-version' = '2',\n  'write.upsert.enabled' = '{icebergUpsert}'\n);"
   | .icebergTrino catalogName schemaName warehouse =>
-    let upsertFlag := if sink.changelog == .appendOnly && sink.primaryKey.isEmpty then "false" else "true"
-    s!"CREATE TABLE {backtick sink.tableName} (\n{body}\n) WITH (\n  'connector' = 'iceberg',\n  'catalog-name' = '{catalogName}',\n  'catalog-database' = '{schemaName}',\n  'warehouse' = '{warehouse}',\n  'format-version' = '2',\n  'write.upsert.enabled' = '{upsertFlag}'\n);"
-  | .kafkaKsql bootstrapServers topicPrefix =>
+    s!"CREATE TABLE {backtick sink.tableName} (\n{body}\n){partClause} WITH (\n  'connector' = 'iceberg',\n  'catalog-name' = '{catalogName}',\n  'catalog-database' = '{schemaName}',\n  'warehouse' = '{warehouse}',\n  'format-version' = '2',\n  'write.upsert.enabled' = '{icebergUpsert}'\n);"
+  | .kafkaKsql bootstrapServers topicPrefix fmt =>
     let topic := s!"{topicPrefix}{sink.tableName}"
+    let fStr := fmt.flinkFormat
     match sink.changelog with
     | .appendOnly =>
-      s!"CREATE TABLE {backtick sink.tableName} (\n{body}\n) WITH (\n  'connector' = 'kafka',\n  'topic' = '{topic}',\n  'properties.bootstrap.servers' = '{bootstrapServers}',\n  'format' = 'json'\n);"
+      s!"CREATE TABLE {backtick sink.tableName} (\n{body}\n) WITH (\n  'connector' = 'kafka',\n  'topic' = '{topic}',\n  'properties.bootstrap.servers' = '{bootstrapServers}',\n  'format' = '{fStr}'\n);"
     | .upsert _ | .retract =>
-      s!"CREATE TABLE {backtick sink.tableName} (\n{body}\n) WITH (\n  'connector' = 'upsert-kafka',\n  'topic' = '{topic}',\n  'properties.bootstrap.servers' = '{bootstrapServers}',\n  'key.format' = 'json',\n  'value.format' = 'json'\n);"
+      s!"CREATE TABLE {backtick sink.tableName} (\n{body}\n) WITH (\n  'connector' = 'upsert-kafka',\n  'topic' = '{topic}',\n  'properties.bootstrap.servers' = '{bootstrapServers}',\n  'key.format' = '{fStr}',\n  'value.format' = '{fStr}'\n);"
 
 /-- Render the Flink JDBC sink `CREATE TABLE` DDL for a `SinkSpec` (PostgreSQL shorthand). -/
 def renderFlinkSinkDDL (sink : SinkSpec) (jdbcUrl : String := "jdbc:postgresql://localhost:5432/postgres") : String :=
@@ -320,29 +376,52 @@ def renderPostgresSinkDDL (sink : SinkSpec) : String :=
   let body := String.intercalate ",\n" (colDefs ++ pkDef)
   s!"CREATE TABLE {pgIdent sink.tableName} (\n{body}\n);"
 
+/-- Emit PostgreSQL secondary `CREATE INDEX IF NOT EXISTS` statements for non-PK
+columns of `sink` that are filtered, joined, or grouped on by residual `queries`. -/
+def renderPostgresSinkIndexes (sink : SinkSpec) (queries : List Sql.Select) : List String :=
+  let indexedCols := queries.foldl (fun acc q =>
+    match q with
+    | .mk _ _ froms filter grp _ _ _ =>
+      let sinkPositions := (indexFroms froms).filterMap fun (pos, f) =>
+        match f with
+        | .item (.table t) => if t == sink.tableName then some pos else none
+        | _ => none
+      let filterCols := filter.flatMap collectLevel0Cols ++ (grp.getD []).flatMap collectLevel0Cols
+      let matching := filterCols.filterMap fun (p, c) =>
+        if sinkPositions.contains p && !sink.primaryKey.contains c then some c else none
+      matching.foldl (fun a c => if a.contains c then a else a ++ [c]) acc
+    | .unionAll _ _ _ => acc) []
+  indexedCols.map fun c =>
+    s!"CREATE INDEX IF NOT EXISTS {pgIdent s!"idx_{sink.tableName}_{c}"} ON {pgIdent sink.tableName} ({pgIdent c});"
+
 /-- Render the target-engine DDL / view registration for a materialized sink table:
 - `postgres`: `CREATE TABLE ...`
 - `icebergDuckdb`: DuckDB `CREATE OR REPLACE VIEW ... AS SELECT * FROM iceberg_scan(...)`
-- `icebergTrino`: Trino Iceberg table registration comment / `USE catalog.schema` view
+- `icebergTrino`: Trino Iceberg table registration view
 - `kafkaKsql`: ksqlDB `CREATE STREAM` (append-only) or `CREATE TABLE` (upsert with `PRIMARY KEY`). -/
-def renderTargetSinkDDL (target : MaterializeTarget) (sink : SinkSpec) : String :=
+def renderTargetSinkDDL (target : MaterializeTarget) (sink : SinkSpec)
+    (queries : List Sql.Select := []) : String :=
   match target with
-  | .postgres _ => renderPostgresSinkDDL sink
+  | .postgres _ =>
+    let idxDDLs := renderPostgresSinkIndexes sink queries
+    if idxDDLs.isEmpty then renderPostgresSinkDDL sink
+    else renderPostgresSinkDDL sink ++ "\n" ++ String.intercalate "\n" idxDDLs
   | .icebergDuckdb _ warehouse =>
     s!"INSTALL iceberg; LOAD iceberg;\nCREATE OR REPLACE VIEW {pgIdent sink.tableName} AS SELECT * FROM iceberg_scan('{warehouse}/{sink.tableName}');"
   | .icebergTrino catalogName schemaName _ =>
     s!"-- Trino reads Iceberg table directly from catalog {catalogName}.{schemaName}\nCREATE OR REPLACE VIEW {pgIdent sink.tableName} AS SELECT * FROM {pgIdent catalogName}.{pgIdent schemaName}.{pgIdent sink.tableName};"
-  | .kafkaKsql _ topicPrefix =>
+  | .kafkaKsql _ topicPrefix fmt =>
     let topic := s!"{topicPrefix}{sink.tableName}"
+    let fStr := fmt.ksqlFormat
     match sink.changelog with
     | .appendOnly =>
       let colDefs := sink.columns.map fun c => s!"  {backtick c.name} {ksqlTypeName c.type}"
-      s!"CREATE STREAM {backtick sink.tableName} (\n{String.intercalate ",\n" colDefs}\n) WITH (\n  KAFKA_TOPIC = '{topic}',\n  VALUE_FORMAT = 'JSON'\n);"
+      s!"CREATE STREAM {backtick sink.tableName} (\n{String.intercalate ",\n" colDefs}\n) WITH (\n  KAFKA_TOPIC = '{topic}',\n  VALUE_FORMAT = '{fStr}'\n);"
     | .upsert _ | .retract =>
       let colDefs := sink.columns.map fun c =>
         let pkTag := if sink.primaryKey == [c.name] then " PRIMARY KEY" else ""
         s!"  {backtick c.name} {ksqlTypeName c.type}{pkTag}"
-      s!"CREATE TABLE {backtick sink.tableName} (\n{String.intercalate ",\n" colDefs}\n) WITH (\n  KAFKA_TOPIC = '{topic}',\n  KEY_FORMAT = 'JSON',\n  VALUE_FORMAT = 'JSON'\n);"
+      s!"CREATE TABLE {backtick sink.tableName} (\n{String.intercalate ",\n" colDefs}\n) WITH (\n  KAFKA_TOPIC = '{topic}',\n  KEY_FORMAT = '{fStr}',\n  VALUE_FORMAT = '{fStr}'\n);"
 
 private partial def renderKsqlExpr (colRef : Nat → String → String) : Sql.Expr → Except String String
   | .countStar => pure "COUNT(*)"
@@ -413,7 +492,7 @@ def renderResidualQueryFor (target : MaterializeTarget) (m : Mapping) (q : Sql.S
   | .postgres _ => Sql.renderPostgres m q
   | .icebergDuckdb _ _ => Sql.renderPortable .duckdb m q false
   | .icebergTrino _ _ _ => Sql.renderPortable .trino m q false
-  | .kafkaKsql _ _ => renderKsqlSelect q
+  | .kafkaKsql _ _ _ => renderKsqlSelect q
 
 /-- Rendered SQL bundle for a partially-materialized query plan. -/
 structure RenderedSplit where
@@ -449,7 +528,7 @@ def renderSplitPlanFor (target : MaterializeTarget) (m : Mapping) (sp : SplitPla
     pure {
       flinkSinkDDL := some (renderFlinkSinkDDLFor target sink)
       flinkInsertSQL := some insertSql
-      postgresSinkDDL := some (renderTargetSinkDDL target sink)
+      postgresSinkDDL := some (renderTargetSinkDDL target sink [sp.postgres])
       postgresQuerySQL := targetSql
     }
 

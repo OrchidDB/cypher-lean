@@ -225,9 +225,11 @@ def renderMultiSplitPlanFor (target : MaterializeTarget) (m : Mapping) (mp : Mul
       renderedNodes := renderedNodes.push sql
       if isView.getD idx false then
         viewDDLs := viewDDLs ++ [s!"CREATE TEMPORARY VIEW {dagBacktick (viewName idx)} AS\n{sql};"]
-  -- 4. Render target-specific Flink sink DDLs, target engine DDLs, and `BEGIN STATEMENT SET; ... END;`.
+  -- 4. Render target-specific Flink sink DDLs, target engine DDLs (with auto-indexes for Postgres),
+  --    Flink runtime tuning hints, and `BEGIN STATEMENT SET; ... END;`.
   let flinkSinkDDLs := mp.dag.sinks.map fun s => renderFlinkSinkDDLFor target s.spec
-  let targetSinkDDLs := mp.dag.sinks.map fun s => renderTargetSinkDDL target s.spec
+  let targetSinkDDLs := mp.dag.sinks.map fun s => renderTargetSinkDDL target s.spec mp.postgresQueries
+  let tuningBlock := String.intercalate "\n" (renderFlinkTuningHints {})
   let stmtSet : Option String :=
     if mp.dag.sinks.isEmpty then none
     else
@@ -236,7 +238,7 @@ def renderMultiSplitPlanFor (target : MaterializeTarget) (m : Mapping) (mp : Mul
           if isView.getD s.nodeId false then s!"SELECT * FROM {dagBacktick (viewName s.nodeId)}"
           else renderedNodes.getD s.nodeId ""
         s!"  INSERT INTO {dagBacktick s.spec.tableName}\n  {body};"
-      some ("BEGIN STATEMENT SET;\n" ++ String.intercalate "\n" inserts ++ "\nEND;")
+      some (tuningBlock ++ "\nBEGIN STATEMENT SET;\n" ++ String.intercalate "\n" inserts ++ "\nEND;")
   -- 5. Render all residual queries for `target` with all shared sink tables added to `Mapping`.
   let sinkTables : List Table := mp.dag.sinks.map fun s =>
     { name := s.spec.tableName, columns := s.spec.columns }
