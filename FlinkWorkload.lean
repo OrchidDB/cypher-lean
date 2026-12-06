@@ -1,0 +1,283 @@
+import CypherLean.Materialize.RenderDag
+import CypherLean.Materialize.Analyze
+import CypherLean.Optimize.Pipeline
+import Lean.Data.Json.Parser
+import Lean.Data.Json.Printer
+
+/-!
+# `flink-workload`: PostgreSQL SQL Workload → Unified Flink CDC DAG + Residual SQL CLI
+
+Reads a JSON workload from stdin (produced e.g. by `tools/pg_workload_opt.py`
+using `pglast` / `libpg_query` to parse arbitrary PostgreSQL SQL queries):
+
+```json
+{
+  "mapping": { "nodes": [], "edges": [], "computed": [], "tables": [...] },
+  "queries": [ <Sql.Select JSON>, ... ],
+  "config": {
+    "sinkPrefix": "mat_pg_",
+    "tumbleWindowMs": 60000,
+    "allowUpsertAgg": false,
+    "allowStreamToStreamJoin": false,
+    "mergeDisjunctiveFilters": true,
+    "source": "postgres-cdc",
+    "target": "postgres"
+  }
+}
+```
+
+Compiles all queries into one optimized Flink SQL DAG (`postgres-cdc` sources →
+shared `CREATE TEMPORARY VIEW`s → `BEGIN STATEMENT SET` → PostgreSQL JDBC /
+Iceberg / Kafka sinks) plus target DDLs, auto-indexes, residual SQL queries, and
+PostgreSQL backfill SQL for live validation and benchmarking.
+-/
+
+open Lean CypherLean Sql Materialize
+
+private def readStdinAll : IO String := do
+  let stdin ← IO.getStdin
+  let mut acc := ""
+  repeat
+    let line ← stdin.getLine
+    if line.isEmpty then break
+    acc := acc ++ line
+  pure acc
+
+/-! ## JSON decoders for `Sql.Expr`, `Sql.Item`, `Sql.From`, `Sql.Select` -/
+
+mutual
+private partial def decodeSqlExpr (j : WireValue) : Except String Sql.Expr := do
+  let (tag, f) ← j.tagged?
+  match tag with
+  | "col" =>
+    pure (.col (← f.getObjValAs? Nat "lvl") (← f.getObjValAs? Nat "pos") (← f.getObjValAs? String "column"))
+  | "lit" => pure (.lit (← f.getObjValAs? GraphIR.Lit "value"))
+  | "cmp" =>
+    pure (.cmp (← f.getObjValAs? CmpOp "op")
+      (← decodeSqlExpr (← f.getObjVal? "a"))
+      (← decodeSqlExpr (← f.getObjVal? "b")))
+  | "arith" =>
+    pure (.arith (← f.getObjValAs? ArithOp "op")
+      (← decodeSqlExpr (← f.getObjVal? "a"))
+      (← decodeSqlExpr (← f.getObjVal? "b")))
+  | "and" =>
+    pure (.and (← decodeSqlExpr (← f.getObjVal? "a")) (← decodeSqlExpr (← f.getObjVal? "b")))
+  | "or" =>
+    pure (.or (← decodeSqlExpr (← f.getObjVal? "a")) (← decodeSqlExpr (← f.getObjVal? "b")))
+  | "not" => pure (.not (← decodeSqlExpr (← f.getObjVal? "a")))
+  | "isNull" => pure (.isNull (← decodeSqlExpr (← f.getObjVal? "a")))
+  | "isNotNull" => pure (.isNotNull (← decodeSqlExpr (← f.getObjVal? "a")))
+  | "abs" => pure (.abs (← decodeSqlExpr (← f.getObjVal? "a")))
+  | "countStar" => pure .countStar
+  | "agg" =>
+    pure (.agg (← f.getObjValAs? AggFn "fn") (← decodeSqlExpr (← f.getObjVal? "arg")))
+  | other => throw s!"unsupported Sql.Expr tag '{other}'"
+
+private partial def decodeSqlItem (j : WireValue) : Except String Sql.Item := do
+  let (tag, f) ← j.tagged?
+  match tag with
+  | "table" => pure (.table (← f.getObjValAs? String "name"))
+  | "derived" => pure (.derived (← decodeSqlSelect (← f.getObjVal? "select")))
+  | other => throw s!"unsupported Sql.Item tag '{other}'"
+
+private partial def decodeSqlFrom (j : WireValue) : Except String Sql.From := do
+  let (tag, f) ← j.tagged?
+  match tag with
+  | "item" => pure (.item (← decodeSqlItem (← f.getObjVal? "item")))
+  | "leftJoin" =>
+    let itemsJson ← f.getObjVal? "items"
+    let items ← (WireValue.decodeList decodeSqlItem) itemsJson
+    let onExpr ← decodeSqlExpr (← f.getObjVal? "on")
+    pure (.leftJoin items onExpr)
+  | other => throw s!"unsupported Sql.From tag '{other}'"
+
+private partial def decodeSqlSelect (j : WireValue) : Except String Sql.Select := do
+  let distinct := (j.getObjValAs? Bool "distinct").toOption.getD false
+  let itemsArr ← j.getObjVal? "items"
+  let items ← (WireValue.decodeList (fun p => do
+    pure (← decodeSqlExpr (← p.getObjVal? "expr"), ← p.getObjValAs? String "name"))) itemsArr
+  let fromsArr ← j.getObjVal? "from"
+  let froms ← (WireValue.decodeList decodeSqlFrom) fromsArr
+  let filterArr := (j.getObjVal? "filter").toOption.getD (.arr #[])
+  let filter ← (WireValue.decodeList decodeSqlExpr) filterArr
+  let groupBy : Option (List Sql.Expr) ←
+    match j.getObjVal? "groupBy" with
+    | .ok .null | .error _ => pure none
+    | .ok v => some <$> (WireValue.decodeList decodeSqlExpr) v
+  let orderBy : List (Nat × GraphIR.SortDir × GraphIR.NullsOrder) ←
+    match j.getObjVal? "orderBy" with
+    | .ok (.arr _) =>
+      (WireValue.decodeList (fun o => do
+        let ord ← o.getObjValAs? Nat "ordinal"
+        let dirStr := (o.getObjValAs? String "dir").toOption.getD "asc"
+        let dir : GraphIR.SortDir := if dirStr == "desc" then .desc else .asc
+        let nulStr := (o.getObjValAs? String "nulls").toOption.getD "last"
+        let nul : GraphIR.NullsOrder :=
+          if nulStr == "first" then .first else .last
+        pure (ord, dir, nul))) (← j.getObjVal? "orderBy")
+    | _ => pure []
+  let offset := (j.getObjValAs? Nat "offset").toOption.getD 0
+  let limit : Option Nat := (j.getObjValAs? (Option Nat) "limit").toOption.join
+  pure (.mk distinct items froms filter groupBy orderBy offset limit)
+end
+
+/-! ## PostgreSQL Backfill SQL Renderer (for live Postgres validation & benchmarking) -/
+
+private def pgQ (s : String) : String := "\"" ++ (s.replace "\"" "\"\"") ++ "\""
+
+private def pgLit : GraphIR.Lit → String
+  | .null => "NULL"
+  | .bool true => "TRUE"
+  | .bool false => "FALSE"
+  | .int i => toString i
+  | .float bits => toString (Float.ofBits bits.toUInt64)
+  | .string s => "'" ++ (s.replace "'" "''") ++ "'"
+
+private def pgCmpOp : CmpOp → String
+  | .eq => "=" | .ne => "<>" | .lt => "<" | .le => "<=" | .gt => ">" | .ge => ">="
+
+private def pgArithOp : ArithOp → String
+  | .add => "+" | .sub => "-" | .mul => "*" | .div => "/" | .mod => "%" | .pow => "^"
+
+private partial def renderPgExpr (colRef : Nat → String → String) : Sql.Expr → Except String String
+  | .col 0 p c => pure (colRef p c)
+  | .col l p c => throw s!"correlated col ({l},{p},{c}) in backfill"
+  | .lit v => pure (pgLit v)
+  | .cmp op a b => do pure s!"({← renderPgExpr colRef a} {pgCmpOp op} {← renderPgExpr colRef b})"
+  | .arith op a b => do pure s!"({← renderPgExpr colRef a} {pgArithOp op} {← renderPgExpr colRef b})"
+  | .and a b => do pure s!"({← renderPgExpr colRef a} AND {← renderPgExpr colRef b})"
+  | .or a b => do pure s!"({← renderPgExpr colRef a} OR {← renderPgExpr colRef b})"
+  | .not a => do pure s!"(NOT {← renderPgExpr colRef a})"
+  | .isNull a => do pure s!"({← renderPgExpr colRef a} IS NULL)"
+  | .isNotNull a => do pure s!"({← renderPgExpr colRef a} IS NOT NULL)"
+  | .abs a => do pure s!"ABS({← renderPgExpr colRef a})"
+  | _ => throw "unsupported expr in Postgres backfill"
+
+private def renderPgPartialAgg (colRef : Nat → String → String) : PartialAgg → Except String String
+  | .countStar => pure "COUNT(*)"
+  | .count e => do pure s!"COUNT({← renderPgExpr colRef e})"
+  | .sum e => do pure s!"SUM({← renderPgExpr colRef e})"
+  | .min e => do pure s!"MIN({← renderPgExpr colRef e})"
+  | .max e => do pure s!"MAX({← renderPgExpr colRef e})"
+
+/-- Render the equivalent quiescent PostgreSQL `SELECT` for a `FlinkPlan`, allowing
+live PostgreSQL benchmarks to populate the materialized sink tables directly. -/
+private def renderPgBackfillSelect : FlinkPlan → Except String String
+  | .scan t => pure s!"SELECT * FROM {pgQ t}"
+  | .filter pred input => do
+    let sub ← renderPgBackfillSelect input
+    let pStr ← renderPgExpr (fun _ c => pgQ c) pred
+    pure s!"SELECT * FROM ({sub}) AS \"f_in\" WHERE {pStr}"
+  | .project items input => do
+    let sub ← renderPgBackfillSelect input
+    let ps ← items.mapM fun (e, n) => do
+      pure s!"{← renderPgExpr (fun _ c => pgQ c) e} AS {pgQ n}"
+    pure s!"SELECT {String.intercalate ", " ps} FROM ({sub}) AS \"p_in\""
+  | .temporalJoin isLeft probe bTbl _ pKeys bKeys extraOn pOut bOut => do
+    let pSub ← renderPgBackfillSelect probe
+    let kw := if isLeft then "LEFT JOIN" else "INNER JOIN"
+    let pCols := pOut.map fun (s, d) => s!"\"p\".{pgQ s} AS {pgQ d}"
+    let bCols := bOut.map fun (s, d) => s!"\"b\".{pgQ s} AS {pgQ d}"
+    let pkPreds ← (pKeys.zip bKeys).mapM fun (pe, bk) => do
+      let ps ← renderPgExpr (fun _ c => s!"\"p\".{pgQ c}") pe
+      pure s!"{ps} = \"b\".{pgQ bk}"
+    let exPreds ← extraOn.mapM fun oe =>
+      renderPgExpr (fun pos c => if pos == 0 then s!"\"p\".{pgQ c}" else s!"\"b\".{pgQ c}") oe
+    let onClause := String.intercalate " AND " (pkPreds ++ exPreds)
+    pure s!"SELECT {String.intercalate ", " (pCols ++ bCols)} FROM ({pSub}) AS \"p\" {kw} {pgQ bTbl} AS \"b\" ON {onClause}"
+  | .tumbleAgg input timeCol sz gks aggs => do
+    let sub ← renderPgBackfillSelect input
+    let sec := max 1 (sz / 1000)
+    let wsExpr := s!"date_bin(INTERVAL '{sec} seconds', {pgQ timeCol}, TIMESTAMP '1970-01-01')"
+    let weExpr := s!"({wsExpr} + INTERVAL '{sec} seconds')"
+    let wtExpr := s!"({weExpr} - INTERVAL '1 millisecond')"
+    let winSel := [s!"{wsExpr} AS \"window_start\"", s!"{weExpr} AS \"window_end\"", s!"{wtExpr} AS \"window_time\""]
+    let kSel ← gks.mapM fun (e, n) => do pure s!"{← renderPgExpr (fun _ c => pgQ c) e} AS {pgQ n}"
+    let aSel ← aggs.mapM fun (a, n) => do pure s!"{← renderPgPartialAgg (fun _ c => pgQ c) a} AS {pgQ n}"
+    let kGrp ← gks.mapM fun (e, _) => renderPgExpr (fun _ c => pgQ c) e
+    let grpCols := [wsExpr, weExpr, wtExpr] ++ kGrp
+    pure s!"SELECT {String.intercalate ", " (winSel ++ kSel ++ aSel)} FROM ({sub}) AS \"w_in\" GROUP BY {String.intercalate ", " grpCols}"
+  | .upsertAgg input gks aggs => do
+    let sub ← renderPgBackfillSelect input
+    let aSel ← aggs.mapM fun (a, n) => do pure s!"{← renderPgPartialAgg (fun _ c => pgQ c) a} AS {pgQ n}"
+    if gks.isEmpty then
+      pure s!"SELECT 1::BIGINT AS \"__pk\", {String.intercalate ", " aSel} FROM ({sub}) AS \"u_in\""
+    else
+      let kSel ← gks.mapM fun (e, n) => do pure s!"{← renderPgExpr (fun _ c => pgQ c) e} AS {pgQ n}"
+      let kGrp ← gks.mapM fun (e, _) => renderPgExpr (fun _ c => pgQ c) e
+      pure s!"SELECT {String.intercalate ", " (kSel ++ aSel)} FROM ({sub}) AS \"u_in\" GROUP BY {String.intercalate ", " kGrp}"
+  | _ => throw "backfill SQL not supported for this FlinkPlan operator"
+
+private partial def jsonToWire : Json → WireValue
+  | .null => .null
+  | .bool b => .bool b
+  | .num n => .num ⟨n.mantissa, n.exponent⟩
+  | .str s => .str s
+  | .arr xs => .arr (xs.map jsonToWire)
+  | .obj m => .obj (m.fold (fun acc k v => (k, jsonToWire v) :: acc) []).reverse
+
+private def handleWorkload (raw : String) : Except String Json := do
+  let json ← Json.parse raw
+  let wv := jsonToWire json
+  let m : Mapping ← fromWire? (← wv.getObjVal? "mapping")
+  let queries ← (WireValue.decodeList decodeSqlSelect) (← wv.getObjVal? "queries")
+  let cfgObj := (wv.getObjVal? "config").toOption.getD (WireValue.mkObj [])
+  let sinkPrefix := (cfgObj.getObjValAs? String "sinkPrefix").toOption.getD "mat_pg_"
+  let tumbleMs := (cfgObj.getObjValAs? (Option Nat) "tumbleWindowMs").toOption.join
+  let allowUpsert := (cfgObj.getObjValAs? Bool "allowUpsertAgg").toOption.getD false
+  let allowSS := (cfgObj.getObjValAs? Bool "allowStreamToStreamJoin").toOption.getD false
+  let mergeDisj := (cfgObj.getObjValAs? Bool "mergeDisjunctiveFilters").toOption.getD true
+  let runSqlOpt := (cfgObj.getObjValAs? Bool "optimizeSql").toOption.getD true
+  let srcStr := (cfgObj.getObjValAs? String "source").toOption.getD "postgres-cdc"
+  let pgHost := (cfgObj.getObjValAs? String "pgHost").toOption.getD "localhost"
+  let pgPort := (cfgObj.getObjValAs? Nat "pgPort").toOption.getD 5432
+  let pgUser := (cfgObj.getObjValAs? String "pgUser").toOption.getD "postgres"
+  let pgPass := (cfgObj.getObjValAs? String "pgPassword").toOption.getD "postgres"
+  let pgDb := (cfgObj.getObjValAs? String "pgDatabase").toOption.getD "postgres"
+  let pgSchema := (cfgObj.getObjValAs? String "pgSchema").toOption.getD "public"
+  let source : SourceConnector :=
+    if srcStr == "kafka" then .kafka
+    else .postgresCdc pgHost pgPort pgUser pgPass pgDb pgSchema "flink_cdc_"
+  let tgtStr := (cfgObj.getObjValAs? String "target").toOption.getD "postgres"
+  let target : MaterializeTarget :=
+    match tgtStr with
+    | "iceberg-duckdb" => .icebergDuckdb
+    | "iceberg-trino" => .icebergTrino
+    | "kafka-ksql" => .kafkaKsql
+    | _ => .postgres s!"jdbc:postgresql://{pgHost}:{pgPort}/{pgDb}"
+  let mCfg : MultiSplitConfig := {
+    sinkPrefix := sinkPrefix
+    tumbleWindowMs := tumbleMs
+    allowUpsertAgg := allowUpsert
+    allowStreamToStreamJoin := allowSS
+    mergeDisjunctiveFilters := mergeDisj
+  }
+  -- Run the certified SQL optimization pipeline (`decorrelateAll`, `outerToInner`, `constProp`,
+  -- `joinElim`, `derivedFlatten`, `columnPrune`, `optimizeSql`) BEFORE Flink DAG splitting!
+  let optQueries := if runSqlOpt then queries.map (Sql.optimizeFor m) else queries
+  let mp := compileMultiQuery mCfg m optQueries
+  let rendered ← renderMultiSplitPlanFor target m mp source
+  let backfillSqls : List String ← mp.dag.sinks.mapM fun s => do
+    let some fp := mp.dag.toPlan s.nodeId
+      | throw s!"missing nodeId {s.nodeId}"
+    let sel ← renderPgBackfillSelect fp
+    pure s!"INSERT INTO {pgQ s.spec.tableName}\n{sel};"
+  pure (Json.mkObj [
+    ("dagNodes", Json.num mp.dag.nodes.size),
+    ("dagSinks", Json.num mp.dag.sinks.length),
+    ("flinkSourceDDLs", Json.arr (rendered.flinkSourceDDLs.map Json.str).toArray),
+    ("flinkViewDDLs", Json.arr (rendered.flinkViewDDLs.map Json.str).toArray),
+    ("flinkSinkDDLs", Json.arr (rendered.flinkSinkDDLs.map Json.str).toArray),
+    ("flinkStatementSet", match rendered.flinkStatementSet with | some s => Json.str s | none => Json.null),
+    ("targetSinkDDLs", Json.arr (rendered.postgresSinkDDLs.map Json.str).toArray),
+    ("residualQueries", Json.arr (rendered.postgresQuerySQLs.map Json.str).toArray),
+    ("backfillSqls", Json.arr (backfillSqls.map Json.str).toArray)
+  ])
+
+def main : IO Unit := do
+  let input ← readStdinAll
+  match handleWorkload input with
+  | .ok out => IO.println out.pretty
+  | .error e =>
+    IO.eprintln s!"error: {e}"
+    IO.Process.exit 1

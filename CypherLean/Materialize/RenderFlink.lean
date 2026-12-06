@@ -233,24 +233,6 @@ def renderFlinkSelect : FlinkPlan → Except String String
       s!"{backtick c} {dir}")
     pure s!"SELECT * FROM (SELECT *, ROW_NUMBER() OVER ({partClause}ORDER BY {ordClause}) AS `__rn` FROM ({sub}) AS `t_in`) AS `t_rn` WHERE `__rn` <= {limit}"
 
-/-- Render a Flink source `CREATE TABLE` DDL from a `Mapping.Table`. -/
-def renderFlinkSourceDDL (tbl : Table) (connector : String := "kafka") : String :=
-  let sm := tbl.stream.getD {}
-  let colDefs := tbl.columns.map fun c =>
-    let nullStr := if c.nullable && !sm.primaryKey.contains c.name then "" else " NOT NULL"
-    s!"  {backtick c.name} {flinkTypeName c.type}{nullStr}"
-  let wmDef := match sm.watermark with
-    | some wm =>
-      if wm.outOfOrdernessMs == 0 then
-        [s!"  WATERMARK FOR {backtick wm.column} AS {backtick wm.column}"]
-      else
-        [s!"  WATERMARK FOR {backtick wm.column} AS {backtick wm.column} - INTERVAL '{wm.outOfOrdernessMs}' MILLISECOND"]
-    | none => []
-  let pkDef := if sm.primaryKey.isEmpty then [] else
-    [s!"  PRIMARY KEY ({String.intercalate ", " (sm.primaryKey.map backtick)}) NOT ENFORCED"]
-  let body := String.intercalate ",\n" (colDefs ++ wmDef ++ pkDef)
-  s!"CREATE TABLE {backtick tbl.name} (\n{body}\n) WITH (\n  'connector' = '{connector}'\n);"
-
 /-- Wire format for Kafka / Upsert-Kafka sinks and ksqlDB. -/
 inductive KafkaFormat where
   | json
@@ -267,6 +249,65 @@ def KafkaFormat.ksqlFormat : KafkaFormat → String
   | .json => "JSON"
   | .avro => "AVRO"
   | .protobuf => "PROTOBUF"
+
+/-- Flink SQL source connector for streaming/versioned source tables:
+- `kafka`: Kafka topic source (`'connector' = 'kafka'`)
+- `postgresCdc`: Flink Postgres CDC (`'connector' = 'postgres-cdc'`) consuming PostgreSQL
+  WAL via `pgoutput` logical replication. Requires `PRIMARY KEY (...) NOT ENFORCED`. -/
+inductive SourceConnector where
+  | kafka (bootstrapServers : String := "localhost:9092") (format : KafkaFormat := .json)
+  | postgresCdc
+      (hostname : String := "localhost")
+      (port : Nat := 5432)
+      (username : String := "postgres")
+      (password : String := "postgres")
+      (databaseName : String := "postgres")
+      (schemaName : String := "public")
+      (slotPrefix : String := "flink_cdc_")
+  deriving Repr, DecidableEq
+
+/-- Render a Flink source `CREATE TABLE` DDL from a `Mapping.Table` using `SourceConnector`. -/
+def renderFlinkSourceDDLFor (src : SourceConnector) (tbl : Table) : String :=
+  let sm := tbl.stream.getD {}
+  let colDefs := tbl.columns.map fun c =>
+    let nullStr := if c.nullable && !sm.primaryKey.contains c.name then "" else " NOT NULL"
+    s!"  {backtick c.name} {flinkTypeName c.type}{nullStr}"
+  let wmDef := match sm.watermark with
+    | some wm =>
+      if wm.outOfOrdernessMs == 0 then
+        [s!"  WATERMARK FOR {backtick wm.column} AS {backtick wm.column}"]
+      else
+        [s!"  WATERMARK FOR {backtick wm.column} AS {backtick wm.column} - INTERVAL '{wm.outOfOrdernessMs}' MILLISECOND"]
+    | none => []
+  let pkDef := if sm.primaryKey.isEmpty then [] else
+    [s!"  PRIMARY KEY ({String.intercalate ", " (sm.primaryKey.map backtick)}) NOT ENFORCED"]
+  let body := String.intercalate ",\n" (colDefs ++ wmDef ++ pkDef)
+  match src with
+  | .kafka bootstrapServers fmt =>
+    s!"CREATE TABLE {backtick tbl.name} (\n{body}\n) WITH (\n  'connector' = 'kafka',\n  'topic' = '{tbl.name}',\n  'properties.bootstrap.servers' = '{bootstrapServers}',\n  'format' = '{fmt.flinkFormat}'\n);"
+  | .postgresCdc hostname port username password dbName schemaName slotPrefix =>
+    s!"CREATE TABLE {backtick tbl.name} (\n{body}\n) WITH (\n  'connector' = 'postgres-cdc',\n  'hostname' = '{hostname}',\n  'port' = '{port}',\n  'username' = '{username}',\n  'password' = '{password}',\n  'database-name' = '{dbName}',\n  'schema-name' = '{schemaName}',\n  'table-name' = '{tbl.name}',\n  'decoding.plugin.name' = 'pgoutput',\n  'slot.name' = '{slotPrefix}{tbl.name}'\n);"
+
+/-- Render a Flink source `CREATE TABLE` DDL from a `Mapping.Table` (Kafka shorthand). -/
+def renderFlinkSourceDDL (tbl : Table) (connector : String := "kafka") : String :=
+  if connector == "postgres-cdc" then
+    renderFlinkSourceDDLFor (.postgresCdc) tbl
+  else
+    let sm := tbl.stream.getD {}
+    let colDefs := tbl.columns.map fun c =>
+      let nullStr := if c.nullable && !sm.primaryKey.contains c.name then "" else " NOT NULL"
+      s!"  {backtick c.name} {flinkTypeName c.type}{nullStr}"
+    let wmDef := match sm.watermark with
+      | some wm =>
+        if wm.outOfOrdernessMs == 0 then
+          [s!"  WATERMARK FOR {backtick wm.column} AS {backtick wm.column}"]
+        else
+          [s!"  WATERMARK FOR {backtick wm.column} AS {backtick wm.column} - INTERVAL '{wm.outOfOrdernessMs}' MILLISECOND"]
+      | none => []
+    let pkDef := if sm.primaryKey.isEmpty then [] else
+      [s!"  PRIMARY KEY ({String.intercalate ", " (sm.primaryKey.map backtick)}) NOT ENFORCED"]
+    let body := String.intercalate ",\n" (colDefs ++ wmDef ++ pkDef)
+    s!"CREATE TABLE {backtick tbl.name} (\n{body}\n) WITH (\n  'connector' = '{connector}'\n);"
 
 /-- Flink SQL runtime execution tuning hints emitted before `BEGIN STATEMENT SET`. -/
 structure FlinkTuningConfig where

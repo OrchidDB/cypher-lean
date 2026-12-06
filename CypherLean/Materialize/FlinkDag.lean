@@ -633,6 +633,14 @@ private def wrapFilter (base : FlinkPlan) : Option Sql.Expr → FlinkPlan
   | none => base
   | some p => .filter p base
 
+/-- Strip a `__t<digits>_` prefix from a materialized join column name to look up its base type. -/
+private def stripMatPrefix (col : String) : String :=
+  if col.startsWith "__t" then
+    let rest := col.drop 3
+    let afterDigits := rest.dropWhile Char.isDigit
+    if afterDigits.startsWith "_" then afterDigits.drop 1 else col
+  else col
+
 /-- Ensure all level-0 pos-0 columns referenced in `e` are present in a `project`
 item list and sink column list. -/
 private def ensureCarriedCols (m : Mapping) (e : Sql.Expr)
@@ -642,7 +650,8 @@ private def ensureCarriedCols (m : Mapping) (e : Sql.Expr)
   needed.foldl (fun (pAcc, cAcc) col =>
     if pAcc.any (·.2 == col) then (pAcc, cAcc)
     else
-      let ty := (m.tables.findSome? fun t => t.columns.find? (·.name == col)).map (·.type) |>.getD .int64
+      let baseCol := stripMatPrefix col
+      let ty := (m.tables.findSome? fun t => t.columns.find? (·.name == baseCol)).map (·.type) |>.getD .text
       (pAcc ++ [(.col 0 0 col, col)], cAcc ++ [{ name := col, type := ty, nullable := true }]))
     (proj, cols)
 
@@ -812,7 +821,12 @@ private def tryCoalesceSink (cfg : MultiSplitConfig) (m : Mapping)
           (ag1, keyRenames, colsAfterKeys)
       let mergedPlan := FlinkPlan.tumbleAgg in1 rt1 gSz mergedGks mergedAggs
       let mergedPk := ["window_start", "window_end"] ++ mergedGks.map (·.2)
-      let mergedSink := { existing.sink with columns := mergedCols, primaryKey := mergedPk }
+      -- Order sink columns to match exact SELECT output order:
+      -- [window_start, window_end, window_time] ++ mergedGks ++ mergedAggs (Flink INSERT matches by position!)
+      let orderedNames := ["window_start", "window_end", "window_time"] ++
+        mergedGks.map (·.2) ++ mergedAggs.map (·.2)
+      let orderedCols := orderedNames.filterMap fun n => mergedCols.find? (·.name == n)
+      let mergedSink := { existing.sink with columns := orderedCols, primaryKey := mergedPk }
       let candPg' := rewriteResidualSelect candSink.tableName existing.sink.tableName aggRenames [] candPg
       some ({ existing with plan := mergedPlan, sink := mergedSink }, candPg', [])
     else none
