@@ -1255,6 +1255,18 @@ def partialMaterializationRegressions : IO Unit := do
     require (Materialize.evalSplitAt m db tsOf none spInterval == Sql.evalQuery db qInterval)
       "interval join split did not match batch SQL"
 
+    -- Plain PostgreSQL residuals: levels are absolute (0 = outermost), so a correlated
+    -- reference inside a subquery names the outer alias and the subquery's own column its own.
+    let qCorr : Sql.Select := .mk false [(.col 0 0 "id", "id")] [.item (.table "task")]
+      [.cmp .eq (.col 0 0 "v")
+        (.sub (.mk false [(.agg .max (.col 1 0 "version"), "m")] [.item (.table "task_version")]
+          [.cmp .eq (.col 1 0 "task_id") (.col 0 0 "id")] none [] 0 none))] none [] 0 none
+    match Materialize.PlainPg.render qCorr with
+    | .ok sql =>
+      require ((sql.splitOn "max(t1_0.version)").length >= 2 && (sql.splitOn "(t1_0.task_id = t0_0.id)").length >= 2)
+        s!"correlated subquery bound to the wrong scope:\n{sql}"
+    | .error e => require false s!"plain PG render failed: {e}"
+
     -- 8) Regular Stream-to-Stream Join (`orders` × `clicks`, allowStreamToStreamJoin := true).
     --    Without a declared retention it would keep every event of both tables: refused.
     let spNoRetention := Materialize.splitSelect

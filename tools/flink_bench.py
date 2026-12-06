@@ -112,16 +112,20 @@ ORDER BY a.attnum
 """
 
 
-def _col_expr(name: str, typ: str, is_pk: bool, is_enum: bool, is_array: bool, fanout: int, salt: int) -> str:
+def _col_expr(name: str, typ: str, is_pk: bool, is_enum: bool, is_array: bool, fanout: int, salt: int,
+              i: str = "g.i", table: str = "") -> str:
+    """Value of column `name` in synthetic row `i`. With `table`, a primary key is a function of
+    the row number, so a foreign key can name an existing parent row (see `_seed_one`)."""
     t = typ.lower()
-    i = "g.i"
     k = f"(({i}::bigint * 7919 + {salt}) % {fanout})"
     if is_array:
         return f"'{{}}'::{typ}"
     if is_enum:
         return f"(enum_range(NULL::{typ}))[1 + ({i} % array_length(enum_range(NULL::{typ}), 1))]"
     if t == "uuid":
-        return "gen_random_uuid()" if is_pk else f"md5('{name}' || {k})::uuid"
+        if is_pk:
+            return f"md5('{table}' || {i})::uuid" if table else "gen_random_uuid()"
+        return f"md5('{name}' || {k})::uuid"
     if t in ("integer", "bigint", "smallint"):
         return f"{i}" if is_pk else f"(1 + {i} % 50)::{typ}"
     if t.startswith("numeric") or t in ("real", "double precision"):
@@ -145,7 +149,7 @@ def _col_expr(name: str, typ: str, is_pk: bool, is_enum: bool, is_array: bool, f
     return "NULL"
 
 
-def _seed_one(dsn: str, t: str, ti: int, rows: int, fanout: int) -> dict[str, Any]:
+def _seed_one(dsn: str, t: str, ti: int, rows: int, fanout: int, *, start: int = 1) -> dict[str, Any]:
     conn = pg(dsn)
     conn.execute("SET session_replication_role = replica")  # bulk load: skip FK checks and triggers
     try:
@@ -166,6 +170,48 @@ def _seed_one(dsn: str, t: str, ti: int, rows: int, fanout: int) -> dict[str, An
         for d in uniq_defs:
             conn.execute(re.sub(r"^CREATE UNIQUE INDEX", "CREATE INDEX IF NOT EXISTS", d))
         cols = conn.execute(COLS_SQL, {"t": t}).fetchall()
+        # Domains: values their CHECK allows (`VALUE = ANY (ARRAY['a', ...])`), else the base type.
+        domains = {name: (base, re.findall(r"'((?:[^']|'')*)'::", chk or ""))
+                   for name, base, chk in conn.execute(
+                       "SELECT t.typname, format_type(t.typbasetype, NULL), pg_get_constraintdef(c.oid) "
+                       "FROM pg_type t LEFT JOIN pg_constraint c ON c.contypid = t.oid "
+                       "WHERE t.typtype = 'd'").fetchall()}
+
+        # Single-column foreign keys to a parent's primary key: the parent's key of row 1..fanout.
+        fks = {col: (ptab, pcol) for col, ptab, pcol in conn.execute(
+            "SELECT a.attname, cl.relname, pa.attname FROM pg_constraint c "
+            "JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = c.conkey[1] "
+            "JOIN pg_class cl ON cl.oid = c.confrelid "
+            "JOIN pg_attribute pa ON pa.attrelid = c.confrelid AND pa.attnum = c.confkey[1] "
+            "WHERE c.conrelid = %s::regclass AND c.contype = 'f' AND cardinality(c.conkey) = 1", (t,)).fetchall()}
+
+        def expr(c: Any, salt: int) -> str:
+            if c[0] in fks:
+                ptab, pcol = fks[c[0]]
+                pc = next((x for x in conn.execute(COLS_SQL, {"t": ptab}).fetchall() if x[0] == pcol), None)
+                if pc is not None and pc[6]:
+                    if c[6]:
+                        # A foreign key inside the primary key: a distinct base-`fanout` digit of
+                        # the row number per column, so the key stays unique.
+                        # The last such column takes the rest of the row number (no wrap).
+                        pk_fks = [x[0] for x in cols if x[6] and x[0] in fks]
+                        d = pk_fks.index(c[0])
+                        k = f"((g.i::bigint - 1) / {fanout ** d})"
+                        if c[0] != pk_fks[-1]:
+                            k = f"({k} % {fanout})"
+                    else:
+                        k = f"((g.i::bigint * 7919 + {salt}) % {fanout})"
+                    return _col_expr(pc[0], pc[1], True, pc[3], pc[7], fanout, 0, i=f"(1 + {k})", table=ptab)
+            if c[6]:
+                return _col_expr(c[0], c[1], True, c[3], c[7], fanout, salt, table=t)
+            if c[1] in domains:
+                base, allowed = domains[c[1]]
+                if allowed:
+                    arr = ", ".join("'" + v + "'" for v in allowed)
+                    return f"(ARRAY[{arr}])[1 + (g.i % {len(allowed)})]::{c[1]}"
+                return f"({_col_expr(c[0], base, c[6], c[3], c[7], fanout, salt)})::{c[1]}"
+            return _col_expr(c[0], c[1], c[6], c[3], c[7], fanout, salt)
+
         attempts = [
             [c for c in cols if not c[4] and not c[5]],
             [c for c in cols if not c[4] and not c[5] and (c[2] or c[6])],  # only NOT NULL / PK
@@ -173,8 +219,9 @@ def _seed_one(dsn: str, t: str, ti: int, rows: int, fanout: int) -> dict[str, An
         last_err = None
         for variant in attempts:
             names = ", ".join(f'"{c[0]}"' for c in variant)
-            exprs = ", ".join(_col_expr(c[0], c[1], c[6], c[3], c[7], fanout, ti * 31 + j) for j, c in enumerate(variant))
-            sql = f'INSERT INTO "{t}" ({names}) SELECT {exprs} FROM generate_series(1, {rows}) AS g(i)'
+            exprs = ", ".join(expr(c, ti * 31 + j) for j, c in enumerate(variant))
+            end = start + rows - 1
+            sql = f'INSERT INTO "{t}" ({names}) SELECT {exprs} FROM generate_series({start}, {end}) AS g(i)'
             try:
                 t0 = time.time()
                 conn.execute(sql)

@@ -65,39 +65,41 @@ private def likeEscape (s : String) : String :=
   (s.replace "\\" "\\\\").replace "%" "\\%" |>.replace "_" "\\_"
 
 mutual
-partial def renderExpr (depth : Nat) : Sql.Expr → Except String String
+partial def renderExpr (base depth : Nat) : Sql.Expr → Except String String
   | .col l p c =>
-    if l > depth then throw s!"column reference escapes the query: level {l} at depth {depth}"
-    else pure s!"{alias (depth - l) p}.{ident c}"
+    -- Levels count from the enclosing query root at depth `base` (0 = that root): correlated
+    -- subqueries share their parent's root, a derived table in FROM is a root of its own.
+    if base + l > depth then throw s!"column reference escapes the query: level {l} at depth {depth}"
+    else pure s!"{alias (base + l) p}.{ident c}"
   | .lit v => renderLit v
-  | .cmp op a b => do pure s!"({← renderExpr depth a} {cmpOp op} {← renderExpr depth b})"
-  | .arith op a b => do pure s!"({← renderExpr depth a} {arithOp op} {← renderExpr depth b})"
-  | .and a b => do pure s!"({← renderExpr depth a} AND {← renderExpr depth b})"
-  | .or a b => do pure s!"({← renderExpr depth a} OR {← renderExpr depth b})"
-  | .not a => do pure s!"(NOT {← renderExpr depth a})"
-  | .isNull a => do pure s!"({← renderExpr depth a} IS NULL)"
-  | .isNotNull a => do pure s!"({← renderExpr depth a} IS NOT NULL)"
+  | .cmp op a b => do pure s!"({← renderExpr base depth a} {cmpOp op} {← renderExpr base depth b})"
+  | .arith op a b => do pure s!"({← renderExpr base depth a} {arithOp op} {← renderExpr base depth b})"
+  | .and a b => do pure s!"({← renderExpr base depth a} AND {← renderExpr base depth b})"
+  | .or a b => do pure s!"({← renderExpr base depth a} OR {← renderExpr base depth b})"
+  | .not a => do pure s!"(NOT {← renderExpr base depth a})"
+  | .isNull a => do pure s!"({← renderExpr base depth a} IS NULL)"
+  | .isNotNull a => do pure s!"({← renderExpr base depth a} IS NOT NULL)"
   | .caseWhen arms d => do
     let armStrs ← arms.mapM fun (c, v) => do
-      pure s!"WHEN {← renderExpr depth c} THEN {← renderExpr depth v}"
-    pure s!"(CASE {String.intercalate " " armStrs} ELSE {← renderExpr depth d} END)"
-  | .size a => do pure s!"cardinality({← renderExpr depth a})"
-  | .abs a => do pure s!"abs({← renderExpr depth a})"
+      pure s!"WHEN {← renderExpr base depth c} THEN {← renderExpr base depth v}"
+    pure s!"(CASE {String.intercalate " " armStrs} ELSE {← renderExpr base depth d} END)"
+  | .size a => do pure s!"cardinality({← renderExpr base depth a})"
+  | .abs a => do pure s!"abs({← renderExpr base depth a})"
   | .strPred op a b => do
-    let x ← renderExpr depth a
+    let x ← renderExpr base depth a
     match op, b with
     | .startsWith, .lit (.string s) => pure s!"({x} LIKE {strLit (likeEscape s ++ "%")})"
     | .endsWith, .lit (.string s) => pure s!"({x} LIKE {strLit ("%" ++ likeEscape s)})"
     | .contains, .lit (.string s) => pure s!"({x} LIKE {strLit ("%" ++ likeEscape s ++ "%")})"
-    | .startsWith, _ => do pure s!"starts_with({x}, {← renderExpr depth b})"
+    | .startsWith, _ => do pure s!"starts_with({x}, {← renderExpr base depth b})"
     | .endsWith, _ => do
-      let y ← renderExpr depth b
+      let y ← renderExpr base depth b
       pure s!"(right({x}, char_length({y})) = {y})"
-    | .contains, _ => do pure s!"(strpos({x}, {← renderExpr depth b}) > 0)"
-  | .fn name args => renderFn depth name args
+    | .contains, _ => do pure s!"(strpos({x}, {← renderExpr base depth b}) > 0)"
+  | .fn name args => renderFn base depth name args
   | .countStar => pure "count(*)"
   | .agg fn a => do
-    let x ← renderExpr depth a
+    let x ← renderExpr base depth a
     match fn with
     | .countStar => pure "count(*)"
     | .count => pure s!"count({x})"
@@ -108,14 +110,14 @@ partial def renderExpr (depth : Nat) : Sql.Expr → Except String String
     | .max => pure s!"max({x})"
     | .collect | .collectList => pure s!"array_agg({x})"
     | .collectDistinct => pure s!"array_agg(DISTINCT {x})"
-  | .exists q => do pure s!"EXISTS ({← renderSelect (depth + 1) q})"
-  | .sub q => do pure s!"({← renderSelect (depth + 1) q})"
+  | .exists q => do pure s!"EXISTS ({← renderSelect base (depth + 1) q})"
+  | .sub q => do pure s!"({← renderSelect base (depth + 1) q})"
   | .array xs => do
-    let rs ← xs.mapM (renderExpr depth)
+    let rs ← xs.mapM (renderExpr base depth)
     pure s!"ARRAY[{String.intercalate ", " rs}]"
 
-partial def renderFn (depth : Nat) (name : String) (args : List Sql.Expr) : Except String String := do
-  let rs ← args.mapM (renderExpr depth)
+partial def renderFn (base depth : Nat) (name : String) (args : List Sql.Expr) : Except String String := do
+  let rs ← args.mapM (renderExpr base depth)
   let argList := String.intercalate ", " rs
   match name, args, rs with
   | "__pg_param", [_, _, .lit (.string raw)], _ => pure raw
@@ -136,89 +138,72 @@ partial def renderFn (depth : Nat) (name : String) (args : List Sql.Expr) : Exce
     if n.startsWith "__" then throw s!"function '{n}' has no PostgreSQL rendering"
     else pure s!"{n}({argList})"
 
-partial def renderItem (depth pos : Nat) : Sql.Item → Except String String
+partial def renderItem (base depth pos : Nat) : Sql.Item → Except String String
   | .table n => pure s!"{ident n} AS {alias depth pos}"
-  | .derived q => do pure s!"({← renderSelect (depth + 1) q}) AS {alias depth pos}"
-  | .lateral q => do pure s!"LATERAL ({← renderSelect (depth + 1) q}) AS {alias depth pos}"
+  | .derived q => do pure s!"({← renderSelect (depth + 1) (depth + 1) q}) AS {alias depth pos}"
+  | .lateral q => do pure s!"LATERAL ({← renderSelect base (depth + 1) q}) AS {alias depth pos}"
   | .unnest _ => throw "UNNEST items have no plain PostgreSQL rendering"
   | _ => throw "graph traversal items have no plain PostgreSQL rendering"
 
-partial def renderFroms (depth : Nat) (froms : List Sql.From) : Except String String := do
+partial def renderFroms (base depth : Nat) (froms : List Sql.From) : Except String String := do
   let rec go (pos : Nat) (fs : List Sql.From) (first : Bool) (acc : List String) :
       Except String (List String) := do
     match fs with
     | [] => pure acc.reverse
     | .item i :: rest =>
-      let r ← renderItem depth pos i
+      let r ← renderItem base depth pos i
       go (pos + 1) rest false ((if first then r else s!"CROSS JOIN {r}") :: acc)
     | .leftJoin is on :: rest =>
-      let rendered ← (is.zip (List.range is.length)).mapM fun (i, k) => renderItem depth (pos + k) i
+      let rendered ← (is.zip (List.range is.length)).mapM fun (i, k) => renderItem base depth (pos + k) i
       let body :=
         match rendered with
         | [one] => one
         | many => "(" ++ String.intercalate " CROSS JOIN " many ++ ")"
-      let onStr ← renderExpr depth on
+      let onStr ← renderExpr base depth on
       if first then throw "LEFT JOIN cannot be the first FROM entry"
       go (pos + is.length) rest false (s!"LEFT JOIN {body} ON {onStr}" :: acc)
   let parts ← go 0 froms true []
   pure (String.intercalate "\n  " parts)
 
-partial def renderSelect (depth : Nat) : Sql.Select → Except String String
+partial def renderSelect (base depth : Nat) : Sql.Select → Except String String
   | .unionAll _ a b => do
-    pure s!"({← renderSelect depth a})\nUNION ALL\n({← renderSelect depth b})"
+    pure s!"({← renderSelect base depth a})\nUNION ALL\n({← renderSelect base depth b})"
   | .mk distinct items froms filter grp orderBy offset limit => do
-    let itemStrs ← items.mapM fun (e, n) => do pure s!"{← renderExpr depth e} AS {ident n}"
+    let visible := items.filter fun (_, n) => !n.startsWith "__ord_"
+    let itemStrs ← visible.mapM fun (e, n) => do pure s!"{← renderExpr base depth e} AS {ident n}"
     let sel := if itemStrs.isEmpty then "1" else String.intercalate ",\n  " itemStrs
     let fromStr ←
       if froms.isEmpty then pure ""
-      else do pure s!"\nFROM\n  {← renderFroms depth froms}"
+      else do pure s!"\nFROM\n  {← renderFroms base depth froms}"
     let whereStr ←
       if filter.isEmpty then pure ""
       else do
-        let fs ← filter.mapM (renderExpr depth)
+        let fs ← filter.mapM (renderExpr base depth)
         pure s!"\nWHERE {String.intercalate "\n  AND " fs}"
     let grpStr ← match grp with
       | none => pure ""
       | some [] => pure ""
       | some gs => do
-        let rs ← gs.mapM (renderExpr depth)
+        let rs ← gs.mapM (renderExpr base depth)
         pure s!"\nGROUP BY {String.intercalate ", " rs}"
-    let ordStrs := orderBy.map fun (i, dir, nulls) =>
+    let ordStrs ← orderBy.mapM fun (i, dir, nulls) => do
+      let some (e, n) := items[i]? | throw "ORDER BY ordinal out of range"
+      let key ← if n.startsWith "__ord_" then renderExpr base depth e
+        else pure (toString (((items.take i).filter fun (_, name) => !name.startsWith "__ord_").length + 1))
       let d := match dir with | .asc => " ASC" | .desc => " DESC"
       let nl := match dir, nulls with
         | .asc, .first => " NULLS FIRST"
         | .desc, .last => " NULLS LAST"
         | _, _ => ""
-      s!"{i + 1}{d}{nl}"
+      pure s!"{key}{d}{nl}"
     let ordStr := if ordStrs.isEmpty then "" else s!"\nORDER BY {String.intercalate ", " ordStrs}"
     let limStr := match limit with | some n => s!"\nLIMIT {n}" | none => ""
     let offStr := if offset == 0 then "" else s!"\nOFFSET {offset}"
     pure s!"SELECT {if distinct then "DISTINCT " else ""}{sel}{fromStr}{whereStr}{grpStr}{ordStr}{limStr}{offStr}"
 end
 
-/-- Render a workload query as plain PostgreSQL. Hidden sort keys (`__ord_*` items added
-when `ORDER BY` uses an expression that is not selected) are computed in an inner query and
-dropped from the result, so the row shape matches the original query. -/
+/-- Render workload queries with hidden sort expressions only in ORDER BY. -/
 def render (q : Sql.Select) : Except String String :=
-  match q with
-  | .mk distinct items froms filter grp orderBy offset limit =>
-    if !distinct && items.any (fun (_, n) => n.startsWith "__ord_") then do
-      let inner ← renderSelect 1 (.mk false items froms filter grp [] 0 none)
-      let visible := items.filter fun (_, n) => !n.startsWith "__ord_"
-      let sel := String.intercalate ",\n  " (visible.map fun (_, n) => s!"_q.{ident n}")
-      let ords ← orderBy.mapM fun (i, dir, nulls) => do
-        let some (_, n) := items[i]? | throw "ORDER BY ordinal out of range"
-        let d := match dir with | .asc => " ASC" | .desc => " DESC"
-        let nl := match dir, nulls with
-          | .asc, .first => " NULLS FIRST"
-          | .desc, .last => " NULLS LAST"
-          | _, _ => ""
-        pure s!"_q.{ident n}{d}{nl}"
-      let ordStr := if ords.isEmpty then "" else s!"\nORDER BY {String.intercalate ", " ords}"
-      let limStr := match limit with | some n => s!"\nLIMIT {n}" | none => ""
-      let offStr := if offset == 0 then "" else s!"\nOFFSET {offset}"
-      pure s!"SELECT {sel}\nFROM ({inner}) AS _q{ordStr}{limStr}{offStr}"
-    else renderSelect 0 q
-  | _ => renderSelect 0 q
+  renderSelect 0 0 q
 
 end CypherLean.Materialize.PlainPg

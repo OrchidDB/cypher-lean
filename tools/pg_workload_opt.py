@@ -169,7 +169,7 @@ def _lower_from(
         pos_counter[0] += 1
         if tname in ctes:
             cte_sel = ctes[tname]
-            cols = [it["name"] for it in cte_sel["items"]]
+            cols = _select_out_names(cte_sel)
             alias_map[alias] = (pos, cols, {})
             froms.append({"item": {"item": {"derived": {"select": cte_sel}}}})
         else:
@@ -541,9 +541,11 @@ def _lower_expr(
             r_hint = _infer_col_ty(node.lexpr, alias_map, outer_scopes)
             a = _lower_expr(node.lexpr, alias_map, outer_scopes, table_cols, table_types, ctes, l_hint)
             b = _lower_expr(node.rexpr, alias_map, outer_scopes, table_cols, table_types, ctes, r_hint)
-            both_set = {"and": {"a": {"isNotNull": {"a": a}}, "b": {"isNotNull": {"a": b}}}}
+            # The equality comes first: PostgreSQL types a bind parameter at its first use, and
+            # `$n IS NULL` alone gives it no type ("could not determine data type").
+            eq_set = {"and": {"a": {"cmp": {"op": "eq", "a": a, "b": b}}, "b": {"isNotNull": {"a": a}}}}
             same = {"or": {
-                "a": {"and": {"a": both_set, "b": {"cmp": {"op": "eq", "a": a, "b": b}}}},
+                "a": {"and": {"a": eq_set, "b": {"isNotNull": {"a": b}}}},
                 "b": {"and": {"a": {"isNull": {"a": a}}, "b": {"isNull": {"a": b}}}},
             }}
             return same if kind == pglast.enums.A_Expr_Kind.AEXPR_NOT_DISTINCT else {"not": {"a": same}}
@@ -730,7 +732,7 @@ def _expr_has_agg(e: dict[str, Any]) -> bool:
 def _select_out_names(sel: dict[str, Any]) -> list[str]:
     if "unionAll" in sel:
         return sel["unionAll"]["names"]
-    return [it["name"] for it in sel.get("items", [])]
+    return [it["name"] for it in sel.get("items", []) if not it["name"].startswith("__ord_")]
 
 
 def _rewrite_having_expr(
@@ -770,6 +772,10 @@ def lower_pg_select(
     # their current values: a locking read can never be served from a materialized copy.
     if stmt.lockingClause:
         raise ValueError("locking clause (FOR UPDATE / FOR SHARE) must read the source tables")
+
+    # The IR's DISTINCT flag only represents full-row deduplication.
+    if stmt.distinctClause and any(key is not None for key in stmt.distinctClause):
+        raise ValueError("DISTINCT ON must read the source tables")
 
     # Handle UNION ALL (both branches compiled into the shared Flink DAG!)
     if stmt.op != pglast.enums.SetOperation.SETOP_NONE:
@@ -1115,11 +1121,20 @@ def _param_limit_suffix(stmt: pg_ast.SelectStmt) -> str | None:
         return None
     if stmt.limitOption == pglast.enums.LimitOption.LIMIT_OPTION_WITH_TIES:
         return None
+    def text(node: Any) -> str:
+        # sqlc's `@name` is not PostgreSQL syntax: the deparser prints it as the prefix
+        # operator `@ name` (absolute value of a column). Keep the workload's own spelling.
+        if isinstance(node, pg_ast.TypeCast):
+            return f"{text(node.arg)}::{RawStream()(node.typeName)}"
+        if isinstance(node, pg_ast.A_Expr) and node.lexpr is None and node.name and _sval(node.name[0]) == "@":
+            return f"@{_sqlc_param_name(node)}"
+        return RawStream()(node)
+
     parts = []
     if stmt.limitCount is not None:
-        parts.append(f"LIMIT {RawStream()(stmt.limitCount)}")
+        parts.append(f"LIMIT {text(stmt.limitCount)}")
     if stmt.limitOffset is not None:
-        parts.append(f"OFFSET {RawStream()(stmt.limitOffset)}")
+        parts.append(f"OFFSET {text(stmt.limitOffset)}")
     return " ".join(parts)
 
 

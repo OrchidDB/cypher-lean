@@ -463,17 +463,26 @@ def FlinkPlan.inferMeta (m : Mapping) : FlinkPlan → Except String StreamPlanMe
       eventTime := outEt
       primaryKey := outPk
     }
-  | .streamJoin isLeft left right _ leftOut rightOut => do
+  | .streamJoin isLeft left right onPreds leftOut rightOut => do
     let lMeta ← left.inferMeta m
     let rMeta ← right.inferMeta m
     let lPk := lMeta.primaryKey.filterMap fun k => (leftOut.find? (·.1 == k)).map (·.2)
     let rPk := rMeta.primaryKey.filterMap fun k => (rightOut.find? (·.1 == k)).map (·.2)
     let hasLeftPk := !lMeta.primaryKey.isEmpty && lPk.length == lMeta.primaryKey.length
     let hasCompositePk := hasLeftPk && !rMeta.primaryKey.isEmpty && rPk.length == rMeta.primaryKey.length
-    -- For LEFT JOIN or semi-join (rightOut empty), right-side columns are nullable or omitted, so never include rPk in PRIMARY KEY!
+    -- Right columns equated to left columns: when they cover the right side's key, each left
+    -- row matches at most one right row and the left key stays a key (lookups, semi-/anti-
+    -- joins against a deduplicated side, LEFT JOIN of a per-key aggregate).
+    let rJoinCols := onPreds.filterMap fun e => match e with
+      | .cmp .eq (.col 0 1 c) (.col 0 0 _) | .cmp .eq (.col 0 0 _) (.col 0 1 c) => some c
+      | _ => none
+    let rightUnique := !rMeta.primaryKey.isEmpty && rMeta.primaryKey.all rJoinCols.contains
+    -- Otherwise a left row may match many right rows: only an inner join has a key (both keys);
+    -- a LEFT JOIN's right key is nullable, so it has none.
     let outPk :=
-      if isLeft || rightOut.isEmpty then (if hasLeftPk then lPk else [])
-      else (if hasCompositePk then lPk ++ rPk else [])
+      if rightUnique then (if hasLeftPk then lPk else [])
+      else if !isLeft && hasCompositePk then lPk ++ rPk
+      else []
     let outChangelog : ChangelogMode :=
       if !isLeft && lMeta.changelog == .appendOnly && rMeta.changelog == .appendOnly then
         .appendOnly

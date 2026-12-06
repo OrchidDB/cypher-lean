@@ -101,7 +101,8 @@ partial def isFlinkSafeExpr : Sql.Expr → Bool
   | .countStar | .agg _ _ | .exists _ | .sub _ => false
 
 mutual
-/-- Collect all level-0 `(pos, col)` references in an expression (including inside subqueries). -/
+/-- Collect all level-0 `(pos, col)` references in an expression (including inside subqueries:
+levels are absolute, so a correlated reference to the outermost query is level 0 at any depth). -/
 partial def collectLevel0Cols : Sql.Expr → List (Nat × String)
   | .col 0 p c => [(p, c)]
   | .col _ _ _ | .lit _ | .countStar => []
@@ -136,7 +137,8 @@ partial def exprOnlyUses (pred : Nat → Bool) : Sql.Expr → Bool
   | .countStar | .agg _ _ | .exists _ | .sub _ => false
 
 mutual
-/-- Rewrite level-0 column references `(pos, col)` via `f pos col` (including inside subqueries). -/
+/-- Rewrite level-0 column references `(pos, col)` via `f pos col` (including inside subqueries:
+levels are absolute, so a subquery's own columns are never level 0). -/
 partial def rewriteLevel0Expr (f : Nat → String → Sql.Expr) : Sql.Expr → Sql.Expr
   | .col 0 p c => f p c
   | .col l p c => .col l p c
@@ -166,7 +168,9 @@ partial def rewriteLevel0Select (f : Nat → String → Sql.Expr) : Sql.Select �
   | .mk d items froms filter grp ord off lim =>
     .mk d
       (items.map fun (e, n) => (rewriteLevel0Expr f e, n))
-      froms
+      (froms.map fun fr => match fr with
+        | .item i => .item i
+        | .leftJoin is on => .leftJoin is (rewriteLevel0Expr f on))
       (filter.map (rewriteLevel0Expr f))
       (grp.map fun ks => ks.map (rewriteLevel0Expr f))
       ord off lim
@@ -577,30 +581,30 @@ private def colsAtPos (targetPos : Nat) (e : Sql.Expr) : List String :=
 Prunes unused output columns from `temporalJoin`, `temporalJoinView`, `intervalJoin`,
 and `streamJoin` so unused columns are dropped *at* the join instead of carried through
 Flink RocksDB state and network shuffles. Always preserves active time columns and PKs. -/
-def pruneFlinkPlan (needed : List String) : FlinkPlan → FlinkPlan
+def pruneFlinkPlan (m : Mapping) (needed : List String) : FlinkPlan → FlinkPlan
   | .scan t => .scan t
   | .filter pred input =>
     let need' := dedupList (needed ++ colsAtPos 0 pred)
-    .filter pred (pruneFlinkPlan need' input)
+    .filter pred (pruneFlinkPlan m need' input)
   | .project items input =>
     let keptItems := items.filter fun (_, outName) => needed.isEmpty || needed.contains outName
     let finalItems := if keptItems.isEmpty then items else keptItems
     let childNeed := dedupList (finalItems.flatMap fun (e, _) => colsAtPos 0 e)
-    .project finalItems (pruneFlinkPlan childNeed input)
+    .project finalItems (pruneFlinkPlan m childNeed input)
   | .temporalJoin isLeft probe bTbl rt pk bk ex po bo =>
     let poKept := po.filter fun (src, dst) =>
       needed.isEmpty || needed.contains dst || src == rt
     let boKept := bo.filter fun (_, dst) =>
       needed.isEmpty || needed.contains dst
     let pNeed := dedupList (rt :: poKept.map (·.1) ++ pk.flatMap (colsAtPos 0) ++ ex.flatMap (colsAtPos 0))
-    .temporalJoin isLeft (pruneFlinkPlan pNeed probe) bTbl rt pk bk ex poKept boKept
+    .temporalJoin isLeft (pruneFlinkPlan m pNeed probe) bTbl rt pk bk ex poKept boKept
   | .temporalJoinView isLeft probe build rt pk bk ex po bo =>
     let poKept := po.filter fun (src, dst) =>
       needed.isEmpty || needed.contains dst || src == rt
     let boKept := bo.filter fun (_, dst) =>
       needed.isEmpty || needed.contains dst
     let pNeed := dedupList (rt :: poKept.map (·.1) ++ pk.flatMap (colsAtPos 0) ++ ex.flatMap (colsAtPos 0))
-    .temporalJoinView isLeft (pruneFlinkPlan pNeed probe) build rt pk bk ex poKept boKept
+    .temporalJoinView isLeft (pruneFlinkPlan m pNeed probe) build rt pk bk ex poKept boKept
   | .intervalJoin isLeft left right lt rt lo hi lk rk ex loOut roOut =>
     let lKept := loOut.filter fun (src, dst) =>
       needed.isEmpty || needed.contains dst || src == lt
@@ -608,41 +612,51 @@ def pruneFlinkPlan (needed : List String) : FlinkPlan → FlinkPlan
       needed.isEmpty || needed.contains dst || src == rt
     let lNeed := dedupList (lt :: lKept.map (·.1) ++ lk.flatMap (colsAtPos 0) ++ ex.flatMap (colsAtPos 0))
     let rNeed := dedupList (rt :: rKept.map (·.1) ++ rk.flatMap (colsAtPos 0) ++ ex.flatMap (colsAtPos 1))
-    .intervalJoin isLeft (pruneFlinkPlan lNeed left) (pruneFlinkPlan rNeed right) lt rt lo hi lk rk ex lKept rKept
+    .intervalJoin isLeft (pruneFlinkPlan m lNeed left) (pruneFlinkPlan m rNeed right) lt rt lo hi lk rk ex lKept rKept
   | .streamJoin isLeft left right onPreds loOut roOut =>
-    let lKept0 := loOut.filter fun (_, dst) => needed.isEmpty || needed.contains dst
-    let rKept := roOut.filter fun (_, dst) => needed.isEmpty || needed.contains dst
+    -- Key columns stay: the output key (see `inferMeta`) is the left key, plus the right key
+    -- when a left row can match several right rows.
+    let keyOf (p : FlinkPlan) : List String := ((p.inferMeta m).toOption.map (·.primaryKey)).getD []
+    let lKey := keyOf left
+    let rKey := keyOf right
+    let rJoinCols := onPreds.filterMap fun e => match e with
+      | .cmp .eq (.col 0 1 c) (.col 0 0 _) | .cmp .eq (.col 0 0 _) (.col 0 1 c) => some c
+      | _ => none
+    let rightUnique := !rKey.isEmpty && rKey.all rJoinCols.contains
+    let lKept0 := loOut.filter fun (src, dst) => needed.isEmpty || needed.contains dst || lKey.contains src
+    let rKept := roOut.filter fun (src, dst) =>
+      needed.isEmpty || needed.contains dst || (!rightUnique && rKey.contains src)
     let lKept := if lKept0.isEmpty && rKept.isEmpty then loOut.take 1 else lKept0
     let lNeed := dedupList (lKept.map (·.1) ++ onPreds.flatMap (colsAtPos 0))
     let rNeed := dedupList (rKept.map (·.1) ++ onPreds.flatMap (colsAtPos 1))
-    .streamJoin isLeft (pruneFlinkPlan lNeed left) (pruneFlinkPlan rNeed right) onPreds lKept rKept
+    .streamJoin isLeft (pruneFlinkPlan m lNeed left) (pruneFlinkPlan m rNeed right) onPreds lKept rKept
   | .tumbleAgg input rt sz gk ag =>
     let aggCols := ag.flatMap fun (a, _) =>
       match a with
       | .countStar => []
       | .count e | .countDistinct e | .sum e | .min e | .max e => colsAtPos 0 e
     let childNeed := dedupList (rt :: gk.flatMap (fun (e, _) => colsAtPos 0 e) ++ aggCols)
-    .tumbleAgg (pruneFlinkPlan childNeed input) rt sz gk ag
+    .tumbleAgg (pruneFlinkPlan m childNeed input) rt sz gk ag
   | .windowAgg input rt sp gk ag =>
     let aggCols := ag.flatMap fun (a, _) =>
       match a with
       | .countStar => []
       | .count e | .countDistinct e | .sum e | .min e | .max e => colsAtPos 0 e
     let childNeed := dedupList (rt :: gk.flatMap (fun (e, _) => colsAtPos 0 e) ++ aggCols)
-    .windowAgg (pruneFlinkPlan childNeed input) rt sp gk ag
+    .windowAgg (pruneFlinkPlan m childNeed input) rt sp gk ag
   | .upsertAgg input gk ag =>
     let aggCols := ag.flatMap fun (a, _) =>
       match a with
       | .countStar => []
       | .count e | .countDistinct e | .sum e | .min e | .max e => colsAtPos 0 e
     let childNeed := dedupList (gk.flatMap (fun (e, _) => colsAtPos 0 e) ++ aggCols)
-    .upsertAgg (pruneFlinkPlan childNeed input) gk ag
+    .upsertAgg (pruneFlinkPlan m childNeed input) gk ag
   | .dedup input pk rt kl => .dedup input pk rt kl
   | .topN input pk ob lim =>
     let childNeed :=
       if needed.isEmpty then []
       else dedupList ((needed.filter (· != "__rn")) ++ pk ++ ob.map (·.1))
-    .topN (pruneFlinkPlan childNeed input) pk ob lim
+    .topN (pruneFlinkPlan m childNeed input) pk ob lim
 
 /-! ## Parameterized filter, EXISTS semi/anti-join, and DISTINCT helpers -/
 
@@ -1152,7 +1166,7 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
               | some (.tumble sz) =>
                 if sz > 0 then
                   let rawFp := FlinkPlan.tumbleAgg planAfterJoins driveWm.column sz flinkGrpKeys partialAggs
-                  let fp := if cfg.pruneColumns then pruneFlinkPlan [] rawFp else rawFp
+                  let fp := if cfg.pruneColumns then pruneFlinkPlan m [] rawFp else rawFp
                   let winCols : List Column := [
                     { name := "window_start", type := .timestamp, nullable := false },
                     { name := "window_end", type := .timestamp, nullable := false },
@@ -1175,7 +1189,7 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
               | some ws =>
                 if ws.isValid then
                   let rawFp := FlinkPlan.windowAgg planAfterJoins driveWm.column ws flinkGrpKeys partialAggs
-                  let fp := if cfg.pruneColumns then pruneFlinkPlan [] rawFp else rawFp
+                  let fp := if cfg.pruneColumns then pruneFlinkPlan m [] rawFp else rawFp
                   let winCols : List Column := [
                     { name := "window_start", type := .timestamp, nullable := false },
                     { name := "window_end", type := .timestamp, nullable := false },
@@ -1202,7 +1216,7 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
                     (fun acc (p, c) => .filter (.isNotNull (.col 0 0 (matColName drivePos p c))) acc)
                     planAfterJoins
                   let rawFp := FlinkPlan.upsertAgg guardedInput flinkGrpKeys partialAggs
-                  let fp := if cfg.pruneColumns then pruneFlinkPlan [] rawFp else rawFp
+                  let fp := if cfg.pruneColumns then pruneFlinkPlan m [] rawFp else rawFp
                   let (pkCols, extraPkCols) :=
                     if grpNamed.isEmpty then
                       (["__pk"], [{ name := "__pk", type := .int64, nullable := false }])
@@ -1258,7 +1272,7 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
                   | _ => none
                 { name := n, type := ty, nullable := false, sqlType := sqlTy }
               let rawFp := FlinkPlan.upsertAgg planAfterJoins flinkGrpKeys []
-              let fp := if cfg.pruneColumns then pruneFlinkPlan [] rawFp else rawFp
+              let fp := if cfg.pruneColumns then pruneFlinkPlan m [] rawFp else rawFp
               let pkCols := grpNamed.map (·.2)
               let sink : SinkSpec := {
                 tableName := cfg.sinkTable
@@ -1381,7 +1395,7 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
           -- Never duplicate a single PostgreSQL table into a flat Flink `project` sink!
           { flink := none, postgres := q }
         else
-        let flinkPlan := if cfg.pruneColumns then pruneFlinkPlan (sinkCols.map (·.name)) rawFp else rawFp
+        let flinkPlan := if cfg.pruneColumns then pruneFlinkPlan m (sinkCols.map (·.name)) rawFp else rawFp
         let inferredSinkMeta := (flinkPlan.inferMeta m).toOption
         let sink : SinkSpec := {
           tableName := cfg.sinkTable
@@ -1390,6 +1404,11 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
           eventTimeCol := inferredSinkMeta.bind (·.eventTime.timeCol?)
           changelog := (inferredSinkMeta.map (·.changelog)).getD .appendOnly
         }
+        -- An updating sink needs a key among its columns; a join with no key (e.g. a LEFT JOIN
+        -- that may match several rows) stays in PostgreSQL.
+        if !sink.isValid || !sink.primaryKey.all (sinkCols.map (·.name)).contains then
+          { flink := none, postgres := q }
+        else
         -- Map each remaining From's old start position to its new position (starting at 1).
         let rec buildPosMap (entries : List (Nat × Sql.From)) (nextPos : Nat) : List (Nat × Nat) :=
           match entries with

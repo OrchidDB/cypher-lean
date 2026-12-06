@@ -21,6 +21,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from pg_full_workload import apply_sinks_to_postgres, compile_full_workload
+from pg_workload_opt import optimize_pg_workload_resilient
 
 SCHEMA = "cov_test"
 
@@ -73,6 +74,7 @@ def main() -> None:
         (106, 2, 'paid', 1100, TIMESTAMP '2026-01-01 00:03:20');
 
     INSERT INTO returns VALUES
+        (103, 105, 'earlier reason', TIMESTAMP '2026-01-01 00:02:00'),
         (1, 105, 'damaged', TIMESTAMP '2026-01-01 00:04:00'),
         (2, 103, 'wrong_item', TIMESTAMP '2026-01-01 00:04:10');
 
@@ -243,8 +245,35 @@ def main() -> None:
             """,
             "(1500, 105, 'a')",
         ),
+        (
+            "14. Correlated scalar subquery kept in PostgreSQL over a materialized join",
+            """
+            SELECT o.order_id AS oid, c.name AS name, o.amount AS amount
+            FROM orders o
+            INNER JOIN customers c ON o.customer_id = c.id
+            WHERE c.tier = $1
+              AND o.amount = (SELECT max(o2.amount) FROM orders o2 WHERE o2.customer_id = o.customer_id)
+            ORDER BY oid
+            """,
+            "('gold')",
+        ),
+        (
+            "15. Correlated scalar subquery with unselected sort columns",
+            """
+            SELECT o.order_id AS oid, c.name AS customer, r.reason
+            FROM orders o
+            JOIN customers c ON c.id = o.customer_id
+            LEFT JOIN returns r ON r.return_id = (
+                SELECT r2.return_id FROM returns r2 WHERE r2.order_id = o.order_id
+                ORDER BY r2.created_at DESC, r2.return_id DESC LIMIT 1
+            )
+            ORDER BY o.order_id
+            """,
+            None,
+        ),
     ]
 
+    plain_case = test_cases.pop()
     full_script = ddl_load + "\n" + "\n".join(sql.strip() + ";" for _, sql, _ in test_cases)
     res = compile_full_workload(
         [full_script],
@@ -260,6 +289,14 @@ def main() -> None:
     if comp["stats"]["passthroughQueries"] != 0:
         print("UNEXPECTED PASSTHROUGH:", comp["passthroughReasons"])
         sys.exit(1)
+
+    latest = """
+        SELECT DISTINCT ON (customer_id) customer_id, order_id FROM orders
+        ORDER BY customer_id, event_time DESC;
+    """
+    latest_comp = compile_full_workload([ddl_load + latest], sink_prefix="mat_latest_")["compiled"]
+    assert latest_comp["stats"]["compiledQueries"] == 0
+    assert any("DISTINCT ON" in r["reason"] for r in latest_comp["passthroughReasons"])
 
     # Verify cost-based budget (`max_shapes=3`)
     budget_res = compile_full_workload(
@@ -303,8 +340,21 @@ def main() -> None:
             sys.exit(1)
         print(f"  ✓ {label}: EXACT MATCH!")
 
+    label, orig_sql, _ = plain_case
+    plain_comp = optimize_pg_workload_resilient(
+        res["analysis"]["mapping"], [orig_sql],
+        config={
+            "sinkPrefix": "mat_plain_", "pgSchema": SCHEMA, "residualDialect": "plain",
+            "allowMutableDrive": True, "exactCurrentState": False, "optimizeSql": True,
+        },
+    )
+    assert plain_comp["dagSinks"] > 0
+    apply_sinks_to_postgres(plain_comp, database="postgres", schema=SCHEMA)
+    assert psql_exec(orig_sql, fetch=True) == psql_exec(plain_comp["residualQueries"][0], fetch=True), label
+    print(f"  ✓ {label}: EXACT MATCH!")
+
     psql_exec(f"DROP SCHEMA IF EXISTS {SCHEMA} CASCADE;")
-    print(f"\nALL {len(test_cases)} POSTGRESQL SQL COVERAGE TESTS PASSED 100% EXACT!")
+    print(f"\nALL {len(test_cases) + 1} POSTGRESQL SQL COVERAGE TESTS PASSED 100% EXACT!")
 
 
 if __name__ == "__main__":

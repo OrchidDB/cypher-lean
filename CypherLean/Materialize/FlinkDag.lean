@@ -1015,7 +1015,7 @@ def compileMultiQuery (cfg : MultiSplitConfig) (m : Mapping) (queries : List Sql
       (initSinks, initPgs)
   -- Step 3: Run projection pushdown (`pruneFlinkPlan`) on each coalesced sink, then intern into `FlinkDag` (CSE!).
   let dag := finalSinks.foldl (fun (d : FlinkDag) (cs : CoalescedSink) =>
-    let prunedPlan := pruneFlinkPlan (cs.sink.columns.map (·.name)) cs.plan
+    let prunedPlan := pruneFlinkPlan m (cs.sink.columns.map (·.name)) cs.plan
     let (d1, nodeId) := d.insertPlan prunedPlan
     { d1 with sinks := d1.sinks ++ [{ nodeId, spec := cs.sink }] }) {}
   { dag, postgresQueries := finalPgs.toList.map (·.2) }
