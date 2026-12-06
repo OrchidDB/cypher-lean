@@ -407,35 +407,58 @@ def renderFlinkSinkDDLFor (target : MaterializeTarget) (sink : SinkSpec)
 def renderFlinkSinkDDL (sink : SinkSpec) (jdbcUrl : String := "jdbc:postgresql://localhost:5432/postgres") : String :=
   renderFlinkSinkDDLFor (.postgres jdbcUrl) sink
 
-/-- Render the PostgreSQL `CREATE TABLE` DDL for the materialized sink table. -/
+/-- Render the PostgreSQL `CREATE TABLE` DDL for the materialized sink table.
+`TEXT` columns declare `COLLATE "C"` so both `PRIMARY KEY` and secondary B-tree
+indexes natively match `Render.lean`'s `::TEXT COLLATE "C"` predicates. -/
 def renderPostgresSinkDDL (sink : SinkSpec) : String :=
   let colDefs := sink.columns.map fun c =>
     let nullStr := if c.nullable && !sink.primaryKey.contains c.name then "" else " NOT NULL"
-    s!"  {pgIdent c.name} {pgTypeName c.type}{nullStr}"
+    let tyStr := if c.type == .text then "TEXT COLLATE \"C\"" else pgTypeName c.type
+    s!"  {pgIdent c.name} {tyStr}{nullStr}"
   let pkDef := if sink.primaryKey.isEmpty then [] else
     [s!"  PRIMARY KEY ({String.intercalate ", " (sink.primaryKey.map pgIdent)})"]
   let body := String.intercalate ",\n" (colDefs ++ pkDef)
   s!"CREATE TABLE {pgIdent sink.tableName} (\n{body}\n);"
 
-/-- Emit PostgreSQL secondary `CREATE INDEX IF NOT EXISTS` statements for non-PK
-columns of `sink` that are filtered, joined, or grouped on by residual `queries`. -/
+/-- Emit PostgreSQL secondary `CREATE INDEX IF NOT EXISTS` statements for `sink`:
+1. Composite multi-column B-tree indexes when a residual query filters on 2+ columns,
+2. Single-column B-tree indexes for non-leading-PK filter/group columns,
+3. `ORDER BY` B-tree indexes for `ORDER BY ... LIMIT K` queries so Postgres can serve
+   top-K via an Index Scan without sorting the entire materialized table. -/
 def renderPostgresSinkIndexes (sink : SinkSpec) (queries : List Sql.Select) : List String :=
-  let indexedCols := queries.foldl (fun acc q =>
+  let collectSpecs : List (List String) := queries.foldl (fun acc q =>
     match q with
-    | .mk _ _ froms filter grp _ _ _ =>
+    | .mk _ items froms filter grp orderBy _ limit? =>
       let sinkPositions := (indexFroms froms).filterMap fun (pos, f) =>
         match f with
         | .item (.table t) => if t == sink.tableName then some pos else none
         | _ => none
-      let filterCols := filter.flatMap collectLevel0Cols ++ (grp.getD []).flatMap collectLevel0Cols
-      let matching := filterCols.filterMap fun (p, c) =>
-        if sinkPositions.contains p && sink.primaryKey.head? != some c then some c else none
-      matching.foldl (fun a c => if a.contains c then a else a ++ [c]) acc
+      if sinkPositions.isEmpty then acc
+      else
+        let filterCols := (filter.flatMap collectLevel0Cols ++ (grp.getD []).flatMap collectLevel0Cols).filterMap fun (p, c) =>
+          if sinkPositions.contains p then some c else none
+        let uniqFilterCols := filterCols.foldl (fun a c => if a.contains c then a else a ++ [c]) []
+        let ordCols :=
+          if limit?.isSome then
+            orderBy.filterMap fun (ord, _, _) =>
+              match items[ord]? with
+              | some (.col 0 p c, _) => if sinkPositions.contains p then some c else none
+              | _ => none
+          else []
+        let uniqOrdCols := ordCols.foldl (fun a c => if a.contains c then a else a ++ [c]) []
+        let candSpecs : List (List String) :=
+          -- Composite filter (+ trailing order) index when ≥ 2 filter columns
+          (if uniqFilterCols.length >= 2 then [uniqFilterCols] else []) ++
+          -- Single filter column if not already the leading PK column
+          (if uniqFilterCols.length == 1 && sink.primaryKey.head? != uniqFilterCols.head? then [uniqFilterCols] else []) ++
+          -- ORDER BY ... LIMIT index when unfiltered and not already leading PK
+          (if uniqFilterCols.isEmpty && !uniqOrdCols.isEmpty && sink.primaryKey.head? != uniqOrdCols.head? then [uniqOrdCols] else [])
+        candSpecs.foldl (fun a sp => if a.contains sp then a else a ++ [sp]) acc
     | .unionAll _ _ _ => acc) []
-  indexedCols.map fun c =>
-    let isText := (sink.columns.find? (·.name == c)).map (·.type == .text) |>.getD false
-    let colExpr := if isText then s!"({pgIdent c} COLLATE \"C\")" else pgIdent c
-    s!"CREATE INDEX IF NOT EXISTS {pgIdent s!"idx_{sink.tableName}_{c}"} ON {pgIdent sink.tableName} ({colExpr});"
+  collectSpecs.map fun cols =>
+    let idxSuffix := String.intercalate "_" cols
+    let colList := String.intercalate ", " (cols.map pgIdent)
+    s!"CREATE INDEX IF NOT EXISTS {pgIdent s!"idx_{sink.tableName}_{idxSuffix}"} ON {pgIdent sink.tableName} ({colList});"
 
 /-- Render the target-engine DDL / view registration for a materialized sink table:
 - `postgres`: `CREATE TABLE ...`

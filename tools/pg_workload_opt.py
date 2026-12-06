@@ -715,6 +715,76 @@ def lower_pg_select(
             "limit": limit,
         }
 
+    # Rewrite correlated scalar `(SELECT COUNT(*) FROM child WHERE child.fk = outer.col)` items
+    # into `LEFT JOIN (SELECT fk, COUNT(*) AS __cnt FROM child GROUP BY fk) ON fk = outer.col`
+    # + `COALESCE(__cnt, 0)` to eliminate N+1 correlated subqueries!
+    if stmt.groupClause is None and stmt.havingClause is None:
+        new_items: list[dict[str, Any]] = []
+        for idx, it in enumerate(items):
+            e = it["expr"]
+            rewritten_item = None
+            if "sub" in e:
+                sub = e["sub"]["select"]
+                if (
+                    "unionAll" not in sub
+                    and len(sub.get("items", [])) == 1
+                    and "countStar" in sub["items"][0]["expr"]
+                    and len(sub.get("from", [])) == 1
+                    and "item" in sub["from"][0]
+                    and "table" in sub["from"][0]["item"]["item"]
+                    and sub.get("groupBy") is not None
+                    and len(sub.get("groupBy", [])) == 0
+                    and len(sub.get("filter", [])) == 1
+                ):
+                    flt = sub["filter"][0]
+                    if "cmp" in flt and flt["cmp"]["op"] == "eq":
+                        a, b = flt["cmp"]["a"], flt["cmp"]["b"]
+                        child_lvl = len(o_scopes) + 1
+                        cur_lvl = len(o_scopes)
+                        inner_col, outer_col = None, None
+                        if "col" in a and "col" in b:
+                            if a["col"]["lvl"] == child_lvl and a["col"]["pos"] == 0 and b["col"]["lvl"] == cur_lvl:
+                                inner_col, outer_col = a["col"]["column"], b
+                            elif b["col"]["lvl"] == child_lvl and b["col"]["pos"] == 0 and a["col"]["lvl"] == cur_lvl:
+                                inner_col, outer_col = b["col"]["column"], a
+                        if inner_col is not None and outer_col is not None:
+                            child_tbl = sub["from"][0]["item"]["item"]["table"]["name"]
+                            new_pos = pos_counter[0]
+                            pos_counter[0] += 1
+                            derived_agg = {
+                                "distinct": False,
+                                "items": [
+                                    {"expr": {"col": {"lvl": 0, "pos": 0, "column": inner_col}}, "name": "__fk"},
+                                    {"expr": {"countStar": {}}, "name": "__cnt"},
+                                ],
+                                "from": [{"item": {"item": {"table": {"name": child_tbl}}}}],
+                                "filter": [],
+                                "groupBy": [{"col": {"lvl": 0, "pos": 0, "column": inner_col}}],
+                                "orderBy": [],
+                                "offset": 0,
+                                "limit": None,
+                            }
+                            on_expr = {
+                                "cmp": {
+                                    "op": "eq",
+                                    "a": {"col": {"lvl": cur_lvl, "pos": new_pos, "column": "__fk"}},
+                                    "b": outer_col,
+                                }
+                            }
+                            froms.append({"leftJoin": {"items": [{"derived": {"select": derived_agg}}], "on": on_expr}})
+                            cnt_ref = {"col": {"lvl": cur_lvl, "pos": new_pos, "column": "__cnt"}}
+                            rewritten_item = {
+                                "expr": {
+                                    "caseWhen": {
+                                        "arms": [{"when": {"isNotNull": {"a": cnt_ref}}, "then": cnt_ref}],
+                                        "else": {"lit": {"value": {"int": {"value": 0}}}},
+                                    }
+                                },
+                                "name": it["name"],
+                            }
+            new_items.append(rewritten_item if rewritten_item is not None else it)
+        items = new_items
+
     return {
         "distinct": bool(stmt.distinctClause),
         "items": items,
@@ -767,27 +837,84 @@ def _ir_impact_score(ir: dict[str, Any], freq: int) -> float:
     return float(freq) * (1.0 + 2.5 * max(0, num_froms - 1) + 4.0 * has_gb)
 
 
+def _expr_has_subquery(e: dict[str, Any]) -> bool:
+    if "exists" in e or "sub" in e:
+        return True
+    for v in e.values():
+        if isinstance(v, dict) and _expr_has_subquery(v):
+            return True
+        if isinstance(v, list):
+            for it in v:
+                if isinstance(it, dict) and _expr_has_subquery(it):
+                    return True
+    return False
+
+
+def _filter_has_pk_eq(e: dict[str, Any], pk_cols: set[str]) -> bool:
+    if "and" in e:
+        return _filter_has_pk_eq(e["and"]["a"], pk_cols) or _filter_has_pk_eq(e["and"]["b"], pk_cols)
+    if "cmp" in e and e["cmp"]["op"] == "eq":
+        a, b = e["cmp"]["a"], e["cmp"]["b"]
+        if "col" in a and a["col"]["lvl"] == 0 and a["col"]["pos"] == 0 and a["col"]["column"] in pk_cols:
+            return True
+        if "col" in b and b["col"]["lvl"] == 0 and b["col"]["pos"] == 0 and b["col"]["column"] in pk_cols:
+            return True
+    return False
+
+
+def _is_trivial_pk_lookup(ir: dict[str, Any], table_pks: dict[str, list[str]]) -> bool:
+    """Return True if query is a single-table non-aggregated PK lookup (`WHERE pk = $1`)
+    that PostgreSQL already serves in ~0.02 ms via its native PRIMARY KEY index."""
+    if "unionAll" in ir or ir.get("groupBy") is not None:
+        return False
+    froms = ir.get("from", [])
+    if len(froms) != 1 or "item" not in froms[0]:
+        return False
+    inner_item = froms[0]["item"].get("item", {})
+    if "table" not in inner_item:
+        return False
+    tname = inner_item["table"]["name"]
+    pk = table_pks.get(tname, [])
+    if not pk:
+        return False
+    if any(_expr_has_subquery(it["expr"]) for it in ir.get("items", [])):
+        return False
+    filters = ir.get("filter", [])
+    if any(_expr_has_subquery(f) for f in filters):
+        return False
+    pk_set = set(pk)
+    return any(_filter_has_pk_eq(f, pk_set) for f in filters)
+
+
 def optimize_pg_workload_resilient(
     mapping: dict[str, Any],
     sql_queries: list[str],
     config: dict[str, Any] | None = None,
     max_shapes: int | None = None,
     min_frequency: int = 1,
+    skip_trivial_pk_lookups: bool = True,
 ) -> dict[str, Any]:
     """
     Scalable, production-grade workload compiler for hundreds of real PostgreSQL queries:
     - Deduplicates identical SQL IRs before invoking `flink-workload`
+    - Skips trivial single-table PK point lookups (`WHERE pk = $1`) so PostgreSQL
+      serves them directly via its native PK index with zero Flink state overhead
     - Optional cost-based budget (`max_shapes`, `min_frequency`) to materialize only
       the highest-impact query shapes on huge workloads
     - Gracefully passes through any unsupported query instead of aborting.
     """
     t0 = time.perf_counter()
     table_cols, table_types = _table_schemas(mapping)
+    table_pks = {
+        t["name"]: (t.get("stream") or {}).get("primaryKey", [])
+        for t in mapping.get("tables", [])
+    }
     unique_irs: list[dict[str, Any]] = []
     unique_freqs: list[int] = []
     ir_key_to_idx: dict[str, int] = {}
     query_map: list[tuple[str, Any]] = []
     passthrough_reasons: list[dict[str, Any]] = []
+    skipped_pk_lookups = 0
 
     for q_idx, raw_sql in enumerate(sql_queries):
         try:
@@ -795,6 +922,10 @@ def optimize_pg_workload_resilient(
             if len(parsed) != 1 or not isinstance(parsed[0].stmt, pg_ast.SelectStmt):
                 raise ValueError("not a single SELECT statement")
             ir = lower_pg_select(parsed[0].stmt, table_cols, table_types)
+            if skip_trivial_pk_lookups and _is_trivial_pk_lookup(ir, table_pks):
+                query_map.append(("passthrough", raw_sql))
+                skipped_pk_lookups += 1
+                continue
             key = json.dumps(ir, sort_keys=True)
             if key not in ir_key_to_idx:
                 ir_key_to_idx[key] = len(unique_irs)
@@ -874,6 +1005,7 @@ def optimize_pg_workload_resilient(
         "totalQueries": len(sql_queries),
         "compiledQueries": compiled_count,
         "uniqueCompiledShapes": len(active_irs),
+        "skippedPkLookups": skipped_pk_lookups,
         "passthroughQueries": len(sql_queries) - compiled_count,
         "compileMs": round((time.perf_counter() - t0) * 1000, 2),
     }

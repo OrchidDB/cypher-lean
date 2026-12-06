@@ -792,6 +792,31 @@ private def tryCoalesceSink (cfg : MultiSplitConfig) (m : Mapping)
               | _, _ => none
             else none
           else none
+        -- Case 1d: Both are `streamJoin` over filtered left probes of the SAME mutable stream!
+        | .streamJoin l1 p1 r1 on1 lo1 ro1, .streamJoin l2 p2 r2 on2 lo2 ro2 =>
+          if l1 == l2 && lo1 == lo2 && ro1 == ro2 && sqlExprListBeq on1 on2 && flinkPlanBeq r1 r2 then
+            let (ps1, sBase1) := peelFilters p1
+            let (ps2, sBase2) := peelFilters p2
+            if flinkPlanBeq sBase1 sBase2 then
+              match conjoinExprs ps1, conjoinExprs ps2 with
+              | some pred1, some pred2 =>
+                let (combinedPred, need1, need2) := simplifyOr pred1 pred2
+                let mergedJoin := FlinkPlan.streamJoin l1 (.filter combinedPred sBase1) r1 on1 lo1 ro1
+                let mergedProj0 := mergeProjItems proj1 proj2
+                let mergedCols0 := mergeSinkCols existing.sink.columns candSink.columns
+                let (mergedProj1, mergedCols1) :=
+                  if need1 then ensureCarriedCols m pred1 mergedProj0 mergedCols0 else (mergedProj0, mergedCols0)
+                let (mergedProj2, mergedCols2) :=
+                  if need2 then ensureCarriedCols m pred2 mergedProj1 mergedCols1 else (mergedProj1, mergedCols1)
+                let mergedSink := { existing.sink with columns := mergedCols2 }
+                let candExtra := if need2 then [pred2] else []
+                let candPg' := rewriteResidualSelect candSink.tableName existing.sink.tableName [] candExtra candPg
+                let extraForExisting := if need1 && !existing.hasDisjunctiveMerge then [pred1] else []
+                some ({ plan := .project mergedProj2 mergedJoin, sink := mergedSink, hasDisjunctiveMerge := existing.hasDisjunctiveMerge || need1 },
+                      candPg', extraForExisting)
+              | _, _ => none
+            else none
+          else none
         | _, _ => none
     else none
   -- Case 2: Both are `tumbleAgg` on the SAME `(input, timeCol)`:
