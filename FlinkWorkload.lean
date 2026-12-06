@@ -364,7 +364,6 @@ private def handleWorkload (raw : String) : Except String Json := do
     exactTemporalJoins := (cfgObj.getObjValAs? Bool "exactTemporalJoins").toOption.getD false
     requireBenefit := (cfgObj.getObjValAs? Bool "requireBenefit").toOption.getD false
     minAggregateRows := (cfgObj.getObjValAs? Nat "minAggregateRows").toOption.getD 0
-    maxJoinStateRows := (cfgObj.getObjValAs? Nat "maxJoinStateRows").toOption.getD 0
   }
   -- Run the certified SQL optimization pipeline (`decorrelateAll`, `outerToInner`, `constProp`,
   -- `joinElim`, `derivedFlatten`, `columnPrune`, `optimizeSql`) BEFORE Flink DAG splitting!

@@ -1255,7 +1255,24 @@ def partialMaterializationRegressions : IO Unit := do
     require (Materialize.evalSplitAt m db tsOf none spInterval == Sql.evalQuery db qInterval)
       "interval join split did not match batch SQL"
 
-    -- 8) Regular Stream-to-Stream Join (`orders` × `clicks`, allowStreamToStreamJoin := true):
+    -- 8) Regular Stream-to-Stream Join (`orders` × `clicks`, allowStreamToStreamJoin := true).
+    --    Without a declared retention it would keep every event of both tables: refused.
+    let spNoRetention := Materialize.splitSelect
+      { sinkTable := "mat_ss_flink", allowStreamToStreamJoin := true } m qStreamStream
+    let rendNR ← Materialize.renderSplitPlan m spNoRetention
+    require (((rendNR.flinkInsertSQL.getD "").splitOn "`clicks`").length < 2)
+      s!"expected no unbounded event x event regular join:\n{rendNR.flinkInsertSQL.getD ""}"
+    require (Materialize.evalSplitAt m db tsOf none spNoRetention == Sql.evalQuery db qStreamStream)
+      "event x event join left to PostgreSQL did not match batch SQL"
+    --    With a retention on both event tables the join is kept in Flink (STATE_TTL bounded).
+    let mRet : Mapping := { m with tables := m.tables.map fun t =>
+      if t.name == "orders" || t.name == "clicks" then
+        { t with stream := t.stream.map fun sm => { sm with retentionMs := some 86400000 } }
+      else t }
+    let hintSJ := Materialize.stateTtlHint mRet (.scan "orders") (.scan "clicks")
+    require ((hintSJ.splitOn "STATE_TTL('l'='86400000 ms', 'r'='86400000 ms')").length >= 2)
+      s!"expected STATE_TTL hint on both event sides: {Materialize.stateTtlHint mRet (.scan "orders") (.scan "clicks")}"
+    let m := mRet
     let spStreamJoin := Materialize.splitSelect
       { sinkTable := "mat_ss_flink", allowStreamToStreamJoin := true } m qStreamStream
     let rendSJ ← Materialize.renderSplitPlan m spStreamJoin

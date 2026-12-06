@@ -443,8 +443,7 @@ private def renderFunction (m : Mapping) (name : String) (args : List String)
   if let some f := simpleFunction name then return call f args
   if numFns.contains name then return call name.toUpper (args.map double)
   match name, args with
-  | "__pg_param", [idx] => pure s!"${idx}"
-  | "__pg_param", [idx, _] => pure s!"${idx}"
+  | "__pg_param", idx :: _ => pure s!"${idx}"
   | "__pg_like", [a, b] => pure s!"({a} LIKE {b})"
   | "__pg_ilike", [a, b] => pure s!"({a} ILIKE {b})"
   | "__pg_concat", [a, b] => pure s!"({a} || {b})"

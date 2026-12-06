@@ -36,7 +36,8 @@ private def viewName (id : NodeId) : String :=
 
 /-- Render a `DagOp` referencing upstream nodes either by their shared view name
 (when `isView[id] = true`) or by inlining their rendered SQL (when fan-out = 1). -/
-def renderDagOp (renderedNodes : Array String) (isView : Array Bool) :
+def renderDagOp (renderedNodes : Array String) (isView : Array Bool)
+    (joinHint : NodeId → NodeId → String := fun _ _ => "") :
     DagOp → Except String String
   | .scan table => pure s!"SELECT * FROM {dagBacktick table}"
   | .filter pred inId => do
@@ -151,7 +152,7 @@ def renderDagOp (renderedNodes : Array String) (isView : Array Bool) :
     let preds ← onPreds.mapM fun oe =>
       renderFlinkExpr (fun pos c => if pos == 0 then s!"`l`.{dagBacktick c}" else s!"`r`.{dagBacktick c}") oe
     let onClause := if preds.isEmpty then "TRUE" else String.intercalate " AND " preds
-    pure s!"SELECT {String.intercalate ", " (lCols ++ rCols)} FROM {lRef} {joinKw} {rRef} ON {onClause}"
+    pure s!"SELECT {joinHint lId rId}{String.intercalate ", " (lCols ++ rCols)} FROM {lRef} {joinKw} {rRef} ON {onClause}"
   | .windowAgg inId timeCol spec groupKeys aggs => do
     let inRef :=
       if isView.getD inId false then dagBacktick (viewName inId)
@@ -230,7 +231,12 @@ def renderMultiSplitPlanFor (target : MaterializeTarget) (m : Mapping) (mp : Mul
   let mut viewDDLs : List String := []
   for idx in [0:mp.dag.nodes.size] do
     if h : idx < mp.dag.nodes.size then
-      let sql ← renderDagOp renderedNodes isView mp.dag.nodes[idx]
+      -- Regular joins carrying an event table with declared retention get a STATE_TTL hint.
+      let joinHint (lId rId : NodeId) : String :=
+        match mp.dag.toPlan lId, mp.dag.toPlan rId with
+        | some l, some r => stateTtlHint m l r
+        | _, _ => ""
+      let sql ← renderDagOp renderedNodes isView joinHint mp.dag.nodes[idx]
       renderedNodes := renderedNodes.push sql
       if isView.getD idx false then
         viewDDLs := viewDDLs ++ [s!"CREATE TEMPORARY VIEW {dagBacktick (viewName idx)} AS\n{sql};"]

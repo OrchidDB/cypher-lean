@@ -27,12 +27,13 @@ Event-time model (what makes the plan production-safe):
     bodies. Migration DML is history, not workload, and is ignored.
   * appendStream: insert-only tables (never updated / deleted at runtime) with a NOT NULL
     insert-time column -> WATERMARK with bounded out-of-orderness.
-  * versionedTable: keyed state tables; a version per committed change at its commit time
-    (CDC op_ts metadata), so every source has event time.
-  * Joins: event tables are decorated with state as of their event time (event-time temporal
-    joins, FOR SYSTEM_TIME AS OF), bounded interval joins between
-    append streams, otherwise regular joins; a join chain whose tables' row estimates exceed
-    policy.maxJoinStateRows stays in PostgreSQL.
+  * Every row has an event time (EVENT_TIME.md): event tables (rows never updated) their insert
+    time, state tables (versioned by primary key) the time of their latest change.
+  * Joins: a query drives from an event table; the state tables it reaches on their primary key
+    decorate it as of its event time (event-time temporal joins, FOR SYSTEM_TIME AS OF). Two
+    event tables join by a bounded interval join. A regular join keeps both sides in state, so
+    it never keeps an event table's rows unless project.retention bounds them (a STATE_TTL
+    hint); otherwise the join is served by PostgreSQL over the materialized rows.
   * A sink is emitted only when it beats PostgreSQL serving the query from its source
     tables (aggregates, append-only Top-N, cross-table filter/order over a temporal join).
 """
@@ -128,6 +129,7 @@ class TableInfo:
     writers: set[str] = field(default_factory=set)
     kind: str = "static"
     time_col: str | None = None
+    retention_ms: int | None = None
     est_rows: int | None = None
     distinct: dict[str, int] = field(default_factory=dict)
     # Plain-column btree-usable indexes (PK, UNIQUE, CREATE INDEX without WHERE), by name;
@@ -621,6 +623,18 @@ def _pick_event_time(t: TableInfo) -> tuple[tuple[str, Any], str]:
         "no column set on every update" + (f" (not set by: {', '.join(missing[:4])}" + (" ..." if len(missing) > 4 else "") + ")" if missing else "")
 
 
+def _duration_ms(v: Any) -> int:
+    """`90d`, `12h`, `30 min`, `45s`, `500ms` or a bare number of milliseconds."""
+    if isinstance(v, (int, float)):
+        return int(v)
+    m = re.fullmatch(r"\s*(\d+)\s*(ms|s|sec|min|m|h|d)?\s*", str(v))
+    if not m:
+        raise SystemExit(f"bad duration {v!r} (use e.g. 90d, 12h, 30min, 45s, 500ms)")
+    mult = {None: 1, "ms": 1, "s": 1000, "sec": 1000, "min": 60_000, "m": 60_000,
+            "h": 3_600_000, "d": 86_400_000}[m.group(2)]
+    return int(m.group(1)) * mult
+
+
 def classify(w: Workload, cfg: dict[str, Any]) -> None:
     proj = cfg["project"]
     overrides = proj.get("mutations") or {}
@@ -628,6 +642,12 @@ def classify(w: Workload, cfg: dict[str, Any]) -> None:
         t = w.tables.get(tname)
         if t is not None:
             t.mark_mutable(ALL if cols in (ALL, None) else list(cols), "config")
+    for tname, dur in (proj.get("retention") or {}).items():
+        t = w.tables.get(tname)
+        if t is None:
+            w.warnings.append(f"project.retention: unknown table {tname}")
+        else:
+            t.retention_ms = _duration_ms(dur)
     ooo_ms = int(cfg["flink"].get("appendOutOfOrdernessMs", 30000))
     for t in w.tables.values():
         insert_only = t.mutable != ALL and not t.mutable and not t.hard_deletes
@@ -660,6 +680,7 @@ def mapping_json(w: Workload) -> dict[str, Any]:
             "estimatedRows": t.est_rows,
             "distinctValues": t.distinct,
             "indexes": ([t.primary_key] if t.primary_key else []) + list(t.indexes.values()),
+            "retentionMs": t.retention_ms,
         }
         # Every row has an event time (see _pick_event_time). Writers stamp it with their
         # transaction's now(); transactions commit out of start order, hence the bound.
@@ -715,7 +736,6 @@ def compile_plan(w: Workload, cfg: dict[str, Any]) -> tuple[dict[str, Any], list
         "requireBenefit": bool(policy.get("requireBenefit", True)),
         "minAggregateRows": int(policy.get("minAggregateRows", 10000)),
         # Regular (retracting) joins only within this many total input rows held in state.
-        "maxJoinStateRows": int(policy.get("maxJoinStateRows", 1_000_000)),
         "pushTopN": True,
         "mergeDisjunctiveFilters": True,
         "optimizeSql": True,
@@ -854,6 +874,8 @@ def write_outputs(w: Workload, cfg: dict[str, Any], res: dict[str, Any], sqls: l
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(data)
 
+    (out / "WORKLOAD.md").write_text(render_workload_doc(res, w, by_file, root))
+
     # Report
     kinds: dict[str, int] = {}
     for t in w.tables.values():
@@ -903,6 +925,56 @@ def write_outputs(w: Workload, cfg: dict[str, Any], res: dict[str, Any], sqls: l
     return report
 
 
+def render_workload_doc(res: dict[str, Any], w: Workload,
+                        by_file: dict[Path, list[tuple[QueryStmt, str]]], root: Path) -> str:
+    """Each materialized table with the Flink SQL that maintains it and the PostgreSQL queries
+    it serves (original and rewritten)."""
+    stmts = dict(re.findall(r"INSERT INTO `([^`]+)`\n(.*?);", res.get("flinkStatementSet") or "", re.DOTALL))
+    views = {m.group(1): m.group(0) for v in res.get("flinkViewDDLs", [])
+             for m in [re.match(r"CREATE TEMPORARY VIEW `([^`]+)` AS\n.*", v, re.DOTALL)] if m}
+    summaries = {s["tableName"]: s for s in res.get("sinkSummaries", [])}
+    served: dict[str, list[tuple[QueryStmt, str]]] = {}
+    for pairs in by_file.values():
+        for q, r in pairs:
+            for sink in sorted(set(re.findall(r'"?(mat_\w+)"?', r))):
+                served.setdefault(sink, []).append((q, r))
+
+    def views_of(sql: str) -> list[str]:
+        seen: list[str] = []
+        todo = re.findall(r"`(__v_\d+)`", sql)
+        while todo:
+            v = todo.pop(0)
+            if v in seen or v not in views:
+                continue
+            seen.append(v)
+            todo += re.findall(r"`(__v_\d+)`", views[v][len(v) + 3:])
+        return seen
+
+    out = ["# Workload: Flink materializations and the PostgreSQL queries they serve", "",
+           "Generated by cypher-lean `tools/flink_plan.py`. For each materialized table: the Flink",
+           "statement maintaining it (and the shared views it reads), what its operators keep in",
+           "state, and each served query before and after the rewrite. Queries not listed here run",
+           "unchanged on the source tables (`workload_report.json` gives each one's reason).", ""]
+    for sink in sorted(stmts, key=lambda x: (len(x), x)):
+        sm = summaries.get(sink, {})
+        out += [f"## `{sink}`", "",
+                f"- Sources: {', '.join(f'`{t}`' for t in sm.get('sourceTables', []))}",
+                f"- Root operator: {sm.get('rootOp', '?')}; changelog: {sm.get('changelog', '?')};"
+                f" primary key: {', '.join(sm.get('primaryKey', [])) or '-'}",
+                f"- Joins: {sm.get('temporalJoins', 0)} event-time temporal, {sm.get('streamJoinCount', 0)} regular"
+                + (", interval join" if sm.get("intervalJoin") else ""),
+                f"- State: {sm.get('stateNote', '')}", "",
+                "Flink:", "", "```sql"]
+        for v in reversed(views_of(stmts[sink])):
+            out += [views[v], ""]
+        out += [f"INSERT INTO `{sink}`", stmts[sink].strip() + ";", "```", ""]
+        for q, r in sorted(served.get(sink, []), key=lambda x: (str(x[0].file), x[0].start)):
+            rel = q.file.relative_to(root) if q.file.is_relative_to(root) else Path(q.file.name)
+            out += [f"### {q.name or '(unnamed)'} ({rel})", "", "Original:", "", "```sql",
+                    q.sql.strip(), "```", "", "Rewritten (PostgreSQL):", "", "```sql", r.strip(), "```", ""]
+    return "\n".join(out) + "\n"
+
+
 def render_readme(report: dict[str, Any], cfg: dict[str, Any]) -> str:
     s = report["summary"]
     by_status: dict[str, int] = {}
@@ -930,6 +1002,7 @@ def render_readme(report: dict[str, Any], cfg: dict[str, Any]) -> str:
         "| `pg_setup.sql` | REPLICA IDENTITY FULL for captured tables + the shared publication |",
         "| `pg_sinks.sql` | PostgreSQL DDL + indexes for the materialized tables |",
         "| `pg_backfill.sql` | Each materialized table's contents computed from the source tables (initial load / verification) |",
+        "| `WORKLOAD.md` | Each materialized table: its Flink SQL, its state, and the PostgreSQL queries it serves (original and rewritten) |",
         "| `queries/` | The sqlc query files with each served SELECT rewritten to read materialized tables |",
         "| `EVENT_TIME.md` | Event time of every captured table and why |",
         "| `proposed_event_time.sql` | Proposed (not applied) migration adding `event_time` where a table has none |",

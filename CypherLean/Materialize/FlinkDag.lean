@@ -593,7 +593,6 @@ structure MultiSplitConfig where
   exactTemporalJoins : Bool := false
   requireBenefit : Bool := false
   minAggregateRows : Nat := 0
-  maxJoinStateRows : Nat := 0
   deriving Repr, DecidableEq
 
 /-- Per-query `SplitConfig` derived from a `MultiSplitConfig`. -/
@@ -612,7 +611,6 @@ def MultiSplitConfig.toSplit (cfg : MultiSplitConfig) (sinkTable : String) : Spl
   exactTemporalJoins := cfg.exactTemporalJoins
   requireBenefit := cfg.requireBenefit
   minAggregateRows := cfg.minAggregateRows
-  maxJoinStateRows := cfg.maxJoinStateRows
 }
 
 /-- Replace table name `oldTbl` with `newTbl` and optionally rename level-0 pos-0 columns

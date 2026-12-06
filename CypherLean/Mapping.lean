@@ -96,7 +96,21 @@ structure StreamMeta where
   distinctValues : List (String × Nat) := []
   /-- Column lists of the table's plain btree indexes (PK first), when known. -/
   indexes : List (List String) := []
+  /-- How long the application needs this table's rows to take part in joins after their last
+  change (milliseconds), when declared. Bounds Flink join state for an event table through a
+  `STATE_TTL` hint; without it an event table never forms a regular-join side. -/
+  retentionMs : Option Nat := none
   deriving Repr, DecidableEq
+
+/-- An event table: rows are facts that are never updated (deletes only retract them), stamped
+with an immutable event time. Its row count grows with history, so Flink must not keep its rows
+in regular-join state (unless `retentionMs` bounds them); it is decorated with state tables
+through event-time temporal joins instead. -/
+def StreamMeta.isEventTable (s : StreamMeta) : Bool :=
+  match s.watermark with
+  | none => false
+  | some wm => wm.computed.isNone && wm.metadata.isNone &&
+      (s.kind == .appendStream || s.mutableColumns == some [])
 
 /-- Whether `col` is never changed after its row is inserted. -/
 def StreamMeta.isImmutableCol (s : StreamMeta) (col : String) : Bool :=
@@ -110,7 +124,7 @@ instance : ToWire StreamMeta where
      ("mutableColumns", toWire s.mutableColumns), ("hardDeletes", toWire s.hardDeletes),
      ("estimatedRows", toWire s.estimatedRows),
      ("distinctValues", WireValue.mkObj (s.distinctValues.map fun (c, n) => (c, toWire n))),
-     ("indexes", toWire s.indexes)]
+     ("indexes", toWire s.indexes), ("retentionMs", toWire s.retentionMs)]
 
 instance : FromWire StreamMeta where
   fromWire? j := do
@@ -125,7 +139,9 @@ instance : FromWire StreamMeta where
       | .ok (.obj kvs) => kvs.filterMap fun (k, v) => (fromWire? (α := Nat) v).toOption.map (k, ·)
       | _ => []
     let indexes := (j.getObjValAs? (List (List String)) "indexes").toOption.getD []
-    pure { kind, primaryKey, watermark, mutableColumns, hardDeletes, estimatedRows, distinctValues, indexes }
+    let retentionMs := (j.getObjValAs? (Option Nat) "retentionMs").toOption.join
+    pure { kind, primaryKey, watermark, mutableColumns, hardDeletes, estimatedRows, distinctValues, indexes,
+           retentionMs }
 
 structure Table where
   name : String

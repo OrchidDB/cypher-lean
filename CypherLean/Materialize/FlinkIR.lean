@@ -552,6 +552,42 @@ def FlinkPlan.streamJoinCount : FlinkPlan → Nat
   | .intervalJoin _ l r _ _ _ _ _ _ _ _ _ => l.streamJoinCount + r.streamJoinCount
   | .streamJoin _ l r _ _ _ => 1 + l.streamJoinCount + r.streamJoinCount
 
+/-- Source tables whose rows a plan's output carries one-for-one: the rows a regular join
+stores when this plan is one of its sides. Temporal-join builds decorate rows without adding
+any; aggregates and keep-last dedups hold one row per key, not per source row. -/
+def FlinkPlan.rowSources : FlinkPlan → List String
+  | .scan t => [t]
+  | .filter _ i | .project _ i | .topN i _ _ _ => i.rowSources
+  | .dedup _ _ _ _ | .tumbleAgg _ _ _ _ _ | .windowAgg _ _ _ _ _ | .upsertAgg _ _ _ => []
+  | .temporalJoin _ p _ _ _ _ _ _ _ | .temporalJoinView _ p _ _ _ _ _ _ _ => p.rowSources
+  | .intervalJoin _ l r _ _ _ _ _ _ _ _ _ | .streamJoin _ l r _ _ _ => l.rowSources ++ r.rowSources
+
+/-- State bound of one regular-join side: `none` when the side carries an event table's rows
+with no declared retention (its state would grow with history: not allowed); otherwise
+`some ttl`, where `ttl` is the side's `STATE_TTL` (the longest retention of the event tables it
+carries; `none` when it carries only state tables, whose rows are kept for as long as they live). -/
+def joinSideTtl (m : Mapping) (side : FlinkPlan) : Option (Option Nat) :=
+  side.rowSources.foldl (fun acc t =>
+    match acc with
+    | none => none
+    | some ttl =>
+      let sm := tableStreamMeta m t
+      if !sm.isEventTable then some ttl
+      else match sm.retentionMs with
+        | none => none
+        | some r => some (some (max r (ttl.getD 0)))) (some none)
+
+/-- The `STATE_TTL` hint of a regular join between `l` and `r` (aliases `l` / `r`), if any side
+needs one. -/
+def stateTtlHint (m : Mapping) (l r : FlinkPlan) : String :=
+  let side (alias : String) (p : FlinkPlan) : List String :=
+    match joinSideTtl m p with
+    | some (some ms) => [s!"'{alias}'='{ms} ms'"]
+    | _ => []
+  match side "l" l ++ side "r" r with
+  | [] => ""
+  | opts => s!"/*+ STATE_TTL({String.intercalate ", " opts}) */ "
+
 /-- Whether a `FlinkPlan` contains a bounded event-time `intervalJoin`. -/
 def FlinkPlan.hasIntervalJoin : FlinkPlan → Bool
   | .scan _ => false
@@ -583,6 +619,30 @@ def FlinkPlan.hasCountDistinct : FlinkPlan → Bool
   | .tumbleAgg i _ _ _ ag | .windowAgg i _ _ _ ag | .upsertAgg i _ ag =>
     i.hasCountDistinct || ag.any fun (a, _) => match a with | .countDistinct _ => true | _ => false
 
+/-- Tables whose rows the plan's regular joins keep in state (with repeats). -/
+def FlinkPlan.joinStateTables : FlinkPlan → List String
+  | .scan _ => []
+  | .filter _ i | .project _ i | .dedup i _ _ _ | .topN i _ _ _ | .tumbleAgg i _ _ _ _
+  | .windowAgg i _ _ _ _ | .upsertAgg i _ _ => i.joinStateTables
+  | .temporalJoin _ p _ _ _ _ _ _ _ => p.joinStateTables
+  | .temporalJoinView _ p b _ _ _ _ _ _ => p.joinStateTables ++ b.joinStateTables
+  | .intervalJoin _ l r _ _ _ _ _ _ _ _ _ => l.joinStateTables ++ r.joinStateTables
+  | .streamJoin _ l r _ _ _ => l.rowSources ++ r.rowSources ++ l.joinStateTables ++ r.joinStateTables
+
+/-- What a plan's regular joins keep, and whether that is bounded: state tables' live rows are,
+event tables' rows only within a declared retention (`STATE_TTL`). -/
+def FlinkPlan.joinStateSummary (m : Mapping) (p : FlinkPlan) : Bool × String :=
+  let ts := p.joinStateTables.foldl (fun acc t => if acc.contains t then acc else acc ++ [t]) []
+  let events := ts.filter fun t => (tableStreamMeta m t).isEventTable
+  let states := ts.filter fun t => !(tableStreamMeta m t).isEventTable
+  let unbounded := events.filter fun t => (tableStreamMeta m t).retentionMs.isNone
+  let evStr := events.map fun t => match (tableStreamMeta m t).retentionMs with
+    | some ms => s!"{t} (STATE_TTL {ms / 3600000} h)"
+    | none => s!"{t} (UNBOUNDED)"
+  let parts := (if states.isEmpty then [] else [s!"live rows of {String.intercalate ", " states}"]) ++
+    (if events.isEmpty then [] else [s!"event rows of {String.intercalate ", " evStr}"])
+  (unbounded.isEmpty, s!"regular join(s) keep {String.intercalate "; " parts}")
+
 /-- Classify a `FlinkPlan`'s RocksDB state footprint and safety. -/
 def FlinkPlan.stateProfile (m : Mapping) (p : FlinkPlan) : StateProfile :=
   let sj := p.streamJoinCount
@@ -606,15 +666,20 @@ def FlinkPlan.stateProfile (m : Mapping) (p : FlinkPlan) : StateProfile :=
       { stateClass := "O(G)_upsert_agg", bounded := !cd, streamJoinCount := 0, hasCountDistinct := cd,
         note := if cd then "Bounded by group keys, but COUNT(DISTINCT) holds per-group MapView; enable mini-batch + distinct-agg.split" else "Bounded by distinct group key cardinality; enable mini-batch + TWO_PHASE" }
     else
-      { stateClass := "O(N)_join_O(G)_agg", bounded := false, streamJoinCount := sj, hasCountDistinct := cd,
-        note := s!"Output is O(G), but {sj} upstream streamJoin(s) hold both sides in RocksDB; set state.ttl or use soft-delete temporalJoin" }
+      let (b, js) := p.joinStateSummary m
+      { stateClass := "O(N)_join_O(G)_agg", bounded := b, streamJoinCount := sj, hasCountDistinct := cd,
+        note := s!"Output is O(G); {sj} {js}" }
   | _ =>
     if sj > 0 then
-      { stateClass := "O(N)_stream_join", bounded := false, streamJoinCount := sj, hasCountDistinct := cd,
-        note := s!"{sj} regular streamJoin(s) hold both sides in RocksDB; set state.ttl or use soft-delete temporalJoin" }
+      let (b, js) := p.joinStateSummary m
+      { stateClass := "O(N)_stream_join", bounded := b, streamJoinCount := sj, hasCountDistinct := cd,
+        note := s!"{sj} {js}" }
+    else if p.temporalJoinCount > 0 then
+      { stateClass := "O(D)_temporal", bounded := true, streamJoinCount := 0, hasCountDistinct := cd,
+        note := s!"{p.temporalJoinCount} event-time temporal join(s): keep the build tables' latest versions below the watermark plus probe rows not yet past it (bounded)" }
     else if isAppend then
-      { stateClass := "O(D)_temporal_or_stateless", bounded := true, streamJoinCount := 0, hasCountDistinct := cd,
-        note := "Append-only stateless / temporal dimension lookup (bounded)" }
+      { stateClass := "O(1)_stateless", bounded := true, streamJoinCount := 0, hasCountDistinct := cd,
+        note := "Append-only stateless scan/filter/project" }
     else
       { stateClass := "O(1)_stateless", bounded := true, streamJoinCount := 0, hasCountDistinct := cd,
         note := "Stateless scan/filter/project" }

@@ -64,10 +64,6 @@ structure SplitConfig where
   /-- Hard cap on the number of stateful regular `streamJoin` operators per Flink plan
   (`0` = unlimited). Excess joins stay in PostgreSQL to prevent RocksDB state blowup. -/
   maxStreamJoinDepth : Nat := 0
-  /-- State budget for regular (retracting) joins: a join chain is placed in PostgreSQL instead
-  when the row estimates of the tables it holds in keyed state sum above this (0 = no
-  budget). Tables without an estimate do not count against it. -/
-  maxJoinStateRows : Nat := 0
   /-- Only lower a join into a `FOR SYSTEM_TIME AS OF` temporal join when it is exactly
   equivalent to the current-state SQL join: every build-side column the query touches is
   immutable after insert and the build table is never hard-deleted. -/
@@ -728,6 +724,28 @@ private def extractCorrelatedExists (m : Mapping) (absPositions : List Nat) (e :
       | none => none
   | _ => none
 
+/-- From `drivePos`, the FROM entries reachable by event-time temporal joins on their build
+table's complete PRIMARY KEY, in an order where each key reads only earlier entries. -/
+def temporalDecorationOrder (m : Mapping) (conjuncts : List Sql.Expr)
+    (indexed : List (Nat × Sql.From)) (drivePos : Nat) : List (Nat × Sql.From) :=
+  let keyed (abs : List Nat) (entry : Nat × Sql.From) : Bool :=
+    match entry with
+    | (pos, .item (.table b)) =>
+      isVersionedTable m b &&
+        (extractTemporalJoinKeys abs pos (tableStreamMeta m b).primaryKey conjuncts).isSome
+    | (pos, .leftJoin [.table b] on) =>
+      isVersionedTable m b &&
+        (extractTemporalJoinKeys abs pos (tableStreamMeta m b).primaryKey (splitConjuncts on)).isSome
+    | _ => false
+  let rec go (fuel : Nat) (abs : List Nat) (rest acc : List (Nat × Sql.From)) : List (Nat × Sql.From) :=
+    match fuel with
+    | 0 => acc.reverse
+    | fuel + 1 =>
+      match rest.find? (keyed abs) with
+      | some e => go fuel (abs ++ [e.1]) (rest.filter (·.1 != e.1)) (e :: acc)
+      | none => acc.reverse
+  go indexed.length [drivePos] (indexed.filter (·.1 != drivePos)) []
+
 /-! ## Main splitter -/
 
 /-- Split a `Sql.Select` into a Flink SQL continuous query + sink DDL + residual PostgreSQL query.
@@ -741,8 +759,23 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
     -- 1. Find the first appendStream table with a watermark as the driving stream.
     --    If none exists and `cfg.allowMutableDrive` is enabled, fall back to a mutable
     --    `versionedTable` (or unwatermarked `appendStream`) with a non-empty PRIMARY KEY.
+    let flatConjuncts0 := filter.flatMap splitConjuncts
+    -- The drive is an event table: the one that the most other tables decorate through
+    -- event-time temporal joins (first in FROM order on ties).
+    let eventDrive : Option (Nat × String × StreamMeta × Bool) :=
+      (indexed.filterMap fun (pos, f) =>
+        match f with
+        | .item (.table t) =>
+          let sm := tableStreamMeta m t
+          if sm.isEventTable then
+            some ((temporalDecorationOrder m flatConjuncts0 indexed pos).length, pos, t, sm)
+          else none
+        | _ => none).foldl (fun best c =>
+          match best with
+          | some b => if c.1 > b.1 then some c else some b
+          | none => some c) none |>.map fun (_, pos, t, sm) => (pos, t, sm, false)
     let driveOpt : Option (Nat × String × StreamMeta × Bool) :=
-      match indexed.findSome? (fun (pos, f) =>
+      match eventDrive.orElse fun _ => indexed.findSome? (fun (pos, f) =>
         match f with
         | .item (.table t) =>
           let sm := tableStreamMeta m t
@@ -778,6 +811,8 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
     | some (drivePos, driveTable, driveSm, driveIsMutable) =>
       let driveWm := driveSm.watermark.getD { column := "" }
       let hasDriveWm := driveSm.watermark.isSome && !driveIsMutable
+      -- An event table with deletes drives a changelog (deletes retract at the row's own time).
+      let driveAppendOnly := driveSm.kind == .appendStream
       let flatConjuncts := filter.flatMap splitConjuncts
       -- Every (pos, col) this query touches at its own level (including correlated references).
       let queryRefs : List (Nat × String) := refsAtDepthSelect 0 q
@@ -811,14 +846,22 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
         (planAfterDrive, [(drivePos, driveTable)], driveCols, remAfterDrive, [], false, 0)
       let canAddStreamJoin (sjCount : Nat) : Bool :=
         cfg.maxStreamJoinDepth == 0 || sjCount < cfg.maxStreamJoinDepth
-      -- Regular joins: unrestricted, or within the state budget over every table the join chain
-      -- holds (the tables already absorbed plus the new one).
-      let regularJoinOk (absTbls : List (Nat × String)) (bTable : String) : Bool :=
-        cfg.maxJoinStateRows == 0 ||
-          ((bTable :: absTbls.map (·.2)).filterMap (fun t => (tableStreamMeta m t).estimatedRows)).foldl
-            (· + ·) 0 ≤ cfg.maxJoinStateRows
+      -- A regular join keeps both sides in state: neither may carry an event table's rows
+      -- without a declared retention (that state would grow with all history).
+      let sidesOk (l r : FlinkPlan) : Bool := (joinSideTtl m l).isSome && (joinSideTtl m r).isSome
+      -- Absorption order: the drive, then every table it reaches by event-time temporal joins
+      -- (transitively: event -> state -> state), then the rest in FROM order. Moving an inner
+      -- join, or a LEFT JOIN whose ON reads only earlier tables, ahead of other joins does not
+      -- change the result (WHERE applies after all joins).
+      let ordered : List (Nat × Sql.From) :=
+        if hasDriveWm && !cfg.exactCurrentState then
+          let deco := temporalDecorationOrder m flatConjuncts indexed drivePos
+          let decoPos := deco.map (·.1)
+          indexed.filter (·.1 == drivePos) ++ deco ++
+            indexed.filter fun (p, _) => p != drivePos && !decoPos.contains p
+        else indexed
       let (planAfterJoins, absorbedTbls, curColsAfterJoins, remFilters, remFromsRev, usedStreamJoin, sjCountAfterJoins) :=
-        indexed.foldl (fun (st : FlinkPlan × List (Nat × String) × List String × List Sql.Expr × List (Nat × Sql.From) × Bool × Nat) (entry : Nat × Sql.From) =>
+        ordered.foldl (fun (st : FlinkPlan × List (Nat × String) × List String × List Sql.Expr × List (Nat × Sql.From) × Bool × Nat) (entry : Nat × Sql.From) =>
           let (curPlan, absTbls, curCols, curRem, keptFroms, usedSJ, sjCount) := st
           let (pos, f) := entry
           if pos == drivePos then st
@@ -827,33 +870,46 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
             match f with
             | .item (.table bTable) =>
               let bSm := tableStreamMeta m bTable
-              if hasDriveWm && !cfg.exactCurrentState && !usedSJ && isVersionedTable m bTable &&
-                  temporalExact pos bTable then
-                let bPk := bSm.primaryKey
-                match extractTemporalJoinKeys absPositions pos bPk curRem with
-                | some (probeKeyExprs, remAfterKeys) =>
-                  let bCols := (findTable m bTable).map (fun t => t.columns.map (·.name)) |>.getD []
-                  let probeOut := curCols.map fun c => (c, c)
-                  let buildOut := bCols.map fun c => (c, matColName drivePos pos c)
-                  let probeKeysRewritten := probeKeyExprs.map rewriteAbsorbed
-                  let joined := FlinkPlan.temporalJoin false curPlan bTable driveWm.column
-                    probeKeysRewritten bPk [] probeOut buildOut
-                  let absTbls' := absTbls ++ [(pos, bTable)]
-                  let absPos' := absTbls'.map (·.1)
-                  let (pushNow, remAfterPush) := remAfterKeys.partition fun e =>
-                    isFlinkSafeExpr e && exprOnlyUses absPos'.contains e
-                  let joined' := pushNow.foldl (fun acc p => .filter (rewriteAbsorbed p) acc) joined
-                  let curCols' := curCols ++ buildOut.map (·.2)
-                  (joined', absTbls', curCols', remAfterPush, keptFroms, usedSJ, sjCount)
-                | none => (curPlan, absTbls, curCols, curRem, entry :: keptFroms, usedSJ, sjCount)
-              else if hasDriveWm && !usedSJ && isAppendStream m bTable && bSm.watermark.isSome && cfg.allowStreamToStreamJoin then
-                -- Stream × Stream join in Flink! Prefer bounded `intervalJoin` when time bounds exist,
-                -- otherwise fall back to regular `streamJoin` (respecting `maxStreamJoinDepth`).
+              let keep := (curPlan, absTbls, curCols, curRem, entry :: keptFroms, usedSJ, sjCount)
+              let bCols := (findTable m bTable).map (fun t => t.columns.map (·.name)) |>.getD []
+              let probeOut := curCols.map fun c => (c, c)
+              let buildOut := bCols.map fun c => (c, matColName drivePos pos c)
+              let curCols' := curCols ++ buildOut.map (·.2)
+              -- Regular join: both sides kept in state, so only when neither side carries an
+              -- event table's rows without a declared retention.
+              let regular : FlinkPlan × List (Nat × String) × List String × List Sql.Expr × List (Nat × Sql.From) × Bool × Nat :=
+                if bSm.kind != .static && !bSm.primaryKey.isEmpty && canAddStreamJoin sjCount &&
+                    sidesOk curPlan (.scan bTable) then
+                  let (onPreds, remAfterOn) := curRem.partition fun e =>
+                    isFlinkSafeExpr e && exprOnlyUses (fun p => p == pos || absPositions.contains p) e
+                  if !onPreds.isEmpty then
+                    let onRewritten := onPreds.map (rewriteLevel0Expr fun p c =>
+                      if p == pos then .col 0 1 c else .col 0 0 (matColName drivePos p c))
+                    let joined := FlinkPlan.streamJoin false curPlan (.scan bTable) onRewritten probeOut buildOut
+                    (joined, absTbls ++ [(pos, bTable)], curCols', remAfterOn, keptFroms, true, sjCount + 1)
+                  else keep
+                else keep
+              -- Event decorated with state: event-time temporal join on the state's PRIMARY KEY.
+              let temporal? : Option (List Sql.Expr × List Sql.Expr) :=
+                if hasDriveWm && !cfg.exactCurrentState && !usedSJ && isVersionedTable m bTable &&
+                    temporalExact pos bTable then
+                  extractTemporalJoinKeys absPositions pos bSm.primaryKey curRem
+                else none
+              match temporal? with
+              | some (probeKeyExprs, remAfterKeys) =>
+                let joined := FlinkPlan.temporalJoin false curPlan bTable driveWm.column
+                  (probeKeyExprs.map rewriteAbsorbed) bSm.primaryKey [] probeOut buildOut
+                let absTbls' := absTbls ++ [(pos, bTable)]
+                let absPos' := absTbls'.map (·.1)
+                let (pushNow, remAfterPush) := remAfterKeys.partition fun e =>
+                  isFlinkSafeExpr e && exprOnlyUses absPos'.contains e
+                let joined' := pushNow.foldl (fun acc p => .filter (rewriteAbsorbed p) acc) joined
+                (joined', absTbls', curCols', remAfterPush, keptFroms, usedSJ, sjCount)
+              | none =>
+              if hasDriveWm && driveAppendOnly && !usedSJ && isAppendStream m bTable &&
+                  bSm.watermark.isSome && cfg.allowStreamToStreamJoin then
+                -- Event x event: a bounded `intervalJoin` when the query bounds the two times.
                 let bWm := bSm.watermark.getD { column := "" }
-                let bCols := (findTable m bTable).map (fun t => t.columns.map (·.name)) |>.getD []
-                let probeOut := curCols.map fun c => (c, c)
-                let buildOut := bCols.map fun c => (c, matColName drivePos pos c)
-                let curCols' := curCols ++ buildOut.map (·.2)
                 match extractIntervalBounds absPositions driveWm.column pos bWm.column curRem with
                 | some (lo, hi, remAfterBounds) =>
                   let (lks, rks, remAfterKeys) := extractStreamJoinKeys absPositions pos remAfterBounds
@@ -868,42 +924,9 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
                       isFlinkSafeExpr e && exprOnlyUses absPos'.contains e
                     let joined' := pushNow.foldl (fun acc p => .filter (rewriteAbsorbed p) acc) joined
                     (joined', absTbls', curCols', remAfterPush, keptFroms, usedSJ, sjCount)
-                  else
-                    (curPlan, absTbls, curCols, curRem, entry :: keptFroms, usedSJ, sjCount)
-                | none =>
-                  if regularJoinOk absTbls bTable && canAddStreamJoin sjCount then
-                    let (onPreds, remAfterOn) := curRem.partition fun e =>
-                      isFlinkSafeExpr e && exprOnlyUses (fun p => p == pos || absPositions.contains p) e
-                    if !onPreds.isEmpty then
-                      let onRewritten := onPreds.map (rewriteLevel0Expr fun p c =>
-                        if p == pos then .col 0 1 c else .col 0 0 (matColName drivePos p c))
-                      let joined := FlinkPlan.streamJoin false curPlan (.scan bTable) onRewritten probeOut buildOut
-                      let absTbls' := absTbls ++ [(pos, bTable)]
-                      (joined, absTbls', curCols', remAfterOn, keptFroms, true, sjCount + 1)
-                    else
-                      (curPlan, absTbls, curCols, curRem, entry :: keptFroms, usedSJ, sjCount)
-                  else
-                    (curPlan, absTbls, curCols, curRem, entry :: keptFroms, usedSJ, sjCount)
-              else if regularJoinOk absTbls bTable &&
-                      (driveIsMutable || cfg.exactCurrentState || usedSJ || !hasDriveWm) &&
-                      bSm.kind != .static && !bSm.primaryKey.isEmpty && canAddStreamJoin sjCount then
-                -- Retract-capable changelog `streamJoin` for mutable tables (bounded by `maxStreamJoinDepth`)!
-                let (onPreds, remAfterOn) := curRem.partition fun e =>
-                  isFlinkSafeExpr e && exprOnlyUses (fun p => p == pos || absPositions.contains p) e
-                if !onPreds.isEmpty then
-                  let bCols := (findTable m bTable).map (fun t => t.columns.map (·.name)) |>.getD []
-                  let probeOut := curCols.map fun c => (c, c)
-                  let buildOut := bCols.map fun c => (c, matColName drivePos pos c)
-                  let onRewritten := onPreds.map (rewriteLevel0Expr fun p c =>
-                    if p == pos then .col 0 1 c else .col 0 0 (matColName drivePos p c))
-                  let joined := FlinkPlan.streamJoin false curPlan (.scan bTable) onRewritten probeOut buildOut
-                  let absTbls' := absTbls ++ [(pos, bTable)]
-                  let curCols' := curCols ++ buildOut.map (·.2)
-                  (joined, absTbls', curCols', remAfterOn, keptFroms, true, sjCount + 1)
-                else
-                  (curPlan, absTbls, curCols, curRem, entry :: keptFroms, usedSJ, sjCount)
-              else
-                (curPlan, absTbls, curCols, curRem, entry :: keptFroms, usedSJ, sjCount)
+                  else regular
+                | none => regular
+              else regular
             | .item (.derived (.mk true _ [.item (.table bTable)] [] none [] 0 none)) =>
               -- `SELECT DISTINCT ... FROM <appendStream>` → promote to Flink Deduplicated Versioned View
               -- and join via `FOR SYSTEM_TIME AS OF` (`temporalJoinView`)!
@@ -933,55 +956,42 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
                 (curPlan, absTbls, curCols, curRem, entry :: keptFroms, usedSJ, sjCount)
             | .leftJoin [.table bTable] onExpr =>
               let bSm := tableStreamMeta m bTable
-              if hasDriveWm && !cfg.exactCurrentState && !usedSJ && isVersionedTable m bTable &&
-                  temporalExact pos bTable then
-                let bPk := bSm.primaryKey
-                let onConjs := splitConjuncts onExpr
-                match extractTemporalJoinKeys absPositions pos bPk onConjs with
-                | some (probeKeyExprs, extraOn) =>
-                  let allExtraSafe := extraOn.all fun e =>
-                    isFlinkSafeExpr e && exprOnlyUses (fun p => p == pos || absPositions.contains p) e
-                  if allExtraSafe then
-                    let bCols := (findTable m bTable).map (fun t => t.columns.map (·.name)) |>.getD []
-                    let probeOut := curCols.map fun c => (c, c)
-                    let buildOut := bCols.map fun c => (c, matColName drivePos pos c)
-                    let probeKeysRewritten := probeKeyExprs.map rewriteAbsorbed
-                    let extraRewritten := extraOn.map (rewriteLevel0Expr fun p c =>
-                      if p == pos then .col 0 1 c else .col 0 0 (matColName drivePos p c))
-                    let joined := FlinkPlan.temporalJoin true curPlan bTable driveWm.column
-                      probeKeysRewritten bPk extraRewritten probeOut buildOut
-                    let absTbls' := absTbls ++ [(pos, bTable)]
-                    let curCols' := curCols ++ buildOut.map (·.2)
-                    (joined, absTbls', curCols', curRem, keptFroms, usedSJ, sjCount)
-                  else
-                    (curPlan, absTbls, curCols, curRem, entry :: keptFroms, usedSJ, sjCount)
-                | none => (curPlan, absTbls, curCols, curRem, entry :: keptFroms, usedSJ, sjCount)
-              else if regularJoinOk absTbls bTable &&
-                      (driveIsMutable || cfg.exactCurrentState || usedSJ || !hasDriveWm) &&
-                      bSm.kind != .static && !bSm.primaryKey.isEmpty && canAddStreamJoin sjCount then
-                let onConjs := splitConjuncts onExpr
-                let allSafe := onConjs.all fun e =>
-                  isFlinkSafeExpr e && exprOnlyUses (fun p => p == pos || absPositions.contains p) e
-                if allSafe && !onConjs.isEmpty then
-                  let bCols := (findTable m bTable).map (fun t => t.columns.map (·.name)) |>.getD []
-                  let probeOut := curCols.map fun c => (c, c)
-                  let buildOut := bCols.map fun c => (c, matColName drivePos pos c)
+              let keep := (curPlan, absTbls, curCols, curRem, entry :: keptFroms, usedSJ, sjCount)
+              let onConjs := splitConjuncts onExpr
+              let bCols := (findTable m bTable).map (fun t => t.columns.map (·.name)) |>.getD []
+              let probeOut := curCols.map fun c => (c, c)
+              let buildOut := bCols.map fun c => (c, matColName drivePos pos c)
+              let curCols' := curCols ++ buildOut.map (·.2)
+              let onSafe (e : Sql.Expr) : Bool :=
+                isFlinkSafeExpr e && exprOnlyUses (fun p => p == pos || absPositions.contains p) e
+              let regular : FlinkPlan × List (Nat × String) × List String × List Sql.Expr × List (Nat × Sql.From) × Bool × Nat :=
+                if bSm.kind != .static && !bSm.primaryKey.isEmpty && canAddStreamJoin sjCount &&
+                    sidesOk curPlan (.scan bTable) && !onConjs.isEmpty && onConjs.all onSafe then
                   let onRewritten := onConjs.map (rewriteLevel0Expr fun p c =>
                     if p == pos then .col 0 1 c else .col 0 0 (matColName drivePos p c))
                   let joined := FlinkPlan.streamJoin true curPlan (.scan bTable) onRewritten probeOut buildOut
-                  let absTbls' := absTbls ++ [(pos, bTable)]
-                  let curCols' := curCols ++ buildOut.map (·.2)
-                  (joined, absTbls', curCols', curRem, keptFroms, true, sjCount + 1)
-                else
-                  (curPlan, absTbls, curCols, curRem, entry :: keptFroms, usedSJ, sjCount)
-              else
-                (curPlan, absTbls, curCols, curRem, entry :: keptFroms, usedSJ, sjCount)
+                  (joined, absTbls ++ [(pos, bTable)], curCols', curRem, keptFroms, true, sjCount + 1)
+                else keep
+              let temporal? : Option (List Sql.Expr × List Sql.Expr) :=
+                if hasDriveWm && !cfg.exactCurrentState && !usedSJ && isVersionedTable m bTable &&
+                    temporalExact pos bTable then
+                  (extractTemporalJoinKeys absPositions pos bSm.primaryKey onConjs).filter
+                    fun (_, extraOn) => extraOn.all onSafe
+                else none
+              match temporal? with
+              | some (probeKeyExprs, extraOn) =>
+                let extraRewritten := extraOn.map (rewriteLevel0Expr fun p c =>
+                  if p == pos then .col 0 1 c else .col 0 0 (matColName drivePos p c))
+                let joined := FlinkPlan.temporalJoin true curPlan bTable driveWm.column
+                  (probeKeyExprs.map rewriteAbsorbed) bSm.primaryKey extraRewritten probeOut buildOut
+                (joined, absTbls ++ [(pos, bTable)], curCols', curRem, keptFroms, usedSJ, sjCount)
+              | none => regular
             | .leftJoin [.derived (.mk false [(.col 0 0 fkCol, fkAlias), (.countStar, cntAlias)] [.item (.table bTable)] [] (some [.col 0 0 gkCol]) [] 0 none)] onExpr =>
               -- Absorb `LEFT JOIN (SELECT fk, COUNT(*) FROM child GROUP BY fk)` directly into Flink
               -- as `streamJoin true curPlan (upsertAgg (scan child) ...)`!
               let bSm := tableStreamMeta m bTable
               if fkCol == gkCol && bSm.kind != .static && !bSm.primaryKey.isEmpty &&
-                 (cfg.allowMutableDrive || cfg.allowUpsertAgg) && regularJoinOk absTbls bTable &&
+                 (cfg.allowMutableDrive || cfg.allowUpsertAgg) && (joinSideTtl m curPlan).isSome &&
                  canAddStreamJoin sjCount then
                 let onConjs := splitConjuncts onExpr
                 let allSafe := onConjs.all fun e =>
@@ -1002,7 +1012,8 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
                 (curPlan, absTbls, curCols, curRem, entry :: keptFroms, usedSJ, sjCount)
             | _ => (curPlan, absTbls, curCols, curRem, entry :: keptFroms, usedSJ, sjCount)
         ) initState
-      let remFroms := remFromsRev.reverse
+      -- Joins left to PostgreSQL keep their original FROM order.
+      let remFroms := remFromsRev.reverse.mergeSort (fun a b => a.1 ≤ b.1)
       let absPositions := absorbedTbls.map (·.1)
       -- 3b. Absorb correlated `EXISTS` / `NOT EXISTS` into Flink streaming semi-join / anti-join!
       --     `EXISTS` → INNER `streamJoin` against `upsertAgg(child, childKeys)` (1 row/key → exact multiplicity).
@@ -1013,9 +1024,8 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
             (fun (acc : FlinkPlan × List Sql.Expr × Bool × Nat) (entry : Sql.Expr × Nat) =>
               let (curP, keptF, usedSJ, sjCount) := acc
               let (e, idx) := entry
-              match (if canAddStreamJoin sjCount then
-                       (extractCorrelatedExists m absPositions e).filter
-                         fun (_, cTable, _, _) => regularJoinOk absorbedTbls cTable
+              match (if canAddStreamJoin sjCount && (joinSideTtl m curP).isSome then
+                       extractCorrelatedExists m absPositions e
                      else none) with
               | some (isNot, cTable, corrPairs, pureChildPreds) =>
                 let childKeys := dedupList (corrPairs.map fun (_, _, cc) => cc)
@@ -1046,7 +1056,7 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
         else
           (planAfterJoins, remFilters, usedStreamJoin, sjCountAfterJoins)
       let planAfterJoins := planAfterExists
-      let planIsAppendOnly := hasDriveWm && !usedStreamJoin
+      let planIsAppendOnly := hasDriveWm && driveAppendOnly && !usedStreamJoin
       -- Track positions that came from a `LEFT JOIN` (their columns are always nullable and not in PK).
       let leftJoinedPositions : List Nat :=
         indexed.filterMap fun (pos, f) =>
