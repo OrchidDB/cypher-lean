@@ -515,6 +515,12 @@ def _lower_expr(
         if op == pglast.enums.SQLValueFunctionOp.SVFOP_CURRENT_DATE:
             return {"fn": {"name": "current_date", "args": []}}
         raise ValueError(f"unsupported SQLValueFunction: {op}")
+    if isinstance(node, pg_ast.A_ArrayExpr):
+        elems = [
+            _lower_expr(el, alias_map, outer_scopes, table_cols, table_types, ctes)
+            for el in (node.elements or ())
+        ]
+        return {"array": {"items": elems}}
     if isinstance(node, pg_ast.A_Const):
         val = node.val
         if node.isnull or val is None:

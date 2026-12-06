@@ -907,8 +907,92 @@ def main() -> None:
         sys.exit(1)
     print("  ✓ 34. Derived subquery = ANY($ids) pull-up: EXACT MATCH!")
 
+    # 35. Residual LEFT JOIN LATERAL referencing absorbed sink columns (ListTravelerTaskDetails pattern):
+    res_lat_sql = """
+        SELECT c.id, c.name, o.order_id, latest.amount AS max_amt
+        FROM customers c
+        JOIN orders o ON o.customer_id = c.id
+        LEFT JOIN LATERAL (
+            SELECT o2.amount
+            FROM orders o2
+            WHERE o2.customer_id = c.id
+            ORDER BY o2.amount DESC
+            LIMIT 1
+        ) latest ON TRUE
+        WHERE c.tier = $1::text
+        ORDER BY c.id, o.order_id
+    """
+    res_lat_comp = optimize_pg_workload_resilient(
+        dep_mapping, [res_lat_sql],
+        config={
+            "sinkPrefix": "mat_reslat_", "pgSchema": SCHEMA, "residualDialect": "plain",
+            "allowUpsertAgg": True, "allowMutableDrive": True, "allowStreamToStreamJoin": True,
+            "exactCurrentState": True, "optimizeSql": True,
+        },
+    )
+    apply_sinks_to_postgres(res_lat_comp, database="postgres", schema=SCHEMA)
+    rl_b = psql_exec(f"PREPARE q_rlo AS {res_lat_sql};\nEXECUTE q_rlo('gold');", fetch=True)
+    rl_m = psql_exec(f"PREPARE q_rlm AS {res_lat_comp['residualQueries'][0]};\nEXECUTE q_rlm('gold');", fetch=True)
+    if rl_b != rl_m:
+        print(f"MISMATCH on 35. Residual LEFT JOIN LATERAL over absorbed sink!\nBASE: {rl_b}\nMAT : {rl_m}")
+        sys.exit(1)
+    print("  ✓ 35. Residual LEFT JOIN LATERAL outer-column rewrite over absorbed sink: EXACT MATCH!")
+
+    # 36. Direct JSONB batch rollup (`directJsonb = true` + native PG JSONB column, no unroll):
+    direct_stats = {
+        "tables": batch_stats["tables"],
+        "relationships": [],
+        "batches": [
+            {
+                "query": "ListOrdersDirectJsonb",
+                "table": "orders",
+                "keyColumn": "customer_id",
+                "expectedBatchSize": 50,
+                "field": "orders_json",
+                "rollupMode": "rollup",
+                "directJsonb": True,
+            }
+        ],
+    }
+    direct_comp = optimize_pg_workload_resilient(
+        dep_mapping, [batch_sql],
+        config={
+            "sinkPrefix": "mat_dirj_", "pgSchema": SCHEMA, "residualDialect": "plain",
+            "allowUpsertAgg": True, "allowMutableDrive": True, "exactCurrentState": True,
+            "skipSingleTableProject": True, "requireBenefit": True, "optimizeSql": True,
+        },
+        statistics=direct_stats,
+        query_names=["ListOrdersDirectJsonb"],
+    )
+    assert direct_comp["dagSinks"] == 1
+    assert "JSONB" in direct_comp["targetSinkDDLs"][0].upper(), (
+        f"Expected native PG JSONB column in sink DDL, got:\n{direct_comp['targetSinkDDLs'][0]}"
+    )
+    assert "jsonb_array_elements" not in direct_comp["residualQueries"][0], (
+        f"Expected direct JSONB read without unroll, got:\n{direct_comp['residualQueries'][0]}"
+    )
+    apply_sinks_to_postgres(direct_comp, database="postgres", schema=SCHEMA)
+    dj_m = psql_exec(f"PREPARE q_djm AS {direct_comp['residualQueries'][0]};\nEXECUTE q_djm(ARRAY[1, 2]::bigint[]);", fetch=True)
+    assert len(dj_m.strip().splitlines()) == 2, f"Expected 2 parent JSONB rows, got:\n{dj_m}"
+    print("  ✓ 36. Direct native-JSONB batch rollup (no unroll, 1 row/parent): VERIFIED!")
+
+    # 37. A_ArrayExpr (`ARRAY[...]`) lowering & rendering via optimize_pg_sql:
+    arr_sql = """
+        SELECT o.order_id, o.status
+        FROM orders o
+        WHERE o.status = ANY(ARRAY['paid', 'open'])
+        ORDER BY o.order_id
+    """
+    arr_opt = optimize_pg_sql(dep_mapping, [arr_sql])
+    ab = psql_exec(arr_sql, fetch=True)
+    am = psql_exec(arr_opt["residualQueries"][0], fetch=True)
+    if ab != am:
+        print(f"MISMATCH on 37. A_ArrayExpr!\nBASE: {ab}\nOPT : {am}")
+        sys.exit(1)
+    print("  ✓ 37. A_ArrayExpr (ARRAY[...]) lowering + PlainPg rendering: EXACT MATCH!")
+
     psql_exec(f"DROP SCHEMA IF EXISTS {SCHEMA} CASCADE;")
-    print(f"\nALL {len(test_cases) + 1 + len(extra_cases) + 12} POSTGRESQL SQL COVERAGE TESTS PASSED 100% EXACT!")
+    print(f"\nALL {len(test_cases) + 1 + len(extra_cases) + 15} POSTGRESQL SQL COVERAGE TESTS PASSED 100% EXACT!")
 
 
 if __name__ == "__main__":

@@ -95,6 +95,9 @@ private partial def decodeSqlExpr (j : WireValue) : Except String Sql.Expr := do
   | "countStar" => pure .countStar
   | "agg" =>
     pure (.agg (← f.getObjValAs? AggFn "fn") (← decodeSqlExpr (← f.getObjVal? "arg")))
+  | "array" =>
+    let xs ← (WireValue.decodeList decodeSqlExpr) (← f.getObjVal? "items")
+    pure (.array xs)
   | other => throw s!"unsupported Sql.Expr tag '{other}'"
 
 private partial def decodeSqlItem (j : WireValue) : Except String Sql.Item := do
@@ -224,7 +227,7 @@ private def renderPgPartialAgg (colRef : Nat → String → String) : PartialAgg
     let pairs ← fields.mapM fun (k, e) => do
       let kEsc := k.replace "'" "''"
       pure s!"'{kEsc}', {← renderPgExpr colRef e}"
-    pure s!"COALESCE(jsonb_agg(jsonb_build_object({String.intercalate ", " pairs})), '[]'::jsonb)::text"
+    pure s!"COALESCE(jsonb_agg(jsonb_build_object({String.intercalate ", " pairs})), '[]'::jsonb)"
 
 /-- Render the equivalent quiescent PostgreSQL `SELECT` for a `FlinkPlan`, allowing
 live PostgreSQL benchmarks to populate the materialized sink tables directly. -/

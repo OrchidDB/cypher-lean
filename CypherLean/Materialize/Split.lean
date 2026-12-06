@@ -154,8 +154,18 @@ partial def collectLevel0Cols : Sql.Expr → List (Nat × String)
 
 partial def collectLevel0Select : Sql.Select → List (Nat × String)
   | .unionAll _ a b => collectLevel0Select a ++ collectLevel0Select b
-  | .mk _ items _ filter grp _ _ _ =>
+  | .mk _ items froms filter grp _ _ _ =>
+    let fromCols := froms.flatMap fun
+      | .item (.lateral q') => collectLevel0Select q'
+      | .item (.unnest e) => collectLevel0Cols e
+      | .leftJoin is on =>
+        (is.flatMap fun
+          | .lateral q' => collectLevel0Select q'
+          | .unnest e => collectLevel0Cols e
+          | _ => []) ++ collectLevel0Cols on
+      | _ => []
     items.flatMap (fun (e, _) => collectLevel0Cols e) ++
+    fromCols ++
     filter.flatMap collectLevel0Cols ++
     (grp.getD []).flatMap collectLevel0Cols
 end
@@ -203,11 +213,15 @@ partial def rewriteLevel0Expr (f : Nat → String → Sql.Expr) : Sql.Expr → S
 partial def rewriteLevel0Select (f : Nat → String → Sql.Expr) : Sql.Select → Sql.Select
   | .unionAll ns a b => .unionAll ns (rewriteLevel0Select f a) (rewriteLevel0Select f b)
   | .mk d items froms filter grp ord off lim =>
+    let rwIt : Sql.Item → Sql.Item
+      | .lateral q' => .lateral (rewriteLevel0Select f q')
+      | .unnest e => .unnest (rewriteLevel0Expr f e)
+      | i => i
     .mk d
       (items.map fun (e, n) => (rewriteLevel0Expr f e, n))
       (froms.map fun fr => match fr with
-        | .item i => .item i
-        | .leftJoin is on => .leftJoin is (rewriteLevel0Expr f on))
+        | .item i => .item (rwIt i)
+        | .leftJoin is on => .leftJoin (is.map rwIt) (rewriteLevel0Expr f on))
       (filter.map (rewriteLevel0Expr f))
       (grp.map fun ks => ks.map (rewriteLevel0Expr f))
       ord off lim
@@ -345,6 +359,7 @@ def pgCast (e : Sql.Expr) (ty : String) : Sql.Expr :=
 /-- Collect level-0 column references inside a residual `Sql.Item`. -/
 def collectItemCols : Sql.Item → List (Nat × String)
   | .unnest e => collectLevel0Cols e
+  | .lateral q => collectLevel0Select q
   | .recTrail _ _ _ _ _ _ _ _ sk sc prior kf =>
     sk.flatMap collectLevel0Cols ++
     sc.flatMap (fun p => collectLevel0Cols p.2) ++
@@ -361,6 +376,7 @@ def collectFromCols : Sql.From → List (Nat × String)
 /-- Rewrite level-0 column references inside a residual `Sql.Item`. -/
 def rewriteItem (f : Nat → String → Sql.Expr) : Sql.Item → Sql.Item
   | .unnest e => .unnest (rewriteLevel0Expr f e)
+  | .lateral q => .lateral (rewriteLevel0Select f q)
   | .recTrail et near far eid tt tk tc minD sk sc prior kf =>
     .recTrail et near far eid tt tk tc minD
       (sk.map (rewriteLevel0Expr f))
@@ -1850,13 +1866,16 @@ private def splitSelectCore (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) (
               let hasKey := baseSinkCols.any (·.name == sinkKeyName)
               let nonKeyCols := baseSinkCols.filter (·.name != sinkKeyName)
               let unrollable := !nonKeyCols.isEmpty && nonKeyCols.all fun c => (pgUnrollCastType c).isSome
+              -- For `auto` mode, only unroll JSONB in PG when Flink absorbs a multi-table join
+              -- (single-table PG unroll is slower than an index scan unless `directJsonb` or explicit `rollup`).
+              let shapeOk : Bool := joinedInFlink || bh.directJsonb || bh.rollupMode == "rollup"
               let multOk : Bool :=
                 match stats.colMultiplicity? m bTbl bKeyCol with
                 | some (avg, peak) =>
                   let fanoutOk := cfg.maxJsonbFanout == 0 || peak <= cfg.maxJsonbFanout.toFloat
-                  fanoutOk && (bh.rollupMode == "rollup" || (avg > 0.0 && avg <= 20.0))
-                | none => bh.rollupMode == "rollup"
-              hasKey && unrollable && multOk
+                  fanoutOk && (bh.rollupMode == "rollup" || bh.directJsonb || (avg > 0.0 && avg <= 20.0))
+                | none => bh.rollupMode == "rollup" || bh.directJsonb
+              hasKey && unrollable && shapeOk && multOk
         let batchBeneficial : Bool :=
           batchRollupCandidate?.isSome || (joinedInFlink && batchMaxSize > 1)
         let flatBeneficial :=
@@ -1888,7 +1907,7 @@ private def splitSelectCore (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) (
             [(.jsonbObjAgg objFields, jsonColName)]
           let rollupSinkCols : List Column := [
             { keyColSpec with nullable := false },
-            { name := jsonColName, type := .text, nullable := true, sqlType := some "text" }
+            { name := jsonColName, type := .jsonb, nullable := true, sqlType := some "jsonb" }
           ]
           let rollupSink : SinkSpec := {
             tableName := cfg.sinkTable
@@ -1899,6 +1918,18 @@ private def splitSelectCore (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) (
           }
           if !rollupSink.isValid then
             { flink := none, postgres := q }
+          else if bh.directJsonb then
+            -- Direct JSONB serving (no PG unroll): 1 PK-indexed lookup returning `(key, jsonb_col)`!
+            let rewriteDirectPg (e : Sql.Expr) : Sql.Expr :=
+              rewriteLevel0Expr (fun p c =>
+                if absPositions.contains p then .col 0 0 (matColName drivePos p c) else .col 0 p c) e
+            let pgSelect : Sql.Select :=
+              .mk false
+                [(.col 0 0 sinkKeyName, sinkKeyName), (.col 0 0 jsonColName, jsonColName)]
+                [.item (.table cfg.sinkTable)]
+                (remFilters.map rewriteDirectPg)
+                none [] offset limit
+            { flink := some (aggPlan, rollupSink), postgres := pgSelect }
           else
             let rewriteRollupPg (e : Sql.Expr) : Sql.Expr :=
               rewriteLevel0Expr (fun p c =>

@@ -1166,7 +1166,7 @@ private def tryMaterializeJsonbAggSubquery (cfg : MultiSplitConfig) (m : Mapping
               let name := s!"{cfg.sinkPrefix}{newIdx}"
               let sinkCols : List Column := [
                 { name := fkCol, type := fkTy, nullable := false, sqlType := fkSqlTy },
-                { name := "__json_items", type := .text, nullable := true, sqlType := some "text" }
+                { name := "__json_items", type := .jsonb, nullable := true, sqlType := some "jsonb" }
               ]
               let sink : SinkSpec := {
                 tableName := name
@@ -1690,7 +1690,7 @@ private def coalesceBatchGroupSinks (m : Mapping) (stats : Statistics)
           let rightOut := [(jCol, jCol)]
           let joined : FlinkPlan := .streamJoin true accPlan cs.plan
             [.cmp .eq (.col 0 0 pKey) (.col 0 1 kCol)] leftOut rightOut
-          let newCol : Column := { name := jCol, type := .text, nullable := true, sqlType := some "text" }
+          let newCol : Column := { name := jCol, type := .jsonb, nullable := true, sqlType := some "jsonb" }
           (joined, accCols ++ [newCol]))
           (basePlan, [{ name := pKey, type := pKeyTy, nullable := false, sqlType := pKeySqlTy }])
         let anchorName := anchorCs.sink.tableName

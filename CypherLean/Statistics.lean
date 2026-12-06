@@ -122,6 +122,8 @@ structure BatchAccessStats where
   field : Option String := none
   /-- Rollup strategy: `"auto"` (use multiplicity stats), `"rollup"` (force JSONB rollup), or `"flat"`. -/
   rollupMode : String := "auto"
+  /-- When `true`, caller reads the rolled-up `JSONB` column directly (no PG `jsonb_array_elements` unroll). -/
+  directJsonb : Bool := false
   deriving Repr, Inhabited
 
 structure Statistics where
@@ -182,7 +184,8 @@ instance : FromWire BatchAccessStats where
            parentTable := ← optField v "parentTable",
            parentKey := ← optField v "parentKey",
            field := ← optField v "field",
-           rollupMode := mode }
+           rollupMode := mode,
+           directJsonb := (← optField v "directJsonb").getD false }
 
 instance : FromWire Statistics where
   fromWire? v := do
