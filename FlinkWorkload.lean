@@ -469,7 +469,9 @@ private def handleWorkload (raw : String) : Except String Json := do
     else
       ((queries.zip optQueries).zip (List.range queries.length)).filterMap fun ((before, after), idx) =>
         if isStructurallyOptimized before after then some idx else none
-  let mp := compileMultiQuery mCfg m optQueries stats
+  let queryNames : List String :=
+    (wv.getObjValAs? (List String) "queryNames").toOption.getD []
+  let mp := compileMultiQuery mCfg m optQueries stats queryNames
   let ruleReport := checkStreamingRules rules m mp.dag stats
   let rendered ← renderMultiSplitPlanFor target m mp source sinkProps plainResiduals tuning
   let backfillSqls : List String ← mp.dag.sinks.mapM fun s => do

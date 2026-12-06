@@ -661,8 +661,118 @@ def main() -> None:
     )
     print("  ✓ 28. Multiplicity-gated agg pushdown skipped 1:1 LEFT JOIN factoring: VERIFIED!")
 
+    # 29. GraphQL/DataLoader batch-keyed JSONB rollup via `Statistics.batches`!
+    batch_stats = {
+        "tables": [
+            {"name": "customers", "rows": 1000, "columns": [{"name": "id", "distinct": 1000, "nulls": 0}]},
+            {"name": "orders", "rows": 5000, "columns": [
+                {"name": "customer_id", "distinct": 1000, "nulls": 0, "avgMultiplicity": 5.0, "maxMultiplicity": 20}
+            ]},
+        ],
+        "relationships": [],
+        "batches": [
+            {
+                "query": "ListOrdersByCustomers",
+                "table": "orders",
+                "keyColumn": "customer_id",
+                "expectedBatchSize": 50,
+                "rollupMode": "rollup",
+            }
+        ],
+    }
+    batch_sql = """
+        SELECT o.customer_id, o.order_id, o.amount, o.status
+        FROM orders o
+        WHERE o.customer_id = ANY($1::bigint[])
+        ORDER BY o.customer_id, o.order_id
+    """
+    batch_comp = optimize_pg_workload_resilient(
+        dep_mapping, [batch_sql],
+        config={
+            "sinkPrefix": "mat_batch_", "pgSchema": SCHEMA, "residualDialect": "plain",
+            "allowUpsertAgg": True, "allowMutableDrive": True, "exactCurrentState": True,
+            "skipSingleTableProject": True, "requireBenefit": True, "optimizeSql": True,
+        },
+        statistics=batch_stats,
+        query_names=["ListOrdersByCustomers"],
+    )
+    assert batch_comp["dagSinks"] == 1, f"Expected 1 batch-rollup sink, got {batch_comp['dagSinks']}"
+    assert "jsonb_array_elements" in batch_comp["residualQueries"][0], (
+        f"Expected PG jsonb_array_elements unroll for batch rollup, got:\n{batch_comp['residualQueries'][0]}"
+    )
+    apply_sinks_to_postgres(batch_comp, database="postgres", schema=SCHEMA)
+    bb_b = psql_exec(f"PREPARE q_bbo AS {batch_sql};\nEXECUTE q_bbo(ARRAY[1, 2]::bigint[]);", fetch=True)
+    bb_m = psql_exec(f"PREPARE q_bbm AS {batch_comp['residualQueries'][0]};\nEXECUTE q_bbm(ARRAY[1, 2]::bigint[]);", fetch=True)
+    if bb_b != bb_m:
+        print(f"MISMATCH on 29. Batch-keyed JSONB rollup!\nBASE: {bb_b}\nMAT : {bb_m}")
+        sys.exit(1)
+    print("  ✓ 29. GraphQL batch-keyed JSONB rollup + PG unroll via Statistics.batches: EXACT MATCH!")
+
+    # 30. Parent-anchored sibling batch-rollup coalescing via `Statistics.batches` (`group` + `parentTable`)!
+    grp_stats = {
+        "tables": batch_stats["tables"],
+        "relationships": [],
+        "batches": [
+            {
+                "query": "ListPaidOrdersByCustomers",
+                "table": "orders",
+                "keyColumn": "customer_id",
+                "expectedBatchSize": 50,
+                "group": "customer_profile",
+                "parentTable": "customers",
+                "parentKey": "id",
+                "field": "paid_orders",
+                "rollupMode": "rollup",
+            },
+            {
+                "query": "ListOpenOrdersByCustomers",
+                "table": "orders",
+                "keyColumn": "customer_id",
+                "expectedBatchSize": 50,
+                "group": "customer_profile",
+                "parentTable": "customers",
+                "parentKey": "id",
+                "field": "open_orders",
+                "rollupMode": "rollup",
+            },
+        ],
+    }
+    grp_q1 = """
+        SELECT o.customer_id, o.order_id, o.amount
+        FROM orders o
+        WHERE o.status = 'paid' AND o.customer_id = ANY($1::bigint[])
+        ORDER BY o.customer_id, o.order_id
+    """
+    grp_q2 = """
+        SELECT o.customer_id, o.order_id, o.amount
+        FROM orders o
+        WHERE o.status = 'open' AND o.customer_id = ANY($1::bigint[])
+        ORDER BY o.customer_id, o.order_id
+    """
+    grp_comp = optimize_pg_workload_resilient(
+        dep_mapping, [grp_q1, grp_q2],
+        config={
+            "sinkPrefix": "mat_grp_", "pgSchema": SCHEMA, "residualDialect": "plain",
+            "allowUpsertAgg": True, "allowMutableDrive": True, "exactCurrentState": True,
+            "skipSingleTableProject": True, "requireBenefit": True, "optimizeSql": True,
+        },
+        statistics=grp_stats,
+        query_names=["ListPaidOrdersByCustomers", "ListOpenOrdersByCustomers"],
+    )
+    assert grp_comp["dagSinks"] == 1, (
+        f"Expected sibling batch-rollup group to coalesce into 1 parent-keyed sink, got {grp_comp['dagSinks']}"
+    )
+    apply_sinks_to_postgres(grp_comp, database="postgres", schema=SCHEMA)
+    for gi, (orig_q, res_q) in enumerate([(grp_q1, grp_comp["residualQueries"][0]), (grp_q2, grp_comp["residualQueries"][1])]):
+        gb = psql_exec(f"PREPARE q_go_{gi} AS {orig_q};\nEXECUTE q_go_{gi}(ARRAY[1, 2, 3]::bigint[]);", fetch=True)
+        gm = psql_exec(f"PREPARE q_gm_{gi} AS {res_q};\nEXECUTE q_gm_{gi}(ARRAY[1, 2, 3]::bigint[]);", fetch=True)
+        if gb != gm:
+            print(f"MISMATCH on 30. Coalesced sibling batch rollup #{gi}!\nBASE: {gb}\nMAT : {gm}")
+            sys.exit(1)
+    print("  ✓ 30. Parent-anchored sibling batch-rollup coalescing (2 queries -> 1 sink): EXACT MATCH!")
+
     psql_exec(f"DROP SCHEMA IF EXISTS {SCHEMA} CASCADE;")
-    print(f"\nALL {len(test_cases) + 1 + len(extra_cases) + 6} POSTGRESQL SQL COVERAGE TESTS PASSED 100% EXACT!")
+    print(f"\nALL {len(test_cases) + 1 + len(extra_cases) + 8} POSTGRESQL SQL COVERAGE TESTS PASSED 100% EXACT!")
 
 
 if __name__ == "__main__":

@@ -1360,6 +1360,7 @@ def optimize_pg_workload_resilient(
     exclude: set[int] | None = None,
     views: dict[str, Any] | None = None,
     statistics: dict[str, Any] | None = None,
+    query_names: list[str] | None = None,
 ) -> dict[str, Any]:
     """
     Scalable, production-grade workload compiler for hundreds of real PostgreSQL queries:
@@ -1377,6 +1378,7 @@ def optimize_pg_workload_resilient(
         for t in mapping.get("tables", [])
     }
     unique_irs: list[dict[str, Any]] = []
+    unique_names: list[str] = []
     unique_freqs: list[int] = []
     ir_key_to_idx: dict[str, int] = {}
     query_map: list[tuple[str, Any]] = []
@@ -1412,6 +1414,7 @@ def optimize_pg_workload_resilient(
             if key not in ir_key_to_idx:
                 ir_key_to_idx[key] = len(unique_irs)
                 unique_irs.append(ir)
+                unique_names.append(query_names[q_idx] if query_names and q_idx < len(query_names) else "")
                 unique_freqs.append(0)
             uid = ir_key_to_idx[key]
             unique_freqs[uid] += 1
@@ -1431,6 +1434,7 @@ def optimize_pg_workload_resilient(
     active_uids = sorted(selected_uids)
     uid_to_active = {u: i for i, u in enumerate(active_uids)}
     active_irs = [unique_irs[u] for u in active_uids]
+    active_names = [unique_names[u] for u in active_uids]
 
     if not active_irs:
         return {
@@ -1460,6 +1464,8 @@ def optimize_pg_workload_resilient(
         "queries": active_irs,
         "config": config or {},
     }
+    if any(active_names):
+        payload["queryNames"] = active_names
     if statistics:
         payload["statistics"] = statistics
     proc = subprocess.run(

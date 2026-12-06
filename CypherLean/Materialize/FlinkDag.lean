@@ -604,7 +604,8 @@ structure MultiSplitConfig where
   deriving Repr, DecidableEq
 
 /-- Per-query `SplitConfig` derived from a `MultiSplitConfig`. -/
-def MultiSplitConfig.toSplit (cfg : MultiSplitConfig) (sinkTable : String) : SplitConfig := {
+def MultiSplitConfig.toSplit (cfg : MultiSplitConfig) (sinkTable : String)
+    (queryName : Option String := none) : SplitConfig := {
   sinkTable := sinkTable
   tumbleWindowMs := cfg.tumbleWindowMs
   windowSpec := cfg.windowSpec
@@ -622,6 +623,7 @@ def MultiSplitConfig.toSplit (cfg : MultiSplitConfig) (sinkTable : String) : Spl
   minAggregateRows := cfg.minAggregateRows
   minAggReductionRatio := cfg.minAggReductionRatio
   maxJsonbFanout := cfg.maxJsonbFanout
+  queryName := queryName
 }
 
 /-- Replace table name `oldTbl` with `newTbl` and optionally rename level-0 pos-0 columns
@@ -1218,7 +1220,12 @@ private def tryRollupDependentEntity (cfg : MultiSplitConfig) (m : Mapping)
       let usedChildCols : List String := ((items.flatMap fun (e, _) => collectLevel0Cols e).filterMap fun (p, c) =>
         if p == 1 then some c else none).eraseDups
       if usedChildCols.isEmpty then none else
-      -- Auto-select when stats prove bounded 1:N multiplicity on a mutable parent, or when explicitly enabled.
+      -- Auto-select when stats prove bounded 1:N multiplicity on a mutable parent,
+      -- or when a `BatchAccessStats` hint explicitly requests `"rollup"`, or when `cfg.rollupDependentEntities` is set.
+      let batchHintRollup : Bool :=
+        match stats.batchHint? childTbl fkCol with
+        | some bh => bh.rollupMode == "rollup"
+        | none => false
       let autoEligible : Bool :=
         parentSm.kind == .versionedTable &&
         match stats.colMultiplicity? m childTbl fkCol with
@@ -1226,7 +1233,7 @@ private def tryRollupDependentEntity (cfg : MultiSplitConfig) (m : Mapping)
           avg > 0.0 && avg <= 20.0 &&
           (cfg.maxJsonbFanout == 0 || peak <= cfg.maxJsonbFanout.toFloat)
         | none => false
-      if !cfg.rollupDependentEntities && !autoEligible then none else
+      if !cfg.rollupDependentEntities && !autoEligible && !batchHintRollup then none else
       -- Multiplicity guard: reject JSONB rollup when peak fan-out exceeds `maxJsonbFanout`.
       let fanoutOk : Bool :=
         if cfg.maxJsonbFanout == 0 then true
@@ -1626,21 +1633,120 @@ private def materializeResidualCounts (cfg : MultiSplitConfig) (m : Mapping)
     (sinks2, .mk distinct itemsRev.reverse froms'.reverse filter group order offset limit)
   | _ => (sinks, q)
 
+/-- Coalesce sibling batch-rollup sinks that share a `BatchAccessStats.group` and `parentTable`
+into one parent-anchored `LEFT JOIN` sink `(parentKey PK, field_1 TEXT, field_2 TEXT, ...)`.
+Each sibling's residual PostgreSQL query is rewritten to read its JSONB field column from the
+shared sink, keeping 1 row per parent with bounded 1:1 join state in Flink. -/
+private def coalesceBatchGroupSinks (m : Mapping) (stats : Statistics)
+    (sinks : Array CoalescedSink) (pgs : Array (Option Nat × Sql.Select))
+    (queryNames : List String) : Array CoalescedSink × Array (Option Nat × Sql.Select) :=
+  -- Find groups that have a parentTable declared in `stats.batches`.
+  let groupMeta : List (String × String × String) :=
+    (stats.batches.filterMap fun b =>
+      match b.group, b.parentTable with
+      | some g, some pt => some (g, pt, b.parentKey.getD "id")
+      | _, _ => none).eraseDups
+  if groupMeta.isEmpty then (sinks, pgs)
+  else
+    -- Map each sink index to the first matching `(groupName, keyCol, jsonCol)` if it is a
+    -- 2-column `(keyCol PK, jsonCol TEXT)` `upsertAgg` rollup whose owning query matches a group hint.
+    let sinkGroupTag (idx : Nat) (cs : CoalescedSink) : Option (String × String × String) :=
+      match cs.plan, cs.sink.columns with
+      | .upsertAgg _ [(_, keyCol)] [(.jsonbObjAgg _, jsonCol)], [_, _] =>
+        -- Check whether any query owned by `idx` matches a `BatchAccessStats` with `group` & `parentTable`.
+        let matchingHint? := (List.range pgs.size).findSome? fun qIdx =>
+          match pgs[qIdx]? with
+          | some (some ownerIdx, _) =>
+            if ownerIdx != idx then none
+            else
+              let qName? := queryNames[qIdx]?
+              stats.batches.find? fun b =>
+                b.group.isSome && b.parentTable.isSome &&
+                (b.field.getD "__json_items") == jsonCol &&
+                (b.query.isNone || b.query == qName?)
+          | _ => none
+        matchingHint?.bind fun bh => bh.group.map fun g => (g, keyCol, jsonCol)
+      | _, _ => none
+    groupMeta.foldl (fun (curSinks, curPgs) (gName, pTbl, pKey) =>
+      let members : List (Nat × CoalescedSink × String × String) :=
+        (List.range curSinks.size).filterMap fun idx =>
+          curSinks[idx]?.bind fun cs =>
+            match sinkGroupTag idx cs with
+            | some (g, kCol, jCol) => if g == gName then some (idx, cs, kCol, jCol) else none
+            | none => none
+      let distinctFields := (members.map (·.2.2.2)).eraseDups
+      if members.length < 2 || distinctFields.length != members.length then
+        (curSinks, curPgs)
+      else
+        match members with
+        | [] => (curSinks, curPgs)
+        | (anchorIdx, anchorCs, _, _) :: _ =>
+        -- Anchor on `parentTable` (1 row per parentKey) and LEFT JOIN each sibling rollup (1:1 on key).
+        let (pKeyTy, _) := lookupColSchema m pTbl pKey
+        let pKeySqlTy := lookupColSqlType m pTbl pKey
+        let basePlan : FlinkPlan := .project [(.col 0 0 pKey, pKey)] (.scan pTbl)
+        let (mergedPlan, mergedCols) := members.foldl (fun (accPlan, accCols) (_, cs, kCol, jCol) =>
+          let leftOut := accCols.map fun (c : Column) => (c.name, c.name)
+          let rightOut := [(jCol, jCol)]
+          let joined : FlinkPlan := .streamJoin true accPlan cs.plan
+            [.cmp .eq (.col 0 0 pKey) (.col 0 1 kCol)] leftOut rightOut
+          let newCol : Column := { name := jCol, type := .text, nullable := true, sqlType := some "text" }
+          (joined, accCols ++ [newCol]))
+          (basePlan, [{ name := pKey, type := pKeyTy, nullable := false, sqlType := pKeySqlTy }])
+        let anchorName := anchorCs.sink.tableName
+        let mergedSink : SinkSpec := {
+          tableName := anchorName
+          columns := mergedCols
+          primaryKey := [pKey]
+          eventTimeCol := none
+          changelog := .upsert [pKey]
+        }
+        let memberIndices := members.map (·.1)
+        let memberKeyMap : List (Nat × String) := members.map fun (i, _, kCol, _) => (i, kCol)
+        -- Rewrite residual PG queries of all member sinks to point at `anchorName` (renaming `kCol -> pKey`).
+        let updatedPgs := curPgs.map fun (owner?, pq) =>
+          match owner? with
+          | some oi =>
+            if memberIndices.contains oi then
+              let oldTbl := (curSinks[oi]?.map (fun (cs : CoalescedSink) => cs.sink.tableName)).getD anchorName
+              let oldKey := ((memberKeyMap.find? (fun (p : Nat × String) => p.1 == oi)).map Prod.snd).getD pKey
+              let renames := if oldKey == pKey then [] else [(oldKey, pKey)]
+              (some anchorIdx, rewriteResidualSelect oldTbl anchorName renames [] pq)
+            else (owner?, pq)
+          | none => (none, pq)
+        -- Replace anchor sink with mergedSink and drop absorbed sibling sinks (compact indices).
+        let droppedIndices := memberIndices.filter (· != anchorIdx)
+        let keptPairs : Array (Nat × CoalescedSink) :=
+          (List.range curSinks.size).foldl (fun acc idx =>
+            if droppedIndices.contains idx then acc
+            else if idx == anchorIdx then acc.push (idx, { plan := mergedPlan, sink := mergedSink })
+            else match curSinks[idx]? with
+              | some cs => acc.push (idx, cs)
+              | none => acc) #[]
+        let oldToNew : List (Nat × Nat) :=
+          (List.range keptPairs.size).filterMap fun newI =>
+            keptPairs[newI]?.map fun (oldI, _) => (oldI, newI)
+        let remappedPgs := updatedPgs.map fun (owner?, pq) =>
+          (owner?.bind fun oi => (oldToNew.find? (fun (p : Nat × Nat) => p.1 == oi)).map Prod.snd, pq)
+        (keptPairs.map (·.2), remappedPgs)
+    ) (sinks, pgs)
+
 /-- Compile multiple `Sql.Select` queries into **one unified, optimized `FlinkDag`**
 plus their corresponding residual PostgreSQL queries (`MultiSplitPlan`). -/
 def compileMultiQuery (cfg : MultiSplitConfig) (m : Mapping) (queries : List Sql.Select)
-    (stats : Statistics := {}) : MultiSplitPlan :=
+    (stats : Statistics := {}) (queryNames : List String := []) : MultiSplitPlan :=
   let initSinks : Array CoalescedSink := #[]
   let initPgs : Array (Option Nat × Sql.Select) := #[]
   let (finalSinks, finalPgs) :=
-    queries.foldl (fun (sinks, pgs) q =>
+    (queries.zip (List.range queries.length)).foldl (fun (sinks, pgs) (q, qIdx) =>
+      let qName? := queryNames[qIdx]?
       match q with
       | .unionAll ns a b =>
         let (s1, p1, a') := registerQuery cfg m sinks pgs a stats
         let (s2, p2, b') := registerQuery cfg m s1 p1 b stats
         (s2, p2.push (none, .unionAll ns a' b'))
       | _ =>
-        let qCfg : SplitConfig := cfg.toSplit s!"{cfg.sinkPrefix}{sinks.size}"
+        let qCfg : SplitConfig := cfg.toSplit s!"{cfg.sinkPrefix}{sinks.size}" qName?
         let sp := splitSelect qCfg m q stats
         match sp.flink with
         | none => (sinks, pgs.push (none, sp.postgres))
@@ -1670,6 +1776,7 @@ def compileMultiQuery (cfg : MultiSplitConfig) (m : Mapping) (queries : List Sql
             let pg' := rewriteResidualSelect sink.tableName newSinkName [] [] sp.postgres
             (sinks.push { plan := fp, sink := renamedSink }, pgs.push (some newIdx, pg')))
       (initSinks, initPgs)
+  let (finalSinks, finalPgs) := coalesceBatchGroupSinks m stats finalSinks finalPgs queryNames
   let (finalSinks, postgresQueries) :=
     if cfg.materializeResidualCounts then
       let (ss, qs) := finalPgs.foldl (fun (ss, qs) (_, q) =>

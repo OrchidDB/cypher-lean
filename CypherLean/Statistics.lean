@@ -100,9 +100,34 @@ structure RelationshipStats where
   targets : Option Nat := none
   deriving Repr
 
+/-- Workload-level batch-access hint (e.g. GraphQL DataLoader `WHERE key = ANY($ids)`).
+Lives in `Statistics` so every optimizer and entry point (SQL-to-SQL cost model,
+Cypher/SPARQL/Gremlin lowering, and Flink materialization) shares it. -/
+structure BatchAccessStats where
+  /-- Optional query name; when `none`, applies to any query batch-filtering `table.keyColumn`. -/
+  query : Option String := none
+  /-- Source table carrying the batch-lookup key column. -/
+  table : String
+  /-- Column matched by `= ANY($ids)` (e.g. parent foreign key for `loadByParent` or PK for `loadByID`). -/
+  keyColumn : String
+  /-- Typical number of keys fetched per batch call (e.g. 50 for a list page). -/
+  expectedBatchSize : Nat := 1
+  /-- Optional parent entity group name (e.g. `"station"`) for coalescing sibling child rollups. -/
+  group : Option String := none
+  /-- Optional parent table anchoring the coalesced group sink (e.g. `"step"`). -/
+  parentTable : Option String := none
+  /-- Optional parent primary key column in `parentTable` (defaults to `"id"` when `parentTable` is set). -/
+  parentKey : Option String := none
+  /-- Optional JSONB field name when coalesced into a parent-keyed rollup sink. -/
+  field : Option String := none
+  /-- Rollup strategy: `"auto"` (use multiplicity stats), `"rollup"` (force JSONB rollup), or `"flat"`. -/
+  rollupMode : String := "auto"
+  deriving Repr, Inhabited
+
 structure Statistics where
   tables : List TableStats := []
   relationships : List RelationshipStats := []
+  batches : List BatchAccessStats := []
   deriving Repr
 
 /-- An optional field: absent or `null` gives `none`. -/
@@ -144,9 +169,26 @@ instance : FromWire RelationshipStats where
     pure { relationship := ← v.getObjValAs? String "relationship", edges := ← optField v "edges",
            sources := ← optField v "sources", targets := ← optField v "targets" }
 
+instance : FromWire BatchAccessStats where
+  fromWire? v := do
+    let mode := (← optField v "rollupMode").getD "auto"
+    if mode != "auto" && mode != "rollup" && mode != "flat" then
+      throw s!"rollupMode: expected 'auto', 'rollup', or 'flat', got '{mode}'"
+    pure { query := ← optField v "query",
+           table := ← v.getObjValAs? String "table",
+           keyColumn := ← v.getObjValAs? String "keyColumn",
+           expectedBatchSize := (← optField v "expectedBatchSize").getD 1,
+           group := ← optField v "group",
+           parentTable := ← optField v "parentTable",
+           parentKey := ← optField v "parentKey",
+           field := ← optField v "field",
+           rollupMode := mode }
+
 instance : FromWire Statistics where
   fromWire? v := do
-    pure { tables := ← listField v "tables", relationships := ← listField v "relationships" }
+    pure { tables := ← listField v "tables",
+           relationships := ← listField v "relationships",
+           batches := ← listField v "batches" }
 
 /-- Check that the document describes the mapping's tables, columns and
 relationships. Numbers are not checked against each other: statistics may be
@@ -167,9 +209,40 @@ def Statistics.validate (s : Statistics) (m : Mapping) : Except String Unit := d
   for r in s.relationships do
     unless m.edges.any (·.relationship == r.relationship) do
       throw s!"statistics: relationship {r.relationship} is not in the mapping"
+  for b in s.batches do
+    let some table := m.tables.find? (·.name == b.table)
+      | throw s!"statistics: batch hint table {b.table} is not in the mapping"
+    unless table.columns.any (·.name == b.keyColumn) do
+      throw s!"statistics: batch hint table {b.table} has no column {b.keyColumn}"
+    if let some pt := b.parentTable then
+      let some ptable := m.tables.find? (·.name == pt)
+        | throw s!"statistics: batch hint parentTable {pt} is not in the mapping"
+      let pk := b.parentKey.getD "id"
+      unless ptable.columns.any (·.name == pk) do
+        throw s!"statistics: batch hint parentTable {pt} has no column {pk}"
 
 def Statistics.table? (s : Statistics) (name : String) : Option TableStats :=
   s.tables.find? (·.name == name)
+
+/-- Look up the most specific `BatchAccessStats` for `(table, keyColumn)` and optional `queryName?`.
+Prefers an entry matching `queryName?`, then falls back to a table-wide entry (`query = none`). -/
+def Statistics.batchHint? (s : Statistics) (table : String) (keyColumn : String)
+    (queryName? : Option String := none) : Option BatchAccessStats :=
+  let exact := queryName?.bind fun qn =>
+    s.batches.find? fun b => b.table == table && b.keyColumn == keyColumn && b.query == some qn
+  exact.orElse fun _ =>
+    s.batches.find? fun b => b.table == table && b.keyColumn == keyColumn && b.query.isNone
+
+/-- Look up a `BatchAccessStats` entry by query name alone (useful when the query joins multiple tables). -/
+def Statistics.batchHintByQuery? (s : Statistics) (queryName : String) : Option BatchAccessStats :=
+  s.batches.find? fun b => b.query == some queryName
+
+/-- Expected batch size for `WHERE table.keyColumn = ANY($ids)` (defaults to `defaultSize` when absent). -/
+def Statistics.expectedBatchSize (s : Statistics) (table : String) (keyColumn : String)
+    (queryName? : Option String := none) (defaultSize : Nat := 1) : Nat :=
+  match s.batchHint? table keyColumn queryName? with
+  | some b => max 1 b.expectedBatchSize
+  | none => defaultSize
 
 def TableStats.column? (t : TableStats) (name : String) : Option ColumnStats :=
   t.columns.find? (·.name == name)

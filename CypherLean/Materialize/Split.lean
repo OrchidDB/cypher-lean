@@ -87,9 +87,35 @@ structure SplitConfig where
   /-- Maximum peak multiplicity (children per parent key) allowed for `jsonbObjAgg` rollups
   (`0` = unlimited). Guards against multi-MB JSONB cells on skewed keys. -/
   maxJsonbFanout : Nat := 200
+  /-- Optional query name (used to match query-specific `BatchAccessStats` hints in `Statistics`). -/
+  queryName : Option String := none
   deriving Repr, DecidableEq
 
 /-! ## Expression inspection and rewriting helpers -/
+
+/-- Match a batch-key filter `col = ANY($param)` on an absorbed table position. -/
+private def matchBatchAnyFilter (absPositions : List Nat) : Sql.Expr → Option (Nat × String)
+  | .fn "__pg_quant" [.col 0 p c, _, .lit (.string "= ANY")] =>
+    if absPositions.contains p then some (p, c) else none
+  | _ => none
+
+/-- PostgreSQL cast type needed when unrolling a column from `jsonb_array_elements` via `->>`.
+Returns `some none` for plain text (no cast needed), `some (some pgTy)` for scalar types,
+and `none` for unsupported/array types. -/
+private def pgUnrollCastType (col : Column) : Option (Option String) :=
+  match col.sqlType with
+  | some st =>
+    if st.endsWith "[]" then none
+    else if st == "text" || st == "varchar" || st == "character varying" then some none
+    else some (some st)
+  | none =>
+    match col.type with
+    | .text => some none
+    | .int64 => some (some "bigint")
+    | .double => some (some "double precision")
+    | .boolean => some (some "boolean")
+    | .timestamp => some (some "timestamptz")
+    | _ => none
 
 /-- Whether an expression is Flink-safe (no subqueries, no `EXISTS`, no aggregates). -/
 partial def isFlinkSafeExpr : Sql.Expr → Bool
@@ -1743,15 +1769,47 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) (stats : Stat
         let joinedInFlink := absorbedTbls.length ≥ 2
         -- A parameter-bound index on any joined table narrows the call to a few rows, which
         -- PostgreSQL joins through its indexes: pre-joining in Flink only adds join state.
+        -- However, if `Statistics.batches` declares a GraphQL/DataLoader batch (`= ANY($ids)`)
+        -- on an absorbed key column, scale the per-call work by `expectedBatchSize` and consider
+        -- rolling the 1:N child rows up into a single JSONB array keyed by the batch key!
+        let batchMatches := remFilters.filterMap (matchBatchAnyFilter absPositions)
+        let batchHints : List (Nat × String × String × BatchAccessStats) :=
+          batchMatches.filterMap fun (p, c) =>
+            (absorbedTbls.find? (·.1 == p)).bind fun (_, tbl) =>
+              (stats.batchHint? tbl c cfg.queryName).map fun bh => (p, tbl, c, bh)
+        let batchMaxSize : Nat :=
+          batchHints.foldl (fun acc (_, _, _, bh) => max acc (max 1 bh.expectedBatchSize)) 1
         let boundEqs := remFilters.filterMap (matchParamEq absPositions)
         let narrowCall : Bool := cfg.minAggregateRows > 0 && absorbedTbls.any fun (p, t) =>
           match perCallRows (tableStreamMeta m t)
               (dedupList ((boundEqs.filter (·.1 == p)).map (·.2.1))) with
-          | some n => n < cfg.minAggregateRows
+          | some n => n * batchMaxSize < cfg.minAggregateRows
           | none => false
+        -- Check whether a batch-keyed JSONB rollup (`upsertAgg` + `jsonbObjAgg`) is eligible:
+        -- collapses a multi-row 1:N batch fetch (`WHERE fk = ANY($ids)`) into 1 PK-indexed row
+        -- per parent key, unrolled in PostgreSQL via `CROSS JOIN LATERAL jsonb_array_elements(...)`.
+        let batchRollupCandidate? : Option (Nat × String × String × BatchAccessStats) :=
+          if topNOrd?.isSome || !remFroms.isEmpty || planIsAppendOnly then none
+          else batchHints.find? fun (bp, bTbl, bKeyCol, bh) =>
+            if bh.rollupMode == "flat" then false
+            else
+              let sinkKeyName := matColName drivePos bp bKeyCol
+              let hasKey := baseSinkCols.any (·.name == sinkKeyName)
+              let nonKeyCols := baseSinkCols.filter (·.name != sinkKeyName)
+              let unrollable := !nonKeyCols.isEmpty && nonKeyCols.all fun c => (pgUnrollCastType c).isSome
+              let multOk : Bool :=
+                match stats.colMultiplicity? m bTbl bKeyCol with
+                | some (avg, peak) =>
+                  let fanoutOk := cfg.maxJsonbFanout == 0 || peak <= cfg.maxJsonbFanout.toFloat
+                  fanoutOk && (bh.rollupMode == "rollup" || (avg > 0.0 && avg <= 20.0))
+                | none => bh.rollupMode == "rollup"
+              hasKey && unrollable && multOk
+        let batchBeneficial : Bool :=
+          batchRollupCandidate?.isSome || (joinedInFlink && batchMaxSize > 1)
         let flatBeneficial :=
           (!distinctOnKeys.isEmpty && topNOrd?.isSome) ||
           planAfterJoins.hasIntervalJoin ||
+          batchBeneficial ||
           (joinedInFlink && crossTableAccess && !narrowCall && (topNOrd?.isNone || planIsAppendOnly))
         if !distinctOnKeys.isEmpty && topNOrd?.isNone then
           { flink := none, postgres := q }
@@ -1759,10 +1817,58 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) (stats : Stat
           { flink := none, postgres := q }
         else if topNOrd?.isNone && usedStreamJoin && remFilters.any exprHasDynLike then
           { flink := none, postgres := q }
-        else if topNOrd?.isNone && cfg.skipSingleTableProject && absorbedTbls.length <= 1 && !usedStreamJoin then
+        else if topNOrd?.isNone && cfg.skipSingleTableProject && absorbedTbls.length <= 1 && !usedStreamJoin && batchRollupCandidate?.isNone then
           -- Never duplicate a single PostgreSQL table into a flat Flink `project` sink!
           { flink := none, postgres := q }
         else
+        match batchRollupCandidate? with
+        | some (bp, _, bKeyCol, bh) =>
+          let sinkKeyName := matColName drivePos bp bKeyCol
+          let jsonColName := bh.field.getD "__json_items"
+          let nonKeyCols := baseSinkCols.filter (·.name != sinkKeyName)
+          let keyColSpec := (baseSinkCols.find? (·.name == sinkKeyName)).getD
+            { name := sinkKeyName, type := .text, nullable := false }
+          let guardedProj := FlinkPlan.filter (.isNotNull (.col 0 0 sinkKeyName)) rawProjFp
+          let objFields := nonKeyCols.map fun col => (col.name, Sql.Expr.col 0 0 col.name)
+          let aggPlan : FlinkPlan := .upsertAgg guardedProj
+            [(.col 0 0 sinkKeyName, sinkKeyName)]
+            [(.jsonbObjAgg objFields, jsonColName)]
+          let rollupSinkCols : List Column := [
+            { keyColSpec with nullable := false },
+            { name := jsonColName, type := .text, nullable := true, sqlType := some "text" }
+          ]
+          let rollupSink : SinkSpec := {
+            tableName := cfg.sinkTable
+            columns := rollupSinkCols
+            primaryKey := [sinkKeyName]
+            eventTimeCol := none
+            changelog := .upsert [sinkKeyName]
+          }
+          if !rollupSink.isValid then
+            { flink := none, postgres := q }
+          else
+            let rewriteRollupPg (e : Sql.Expr) : Sql.Expr :=
+              rewriteLevel0Expr (fun p c =>
+                if absPositions.contains p then
+                  let mName := matColName drivePos p c
+                  if mName == sinkKeyName then
+                    .col 0 0 sinkKeyName
+                  else
+                    let rawText : Sql.Expr := .fn "__pg_jsonb_text" [.col 0 1 "val", .lit (.string mName)]
+                    match (nonKeyCols.find? (·.name == mName)).bind pgUnrollCastType with
+                    | some (some pgTy) => .fn "__pg_cast" [rawText, .lit (.string pgTy)]
+                    | _ => rawText
+                else .col 0 p c) e
+            let pgFroms : List Sql.From := [
+              .item (.table cfg.sinkTable),
+              .item (.unnest (.fn "__pg_jsonb_elements" [.col 0 0 jsonColName]))
+            ]
+            let pgItems := items.map fun (e, n) => (rewriteRollupPg e, n)
+            let pgFilter := remFilters.map rewriteRollupPg
+            let pgSelect : Sql.Select :=
+              .mk distinct pgItems pgFroms pgFilter none orderBy offset limit
+            { flink := some (aggPlan, rollupSink), postgres := pgSelect }
+        | none =>
         let flinkPlan := if cfg.pruneColumns then pruneFlinkPlan m (sinkCols.map (·.name)) rawFp else rawFp
         let inferredSinkMeta := (flinkPlan.inferMeta m).toOption
         let sink : SinkSpec := {

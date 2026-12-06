@@ -161,6 +161,16 @@ def Scope.selectivity (sc : Scope) : Expr → Float
       | some (rows, cs) => cs.selectivityEq rows none
       | none => 0.1
     else unknownSelectivity
+  | .fn "__pg_quant" [.col l p c, _, .lit (.string "= ANY")] =>
+    if l == sc.lvl then
+      let batchSz : Float :=
+        match (sc.tables[p]?).join with
+        | some tbl => (sc.stats.expectedBatchSize tbl c none 10).toFloat
+        | none => 10.0
+      match sc.column? p c with
+      | some (rows, cs) => min 1.0 (cs.selectivityEq rows none * batchSz)
+      | none => min 1.0 (0.05 * batchSz)
+    else unknownSelectivity
   | .and a b => sc.selectivity a * sc.selectivity b
   | .or a b => let x := sc.selectivity a; let y := sc.selectivity b; x + y - x * y
   | .not a => 1 - sc.selectivity a

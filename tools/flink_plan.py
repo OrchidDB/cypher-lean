@@ -827,7 +827,8 @@ def compile_plan(w: Workload, cfg: dict[str, Any]) -> tuple[dict[str, Any], list
             mapping, sqls, config=config, exclude=excluded,
             skip_trivial_pk_lookups=True,
             views=w.views,
-            statistics=w.statistics if w.statistics.get("tables") else None,
+            statistics=w.statistics if (w.statistics.get("tables") or w.statistics.get("batches")) else None,
+            query_names=[q.name for q in w.queries],
         )
         bad = {
             i for i, r in enumerate(res["residualQueries"])
