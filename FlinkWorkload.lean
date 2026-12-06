@@ -1,5 +1,6 @@
 import CypherLean.Materialize.RenderDag
 import CypherLean.Materialize.Analyze
+import CypherLean.Optimize.Pipeline
 import Lean.Data.Json.Parser
 import Lean.Data.Json.Printer
 
@@ -226,6 +227,7 @@ private def handleWorkload (raw : String) : Except String Json := do
   let allowUpsert := (cfgObj.getObjValAs? Bool "allowUpsertAgg").toOption.getD false
   let allowSS := (cfgObj.getObjValAs? Bool "allowStreamToStreamJoin").toOption.getD false
   let mergeDisj := (cfgObj.getObjValAs? Bool "mergeDisjunctiveFilters").toOption.getD true
+  let runSqlOpt := (cfgObj.getObjValAs? Bool "optimizeSql").toOption.getD true
   let srcStr := (cfgObj.getObjValAs? String "source").toOption.getD "postgres-cdc"
   let pgHost := (cfgObj.getObjValAs? String "pgHost").toOption.getD "localhost"
   let pgPort := (cfgObj.getObjValAs? Nat "pgPort").toOption.getD 5432
@@ -250,7 +252,10 @@ private def handleWorkload (raw : String) : Except String Json := do
     allowStreamToStreamJoin := allowSS
     mergeDisjunctiveFilters := mergeDisj
   }
-  let mp := compileMultiQuery mCfg m queries
+  -- Run the certified SQL optimization pipeline (`decorrelateAll`, `outerToInner`, `constProp`,
+  -- `joinElim`, `derivedFlatten`, `columnPrune`, `optimizeSql`) BEFORE Flink DAG splitting!
+  let optQueries := if runSqlOpt then queries.map (Sql.optimizeFor m) else queries
+  let mp := compileMultiQuery mCfg m optQueries
   let rendered ← renderMultiSplitPlanFor target m mp source
   let backfillSqls : List String ← mp.dag.sinks.mapM fun s => do
     let some fp := mp.dag.toPlan s.nodeId

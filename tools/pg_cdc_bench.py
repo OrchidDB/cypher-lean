@@ -120,6 +120,17 @@ WORKLOAD_QUERIES = [
         LIMIT 20
         """,
     ),
+    (
+        "Q6: Filtered LEFT JOIN (outerToInner + Flink)",
+        """
+        SELECT o.order_id AS oid, c.name AS customer_name, o.amount AS amount
+        FROM orders o
+        LEFT JOIN customers c ON o.customer_id = c.id
+        WHERE c.tier = 'platinum' AND o.amount > 850
+        ORDER BY amount DESC, oid ASC
+        LIMIT 50
+        """,
+    ),
 ]
 
 
