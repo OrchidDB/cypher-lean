@@ -12,15 +12,21 @@ to compile the entire workload into:
   5. Rewritten residual PostgreSQL (or DuckDB/Trino/ksqlDB) queries
   6. PostgreSQL backfill SQL for live validation & benchmarking
 
-Supports hundreds of real-world PostgreSQL queries with:
-  - Non-recursive CTEs (`WITH ... AS (...)`)
+Full PostgreSQL SQL coverage:
+  - Non-recursive CTEs (`WITH ... AS (...)`) & nested derived tables
   - `SELECT *` and `SELECT alias.*` expansion
   - `INNER`, `LEFT`, `RIGHT`, `CROSS`, and `USING (...)` joins
-  - `IN (...)`, `NOT IN (...)`, `BETWEEN`, `NOT BETWEEN`, `LIKE`, `CASE WHEN`,
-    `COALESCE`, `TypeCast` (`::type` / `CAST`), unary `-`, `IS [NOT] NULL`
-  - Query deduplication (compiles unique SQL shapes once, maps back 1-to-1)
-  - Graceful pass-through for unsupported constructs (window functions,
-    LATERAL, recursive CTEs, HAVING, etc.) so large workloads never abort.
+  - `UNION ALL` (both branches compiled into the shared Flink DAG!)
+  - `HAVING` (rewritten via derived wrapper so Flink materializes the `GROUP BY`!)
+  - Subqueries: `EXISTS`, `NOT EXISTS`, `IN (SELECT ...)`, scalar `(SELECT ...)`
+    with correlated outer column resolution (`lvl > 0`) & `decorrelateAll`
+  - Bind parameters (`$1`, `$2`, ...) kept in residual Postgres `WHERE` with auto-indexing!
+  - `IN (...)`, `NOT IN (...)`, `BETWEEN`, `NOT BETWEEN`, `LIKE`, `ILIKE`,
+    `CASE WHEN`, `COALESCE`, `TypeCast`, unary `-`, `IS [NOT] NULL`
+  - Common PG functions: `LOWER`, `UPPER`, `TRIM`, `LENGTH`, `CONCAT`, `SUBSTRING`,
+    `LEFT`, `RIGHT`, `REPLACE`, `REVERSE`, `ABS`, `ROUND`, `FLOOR`, `CEIL`, `SQRT`,
+    `DATE_TRUNC`, `EXTRACT`, `NOW()`, `CURRENT_TIMESTAMP`, `CURRENT_DATE`
+  - Query deduplication & graceful pass-through for any remaining exotic constructs.
 """
 
 from __future__ import annotations
@@ -65,6 +71,42 @@ AGG_FNS = {
     "max": "max",
 }
 
+SUPPORTED_SCALAR_FNS = {
+    "lower": "lower",
+    "upper": "upper",
+    "trim": "trim",
+    "btrim": "trim",
+    "ltrim": "ltrim",
+    "rtrim": "rtrim",
+    "length": "char_length",
+    "char_length": "char_length",
+    "character_length": "char_length",
+    "concat": "concat",
+    "substring": "substring",
+    "substr": "substring",
+    "left": "left",
+    "right": "right",
+    "replace": "replace",
+    "reverse": "reverse",
+    "round": "round",
+    "floor": "floor",
+    "ceil": "ceil",
+    "ceiling": "ceil",
+    "sqrt": "sqrt",
+    "sign": "sign",
+    "pow": "pow",
+    "power": "pow",
+    "date_trunc": "date_trunc",
+    "extract": "extract",
+    "date_part": "extract",
+    "now": "now",
+    "current_timestamp": "current_timestamp",
+    "current_date": "current_date",
+}
+
+# Scope entry: alias -> (pos, col_names, col_types)
+ScopeMap = dict[str, tuple[int, list[str], dict[str, str]]]
+
 
 def _sval(node: Any) -> str:
     if isinstance(node, pg_ast.String):
@@ -74,20 +116,42 @@ def _sval(node: Any) -> str:
     raise ValueError(f"expected String node, got {type(node)}")
 
 
-def _table_col_map(mapping: dict[str, Any]) -> dict[str, list[str]]:
-    return {t["name"]: [c["name"] for c in t["columns"]] for t in mapping["tables"]}
+def _table_schemas(mapping: dict[str, Any]) -> tuple[dict[str, list[str]], dict[str, dict[str, str]]]:
+    cols: dict[str, list[str]] = {}
+    types: dict[str, dict[str, str]] = {}
+    for t in mapping["tables"]:
+        cols[t["name"]] = [c["name"] for c in t["columns"]]
+        types[t["name"]] = {c["name"]: c.get("type", "text") for c in t["columns"]}
+    return cols, types
+
+
+def _infer_col_ty(node: Any, alias_map: ScopeMap, outer_scopes: list[ScopeMap]) -> str:
+    """Best-effort column type inference for typing paired `$1` bind parameters."""
+    if isinstance(node, pg_ast.ColumnRef):
+        parts = [_sval(f) for f in node.fields]
+        for scope in [alias_map] + outer_scopes:
+            if len(parts) == 2 and parts[0] in scope:
+                t = scope[parts[0]][2].get(parts[1], "int64")
+                return "int" if t == "int64" else t
+            if len(parts) == 1:
+                for _al, (_p, cnames, ctypes) in scope.items():
+                    if parts[0] in cnames:
+                        t = ctypes.get(parts[0], "int64")
+                        return "int" if t == "int64" else t
+    return "int"
 
 
 def _lower_from(
     node: Any,
     table_cols: dict[str, list[str]],
+    table_types: dict[str, dict[str, str]],
     ctes: dict[str, dict[str, Any]],
     froms: list[dict[str, Any]],
     extra_filters: list[dict[str, Any]],
-    alias_map: dict[str, tuple[int, list[str]]],
+    alias_map: ScopeMap,
+    outer_scopes: list[ScopeMap],
     pos_counter: list[int],
 ) -> list[str]:
-    """Lower a FROM item and return the list of aliases introduced by this subtree."""
     if isinstance(node, pg_ast.RangeVar):
         tname = node.relname
         alias = node.alias.aliasname if node.alias else tname
@@ -96,28 +160,28 @@ def _lower_from(
         if tname in ctes:
             cte_sel = ctes[tname]
             cols = [it["name"] for it in cte_sel["items"]]
-            alias_map[alias] = (pos, cols)
+            alias_map[alias] = (pos, cols, {})
             froms.append({"item": {"item": {"derived": {"select": cte_sel}}}})
         else:
             cols = table_cols.get(tname, [])
-            alias_map[alias] = (pos, cols)
+            ctypes = table_types.get(tname, {})
+            alias_map[alias] = (pos, cols, ctypes)
             froms.append({"item": {"item": {"table": {"name": tname}}}})
         return [alias]
     if isinstance(node, pg_ast.RangeSubselect):
         if node.lateral:
             raise ValueError("LATERAL subqueries are not supported in Flink lowering")
-        sub_sel = lower_pg_select(node.subquery, table_cols, ctes)
+        sub_sel = lower_pg_select(node.subquery, table_cols, table_types, ctes, outer_scopes)
         alias = node.alias.aliasname if node.alias else f"_sub_{pos_counter[0]}"
         pos = pos_counter[0]
         pos_counter[0] += 1
-        sub_cols = [it["name"] for it in sub_sel["items"]]
-        alias_map[alias] = (pos, sub_cols)
+        sub_cols = _select_out_names(sub_sel)
+        alias_map[alias] = (pos, sub_cols, {})
         froms.append({"item": {"item": {"derived": {"select": sub_sel}}}})
         return [alias]
     if isinstance(node, pg_ast.JoinExpr):
         jtype = node.jointype
         if jtype == pglast.enums.JoinType.JOIN_RIGHT:
-            # Flip RIGHT JOIN to LEFT JOIN
             flipped = pg_ast.JoinExpr(
                 jointype=pglast.enums.JoinType.JOIN_LEFT,
                 isNatural=node.isNatural,
@@ -126,9 +190,13 @@ def _lower_from(
                 usingClause=node.usingClause,
                 quals=node.quals,
             )
-            return _lower_from(flipped, table_cols, ctes, froms, extra_filters, alias_map, pos_counter)
+            return _lower_from(
+                flipped, table_cols, table_types, ctes, froms, extra_filters, alias_map, outer_scopes, pos_counter
+            )
 
-        left_aliases = _lower_from(node.larg, table_cols, ctes, froms, extra_filters, alias_map, pos_counter)
+        left_aliases = _lower_from(
+            node.larg, table_cols, table_types, ctes, froms, extra_filters, alias_map, outer_scopes, pos_counter
+        )
 
         def _using_quals(l_aliases: list[str], r_aliases: list[str]) -> list[dict[str, Any]]:
             preds: list[dict[str, Any]] = []
@@ -146,22 +214,26 @@ def _lower_from(
             return preds
 
         if jtype == pglast.enums.JoinType.JOIN_INNER:
-            right_aliases = _lower_from(node.rarg, table_cols, ctes, froms, extra_filters, alias_map, pos_counter)
+            right_aliases = _lower_from(
+                node.rarg, table_cols, table_types, ctes, froms, extra_filters, alias_map, outer_scopes, pos_counter
+            )
             if node.quals is not None:
-                extra_filters.append(_lower_expr(node.quals, alias_map))
+                extra_filters.append(_lower_expr(node.quals, alias_map, outer_scopes, table_cols, table_types, ctes))
             if node.usingClause:
                 extra_filters.extend(_using_quals(left_aliases, right_aliases))
             return left_aliases + right_aliases
         if jtype == pglast.enums.JoinType.JOIN_LEFT:
             r_froms: list[dict[str, Any]] = []
             r_filters: list[dict[str, Any]] = []
-            right_aliases = _lower_from(node.rarg, table_cols, ctes, r_froms, r_filters, alias_map, pos_counter)
+            right_aliases = _lower_from(
+                node.rarg, table_cols, table_types, ctes, r_froms, r_filters, alias_map, outer_scopes, pos_counter
+            )
             if r_filters or any("leftJoin" in rf for rf in r_froms):
                 raise ValueError("nested complex join on right side of LEFT JOIN not supported")
             r_items = [rf["item"]["item"] for rf in r_froms]
             on_preds: list[dict[str, Any]] = []
             if node.quals is not None:
-                on_preds.append(_lower_expr(node.quals, alias_map))
+                on_preds.append(_lower_expr(node.quals, alias_map, outer_scopes, table_cols, table_types, ctes))
             if node.usingClause:
                 on_preds.extend(_using_quals(left_aliases, right_aliases))
             if not on_preds:
@@ -176,32 +248,85 @@ def _lower_from(
     raise ValueError(f"unsupported FROM node: {type(node).__name__}")
 
 
-def _resolve_col(fields: tuple[Any, ...], alias_map: dict[str, tuple[int, list[str]]]) -> dict[str, Any]:
+def _resolve_col(fields: tuple[Any, ...], alias_map: ScopeMap, outer_scopes: list[ScopeMap]) -> dict[str, Any]:
+    """Resolve column using De Bruijn levels: outermost scope = lvl 0, current scope = len(outer_scopes)."""
     parts = [_sval(f) for f in fields]
+    all_scopes = outer_scopes + [alias_map]
+    # Search innermost-first, but emit its De Bruijn level `lvl` (0 = outermost).
     if len(parts) == 2:
         alias, col = parts
-        if alias not in alias_map:
-            raise ValueError(f"unknown table alias '{alias}' (known: {list(alias_map.keys())})")
-        pos, _ = alias_map[alias]
-        return {"col": {"lvl": 0, "pos": pos, "column": col}}
+        for lvl in range(len(all_scopes) - 1, -1, -1):
+            scope = all_scopes[lvl]
+            if alias in scope:
+                pos = scope[alias][0]
+                return {"col": {"lvl": lvl, "pos": pos, "column": col}}
+        raise ValueError(f"unknown table alias '{alias}' (known: {list(alias_map.keys())})")
     if len(parts) == 1:
         col = parts[0]
-        matches = [(pos, al) for al, (pos, cols) in alias_map.items() if col in cols]
-        if len(matches) == 1:
-            return {"col": {"lvl": 0, "pos": matches[0][0], "column": col}}
+        for lvl in range(len(all_scopes) - 1, -1, -1):
+            scope = all_scopes[lvl]
+            matches = [(pos, al) for al, (pos, cols, _) in scope.items() if col in cols]
+            if len(matches) == 1:
+                return {"col": {"lvl": lvl, "pos": matches[0][0], "column": col}}
+            if len(matches) > 1:
+                raise ValueError(f"ambiguous unqualified column '{col}'")
         if len(alias_map) == 1:
             pos = next(iter(alias_map.values()))[0]
-            return {"col": {"lvl": 0, "pos": pos, "column": col}}
-        raise ValueError(f"ambiguous or unknown unqualified column '{col}'")
+            return {"col": {"lvl": len(outer_scopes), "pos": pos, "column": col}}
+        raise ValueError(f"unknown unqualified column '{col}'")
     raise ValueError(f"unsupported column ref: {parts}")
 
 
-def _lower_expr(node: Any, alias_map: dict[str, tuple[int, list[str]]]) -> dict[str, Any]:
+def _shift_expr_lvl(e: dict[str, Any], delta: int = 1) -> dict[str, Any]:
+    """Increment `lvl` of every `col` node in a wire-JSON expression."""
+    if "col" in e:
+        c = e["col"]
+        return {"col": {"lvl": c["lvl"] + delta, "pos": c["pos"], "column": c["column"]}}
+    out: dict[str, Any] = {}
+    for k, v in e.items():
+        if isinstance(v, dict):
+            out[k] = _shift_expr_lvl(v, delta)
+        elif isinstance(v, list):
+            out[k] = [_shift_expr_lvl(x, delta) if isinstance(x, dict) else x for x in v]
+        else:
+            out[k] = v
+    return out
+
+
+def _lower_param(node: pg_ast.ParamRef, ty_hint: str = "int") -> dict[str, Any]:
+    return {
+        "fn": {
+            "name": "__pg_param",
+            "args": [
+                {"lit": {"value": {"int": {"value": node.number}}}},
+                {"lit": {"value": {"string": {"value": ty_hint}}}},
+            ],
+        }
+    }
+
+
+def _lower_expr(
+    node: Any,
+    alias_map: ScopeMap,
+    outer_scopes: list[ScopeMap],
+    table_cols: dict[str, list[str]],
+    table_types: dict[str, dict[str, str]],
+    ctes: dict[str, dict[str, Any]],
+    param_ty_hint: str = "int",
+) -> dict[str, Any]:
     if isinstance(node, pg_ast.ColumnRef):
-        return _resolve_col(node.fields, alias_map)
+        return _resolve_col(node.fields, alias_map, outer_scopes)
+    if isinstance(node, pg_ast.ParamRef):
+        return _lower_param(node, param_ty_hint)
     if isinstance(node, pg_ast.TypeCast):
-        # Unwrap explicit PostgreSQL casts like `'2026-01-01'::timestamp` or `x::bigint`
-        return _lower_expr(node.arg, alias_map)
+        return _lower_expr(node.arg, alias_map, outer_scopes, table_cols, table_types, ctes, param_ty_hint)
+    if isinstance(node, pg_ast.SQLValueFunction):
+        op = node.op
+        if op in (pglast.enums.SQLValueFunctionOp.SVFOP_CURRENT_TIMESTAMP, pglast.enums.SQLValueFunctionOp.SVFOP_LOCALTIMESTAMP):
+            return {"fn": {"name": "current_timestamp", "args": []}}
+        if op == pglast.enums.SQLValueFunctionOp.SVFOP_CURRENT_DATE:
+            return {"fn": {"name": "current_date", "args": []}}
+        raise ValueError(f"unsupported SQLValueFunction: {op}")
     if isinstance(node, pg_ast.A_Const):
         val = node.val
         if node.isnull or val is None:
@@ -217,36 +342,78 @@ def _lower_expr(node: Any, alias_map: dict[str, tuple[int, list[str]]]) -> dict[
             bits = struct.unpack(">Q", struct.pack(">d", fval))[0]
             return {"lit": {"value": {"float": {"bits": bits}}}}
         raise ValueError(f"unsupported A_Const val: {type(val).__name__}")
+    if isinstance(node, pg_ast.SubLink):
+        sub_type = node.subLinkType
+        new_outer = outer_scopes + [alias_map]
+        if sub_type == pglast.enums.SubLinkType.EXISTS_SUBLINK:
+            sub_ir = lower_pg_select(node.subselect, table_cols, table_types, ctes, new_outer)
+            return {"exists": {"select": sub_ir}}
+        if sub_type == pglast.enums.SubLinkType.EXPR_SUBLINK:
+            sub_ir = lower_pg_select(node.subselect, table_cols, table_types, ctes, new_outer)
+            return {"sub": {"select": sub_ir}}
+        if sub_type == pglast.enums.SubLinkType.ANY_SUBLINK:
+            # Lower `x IN (SELECT y FROM ...)` to `EXISTS (SELECT 1 FROM ... WHERE y = outer.x)`
+            # With De Bruijn levels, `lhs_outer` already carries its exact outer `lvl`!
+            sub_ir = lower_pg_select(node.subselect, table_cols, table_types, ctes, new_outer)
+            if "unionAll" in sub_ir or len(sub_ir.get("items", [])) != 1:
+                raise ValueError("IN (SELECT ...) requires a single-column SELECT")
+            lhs_outer = _lower_expr(node.testexpr, alias_map, outer_scopes, table_cols, table_types, ctes)
+            rhs_inner = sub_ir["items"][0]["expr"]
+            sub_ir["filter"] = list(sub_ir.get("filter", [])) + [
+                {"cmp": {"op": "eq", "a": lhs_outer, "b": rhs_inner}}
+            ]
+            sub_ir["items"] = [{"expr": {"lit": {"value": {"int": {"value": 1}}}}, "name": "_one"}]
+            return {"exists": {"select": sub_ir}}
+        raise ValueError(f"unsupported SubLink type: {sub_type}")
     if isinstance(node, pg_ast.A_Expr):
         kind = node.kind
         op = _sval(node.name[0]) if node.name else ""
-        # IN / NOT IN list
         if kind == pglast.enums.A_Expr_Kind.AEXPR_IN:
-            lhs = _lower_expr(node.lexpr, alias_map)
+            ty_hint = _infer_col_ty(node.lexpr, alias_map, outer_scopes)
+            lhs = _lower_expr(node.lexpr, alias_map, outer_scopes, table_cols, table_types, ctes)
             rhs_nodes = node.rexpr if isinstance(node.rexpr, (tuple, list)) else (node.rexpr,)
             if not rhs_nodes:
                 raise ValueError("empty IN list")
             is_not = op == "<>"
             cmp_op = "ne" if is_not else "eq"
             comb = "and" if is_not else "or"
-            acc = {"cmp": {"op": cmp_op, "a": lhs, "b": _lower_expr(rhs_nodes[0], alias_map)}}
+            acc = {
+                "cmp": {
+                    "op": cmp_op,
+                    "a": lhs,
+                    "b": _lower_expr(rhs_nodes[0], alias_map, outer_scopes, table_cols, table_types, ctes, ty_hint),
+                }
+            }
             for rn in rhs_nodes[1:]:
-                acc = {comb: {"a": acc, "b": {"cmp": {"op": cmp_op, "a": lhs, "b": _lower_expr(rn, alias_map)}}}}
+                acc = {
+                    comb: {
+                        "a": acc,
+                        "b": {
+                            "cmp": {
+                                "op": cmp_op,
+                                "a": lhs,
+                                "b": _lower_expr(rn, alias_map, outer_scopes, table_cols, table_types, ctes, ty_hint),
+                            }
+                        },
+                    }
+                }
             return acc
-        # BETWEEN / NOT BETWEEN
         if kind in (pglast.enums.A_Expr_Kind.AEXPR_BETWEEN, pglast.enums.A_Expr_Kind.AEXPR_NOT_BETWEEN):
-            lhs = _lower_expr(node.lexpr, alias_map)
-            lo = _lower_expr(node.rexpr[0], alias_map)
-            hi = _lower_expr(node.rexpr[1], alias_map)
+            ty_hint = _infer_col_ty(node.lexpr, alias_map, outer_scopes)
+            lhs = _lower_expr(node.lexpr, alias_map, outer_scopes, table_cols, table_types, ctes)
+            lo = _lower_expr(node.rexpr[0], alias_map, outer_scopes, table_cols, table_types, ctes, ty_hint)
+            hi = _lower_expr(node.rexpr[1], alias_map, outer_scopes, table_cols, table_types, ctes, ty_hint)
             if kind == pglast.enums.A_Expr_Kind.AEXPR_BETWEEN:
                 return {"and": {"a": {"cmp": {"op": "ge", "a": lhs, "b": lo}}, "b": {"cmp": {"op": "le", "a": lhs, "b": hi}}}}
             return {"or": {"a": {"cmp": {"op": "lt", "a": lhs, "b": lo}}, "b": {"cmp": {"op": "gt", "a": lhs, "b": hi}}}}
-        # LIKE (prefix/suffix/contains)
-        if kind == pglast.enums.A_Expr_Kind.AEXPR_LIKE:
-            lhs = _lower_expr(node.lexpr, alias_map)
+        if kind in (pglast.enums.A_Expr_Kind.AEXPR_LIKE, pglast.enums.A_Expr_Kind.AEXPR_ILIKE):
+            is_ilike = kind == pglast.enums.A_Expr_Kind.AEXPR_ILIKE
+            lhs = _lower_expr(node.lexpr, alias_map, outer_scopes, table_cols, table_types, ctes)
+            if is_ilike:
+                lhs = {"fn": {"name": "lower", "args": [lhs]}}
             if isinstance(node.rexpr, pg_ast.A_Const) and isinstance(node.rexpr.val, pg_ast.String):
-                pat = node.rexpr.val.sval
-                neg = op == "!~~"
+                pat = node.rexpr.val.sval.lower() if is_ilike else node.rexpr.val.sval
+                neg = op in ("!~~", "!~~*")
                 inner_pat = pat.strip("%")
                 if "%" not in inner_pat and "_" not in inner_pat:
                     if pat.startswith("%") and pat.endswith("%"):
@@ -258,32 +425,39 @@ def _lower_expr(node: Any, alias_map: dict[str, tuple[int, list[str]]]) -> dict[
                     else:
                         pred = {"cmp": {"op": "eq", "a": lhs, "b": {"lit": {"value": {"string": {"value": pat}}}}}}
                     return {"not": {"a": pred}} if neg else pred
-            raise ValueError(f"unsupported LIKE pattern: {node.rexpr}")
-        # Unary minus
+            raise ValueError(f"unsupported LIKE/ILIKE pattern: {node.rexpr}")
         if node.lexpr is None and op == "-":
             if isinstance(node.rexpr, pg_ast.A_Const) and isinstance(node.rexpr.val, pg_ast.Integer):
                 return {"lit": {"value": {"int": {"value": -node.rexpr.val.ival}}}}
-            return {"arith": {"op": "sub", "a": {"lit": {"value": {"int": {"value": 0}}}}, "b": _lower_expr(node.rexpr, alias_map)}}
+            return {
+                "arith": {
+                    "op": "sub",
+                    "a": {"lit": {"value": {"int": {"value": 0}}}},
+                    "b": _lower_expr(node.rexpr, alias_map, outer_scopes, table_cols, table_types, ctes),
+                }
+            }
         if op in CMP_OPS:
+            l_hint = _infer_col_ty(node.rexpr, alias_map, outer_scopes)
+            r_hint = _infer_col_ty(node.lexpr, alias_map, outer_scopes)
             return {
                 "cmp": {
                     "op": CMP_OPS[op],
-                    "a": _lower_expr(node.lexpr, alias_map),
-                    "b": _lower_expr(node.rexpr, alias_map),
+                    "a": _lower_expr(node.lexpr, alias_map, outer_scopes, table_cols, table_types, ctes, l_hint),
+                    "b": _lower_expr(node.rexpr, alias_map, outer_scopes, table_cols, table_types, ctes, r_hint),
                 }
             }
         if op in ARITH_OPS:
             return {
                 "arith": {
                     "op": ARITH_OPS[op],
-                    "a": _lower_expr(node.lexpr, alias_map),
-                    "b": _lower_expr(node.rexpr, alias_map),
+                    "a": _lower_expr(node.lexpr, alias_map, outer_scopes, table_cols, table_types, ctes),
+                    "b": _lower_expr(node.rexpr, alias_map, outer_scopes, table_cols, table_types, ctes),
                 }
             }
         raise ValueError(f"unsupported operator '{op}' (kind={kind})")
     if isinstance(node, pg_ast.BoolExpr):
         bop = node.boolop
-        args = [_lower_expr(a, alias_map) for a in node.args]
+        args = [_lower_expr(a, alias_map, outer_scopes, table_cols, table_types, ctes) for a in node.args]
         if bop == pglast.enums.BoolExprType.AND_EXPR:
             acc = args[0]
             for a in args[1:]:
@@ -298,22 +472,22 @@ def _lower_expr(node: Any, alias_map: dict[str, tuple[int, list[str]]]) -> dict[
             return {"not": {"a": args[0]}}
         raise ValueError(f"unsupported BoolExpr: {bop}")
     if isinstance(node, pg_ast.NullTest):
-        inner = _lower_expr(node.arg, alias_map)
+        inner = _lower_expr(node.arg, alias_map, outer_scopes, table_cols, table_types, ctes)
         if node.nulltesttype == pglast.enums.NullTestType.IS_NULL:
             return {"isNull": {"a": inner}}
         return {"isNotNull": {"a": inner}}
     if isinstance(node, pg_ast.CaseExpr):
         arms = []
-        base_arg = _lower_expr(node.arg, alias_map) if node.arg is not None else None
+        base_arg = _lower_expr(node.arg, alias_map, outer_scopes, table_cols, table_types, ctes) if node.arg is not None else None
         for w in node.args or ():
-            cond = _lower_expr(w.expr, alias_map)
+            cond = _lower_expr(w.expr, alias_map, outer_scopes, table_cols, table_types, ctes)
             if base_arg is not None:
                 cond = {"cmp": {"op": "eq", "a": base_arg, "b": cond}}
-            arms.append({"when": cond, "then": _lower_expr(w.result, alias_map)})
-        els = _lower_expr(node.defresult, alias_map) if node.defresult is not None else {"lit": {"value": "null"}}
+            arms.append({"when": cond, "then": _lower_expr(w.result, alias_map, outer_scopes, table_cols, table_types, ctes)})
+        els = _lower_expr(node.defresult, alias_map, outer_scopes, table_cols, table_types, ctes) if node.defresult is not None else {"lit": {"value": "null"}}
         return {"caseWhen": {"arms": arms, "else": els}}
     if isinstance(node, pg_ast.CoalesceExpr):
-        args = [_lower_expr(a, alias_map) for a in node.args or ()]
+        args = [_lower_expr(a, alias_map, outer_scopes, table_cols, table_types, ctes) for a in node.args or ()]
         if not args:
             raise ValueError("empty COALESCE")
         if len(args) == 1:
@@ -331,10 +505,14 @@ def _lower_expr(node: Any, alias_map: dict[str, tuple[int, list[str]]]) -> dict[
         if fname == "count" and node.agg_star:
             return {"countStar": {}}
         if fname in AGG_FNS:
-            arg = _lower_expr(node.args[0], alias_map)
+            arg = _lower_expr(node.args[0], alias_map, outer_scopes, table_cols, table_types, ctes)
             return {"agg": {"fn": AGG_FNS[fname], "arg": arg}}
         if fname == "abs":
-            return {"abs": {"a": _lower_expr(node.args[0], alias_map)}}
+            return {"abs": {"a": _lower_expr(node.args[0], alias_map, outer_scopes, table_cols, table_types, ctes)}}
+        if fname in SUPPORTED_SCALAR_FNS:
+            mapped_name = SUPPORTED_SCALAR_FNS[fname]
+            largs = [_lower_expr(a, alias_map, outer_scopes, table_cols, table_types, ctes) for a in (node.args or ())]
+            return {"fn": {"name": mapped_name, "args": largs}}
         raise ValueError(f"unsupported function '{fname}'")
     raise ValueError(f"unsupported expression node: {type(node).__name__}")
 
@@ -352,15 +530,60 @@ def _expr_has_agg(e: dict[str, Any]) -> bool:
     return False
 
 
+def _select_out_names(sel: dict[str, Any]) -> list[str]:
+    if "unionAll" in sel:
+        return sel["unionAll"]["names"]
+    return [it["name"] for it in sel.get("items", [])]
+
+
+def _rewrite_having_expr(
+    e: dict[str, Any],
+    inner_items: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Rewrite a HAVING expression to reference inner_items' output columns at (lvl=0, pos=0)."""
+    for it in inner_items:
+        if it["expr"] == e:
+            return {"col": {"lvl": 0, "pos": 0, "column": it["name"]}}
+    if "countStar" in e or "agg" in e:
+        col_name = f"__hav_agg_{len(inner_items)}"
+        inner_items.append({"expr": e, "name": col_name})
+        return {"col": {"lvl": 0, "pos": 0, "column": col_name}}
+    out: dict[str, Any] = {}
+    for k, v in e.items():
+        if isinstance(v, dict):
+            out[k] = _rewrite_having_expr(v, inner_items)
+        elif isinstance(v, list):
+            out[k] = [_rewrite_having_expr(x, inner_items) if isinstance(x, dict) else x for x in v]
+        else:
+            out[k] = v
+    return out
+
+
 def lower_pg_select(
     stmt: pg_ast.SelectStmt,
     table_cols: dict[str, list[str]],
+    table_types: dict[str, dict[str, str]] | None = None,
     parent_ctes: dict[str, dict[str, Any]] | None = None,
+    outer_scopes: list[ScopeMap] | None = None,
 ) -> dict[str, Any]:
+    t_types = table_types or {}
+    o_scopes = outer_scopes or []
+
+    # Handle UNION ALL (both branches compiled into the shared Flink DAG!)
     if stmt.op != pglast.enums.SetOperation.SETOP_NONE:
-        raise ValueError("set operations (UNION/INTERSECT/EXCEPT) are not supported in Flink lowering")
-    if stmt.havingClause is not None:
-        raise ValueError("HAVING clause is not supported in Flink lowering")
+        if stmt.op == pglast.enums.SetOperation.SETOP_UNION and stmt.all:
+            if stmt.sortClause or stmt.limitCount or stmt.limitOffset:
+                raise ValueError("UNION ALL with outer ORDER BY / LIMIT not supported")
+            ctes_u = dict(parent_ctes or {})
+            if stmt.withClause is not None:
+                if stmt.withClause.recursive:
+                    raise ValueError("RECURSIVE CTEs are not supported in Flink lowering")
+                for cte in stmt.withClause.ctes or ():
+                    ctes_u[cte.ctename] = lower_pg_select(cte.ctequery, table_cols, t_types, ctes_u, o_scopes)
+            a_ir = lower_pg_select(stmt.larg, table_cols, t_types, ctes_u, o_scopes)
+            b_ir = lower_pg_select(stmt.rarg, table_cols, t_types, ctes_u, o_scopes)
+            return {"unionAll": {"names": _select_out_names(a_ir), "a": a_ir, "b": b_ir}}
+        raise ValueError("set operations other than UNION ALL are not supported in Flink lowering")
 
     ctes = dict(parent_ctes or {})
     if stmt.withClause is not None:
@@ -369,37 +592,36 @@ def lower_pg_select(
         for cte in stmt.withClause.ctes or ():
             if not isinstance(cte.ctequery, pg_ast.SelectStmt):
                 raise ValueError("non-SELECT CTE not supported")
-            ctes[cte.ctename] = lower_pg_select(cte.ctequery, table_cols, ctes)
+            ctes[cte.ctename] = lower_pg_select(cte.ctequery, table_cols, t_types, ctes, o_scopes)
 
     froms: list[dict[str, Any]] = []
     filters: list[dict[str, Any]] = []
-    alias_map: dict[str, tuple[int, list[str]]] = {}
+    alias_map: ScopeMap = {}
     pos_counter = [0]
 
     for f in stmt.fromClause or ():
-        _lower_from(f, table_cols, ctes, froms, filters, alias_map, pos_counter)
+        _lower_from(f, table_cols, t_types, ctes, froms, filters, alias_map, o_scopes, pos_counter)
 
     if stmt.whereClause is not None:
-        filters.append(_lower_expr(stmt.whereClause, alias_map))
+        filters.append(_lower_expr(stmt.whereClause, alias_map, o_scopes, table_cols, t_types, ctes))
 
     items: list[dict[str, Any]] = []
     for idx, rt in enumerate(stmt.targetList or ()):
         assert isinstance(rt, pg_ast.ResTarget)
-        # Expand `SELECT *` and `SELECT alias.*`
         if isinstance(rt.val, pg_ast.ColumnRef) and isinstance(rt.val.fields[-1], pg_ast.A_Star):
             if len(rt.val.fields) == 1:
-                for _al, (pos, cols) in alias_map.items():
+                for _al, (pos, cols, _) in alias_map.items():
                     for c in cols:
                         items.append({"expr": {"col": {"lvl": 0, "pos": pos, "column": c}}, "name": c})
             else:
                 al = _sval(rt.val.fields[0])
                 if al not in alias_map:
                     raise ValueError(f"unknown alias '{al}' in {al}.*")
-                pos, cols = alias_map[al]
+                pos, cols, _ = alias_map[al]
                 for c in cols:
                     items.append({"expr": {"col": {"lvl": 0, "pos": pos, "column": c}}, "name": c})
             continue
-        expr = _lower_expr(rt.val, alias_map)
+        expr = _lower_expr(rt.val, alias_map, o_scopes, table_cols, t_types, ctes)
         if rt.name:
             name = rt.name
         elif isinstance(rt.val, pg_ast.ColumnRef):
@@ -410,8 +632,8 @@ def lower_pg_select(
 
     has_agg = any(_expr_has_agg(it["expr"]) for it in items)
     if stmt.groupClause:
-        group_by: Any = [_lower_expr(g, alias_map) for g in stmt.groupClause]
-    elif has_agg:
+        group_by: Any = [_lower_expr(g, alias_map, o_scopes, table_cols, t_types, ctes) for g in stmt.groupClause]
+    elif has_agg or stmt.havingClause is not None:
         group_by = []
     else:
         group_by = None
@@ -429,7 +651,7 @@ def lower_pg_select(
                     ordinal = i
                     break
         if ordinal is None:
-            e = _lower_expr(sb.node, alias_map)
+            e = _lower_expr(sb.node, alias_map, o_scopes, table_cols, t_types, ctes)
             for i, it in enumerate(items):
                 if it["expr"] == e:
                     ordinal = i
@@ -447,6 +669,36 @@ def lower_pg_select(
     if stmt.limitOffset is not None and isinstance(stmt.limitOffset, pg_ast.A_Const):
         offset = stmt.limitOffset.val.ival
 
+    # Lower HAVING by wrapping the inner GROUP BY in a derived table so Flink materializes the GROUP BY!
+    if stmt.havingClause is not None:
+        raw_having = _lower_expr(stmt.havingClause, alias_map, o_scopes, table_cols, t_types, ctes)
+        inner_items = list(items)
+        rewritten_having = _rewrite_having_expr(raw_having, inner_items)
+        inner_sel = {
+            "distinct": False,
+            "items": inner_items,
+            "from": froms,
+            "filter": filters,
+            "groupBy": group_by,
+            "orderBy": [],
+            "offset": 0,
+            "limit": None,
+        }
+        outer_items = [
+            {"expr": {"col": {"lvl": 0, "pos": 0, "column": it["name"]}}, "name": it["name"]}
+            for it in items
+        ]
+        return {
+            "distinct": bool(stmt.distinctClause),
+            "items": outer_items,
+            "from": [{"item": {"item": {"derived": {"select": inner_sel}}}}],
+            "filter": [rewritten_having],
+            "groupBy": None,
+            "orderBy": order_by,
+            "offset": offset,
+            "limit": limit,
+        }
+
     return {
         "distinct": bool(stmt.distinctClause),
         "items": items,
@@ -463,7 +715,8 @@ def parse_pg_query(sql_text: str, mapping: dict[str, Any]) -> dict[str, Any]:
     parsed = pglast.parse_sql(sql_text)
     if len(parsed) != 1 or not isinstance(parsed[0].stmt, pg_ast.SelectStmt):
         raise ValueError(f"expected a single SELECT statement, got: {sql_text[:80]}")
-    return lower_pg_select(parsed[0].stmt, _table_col_map(mapping))
+    cols, types = _table_schemas(mapping)
+    return lower_pg_select(parsed[0].stmt, cols, types)
 
 
 def optimize_pg_workload(
@@ -471,7 +724,6 @@ def optimize_pg_workload(
     sql_queries: list[str],
     config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Strict batch compiler (raises if any query fails to parse/lower)."""
     ir_queries = [parse_pg_query(q, mapping) for q in sql_queries]
     payload = {
         "mapping": mapping,
@@ -490,23 +742,35 @@ def optimize_pg_workload(
     return json.loads(proc.stdout)
 
 
+def _ir_impact_score(ir: dict[str, Any], freq: int) -> float:
+    """Estimate query impact for cost-based sink budget selection (`--max-sinks`)."""
+    if "unionAll" in ir:
+        return _ir_impact_score(ir["unionAll"]["a"], freq) + _ir_impact_score(ir["unionAll"]["b"], freq)
+    num_froms = len(ir.get("from", []))
+    has_gb = 1 if ir.get("groupBy") is not None else 0
+    return float(freq) * (1.0 + 2.5 * max(0, num_froms - 1) + 4.0 * has_gb)
+
+
 def optimize_pg_workload_resilient(
     mapping: dict[str, Any],
     sql_queries: list[str],
     config: dict[str, Any] | None = None,
+    max_shapes: int | None = None,
+    min_frequency: int = 1,
 ) -> dict[str, Any]:
     """
     Scalable, production-grade workload compiler for hundreds of real PostgreSQL queries:
     - Deduplicates identical SQL IRs before invoking `flink-workload`
-    - Gracefully passes through any unsupported query (window functions, LATERAL,
-      recursive CTEs, HAVING, etc.) instead of aborting the whole workload
-    - Maps rewritten SQL back 1-to-1 to the original query list.
+    - Optional cost-based budget (`max_shapes`, `min_frequency`) to materialize only
+      the highest-impact query shapes on huge workloads
+    - Gracefully passes through any unsupported query instead of aborting.
     """
     t0 = time.perf_counter()
-    table_cols = _table_col_map(mapping)
+    table_cols, table_types = _table_schemas(mapping)
     unique_irs: list[dict[str, Any]] = []
+    unique_freqs: list[int] = []
     ir_key_to_idx: dict[str, int] = {}
-    query_map: list[tuple[str, Any]] = []  # ("compiled", unique_idx) | ("passthrough", (sql, reason))
+    query_map: list[tuple[str, Any]] = []
     passthrough_reasons: list[dict[str, Any]] = []
 
     for q_idx, raw_sql in enumerate(sql_queries):
@@ -514,17 +778,32 @@ def optimize_pg_workload_resilient(
             parsed = pglast.parse_sql(raw_sql)
             if len(parsed) != 1 or not isinstance(parsed[0].stmt, pg_ast.SelectStmt):
                 raise ValueError("not a single SELECT statement")
-            ir = lower_pg_select(parsed[0].stmt, table_cols)
+            ir = lower_pg_select(parsed[0].stmt, table_cols, table_types)
             key = json.dumps(ir, sort_keys=True)
             if key not in ir_key_to_idx:
                 ir_key_to_idx[key] = len(unique_irs)
                 unique_irs.append(ir)
-            query_map.append(("compiled", ir_key_to_idx[key]))
+                unique_freqs.append(0)
+            uid = ir_key_to_idx[key]
+            unique_freqs[uid] += 1
+            query_map.append(("compiled", uid))
         except Exception as exc:
             query_map.append(("passthrough", raw_sql))
             passthrough_reasons.append({"queryIndex": q_idx, "reason": str(exc)})
 
-    if not unique_irs:
+    # Cost-based shape selection when max_shapes or min_frequency is set
+    selected_uids: set[int] = set(range(len(unique_irs)))
+    if min_frequency > 1:
+        selected_uids = {u for u in selected_uids if unique_freqs[u] >= min_frequency}
+    if max_shapes is not None and len(selected_uids) > max_shapes:
+        ranked = sorted(selected_uids, key=lambda u: _ir_impact_score(unique_irs[u], unique_freqs[u]), reverse=True)
+        selected_uids = set(ranked[:max_shapes])
+
+    active_uids = sorted(selected_uids)
+    uid_to_active = {u: i for i, u in enumerate(active_uids)}
+    active_irs = [unique_irs[u] for u in active_uids]
+
+    if not active_irs:
         return {
             "dagNodes": 0,
             "dagSinks": 0,
@@ -540,7 +819,7 @@ def optimize_pg_workload_resilient(
                 "totalQueries": len(sql_queries),
                 "compiledQueries": 0,
                 "uniqueCompiledShapes": 0,
-                "passthroughQueries": len(passthrough_reasons),
+                "passthroughQueries": len(sql_queries),
                 "compileMs": round((time.perf_counter() - t0) * 1000, 2),
             },
             "passthroughReasons": passthrough_reasons,
@@ -548,7 +827,7 @@ def optimize_pg_workload_resilient(
 
     payload = {
         "mapping": mapping,
-        "queries": unique_irs,
+        "queries": active_irs,
         "config": config or {},
     }
     proc = subprocess.run(
@@ -564,18 +843,22 @@ def optimize_pg_workload_resilient(
 
     unique_residuals: list[str] = res["residualQueries"]
     mapped_residuals: list[str] = []
-    for kind, val in query_map:
-        if kind == "compiled":
-            mapped_residuals.append(unique_residuals[val])
+    compiled_count = 0
+    for q_idx, (kind, val) in enumerate(query_map):
+        if kind == "compiled" and val in uid_to_active:
+            mapped_residuals.append(unique_residuals[uid_to_active[val]])
+            compiled_count += 1
+        elif kind == "compiled":
+            mapped_residuals.append(sql_queries[q_idx])
         else:
             mapped_residuals.append(val)
 
     res["residualQueries"] = mapped_residuals
     res["stats"] = {
         "totalQueries": len(sql_queries),
-        "compiledQueries": len(sql_queries) - len(passthrough_reasons),
-        "uniqueCompiledShapes": len(unique_irs),
-        "passthroughQueries": len(passthrough_reasons),
+        "compiledQueries": compiled_count,
+        "uniqueCompiledShapes": len(active_irs),
+        "passthroughQueries": len(sql_queries) - compiled_count,
         "compileMs": round((time.perf_counter() - t0) * 1000, 2),
     }
     res["passthroughReasons"] = passthrough_reasons

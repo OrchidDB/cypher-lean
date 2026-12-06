@@ -82,6 +82,15 @@ private partial def decodeSqlExpr (j : WireValue) : Except String Sql.Expr := do
       | "endsWith" => .endsWith
       | _ => .contains
     pure (.strPred op (← decodeSqlExpr (← f.getObjVal? "a")) (← decodeSqlExpr (← f.getObjVal? "b")))
+  | "fn" =>
+    let name ← f.getObjValAs? String "name"
+    let argsArr ← f.getObjVal? "args"
+    let args ← (WireValue.decodeList decodeSqlExpr) argsArr
+    pure (.fn name args)
+  | "exists" =>
+    pure (.exists (← decodeSqlSelect (← f.getObjVal? "select")))
+  | "sub" =>
+    pure (.sub (← decodeSqlSelect (← f.getObjVal? "select")))
   | "countStar" => pure .countStar
   | "agg" =>
     pure (.agg (← f.getObjValAs? AggFn "fn") (← decodeSqlExpr (← f.getObjVal? "arg")))
@@ -106,6 +115,11 @@ private partial def decodeSqlFrom (j : WireValue) : Except String Sql.From := do
   | other => throw s!"unsupported Sql.From tag '{other}'"
 
 private partial def decodeSqlSelect (j : WireValue) : Except String Sql.Select := do
+  if let .ok uObj := j.getObjVal? "unionAll" then
+    let names ← (WireValue.decodeList (fun v => fromWire? v)) (← uObj.getObjVal? "names")
+    let a ← decodeSqlSelect (← uObj.getObjVal? "a")
+    let b ← decodeSqlSelect (← uObj.getObjVal? "b")
+    return .unionAll names a b
   let distinct := (j.getObjValAs? Bool "distinct").toOption.getD false
   let itemsArr ← j.getObjVal? "items"
   let items ← (WireValue.decodeList (fun p => do
@@ -177,6 +191,15 @@ private partial def renderPgExpr (colRef : Nat → String → String) : Sql.Expr
     | .startsWith => pure s!"({sa} LIKE ({sb} || '%'))"
     | .endsWith => pure s!"({sa} LIKE ('%' || {sb}))"
     | .contains => pure s!"({sa} LIKE ('%' || {sb} || '%'))"
+  | .fn name args => do
+    let sArgs ← args.mapM (renderPgExpr colRef)
+    match name.toLower, args, sArgs with
+    | "tolower", _, [a] | "lower", _, [a] => pure s!"LOWER({a})"
+    | "toupper", _, [a] | "upper", _, [a] => pure s!"UPPER({a})"
+    | "length", _, [a] | "char_length", _, [a] => pure s!"CHAR_LENGTH({a})"
+    | "date_trunc", [.lit (.string u), _], [_, a] => pure s!"date_trunc('{u}', {a})"
+    | "extract", [.lit (.string f), _], [_, a] => pure s!"EXTRACT({f} FROM {a})::BIGINT"
+    | n, _, _ => pure s!"{n}({String.intercalate ", " sArgs})"
   | _ => throw "unsupported expr in Postgres backfill"
 
 private def renderPgPartialAgg (colRef : Nat → String → String) : PartialAgg → Except String String

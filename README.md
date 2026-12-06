@@ -869,18 +869,21 @@ Reproduce locally:
 
 #### Full PostgreSQL Workload Analyzer (`DDL` + `INSERT`/`UPSERT`/`UPDATE`/`DELETE` + Hundreds of `SELECT`s)
 
-[tools/pg_full_workload.py](tools/pg_full_workload.py) consumes an entire PostgreSQL workload (`.sql` files, directories, or live `information_schema` introspection) containing `CREATE TABLE`, `ALTER TABLE`, `INSERT`, `INSERT ... ON CONFLICT DO UPDATE`, `UPDATE`, `DELETE`, `TRUNCATE`, and hundreds of `SELECT` queries (`WITH` CTEs, `IN`, `BETWEEN`, `CASE WHEN`, `COALESCE`, `LIKE`, `LEFT`/`RIGHT`/`USING` joins, `SELECT *`):
+[tools/pg_full_workload.py](tools/pg_full_workload.py) consumes an entire PostgreSQL workload (`.sql` files, directories, or live `information_schema` introspection) containing `CREATE TABLE`, `ALTER TABLE`, `INSERT`, `INSERT ... ON CONFLICT DO UPDATE`, `UPDATE`, `DELETE`, `TRUNCATE`, and hundreds of `SELECT` queries (`WITH` CTEs, `HAVING`, `UNION ALL`, correlated `EXISTS` / `IN (SELECT ...)`, `$1`/`$2` bind parameters, `IN`, `BETWEEN`, `CASE WHEN`, `COALESCE`, `LIKE`/`ILIKE`, `LOWER`/`UPPER`/`LENGTH`/`CONCAT`/`DATE_TRUNC`/`EXTRACT`/`NOW()`, `LEFT`/`RIGHT`/`USING` joins, `SELECT *`):
 
 - **Automatic DML & Join-Role Inference**:
   - Plain `INSERT`-only fact tables with timestamps → `appendStream` + `WATERMARK` (bounded `TUMBLE` windows & `FOR SYSTEM_TIME AS OF` temporal joins).
   - Tables receiving `UPDATE`, `DELETE`, `TRUNCATE`, or `ON CONFLICT DO UPDATE` → mutable `versionedTable` (retract-capable `streamJoin`, `upsertAgg`, and composite PK-keyed PostgreSQL upsert sinks).
   - Dimension tables looked up by `PRIMARY KEY` → `versionedTable` lookup tables.
-- **Scalable Compilation**: deduplicates identical query shapes and gracefully passes through unsupported queries (e.g., `OVER (...)` window functions, `HAVING`, `UNION ALL`, `COUNT(DISTINCT)`) without aborting the workload.
+- **Scalable Compilation & Cost-Based Budget**: deduplicates identical query shapes, supports `--max-shapes N` / `--min-frequency K` to materialize only the highest-impact sinks, keeps `$1` bind params & volatile `NOW()` in residual PostgreSQL `WHERE` (with automatic B-tree indexing), and gracefully passes through remaining exotic queries (e.g., `OVER (...)` window functions, `COUNT(DISTINCT)`).
 - **Deployable Artifacts & Live Materialization**: writes `flink_pipeline.sql`, `pg_sinks.sql`, `pg_rewritten.sql`, and `workload_report.json` (`--out-dir`), and optionally materializes the new tables directly into PostgreSQL (`--apply-pg`).
 
 ```bash
 # Analyze a full SQL workload and write Flink + PostgreSQL artifacts (optionally --apply-pg)
-.venv/bin/python tools/pg_full_workload.py workload.sql --out-dir build/flink_workload --apply-pg
+.venv/bin/python tools/pg_full_workload.py workload.sql --out-dir build/flink_workload --max-shapes 50 --apply-pg
+
+# Run the PostgreSQL SQL coverage suite ($1/$2 params, HAVING, UNION ALL, EXISTS, IN-subquery, CTEs, ILIKE, NOW(), --max-shapes)
+.venv/bin/python tools/pg_sql_coverage_test.py
 
 # Run the 255-query full-DML live PostgreSQL verification & benchmark (73 ms compile, 12.32x total / 21.0x materialized speedup, 100% exact before & after INSERT/UPSERT/UPDATE/DELETE)
 .venv/bin/python tools/pg_full_workload_bench.py --orders 200000 --clicks 400000 --customers 20000

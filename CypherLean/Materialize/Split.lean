@@ -67,10 +67,16 @@ partial def isFlinkSafeExpr : Sql.Expr → Bool
   | .not a | .isNull a | .isNotNull a | .size a | .abs a => isFlinkSafeExpr a
   | .caseWhen arms d =>
     arms.all (fun (c, v) => isFlinkSafeExpr c && isFlinkSafeExpr v) && isFlinkSafeExpr d
-  | .fn _ args | .array args => args.all isFlinkSafeExpr
+  | .fn name args =>
+    if name == "__pg_param" || name == "now" || name == "current_timestamp" ||
+       name == "current_date" || name == "random" then
+      false
+    else args.all isFlinkSafeExpr
+  | .array args => args.all isFlinkSafeExpr
   | .countStar | .agg _ _ | .exists _ | .sub _ => false
 
-/-- Collect all level-0 `(pos, col)` references in an expression. -/
+mutual
+/-- Collect all level-0 `(pos, col)` references in an expression (including inside subqueries). -/
 partial def collectLevel0Cols : Sql.Expr → List (Nat × String)
   | .col 0 p c => [(p, c)]
   | .col _ _ _ | .lit _ | .countStar => []
@@ -81,7 +87,15 @@ partial def collectLevel0Cols : Sql.Expr → List (Nat × String)
   | .caseWhen arms d =>
     arms.flatMap (fun (c, v) => collectLevel0Cols c ++ collectLevel0Cols v) ++ collectLevel0Cols d
   | .fn _ args | .array args => args.flatMap collectLevel0Cols
-  | .exists _ | .sub _ => []
+  | .exists q | .sub q => collectLevel0Select q
+
+partial def collectLevel0Select : Sql.Select → List (Nat × String)
+  | .unionAll _ a b => collectLevel0Select a ++ collectLevel0Select b
+  | .mk _ items _ filter grp _ _ _ =>
+    items.flatMap (fun (e, _) => collectLevel0Cols e) ++
+    filter.flatMap collectLevel0Cols ++
+    (grp.getD []).flatMap collectLevel0Cols
+end
 
 /-- Does an expression only reference level-0 positions satisfying `pred`? -/
 partial def exprOnlyUses (pred : Nat → Bool) : Sql.Expr → Bool
@@ -96,7 +110,8 @@ partial def exprOnlyUses (pred : Nat → Bool) : Sql.Expr → Bool
   | .fn _ args | .array args => args.all (exprOnlyUses pred)
   | .countStar | .agg _ _ | .exists _ | .sub _ => false
 
-/-- Rewrite level-0 column references `(pos, col)` via `f pos col`. -/
+mutual
+/-- Rewrite level-0 column references `(pos, col)` via `f pos col` (including inside subqueries). -/
 partial def rewriteLevel0Expr (f : Nat → String → Sql.Expr) : Sql.Expr → Sql.Expr
   | .col 0 p c => f p c
   | .col l p c => .col l p c
@@ -117,9 +132,20 @@ partial def rewriteLevel0Expr (f : Nat → String → Sql.Expr) : Sql.Expr → S
   | .fn name args => .fn name (args.map (rewriteLevel0Expr f))
   | .countStar => .countStar
   | .agg fn a => .agg fn (rewriteLevel0Expr f a)
-  | .exists q => .exists q
-  | .sub q => .sub q
+  | .exists q => .exists (rewriteLevel0Select f q)
+  | .sub q => .sub (rewriteLevel0Select f q)
   | .array xs => .array (xs.map (rewriteLevel0Expr f))
+
+partial def rewriteLevel0Select (f : Nat → String → Sql.Expr) : Sql.Select → Sql.Select
+  | .unionAll ns a b => .unionAll ns (rewriteLevel0Select f a) (rewriteLevel0Select f b)
+  | .mk d items froms filter grp ord off lim =>
+    .mk d
+      (items.map fun (e, n) => (rewriteLevel0Expr f e, n))
+      froms
+      (filter.map (rewriteLevel0Expr f))
+      (grp.map fun ks => ks.map (rewriteLevel0Expr f))
+      ord off lim
+end
 
 /-- Split a conjunction tree `a AND b` into a flat list of conjuncts. -/
 partial def splitConjuncts : Sql.Expr → List Sql.Expr
@@ -508,7 +534,18 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
             | _ => none
         else none
     match driveOpt with
-    | none => { flink := none, postgres := q }
+    | none =>
+      -- Recursive fallback for derived-table wrappers (e.g. HAVING or aggregated WITH CTEs):
+      -- `SELECT ... FROM (SELECT ... GROUP BY ...) AS _sub WHERE ...`
+      match froms with
+      | [.item (.derived innerQ)] =>
+        let innerSp := splitSelect cfg m innerQ
+        match innerSp.flink with
+        | some f =>
+          { flink := some f
+            postgres := .mk distinct items [.item (.derived innerSp.postgres)] filter groupBy orderBy offset limit }
+        | none => { flink := none, postgres := q }
+      | _ => { flink := none, postgres := q }
     | some (drivePos, driveTable, driveSm, driveIsMutable) =>
       let driveWm := driveSm.watermark.getD { column := "" }
       let hasDriveWm := driveSm.watermark.isSome && !driveIsMutable

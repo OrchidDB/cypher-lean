@@ -440,6 +440,8 @@ def compile_full_workload(
     pg_schema: str = "public",
     target: str = "postgres",
     exact_current_state: bool | None = None,
+    max_shapes: int | None = None,
+    min_frequency: int = 1,
 ) -> dict[str, Any]:
     """Analyze a full DML + SELECT PostgreSQL workload and compile the optimal Flink DAG."""
     analysis = analyze_sql_workload(sql_texts, initial_profiles=initial_profiles)
@@ -465,6 +467,8 @@ def compile_full_workload(
             "pgSchema": pg_schema,
             "target": target,
         },
+        max_shapes=max_shapes,
+        min_frequency=min_frequency,
     )
     return {
         "analysis": analysis,
@@ -581,6 +585,8 @@ def main() -> None:
     parser.add_argument("--sink-prefix", default="mat_fw_")
     parser.add_argument("--tumble-ms", type=int, default=60000)
     parser.add_argument("--target", default="postgres", choices=["postgres", "iceberg-duckdb", "iceberg-trino", "kafka-ksql"])
+    parser.add_argument("--max-shapes", type=int, default=None, help="Cost-based budget: materialize at most N highest-impact query shapes")
+    parser.add_argument("--min-frequency", type=int, default=1, help="Only materialize query shapes appearing at least K times")
     args = parser.parse_args()
 
     sql_texts: list[str] = []
@@ -608,6 +614,8 @@ def main() -> None:
         pg_database=args.pg_database,
         pg_schema=args.pg_schema,
         target=args.target,
+        max_shapes=args.max_shapes,
+        min_frequency=args.min_frequency,
     )
     write_workload_artifacts(res, args.out_dir)
 

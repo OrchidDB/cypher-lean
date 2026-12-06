@@ -678,6 +678,32 @@ partial def renderFn (d : Dialect) (m : Mapping) (ctx : AggCtx) (s : Stack) (nam
     return ← temporalCall d m ctx s (name.drop "cypher_temporal.".length) args
   match name, args with
   | "__graph_public", [a] => render a
+  | "__pg_param", [.lit (.int idx)] => pure ⟨s!"${idx}", .int⟩
+  | "__pg_param", [.lit (.int idx), .lit (.string tyStr)] =>
+    let ty : VTy := match tyStr with
+      | "text" => .text
+      | "float" | "double" => .float
+      | "bool" | "boolean" => .bool
+      | "timestamp" => .localdatetime
+      | "date" => .date
+      | _ => .int
+    pure ⟨s!"${idx}", ty⟩
+  | "lower", [a] => renderFn d m ctx s "tolower" [a]
+  | "upper", [a] => renderFn d m ctx s "toupper" [a]
+  | "length", [a] | "char_length", [a] => do
+    let x ← render a
+    pure ⟨cast (if d == .postgres then s!"CHAR_LENGTH({x.sql})" else s!"length({x.sql})") "BIGINT", .int⟩
+  | "concat", xs => do
+    let rs ← xs.mapM render
+    pure ⟨s!"CONCAT({comma (rs.map (·.sql))})", .text⟩
+  | "date_trunc", [.lit (.string unit), a] => do
+    let x ← render a
+    pure ⟨s!"date_trunc({quote unit}, {x.sql})", .localdatetime⟩
+  | "extract", [.lit (.string field), a] => do
+    let x ← render a
+    pure ⟨cast s!"EXTRACT({field} FROM {x.sql})" "BIGINT", .int⟩
+  | "now", [] | "current_timestamp", [] => pure ⟨"NOW()", .localdatetime⟩
+  | "current_date", [] => pure ⟨"CURRENT_DATE", .date⟩
   | "map", entries =>
     let some fields := mapFields entries | unsupported d "map with computed keys"
     let fields ← (normalizeFields fields).mapM fun (k, e) => do pure (k, ← render e)

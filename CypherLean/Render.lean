@@ -168,7 +168,10 @@ private def tableFn (d : TableFunctionDecl) (lvl pos : Nat) (conds : List Expr) 
 
 private def simpleFunction (name : String) : Option String :=
   match name with
-  | "tolower" => some "LOWER" | "toupper" => some "UPPER"
+  | "tolower" | "lower" => some "LOWER"
+  | "toupper" | "upper" => some "UPPER"
+  | "char_length" => some "CHAR_LENGTH"
+  | "concat" => some "CONCAT"
   | "trim" => some "BTRIM" | "ltrim" => some "LTRIM" | "rtrim" => some "RTRIM"
   | "split" => some "STRING_TO_ARRAY" | "replace" => some "REPLACE"
   | _ => none
@@ -440,6 +443,12 @@ private def renderFunction (m : Mapping) (name : String) (args : List String)
   if let some f := simpleFunction name then return call f args
   if numFns.contains name then return call name.toUpper (args.map double)
   match name, args with
+  | "__pg_param", [idx] => pure s!"${idx}"
+  | "__pg_param", [idx, _] => pure s!"${idx}"
+  | "now", [] | "current_timestamp", [] => pure "NOW()"
+  | "current_date", [] => pure "CURRENT_DATE"
+  | "date_trunc", [u, a] => pure (call "DATE_TRUNC" [u, a])
+  | "extract", [f, a] => pure (bigint s!"EXTRACT({f.replace "'" ""} FROM {a})")
   | "pi", [] => pure "PI()"
   | "e", [] => pure "EXP(1::DOUBLE PRECISION)"
   | "rand", [] => pure "RANDOM()"

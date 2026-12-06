@@ -592,23 +592,31 @@ and prepend extra `WHERE` predicates in a residual PostgreSQL `Sql.Select`. -/
 def rewriteResidualSelect (oldTbl newTbl : String)
     (colRenames : List (String × String) := [])
     (extraWhere : List Sql.Expr := []) : Sql.Select → Sql.Select
-  | .unionAll ns a b => .unionAll ns a b
+  | .unionAll ns a b =>
+    .unionAll ns
+      (rewriteResidualSelect oldTbl newTbl colRenames extraWhere a)
+      (rewriteResidualSelect oldTbl newTbl colRenames extraWhere b)
   | .mk d items froms filter grp ord off lim =>
-    let renameCol (p : Nat) (c : String) : Sql.Expr :=
-      if p == 0 then
-        match colRenames.find? (·.1 == c) with
-        | some (_, c') => .col 0 0 c'
-        | none => .col 0 0 c
-      else .col 0 p c
-    let froms' := froms.map fun f =>
-      match f with
-      | .item (.table t) =>
-        if t == oldTbl then .item (.table newTbl) else .item (.table t)
-      | other => rewriteFrom renameCol other
-    let items' := items.map fun (e, n) => (rewriteLevel0Expr renameCol e, n)
-    let filter' := extraWhere ++ filter.map (rewriteLevel0Expr renameCol)
-    let grp' := grp.map fun ks => ks.map (rewriteLevel0Expr renameCol)
-    .mk d items' froms' filter' grp' ord off lim
+    match froms with
+    | [.item (.derived innerQ)] =>
+      .mk d items [.item (.derived (rewriteResidualSelect oldTbl newTbl colRenames extraWhere innerQ))]
+        filter grp ord off lim
+    | _ =>
+      let renameCol (p : Nat) (c : String) : Sql.Expr :=
+        if p == 0 then
+          match colRenames.find? (·.1 == c) with
+          | some (_, c') => .col 0 0 c'
+          | none => .col 0 0 c
+        else .col 0 p c
+      let froms' := froms.map fun f =>
+        match f with
+        | .item (.table t) =>
+          if t == oldTbl then .item (.table newTbl) else .item (.table t)
+        | other => rewriteFrom renameCol other
+      let items' := items.map fun (e, n) => (rewriteLevel0Expr renameCol e, n)
+      let filter' := extraWhere ++ filter.map (rewriteLevel0Expr renameCol)
+      let grp' := grp.map fun ks => ks.map (rewriteLevel0Expr renameCol)
+      .mk d items' froms' filter' grp' ord off lim
 
 /-- Merge two lists of `Column`s by name, preserving order and avoiding duplicates. -/
 private def mergeSinkCols (a b : List Column) : List Column :=
@@ -871,58 +879,106 @@ private def tryCoalesceSink (cfg : MultiSplitConfig) (m : Mapping)
     else none
   | _, _ => none
 
+/-- Register one `Sql.Select` (recursing into `unionAll` branches!) into the coalescing
+sink array, returning `(updatedSinks, updatedPgs, rewrittenSelect)`. -/
+private def registerQuery (cfg : MultiSplitConfig) (m : Mapping)
+    (sinks : Array CoalescedSink) (pgs : Array (Option Nat × Sql.Select))
+    (q : Sql.Select) : Array CoalescedSink × Array (Option Nat × Sql.Select) × Sql.Select :=
+  match q with
+  | .unionAll ns a b =>
+    let (s1, p1, a') := registerQuery cfg m sinks pgs a
+    let (s2, p2, b') := registerQuery cfg m s1 p1 b
+    (s2, p2, .unionAll ns a' b')
+  | _ =>
+    let qCfg : SplitConfig := {
+      sinkTable := s!"{cfg.sinkPrefix}{sinks.size}"
+      tumbleWindowMs := cfg.tumbleWindowMs
+      windowSpec := cfg.windowSpec
+      allowUpsertAgg := cfg.allowUpsertAgg
+      allowStreamToStreamJoin := cfg.allowStreamToStreamJoin
+      pruneColumns := false
+      allowMutableDrive := cfg.allowMutableDrive
+      exactCurrentState := cfg.exactCurrentState
+    }
+    let sp := splitSelect qCfg m q
+    match sp.flink with
+    | none => (sinks, pgs, sp.postgres)
+    | some (fp, sink) =>
+      let rec tryAll (idx : Nat) : Option (Nat × CoalescedSink × Sql.Select × List Sql.Expr) :=
+        if h : idx < sinks.size then
+          match tryCoalesceSink cfg m sinks[idx] fp sink sp.postgres with
+          | some (updated, pg', extraForExisting) => some (idx, updated, pg', extraForExisting)
+          | none => tryAll (idx + 1)
+        else none
+      match tryAll 0 with
+      | some (idx, updated, pg', extraForExisting) =>
+        let sinks' := if h : idx < sinks.size then sinks.set idx updated else sinks
+        let pgs' :=
+          if extraForExisting.isEmpty then pgs
+          else
+            pgs.map fun (owner?, pq) =>
+              if owner? == some idx then
+                (owner?, rewriteResidualSelect updated.sink.tableName updated.sink.tableName [] extraForExisting pq)
+              else (owner?, pq)
+        (sinks', pgs', pg')
+      | none =>
+        let newIdx := sinks.size
+        let newSinkName := s!"{cfg.sinkPrefix}{newIdx}"
+        let renamedSink := { sink with tableName := newSinkName }
+        let pg' := rewriteResidualSelect sink.tableName newSinkName [] [] sp.postgres
+        (sinks.push { plan := fp, sink := renamedSink }, pgs, pg')
+
 /-- Compile multiple `Sql.Select` queries into **one unified, optimized `FlinkDag`**
 plus their corresponding residual PostgreSQL queries (`MultiSplitPlan`). -/
 def compileMultiQuery (cfg : MultiSplitConfig) (m : Mapping) (queries : List Sql.Select) :
     MultiSplitPlan :=
-  -- Step 1: Split each query individually.
-  let individual : List (Nat × SplitPlan) :=
-    (queries.zip (List.range queries.length)).map fun (q, i) =>
-      let qCfg : SplitConfig := {
-        sinkTable := s!"{cfg.sinkPrefix}{i}"
-        tumbleWindowMs := cfg.tumbleWindowMs
-        windowSpec := cfg.windowSpec
-        allowUpsertAgg := cfg.allowUpsertAgg
-        allowStreamToStreamJoin := cfg.allowStreamToStreamJoin
-        pruneColumns := false
-        allowMutableDrive := cfg.allowMutableDrive
-        exactCurrentState := cfg.exactCurrentState
-      }
-      (i, splitSelect qCfg m q)
-  -- Step 2: Coalesce compatible sinks (column-union, disjunctive filter, tumble-window agg merging).
-  -- Track `(coalescedSinks, pgQueriesWithOwnerSinkIdx)`.
   let initSinks : Array CoalescedSink := #[]
   let initPgs : Array (Option Nat × Sql.Select) := #[]
   let (finalSinks, finalPgs) :=
-    individual.foldl (fun (sinks, pgs) (_, sp) =>
-      match sp.flink with
-      | none => (sinks, pgs.push (none, sp.postgres))
-      | some (fp, sink) =>
-        -- Try to coalesce into an existing sink.
-        let rec tryAll (idx : Nat) : Option (Nat × CoalescedSink × Sql.Select × List Sql.Expr) :=
-          if h : idx < sinks.size then
-            match tryCoalesceSink cfg m sinks[idx] fp sink sp.postgres with
-            | some (updated, pg', extraForExisting) => some (idx, updated, pg', extraForExisting)
-            | none => tryAll (idx + 1)
-          else none
-        match tryAll 0 with
-        | some (idx, updated, pg', extraForExisting) =>
-          let sinks' := if h : idx < sinks.size then sinks.set idx updated else sinks
-          -- If disjunctive filter merge added a residual filter for earlier queries on `idx`, apply it.
-          let pgs' :=
-            if extraForExisting.isEmpty then pgs
-            else
-              pgs.map fun (owner?, pq) =>
-                if owner? == some idx then
-                  (owner?, rewriteResidualSelect updated.sink.tableName updated.sink.tableName [] extraForExisting pq)
-                else (owner?, pq)
-          (sinks', pgs'.push (some idx, pg'))
-        | none =>
-          let newIdx := sinks.size
-          let newSinkName := s!"{cfg.sinkPrefix}{newIdx}"
-          let renamedSink := { sink with tableName := newSinkName }
-          let pg' := rewriteResidualSelect sink.tableName newSinkName [] [] sp.postgres
-          (sinks.push { plan := fp, sink := renamedSink }, pgs.push (some newIdx, pg')))
+    queries.foldl (fun (sinks, pgs) q =>
+      match q with
+      | .unionAll ns a b =>
+        let (s1, p1, a') := registerQuery cfg m sinks pgs a
+        let (s2, p2, b') := registerQuery cfg m s1 p1 b
+        (s2, p2.push (none, .unionAll ns a' b'))
+      | _ =>
+        let qCfg : SplitConfig := {
+          sinkTable := s!"{cfg.sinkPrefix}{sinks.size}"
+          tumbleWindowMs := cfg.tumbleWindowMs
+          windowSpec := cfg.windowSpec
+          allowUpsertAgg := cfg.allowUpsertAgg
+          allowStreamToStreamJoin := cfg.allowStreamToStreamJoin
+          pruneColumns := false
+          allowMutableDrive := cfg.allowMutableDrive
+          exactCurrentState := cfg.exactCurrentState
+        }
+        let sp := splitSelect qCfg m q
+        match sp.flink with
+        | none => (sinks, pgs.push (none, sp.postgres))
+        | some (fp, sink) =>
+          let rec tryAll (idx : Nat) : Option (Nat × CoalescedSink × Sql.Select × List Sql.Expr) :=
+            if h : idx < sinks.size then
+              match tryCoalesceSink cfg m sinks[idx] fp sink sp.postgres with
+              | some (updated, pg', extraForExisting) => some (idx, updated, pg', extraForExisting)
+              | none => tryAll (idx + 1)
+            else none
+          match tryAll 0 with
+          | some (idx, updated, pg', extraForExisting) =>
+            let sinks' := if h : idx < sinks.size then sinks.set idx updated else sinks
+            let pgs' :=
+              if extraForExisting.isEmpty then pgs
+              else
+                pgs.map fun (owner?, pq) =>
+                  if owner? == some idx then
+                    (owner?, rewriteResidualSelect updated.sink.tableName updated.sink.tableName [] extraForExisting pq)
+                  else (owner?, pq)
+            (sinks', pgs'.push (some idx, pg'))
+          | none =>
+            let newIdx := sinks.size
+            let newSinkName := s!"{cfg.sinkPrefix}{newIdx}"
+            let renamedSink := { sink with tableName := newSinkName }
+            let pg' := rewriteResidualSelect sink.tableName newSinkName [] [] sp.postgres
+            (sinks.push { plan := fp, sink := renamedSink }, pgs.push (some newIdx, pg')))
       (initSinks, initPgs)
   -- Step 3: Run projection pushdown (`pruneFlinkPlan`) on each coalesced sink, then intern into `FlinkDag` (CSE!).
   let dag := finalSinks.foldl (fun (d : FlinkDag) (cs : CoalescedSink) =>
