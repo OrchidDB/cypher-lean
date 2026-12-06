@@ -68,6 +68,20 @@ private partial def decodeSqlExpr (j : WireValue) : Except String Sql.Expr := do
   | "isNull" => pure (.isNull (← decodeSqlExpr (← f.getObjVal? "a")))
   | "isNotNull" => pure (.isNotNull (← decodeSqlExpr (← f.getObjVal? "a")))
   | "abs" => pure (.abs (← decodeSqlExpr (← f.getObjVal? "a")))
+  | "caseWhen" =>
+    let armsArr ← f.getObjVal? "arms"
+    let arms ← (WireValue.decodeList (fun p => do
+      pure (← decodeSqlExpr (← p.getObjVal? "when"), ← decodeSqlExpr (← p.getObjVal? "then")))) armsArr
+    let els ← decodeSqlExpr (← f.getObjVal? "else")
+    pure (.caseWhen arms els)
+  | "strPred" =>
+    let opStr ← f.getObjValAs? String "op"
+    let op :=
+      match opStr with
+      | "startsWith" => .startsWith
+      | "endsWith" => .endsWith
+      | _ => .contains
+    pure (.strPred op (← decodeSqlExpr (← f.getObjVal? "a")) (← decodeSqlExpr (← f.getObjVal? "b")))
   | "countStar" => pure .countStar
   | "agg" =>
     pure (.agg (← f.getObjValAs? AggFn "fn") (← decodeSqlExpr (← f.getObjVal? "arg")))
@@ -151,6 +165,18 @@ private partial def renderPgExpr (colRef : Nat → String → String) : Sql.Expr
   | .isNull a => do pure s!"({← renderPgExpr colRef a} IS NULL)"
   | .isNotNull a => do pure s!"({← renderPgExpr colRef a} IS NOT NULL)"
   | .abs a => do pure s!"ABS({← renderPgExpr colRef a})"
+  | .caseWhen arms els => do
+    let armStrs ← arms.mapM fun (c, v) => do
+      pure s!"WHEN {← renderPgExpr colRef c} THEN {← renderPgExpr colRef v}"
+    let elsStr ← renderPgExpr colRef els
+    pure s!"(CASE {String.intercalate " " armStrs} ELSE {elsStr} END)"
+  | .strPred op a b => do
+    let sa ← renderPgExpr colRef a
+    let sb ← renderPgExpr colRef b
+    match op with
+    | .startsWith => pure s!"({sa} LIKE ({sb} || '%'))"
+    | .endsWith => pure s!"({sa} LIKE ('%' || {sb}))"
+    | .contains => pure s!"({sa} LIKE ('%' || {sb} || '%'))"
   | _ => throw "unsupported expr in Postgres backfill"
 
 private def renderPgPartialAgg (colRef : Nat → String → String) : PartialAgg → Except String String
@@ -206,6 +232,21 @@ private def renderPgBackfillSelect : FlinkPlan → Except String String
       let kSel ← gks.mapM fun (e, n) => do pure s!"{← renderPgExpr (fun _ c => pgQ c) e} AS {pgQ n}"
       let kGrp ← gks.mapM fun (e, _) => renderPgExpr (fun _ c => pgQ c) e
       pure s!"SELECT {String.intercalate ", " (kSel ++ aSel)} FROM ({sub}) AS \"u_in\" GROUP BY {String.intercalate ", " kGrp}"
+  | .streamJoin isLeft left right onPreds leftOut rightOut => do
+    let lSub ← renderPgBackfillSelect left
+    let rSub ← renderPgBackfillSelect right
+    let kw := if isLeft then "LEFT JOIN" else "INNER JOIN"
+    let lCols := leftOut.map fun (s, d) => s!"\"l\".{pgQ s} AS {pgQ d}"
+    let rCols := rightOut.map fun (s, d) => s!"\"r\".{pgQ s} AS {pgQ d}"
+    let preds ← onPreds.mapM fun oe =>
+      renderPgExpr (fun pos c => if pos == 0 then s!"\"l\".{pgQ c}" else s!"\"r\".{pgQ c}") oe
+    let onClause := if preds.isEmpty then "TRUE" else String.intercalate " AND " preds
+    pure s!"SELECT {String.intercalate ", " (lCols ++ rCols)} FROM ({lSub}) AS \"l\" {kw} ({rSub}) AS \"r\" ON {onClause}"
+  | .dedup input partKeys timeCol keepLast => do
+    let sub ← renderPgBackfillSelect input
+    let partStr := String.intercalate ", " (partKeys.map pgQ)
+    let dir := if keepLast then "DESC" else "ASC"
+    pure s!"SELECT DISTINCT ON ({partStr}) * FROM ({sub}) AS \"d_in\" ORDER BY {partStr}, {pgQ timeCol} {dir}"
   | _ => throw "backfill SQL not supported for this FlinkPlan operator"
 
 private partial def jsonToWire : Json → WireValue
@@ -227,6 +268,8 @@ private def handleWorkload (raw : String) : Except String Json := do
   let allowUpsert := (cfgObj.getObjValAs? Bool "allowUpsertAgg").toOption.getD false
   let allowSS := (cfgObj.getObjValAs? Bool "allowStreamToStreamJoin").toOption.getD false
   let mergeDisj := (cfgObj.getObjValAs? Bool "mergeDisjunctiveFilters").toOption.getD true
+  let allowMutable := (cfgObj.getObjValAs? Bool "allowMutableDrive").toOption.getD false
+  let exactCurr := (cfgObj.getObjValAs? Bool "exactCurrentState").toOption.getD false
   let runSqlOpt := (cfgObj.getObjValAs? Bool "optimizeSql").toOption.getD true
   let srcStr := (cfgObj.getObjValAs? String "source").toOption.getD "postgres-cdc"
   let pgHost := (cfgObj.getObjValAs? String "pgHost").toOption.getD "localhost"
@@ -251,6 +294,8 @@ private def handleWorkload (raw : String) : Except String Json := do
     allowUpsertAgg := allowUpsert
     allowStreamToStreamJoin := allowSS
     mergeDisjunctiveFilters := mergeDisj
+    allowMutableDrive := allowMutable
+    exactCurrentState := exactCurr
   }
   -- Run the certified SQL optimization pipeline (`decorrelateAll`, `outerToInner`, `constProp`,
   -- `joinElim`, `derivedFlatten`, `columnPrune`, `optimizeSql`) BEFORE Flink DAG splitting!
@@ -262,9 +307,30 @@ private def handleWorkload (raw : String) : Except String Json := do
       | throw s!"missing nodeId {s.nodeId}"
     let sel ← renderPgBackfillSelect fp
     pure s!"INSERT INTO {pgQ s.spec.tableName}\n{sel};"
+  let sinkSummaries : List Json := mp.dag.sinks.map fun s =>
+    let modeStr := match s.spec.changelog with
+      | .appendOnly => "appendOnly"
+      | .upsert _ => "upsert"
+      | .retract => "retract"
+    let opKind := match mp.dag.nodes[s.nodeId]? with
+      | some (.tumbleAgg _ _ _ _ _) => "tumbleAgg"
+      | some (.windowAgg _ _ _ _ _) => "windowAgg"
+      | some (.upsertAgg _ _ _) => "upsertAgg"
+      | some (.project _ _) => "project"
+      | some (.streamJoin _ _ _ _ _ _) => "streamJoin"
+      | some (.temporalJoin _ _ _ _ _ _ _ _ _) => "temporalJoin"
+      | _ => "other"
+    Json.mkObj [
+      ("tableName", Json.str s.spec.tableName),
+      ("changelog", Json.str modeStr),
+      ("primaryKey", Json.arr (s.spec.primaryKey.map Json.str).toArray),
+      ("rootOp", Json.str opKind),
+      ("numCols", Json.num s.spec.columns.length)
+    ]
   pure (Json.mkObj [
     ("dagNodes", Json.num mp.dag.nodes.size),
     ("dagSinks", Json.num mp.dag.sinks.length),
+    ("sinkSummaries", Json.arr sinkSummaries.toArray),
     ("flinkSourceDDLs", Json.arr (rendered.flinkSourceDDLs.map Json.str).toArray),
     ("flinkViewDDLs", Json.arr (rendered.flinkViewDDLs.map Json.str).toArray),
     ("flinkSinkDDLs", Json.arr (rendered.flinkSinkDDLs.map Json.str).toArray),

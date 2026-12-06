@@ -579,6 +579,12 @@ structure MultiSplitConfig where
   /-- Merge two filtered streams `filter P1 base` and `filter P2 base` into one
   `filter (P1 OR P2) base` sink, pushing `P1`/`P2` into residual Postgres `WHERE`. -/
   mergeDisjunctiveFilters : Bool := true
+  /-- Allow mutable `versionedTable`s (receiving `UPDATE`/`DELETE`) with a PRIMARY KEY
+  to drive retract-capable Flink pipelines (`streamJoin`, `upsertAgg`, PK-upsert sinks). -/
+  allowMutableDrive : Bool := false
+  /-- Use retract-capable `streamJoin` instead of point-in-time `temporalJoin` when joining
+  mutable `versionedTable`s for exact current-state SQL semantics under `UPDATE`/`DELETE`. -/
+  exactCurrentState : Bool := false
   deriving Repr, DecidableEq
 
 /-- Replace table name `oldTbl` with `newTbl` and optionally rename level-0 pos-0 columns
@@ -830,6 +836,39 @@ private def tryCoalesceSink (cfg : MultiSplitConfig) (m : Mapping)
       let candPg' := rewriteResidualSelect candSink.tableName existing.sink.tableName aggRenames [] candPg
       some ({ existing with plan := mergedPlan, sink := mergedSink }, candPg', [])
     else none
+  -- Case 3: Both are `upsertAgg` on the SAME `input` and equivalent `groupKeys`:
+  --   Merge their `PartialAgg` lists into one shared PK-upsert sink table!
+  | .upsertAgg in1 gk1 ag1, .upsertAgg in2 gk2 ag2 =>
+    let sameKeys := gk1.length == gk2.length && groupKeysSubset gk1 gk2 && groupKeysSubset gk2 gk1
+    if flinkPlanBeq in1 in2 && sameKeys then
+      let keyRenames : List (String × String) :=
+        gk2.filterMap fun (e2, name2) =>
+          match gk1.find? (fun (e1, _) => sqlExprBeq e1 e2) with
+          | some (_, name1) => if name1 == name2 then none else some (name2, name1)
+          | none => none
+      let (mergedAggs, aggRenames, mergedCols) :=
+        ag2.foldl (fun (accAggs, accRen, accCols) (pa, name2) =>
+          match accAggs.find? (fun (pa1, _) => partialAggBeq pa1 pa) with
+          | some (_, name1) =>
+            let accRen' := if name1 == name2 then accRen else (name2, name1) :: accRen
+            (accAggs, accRen', accCols)
+          | none =>
+            let freshName :=
+              if accAggs.any (·.2 == name2) then s!"{name2}_m{accAggs.length}" else name2
+            let accRen' := if freshName == name2 then accRen else (name2, freshName) :: accRen
+            let colSchema :=
+              (candSink.columns.find? (·.name == name2)).map (fun c => { c with name := freshName })
+              |>.getD { name := freshName, type := .int64, nullable := true }
+            (accAggs ++ [(pa, freshName)], accRen', accCols ++ [colSchema]))
+          (ag1, keyRenames, existing.sink.columns)
+      let mergedPlan := FlinkPlan.upsertAgg in1 gk1 mergedAggs
+      let pkNames := if gk1.isEmpty then ["__pk"] else gk1.map (·.2)
+      let orderedNames := pkNames ++ mergedAggs.map (·.2)
+      let orderedCols := orderedNames.filterMap fun n => mergedCols.find? (·.name == n)
+      let mergedSink := { existing.sink with columns := orderedCols, primaryKey := pkNames }
+      let candPg' := rewriteResidualSelect candSink.tableName existing.sink.tableName aggRenames [] candPg
+      some ({ existing with plan := mergedPlan, sink := mergedSink }, candPg', [])
+    else none
   | _, _ => none
 
 /-- Compile multiple `Sql.Select` queries into **one unified, optimized `FlinkDag`**
@@ -846,6 +885,8 @@ def compileMultiQuery (cfg : MultiSplitConfig) (m : Mapping) (queries : List Sql
         allowUpsertAgg := cfg.allowUpsertAgg
         allowStreamToStreamJoin := cfg.allowStreamToStreamJoin
         pruneColumns := false
+        allowMutableDrive := cfg.allowMutableDrive
+        exactCurrentState := cfg.exactCurrentState
       }
       (i, splitSelect qCfg m q)
   -- Step 2: Coalesce compatible sinks (column-union, disjunctive filter, tumble-window agg merging).

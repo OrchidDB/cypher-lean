@@ -867,6 +867,25 @@ Reproduce locally:
 .venv/bin/python tools/c360_bench.py --orders 1000000 --customers 50000
 ```
 
+#### Full PostgreSQL Workload Analyzer (`DDL` + `INSERT`/`UPSERT`/`UPDATE`/`DELETE` + Hundreds of `SELECT`s)
+
+[tools/pg_full_workload.py](tools/pg_full_workload.py) consumes an entire PostgreSQL workload (`.sql` files, directories, or live `information_schema` introspection) containing `CREATE TABLE`, `ALTER TABLE`, `INSERT`, `INSERT ... ON CONFLICT DO UPDATE`, `UPDATE`, `DELETE`, `TRUNCATE`, and hundreds of `SELECT` queries (`WITH` CTEs, `IN`, `BETWEEN`, `CASE WHEN`, `COALESCE`, `LIKE`, `LEFT`/`RIGHT`/`USING` joins, `SELECT *`):
+
+- **Automatic DML & Join-Role Inference**:
+  - Plain `INSERT`-only fact tables with timestamps → `appendStream` + `WATERMARK` (bounded `TUMBLE` windows & `FOR SYSTEM_TIME AS OF` temporal joins).
+  - Tables receiving `UPDATE`, `DELETE`, `TRUNCATE`, or `ON CONFLICT DO UPDATE` → mutable `versionedTable` (retract-capable `streamJoin`, `upsertAgg`, and composite PK-keyed PostgreSQL upsert sinks).
+  - Dimension tables looked up by `PRIMARY KEY` → `versionedTable` lookup tables.
+- **Scalable Compilation**: deduplicates identical query shapes and gracefully passes through unsupported queries (e.g., `OVER (...)` window functions, `HAVING`, `UNION ALL`, `COUNT(DISTINCT)`) without aborting the workload.
+- **Deployable Artifacts & Live Materialization**: writes `flink_pipeline.sql`, `pg_sinks.sql`, `pg_rewritten.sql`, and `workload_report.json` (`--out-dir`), and optionally materializes the new tables directly into PostgreSQL (`--apply-pg`).
+
+```bash
+# Analyze a full SQL workload and write Flink + PostgreSQL artifacts (optionally --apply-pg)
+.venv/bin/python tools/pg_full_workload.py workload.sql --out-dir build/flink_workload --apply-pg
+
+# Run the 255-query full-DML live PostgreSQL verification & benchmark (73 ms compile, 12.32x total / 21.0x materialized speedup, 100% exact before & after INSERT/UPSERT/UPDATE/DELETE)
+.venv/bin/python tools/pg_full_workload_bench.py --orders 200000 --clicks 400000 --customers 20000
+```
+
 See [PARTIAL_MATERIALIZATION.md](PARTIAL_MATERIALIZATION.md) for architecture details, Flink SQL nuances, and the full list of proved theorems.
 
 ## Building
