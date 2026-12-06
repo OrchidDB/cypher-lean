@@ -1,0 +1,3246 @@
+{
+  "system": "cypher-lean",
+  "display": "cypher-lean",
+  "kind": [
+    "graph",
+    "relational",
+    "streaming"
+  ],
+  "checkout": "worktree",
+  "revision": "6445ad39362f97be53b9a615020880237af80fe2",
+  "architecture": "cypher-lean compiles graph queries into SQL, with a Lean-verified optimizer for SQL IR rewrites under its modeled semantics and validated mapping assumptions. Statistics influence plan choice and shape. A separate workload analyzer can materialize parts of PostgreSQL queries into a Flink SQL DAG and emit residual SQL. The renderer, database execution, and the full materialization pipeline have separate correctness boundaries.",
+  "entries": [
+    {
+      "id": "expr.const-fold",
+      "support": "partial",
+      "name": "Literal-boolean folding in filters; closed temporal folding in native renderers",
+      "where": [
+        "CypherLean/Optimize/Rewrite.lean:simplifyFilters",
+        "CypherLean/Optimize/Rewrite.lean:RewritesTo.dropTrueFilter",
+        "CypherLean/Optimize/ConstProp.lean:exprIsAlwaysFalse",
+        "CypherLean/Sql/Portable.lean:folded"
+      ],
+      "summary": "In the verified IR only literal booleans are folded: `WHERE TRUE` conjuncts are dropped and literal FALSE/NULL or `e = NULL` conjuncts are recognised as always-false. The portable (non-PG) renderers fold closed temporal expressions (e.g. `date('2024-01-01') + duration('P1D')`) into literals unless `--no-fold`. No general arithmetic/function constant evaluator; the target database does the rest.",
+      "conditions": "WHERE lists of a Sql.Select; temporal folding only in Sql/Portable.lean renderers.",
+      "default": "always",
+      "notes": "Temporal folding in the renderer is unproved (rendering is outside the proof boundary).",
+      "proved": "partial",
+      "proof": [
+        "CypherLean/Optimize/Rewrite.lean:optimization_correct",
+        "CypherLean/Optimize/ConstProp.lean:constProp_sound"
+      ],
+      "gap": "A `RewritesTo.filterEquiv`-backed evaluator for closed `Expr.arith`/`Expr.fn` terms could reuse the ValueLaws.lean / TemporalLaws.lean lemmas and the ConstProp soundness skeleton.",
+      "verified": true
+    },
+    {
+      "id": "expr.bool-simplify",
+      "support": "partial",
+      "name": "Conjunct normalisation (split/merge/swap AND, flatten nested AND)",
+      "where": [
+        "CypherLean/Optimize/Rewrite.lean:RewritesTo",
+        "CypherLean/Optimize/Rewrite.lean:optimize",
+        "CypherLean/Optimize/Rewrite.lean:simplifyFilters"
+      ],
+      "summary": "The derivation-producing rewriter `optimize : Select → {q' // RewritesTo q q'}` uses rules dropTrueFilter, splitFilter, mergeFilters, swapFilters, filterEquiv and dropIdentityDerived (with UNION ALL congruence), so every output carries its own correctness derivation. No De Morgan, absorption, or CNF/DNF conversion.",
+      "conditions": "WHERE conjunct lists only.",
+      "default": "always",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/Rewrite.lean:rewritesTo_sound",
+        "CypherLean/Optimize/Rewrite.lean:optimization_correct"
+      ],
+      "verified": true
+    },
+    {
+      "id": "expr.null-simplify",
+      "support": "partial",
+      "name": "Redundant IS NOT NULL elimination; `= NULL` folded to FALSE",
+      "where": [
+        "CypherLean/Optimize/ConstProp.lean:dropRedundantNotNull",
+        "CypherLean/Optimize/ConstProp.lean:knownNotNull",
+        "CypherLean/Optimize/ConstProp.lean:exprIsAlwaysFalse"
+      ],
+      "summary": "Drops `col IS NOT NULL` when the same WHERE has an equality `col = e` (TRUE only for non-NULL col under 3-valued logic); `e = NULL` / literal NULL conjuncts make the whole WHERE FALSE.",
+      "conditions": "Same WHERE list only; declared NOT NULL columns are not modelled beyond keys.",
+      "default": "always",
+      "example": "-- before\nWHERE p.id = k.src AND p.id IS NOT NULL\n-- after\nWHERE p.id = k.src",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/ConstProp.lean:holdsAll_constPropFilter",
+        "CypherLean/Optimize/ConstProp.lean:constProp_sound"
+      ],
+      "verified": true
+    },
+    {
+      "id": "expr.contradiction",
+      "support": "full",
+      "name": "Contradiction elimination → WHERE FALSE (hasContradiction)",
+      "where": [
+        "CypherLean/Optimize/ConstProp.lean:hasContradiction",
+        "CypherLean/Optimize/ConstProp.lean:litsConflict",
+        "CypherLean/Optimize/ConstProp.lean:constPropFilter"
+      ],
+      "summary": "After closing constants over equality classes, a WHERE containing FALSE/NULL, `e = NULL`, or a column equated to two different literals (including conflicting single-column subtype discriminators) is replaced by `WHERE FALSE`.",
+      "conditions": "Per SELECT, bottom-up over the whole query including subqueries. The SELECT itself stays (no empty-relation propagation, see join.empty-prune).",
+      "default": "always",
+      "example": "MATCH (a:Person) WHERE a.id = 1 AND a.id = 2 RETURN a.name\n-- before\nSELECT t0.name FROM person t0 WHERE t0.id = 1 AND t0.id = 2\n-- after\nSELECT t0.name FROM person t0 WHERE FALSE",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/ConstProp.lean:holdsAll_constPropFilter",
+        "CypherLean/Optimize/ConstProp.lean:constProp_sound"
+      ],
+      "verified": true
+    },
+    {
+      "id": "expr.redundant-pred",
+      "support": "partial",
+      "name": "Dedup of propagated constants, implied IS NOT NULL, tautological key equalities after join elimination",
+      "where": [
+        "CypherLean/Optimize/ConstProp.lean:dedupConsts",
+        "CypherLean/Optimize/ConstProp.lean:dropRedundantNotNull",
+        "CypherLean/Optimize/RecPushdown.lean:recPushdown",
+        "CypherLean/Optimize/LeftJoinElim.lean:selfJoinElim"
+      ],
+      "summary": "ConstProp de-duplicates the `col = lit` facts it adds and drops implied IS NOT NULL; RecPushdown removes the outer conjunct it moved into the recursion; LeftJoinElim/SelfJoinElim strip the now-tautological PK=FK / PK=PK equalities. No general implication-based conjunct removal.",
+      "default": "always",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/ConstProp.lean:constProp_sound",
+        "CypherLean/Optimize/RecPushdown.lean:recPushdown_sound",
+        "CypherLean/Optimize/LeftJoinElim.lean:selfJoinElim_sound",
+        "CypherLean/Optimize/LeftJoinElim.lean:leftJoinElim_sound"
+      ],
+      "verified": true
+    },
+    {
+      "id": "expr.transitive-pred",
+      "support": "full",
+      "name": "Equivalence-class constant propagation (constProp)",
+      "where": [
+        "CypherLean/Optimize/ConstProp.lean:extractColEqs",
+        "CypherLean/Optimize/ConstProp.lean:extractColConsts",
+        "CypherLean/Optimize/ConstProp.lean:propagateLoop",
+        "CypherLean/Optimize/ConstProp.lean:constPropFilter"
+      ],
+      "summary": "Collects `col = col` and `col = literal` conjuncts, closes the constants over the equality classes with a bounded fixpoint, and adds the derived `col = literal` conjuncts so every joined table (and MagicSets seeds, RecPushdown and Cost) sees the constant directly.",
+      "conditions": "Literal constants only (not parameters); runs twice: inside decorrelateAll (before recPushdown/magicSets) and again after join elimination.",
+      "default": "always",
+      "example": "MATCH (a:Person)-[:KNOWS]->(b) WHERE a.id = 7 RETURN b.name\n-- before\nWHERE t0.id = t1.src AND t0.id = 7\n-- after\nWHERE t0.id = t1.src AND t0.id = 7 AND t1.src = 7",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/ConstProp.lean:holdsAll_constPropFilter",
+        "CypherLean/Optimize/ConstProp.lean:rewritesTo_constPropSelect",
+        "CypherLean/Optimize/ConstProp.lean:constProp_sound"
+      ],
+      "verified": true
+    },
+    {
+      "id": "expr.in-list",
+      "support": "partial",
+      "name": "Cypher IN / list predicates → `= ANY(array)`; literal-list quantifiers folded to AND/OR",
+      "where": [
+        "CypherLean/Render.lean",
+        "CypherLean/Lower.lean:quantSql",
+        "CypherLean/Lower.lean:arrayQuantSql"
+      ],
+      "summary": "`x IN list` renders as `(x::T COLLATE \"C\" = ANY(xs::T[]))` when the element type is known (JSON membership otherwise); `any/all/none(x IN [literals] WHERE p)` folds into an AND/OR of instantiated predicates; array quantifiers become EXISTS over unnest (OFFSET 1 witness for single()).",
+      "default": "always",
+      "notes": "Lowering of quantifiers is covered by lowering-correctness lemmas; the `= ANY` text form is a renderer choice outside the proof boundary.",
+      "proved": "partial",
+      "proof": [
+        "CypherLean/Proof/ArrayQuant.lean",
+        "CypherLean/Proof/Quant.lean",
+        "CypherLean/Proof/ArrayMembership.lean"
+      ],
+      "verified": true
+    },
+    {
+      "id": "expr.like-range",
+      "support": "none",
+      "name": "No LIKE-prefix → range rewrite",
+      "where": [],
+      "summary": "STARTS WITH / CONTAINS / ENDS WITH render as string predicates; the target decides on index use.",
+      "verified": true
+    },
+    {
+      "id": "expr.range-merge",
+      "support": "partial",
+      "name": "Range subsumption when merging Flink sink filters (simplifyOr)",
+      "where": [
+        "CypherLean/Materialize/FlinkDag.lean:simplifyOr"
+      ],
+      "summary": "Only in the streaming DAG: when two queries' filters on the same column against integer literals are OR-merged into one shared sink, `x > 35 OR x >= 60` collapses to the broader `x > 35` and the redundant residual filter is dropped. No range merging in the SQL optimizer.",
+      "conditions": "Same expression vs int literals with >, >=, <, <=.",
+      "default": "always",
+      "notes": "Lemmas cover >/>= cases only; the simplifyOr function itself is not proved.",
+      "proved": "partial",
+      "proof": [
+        "CypherLean/Materialize/DagProof.lean:range_subsumption_gt_ge",
+        "CypherLean/Materialize/DagProof.lean:range_subsumption_ge_gt",
+        "CypherLean/Materialize/DagProof.lean:range_subsumption_gt_gt",
+        "CypherLean/Materialize/DagProof.lean:range_subsumption_ge_ge"
+      ],
+      "gap": "Lifting simplifyOr's comparison lemmas into a ConstProp-style filterEquiv rule would bring verified range merging to the SQL optimizer.",
+      "verified": true
+    },
+    {
+      "id": "expr.case-simplify",
+      "support": "none",
+      "name": "No CASE/COALESCE simplification pass",
+      "where": [],
+      "summary": "CASE arms are emitted as lowered (lowering does fold node-equality across different labels to constant CASE, see graph.label-infer).",
+      "verified": true
+    },
+    {
+      "id": "expr.cast-simplify",
+      "support": "none",
+      "name": "No cast simplification",
+      "where": [],
+      "summary": "",
+      "verified": true
+    },
+    {
+      "id": "expr.cse",
+      "support": "none",
+      "name": "No expression CSE",
+      "where": [],
+      "summary": "",
+      "verified": true
+    },
+    {
+      "id": "expr.arith-simplify",
+      "support": "none",
+      "name": "No arithmetic simplification",
+      "where": [],
+      "summary": "",
+      "verified": true
+    },
+    {
+      "id": "expr.monotonic",
+      "support": "none",
+      "name": "No monotonic-function reasoning",
+      "where": [],
+      "summary": "",
+      "verified": true
+    },
+    {
+      "id": "expr.param-fold",
+      "support": "full",
+      "name": "Parameters bound as literals before elaboration (custom plans per call)",
+      "where": [
+        "Main.lean:bindParams",
+        "Main.lean:compileAst"
+      ],
+      "summary": "`--params` / request parameters are substituted into the Cypher AST before elaboration, so every downstream pass (ConstProp, contradiction detection, MagicSets seeds, Cost selectivity via MCV/histograms) sees literals. Each parameter set yields its own custom plan. In the PG-SQL/Flink workload path `$n` parameters are instead kept symbolic in the residual SQL and drive parameterized aggregate sinks.",
+      "default": "always when parameters are supplied",
+      "notes": "Binding happens outside the verified pipeline (on the AST); later passes are proved for the resulting literal query.",
+      "proved": false,
+      "proof": [],
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-project",
+      "support": "partial",
+      "name": "Derived-table flattening substitutes outer filters into the merged SELECT",
+      "where": [
+        "CypherLean/Optimize/DerivedFlatten.lean:flattenPlainDerived",
+        "CypherLean/Optimize/DerivedFlatten.lean:pushdownDerivedFilter"
+      ],
+      "summary": "Outer WHERE conjuncts over a plain derived table end up below the projection when flattenPlainDerived merges the derived table (column refs replaced by the projected expressions); for DISTINCT derived tables, conjuncts over projected columns are pushed below the DISTINCT.",
+      "conditions": "Derived table must be the only FROM entry of the enclosing SELECT; inner items must be pure (no aggregates/subqueries).",
+      "default": "always",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/DerivedFlatten.lean:flattenPlainDerived_sound",
+        "CypherLean/Optimize/DerivedFlatten.lean:pushdownDerivedFilter_sound",
+        "CypherLean/Optimize/DerivedFlatten.lean:derivedFlatten_sound"
+      ],
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-join",
+      "support": "partial",
+      "name": "Placement of WHERE conjuncts into INNER JOIN ... ON (render-time) + invariant-key pushdown into joins of recursive trails",
+      "where": [
+        "CypherLean/Optimize/InnerJoin.lean:placeJoinPredicates",
+        "CypherLean/Optimize/InnerJoin.lean:planJoinPredicates",
+        "CypherLean/Optimize/RecPushdown.lean:recPushdown"
+      ],
+      "summary": "The SQL IR keeps conjuncts in one WHERE list; when rendering, `planJoinPredicates` moves every conjunct that spans two FROM positions (and whose columns are available) into the `INNER JOIN ... ON` of the later side. No outer-join-aware pushdown into LEFT JOIN inputs is done by us; the target DB does that.",
+      "conditions": "Inner joins of base items only.",
+      "default": "always",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/InnerJoin.lean:placeJoinPredicates_sound",
+        "CypherLean/Optimize/InnerJoin.lean:planJoinPredicates_sound"
+      ],
+      "gap": "An outer-join-aware variant could reuse OuterToInner.lean's rejectsNullAt / scoped-ON reasoning to push single-side WHERE conjuncts into the preserved side of a LEFT JOIN.",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-agg",
+      "support": "full",
+      "name": "Push key-determined predicates below GROUP BY (pushdownDerivedFilter 2a)",
+      "where": [
+        "CypherLean/Optimize/DerivedFlatten.lean:pushdownDerivedFilter"
+      ],
+      "summary": "Outer WHERE conjuncts over a grouped derived table that depend only on projected GROUP BY key expressions are substituted and pushed into the inner WHERE (filtering commutes with grouping because keys are constant per group).",
+      "conditions": "Inner SELECT is `GROUP BY (k::ks)` with no ORDER/LIMIT/OFFSET/DISTINCT; conjunct must be pure and read only key expressions.",
+      "default": "always",
+      "example": "MATCH (p:Person)-[:KNOWS]->(f) WITH p.city AS city, count(*) AS n WHERE city = 'Oslo' RETURN city, n\n-- before\nSELECT * FROM (SELECT t0.city, count(*) AS n FROM ... GROUP BY t0.city) d WHERE d.city = 'Oslo'\n-- after\nSELECT * FROM (SELECT t0.city, count(*) AS n FROM ... WHERE t0.city = 'Oslo' GROUP BY t0.city) d",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/DerivedFlatten.lean:pushdownDerivedFilter_sound",
+        "CypherLean/Optimize/DerivedFlatten.lean:derivedFlatten_sound"
+      ],
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-setop",
+      "support": "full",
+      "name": "Push conjuncts into both UNION ALL branches (pushdownDerivedFilter 2c)",
+      "where": [
+        "CypherLean/Optimize/DerivedFlatten.lean:pushdownDerivedFilter",
+        "CypherLean/Optimize/DerivedFlatten.lean:unionFilterPushable"
+      ],
+      "summary": "Outer WHERE conjuncts over a UNION ALL derived table are column-mapped into each branch's WHERE.",
+      "conditions": "Two-branch UNION ALL whose branches are plain (no DISTINCT/GROUP BY/ORDER/LIMIT); conjunct must be pushable into both.",
+      "default": "always",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/DerivedFlatten.lean:pushdownDerivedFilter_sound"
+      ],
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-window",
+      "support": "n/a",
+      "name": "No window functions in the verified SQL IR",
+      "where": [],
+      "summary": "The Sql.Select IR has no window operator; Cypher has no window functions.",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-scan",
+      "support": "n/a",
+      "name": "Storage pushdown is the target engine's job",
+      "where": [],
+      "summary": "cypher-lean emits SQL text; scans/predicate evaluation are done by PostgreSQL/DuckDB/etc. (On the Flink side, filters are placed directly on CDC source scans, see stream entries.)",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-cte",
+      "support": "partial",
+      "name": "Invariant-key pushdown into recursive trails / magic seeds; CTE-free IR",
+      "where": [
+        "CypherLean/Optimize/RecPushdown.lean:recPushdown",
+        "CypherLean/Optimize/MagicSets.lean:magicSets"
+      ],
+      "summary": "The IR has no non-recursive CTEs (Cypher WITH lowers to derived tables, covered by pred.pushdown-agg/setop/project). Predicates are pushed into the recursive-CTE items (see rec.pred-pushdown) and repeatable outer predicates are copied into the magic seed query.",
+      "default": "always",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/RecPushdown.lean:recPushdown_sound",
+        "CypherLean/Optimize/MagicSets.lean:magicSets_sound"
+      ],
+      "verified": true
+    },
+    {
+      "id": "pred.pullup",
+      "support": "full",
+      "name": "Correlated filter pull-up out of LATERAL (pullupDecorrelate / unionPullup)",
+      "where": [
+        "CypherLean/Optimize/PullupDecorrelate.lean:pullupDecorrelate",
+        "CypherLean/Optimize/PullupDecorrelate.lean:tryPullupSplit",
+        "CypherLean/Optimize/PullupDecorrelate.lean:tryPullupLeftSplit",
+        "CypherLean/Optimize/UnionPullup.lean:unionPullup"
+      ],
+      "summary": "Correlated conjuncts inside a `CROSS JOIN LATERAL` (or `LEFT JOIN LATERAL ... ON TRUE`) subquery are lifted into the enclosing WHERE (or ON), and the inner columns they read are exposed as `__lk<i>`/`__uk<i>` outputs; the subquery becomes uncorrelated. Same through every branch of a UNION ALL.",
+      "conditions": "Inner SELECT has no DISTINCT/GROUP BY/ORDER/OFFSET/LIMIT and its FROM is independent of the outer level.",
+      "default": "always",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/PullupDecorrelate.lean:pullupDecorrelate_sound",
+        "CypherLean/Optimize/UnionPullup.lean:unionPullup_sound"
+      ],
+      "verified": true
+    },
+    {
+      "id": "pred.join-derive",
+      "support": "partial",
+      "name": "Derive constant conjuncts across equi-join classes; IS NOT NULL seeds for magic keys",
+      "where": [
+        "CypherLean/Optimize/ConstProp.lean:constPropFilter",
+        "CypherLean/Optimize/MagicSets.lean:magicSets"
+      ],
+      "summary": "Constants are copied across `a = b` join equalities (expr.transitive-pred). Magic seeds add `key IS NOT NULL` for the origin keys. No general join-predicate inference beyond constants.",
+      "default": "always",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/ConstProp.lean:constProp_sound",
+        "CypherLean/Optimize/MagicSets.lean:magicSets_sound"
+      ],
+      "verified": true
+    },
+    {
+      "id": "pred.reorder",
+      "support": "none",
+      "name": "No selectivity-based conjunct ordering",
+      "where": [],
+      "summary": "Conjunct order is left as lowered (RewritesTo.swapFilters exists as a proved rule but no cost-driven driver uses it).",
+      "gap": "Cost.lean already has Scope.selectivity; a driver emitting RewritesTo.swapFilters derivations sorted by selectivity would be correct by construction (rewritesTo_sound).",
+      "verified": true
+    },
+    {
+      "id": "pred.or-expansion",
+      "support": "partial",
+      "name": "*0.. reachability EXISTS split into depth-0 predicate OR reach-EXISTS",
+      "where": [
+        "CypherLean/Optimize/ReachDistinct.lean:reachExistsExt"
+      ],
+      "summary": "Only a targeted OR introduction: `EXISTS { (a)-[:R*0..]->(b) WHERE ... }` becomes `(depth-0 predicate over the source) OR EXISTS(reach ...)`. No general OR-to-UNION expansion or OR factoring.",
+      "default": "always",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/ReachDistinct.lean:reachExistsExt_sound"
+      ],
+      "verified": true
+    },
+    {
+      "id": "proj.prune",
+      "support": "partial",
+      "name": "Derived-table column pruning (pruneDerivedCols)",
+      "where": [
+        "CypherLean/Optimize/ColumnPrune.lean:pruneDerivedCols",
+        "CypherLean/Optimize/ColumnPrune.lean:pruneDerivedColsOnSelect"
+      ],
+      "summary": "Drops output items of a non-DISTINCT, unordered derived table that the enclosing SELECT never reads (keeps one column if all are dead). Base-table scans are already projected minimally by lowering (only referenced properties are selected).",
+      "conditions": "Derived table must be the only FROM entry; inner output names must be distinct; DISTINCT derived tables are never pruned (dropping a column could merge rows).",
+      "default": "always",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/ColumnPrune.lean:pruneDerivedCols_sound"
+      ],
+      "verified": true
+    },
+    {
+      "id": "proj.merge",
+      "support": "full",
+      "name": "Identity-projection removal (RewritesTo.dropIdentityDerived) and plain derived-table flattening",
+      "where": [
+        "CypherLean/Optimize/Rewrite.lean:RewritesTo.dropIdentityDerived",
+        "CypherLean/Optimize/DerivedFlatten.lean:flattenPlainDerived",
+        "CypherLean/MappedResults.lean:publicRows"
+      ],
+      "summary": "A top-level `SELECT a, b FROM (inner)` identity wrapper is removed when names match; adjacent projections merge by flattening plain derived tables (substituting projected expressions).",
+      "default": "always",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/Rewrite.lean:rewritesTo_sound",
+        "CypherLean/Optimize/DerivedFlatten.lean:flattenPlainDerived_sound"
+      ],
+      "verified": true
+    },
+    {
+      "id": "proj.late-mat",
+      "support": "full",
+      "name": "Late materialization of node columns out of WITH RECURSIVE (lateMatTrail)",
+      "where": [
+        "CypherLean/Optimize/LateMaterialize.lean:lateMatTrail",
+        "CypherLean/Render.lean"
+      ],
+      "summary": "Recursive trails (recTrail / magicRecTrail) carry only key tuples through the WITH RECURSIVE loop and join the target node table once outside; `reach` does not join the target table at all when only keys are read. See rec.late-mat.",
+      "conditions": "Target table keyed by a declared node mapping with unique key (ValidDb) and referential integrity.",
+      "default": "always",
+      "notes": "The equivalence of the late-materialized recursion is proved on IR semantics; the rewrite itself is applied in the (unverified) PostgreSQL renderer.",
+      "proved": "partial",
+      "proof": [
+        "CypherLean/Optimize/LateMaterialize.lean:recTrailStep_eq_lateMat",
+        "CypherLean/Optimize/LateMaterialize.lean:evalReach_eq_edgeOnly",
+        "CypherLean/Optimize/LateMaterialize.lean:lateMatTrail_unique_target"
+      ],
+      "verified": true
+    },
+    {
+      "id": "proj.unused-cte",
+      "support": "partial",
+      "name": "Unused derived outputs pruned; unused OPTIONAL branches dropped",
+      "where": [
+        "CypherLean/Optimize/ColumnPrune.lean:pruneDerivedCols",
+        "CypherLean/Optimize/Passes.lean:optionalElimForMapping"
+      ],
+      "summary": "No CTE objects in the IR; unused derived-table outputs and unused at-most-one LEFT JOIN branches are removed (see proj.prune, join.elim-outer-unique).",
+      "default": "always",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/ColumnPrune.lean:pruneDerivedCols_sound",
+        "CypherLean/Optimize/Passes.lean:optionalElimForMapping_sound"
+      ],
+      "verified": true
+    },
+    {
+      "id": "proj.expr-pushdown",
+      "support": "none",
+      "name": "No computed-expression pushdown",
+      "where": [],
+      "summary": "Expressions are evaluated where Cypher places them; the target DB decides.",
+      "verified": true
+    },
+    {
+      "id": "subq.exists-semijoin",
+      "support": "partial",
+      "name": "EXISTS kept as EXISTS but shaped so the target can semi-join it (existsSemijoin)",
+      "where": [
+        "CypherLean/Optimize/ExistsSemijoin.lean:existsSemijoin",
+        "CypherLean/Optimize/ExistsSemijoin.lean:simplifyExistsSub"
+      ],
+      "summary": "cypher-lean has no semi-join operator in its IR. It normalises `EXISTS` subqueries (drops DISTINCT/ORDER BY; for non-recursive subqueries removes any LIMIT) specifically so PostgreSQL's pull_up_sublinks can turn EXISTS/NOT EXISTS into Hash Semi/Anti Join. In the Flink materializer, EXISTS / NOT EXISTS / IN-subqueries are compiled to Flink semi/anti joins.",
+      "conditions": "Ungrouped EXISTS subquery with OFFSET 0 and not LIMIT 0.",
+      "default": "always",
+      "example": "MATCH (p:Person) WHERE NOT EXISTS { (p)-[:KNOWS]->(:Person {city:'Oslo'}) } RETURN p.name\n-- before\n... WHERE NOT EXISTS (SELECT DISTINCT 1 FROM knows e JOIN person t ON ... WHERE e.src = p.id ORDER BY 1 LIMIT 1)\n-- after (PG can now plan a Hash Anti Join)\n... WHERE NOT EXISTS (SELECT 1 FROM knows e JOIN person t ON ... WHERE e.src = p.id)",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/ExistsSemijoin.lean:evalSelect_isEmpty_simplifyExistsSub",
+        "CypherLean/Optimize/ExistsSemijoin.lean:existsSemijoin_sound"
+      ],
+      "verified": true
+    },
+    {
+      "id": "subq.notexists-antijoin",
+      "support": "partial",
+      "name": "NOT EXISTS normalised for target anti-join pull-up",
+      "where": [
+        "CypherLean/Optimize/ExistsSemijoin.lean:existsSemijoinExpr"
+      ],
+      "summary": "Same pass as subq.exists-semijoin; recurses under NOT/AND/OR so `NOT EXISTS` subqueries are stripped of LIMIT/ORDER BY/DISTINCT and PostgreSQL can plan an anti join. No null-aware NOT IN rewrite in the Cypher path.",
+      "default": "always",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/ExistsSemijoin.lean:existsSemijoin_sound"
+      ],
+      "verified": true
+    },
+    {
+      "id": "subq.scalar-decorrelate",
+      "support": "full",
+      "name": "COUNT / scalar-aggregate / pattern-comprehension decorrelation (count-bug proved away)",
+      "where": [
+        "CypherLean/Optimize/CountDecorrelate.lean:countDecorrelate",
+        "CypherLean/Optimize/SubqueryDecorrelate.lean:subqueryDecorrelate"
+      ],
+      "summary": "Correlated `COUNT{}` subqueries (LATERAL scalar), and correlated scalar aggregate subqueries in the SELECT list (COUNT(*), COUNT(x), COUNT(DISTINCT x), collect()/pattern comprehensions) become one grouped derived table LEFT JOINed on the correlation keys, with the aggregate's empty-group identity (`CASE WHEN g.v IS NULL THEN 0 / ARRAY[] END`).",
+      "conditions": "Correlation must be equalities between outer and inner columns; aggregate must have a known empty-group identity.",
+      "default": "always",
+      "example": "MATCH (p:Person) RETURN p.name, COUNT { (p)-[:KNOWS]->() } AS n\n-- before\nFROM person p CROSS JOIN LATERAL (SELECT COUNT(*) AS v FROM knows e WHERE e.src = p.id) g\n-- after\nFROM person p LEFT JOIN (SELECT e.src AS __ck0, COUNT(*) AS n FROM knows e GROUP BY e.src) g\n  ON p.id = g.__ck0   -- n read as CASE WHEN g.n IS NULL THEN 0 ELSE g.n END",
+      "notes": "Proof covers NULL correlation values, NULL inner keys, empty groups, duplicate outer rows and outer GROUP BY.",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/CountDecorrelate.lean:countDecorrelate_sound",
+        "CypherLean/Optimize/SubqueryDecorrelate.lean:subqueryDecorrelate_sound"
+      ],
+      "verified": true
+    },
+    {
+      "id": "subq.lateral-decorrelate",
+      "support": "full",
+      "name": "LATERAL decorrelation: filter pull-up, UNION ALL pull-up, LEFT JOIN LATERAL pull-up, LATERAL→derived",
+      "where": [
+        "CypherLean/Optimize/PullupDecorrelate.lean:pullupDecorrelate",
+        "CypherLean/Optimize/PullupDecorrelate.lean:tryPullupLeftSplit",
+        "CypherLean/Optimize/UnionPullup.lean:unionPullup",
+        "CypherLean/Optimize/Decorrelate.lean:decorrelateSql"
+      ],
+      "summary": "Bounded variable-length hops and OPTIONAL patterns lower to `CROSS/LEFT JOIN LATERAL`; correlated conjuncts are lifted out (inner key columns exposed as `__lk<i>`), through UNION ALL branches, and any LATERAL left uncorrelated is shifted down to a plain derived table (`noLevel` / `shiftDown`).",
+      "conditions": "Inner SELECT ungrouped, no DISTINCT/ORDER/LIMIT/OFFSET, FROM independent of the outer level.",
+      "default": "always",
+      "example": "-- before\nFROM person a CROSS JOIN LATERAL (\n  SELECT b.name FROM knows e JOIN person b ON e.dst = b.id WHERE e.src = a.id) t\n-- after\nFROM person a CROSS JOIN (\n  SELECT b.name, e.src AS __lk0 FROM knows e JOIN person b ON e.dst = b.id) t\nWHERE a.id = t.__lk0",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/PullupDecorrelate.lean:pullupDecorrelate_sound",
+        "CypherLean/Optimize/UnionPullup.lean:unionPullup_sound",
+        "CypherLean/Optimize/Decorrelate.lean:decorrelateSql_sound",
+        "CypherLean/Optimize/Pipeline.lean:decorrelateAll_sound"
+      ],
+      "verified": true
+    },
+    {
+      "id": "subq.uncorrelated-once",
+      "support": "n/a",
+      "name": "Left to target engine",
+      "where": [],
+      "summary": "Uncorrelated subqueries are emitted as such (LATERAL→derived makes them plain derived tables); evaluating them once is the target's job.",
+      "verified": true
+    },
+    {
+      "id": "subq.cache",
+      "support": "n/a",
+      "name": "Left to target engine",
+      "where": [],
+      "summary": "No runtime; memoization of correlated subqueries is the target's job.",
+      "verified": true
+    },
+    {
+      "id": "subq.magic-decorrelate",
+      "support": "full",
+      "name": "Set-at-a-time magic-set decorrelation of recursive trails (magicSets)",
+      "where": [
+        "CypherLean/Optimize/MagicSets.lean:magicSets",
+        "CypherLean/Optimize/MagicSets.lean:findMagicRec",
+        "CypherLean/Optimize/Cost.lean:Statistics.magicChoice"
+      ],
+      "summary": "A per-outer-row `LATERAL (WITH RECURSIVE ...)` trail is replaced by one uncorrelated `WITH RECURSIVE` seeded with `SELECT DISTINCT <origin keys>` over the FROM prefix and the repeatable outer filters, tagged with `__mk<i>` and joined back on the origin key.",
+      "conditions": "minDepth ≥ 1, no prior relationship history, seed prefix/filters free of volatile functions (seedFilterSafe), no LIMIT/OFFSET in seed. `PlanChoice.magic` (stats: 2·prefixRows + seeds·trailWork vs per-row LATERAL cost incl. early LIMIT stop) decides; default is always.",
+      "default": "always (cost-based when --statistics given)",
+      "example": "MATCH (a:Person)-[:KNOWS*1..]->(b) WHERE a.name='Ann' RETURN b.name\n-- after (seed)\nWITH RECURSIVE __rec AS (\n  SELECT ... FROM (SELECT DISTINCT t0.id AS __mk0 FROM person t0\n                   WHERE t0.name = 'Ann' AND t0.id IS NOT NULL) _m ...\n  UNION ALL ...)\n... WHERE t0.id = t1.__mk0",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/MagicSets.lean:magicSets_sound"
+      ],
+      "verified": true
+    },
+    {
+      "id": "subq.any-all",
+      "support": "partial",
+      "name": "Batch `col = ANY($ids)` pull-up out of derived tables (Flink split)",
+      "where": [
+        "CypherLean/Materialize/Split.lean:pullBatchAnyFromDerived"
+      ],
+      "summary": "No ANY/ALL→MIN/MAX or semi-join rewrite. In the materialization path, a `col = ANY($ids)` DataLoader-style batch filter inside a derived/DISTINCT/key-grouped subquery is lifted to the outer WHERE so the inner part can be materialized and the batch filter stays in the residual query. Cypher list quantifiers are covered under expr.in-list.",
+      "default": "always in flink-workload",
+      "proved": false,
+      "proof": [],
+      "gap": "The lift is a filter pull-through-GROUP-BY-key; DerivedFlatten.lean's pushdownDerivedFilter_sound (keys constant per group) proves the reverse direction and could be reused to certify it.",
+      "verified": true
+    },
+    {
+      "id": "subq.exists-limit",
+      "support": "full",
+      "name": "Strip ORDER BY / DISTINCT inside EXISTS; first-witness LIMIT 1 only for recursive EXISTS",
+      "where": [
+        "CypherLean/Optimize/ExistsSemijoin.lean:simplifyExistsSub",
+        "CypherLean/Optimize/ExistsSemijoin.lean:Item.isRecursive"
+      ],
+      "summary": "Drops DISTINCT and ORDER BY inside EXISTS; drops LIMIT for non-recursive subqueries (to unblock PG semi/anti-join pull-up) and forces `LIMIT 1` when the subquery contains a recursive CTE (recTrail/magicRecTrail/reach) that PG cannot pull up, so evaluation stops at the first witness.",
+      "default": "always",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/ExistsSemijoin.lean:evalSelect_isEmpty_simplifyExistsSub",
+        "CypherLean/Optimize/ExistsSemijoin.lean:existsSemijoin_sound"
+      ],
+      "verified": true
+    },
+    {
+      "id": "merge.view",
+      "support": "full",
+      "name": "Plain derived-table flattening (flattenPlainDerived)",
+      "where": [
+        "CypherLean/Optimize/DerivedFlatten.lean:flattenPlainDerived",
+        "CypherLean/Optimize/DerivedFlatten.lean:derivedFlatten"
+      ],
+      "summary": "Merges `FROM (SELECT items FROM F WHERE w) d` into the enclosing SELECT by substituting projected expressions and conjoining WHERE clauses; unlocks join elimination, join order and inner-join placement on the merged FROM.",
+      "conditions": "Inner has no DISTINCT/GROUP BY/ORDER/OFFSET/LIMIT and pure items; outer is ungrouped or grouped on derived columns; derived is the sole FROM entry.",
+      "default": "always",
+      "example": "MATCH (p:Person) WITH p.name AS n, p.age AS a WHERE a > 30 RETURN n\n-- before\nSELECT d.n FROM (SELECT t0.name AS n, t0.age AS a FROM person t0) d WHERE d.a > 30\n-- after\nSELECT t0.name AS n FROM person t0 WHERE t0.age > 30",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/DerivedFlatten.lean:flattenPlainDerived_sound",
+        "CypherLean/Optimize/DerivedFlatten.lean:derivedFlatten_sound"
+      ],
+      "verified": true
+    },
+    {
+      "id": "merge.cte-inline",
+      "support": "partial",
+      "name": "Non-recursive CTEs inlined as derived tables (PG-SQL frontend); Cypher WITH → derived table",
+      "where": [
+        "tools/pg_workload_opt.py:lower_pg_select",
+        "tools/pg_workload_opt.py:_try_lower_recursive_reach_cte"
+      ],
+      "summary": "The IR has no CTE node: Cypher WITH lowers to derived tables and the PostgreSQL-SQL ingestion frontend inlines every non-recursive CTE reference as a derived table (then merge.view applies). Recursive reachability CTEs are recognised and turned into `Item.reach`.",
+      "default": "always",
+      "proved": false,
+      "proof": [],
+      "verified": true
+    },
+    {
+      "id": "merge.setop-flatten",
+      "support": "none",
+      "name": "No nested UNION flattening pass",
+      "where": [],
+      "summary": "UNION ALL trees are kept as lowered (binary `unionAll`).",
+      "verified": true
+    },
+    {
+      "id": "merge.cte-reuse",
+      "support": "partial",
+      "name": "Shared Flink views for fan-out ≥ 2 (CREATE TEMPORARY VIEW)",
+      "where": [
+        "CypherLean/Materialize/RenderDag.lean",
+        "CypherLean/Materialize/FlinkDag.lean:FlinkDag.insertPlan"
+      ],
+      "summary": "Not done for SQL output. In the streaming DAG, hash-consed nodes used by ≥ 2 consumers are emitted once as a CREATE TEMPORARY VIEW and shared (see mat.subplan-reuse).",
+      "default": "always",
+      "proved": true,
+      "proof": [
+        "CypherLean/Materialize/DagProof.lean:evalDagAt_toPlan_eq"
+      ],
+      "verified": true
+    },
+    {
+      "id": "join.elim-fk",
+      "support": "full",
+      "name": "PK–FK join elimination (joinElim, joinElimCount, joinElimTop)",
+      "where": [
+        "CypherLean/Optimize/JoinElim.lean:joinElim",
+        "CypherLean/Optimize/JoinElim.lean:elimSelectLoop",
+        "CypherLean/Optimize/Pipeline.lean:joinElimCount",
+        "CypherLean/Optimize/Pipeline.lean:joinElimTop",
+        "CypherLean/Optimize/Pipeline.lean:findLeadingElim"
+      ],
+      "summary": "Drops the join from a relationship table to an endpoint node table when only the node's key columns are read: RefIntegrity makes every edge row match one node row and ValidDb (unique node keys) makes it exactly one. Node-key refs are remapped to the edge FK columns. `joinElim` handles node positions after the edge (j > i) with exact order; `joinElimCount` (global COUNT) and `joinElimTop` (top-level, ungrouped or GROUP BY with count-only aggregates) first move a leading node table past its edge with proved adjacent swaps.",
+      "conditions": "Full FK=PK equalities in WHERE; no non-key column of the node read anywhere (items, filter, group by, nested subqueries); mapping declares the edge endpoints.",
+      "default": "always",
+      "example": "MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN a.name, b.id\n-- before\nSELECT t0.name, t2.id FROM person t0, knows t1, person t2\nWHERE t0.id = t1.src AND t1.dst = t2.id\n-- after\nSELECT t0.name, t1.dst AS id FROM person t0, knows t1 WHERE t0.id = t1.src",
+      "notes": "joinElimTop is applied in chooseTopPlan and only preserves rows up to permutation (Observes contract); joinElim/joinElimCount are exact.",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/JoinElim.lean:joinElim_sound",
+        "CypherLean/Optimize/Pipeline.lean:joinElimChecked_correct",
+        "CypherLean/Optimize/Pipeline.lean:joinElimCount_sound",
+        "CypherLean/Optimize/Pipeline.lean:joinElimTop_preRows"
+      ],
+      "verified": true
+    },
+    {
+      "id": "join.elim-outer-unique",
+      "support": "full",
+      "name": "Unused OPTIONAL branch elimination + PK–FK elimination inside LEFT JOIN",
+      "where": [
+        "CypherLean/Optimize/Passes.lean:optionalElimForMapping",
+        "CypherLean/Optimize/Passes.lean:optionalElimSql",
+        "CypherLean/Optimize/OptionalElim.lean:evalSelect_drop_unused_leftJoin",
+        "CypherLean/Optimize/LeftJoinElim.lean:leftJoinElim"
+      ],
+      "summary": "A trailing `LEFT JOIN` whose columns are never read is dropped when unique keys (mapping PKs, or a unique source key on the relationship + unique target key) prove it matches at most one row per outer row. Separately, inside a LEFT JOIN group, the endpoint node table is removed when only its key is read (FK=PK stripped from ON, keys remapped to the edge FK, NULL-padded case handled).",
+      "conditions": "At-most-one-match must follow from declared keys; items/filter/group by scoped to the prefix.",
+      "default": "always",
+      "example": "MATCH (p:Person) OPTIONAL MATCH (p)-[:WORKS_AT]->(c:Company) RETURN p.name, c.id\n-- before\nFROM person t0 LEFT JOIN (works_at t1 CROSS JOIN company t2) ON t0.id = t1.pid AND t1.cid = t2.id\n-- after (leftJoinElim)\nFROM person t0 LEFT JOIN works_at t1 ON t0.id = t1.pid   -- c.id read as t1.cid",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/OptionalElim.lean:cardAtMostOne_of_uniqueKeys",
+        "CypherLean/Optimize/OptionalElim.lean:evalSelect_drop_unused_leftJoin",
+        "CypherLean/Optimize/Passes.lean:optionalElimForMapping_sound",
+        "CypherLean/Optimize/Passes.lean:optionalElimChecked_correct",
+        "CypherLean/Optimize/LeftJoinElim.lean:leftJoinElim_sound"
+      ],
+      "verified": true
+    },
+    {
+      "id": "join.elim-self",
+      "support": "full",
+      "name": "PK self-join elimination (selfJoinElim)",
+      "where": [
+        "CypherLean/Optimize/LeftJoinElim.lean:selfJoinElim"
+      ],
+      "summary": "Two inner scans of the same node table equated on the full primary key are the same row (UniqueNodeKeys under ValidDb); the second scan is removed, the tautological PK equalities dropped, and all its columns remapped to the first.",
+      "conditions": "Both scans are inner `.item (.table t)` at the same level; full PK equality in WHERE.",
+      "default": "always",
+      "example": "MATCH (a:Person), (b:Person) WHERE a.id = b.id RETURN a.name, b.age\n-- before\nFROM person t0, person t1 WHERE t0.id = t1.id\n-- after\nFROM person t0   -- b.age read as t0.age",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/LeftJoinElim.lean:selfJoinElim_sound"
+      ],
+      "verified": true
+    },
+    {
+      "id": "join.outer-to-inner",
+      "support": "full",
+      "name": "Filtered outer-join to inner-join conversion (outerToInner)",
+      "where": [
+        "CypherLean/Optimize/OuterToInner.lean:outerToInner",
+        "CypherLean/Optimize/OuterToInner.lean:rejectsNullAt",
+        "CypherLean/Optimize/OuterToInner.lean:rewriteLeftJoins"
+      ],
+      "summary": "A `LEFT JOIN (is) ON on` becomes inner items with `on` moved into WHERE when some WHERE conjunct rejects NULL-padded rows of the joined positions under 3-valued logic. Predicates inside the OPTIONAL pattern (in ON) never trigger it.",
+      "conditions": "ON must reference only positions up to the end of the joined group.",
+      "default": "always",
+      "example": "MATCH (p:Person) OPTIONAL MATCH (p)-[:KNOWS]->(f) WHERE f.age > 30 ... WITH p, f WHERE f.age > 30\n-- before\nFROM person t0 LEFT JOIN (knows t1, person t2) ON ... WHERE t2.age > 30\n-- after\nFROM person t0, knows t1, person t2 WHERE <on> AND t2.age > 30",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/OuterToInner.lean:outerToInnerSelect_sound",
+        "CypherLean/Optimize/OuterToInner.lean:outerToInner_sound"
+      ],
+      "verified": true
+    },
+    {
+      "id": "join.full-to-left",
+      "support": "n/a",
+      "name": "No FULL OUTER JOIN in Cypher or the IR",
+      "where": [],
+      "summary": "Cypher has no full outer join; the Sql IR has only inner items and LEFT JOIN.",
+      "verified": true
+    },
+    {
+      "id": "join.semi-reduce",
+      "support": "partial",
+      "name": "Trail enumeration → key reachability when only existence/distinct keys are observed",
+      "where": [
+        "CypherLean/Optimize/ReachExists.lean:reachExists",
+        "CypherLean/Optimize/ReachDistinct.lean:reachExistsExt",
+        "CypherLean/Optimize/ReachDistinct.lean:reachCountDistinct",
+        "CypherLean/Optimize/ReachDistinct.lean:reachDistinctTop"
+      ],
+      "summary": "The graph analogue of semi-join reduction: when only existence or distinct endpoints of a variable-length pattern are observed, the multiplicity-preserving trail enumeration is replaced by a deduplicated reachability relation (see rec.reach). No general join → semi-join conversion for ordinary joins.",
+      "default": "always",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/ReachExists.lean:reachExists_sound",
+        "CypherLean/Optimize/ReachDistinct.lean:reachExistsExt_sound",
+        "CypherLean/Optimize/ReachDistinct.lean:reachCountDistinct_sound",
+        "CypherLean/Optimize/ReachDistinct.lean:reachDistinctTop_preRows"
+      ],
+      "gap": "Ordinary inner joins under DISTINCT/EXISTS could become EXISTS semi-joins by reusing the ReachDistinct Observes-under-DISTINCT argument and DistinctTopK uniqueness facts.",
+      "verified": true
+    },
+    {
+      "id": "join.empty-prune",
+      "support": "partial",
+      "name": "Provably-empty trails replaced by empty tables; contradictions → WHERE FALSE",
+      "where": [
+        "CypherLean/Optimize/Passes.lean:recTrailReduceSql",
+        "CypherLean/Optimize/SchemaShapes.lean:unchainedTrails",
+        "CypherLean/Lower.lean:lowerVarHop",
+        "CypherLean/Optimize/ConstProp.lean:constPropFilter"
+      ],
+      "summary": "Recursive trails over relationships declared `unchained` (or whose near/far labels differ) with minDepth ≥ 2 lower to an empty derived table; contradictions make a WHERE FALSE. Emptiness is not propagated further through joins/unions; the target DB short-circuits.",
+      "default": "always",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/Passes.lean:recTrailReduceSql_sound",
+        "CypherLean/Proof/VarHop.lean:row_var_disjoint_empty",
+        "CypherLean/Optimize/ConstProp.lean:constProp_sound"
+      ],
+      "gap": "A bottom-up pass replacing any SELECT with `WHERE FALSE` (and inner joins over it) by an empty derived table would follow directly from holdsAll = false and the existing transformBottomUp soundness lemmas.",
+      "verified": true
+    },
+    {
+      "id": "join.cross-to-inner",
+      "support": "full",
+      "name": "WHERE conjuncts placed into INNER JOIN ... ON at render (planJoinPredicates)",
+      "where": [
+        "CypherLean/Optimize/InnerJoin.lean:planJoinPredicates",
+        "CypherLean/Optimize/InnerJoin.lean:placeJoinPredicates",
+        "CypherLean/Render.lean",
+        "CypherLean/Sql/Portable.lean"
+      ],
+      "summary": "The IR is a FROM list plus one WHERE; the renderer pairs each FROM item with every conjunct that reads it and only earlier items, emitting `INNER JOIN ... ON` instead of `CROSS JOIN` + WHERE. LEFT JOIN groups keep their own ON.",
+      "default": "always",
+      "example": "-- IR\nFROM person t0, knows t1 WHERE t0.id = t1.src\n-- rendered\nFROM person t0 INNER JOIN knows t1 ON t0.id = t1.src",
+      "notes": "Proof is about the physical FROM semantics evalJoinedFroms; the final text rendering is unverified.",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/InnerJoin.lean:placeJoinPredicates_sound",
+        "CypherLean/Optimize/InnerJoin.lean:planJoinPredicates_sound"
+      ],
+      "verified": true
+    },
+    {
+      "id": "join.redundant-distinct",
+      "support": "full",
+      "name": "Redundant DISTINCT elimination (distinctElim)",
+      "where": [
+        "CypherLean/Optimize/DistinctTopK.lean:distinctElim"
+      ],
+      "summary": "Drops `SELECT DISTINCT` when rows are provably duplicate-free: global aggregation (one row), GROUP BY whose keys are all projected directly, or a single node-table scan projecting the full primary key.",
+      "default": "always",
+      "example": "MATCH (p:Person) RETURN DISTINCT p.id, p.name\n-- before\nSELECT DISTINCT t0.id, t0.name FROM person t0\n-- after\nSELECT t0.id, t0.name FROM person t0",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/DistinctTopK.lean:distinctElimSelect_sound",
+        "CypherLean/Optimize/DistinctTopK.lean:distinctElim_sound"
+      ],
+      "verified": true
+    },
+    {
+      "id": "order.dp",
+      "support": "none",
+      "name": "No DP enumeration",
+      "where": [],
+      "summary": "Join ordering is greedy (Cost.lean:joinChoice); the target DB re-plans anyway.",
+      "gap": "A DP enumerator could plug into the existing JoinChooser interface (PlanChoice.join) without new proofs, since joinOrder*_sound / joinOrderTop_answers hold for every permutation.",
+      "verified": true
+    },
+    {
+      "id": "order.greedy",
+      "support": "full",
+      "name": "Greedy stats-driven join order (joinChoice) applied via proved adjacent swaps",
+      "where": [
+        "CypherLean/Optimize/Cost.lean:Statistics.joinChoice",
+        "CypherLean/Optimize/JoinOrder.lean:joinOrderTop",
+        "CypherLean/Optimize/JoinOrder.lean:joinOrderExists",
+        "CypherLean/Optimize/JoinOrder.lean:joinOrderCount",
+        "CypherLean/Optimize/JoinOrder.lean:swapsSelect"
+      ],
+      "summary": "Start with the table with the fewest rows after its own conjuncts, then repeatedly add the table giving the smallest estimated join; cross products go last. The permutation is realised as adjacent swaps that rewrite every column reference (incl. nested subqueries). Applied inside EXISTS (exact), under global COUNT (exact), and at the outermost SELECT (rows preserved up to permutation, i.e. the openCypher unspecified-order contract / ORDER BY ties).",
+      "conditions": "Only base-table FROM lists (no LATERAL/derived/LEFT JOIN in the reordered SELECT); needs row counts for every table, else written order is kept. Top-level reorder only in chooseTopPlan.",
+      "default": "cost-based (only with --statistics)",
+      "notes": "Correctness is proved for every chooser, so the unproved cost model can only affect speed. Observable-order proof assumes Scalar.OrderLaws (total preorder), not yet discharged for the production scalar.",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/JoinOrder.lean:joinOrderExists_sound",
+        "CypherLean/Optimize/JoinOrder.lean:joinOrderCount_sound",
+        "CypherLean/Optimize/JoinOrder.lean:joinOrderTop_answers",
+        "CypherLean/Optimize/OrderContract.lean:joinOrderTop_observes",
+        "CypherLean/Optimize/Pipeline.lean:chooseTopPlan_observes"
+      ],
+      "verified": true
+    },
+    {
+      "id": "order.genetic",
+      "support": "none",
+      "name": "No randomized search",
+      "where": [],
+      "summary": "",
+      "verified": true
+    },
+    {
+      "id": "order.outer-reorder",
+      "support": "none",
+      "name": "No reordering across LEFT JOIN / semi / anti joins",
+      "where": [],
+      "summary": "Only base tables of an inner FROM list are permuted.",
+      "gap": "JoinOrder's SwapRel / swapSelect machinery could be extended to swap an inner table past a LEFT JOIN group that does not reference it (ROADMAP lists joins next to LATERAL items as next).",
+      "verified": true
+    },
+    {
+      "id": "order.bushy",
+      "support": "none",
+      "name": "Left-deep only",
+      "where": [],
+      "summary": "",
+      "verified": true
+    },
+    {
+      "id": "order.cardinality",
+      "support": "partial",
+      "name": "Selectivity from MCV / equi-depth histograms / NDV / null counts",
+      "where": [
+        "CypherLean/Optimize/Cost.lean:Scope.selectivity",
+        "CypherLean/Optimize/Cost.lean:Scope.compareSel",
+        "CypherLean/Optimize/Cost.lean:eqRows",
+        "CypherLean/Optimize/Cost.lean:histogramBelow",
+        "CypherLean/Optimize/Cost.lean:Scope.prefixRows?"
+      ],
+      "summary": "Equality with a literal uses its `frequent` count or spreads remaining rows over remaining distinct values; ranges interpolate the equi-depth histogram; col=col divides by the larger NDV; IS NULL uses null counts; AND multiplies, OR uses inclusion–exclusion; unknown = 0.5. Feeds join order, magic-seeding and reach-direction choices.",
+      "conditions": "Only when a statistics document is supplied (validated against the mapping).",
+      "default": "cost-based (only with --statistics)",
+      "notes": "Unproved by design: PlanChoice only selects among plans already proved equivalent.",
+      "proved": false,
+      "proof": [],
+      "verified": true
+    },
+    {
+      "id": "order.hints",
+      "support": "partial",
+      "name": "Written order kept when stats are absent; PlanChoice can be supplied by the caller",
+      "where": [
+        "CypherLean/Optimize/Pipeline.lean:PlanChoice",
+        "CypherLean/Optimize/Cost.lean:Statistics.planChoice"
+      ],
+      "summary": "Without statistics the join order is the pattern order as written (identity chooser). `PlanChoice` (join order, magic seeding, reach direction) is an explicit parameter of optimizeWith, so callers can force choices; there is no hint syntax in Cypher queries.",
+      "default": "identity order unless statistics are given",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/Pipeline.lean:optimizeWith_correct"
+      ],
+      "verified": true
+    },
+    {
+      "id": "phys.join-algo",
+      "support": "partial",
+      "name": "Shape SQL so the target can pick hash semi/anti joins; magic-vs-LATERAL (set-at-a-time vs nested-loop) choice",
+      "where": [
+        "CypherLean/Optimize/ExistsSemijoin.lean:simplifyExistsSub",
+        "CypherLean/Optimize/Cost.lean:Statistics.magicChoice"
+      ],
+      "summary": "We do not pick physical operators, but two passes exist only to steer them: removing LIMIT from non-recursive EXISTS so PostgreSQL can use Hash Semi/Anti Join, and choosing between per-row LATERAL recursion (nested-loop style, early stop under LIMIT) and one set-at-a-time seeded recursion (MagicSets) by estimated cost.",
+      "default": "always / cost-based with --statistics",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/ExistsSemijoin.lean:existsSemijoin_sound",
+        "CypherLean/Optimize/MagicSets.lean:magicSets_sound"
+      ],
+      "verified": true
+    },
+    {
+      "id": "phys.build-side",
+      "support": "n/a",
+      "name": "Hash build side: delegated to the target engine",
+      "where": [],
+      "summary": "cypher-lean emits SQL (or Flink SQL) text; physical operator selection is done by PostgreSQL/DuckDB/Trino/Flink after us.",
+      "verified": true
+    },
+    {
+      "id": "phys.runtime-filter",
+      "support": "n/a",
+      "name": "Runtime filters: delegated to the target engine",
+      "where": [],
+      "summary": "cypher-lean emits SQL (or Flink SQL) text; physical operator selection is done by PostgreSQL/DuckDB/Trino/Flink after us.",
+      "verified": true
+    },
+    {
+      "id": "phys.partitionwise",
+      "support": "n/a",
+      "name": "Partition-wise join/agg: delegated to the target engine",
+      "where": [],
+      "summary": "cypher-lean emits SQL (or Flink SQL) text; physical operator selection is done by PostgreSQL/DuckDB/Trino/Flink after us.",
+      "verified": true
+    },
+    {
+      "id": "phys.memoize",
+      "support": "n/a",
+      "name": "Memoize: delegated to the target engine",
+      "where": [],
+      "summary": "cypher-lean emits SQL (or Flink SQL) text; physical operator selection is done by PostgreSQL/DuckDB/Trino/Flink after us.",
+      "verified": true
+    },
+    {
+      "id": "phys.parallel",
+      "support": "n/a",
+      "name": "Parallel plans: delegated to the target engine",
+      "where": [],
+      "summary": "cypher-lean emits SQL (or Flink SQL) text; physical operator selection is done by PostgreSQL/DuckDB/Trino/Flink after us.",
+      "verified": true
+    },
+    {
+      "id": "phys.adaptive",
+      "support": "n/a",
+      "name": "Adaptive execution: delegated to the target engine",
+      "where": [],
+      "summary": "cypher-lean emits SQL (or Flink SQL) text; physical operator selection is done by PostgreSQL/DuckDB/Trino/Flink after us.",
+      "verified": true
+    },
+    {
+      "id": "phys.vectorize",
+      "support": "n/a",
+      "name": "Vectorized / compiled execution: delegated to the target engine",
+      "where": [],
+      "summary": "cypher-lean emits SQL (or Flink SQL) text; physical operator selection is done by PostgreSQL/DuckDB/Trino/Flink after us.",
+      "verified": true
+    },
+    {
+      "id": "phys.distribution",
+      "support": "n/a",
+      "name": "Distribution / exchange placement: delegated to the target engine",
+      "where": [],
+      "summary": "cypher-lean emits SQL (or Flink SQL) text; physical operator selection is done by PostgreSQL/DuckDB/Trino/Flink after us.",
+      "verified": true
+    },
+    {
+      "id": "phys.bka-mrr",
+      "support": "partial",
+      "name": "Batch-key access hints (`= ANY($ids)` DataLoader batches) drive JSONB rollup sinks",
+      "where": [
+        "CypherLean/Statistics.lean:BatchAccessStats",
+        "CypherLean/Materialize/Split.lean:pullBatchAnyFromDerived",
+        "CypherLean/Materialize/FlinkDag.lean:coalesceBatchGroupSinks"
+      ],
+      "summary": "Not a physical operator; workload `batches` hints (expected batch size per key column) tell the materializer that queries are called with key batches, so it pre-aggregates per key into JSONB rollups that the residual query reads with one index probe per key (see mat.batch-rollup).",
+      "default": "only with Statistics.batches hints",
+      "proved": false,
+      "proof": [],
+      "verified": true
+    },
+    {
+      "id": "agg.eager",
+      "support": "full",
+      "name": "Eager aggregation below a PK–FK join (eagerAggTop)",
+      "where": [
+        "CypherLean/Optimize/ColumnPrune.lean:eagerAggTop",
+        "CypherLean/Optimize/ColumnPrune.lean:eagerAggSelect"
+      ],
+      "summary": "For a grouped query joining node table N to edge table E on PK=FK, grouping on N's columns and aggregating E's columns: push `GROUP BY fk` into a derived subquery over E first, then join N once per group.",
+      "conditions": "No non-key filters on N; top-level (inside chooseTopPlan); count/sum-style aggregates over edge columns.",
+      "default": "always",
+      "example": "MATCH (p:Person)-[k:KNOWS]->() RETURN p.name, count(*) AS n\n-- before\nSELECT t0.name, count(*) FROM person t0, knows t1 WHERE t0.id = t1.src GROUP BY t0.id, t0.name\n-- after\nSELECT t0.name, g.n FROM (SELECT src, count(*) AS n FROM knows GROUP BY src) g, person t0\nWHERE t0.id = g.src",
+      "notes": "Preserves pre-sort rows up to permutation (Observes), under ValidDb + RefIntegrity.",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/ColumnPrune.lean:eagerAggSelect_preRows",
+        "CypherLean/Optimize/ColumnPrune.lean:eagerAggTop_preRows",
+        "CypherLean/Optimize/Pipeline.lean:chooseTopPlan_answers"
+      ],
+      "verified": true
+    },
+    {
+      "id": "agg.pullup",
+      "support": "none",
+      "name": "No aggregate pull-up",
+      "where": [],
+      "summary": "",
+      "verified": true
+    },
+    {
+      "id": "agg.two-phase",
+      "support": "partial",
+      "name": "Partial aggregation in Flink + residual rollup (AVG → SUM/COUNT, COUNT → SUM)",
+      "where": [
+        "CypherLean/Materialize/Split.lean:decomposeAggItem",
+        "CypherLean/Materialize/Split.lean:stripRollupAgg"
+      ],
+      "summary": "When an aggregate query is materialized, Flink computes partial aggregates per (window/parameter/group) key and the residual SQL rolls them up: COUNT → SUM of partial counts, SUM → SUM, MIN/MAX → MIN/MAX, AVG → SUM(sum)/SUM(count) with NULL for zero count. Rollup wrappers are stripped when the residual reads exactly one row per group. Flink's own TWO_PHASE local-global is enabled via config SETs.",
+      "default": "when an aggregate query is materialized",
+      "example": "SELECT customer_id, AVG(amount) FROM orders GROUP BY customer_id\n-- Flink sink\nSELECT customer_id, SUM(amount) AS __avg_sum_1, COUNT(amount) AS __avg_cnt_1 ... GROUP BY customer_id\n-- residual (PG)\nSELECT customer_id, CASE WHEN SUM(__avg_cnt_1)=0 THEN NULL\n  ELSE SUM(__avg_sum_1)/SUM(__avg_cnt_1) END FROM mat_0 GROUP BY customer_id",
+      "notes": "COUNT/SUM rollup lemmas over window partitions are proved; AVG/MIN/MAX decomposition and decomposeAggItem itself are not.",
+      "proved": "partial",
+      "proof": [
+        "CypherLean/Materialize/Proof.lean:tumble_count_rollup_eq",
+        "CypherLean/Materialize/Proof.lean:tumble_count_nonnull_rollup_eq",
+        "CypherLean/Materialize/Proof.lean:tumble_int_sum_rollup_eq",
+        "CypherLean/Materialize/Proof.lean:groupBy_flatten_perm"
+      ],
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-split",
+      "support": "partial",
+      "name": "Flink distinct-agg split enabled when COUNT DISTINCT is materialized",
+      "where": [
+        "FlinkWorkload.lean"
+      ],
+      "summary": "No own rewrite; the workload driver emits `table.optimizer.distinct-agg.split.enabled` when any materialized aggregate has COUNT(DISTINCT), delegating the split to Flink.",
+      "default": "automatic config",
+      "proved": false,
+      "proof": [],
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-reduce",
+      "support": "full",
+      "name": "PK GROUP BY minimization (minimizePkGroupBy)",
+      "where": [
+        "CypherLean/Optimize/ColumnPrune.lean:minimizePkGroupBy"
+      ],
+      "summary": "When GROUP BY contains every primary-key column of a node-table scan, other non-key columns of that scan in GROUP BY are functionally determined by the key (ValidDb) and are dropped from GROUP BY.",
+      "conditions": "Dropped columns must not be otherwise referenced in a way that needs them as keys.",
+      "default": "always",
+      "example": "-- before\nGROUP BY t0.id, t0.name, t0.age\n-- after\nGROUP BY t0.id",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/ColumnPrune.lean:minimizePkGroupByOnSelect_sound",
+        "CypherLean/Optimize/ColumnPrune.lean:minimizePkGroupBy_sound"
+      ],
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-elim",
+      "support": "partial",
+      "name": "DISTINCT dropped when input already unique (distinctElim)",
+      "where": [
+        "CypherLean/Optimize/DistinctTopK.lean:distinctElim"
+      ],
+      "summary": "Only DISTINCT is removed (see join.redundant-distinct); GROUP BY over an already-unique input is not removed.",
+      "default": "always",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/DistinctTopK.lean:distinctElim_sound"
+      ],
+      "gap": "Same key-uniqueness facts used by distinctElim (UniqueNodeKeys under ValidDb) would justify replacing GROUP BY pk with per-row aggregate evaluation.",
+      "verified": true
+    },
+    {
+      "id": "agg.minmax-index",
+      "support": "n/a",
+      "name": "Target engine",
+      "where": [],
+      "summary": "Index-based MIN/MAX is the target's job.",
+      "verified": true
+    },
+    {
+      "id": "agg.reuse",
+      "support": "partial",
+      "name": "Merge aggregate lists of identical upsert/tumble aggregates across queries",
+      "where": [
+        "CypherLean/Materialize/FlinkDag.lean:tryCoalesceSink"
+      ],
+      "summary": "Only across queries in the streaming DAG: two upsert aggregates with the same input and key set merge into one sink with the union of aggregate columns; identical partial aggregates in merged tumble windows are deduplicated.",
+      "default": "always in flink-workload",
+      "proved": false,
+      "proof": [],
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-to-groupby",
+      "support": "partial",
+      "name": "Streaming SELECT DISTINCT → keyed upsert aggregate; Cypher UNION → DISTINCT over UNION ALL",
+      "where": [
+        "CypherLean/Materialize/Split.lean:splitSelectCore",
+        "CypherLean/Lower.lean:unionResult"
+      ],
+      "summary": "In the materializer, SELECT DISTINCT becomes an `upsertAgg` with no aggregates keyed by all projected columns (when non-null and not from a LEFT JOIN). In lowering, Cypher UNION is SELECT DISTINCT over a UNION ALL derived table.",
+      "default": "always",
+      "proved": false,
+      "proof": [],
+      "verified": true
+    },
+    {
+      "id": "agg.grouping-sets",
+      "support": "n/a",
+      "name": "No grouping sets in Cypher",
+      "where": [],
+      "summary": "",
+      "verified": true
+    },
+    {
+      "id": "agg.filter-extract",
+      "support": "partial",
+      "name": "Aggregate FILTER (WHERE) lowered for Flink",
+      "where": [
+        "tools/pg_workload_opt.py:_lower_expr",
+        "CypherLean/Materialize/RenderPlainPg.lean:renderExpr"
+      ],
+      "summary": "PostgreSQL workload ingestion lowers FILTER to a conditional aggregate argument for supported aggregates. This is normalization for the materializer, not a general predicate-pushdown pass.",
+      "default": "always in flink-workload",
+      "proved": false,
+      "proof": [],
+      "verified": true
+    },
+    {
+      "id": "agg.streaming",
+      "support": "n/a",
+      "name": "Target engine",
+      "where": [],
+      "summary": "",
+      "verified": true
+    },
+    {
+      "id": "agg.const-keys",
+      "support": "none",
+      "name": "No constant-key removal",
+      "where": [],
+      "summary": "GROUP BY literals are wrapped as `COALESCE(lit, NULL)` at render so PostgreSQL doesn't read them as ordinals; they are not removed.",
+      "verified": true
+    },
+    {
+      "id": "sort.elim",
+      "support": "none",
+      "name": "No sort elimination",
+      "where": [],
+      "summary": "",
+      "verified": true
+    },
+    {
+      "id": "sort.limit-pushdown",
+      "support": "full",
+      "name": "Top-K pushdown into UNION ALL branches (unionTopK)",
+      "where": [
+        "CypherLean/Optimize/DistinctTopK.lean:unionTopK",
+        "CypherLean/Optimize/Pipeline.lean:chooseTopPlan"
+      ],
+      "summary": "Under an outer `SELECT ... ORDER BY ... LIMIT k` over a UNION ALL derived table, each branch gets `ORDER BY ... LIMIT offset+k`.",
+      "conditions": "Outer has no DISTINCT/WHERE/GROUP BY; outer ORDER BY keys map directly to UNION ALL output columns; branches unwindowed.",
+      "default": "always",
+      "example": "MATCH (p:Person) RETURN p.name AS n UNION ALL MATCH (c:Company) RETURN c.name AS n ORDER BY n LIMIT 10\n-- after\nSELECT * FROM (\n  (SELECT name AS n FROM person ORDER BY n LIMIT 10)\n  UNION ALL (SELECT name AS n FROM company ORDER BY n LIMIT 10)) u\nORDER BY n LIMIT 10",
+      "notes": "Proved up to ties (Observes) assuming Scalar.OrderLaws.",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/DistinctTopK.lean:unionTopK_answers",
+        "CypherLean/Optimize/DistinctTopK.lean:unionTopK_observes"
+      ],
+      "verified": true
+    },
+    {
+      "id": "sort.topn",
+      "support": "partial",
+      "name": "ORDER BY ... LIMIT K → streaming Top-N sink (Flink)",
+      "where": [
+        "CypherLean/Materialize/Split.lean:splitSelectCore"
+      ],
+      "summary": "SQL output leaves Top-N to the target. In the materializer, ORDER BY ... LIMIT K (K ≤ 200) becomes a Flink Top-N (ROW_NUMBER ≤ K) with parameter-equality columns as PARTITION BY (see stream.topn).",
+      "default": "config: pushTopN (default on in flink-workload)",
+      "proved": "partial",
+      "proof": [
+        "CypherLean/Materialize/DagProof.lean:inferMeta_topN_upsert_pk"
+      ],
+      "verified": true
+    },
+    {
+      "id": "sort.incremental",
+      "support": "n/a",
+      "name": "Target engine",
+      "where": [],
+      "summary": "",
+      "verified": true
+    },
+    {
+      "id": "sort.subquery-drop",
+      "support": "partial",
+      "name": "ORDER BY dropped inside EXISTS",
+      "where": [
+        "CypherLean/Optimize/ExistsSemijoin.lean:simplifyExistsSub"
+      ],
+      "summary": "ORDER BY (and DISTINCT) inside EXISTS subqueries is removed. Elsewhere, ORDER BY is only emitted where Cypher requires it (lowering re-applies it on outer projections).",
+      "default": "always",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/ExistsSemijoin.lean:existsSemijoin_sound"
+      ],
+      "verified": true
+    },
+    {
+      "id": "sort.key-reduce",
+      "support": "none",
+      "name": "No sort-key reduction",
+      "where": [],
+      "summary": "",
+      "verified": true
+    },
+    {
+      "id": "setop.union-distinct",
+      "support": "none",
+      "name": "UNION always lowered as DISTINCT over UNION ALL",
+      "where": [],
+      "summary": "No disjointness reasoning to drop the DISTINCT.",
+      "gap": "distinctElim's uniqueness facts plus disjoint label discriminators (ConstProp litsConflict) could prove branches disjoint and unique.",
+      "verified": true
+    },
+    {
+      "id": "setop.intersect-except-join",
+      "support": "n/a",
+      "name": "No INTERSECT/EXCEPT in Cypher",
+      "where": [],
+      "summary": "",
+      "verified": true
+    },
+    {
+      "id": "setop.merge",
+      "support": "none",
+      "name": "No set-op merging",
+      "where": [],
+      "summary": "",
+      "verified": true
+    },
+    {
+      "id": "setop.agg-pushdown",
+      "support": "partial",
+      "name": "LIMIT/ORDER pushed into UNION ALL branches; filters pushed into branches",
+      "where": [
+        "CypherLean/Optimize/DistinctTopK.lean:unionTopK",
+        "CypherLean/Optimize/DerivedFlatten.lean:pushdownDerivedFilter"
+      ],
+      "summary": "Top-K (sort.limit-pushdown) and WHERE conjuncts (pred.pushdown-setop) are pushed into branches; aggregates are not. In the materializer each UNION ALL branch is registered as its own query in the shared DAG.",
+      "default": "always",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/DistinctTopK.lean:unionTopK_answers",
+        "CypherLean/Optimize/DerivedFlatten.lean:pushdownDerivedFilter_sound"
+      ],
+      "verified": true
+    },
+    {
+      "id": "win.merge",
+      "support": "n/a",
+      "name": "No window functions",
+      "where": [],
+      "summary": "Cypher has no window functions and the Sql IR has no window operator.",
+      "verified": true
+    },
+    {
+      "id": "win.to-agg",
+      "support": "n/a",
+      "name": "No window functions",
+      "where": [],
+      "summary": "Cypher has no window functions and the Sql IR has no window operator.",
+      "verified": true
+    },
+    {
+      "id": "win.prune",
+      "support": "n/a",
+      "name": "No window functions",
+      "where": [],
+      "summary": "Cypher has no window functions and the Sql IR has no window operator.",
+      "verified": true
+    },
+    {
+      "id": "win.topn",
+      "support": "partial",
+      "name": "DISTINCT ON / ROW_NUMBER → Flink Top-N / dedup",
+      "where": [
+        "CypherLean/Materialize/Split.lean:matchDistinctStreamView",
+        "CypherLean/Materialize/Split.lean:splitSelectCore"
+      ],
+      "summary": "Materializer only: `DISTINCT ON (k) ... ORDER BY k, t` becomes Top-N(1) per k; `(SELECT DISTINCT * FROM stream)` becomes a keep-last ROW_NUMBER dedup feeding a temporal join (see stream.dedup).",
+      "default": "always in flink-workload (bounded-state guards apply)",
+      "proved": "partial",
+      "proof": [
+        "CypherLean/Materialize/DagProof.lean:inferMeta_dedup_versionedView",
+        "CypherLean/Materialize/Analyze.lean:postgresUpsert_eq_flinkDedup_of_ordered"
+      ],
+      "verified": true
+    },
+    {
+      "id": "access.index-scan",
+      "support": "partial",
+      "name": "Auto-index DDL for materialized sinks; COLLATE \"C\" text keys",
+      "where": [
+        "CypherLean/Materialize/RenderFlink.lean:renderPostgresSinkIndexes",
+        "CypherLean/Materialize/RenderFlink.lean:renderPostgresSinkDDL",
+        "CypherLean/Render.lean"
+      ],
+      "summary": "We don't pick access paths, but the materializer emits index DDL for every sink table (composite index on ≥2 filter/group columns, single-column index when not the leading PK, ORDER BY…LIMIT index for unfiltered top-K) and declares TEXT columns COLLATE \"C\" so B-tree lookups apply; Cypher IN renders as `x::T COLLATE \"C\" = ANY(...)` for the same reason. Index metadata in the stats document also lowers the cost of a reach direction whose lookup columns are indexed.",
+      "default": "always for materialized sinks",
+      "proved": false,
+      "proof": [],
+      "verified": true
+    },
+    {
+      "id": "access.index-only",
+      "support": "n/a",
+      "name": "Index-only scan: target engine",
+      "where": [],
+      "summary": "Access paths are chosen by the target database.",
+      "verified": true
+    },
+    {
+      "id": "access.bitmap",
+      "support": "n/a",
+      "name": "Bitmap / index merge: target engine",
+      "where": [],
+      "summary": "Access paths are chosen by the target database.",
+      "verified": true
+    },
+    {
+      "id": "access.skip-scan",
+      "support": "n/a",
+      "name": "Skip scan: target engine",
+      "where": [],
+      "summary": "Access paths are chosen by the target database.",
+      "verified": true
+    },
+    {
+      "id": "access.icp",
+      "support": "n/a",
+      "name": "Index condition pushdown: target engine",
+      "where": [],
+      "summary": "Access paths are chosen by the target database.",
+      "verified": true
+    },
+    {
+      "id": "access.partition-prune",
+      "support": "n/a",
+      "name": "Partition pruning: target engine",
+      "where": [],
+      "summary": "Access paths are chosen by the target database.",
+      "verified": true
+    },
+    {
+      "id": "access.zonemap",
+      "support": "n/a",
+      "name": "Zone maps: target engine",
+      "where": [],
+      "summary": "Access paths are chosen by the target database.",
+      "verified": true
+    },
+    {
+      "id": "access.sample",
+      "support": "n/a",
+      "name": "Sampling: target engine",
+      "where": [],
+      "summary": "Access paths are chosen by the target database.",
+      "verified": true
+    },
+    {
+      "id": "rec.semi-naive",
+      "support": "n/a",
+      "name": "Recursive evaluation strategy is the target's (PostgreSQL WITH RECURSIVE is semi-naive)",
+      "where": [],
+      "summary": "cypher-lean emits WITH RECURSIVE (UNION ALL for trails, UNION for reachability); the iteration itself runs in the target engine.",
+      "verified": true
+    },
+    {
+      "id": "rec.pred-pushdown",
+      "support": "full",
+      "name": "Recursive predicate pushdown of hop-invariant keys (recPushdown → keyFilters)",
+      "where": [
+        "CypherLean/Optimize/RecPushdown.lean:recPushdown",
+        "CypherLean/Sql.lean:Item.recTrail"
+      ],
+      "summary": "When a key coordinate is preserved across every edge (near[idx] = far[idx], e.g. a tenant column in a composite (tenant, id) key), an outer equality on the target's key coordinate is pushed into the recursion's `keyFilters`: it filters the base case, the edge scan and the target scan of every step, and is removed from the outer WHERE.",
+      "conditions": "Equality with an expression independent of the trail; key coordinate must be invariant by mapping. Magic seeds also receive repeatable outer prefix filters (subq.magic-decorrelate).",
+      "default": "always",
+      "example": "MATCH (a:Person)-[:KNOWS*1..]->(b:Person) WHERE b.tenant = 42 RETURN b.name\n-- before: WHERE t1.\"t.tenant\" = 42 outside the CTE\n-- after\nWITH RECURSIVE __rec AS (\n  SELECT ... WHERE <src>.tenant = 42\n  UNION ALL SELECT ... FROM __rec _r JOIN knows _e ON ... AND _e.tenant = 42\n            JOIN person _t ON ... AND _t.tenant = 42 ...)",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/RecPushdown.lean:recPushdown_sound",
+        "CypherLean/Optimize/RecTrailReduce.lean:recTrailStep_gt_avail"
+      ],
+      "verified": true
+    },
+    {
+      "id": "rec.magic-sets",
+      "support": "full",
+      "name": "Magic-set seeding (forward) and target-seeded reverse magic recursion",
+      "where": [
+        "CypherLean/Optimize/MagicSets.lean:magicSets",
+        "CypherLean/Optimize/ReverseMagic.lean:reverseMagicTop",
+        "CypherLean/Optimize/ReverseMagic.lean:reverseMagicSelect"
+      ],
+      "summary": "Forward: the recursion is seeded with SELECT DISTINCT origin keys from the filtered FROM prefix and run once set-at-a-time (subq.magic-decorrelate). Reverse: when the target `b` is filtered and the source is not, the trail is seeded from the filtered targets and walked far→near, then joined back to `a` and `b` on primary keys; trail reversal is a bijection on edge-distinct trails so multiplicities match.",
+      "conditions": "Reverse: self-loop edge table on one node table with unique labels, filter on target only; applied at the top level in chooseTopPlan (rows preserved up to permutation).",
+      "default": "always (forward; cost-gated with stats) / always when eligible (reverse)",
+      "example": "MATCH (a:Person)-[:FOLLOWS*1..]->(b:Person) WHERE b.name = 'Bob' RETURN a.name\n-- after (reverse)\nWITH RECURSIVE __rec AS (\n  SELECT 0, ARRAY[], id AS src, id AS b_id FROM person WHERE name = 'Bob'\n  UNION ALL\n  SELECT _r._depth+1, ..., _e.src, _r.b_id FROM __rec _r JOIN follows _e ON _r.src = _e.dst\n  WHERE NOT (_e.eid = ANY(_r._visited)))\nSELECT a.name FROM __rec r JOIN person a ON a.id = r.src WHERE r._depth >= 1",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/MagicSets.lean:magicSets_sound",
+        "CypherLean/Optimize/ReverseMagic.lean:reverseMagicSelect_preRows",
+        "CypherLean/Optimize/ReverseMagic.lean:reverseMagicTop_preRows"
+      ],
+      "verified": true
+    },
+    {
+      "id": "rec.reach",
+      "support": "full",
+      "name": "Trail enumeration → deduplicated reachability (reachExists, reachExistsExt, reachCountDistinct, reachDistinctTop)",
+      "where": [
+        "CypherLean/Optimize/ReachExists.lean:reachExists",
+        "CypherLean/Optimize/ReachDistinct.lean:reachExistsExt",
+        "CypherLean/Optimize/ReachDistinct.lean:reachCountDistinct",
+        "CypherLean/Optimize/ReachDistinct.lean:reachDistinctTop",
+        "CypherLean/Sql.lean:Item.reach"
+      ],
+      "summary": "Edge-distinct trail enumeration (exponential on cyclic graphs, `WITH RECURSIVE ... UNION ALL` with a visited-edge array) is replaced by `Item.reach`: `WITH RECURSIVE ... UNION` over keys that stops when no new key appears. Applied when only existence or distinct endpoints are observable: key-only EXISTS, filtered EXISTS (+ one target-table join), `*0..` EXISTS (depth-0 OR reach), global COUNT(DISTINCT), and top-level SELECT DISTINCT.",
+      "conditions": "Trail starts at depth 1 (or 0 for the *0.. variant), no prior history, no pushed keyFilters; edge table and its id declared by an edge mapping (so an edge id determines its row on ValidDb).",
+      "default": "always",
+      "example": "MATCH (a:Person {id:1})-[:KNOWS*1..]->(b) RETURN DISTINCT b.id\n-- before: WITH RECURSIVE __rec(_depth,_visited,...) ... UNION ALL ... WHERE NOT (eid = ANY(_visited))\n-- after\nWITH RECURSIVE __reach(\"t.id\") AS (\n  SELECT _e.dst FROM knows _e WHERE _e.src = 1\n  UNION\n  SELECT _e.dst FROM __reach _r JOIN knows _e ON _r.\"t.id\" = _e.src)\nSELECT DISTINCT \"t.id\" FROM __reach",
+      "notes": "Exponential → polynomial. reachDistinctTop is applied in chooseTopPlan (rows up to permutation); the others are exact.",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/ReachExists.lean:exists_evalRecTrail_iff_evalReach",
+        "CypherLean/Optimize/ReachExists.lean:reachExists_sound",
+        "CypherLean/Optimize/ReachDistinct.lean:reachExistsExt_sound",
+        "CypherLean/Optimize/ReachDistinct.lean:reachCountDistinct_sound",
+        "CypherLean/Optimize/ReachDistinct.lean:reachDistinctTop_preRows"
+      ],
+      "verified": true
+    },
+    {
+      "id": "rec.direction",
+      "support": "full",
+      "name": "Reachability direction choice (reachDirection) + reverse magic for trails",
+      "where": [
+        "CypherLean/Optimize/ReachDirection.lean:reachDirection",
+        "CypherLean/Optimize/Cost.lean:Statistics.reachChoice",
+        "CypherLean/Optimize/Cost.lean:Statistics.reachCost",
+        "CypherLean/Optimize/Cost.lean:Statistics.startDegree"
+      ],
+      "summary": "A reachability EXISTS with both endpoints bound can be asked backwards from the target along reversed edges. The choice is per relationship table from stats: start degree (MCV/histogram of the key value, else average degree), deduplicated walk work, plus a scan penalty when the lookup columns are not indexed. Never changes results.",
+      "conditions": "Relationship endpoints both mapped to the trail's node table and key.",
+      "default": "forward unless statistics say backward is cheaper",
+      "example": "-- forward\nEXISTS (SELECT 1 FROM reach(knows, src→dst, from a.id) r WHERE r.\"t.id\" = b.id LIMIT 1)\n-- backward (chosen when b has low in-degree)\nEXISTS (SELECT 1 FROM reach(knows, dst→src, from b.id) r WHERE r.\"t.id\" = a.id LIMIT 1)",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/ReachDirection.lean:reachDirection_sound",
+        "CypherLean/Optimize/ReachDirection.lean:reachDirectionChecked_correct"
+      ],
+      "verified": true
+    },
+    {
+      "id": "rec.unroll",
+      "support": "full",
+      "name": "Bounded var-length → UNION ALL of fixed-length walks; unchained/bipartite trails → one hop or empty",
+      "where": [
+        "CypherLean/Lower.lean:lowerVarHop",
+        "CypherLean/Lower.lean:walkQ",
+        "CypherLean/Optimize/Passes.lean:recTrailReduceSql",
+        "CypherLean/Optimize/RecTrailReduce.lean",
+        "CypherLean/Optimize/SchemaShapes.lean:unchainedTrails"
+      ],
+      "summary": "`*a..b` never uses recursion: it lowers to a LATERAL UNION ALL of fixed-length walks (each step passes prior edge ids for uniqueness). Unbounded trails over relationships declared `unchained` (no edge ends where another starts) or whose near/far labels differ reduce to a single 1-hop join (minDepth = 1) or an empty table (minDepth ≥ 2).",
+      "conditions": "Unchained must be declared in the mapping and is a ValidDb obligation (EdgeShape).",
+      "default": "always",
+      "example": "MATCH (p:Person)-[:WORKS_AT*1..]->(c:Company) RETURN c.name   -- WORKS_AT unchained\n-- before: LATERAL (WITH RECURSIVE ... )\n-- after\nFROM person t0, works_at t1, company t2 WHERE t0.id = t1.pid AND t1.cid = t2.id",
+      "notes": "RecTrailReduce.lean also proves a bounded-depth DAG-rank reduction (recTrailStep_dag_rank_nil) that is not wired into the pipeline.",
+      "proved": true,
+      "proof": [
+        "CypherLean/Proof/VarHop.lean:row_var",
+        "CypherLean/Proof/VarHop.lean:row_var_disjoint_one",
+        "CypherLean/Proof/VarHop.lean:row_var_disjoint_empty",
+        "CypherLean/Optimize/Passes.lean:recTrailReduceSql_sound",
+        "CypherLean/Optimize/SchemaShapes.lean:hasNonChainable_of_validDb"
+      ],
+      "verified": true
+    },
+    {
+      "id": "rec.cycle-elide",
+      "support": "full",
+      "name": "Visited-edge history elision: acyclic relationships, disjoint-type hops, reachability",
+      "where": [
+        "CypherLean/Optimize/SchemaShapes.lean:recTrailStep_eq_noHist_of_acyclic",
+        "CypherLean/Render.lean:recTrail",
+        "CypherLean/Optimize/Passes.lean:elideDisjointHistory",
+        "CypherLean/Optimize/HistoryElide.lean"
+      ],
+      "summary": "(1) For relationships declared `acyclic`, the renderer drops the `_visited` edge array and the `NOT (eid = ANY(_visited))` check from WITH RECURSIVE (trails cannot revisit an edge and the recursion terminates on its own). (2) Graph-IR pass elideDisjointHistory removes the MATCH edge-history binding when consecutive expansions have pairwise disjoint relationship types and nothing reads it. (3) `reach` carries no history at all.",
+      "conditions": "acyclic must be declared (ValidDb obligation); history elision only on the compileChosen path (not the MappedResults fallback).",
+      "default": "always",
+      "notes": "History elision on the Graph IR is fully proved; the acyclic history drop is proved on IR semantics but applied in the unverified renderer.",
+      "proved": "partial",
+      "proof": [
+        "CypherLean/Optimize/SchemaShapes.lean:recTrailStep_eq_noHist_of_acyclic",
+        "CypherLean/Optimize/SchemaShapes.lean:recTrailStepNoHist_long_nil",
+        "CypherLean/Optimize/Passes.lean:elideDisjointHistory_sound",
+        "CypherLean/Optimize/HistoryElide.lean:expandRow_elideHistory"
+      ],
+      "verified": true
+    },
+    {
+      "id": "rec.using-key",
+      "support": "none",
+      "name": "No keyed/aggregated recursion (min-path, USING KEY)",
+      "where": [],
+      "summary": "Reachability dedups on (seed, key) via UNION but there is no aggregate-in-recursion.",
+      "gap": "Shortest-path style min-depth recursion could extend Item.reach with a depth column and reuse ReachExists' walk/trail correspondence lemmas.",
+      "verified": true
+    },
+    {
+      "id": "rec.late-mat",
+      "support": "full",
+      "name": "Late materialization out of WITH RECURSIVE (lateMatTrail / recTrailLateMat / edge-only reach)",
+      "where": [
+        "CypherLean/Optimize/LateMaterialize.lean:lateMatTrail",
+        "CypherLean/Render.lean:recTrailLateMat",
+        "CypherLean/Render.lean:reach"
+      ],
+      "summary": "recTrail / magicRecTrail CTEs carry only key tuples through the recursion and join the target node table once outside the loop; the outer join is skipped when only key columns are read; `reach` never joins the target table (projects far keys from the edge table). The PG-SQL frontend applies the same idea to recognised subtree CTEs (walk keys only, join wide columns once).",
+      "conditions": "Unique node labels, edge→target relationship declared, non-empty target key; recTrail only when minDepth ≥ 1.",
+      "default": "always",
+      "example": "-- before (every hop joins person and carries name)\nSELECT _r._depth+1, ..., _t.id, _t.name FROM __rec _r JOIN knows _e ON ... JOIN person _t ON _e.dst = _t.id\n-- after (keys only in the loop)\nSELECT _r._depth+1, ..., _e.dst FROM __rec _r JOIN knows _e ON _r.\"t.id\" = _e.src\n...\nSELECT _t.name FROM __rec _r JOIN person _t ON _r.\"t.id\" = _t.id WHERE _r._depth >= 1",
+      "notes": "Semantic equivalence proved; the rewrite is emitted by the unverified PostgreSQL renderer.",
+      "proved": "partial",
+      "proof": [
+        "CypherLean/Optimize/LateMaterialize.lean:recTrailStep_eq_lateMat",
+        "CypherLean/Optimize/LateMaterialize.lean:lateMatTrail_unique_target",
+        "CypherLean/Optimize/LateMaterialize.lean:evalReach_eq_edgeOnly"
+      ],
+      "verified": true
+    },
+    {
+      "id": "rec.distinct",
+      "support": "full",
+      "name": "Deduplicated recursion when only distinct endpoints are observed (reachDistinctTop / reachCountDistinct)",
+      "where": [
+        "CypherLean/Optimize/ReachDistinct.lean:reachDistinctTop",
+        "CypherLean/Optimize/ReachDistinct.lean:reachCountDistinct"
+      ],
+      "summary": "SELECT DISTINCT and COUNT(DISTINCT) over `*1..` trails switch the recursion to UNION-deduplicated reachability (see rec.reach).",
+      "default": "always",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/ReachDistinct.lean:reachCountDistinct_sound",
+        "CypherLean/Optimize/ReachDistinct.lean:reachDistinctTop_preRows"
+      ],
+      "verified": true
+    },
+    {
+      "id": "graph.anchor",
+      "support": "none",
+      "name": "Anchor = first pattern node as written",
+      "where": [
+        "CypherLean/Elaborate/Frontend.lean"
+      ],
+      "summary": "The pattern start node becomes the leading node scan; no label-scan vs index-seek choice (the target DB chooses access paths, and top-level join reordering can move the anchor when stats are present).",
+      "gap": "joinChoice already ranks tables by filtered row count; exposing that as a GraphIR-level anchor choice would be redundant with joinOrderTop, which is proved for any order.",
+      "verified": true
+    },
+    {
+      "id": "graph.expand-order",
+      "support": "partial",
+      "name": "Expansion order via join reordering; reach/trail direction reversal",
+      "where": [
+        "CypherLean/Optimize/JoinOrder.lean:joinOrderTop",
+        "CypherLean/Optimize/ReachDirection.lean:reachDirection",
+        "CypherLean/Optimize/ReverseMagic.lean:reverseMagicTop"
+      ],
+      "summary": "Single hops are joins, so expansion order is decided by the (greedy, stats-driven) join order; for variable-length patterns the traversal direction can be flipped (reach direction by cost, reverse magic when only the target is filtered).",
+      "default": "cost-based with --statistics; reverse magic always when eligible",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/JoinOrder.lean:joinOrderTop_answers",
+        "CypherLean/Optimize/ReachDirection.lean:reachDirection_sound",
+        "CypherLean/Optimize/ReverseMagic.lean:reverseMagicTop_preRows"
+      ],
+      "verified": true
+    },
+    {
+      "id": "graph.expand-into",
+      "support": "partial",
+      "name": "Hops between bound nodes become key equalities, not new joins",
+      "where": [
+        "CypherLean/Lower.lean:lowerSingleHop",
+        "CypherLean/Elaborate/Frontend.lean"
+      ],
+      "summary": "When the target node of a single hop is already bound, lowering adds only the edge table plus an equality on the existing node's key (no second node scan). Var-length hops to a bound node bind a fresh endpoint and add an equality filter (which reach/semi passes can exploit).",
+      "default": "always",
+      "proved": true,
+      "proof": [
+        "CypherLean/Proof/Expand.lean:row_table_existing"
+      ],
+      "verified": true
+    },
+    {
+      "id": "graph.varlength-prune",
+      "support": "full",
+      "name": "Distinct-endpoint var-length → reachability (UNION) instead of trail enumeration",
+      "where": [
+        "CypherLean/Optimize/ReachExists.lean:reachExists",
+        "CypherLean/Optimize/ReachDistinct.lean:reachDistinctTop"
+      ],
+      "summary": "See rec.reach / rec.distinct: when only endpoints are observed, trail enumeration is replaced by deduplicated BFS-like reachability.",
+      "default": "always",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/ReachExists.lean:reachExists_sound",
+        "CypherLean/Optimize/ReachDistinct.lean:reachDistinctTop_preRows"
+      ],
+      "verified": true
+    },
+    {
+      "id": "graph.shortest-path",
+      "support": "none",
+      "name": "shortestPath not lowered to SQL",
+      "where": [
+        "CypherLean/Gremlin/Semantics.lean:shortestPathStep"
+      ],
+      "summary": "Only Gremlin reference semantics model shortest paths; there is no Cypher shortestPath → SQL lowering.",
+      "gap": "Item.reach plus a depth column and MIN aggregation (rec.using-key) would give shortest-path length; ReachExists' walk lemmas are the starting point.",
+      "verified": true
+    },
+    {
+      "id": "graph.label-infer",
+      "support": "partial",
+      "name": "Label checks only when the mapping needs them; cross-label comparisons folded",
+      "where": [
+        "CypherLean/Lower.lean:labelConds",
+        "CypherLean/Lower.lean:nodeCmpSql",
+        "CypherLean/Lower.lean:relMapping",
+        "CypherLean/Lower.lean:lowerVarHop"
+      ],
+      "summary": "Each label/type resolves to exactly one table mapping, so no label predicate is emitted unless the node mapping has subtypes; node equality across different labels folds to constant FALSE/NULL; var-length hops whose near/far labels differ are clipped to depth ≤ 1 from the schema.",
+      "default": "always",
+      "proved": true,
+      "proof": [
+        "CypherLean/Proof/Agrees.lean:holdsAll_labelConds",
+        "CypherLean/Proof/VarHop.lean:walksFrom_disjoint_ge2"
+      ],
+      "verified": true
+    },
+    {
+      "id": "graph.rel-uniqueness",
+      "support": "full",
+      "name": "Relationship-uniqueness check reduction",
+      "where": [
+        "CypherLean/Lower.lean:distinctFrom",
+        "CypherLean/Optimize/Passes.lean:elideDisjointHistory",
+        "CypherLean/Render.lean:recTrail",
+        "CypherLean/Optimize/SchemaShapes.lean:recTrailStep_eq_noHist_of_acyclic"
+      ],
+      "summary": "Uniqueness predicates `NOT (e2.id = e1.id)` are emitted only between edges of the same relationship mapping (different tables cannot share an edge); MATCH-level edge history is elided for disjoint relationship types; the visited-edge array in recursion is dropped for acyclic relationships; reachability rewrites drop it entirely.",
+      "default": "always",
+      "example": "MATCH (a:Person)-[:KNOWS]->(b)-[:WORKS_AT]->(c) RETURN c.name\n-- no NOT (k.eid = w.eid) emitted: KNOWS and WORKS_AT are different tables",
+      "proved": true,
+      "proof": [
+        "CypherLean/Proof/Hop.lean:holdsAll_distinctFrom",
+        "CypherLean/Optimize/Passes.lean:elideDisjointHistory_sound",
+        "CypherLean/Optimize/SchemaShapes.lean:recTrailStep_eq_noHist_of_acyclic"
+      ],
+      "verified": true
+    },
+    {
+      "id": "graph.count-store",
+      "support": "none",
+      "name": "No count store",
+      "where": [],
+      "summary": "Counts come from SQL COUNT(*); stats are only used for plan choices.",
+      "verified": true
+    },
+    {
+      "id": "graph.optional-elim",
+      "support": "full",
+      "name": "OPTIONAL MATCH elimination / outer-to-inner",
+      "where": [
+        "CypherLean/Optimize/Passes.lean:optionalElimForMapping",
+        "CypherLean/Optimize/LeftJoinElim.lean:leftJoinElim",
+        "CypherLean/Optimize/OuterToInner.lean:outerToInner"
+      ],
+      "summary": "Unused at-most-one OPTIONAL branches are dropped (join.elim-outer-unique), node tables inside the OPTIONAL LEFT JOIN are eliminated when only keys are read, and OPTIONAL MATCH followed by a null-rejecting WHERE becomes an inner MATCH (join.outer-to-inner).",
+      "default": "always",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/Passes.lean:optionalElimForMapping_sound",
+        "CypherLean/Optimize/LeftJoinElim.lean:leftJoinElim_sound",
+        "CypherLean/Optimize/OuterToInner.lean:outerToInner_sound"
+      ],
+      "verified": true
+    },
+    {
+      "id": "graph.eager",
+      "support": "n/a",
+      "name": "Read-only compilation",
+      "where": [],
+      "summary": "Only read queries are compiled to SQL; no read/write conflict analysis is needed.",
+      "verified": true
+    },
+    {
+      "id": "graph.triadic",
+      "support": "none",
+      "name": "No triadic selection",
+      "where": [],
+      "summary": "",
+      "verified": true
+    },
+    {
+      "id": "graph.filter-into-expand",
+      "support": "full",
+      "name": "Predicates pushed into recursive expansions (keyFilters, magic seeds, reach target filters)",
+      "where": [
+        "CypherLean/Optimize/RecPushdown.lean:recPushdown",
+        "CypherLean/Optimize/MagicSets.lean:magicSeedFilters",
+        "CypherLean/Optimize/ReachDistinct.lean:reachExistsExt"
+      ],
+      "summary": "Hop-invariant key equalities filter every step of a WITH RECURSIVE; repeatable prefix filters restrict the magic seed; filtered EXISTS over reach join the target table once on the reached key. Pattern property maps are lowered as ordinary filters.",
+      "default": "always",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/RecPushdown.lean:recPushdown_sound",
+        "CypherLean/Optimize/MagicSets.lean:magicSets_sound",
+        "CypherLean/Optimize/ReachDistinct.lean:reachExistsExt_sound"
+      ],
+      "verified": true
+    },
+    {
+      "id": "graph.matrix-traverse",
+      "support": "none",
+      "name": "No sparse-matrix traversal",
+      "where": [],
+      "summary": "",
+      "verified": true
+    },
+    {
+      "id": "graph.or-leaf",
+      "support": "none",
+      "name": "No OR → union of seeks",
+      "where": [],
+      "summary": "",
+      "verified": true
+    },
+    {
+      "id": "graph.cartesian-to-join",
+      "support": "full",
+      "name": "Disconnected patterns become one FROM list with join predicates placed in ON",
+      "where": [
+        "CypherLean/Optimize/InnerJoin.lean:planJoinPredicates",
+        "CypherLean/Optimize/JoinOrder.lean:joinOrderTop"
+      ],
+      "summary": "Comma-separated patterns joined by WHERE equalities lower to a FROM list; render-time placement turns them into INNER JOIN ... ON and greedy join ordering puts remaining cross products last.",
+      "default": "always",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/InnerJoin.lean:planJoinPredicates_sound",
+        "CypherLean/Optimize/JoinOrder.lean:joinOrderTop_answers"
+      ],
+      "verified": true
+    },
+    {
+      "id": "graph.ordered",
+      "support": "none",
+      "name": "No order-preserving planning",
+      "where": [],
+      "summary": "",
+      "verified": true
+    },
+    {
+      "id": "graph.cypher-to-sql",
+      "support": "full",
+      "name": "Verified Cypher → Graph IR → SQL lowering with mapping-driven choices",
+      "where": [
+        "CypherLean/Elaborate/Query.lean:elaborate",
+        "CypherLean/Lower.lean:lowerPlan",
+        "CypherLean/Compile.lean:compile",
+        "CypherLean/Lower.lean:lowerSingleHop",
+        "CypherLean/Lower.lean:lowerVarHop",
+        "CypherLean/Lower.lean:splitTrail",
+        "CypherLean/Lower.lean:lowerBothHop",
+        "CypherLean/Lower.lean:unionResult"
+      ],
+      "summary": "Single hops → joins; bounded var-length → LATERAL UNION ALL of fixed walks; unbounded → `Item.recTrail` (WITH RECURSIVE with visited-edge array); `splitTrail` lowers `[:A|B*]` with a functional cross-label first hop as one join + recursion over a single label; undirected hops → UNION ALL of both orientations (self-loops once); OPTIONAL → LEFT JOIN; EXISTS → correlated EXISTS (no LIMIT); pattern comprehension → correlated array_agg; UNWIND of a literal list → LATERAL UNION ALL; Cypher UNION → DISTINCT over UNION ALL.",
+      "default": "always",
+      "example": "MATCH (a:Person)-[:KNOWS*1..2]->(b) RETURN b.name\n-- lowered\nCROSS JOIN LATERAL (\n  (SELECT t1_1.name FROM knows t1_0, person t1_1 WHERE a.id = t1_0.src AND t1_0.dst = t1_1.id)\n  UNION ALL\n  (SELECT ... LATERAL (... WHERE NOT (t2_0.eid = t1_0.eid))))",
+      "notes": "lowerPlan is proved against Graph IR semantics; elaboration_correct / end_to_end covers a growing core fragment (the runtime elaboration path for the rest is unproved).",
+      "proved": "partial",
+      "proof": [
+        "CypherLean/Proof/Plan.lean:lowerPlan_correct",
+        "CypherLean/Proof/EndToEnd.lean:end_to_end",
+        "CypherLean/Proof/EndToEnd.lean:compileOptimized_verified",
+        "CypherLean/Proof/SplitTrail.lean:sim_expand",
+        "CypherLean/Proof/VarHop.lean:row_var_unbounded",
+        "CypherLean/Proof/Undirected.lean:sim_both"
+      ],
+      "verified": true
+    },
+    {
+      "id": "mat.mv-rewrite",
+      "support": "partial",
+      "name": "Residual queries rewritten to read Flink-maintained sink tables",
+      "where": [
+        "CypherLean/Materialize/Split.lean:splitSelect",
+        "CypherLean/Materialize/FlinkDag.lean:compileMultiQuery",
+        "CypherLean/Materialize/RenderDag.lean:renderMultiSplitPlanFor"
+      ],
+      "summary": "Not general MV matching against user views: cypher-lean itself creates the materialization (sink table) for a query/plan fragment and rewrites the query into a residual SELECT over that sink (re-applying residual filters, rollups, joins and parameters). Multiple queries are rewritten onto shared/coalesced sinks.",
+      "default": "flink-workload mode",
+      "notes": "Proofs cover the operator-level equivalences (filter+residual join, tumble rollups) on the Flink IR model, not splitSelect itself.",
+      "proved": "partial",
+      "proof": [
+        "CypherLean/Materialize/Proof.lean:partialMat_filter_join_eq",
+        "CypherLean/Materialize/Proof.lean:rowOfPairs_lookup_of_nodup",
+        "CypherLean/Materialize/Proof.lean:tumble_eq_quiescent_after_watermark"
+      ],
+      "verified": true
+    },
+    {
+      "id": "mat.subplan-reuse",
+      "support": "full",
+      "name": "Hash-consing CSE of Flink plans across queries (FlinkDag.insertPlan) + shared temporary views",
+      "where": [
+        "CypherLean/Materialize/FlinkDag.lean:FlinkDag.insertPlan",
+        "CypherLean/Materialize/FlinkDag.lean:FlinkDag.intern",
+        "CypherLean/Materialize/RenderDag.lean"
+      ],
+      "summary": "Every query's Flink plan is interned node-by-node into one DAG using structural equality, so identical sources/filters/joins/aggregates are computed once; nodes with fan-out ≥ 2 render as `CREATE TEMPORARY VIEW` and all sinks go into one `BEGIN STATEMENT SET ... END`.",
+      "default": "always in flink-workload",
+      "notes": "Single-pass DAG evaluation equals per-plan evaluation for a WellFormed DAG; that insertPlan produces a WellFormed DAG is not proved.",
+      "proved": "partial",
+      "proof": [
+        "CypherLean/Materialize/DagProof.lean:evalDagAt_toPlan_eq",
+        "CypherLean/Materialize/DagProof.lean:evalDagAt_toPlanAux_eq"
+      ],
+      "verified": true
+    },
+    {
+      "id": "mat.result-cache",
+      "support": "none",
+      "name": "No result cache",
+      "where": [],
+      "summary": "",
+      "verified": true
+    },
+    {
+      "id": "mat.plan-cache",
+      "support": "n/a",
+      "name": "Compiler, not a server",
+      "where": [],
+      "summary": "Plans are compiled ahead of time (per parameter binding or as parameterized residual SQL); plan caching is the target's job.",
+      "verified": true
+    },
+    {
+      "id": "mat.partial",
+      "support": "full",
+      "name": "Partial materialization: split each plan into a continuous Flink SQL DAG + residual SQL",
+      "where": [
+        "CypherLean/Materialize/Split.lean:splitSelect",
+        "CypherLean/Materialize/Split.lean:splitSelectCore",
+        "CypherLean/Materialize/FlinkDag.lean:compileMultiQuery",
+        "FlinkWorkload.lean",
+        "CypherLean/Materialize/RenderFlink.lean",
+        "CypherLean/Materialize/RenderPlainPg.lean"
+      ],
+      "summary": "After the certified SQL optimizer, each Sql.Select is split: the driving stream (event table with watermark, or a mutable PK table if allowed), its pushed-down filters, temporal/interval/regular joins it can absorb under state budgets, aggregates (partial), Top-N, dedup, EXISTS semi/anti joins and JSONB rollups run in Flink and write to a sink (PostgreSQL JDBC, Iceberg for DuckDB/Trino, or Kafka/ksqlDB); everything else becomes a residual query over the sink. Sinks automatically carry PKs, event time and residual join keys.",
+      "conditions": "Queries Flink cannot run with bounded state (unbounded stream-stream joins, M:N fan-out > 20 both sides, budget overflow, recursive items, dynamic LIKE + stream join, trivial PK lookups) stay entirely in the target DB.",
+      "default": "flink-workload mode (sqlOnly=true disables it)",
+      "example": "SELECT o.id, c.name FROM orders o JOIN customers c ON o.customer_id = c.id WHERE o.amount > 100\n-- Flink (continuous)\nINSERT INTO mat_0 SELECT o.id, o.event_time, c.name FROM orders o\n  JOIN customers FOR SYSTEM_TIME AS OF o.event_time AS c ON o.customer_id = c.id\n  WHERE o.amount > 100;\n-- residual (PostgreSQL)\nSELECT id, name FROM mat_0",
+      "notes": "Eventual (watermark-gated) equivalence is the correctness notion for windows; most split heuristics are unproved.",
+      "proved": "partial",
+      "proof": [
+        "CypherLean/Materialize/Proof.lean:partialMat_filter_join_eq",
+        "CypherLean/Materialize/Proof.lean:tumble_eq_quiescent_after_watermark",
+        "CypherLean/Materialize/Proof.lean:temporalLookup_eq_distinct",
+        "CypherLean/Materialize/Proof.lean:inferMeta_temporalJoin_sound"
+      ],
+      "verified": true
+    },
+    {
+      "id": "stream.changelog-infer",
+      "support": "full",
+      "name": "Changelog-mode / PK / rowtime inference over the Flink IR (FlinkPlan.inferMeta)",
+      "where": [
+        "CypherLean/Materialize/FlinkIR.lean:FlinkPlan.inferMeta",
+        "CypherLean/Materialize/RenderFlink.lean"
+      ],
+      "summary": "Static inference of append-only / upsert(pk) / retract mode, rowtime propagation (dropped by expressions, regular joins and unwindowed aggregates), and output primary key for every Flink operator; used to reject invalid plans (temporal join without rowtime/versioned build/full PK) and to pick sink connectors (JDBC upsert vs append, kafka vs upsert-kafka, Iceberg upsert). CDC sources declare `changelog-mode` upsert for keyed versioned tables.",
+      "default": "always",
+      "proved": "partial",
+      "proof": [
+        "CypherLean/Materialize/Proof.lean:inferMeta_filter",
+        "CypherLean/Materialize/Proof.lean:inferMeta_temporalJoin_sound",
+        "CypherLean/Materialize/Proof.lean:inferMeta_tumbleAgg_sound",
+        "CypherLean/Materialize/DagProof.lean:inferMeta_streamJoin_drops_rowtime",
+        "CypherLean/Materialize/DagProof.lean:inferMeta_intervalJoin_appendOnly"
+      ],
+      "verified": true
+    },
+    {
+      "id": "stream.upsert-key",
+      "support": "full",
+      "name": "Sink primary-key derivation and metadata-column enrichment",
+      "where": [
+        "CypherLean/Materialize/Split.lean:splitSelectCore",
+        "CypherLean/Materialize/FlinkIR.lean:FlinkPlan.inferMeta",
+        "CypherLean/Materialize/RenderFlink.lean:renderPostgresSinkDDL"
+      ],
+      "summary": "Sinks always carry the driving table's PK, the PKs of absorbed tables, event time and residual join keys so `PRIMARY KEY ... NOT ENFORCED` upserts are valid; aggregates are keyed by group keys (+ window bounds / parameter keys), global aggregates get a synthetic `__pk = 1`; Top-N sinks are keyed by partition + `__rn`. A query whose sink PK would be nullable stays in PostgreSQL.",
+      "default": "always",
+      "proved": "partial",
+      "proof": [
+        "CypherLean/Materialize/Proof.lean:inferMeta_upsertAgg_pk_nonempty",
+        "CypherLean/Materialize/Proof.lean:rowOfPairs_lookup_of_nodup",
+        "CypherLean/Materialize/DagProof.lean:inferMeta_topN_upsert_pk"
+      ],
+      "verified": true
+    },
+    {
+      "id": "stream.minibatch",
+      "support": "partial",
+      "name": "Mini-batch enabled via emitted Flink SET options",
+      "where": [
+        "CypherLean/Materialize/RenderFlink.lean:renderFlinkTuningHints",
+        "FlinkWorkload.lean"
+      ],
+      "summary": "No plan-level batching of our own; the generated job enables `table.exec.mini-batch.*`.",
+      "default": "config (emitted by flink-workload)",
+      "proved": false,
+      "proof": [],
+      "verified": true
+    },
+    {
+      "id": "stream.local-global",
+      "support": "partial",
+      "name": "TWO_PHASE agg strategy SET; partial-in-Flink / rollup-in-residual aggregation",
+      "where": [
+        "CypherLean/Materialize/RenderFlink.lean:renderFlinkTuningHints",
+        "CypherLean/Materialize/Split.lean:decomposeAggItem"
+      ],
+      "summary": "Flink's own local-global split is enabled with `agg-phase-strategy = TWO_PHASE`; separately cypher-lean splits aggregation between Flink (partial per key/window/bucket) and the residual query (rollup), see agg.two-phase.",
+      "default": "config + always for materialized aggregates",
+      "proved": "partial",
+      "proof": [
+        "CypherLean/Materialize/Proof.lean:tumble_count_rollup_eq",
+        "CypherLean/Materialize/Proof.lean:tumble_int_sum_rollup_eq"
+      ],
+      "verified": true
+    },
+    {
+      "id": "stream.split-distinct",
+      "support": "partial",
+      "name": "distinct-agg split SET when COUNT(DISTINCT) is materialized",
+      "where": [
+        "FlinkWorkload.lean"
+      ],
+      "summary": "Delegated to Flink's optimizer via `table.optimizer.distinct-agg.split.enabled`; COUNT(DISTINCT) on retracting input is refused under requireBenefit.",
+      "default": "automatic config",
+      "proved": false,
+      "proof": [],
+      "verified": true
+    },
+    {
+      "id": "stream.window-agg",
+      "support": "full",
+      "name": "Tumble/HOP/CUMULATE window aggregation with window GCD + key-subsumption merging",
+      "where": [
+        "CypherLean/Materialize/Split.lean:splitSelectCore",
+        "CypherLean/Materialize/FlinkIR.lean",
+        "CypherLean/Materialize/FlinkDag.lean:tryCoalesceSink"
+      ],
+      "summary": "Time-bounded aggregate queries on append-only streams pre-aggregate in `tumbleAgg` (append-only sink keyed by window bounds + group keys) and the residual filters/rolls up by `window_start/window_end`. Across queries, two tumble aggregates over the same input merge into one at window size gcd(s1, s2) with the finer group-key set, each residual re-rolling up. HOP/CUMULATE windowAgg exists in the IR but is not reachable from the workload driver.",
+      "conditions": "Append-only input with watermark; tumbleWindowMs set or auto-tumble on time-bound filters.",
+      "default": "config / automatic for time-bounded queries",
+      "example": "-- Q1: TUMBLE 60s GROUP BY customer_id; Q2: TUMBLE 300s GROUP BY customer_id, region\n-- merged Flink sink\ntumbleAgg(60s, [customer_id, region], COUNT(*) AS __cnt)\n-- residual Q2\nSELECT ..., SUM(__cnt) FROM mat GROUP BY <300s bucket>, customer_id, region",
+      "proved": "partial",
+      "proof": [
+        "CypherLean/Materialize/Proof.lean:tumble_eq_quiescent_after_watermark",
+        "CypherLean/Materialize/Proof.lean:tumble_not_emitted_before_windowEnd",
+        "CypherLean/Materialize/DagProof.lean:tumble_gcd_count_rollup_eq",
+        "CypherLean/Materialize/DagProof.lean:tumble_gcd_int_sum_rollup_eq",
+        "CypherLean/Materialize/DagProof.lean:groupKey_subsumption_count_eq",
+        "CypherLean/Materialize/DagProof.lean:inferMeta_windowAgg_sound"
+      ],
+      "verified": true
+    },
+    {
+      "id": "stream.window-join",
+      "support": "partial",
+      "name": "Event×event join → interval join when both time bounds are present",
+      "where": [
+        "CypherLean/Materialize/Split.lean:extractIntervalBounds",
+        "CypherLean/Materialize/Split.lean:splitSelectCore"
+      ],
+      "summary": "A join of two append-only watermarked streams with an equi-key and both lower and upper event-time bounds becomes a Flink interval join; otherwise stream-stream joins are not materialized.",
+      "conditions": "config: allowStreamToStreamJoin",
+      "default": "off by default (config: allowStreamToStreamJoin)",
+      "proved": "partial",
+      "proof": [
+        "CypherLean/Materialize/DagProof.lean:inferMeta_intervalJoin_appendOnly"
+      ],
+      "verified": true
+    },
+    {
+      "id": "stream.temporal-join",
+      "support": "full",
+      "name": "Event-time temporal join (FOR SYSTEM_TIME AS OF) instead of regular stream join",
+      "where": [
+        "CypherLean/Materialize/Split.lean:splitSelectCore",
+        "CypherLean/Materialize/Split.lean:temporalDecorationOrder",
+        "CypherLean/Materialize/Split.lean:extractTemporalJoinKeys"
+      ],
+      "summary": "When the driving event stream joins a versioned (PK, watermarked) table on its complete PK, the join is compiled to `JOIN dim FOR SYSTEM_TIME AS OF e.rowtime` (inner or LEFT), bounding state to one version per key. The driving table is chosen as the event table most other tables temporally decorate; `(SELECT DISTINCT * FROM stream)` is turned into a keep-last dedup versioned view so it can be a temporal build side.",
+      "conditions": "Build table versioned and keyed on full PK; with exactTemporalJoins, touched build columns must be immutable and the table must not hard-delete.",
+      "default": "always",
+      "proved": "partial",
+      "proof": [
+        "CypherLean/Materialize/Proof.lean:inferMeta_temporalJoin_sound",
+        "CypherLean/Materialize/Proof.lean:temporalLookup_eq_distinct",
+        "CypherLean/Materialize/DagProof.lean:inferMeta_dedup_versionedView"
+      ],
+      "verified": true
+    },
+    {
+      "id": "stream.dedup",
+      "support": "full",
+      "name": "ROW_NUMBER keep-first/keep-last dedup; dedup-vs-upsert-sink tradeoff analysis",
+      "where": [
+        "CypherLean/Materialize/Split.lean:matchDistinctStreamView",
+        "CypherLean/Materialize/FlinkIR.lean",
+        "CypherLean/Materialize/Analyze.lean:analyzeDistinctStream",
+        "CypherLean/Materialize/Analyze.lean:compileWithTradeoffs"
+      ],
+      "summary": "DISTINCT stream subqueries become Flink dedup (keepLast → upsert, keepFirst → append-only). Analyze.lean chooses between stateful Flink dedup and a stateless pass-through into a PK-keyed upsert table when events arrive ordered.",
+      "default": "always (dedup); Analyze tradeoff not wired into flink-workload",
+      "proved": "partial",
+      "proof": [
+        "CypherLean/Materialize/Analyze.lean:postgresUpsert_eq_flinkDedup_of_ordered",
+        "CypherLean/Materialize/DagProof.lean:inferMeta_dedup_versionedView"
+      ],
+      "verified": true
+    },
+    {
+      "id": "stream.topn",
+      "support": "full",
+      "name": "Streaming Top-N pushdown (ORDER BY ... LIMIT K, DISTINCT ON, LATERAL top-1)",
+      "where": [
+        "CypherLean/Materialize/Split.lean:splitSelectCore",
+        "CypherLean/Materialize/FlinkDag.lean:tryMaterializeLateralTop1"
+      ],
+      "summary": "ORDER BY ... LIMIT K (K ≤ 200) becomes a Flink Top-N with parameter-equality columns as PARTITION BY (IS NOT NULL guards); DISTINCT ON becomes Top-N(1); a correlated `LEFT JOIN LATERAL (... ORDER BY ... LIMIT 1)` becomes Top-N(1) partitioned by the FK and a residual LEFT JOIN. Bounded-state guards keep retracting Top-N in PostgreSQL.",
+      "default": "config: pushTopN (on in flink-workload)",
+      "proved": "partial",
+      "proof": [
+        "CypherLean/Materialize/DagProof.lean:inferMeta_topN_upsert_pk"
+      ],
+      "verified": true
+    },
+    {
+      "id": "stream.watermark-pushdown",
+      "support": "partial",
+      "name": "Event-time attribute propagation and watermark declarations on CDC sources",
+      "where": [
+        "CypherLean/Materialize/FlinkIR.lean:FlinkPlan.inferMeta",
+        "CypherLean/Materialize/RenderFlink.lean"
+      ],
+      "summary": "Watermarks are declared on source DDLs from mapping StreamMeta; rowtime is tracked through filter/project/temporal join and consumed by windows. No push-down of watermark generation into connectors beyond source DDL.",
+      "default": "always",
+      "proved": "partial",
+      "proof": [
+        "CypherLean/Materialize/Proof.lean:windowClosed_monotone",
+        "CypherLean/Materialize/Proof.lean:inferMeta_filter"
+      ],
+      "verified": true
+    },
+    {
+      "id": "stream.state-ttl",
+      "support": "full",
+      "name": "State budgeting: STATE_TTL hints, join-depth cap, regular-join state budget, M:N guard, state profiles",
+      "where": [
+        "CypherLean/Materialize/FlinkIR.lean:stateTtlHint",
+        "CypherLean/Materialize/FlinkIR.lean:joinSideTtl",
+        "CypherLean/Materialize/FlinkIR.lean:withinRegularJoinBudget",
+        "CypherLean/Materialize/Split.lean:splitSelectCore",
+        "CypherLean/Materialize/Rules.lean:checkStreamingRules"
+      ],
+      "summary": "Regular joins over event tables with declared retention get `/*+ STATE_TTL(...) */`; stream joins are capped by maxStreamJoinDepth and a row budget (maxRegularJoinStateRows, unknown estimates rejected); joins with fan-out > 20 on both sides (from stats) are refused; each operator gets a state class (O(W), O(K), O(G), O(N), …) and streaming rules report violations.",
+      "default": "always (thresholds configurable)",
+      "proved": false,
+      "proof": [],
+      "verified": true
+    },
+    {
+      "id": "stream.multi-join",
+      "support": "none",
+      "name": "No multi-way / delta join operator",
+      "where": [],
+      "summary": "Chains of binary stream joins, capped by maxStreamJoinDepth.",
+      "verified": true
+    },
+    {
+      "id": "stream.subplan-reuse",
+      "support": "full",
+      "name": "Shared DAG across all workload queries (statement set)",
+      "where": [
+        "CypherLean/Materialize/FlinkDag.lean:FlinkDag.insertPlan",
+        "CypherLean/Materialize/RenderDag.lean"
+      ],
+      "summary": "See mat.subplan-reuse: hash-consed DAG, deduplicated source/sink DDL, temporary views for fan-out ≥ 2, single STATEMENT SET.",
+      "default": "always in flink-workload",
+      "proved": "partial",
+      "proof": [
+        "CypherLean/Materialize/DagProof.lean:evalDagAt_toPlan_eq"
+      ],
+      "verified": true
+    },
+    {
+      "id": "stream.async-lookup",
+      "support": "none",
+      "name": "No lookup/async joins",
+      "where": [],
+      "summary": "Temporal joins use CDC versioned tables, not lookup joins.",
+      "verified": true
+    },
+    {
+      "id": "stream.incremental",
+      "support": "partial",
+      "name": "Continuous maintenance of materialized sink tables by Flink (no general IVM)",
+      "where": [
+        "CypherLean/Materialize/Split.lean:splitSelect",
+        "FlinkWorkload.lean"
+      ],
+      "summary": "Materialized fragments are maintained incrementally by Flink from CDC; cypher-lean does not derive delta rules itself.",
+      "default": "flink-workload mode",
+      "proved": "partial",
+      "proof": [
+        "CypherLean/Materialize/Proof.lean:tumble_eq_quiescent_after_watermark"
+      ],
+      "verified": true
+    },
+    {
+      "id": "cost.histograms",
+      "support": "partial",
+      "name": "Consumes MCV lists, equi-depth histograms, NDV, null counts from a statistics document",
+      "where": [
+        "CypherLean/Statistics.lean:ColumnStats",
+        "CypherLean/Optimize/Cost.lean:Scope.selectivity",
+        "tools/flink_plan.py"
+      ],
+      "summary": "Statistics (per table rows/indexes, per column distinct/nulls/frequent/histogram/multiplicity, per relationship edges/sources/targets) are supplied as a document validated against the mapping; a `--dump-stats` exporter builds it from PostgreSQL pg_stats. No sampling or sketch construction of our own.",
+      "default": "only with --statistics",
+      "proved": false,
+      "proof": [],
+      "verified": true
+    },
+    {
+      "id": "cost.extended-stats",
+      "support": "partial",
+      "name": "Relationship degree / multiplicity statistics",
+      "where": [
+        "CypherLean/Statistics.lean:RelationshipStats",
+        "CypherLean/Optimize/Cost.lean:degree?",
+        "CypherLean/Optimize/Cost.lean:Statistics.colMultiplicity?",
+        "CypherLean/Optimize/Cost.lean:Statistics.joinCardinality?"
+      ],
+      "summary": "Per-relationship edges/sources/targets (average degree) and per-column avg/max multiplicity drive trail-work and join fan-out estimates; no multi-column correlation stats.",
+      "default": "only with statistics",
+      "proved": false,
+      "proof": [],
+      "verified": true
+    },
+    {
+      "id": "cost.feedback",
+      "support": "none",
+      "name": "No runtime feedback",
+      "where": [],
+      "summary": "",
+      "verified": true
+    },
+    {
+      "id": "cost.framework",
+      "support": "full",
+      "name": "Fixed sequence of individually proved passes, each guarded by a proved output checker; PlanChoice separates cost from correctness",
+      "where": [
+        "CypherLean/Optimize/Pipeline.lean:optimizeWith",
+        "CypherLean/Optimize/Pipeline.lean:optimizeWithContext",
+        "CypherLean/Optimize/Pipeline.lean:checkedQueryCtx",
+        "CypherLean/Optimize/Pipeline.lean:chooseTopPlan",
+        "CypherLean/Optimize/Pipeline.lean:PlanChoice"
+      ],
+      "summary": "No search/memo: a deterministic pipeline of ~25 rewrite passes (each bottom-up / bounded-fixpoint) whose results are kept only if `checkOutput` (proved sound) accepts them, followed by a top-level plan chooser. Every cost decision is a field of `PlanChoice`, and correctness theorems quantify over all choices.",
+      "default": "always",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/Pipeline.lean:optimizeWith_correct",
+        "CypherLean/Optimize/Pipeline.lean:optimizeWithContext_correct",
+        "CypherLean/Optimize/Pipeline.lean:chooseTopPlan_observes"
+      ],
+      "verified": true
+    },
+    {
+      "id": "cost.metadata",
+      "support": "partial",
+      "name": "Schema facts from the mapping used as proof evidence (keys, FKs, unchained/acyclic shapes, unique keys)",
+      "where": [
+        "CypherLean/Mapping.lean",
+        "CypherLean/Optimize/SchemaShapes.lean",
+        "CypherLean/Proof/SchemaConstraints.lean"
+      ],
+      "summary": "Rules use declared node primary keys (UniqueNodeKeys under ValidDb), relationship endpoint FKs (RefIntegrity), declared relationship shapes (`unchained`, `acyclic`) and unique keys as hypotheses of their soundness theorems. No derived plan-property framework (uniqueness/FDs are re-derived per pass).",
+      "default": "always",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/SchemaShapes.lean:hasNonChainable_of_validDb",
+        "CypherLean/Optimize/OptionalElim.lean:cardAtMostOne_of_uniqueKeys"
+      ],
+      "verified": true
+    },
+    {
+      "id": "cost.proof",
+      "support": "full",
+      "name": "Machine-checked (Lean 4) correctness of every SQL optimizer pass and the lowering",
+      "where": [
+        "CypherLean/Optimize/Pipeline.lean",
+        "CypherLean/Proof/EndToEnd.lean",
+        "CypherLean/Proof/Plan.lean",
+        "CypherLean/Materialize/Proof.lean",
+        "CypherLean/Materialize/DagProof.lean"
+      ],
+      "summary": "Every pass of optimizeWith is proved to preserve rows, duplicate counts, NULLs and order on all valid databases with referential integrity (`optimizeWith_correct`), for every PlanChoice; top-level reordering/eager-agg/reverse-magic/Top-K are proved under the observable-order contract (`chooseTopPlan_observes`). Lowering is proved against Graph IR semantics (`lowerPlan_correct`) and composed end-to-end with elaboration for a core Cypher fragment (`end_to_end`). Zero `sorry`, no custom axioms.",
+      "default": "always",
+      "notes": "Outside the proof boundary: SQL text rendering (incl. late-mat / acyclic history drop), the cost model (by design), the runtime elaboration path, and most Flink split heuristics.",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/Pipeline.lean:optimizeWith_correct",
+        "CypherLean/Optimize/Pipeline.lean:chooseTopPlan_observes",
+        "CypherLean/Proof/Plan.lean:lowerPlan_correct",
+        "CypherLean/Proof/EndToEnd.lean:end_to_end",
+        "CypherLean/Proof/EndToEnd.lean:compileChosen_observable"
+      ],
+      "verified": true
+    },
+    {
+      "id": "rec.schema-shape-reduce",
+      "support": "full",
+      "name": "Unchained-trail reduction (recTrailReduceSql over unchainedTrails)",
+      "where": [
+        "CypherLean/Optimize/Passes.lean:recTrailReduceSql",
+        "CypherLean/Optimize/SchemaShapes.lean:unchainedTrails",
+        "CypherLean/Optimize/RecTrailReduce.lean"
+      ],
+      "summary": "Edge mappings may declare `unchained` (no relationship ends where another starts) or `acyclic`; ValidDb obliges the data to satisfy them. Unbounded trails over unchained relationships become a one-hop join or empty table (pipeline step 0); acyclic ones drop the visited-edge array.",
+      "conditions": "Declared in the mapping; first pass of the pipeline.",
+      "default": "always",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/Passes.lean:recTrailReduceSql_sound",
+        "CypherLean/Optimize/SchemaShapes.lean:hasNonChainable_of_validDb",
+        "CypherLean/Optimize/RecTrailReduce.lean:evalRecTrail_nonchainable_one",
+        "CypherLean/Optimize/RecTrailReduce.lean:evalRecTrail_nonchainable_ge2"
+      ],
+      "verified": true
+    },
+    {
+      "id": "graph.split-trail",
+      "support": "full",
+      "name": "splitTrail",
+      "where": [
+        "CypherLean/Lower.lean:splitTrail",
+        "CypherLean/Lower.lean:splitTrailShape"
+      ],
+      "summary": "For `[:A|B*1..]` where A is a functional first hop from one label into another (edge table = node table) and B is a self-label relationship, lowering emits a plain join for the first hop and a WITH RECURSIVE over B only, instead of a recursion over the union of both types.",
+      "default": "always",
+      "example": "MATCH (e:Employee)-[:IN_DEPT|PARENT*1..]->(d:Dept) RETURN d.name\n-- lowered: employee JOIN dept (IN_DEPT, functional) then WITH RECURSIVE over dept.parent_id only",
+      "proved": true,
+      "proof": [
+        "CypherLean/Proof/SplitTrail.lean:sim_expand",
+        "CypherLean/Proof/SplitTrail.lean:splitTrail_rows"
+      ],
+      "verified": true
+    },
+    {
+      "id": "graph.undirected-union",
+      "support": "full",
+      "name": "Undirected hop lowering (bothEdges)",
+      "where": [
+        "CypherLean/Lower.lean:bothEdges",
+        "CypherLean/Lower.lean:lowerBothHop",
+        "CypherLean/Lower.lean:lowerBothVarHop"
+      ],
+      "summary": "`(a)-[:KNOWS]-(b)` becomes a derived table `SELECT src, dst FROM knows UNION ALL SELECT dst, src FROM knows WHERE src <> dst`, joined like a directed hop; bounded undirected var-length uses the same walk scheme.",
+      "conditions": "Same-label relationships; unbounded undirected falls back to the MappedResults JSONB trail path.",
+      "default": "always",
+      "proved": true,
+      "proof": [
+        "CypherLean/Proof/Undirected.lean:sim_both",
+        "CypherLean/Proof/Undirected.lean:sim_both_var",
+        "CypherLean/Proof/Undirected.lean:holdsAll_notLoop"
+      ],
+      "verified": true
+    },
+    {
+      "id": "subq.checked-output",
+      "support": "full",
+      "name": "checkedQuery / checkedQueryCtx guards",
+      "where": [
+        "CypherLean/Optimize/Pipeline.lean:checkedQueryCtx",
+        "CypherLean/Optimize/Pipeline.lean:decorrelateChecked",
+        "CypherLean/Proof/Output.lean"
+      ],
+      "summary": "Every pipeline stage is wrapped as `checkedQuery m q (pass q)`: the candidate is kept only if `checkOutput` (proved sound: implies ResultContract — column names, types, null-strictness the decoder relies on) accepts it, else the input plan is returned. This lets passes be partial/heuristic in shape while the contract is re-established by proof instead of assumed.",
+      "default": "always",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/Pipeline.lean:checkedQueryCtx_preserves",
+        "CypherLean/Optimize/Pipeline.lean:checkOutput_optimizeWithContext",
+        "CypherLean/Optimize/Pipeline.lean:ResultContract_optimizeWith"
+      ],
+      "verified": true
+    },
+    {
+      "id": "cost.plan-choice",
+      "support": "full",
+      "name": "PlanChoice (reach direction, magic seeding, join order)",
+      "where": [
+        "CypherLean/Optimize/Pipeline.lean:PlanChoice",
+        "CypherLean/Optimize/Cost.lean:Statistics.planChoice"
+      ],
+      "summary": "All cost-based decisions (ReachChooser, MagicChooser, JoinChooser) are fields of `PlanChoice`; `optimizeWith_correct` holds for every PlanChoice, so the unproved stats-based estimator can only affect speed, never results. Without statistics the defaults are forward reach, always-magic and written join order.",
+      "default": "cost-based when --statistics is supplied",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/Pipeline.lean:optimizeWith_correct",
+        "CypherLean/Proof/EndToEnd.lean:compileChosen_verified"
+      ],
+      "verified": true
+    },
+    {
+      "id": "mat.batch-rollup",
+      "support": "partial",
+      "name": "Batch-key / dependent-entity JSONB rollups + group-sink coalescing",
+      "where": [
+        "CypherLean/Materialize/Split.lean:splitSelectCore",
+        "CypherLean/Materialize/FlinkDag.lean:tryRollupDependentEntity",
+        "CypherLean/Materialize/FlinkDag.lean:tryMaterializeJsonbAggSubquery",
+        "CypherLean/Materialize/FlinkDag.lean:coalesceBatchGroupSinks",
+        "CypherLean/Statistics.lean:BatchAccessStats"
+      ],
+      "summary": "With workload `batches` hints, a query filtered by `key = ANY($ids)` (or `parent LEFT JOIN child`, or a correlated jsonb_agg subquery) is materialized as a Flink upsert aggregate `JSON_ARRAYAGG(JSON_OBJECT(...))` per key; the residual unrolls it with `jsonb_array_elements` and typed `->>` casts, or returns it directly (`directJsonb`). Sibling rollups sharing a group/parent are coalesced into one parent-anchored sink with one JSONB column per field.",
+      "conditions": "Fan-out guards: average multiplicity ≤ 20 and peak ≤ maxJsonbFanout (from stats); child must be versioned (not append-only).",
+      "default": "only with Statistics.batches hints / rollup config",
+      "example": "SELECT o.* FROM orders o WHERE o.customer_id = ANY($1)\n-- Flink\nINSERT INTO mat_0 SELECT customer_id, JSON_ARRAYAGG(JSON_OBJECT('id' VALUE id, 'amount' VALUE amount)) ...\n  FROM orders GROUP BY customer_id;\n-- residual\nSELECT (v->>'id')::bigint, (v->>'amount')::numeric FROM mat_0 m,\n  jsonb_array_elements(m.__json_items::jsonb) v WHERE m.customer_id = ANY($1)",
+      "proved": false,
+      "proof": [],
+      "verified": true
+    },
+    {
+      "id": "mat.sink-coalesce",
+      "support": "full",
+      "name": "tryCoalesceSink (column union, P1 OR P2 filter merge, upsertAgg merge)",
+      "where": [
+        "CypherLean/Materialize/FlinkDag.lean:tryCoalesceSink",
+        "CypherLean/Materialize/FlinkDag.lean:simplifyOr",
+        "CypherLean/Materialize/FlinkDag.lean:disjunctiveCoalesceOk"
+      ],
+      "summary": "A new query's sink is merged into an existing one when the upstream plan is identical (union of columns), when they differ only by a filter (one sink with `P1 OR P2`, each residual re-applies its own predicate, range-subsumed predicates collapse), also under temporal and stream joins, or when two upsert aggregates share input and keys (union of aggregates). A selectivity guard refuses merges whose union is > 10× the narrower slice.",
+      "conditions": "config: mergeDisjunctiveFilters (default on); regular-join budget re-checked.",
+      "default": "always in flink-workload",
+      "example": "-- Q1: SELECT * FROM orders WHERE amount > 35;  Q2: ... WHERE amount >= 60\n-- one Flink sink: filter(amount > 35)\n-- residual Q1: SELECT ... FROM mat_0\n-- residual Q2: SELECT ... FROM mat_0 WHERE amount >= 60",
+      "notes": "Row-level lemmas for OR-merge and column union are proved; tryCoalesceSink itself is not.",
+      "proved": "partial",
+      "proof": [
+        "CypherLean/Materialize/DagProof.lean:rowOfPairs_append_left",
+        "CypherLean/Materialize/DagProof.lean:rowOfPairs_append_right",
+        "CypherLean/Materialize/DagProof.lean:evalFlink_filter_or_left",
+        "CypherLean/Materialize/DagProof.lean:evalFlink_filter_or_right"
+      ],
+      "verified": true
+    },
+    {
+      "id": "mat.residual-agg-factor",
+      "support": "partial",
+      "name": "materializeResidualCounts (tryFactorLeftJoinAgg, scalar subqueries, matchGroupedChild, tryMaterializeLateralTop1)",
+      "where": [
+        "CypherLean/Materialize/FlinkDag.lean:materializeResidualCounts",
+        "CypherLean/Materialize/FlinkDag.lean:tryFactorLeftJoinAgg",
+        "CypherLean/Materialize/FlinkDag.lean:tryMaterializeLateralTop1"
+      ],
+      "summary": "After splitting, residual queries are scanned for `base LEFT JOIN child GROUP BY base.pk` counts/sums, uncorrelated scalar aggregate subqueries, grouped derived/LEFT JOIN children and LEFT JOIN LATERAL top-1 subqueries; each becomes its own Flink upsertAgg / Top-N sink, and the residual joins it on the key (COALESCE→0 for counts). Trivially 1:1 joins (avg multiplicity < 1.5) are skipped.",
+      "conditions": "config: materializeResidualCounts.",
+      "default": "off by default (config flag)",
+      "proved": false,
+      "proof": [],
+      "verified": true
+    },
+    {
+      "id": "mat.param-sink",
+      "support": "partial",
+      "name": "matchParamFilter (col = $1, optional-equality, time-bound buckets)",
+      "where": [
+        "CypherLean/Materialize/Split.lean:matchParamFilter"
+      ],
+      "summary": "`col = $1` becomes an extra group key of the materialized aggregate; `$1 IS NULL OR col = $1` keeps a NULL flag + value key and rolls up in the residual; `ts >= $bound` becomes a time bucket (date_trunc in PG / FLOOR in Flink) with bucket size chosen from table size and compression statistics.",
+      "default": "always for parameterized aggregate queries in flink-workload",
+      "notes": "Possible double counting for COUNT(DISTINCT) across buckets was flagged by code reading (not tested).",
+      "proved": false,
+      "proof": [],
+      "verified": true
+    },
+    {
+      "id": "mat.stream-semijoin",
+      "support": "partial",
+      "name": "extractCorrelatedExists → INNER/LEFT streamJoin over upsertAgg(child, COUNT(*))",
+      "where": [
+        "CypherLean/Materialize/Split.lean:extractCorrelatedExists",
+        "CypherLean/Materialize/Split.lean:splitSelectCore"
+      ],
+      "summary": "EXISTS becomes an inner stream join with `upsertAgg(child, corrKeys, COUNT(*))` (no right columns, so left PK and multiplicity are preserved); NOT EXISTS becomes a LEFT join + `__anti IS NULL` filter.",
+      "conditions": "allowMutableDrive or allowUpsertAgg; join depth and state budget.",
+      "default": "config-gated",
+      "proved": false,
+      "proof": [],
+      "verified": true
+    },
+    {
+      "id": "expr.render-guards",
+      "support": "partial",
+      "name": "Render-time guards",
+      "where": [
+        "CypherLean/Render.lean"
+      ],
+      "summary": "Volatile LATERAL subqueries get a fake column dependency (`OFFSET (SUM(PG_COLUMN_SIZE(prev))*0)`) so PostgreSQL cannot hoist `rand()` out of the per-row loop; GROUP BY literals are wrapped as `COALESCE(lit, NULL)`; a LEFT JOIN at FROM position 0 gets a `(VALUES (1))` anchor. These are correctness guards, not speedups.",
+      "default": "always",
+      "proved": false,
+      "proof": [],
+      "verified": true
+    },
+    {
+      "id": "stream.append-only-promotion",
+      "support": "partial",
+      "name": "Projected immutability and terminal-state detection",
+      "where": [
+        "CypherLean/Materialize/Split.lean:isPromotedAppendOnly",
+        "CypherLean/Materialize/Split.lean:splitSelectCore",
+        "CypherLean/Statistics.lean:terminalStates"
+      ],
+      "summary": "The materialization planner can treat a versioned source as effectively append-only for eligibility and cost checks when it is never hard-deleted and the referenced columns are immutable or the query filters to a declared monotonic terminal state.",
+      "conditions": "Requires the relevant mapping or statistics declarations. The planner path also checks absorbed inputs and excludes stream joins from this promotion.",
+      "default": "when metadata and plan shape permit",
+      "example": "SELECT max(final_price) FROM orders WHERE status = 'closed';\n-- With no hard deletes and stable rows after closed, the materializer can use append-only eligibility.",
+      "proved": false,
+      "proof": [],
+      "verified": true
+    },
+    {
+      "id": "setop.union-streaming",
+      "support": "n/a",
+      "where": [],
+      "summary": "The compiler can emit UNION ALL. The target SQL engine decides how to execute the branches.",
+      "verified": true
+    },
+    {
+      "id": "access.agg-pushdown",
+      "support": "n/a",
+      "summary": "Physical access and execution are chosen by the emitted plan’s target engine.",
+      "verified": true
+    },
+    {
+      "id": "access.constraint-exclusion",
+      "support": "n/a",
+      "summary": "Physical access and execution are chosen by the emitted plan’s target engine.",
+      "verified": true
+    },
+    {
+      "id": "access.derived-keys",
+      "support": "n/a",
+      "summary": "Physical access and execution are chosen by the emitted plan’s target engine.",
+      "verified": true
+    },
+    {
+      "id": "access.fulltext",
+      "support": "n/a",
+      "summary": "Physical access and execution are chosen by the emitted plan’s target engine.",
+      "verified": true
+    },
+    {
+      "id": "access.index-extensions",
+      "support": "n/a",
+      "summary": "Physical access and execution are chosen by the emitted plan’s target engine.",
+      "verified": true
+    },
+    {
+      "id": "access.partial-index",
+      "support": "n/a",
+      "summary": "Physical access and execution are chosen by the emitted plan’s target engine.",
+      "verified": true
+    },
+    {
+      "id": "access.remote-pushdown",
+      "support": "n/a",
+      "summary": "Physical access and execution are chosen by the emitted plan’s target engine.",
+      "verified": true
+    },
+    {
+      "id": "access.row-group-reorder",
+      "support": "n/a",
+      "summary": "Physical access and execution are chosen by the emitted plan’s target engine.",
+      "verified": true
+    },
+    {
+      "id": "access.search-index",
+      "support": "n/a",
+      "summary": "Physical access and execution are chosen by the emitted plan’s target engine.",
+      "verified": true
+    },
+    {
+      "id": "access.tid-scan",
+      "support": "n/a",
+      "summary": "Physical access and execution are chosen by the emitted plan’s target engine.",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-shared-state",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "agg.domain-restriction",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "agg.function-rewrite",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-top-key",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "agg.limited-distinct",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "agg.measures",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "agg.merge-stacked",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "agg.reduce-functions",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "agg.scalar-aggregate-merge",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "cost.index-dives",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "cost.support-functions",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "expr.date-extract-range",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "expr.decimal-reduce",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "expr.gc-substitute",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "expr.spatial-index",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "graph.anonymous-chain-fuse",
+      "support": "n/a",
+      "summary": "This row is specific to a sparse-matrix traversal representation.",
+      "verified": true
+    },
+    {
+      "id": "graph.bfs-depth-reuse",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "graph.cartesian-index-seek",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "graph.collect-distinct",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "graph.degree-lookup",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "graph.delta-mxm",
+      "support": "n/a",
+      "summary": "This row is specific to a sparse-matrix traversal representation.",
+      "verified": true
+    },
+    {
+      "id": "graph.edge-bind-elide",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "graph.edge-multiplicity-collapse",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "graph.id-seek",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "graph.into-vs-all-heuristic",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "graph.label-scan-join",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "graph.limit-before-count",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "graph.merge-specialize",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "graph.multi-label-scan",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "graph.optional-traverse-fuse",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "graph.path-mat-elide",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "graph.qpp-boundary-predicates",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "graph.qpp-to-varexpand",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "graph.redundant-label-check",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "graph.selective-path-nfa",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "graph.shortest-fixed-length",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "graph.tx-batching",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "graph.varlen-anchor-promotion",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "join.const-table",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "join.inner-unique",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "join.self-join-to-aggregate",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "join.single-row-values",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "mat.lattice-tiles",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "mat.scan-reuse-union",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "merge.sql-function-inline",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "order.graph-simplify",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "phys.asof-join",
+      "support": "n/a",
+      "summary": "Physical access and execution are chosen by the emitted plan’s target engine.",
+      "verified": true
+    },
+    {
+      "id": "phys.async-udf",
+      "support": "n/a",
+      "summary": "Physical access and execution are chosen by the emitted plan’s target engine.",
+      "verified": true
+    },
+    {
+      "id": "phys.compressed-materialization",
+      "support": "n/a",
+      "summary": "Physical access and execution are chosen by the emitted plan’s target engine.",
+      "verified": true
+    },
+    {
+      "id": "phys.deadlock-breakup",
+      "support": "n/a",
+      "summary": "Physical access and execution are chosen by the emitted plan’s target engine.",
+      "verified": true
+    },
+    {
+      "id": "phys.hash-skew",
+      "support": "n/a",
+      "summary": "Physical access and execution are chosen by the emitted plan’s target engine.",
+      "verified": true
+    },
+    {
+      "id": "phys.inequality-join",
+      "support": "n/a",
+      "summary": "Physical access and execution are chosen by the emitted plan’s target engine.",
+      "verified": true
+    },
+    {
+      "id": "phys.materialize-inner",
+      "support": "n/a",
+      "summary": "Physical access and execution are chosen by the emitted plan’s target engine.",
+      "verified": true
+    },
+    {
+      "id": "phys.multiple-input",
+      "support": "n/a",
+      "summary": "Physical access and execution are chosen by the emitted plan’s target engine.",
+      "verified": true
+    },
+    {
+      "id": "phys.perfect-hash-agg",
+      "support": "n/a",
+      "summary": "Physical access and execution are chosen by the emitted plan’s target engine.",
+      "verified": true
+    },
+    {
+      "id": "phys.perfect-hash-join",
+      "support": "n/a",
+      "summary": "Physical access and execution are chosen by the emitted plan’s target engine.",
+      "verified": true
+    },
+    {
+      "id": "phys.secondary-engine",
+      "support": "n/a",
+      "summary": "Physical access and execution are chosen by the emitted plan’s target engine.",
+      "verified": true
+    },
+    {
+      "id": "phys.stats-range-partitioning",
+      "support": "n/a",
+      "summary": "Physical access and execution are chosen by the emitted plan’s target engine.",
+      "verified": true
+    },
+    {
+      "id": "pred.security-barrier",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "proj.cached-properties",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "proj.nested-field-prune",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "rec.invariant-build-side",
+      "support": "n/a",
+      "summary": "This row concerns physical execution of recursive SQL CTEs with the specified state representation.",
+      "verified": true
+    },
+    {
+      "id": "rec.key-state-join",
+      "support": "n/a",
+      "summary": "This row concerns physical execution of recursive SQL CTEs with the specified state representation.",
+      "verified": true
+    },
+    {
+      "id": "setop.join-distribute",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "setop.to-filter",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "sort.interesting-orders-fsm",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "sort.ordered-append",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "stream.changelog-normalize-pushdown",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "stream.duplicate-changes",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "stream.early-late-fire",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "stream.join-state-layout",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "stream.ndu-resolve",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "stream.temporal-sort",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "stream.window-tvf-fusion",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.batched-apply",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.correlate-topn-to-rank",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.delim-elim",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.hashed-subplan",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.in-to-exists",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.mark-join",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.mat-vs-exists",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.or-apply-multiplexer",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-dupsweedout",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-firstmatch",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-loosescan",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-materialization",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-table-pullout",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.table-to-derived",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.unnest-uncollect",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "win.frame-optimize",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "win.join-pushdown",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "win.row-number-virtual-column",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "win.sum-to-sum0",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    }
+  ],
+  "new_ids": [
+    {
+      "id": "rec.schema-shape-reduce",
+      "category": "rec",
+      "name": "Schema-shape recursion reduction",
+      "description": "Use declared relationship shapes (unchained / acyclic) as optimizer evidence to remove recursion or its cycle checks."
+    },
+    {
+      "id": "graph.split-trail",
+      "category": "graph",
+      "name": "Split heterogeneous trail",
+      "description": "Lower a two-type unbounded trail whose first hop is functional (cross-label) as one join followed by a single-label recursion."
+    },
+    {
+      "id": "graph.undirected-union",
+      "category": "graph",
+      "name": "Undirected expansion as oriented UNION ALL",
+      "description": "Undirected hops lowered as UNION ALL of both orientations with self-loops counted once."
+    },
+    {
+      "id": "subq.checked-output",
+      "category": "cost",
+      "name": "Output-contract checked rewriting",
+      "description": "Each rewrite's result is re-validated by a proved checker and the pre-rewrite plan is kept on failure."
+    },
+    {
+      "id": "cost.plan-choice",
+      "category": "cost",
+      "name": "Correct-for-every-choice plan selection",
+      "description": "Cost decisions are parameters over which correctness theorems are universally quantified."
+    },
+    {
+      "id": "mat.batch-rollup",
+      "category": "mat",
+      "name": "Batch-key JSONB rollup materialization",
+      "description": "Pre-aggregate child rows per batch key into JSON arrays so DataLoader-style `= ANY($ids)` queries become key lookups."
+    },
+    {
+      "id": "mat.sink-coalesce",
+      "category": "mat",
+      "name": "Multi-query sink coalescing",
+      "description": "Merge sinks of different queries over the same upstream plan by column union and disjunctive filter merging."
+    },
+    {
+      "id": "mat.residual-agg-factor",
+      "category": "mat",
+      "name": "Residual aggregate factoring into sinks",
+      "description": "Factor aggregate parts of the residual query (LEFT JOIN aggregates, scalar aggregate subqueries, grouped derived tables, LATERAL top-1) into their own continuously maintained sinks."
+    },
+    {
+      "id": "mat.param-sink",
+      "category": "mat",
+      "name": "Parameterized aggregate sinks",
+      "description": "Turn bind-parameter filters into extra sink keys so one maintained sink serves every parameter value."
+    },
+    {
+      "id": "mat.stream-semijoin",
+      "category": "mat",
+      "name": "Streaming EXISTS / NOT EXISTS",
+      "description": "Compile correlated EXISTS / NOT EXISTS to stream joins against a keyed count aggregate."
+    },
+    {
+      "id": "expr.render-guards",
+      "category": "expr",
+      "name": "Renderer correctness guards that preserve planner freedom",
+      "description": "Rendering choices that keep target-side optimizations valid (volatile LATERAL dependency, GROUP BY literal wrapping, LEFT JOIN anchors)."
+    },
+    {
+      "id": "stream.append-only-promotion",
+      "category": "stream",
+      "name": "Append-only promotion from CDC",
+      "description": "Recognize when an updating CDC source contributes insert-only rows to a query, allowing the compiler to consider plans that would be expensive with retractions."
+    }
+  ]
+}

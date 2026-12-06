@@ -117,6 +117,8 @@ Unbounded variable-length trails (`*`, `*min..`) that can chain lower to `Sql.It
 
 ### 2. Certified SQL optimization, decorrelation & fixed-point reductions (`CypherLean/Optimize/`)
 
+The [query optimization catalog](docs/optimization-catalog/README.md) compares cypher-lean with relational, graph, and streaming optimizers and includes a buildable one-page reference.
+
 `RewritesTo` is an inductive equivalence relation on `Sql.Select`. The filter simplifier returns a query paired with its soundness derivation (`optimize : (q : Select) → { q' : Select // RewritesTo q q' }`).
 
 The compiler decorrelates `LATERAL` joins, eliminates redundant PK-FK joins and unused `LEFT JOIN`s with unique matches, reduces degenerate recursive trails, and simplifies filters. Before lowering, `compileOptimized` also tries eliding histories for disjoint relationship types. [SQL pipeline](CypherLean/Optimize/Pipeline.lean) · [Executable passes](CypherLean/Optimize/Passes.lean)

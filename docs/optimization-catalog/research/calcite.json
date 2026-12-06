@@ -1,0 +1,2948 @@
+{
+  "system": "calcite",
+  "display": "Apache Calcite",
+  "kind": [
+    "relational"
+  ],
+  "checkout": "~/orchiddb/db-sources/calcite",
+  "revision": "main @ 7787830156 (2026-12-05)",
+  "architecture": "Calcite is an optimizer *framework* rather than a database: it parses and validates SQL, converts it to relational algebra (`SqlToRelConverter`, which already inlines views/CTEs, turns small IN-lists into ORs, drops ORDER BY in sub-queries and trims unused fields), and then runs a `Program` – by default `Programs.standard()`: (1) a HepPlanner pass of `SubQueryRemoveRule`s, (2) decorrelation (`RelDecorrelator`, or the experimental top-down general decorrelator based on Neumann's unnesting), (3) conditional measure expansion, (4) `RelFieldTrimmer`, (5) a cost-based VolcanoPlanner pass with the default rule set from `RelOptUtil.registerDefaultRules` (`RelOptRules.BASE_RULES`, `ABSTRACT_RULES`, `ABSTRACT_RELATIONAL_RULES`, materialization rules, Enumerable/Bindable convention rules, `StreamRules`, `FILTER_REDUCE_EXPRESSIONS`), and (6) a Hep pass converting to Calc.\n\nThere are two planners. `VolcanoPlanner` is a Volcano/Cascades memo (RelSet/RelSubset per trait set: convention, collation, distribution) with a rule queue; an optional `TopDownRuleDriver` (`topDownOpt`) applies Cascades-style top-down tasks with trait pass-through/derivation and lower-bound cost pruning. `HepPlanner` applies rule collections heuristically to fixpoint with configurable match order and DAG sharing. Rules (≈170 instances in `CoreRules`, plus `PruneEmptyRules`, `DateRangeRules`, `SingleValuesOptimizationRules`, `MaterializedViewRules`, `MeasureRules`, `SpatialRules`, `JoinPushThroughJoinRule`, `StreamRules`) are mostly opt-in building blocks: embedding systems (Flink, Hive, Drill, Druid, etc.) compose their own programs. Entries here mark `default` as included in the standard program vs opt-in rule.\n\nExpression simplification is centralized in `RexSimplify` (three-valued-logic aware, `RexUnknownAs` mode, Sarg/SEARCH range sets, predicate-aware simplification) and invoked by `RelBuilder` on every Filter/Project it builds, plus `ReduceExpressionsRule` which evaluates constant expressions by compiling them to Java with Janino.\n\nCost and statistics come from the pluggable metadata system (`RelMetadataQuery`): row count, selectivity (fixed guesses), distinct row count, unique keys, column uniqueness, pulled-up predicates, collations, functional dependencies, expression lineage and table references (used by MV rewriting), max/min row count, etc.; handlers are code-generated with Janino. Tables supply only row count, keys, FKs and collations (`Statistic`); there are no histograms (the `Profiler` with HLL sketches feeds lattice tile selection). Distinctive capabilities: two materialized-view rewriting engines (unification-based `SubstitutionVisitor` and Goldstein–Larson style `MaterializedViewRule`s) plus lattices/tiles; DPhyp with CD-C conflict detection; mark-join based decorrelation; measures.\n\nStreaming: Calcite has streaming SQL (`SELECT STREAM`, monotonicity checks, TUMBLE/HOP/SESSION) and `StreamRules` (registered by default when `calcite.enable.stream`) that push a `Delta` operator down to streamable scans using differential calculus (`stream(x JOIN y) = x JOIN stream(y) UNION ALL stream(x) JOIN y`); it does not implement changelog/state/watermark optimizations itself – those live in engines such as Flink. Execution in core is the Enumerable convention (linq4j code generation compiled by Janino) and the Bindable interpreter, single-threaded.",
+  "entries": [
+    {
+      "id": "expr.const-fold",
+      "support": "full",
+      "name": "ReduceExpressionsRule (constant reduction) + RexExecutor",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:FILTER_REDUCE_EXPRESSIONS",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:PROJECT_REDUCE_EXPRESSIONS",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:JOIN_REDUCE_EXPRESSIONS",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:CALC_REDUCE_EXPRESSIONS",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:WINDOW_REDUCE_EXPRESSIONS",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:FILTER_VALUES_MERGE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:PROJECT_VALUES_MERGE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:PROJECT_FILTER_VALUES_MERGE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:UNION_TO_VALUES",
+        "core/src/main/java/org/apache/calcite/rel/rules/ReduceExpressionsRule.java:reduceExpressionsInternal",
+        "core/src/main/java/org/apache/calcite/rex/RexExecutorImpl.java",
+        "core/src/main/java/org/apache/calcite/rex/RexSimplify.java:simplifyComparison",
+        "core/src/main/java/org/apache/calcite/plan/RelOptRules.java:CONSTANT_REDUCTION_RULES",
+        "core/src/main/java/org/apache/calcite/tools/RelBuilder.java:Config.simplify"
+      ],
+      "summary": "Deterministic constant sub-expressions are compiled to Java (Janino) by RexExecutorImpl and replaced with literals; RexSimplify folds literal comparisons ('1 = 2' -> FALSE). ValuesReduceRule folds Filter/Project over literal VALUES; UNION_TO_VALUES folds a union of VALUES into one VALUES.",
+      "conditions": "Only deterministic calls; dynamic functions (CURRENT_TIMESTAMP) only when treatDynamicCallsAsConstant. matchNullability adds CASTs to preserve type.",
+      "default": "FILTER_REDUCE_EXPRESSIONS: always registered by RelOptUtil.registerDefaultRules; UNION_TO_VALUES in default abstract-relational rules; PROJECT/JOIN/CALC/WINDOW_REDUCE_EXPRESSIONS and *_VALUES_MERGE are in RelOptRules.CONSTANT_REDUCTION_RULES, which no default path registers (opt-in). RelBuilder.simplify (default true) folds via RexSimplify on every Filter/Project built.",
+      "example": "-- before\nSELECT * FROM emp WHERE deptno = 10 + 20;\n-- after\nLogicalFilter(condition=[=($7, 30)])",
+      "verified": true
+    },
+    {
+      "id": "expr.bool-simplify",
+      "support": "full",
+      "name": "RexSimplify (simplifyAnd/Or/Not/Is, absorption)",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rex/RexSimplify.java:simplifyAnd",
+        "core/src/main/java/org/apache/calcite/rex/RexSimplify.java:simplifyOr",
+        "core/src/main/java/org/apache/calcite/rex/RexSimplify.java:simplifyNot",
+        "core/src/main/java/org/apache/calcite/rex/RexSimplify.java:simplifyIs",
+        "core/src/main/java/org/apache/calcite/rex/RexSimplify.java:simplifyBooleanCase",
+        "core/src/main/java/org/apache/calcite/rex/RexUtil.java:toCnf",
+        "core/src/main/java/org/apache/calcite/rex/RexUtil.java:toDnf",
+        "core/src/main/java/org/apache/calcite/rex/RexUtil.java:pullFactors"
+      ],
+      "summary": "Three-valued-logic-aware boolean simplifier with an explicit RexUnknownAs mode (FALSE in WHERE, TRUE, UNKNOWN). Removes TRUE/FALSE terms, NOT NOT x, pushes NOT through AND/OR (De Morgan) and through SEARCH (complements Sargs), applies absorption a AND (a OR b) => a (recognizing commuted comparisons), x AND NOT x => FALSE for non-nullable x, x IS TRUE => x in unknown-as-false context, dedups terms. RexUtil provides toCnf/toDnf/pullFactors utilities.",
+      "conditions": "Paranoid mode verifies simplifications; unsafe-to-flatten CASE (division/checked arithmetic) is not flattened.",
+      "default": "always (built into SqlToRelConverter / RelBuilder / standard program); RexSimplify is invoked by RelBuilder.filter/project and by every rule that rebuilds expressions.",
+      "example": "-- before\nWHERE (a > 1 AND b = 2) OR a > 1\n-- after\nWHERE a > 1",
+      "verified": true
+    },
+    {
+      "id": "expr.null-simplify",
+      "support": "full",
+      "name": "RexSimplify.simplifyIs / Strong / IS NOT DISTINCT FROM expansion",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rex/RexSimplify.java:simplifyIs2",
+        "core/src/main/java/org/apache/calcite/rex/RexSimplify.java:simplifyIsNotNull",
+        "core/src/main/java/org/apache/calcite/rex/RexSimplify.java:simplifyIsNull",
+        "core/src/main/java/org/apache/calcite/plan/Strong.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:FILTER_EXPAND_IS_NOT_DISTINCT_FROM",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:JOIN_CONDITION_EXPAND_IS_NOT_DISTINCT_FROM",
+        "core/src/main/java/org/apache/calcite/rel/rules/ReduceExpressionsRule.java:reduceNotNullableFilter"
+      ],
+      "summary": "x IS NULL => FALSE and x IS NOT NULL => TRUE for non-nullable x; for strong (null-propagating) operators f(a,b) IS NULL => a IS NULL OR b IS NULL; 'x = x' => 'x IS NOT NULL OR NULL'; IS NULL(x) AND x < 5 => FALSE; drops IS NOT NULL(x) implied by a strong comparison on x. FilterRemoveIsNotDistinctFromRule / JoinConditionExpandIsNotDistinctFromRule rewrite IS NOT DISTINCT FROM into equality-or-both-null. ReduceExpressionsRule removes 'IS NULL' filters on NOT NULL columns.",
+      "conditions": "Relies on type nullability and Strong.Policy of operators.",
+      "default": "RexSimplify: always; FILTER_EXPAND_IS_NOT_DISTINCT_FROM / JOIN_CONDITION_EXPAND_IS_NOT_DISTINCT_FROM: opt-in rule",
+      "example": "-- empno is NOT NULL\nWHERE empno IS NULL AND sal > 0\n-- after\nLogicalValues(tuples=[[]])",
+      "verified": true
+    },
+    {
+      "id": "expr.contradiction",
+      "support": "full",
+      "name": "RexSimplify unsatisfiability + ReduceExpressionsRule empty filter",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rex/RexSimplify.java:simplifyAnd2ForUnknownAsFalse",
+        "core/src/main/java/org/apache/calcite/rex/RexSimplify.java:simplifySearch",
+        "core/src/main/java/org/apache/calcite/rel/rules/ReduceExpressionsRule.java:FilterReduceExpressionsRule.onMatch (createEmptyRelOrEquivalent)",
+        "core/src/main/java/org/apache/calcite/tools/RelBuilder.java:filter (isAlwaysFalse -> empty())",
+        "core/src/main/java/org/apache/calcite/rel/rules/PruneEmptyRules.java"
+      ],
+      "summary": "Detects x=5 AND x=6, empty ranges (x>10 AND x<5 via Sarg intersection), x AND NOT x, IS NULL(x) AND x<5, x=5 AND y=6 AND x=y; a Filter whose condition reduces to FALSE becomes an empty LogicalValues, which PruneEmptyRules then propagates.",
+      "conditions": "Works in UnknownAs.FALSE (WHERE) context; NOT_EQUALS ranges only partially supported.",
+      "default": "always (RexSimplify/RelBuilder) + FILTER_REDUCE_EXPRESSIONS (registered by default)",
+      "example": "-- before\nSELECT * FROM emp WHERE deptno = 10 AND deptno = 20;\n-- after\nLogicalValues(tuples=[[]])",
+      "verified": true
+    },
+    {
+      "id": "expr.redundant-pred",
+      "support": "full",
+      "name": "RexSimplify.simplifyUsingPredicates / RexImplicationChecker / FilterMergeRule",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rex/RexSimplify.java:simplifyUsingPredicates",
+        "core/src/main/java/org/apache/calcite/rex/RexSimplify.java:weaken (range weakening)",
+        "core/src/main/java/org/apache/calcite/plan/RexImplicationChecker.java",
+        "core/src/main/java/org/apache/calcite/rel/metadata/RelMdPredicates.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:FILTER_MERGE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:FILTER_REDUCE_EXPRESSIONS"
+      ],
+      "summary": "Removes conjuncts implied by predicates known to hold on the input (RelMdPredicates pulled-up predicates passed to RexSimplify.withPredicates) and weakens partially-implied ranges (given x>=5, 'x BETWEEN 3 AND 10' => 'x <= 10'). Duplicate conjuncts are removed; FilterMergeRule merges stacked filters so duplicates meet. RexImplicationChecker decides implication for MV rewriting.",
+      "conditions": "Only for comparisons against literals on the same input ref/lossless cast; non-deterministic terms are kept.",
+      "default": "FILTER_REDUCE_EXPRESSIONS and FILTER_MERGE: rule available; included in standard program",
+      "example": "-- input known: deptno > 10\nWHERE deptno > 5 AND sal > 0\n-- after\nWHERE sal > 0",
+      "verified": true
+    },
+    {
+      "id": "expr.transitive-pred",
+      "support": "full",
+      "name": "RelMdPredicates JoinConditionBasedPredicateInference / JoinPushTransitivePredicatesRule",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/metadata/RelMdPredicates.java:JoinConditionBasedPredicateInference",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:JOIN_PUSH_TRANSITIVE_PREDICATES",
+        "core/src/main/java/org/apache/calcite/rel/rules/JoinPushTransitivePredicatesRule.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/ReduceExpressionsRule.java:reduceExpressionsInternal (predicates.constantMap)"
+      ],
+      "summary": "Builds equivalence classes from join equi-conditions and infers predicates for the other side (a=b AND a>5 => b>5), returning leftInferredPredicates/rightInferredPredicates; JoinPushTransitivePredicatesRule adds them as Filters on the inputs. ReduceExpressionsRule substitutes columns known to equal constants (constantMap) everywhere.",
+      "conditions": "Inference limited to equality-based equivalence classes; deterministic predicates only.",
+      "default": "JOIN_PUSH_TRANSITIVE_PREDICATES: opt-in rule; constantMap substitution happens whenever ReduceExpressionsRule fires (FILTER_REDUCE_EXPRESSIONS registered by default)",
+      "example": "-- before\nSELECT * FROM emp e JOIN dept d ON e.deptno = d.deptno WHERE e.deptno = 10\n-- after (JOIN_PUSH_TRANSITIVE_PREDICATES)\n... JOIN (SELECT * FROM dept WHERE deptno = 10) d ...",
+      "verified": true
+    },
+    {
+      "id": "expr.in-list",
+      "support": "full",
+      "name": "SqlToRelConverter.convertInToOr + inSubQueryThreshold; Sarg/SEARCH",
+      "where": [
+        "core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java:convertInToOr",
+        "core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java:DEFAULT_IN_SUB_QUERY_THRESHOLD",
+        "core/src/main/java/org/apache/calcite/rex/RexSimplify.java:simplifyOrs",
+        "core/src/main/java/org/apache/calcite/rex/RexSimplify.java:SargCollector",
+        "core/src/main/java/org/apache/calcite/util/Sarg.java"
+      ],
+      "summary": "A literal IN list shorter than inSubQueryThreshold (default 20) becomes an OR of equalities that RexSimplify folds into a single SEARCH(x, Sarg[...]) range set; longer lists become a join/semi-join against an inline VALUES table. 'X <> A OR X <> B' simplifies to 'X IS NOT NULL OR NULL'.",
+      "conditions": "Threshold configurable via SqlToRelConverter.Config.withInSubQueryThreshold; 0 forces VALUES, Integer.MAX_VALUE forces OR.",
+      "default": "always (built into SqlToRelConverter / RelBuilder / standard program)",
+      "example": "-- before\nWHERE deptno IN (10, 20, 30)\n-- after\nLogicalFilter(condition=[SEARCH($7, Sarg[10, 20, 30])])",
+      "verified": true
+    },
+    {
+      "id": "expr.like-range",
+      "support": "partial",
+      "name": "RexSimplify.simplifyLike",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rex/RexSimplify.java:simplifyLike",
+        "core/src/main/java/org/apache/calcite/rex/RexSimplify.java:simplifyMixedWildcards",
+        "core/src/main/java/org/apache/calcite/rex/RexSimplify.java:simplifyLikeString",
+        "core/src/main/java/org/apache/calcite/rex/RexSimplify.java:simplifyTrim"
+      ],
+      "summary": "Simplifies LIKE patterns: 'x LIKE %' (only %-wildcards) => 'x = x' (i.e. x IS NOT NULL), collapses runs of '%' and reorders '%_' runs while respecting escapes. No LIKE-prefix -> range conversion in core. TRIM(TRIM(x)) nested duplication is removed.",
+      "default": "always (RexSimplify)",
+      "example": "-- before\nWHERE ename LIKE '%%a%%'\n-- after\nWHERE ename LIKE '%a%'",
+      "notes": "LIKE 'abc%' is not turned into a range predicate in core; adapters may do so.",
+      "verified": true
+    },
+    {
+      "id": "expr.range-merge",
+      "support": "full",
+      "name": "Sarg (search argument) ranges / SEARCH operator",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rex/RexSimplify.java:SargCollector",
+        "core/src/main/java/org/apache/calcite/rex/RexSimplify.java:simplifySearch",
+        "core/src/main/java/org/apache/calcite/rex/RexSimplify.java:processRange",
+        "core/src/main/java/org/apache/calcite/util/Sarg.java",
+        "core/src/main/java/org/apache/calcite/rex/RexUtil.java:expandSearch"
+      ],
+      "summary": "Comparisons of one operand against literals in AND/OR trees are collected into a Guava RangeSet (Sarg, with null-as handling) and emitted as SEARCH(x, Sarg[...]); x>1 AND x>3 => x>3, x=1 OR x=2 OR x BETWEEN 5 AND 7 => SEARCH(x, Sarg[1, 2, [5..7]]). NOT SEARCH complements the range set.",
+      "conditions": "Applies to a single input ref / lossless cast; RexUtil.expandSearch converts back for engines lacking SEARCH.",
+      "default": "always (RexSimplify)",
+      "example": "-- before\nWHERE sal > 100 AND sal > 200 AND sal < 500\n-- after\nWHERE SEARCH(sal, Sarg[(200..500)])",
+      "verified": true
+    },
+    {
+      "id": "expr.case-simplify",
+      "support": "full",
+      "name": "RexSimplify.simplifyCase / simplifyCoalesce / ReduceExpressionsRule.CaseShuttle",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rex/RexSimplify.java:simplifyCase",
+        "core/src/main/java/org/apache/calcite/rex/RexSimplify.java:simplifyBooleanCase",
+        "core/src/main/java/org/apache/calcite/rex/RexSimplify.java:simplifyBooleanCaseGeneric",
+        "core/src/main/java/org/apache/calcite/rex/RexSimplify.java:simplifyCoalesce",
+        "core/src/main/java/org/apache/calcite/rel/rules/ReduceExpressionsRule.java:CaseShuttle",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:AGGREGATE_CASE_TO_FILTER"
+      ],
+      "summary": "Drops CASE branches whose condition is FALSE, stops at the first TRUE branch, merges adjacent branches with equal values (OR-ing conditions), collapses CASE with a single remaining value, converts boolean CASE to AND/OR (when safe), removes COALESCE arguments after the first non-nullable and duplicates. CaseShuttle lifts CASE out of function arguments so constant reduction can apply.",
+      "conditions": "Flattening to AND/OR is only done when branches are safe (no division/checked arithmetic that could raise).",
+      "default": "always (RexSimplify)",
+      "example": "-- before\nCASE WHEN FALSE THEN 1 WHEN x > 1 THEN 2 WHEN x > 2 THEN 2 ELSE 3 END\n-- after\nCASE WHEN x > 1 OR x > 2 THEN 2 ELSE 3 END",
+      "verified": true
+    },
+    {
+      "id": "expr.cast-simplify",
+      "support": "full",
+      "name": "RexSimplify.simplifyCast / removeNullabilityCast",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rex/RexSimplify.java:simplifyCast",
+        "core/src/main/java/org/apache/calcite/rex/RexSimplify.java:canRemoveInnerCast",
+        "core/src/main/java/org/apache/calcite/rex/RexSimplify.java:removeNullabilityCast",
+        "core/src/main/java/org/apache/calcite/rel/rules/ReduceExpressionsRule.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:COERCE_INPUTS"
+      ],
+      "summary": "Removes round-trip casts (int::bigint::int => int, char(2)::char(5)::char(2)), removes inner casts when lossless (smallint::int::varchar => smallint::varchar) with an extensive documented list of unsafe cases (double/decimal/varbinary/timestamp/variant), folds casts of literals (CAST('123' AS INTEGER) => 123), removes casts that change only nullability.",
+      "conditions": "DECIMAL casts are never no-ops (bounds checking); casts of dynamic params are not removed. No unwrap-cast-in-comparison rule (comparing narrow column vs wide literal) in core.",
+      "default": "always (RexSimplify); COERCE_INPUTS (inserts casts for operand coercion): opt-in rule",
+      "example": "-- before\nCAST(CAST(empno AS BIGINT) AS INTEGER)\n-- after\nempno",
+      "verified": true
+    },
+    {
+      "id": "expr.cse",
+      "support": "partial",
+      "name": "RexProgramBuilder common sub-expression registry (Calc)",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rex/RexProgramBuilder.java:registerInternal (exprMap)",
+        "core/src/main/java/org/apache/calcite/rex/RexProgram.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:PROJECT_TO_CALC",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:FILTER_TO_CALC",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:CALC_MERGE",
+        "core/src/main/java/org/apache/calcite/plan/RelOptRules.java:CALC_RULES"
+      ],
+      "summary": "Inside a Calc, RexProgramBuilder interns every sub-expression by digest into a list of local expressions (RexLocalRef), so identical sub-expressions in the projection and condition are computed once. Programs.calc runs the CALC_RULES as the last phase of the standard program.",
+      "conditions": "Within one Calc only; normalization (RexNormalize, calcite.enable.rexnode.digest.normalize) makes $0=$1 and $1=$0 identical.",
+      "default": "rule available; included in standard program (Programs.standard final calc() phase)",
+      "verified": true
+    },
+    {
+      "id": "expr.arith-simplify",
+      "support": "partial",
+      "name": "RexSimplify.simplifyArithmetic / simplifyUnaryMinus / simplifyCeilFloor",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rex/RexSimplify.java:simplifyArithmetic",
+        "core/src/main/java/org/apache/calcite/rex/RexSimplify.java:simplifyPlus",
+        "core/src/main/java/org/apache/calcite/rex/RexSimplify.java:simplifyMultiply",
+        "core/src/main/java/org/apache/calcite/rex/RexSimplify.java:simplifyDivide",
+        "core/src/main/java/org/apache/calcite/rex/RexSimplify.java:simplifyUnaryMinus",
+        "core/src/main/java/org/apache/calcite/rex/RexSimplify.java:simplifyCeilFloor",
+        "core/src/main/java/org/apache/calcite/rel/rules/DateRangeRules.java"
+      ],
+      "summary": "Identities x+0, x-0, x*1, x/1 => x (for checked and unchecked arithmetic), -(-x) => x (unchecked only), +x => x, nested FLOOR/CEIL on dates collapsed when the outer unit is coarser. No comparison rearrangement (x+1>5 => x>4). DateRangeRules handles date-part arithmetic separately (see expr.date-extract-range).",
+      "default": "always (RexSimplify)",
+      "example": "-- before\nSELECT (sal * 1) + 0 FROM emp\n-- after\nSELECT sal FROM emp",
+      "verified": true
+    },
+    {
+      "id": "expr.monotonic",
+      "support": "partial",
+      "name": "SqlMonotonicity in collation derivation",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/metadata/RelMdCollation.java:project",
+        "core/src/main/java/org/apache/calcite/rel/rules/SortProjectTransposeRule.java",
+        "core/src/main/java/org/apache/calcite/sql/validate/SqlMonotonicity.java"
+      ],
+      "summary": "Operators report monotonicity (SqlOperator.getMonotonicity); RelMdCollation derives output collations of Project/Calc through monotonic expressions (e.g. FLOOR(ts TO HOUR) preserves ts order) so sorts can be removed; the streaming validator requires a monotonic expression in streaming GROUP BY.",
+      "default": "always (metadata)",
+      "notes": "Monotonicity is primarily used for streaming validity and collation propagation.",
+      "verified": true
+    },
+    {
+      "id": "expr.param-fold",
+      "support": "partial",
+      "name": "ReduceExpressionsRule treatDynamicCallsAsConstant",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/ReduceExpressionsRule.java:Config.treatDynamicCallsAsConstant",
+        "core/src/main/java/org/apache/calcite/rex/RexExecutorImpl.java",
+        "core/src/main/java/org/apache/calcite/rex/RexSimplify.java:simplifyCast (DYNAMIC_PARAM not removable)"
+      ],
+      "summary": "Dynamic (per-statement) functions like CURRENT_TIMESTAMP can be folded at plan time when the rule config sets treatDynamicCallsAsConstant; the executor evaluates them using the DataContext. Dynamic parameters (?) are not folded; there is no custom-vs-generic plan choice.",
+      "conditions": "treatDynamicCallsAsConstant defaults to false.",
+      "default": "config: treatDynamicCallsAsConstant (off by default)",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-project",
+      "support": "full",
+      "name": "FilterProjectTransposeRule / FilterCalcMergeRule",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:FILTER_PROJECT_TRANSPOSE",
+        "core/src/main/java/org/apache/calcite/rel/rules/FilterProjectTransposeRule.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:FILTER_CALC_MERGE"
+      ],
+      "summary": "Pushes a Filter below a Project by substituting projected expressions into the condition; FilterCalcMergeRule merges a filter into a Calc's condition.",
+      "conditions": "Not pushed if the condition contains correlation variables or the project contains windowed aggregates (RexOver)/non-deterministic expressions (configurable).",
+      "default": "rule available; included in standard program",
+      "example": "-- before\nFilter($1 > 10) <- Project($0, $1 + 1) <- Scan\n-- after\nProject($0, $1 + 1) <- Filter($1 + 1 > 10) <- Scan",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-join",
+      "support": "full",
+      "name": "FilterJoinRule (FilterIntoJoinRule, JoinConditionPushRule)",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:FILTER_INTO_JOIN",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:JOIN_CONDITION_PUSH",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:FILTER_INTO_JOIN_DUMB",
+        "core/src/main/java/org/apache/calcite/rel/rules/FilterJoinRule.java:perform",
+        "core/src/main/java/org/apache/calcite/plan/RelOptUtil.java:classifyFilters",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:FILTER_CORRELATE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:FILTER_MULTI_JOIN_MERGE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:SEMI_JOIN_FILTER_TRANSPOSE"
+      ],
+      "summary": "Classifies conjuncts above/in a join as left-only, right-only or join conditions; pushes single-side conjuncts into inputs, moves others into the ON clause, respecting outer-join semantics (no push into the null-generating side from above, and ON-clause predicates only into the null-generating side). 'Smart' mode first simplifies outer joins (join.outer-to-inner). FilterCorrelateRule does the same for Correlate; FilterMultiJoinMergeRule folds filters into a MultiJoin.",
+      "conditions": "Predicate config hook (Config.predicate) can veto pushing particular expressions into the join condition.",
+      "default": "FILTER_INTO_JOIN: rule available; included in standard program; JOIN_CONDITION_PUSH: in abstract-relational rules (default when collation trait enabled); FILTER_CORRELATE, FILTER_INTO_JOIN_DUMB, FILTER_MULTI_JOIN_MERGE: opt-in rule",
+      "example": "-- before\nSELECT * FROM emp e JOIN dept d ON e.deptno = d.deptno WHERE e.sal > 100 AND d.name = 'X'\n-- after\nJoin(=($7,$9)) <- Filter(sal>100)(emp), Filter(name='X')(dept)",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-agg",
+      "support": "full",
+      "name": "FilterAggregateTransposeRule",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:FILTER_AGGREGATE_TRANSPOSE",
+        "core/src/main/java/org/apache/calcite/rel/rules/FilterAggregateTransposeRule.java"
+      ],
+      "summary": "Pushes conjuncts that reference only grouping keys below the Aggregate (HAVING -> WHERE). With grouping sets, only conjuncts on keys present in every grouping set are pushed.",
+      "conditions": "Conjuncts on aggregate results stay above.",
+      "default": "rule available; included in standard program",
+      "example": "-- before\nSELECT deptno, COUNT(*) FROM emp GROUP BY deptno HAVING deptno > 10\n-- after\nAggregate(group {deptno}) <- Filter(deptno > 10) <- emp",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-setop",
+      "support": "full",
+      "name": "FilterSetOpTransposeRule",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:FILTER_SET_OP_TRANSPOSE",
+        "core/src/main/java/org/apache/calcite/rel/rules/FilterSetOpTransposeRule.java"
+      ],
+      "summary": "Pushes a Filter into every input of a UNION/INTERSECT/MINUS, remapping field references per branch.",
+      "default": "opt-in rule",
+      "example": "-- before\nFilter(x > 1) <- Union(A, B)\n-- after\nUnion(Filter(x > 1)(A), Filter(x > 1)(B))",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-window",
+      "support": "full",
+      "name": "FilterWindowTransposeRule",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:FILTER_WINDOW_TRANSPOSE",
+        "core/src/main/java/org/apache/calcite/rel/rules/FilterWindowTransposeRule.java"
+      ],
+      "summary": "Pushes filter conjuncts that reference only columns which are PARTITION BY keys of every window group below the Window.",
+      "conditions": "Only conjuncts on partition keys common to all groups.",
+      "default": "rule available; included in standard program (RelOptRules.BASE_RULES)",
+      "example": "LogicalFilter(>($1, 0)) <- LogicalWindow(partition {0} aggs [COUNT()])\n-- after\nLogicalWindow(partition {0}) <- LogicalFilter(>($0, 0))",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-scan",
+      "support": "full",
+      "name": "FilterTableScanRule / ProjectTableScanRule / adapter rules",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:FILTER_SCAN",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:FILTER_INTERPRETER_SCAN",
+        "core/src/main/java/org/apache/calcite/rel/rules/FilterTableScanRule.java",
+        "core/src/main/java/org/apache/calcite/schema/FilterableTable.java",
+        "core/src/main/java/org/apache/calcite/schema/ProjectableFilterableTable.java",
+        "core/src/main/java/org/apache/calcite/interpreter/Bindables.java:BindableTableScan",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:FILTER_TABLE_FUNCTION_TRANSPOSE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:FILTER_SAMPLE_TRANSPOSE",
+        "core/src/main/java/org/apache/calcite/adapter/jdbc/JdbcRules.java:JdbcFilterRule"
+      ],
+      "summary": "Filters over a FilterableTable/ProjectableFilterableTable are handed to the table's scan(filters) (which may consume some) via BindableTableScan; adapters register convention rules (e.g. JdbcFilterRule) that absorb filters into the pushed-down SQL. Also pushes filters past table functions and TABLESAMPLE.",
+      "conditions": "Table decides which filters it can evaluate; remaining ones stay in a Filter.",
+      "default": "rule available; included in standard program (FILTER_SCAN in BASE_RULES)",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-cte",
+      "support": "partial",
+      "name": "CTE inlining at SQL-to-rel conversion",
+      "where": [
+        "core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java:convertFrom (case WITH_ITEM)"
+      ],
+      "summary": "Calcite has no CTE operator: each reference to a WITH item is converted (inlined) where it is used, so normal filter-pushdown rules push predicates into the CTE body per reference. Same for views (expanded via RelOptTable.toRel).",
+      "conditions": "Recursive CTEs (RepeatUnion) receive no pushdown.",
+      "default": "always (built into SqlToRelConverter / RelBuilder / standard program)",
+      "verified": true
+    },
+    {
+      "id": "pred.pullup",
+      "support": "full",
+      "name": "RelMdPredicates (pulled-up predicates) / AggregateFilterTransposeRule / JoinExtractFilterRule",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/metadata/RelMdPredicates.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:AGGREGATE_FILTER_TRANSPOSE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:JOIN_EXTRACT_FILTER",
+        "core/src/main/java/org/apache/calcite/rel/rules/FilterFlattenCorrelatedConditionRule.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:UNION_PULL_UP_CONSTANTS"
+      ],
+      "summary": "RelMdPredicates computes predicates that hold on each node's output (pulled up through Project, Filter, Join, Aggregate, Union, etc.) for use by simplification and constant reduction. AggregateFilterTransposeRule moves a Filter on grouping keys above the Aggregate (to enable MV matching). JoinExtractFilterRule turns an inner join into Filter over cartesian join. FilterFlattenCorrelatedConditionRule rewrites correlated filter conditions into a decorrelation-friendly form.",
+      "default": "metadata: always; AGGREGATE_FILTER_TRANSPOSE, JOIN_EXTRACT_FILTER: opt-in rule; FilterFlattenCorrelatedConditionRule: run in RelDecorrelator pre-pass",
+      "verified": true
+    },
+    {
+      "id": "pred.join-derive",
+      "support": "full",
+      "name": "JoinPushTransitivePredicatesRule / JoinDeriveIsNotNullFilterRule / ExpandDisjunction*",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:JOIN_PUSH_TRANSITIVE_PREDICATES",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:JOIN_DERIVE_IS_NOT_NULL_FILTER_RULE",
+        "core/src/main/java/org/apache/calcite/rel/rules/JoinDeriveIsNotNullFilterRule.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:EXPAND_FILTER_DISJUNCTION_GLOBAL",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:EXPAND_JOIN_DISJUNCTION_GLOBAL",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:EXPAND_FILTER_DISJUNCTION_LOCAL",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:EXPAND_JOIN_DISJUNCTION_LOCAL"
+      ],
+      "summary": "Infers filters for join inputs: transitive predicates through equi-join equivalence classes; IS NOT NULL on inner-join keys used by strong predicates; and from a disjunction spanning several tables, derives a weaker per-table (GLOBAL) or per-join-input (LOCAL) disjunction that can be pushed down while keeping the original.",
+      "conditions": "IS NOT NULL derivation for inner joins only and only when the key is nullable and not already filtered.",
+      "default": "opt-in rule",
+      "example": "-- before\nWHERE t1.id = t2.id AND ((t1.id > 20 AND t2.height < 50) OR (t1.weight < 200 AND t2.sales > 100))\n-- after (EXPAND_FILTER_DISJUNCTION_GLOBAL) adds\nAND (t1.id > 20 OR t1.weight < 200) AND (t2.height < 50 OR t2.sales > 100)",
+      "verified": true
+    },
+    {
+      "id": "pred.reorder",
+      "support": "none",
+      "where": [],
+      "summary": "No selectivity-based conjunct reordering in the core planner; conjunct order is only normalized by digest.",
+      "verified": true
+    },
+    {
+      "id": "pred.or-expansion",
+      "support": "full",
+      "name": "JoinExpandOrToUnionRule / ExpandDisjunction rules / RexUtil.pullFactors",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:JOIN_EXPAND_OR_TO_UNION_RULE",
+        "core/src/main/java/org/apache/calcite/rel/rules/JoinExpandOrToUnionRule.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/ExpandDisjunctionForTableRule.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/ExpandDisjunctionForJoinInputsRule.java",
+        "core/src/main/java/org/apache/calcite/rex/RexUtil.java:pullFactors"
+      ],
+      "summary": "JoinExpandOrToUnionRule turns a join with OR of equi-conditions into a UNION ALL of joins each with one equi-condition (with anti-conditions to avoid duplicates; handles inner/left/right/full/anti). Disjunction-expansion rules factor table-local parts out of ORs. RexUtil.pullFactors provides (a AND b) OR (a AND c) => a AND (b OR c).",
+      "conditions": "pullFactors is a utility, not wired into a default rule.",
+      "default": "opt-in rule",
+      "example": "-- before\nJoin[OR(t1.id=t2.id, t1.age=t2.age), inner]\n-- after\nUnionAll(Join[t1.id=t2.id], Join[t1.age=t2.age AND NOT(t1.id=t2.id) ...])",
+      "verified": true
+    },
+    {
+      "id": "proj.prune",
+      "support": "full",
+      "name": "RelFieldTrimmer + project-transpose rules",
+      "where": [
+        "core/src/main/java/org/apache/calcite/sql2rel/RelFieldTrimmer.java:trim",
+        "core/src/main/java/org/apache/calcite/tools/Programs.java:TrimFieldsProgram",
+        "core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java:trimUnusedFields",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:PROJECT_JOIN_TRANSPOSE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:PROJECT_SET_OP_TRANSPOSE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:PROJECT_FILTER_TRANSPOSE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:PROJECT_CORRELATE_TRANSPOSE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:PROJECT_WINDOW_TRANSPOSE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:PROJECT_TABLE_SCAN",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:PROJECT_INTERPRETER_TABLE_SCAN",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:PROJECT_UNCOLLECT_MERGE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:SEMI_JOIN_PROJECT_TRANSPOSE",
+        "core/src/main/java/org/apache/calcite/rel/rules/AggregateExtractProjectRule.java",
+        "core/src/main/java/org/apache/calcite/tools/RelBuilder.java:Config.pruneInputOfAggregate"
+      ],
+      "summary": "RelFieldTrimmer walks the whole tree top-down computing used fields per node (Project, Filter, Join, SetOp, Aggregate incl. unused agg calls, Window? no, Sort, Values, TableScan, TableModify...) and rebuilds with narrower row types; it runs in SqlToRelConverter (trimUnusedFields) and as the TrimFieldsProgram phase of Programs.standard. Rule-based column pruning complements it inside the planner; ProjectTableScanRule pushes projections into ProjectableFilterableTable scans.",
+      "conditions": "Programs.standard(enableFieldTrimming=false) drops the trim phase.",
+      "default": "trimmer: always in standard program; PROJECT_FILTER_TRANSPOSE, PROJECT_WINDOW_TRANSPOSE, PROJECT_TABLE_SCAN: rule available; included in standard program; others opt-in rule",
+      "example": "-- before\nSELECT ename FROM (SELECT * FROM emp) WHERE sal > 1\n-- after\nProject(ename) <- Filter(sal>1) <- Project(ename, sal) <- Scan(emp)",
+      "verified": true
+    },
+    {
+      "id": "proj.merge",
+      "support": "full",
+      "name": "ProjectMergeRule / ProjectRemoveRule / Calc merge rules",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:PROJECT_MERGE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:PROJECT_REMOVE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:CALC_MERGE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:CALC_REMOVE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:PROJECT_CALC_MERGE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:FILTER_CALC_MERGE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:PROJECT_TO_CALC",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:FILTER_TO_CALC",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:AGGREGATE_PROJECT_MERGE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:PROJECT_AGGREGATE_MERGE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:JOIN_PROJECT_BOTH_TRANSPOSE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:JOIN_PROJECT_LEFT_TRANSPOSE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:JOIN_PROJECT_RIGHT_TRANSPOSE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:JOIN_PROJECT_BOTH_TRANSPOSE_INCLUDE_OUTER",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:JOIN_PROJECT_LEFT_TRANSPOSE_INCLUDE_OUTER",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:JOIN_PROJECT_RIGHT_TRANSPOSE_INCLUDE_OUTER",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:MULTI_JOIN_BOTH_PROJECT",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:MULTI_JOIN_LEFT_PROJECT",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:MULTI_JOIN_RIGHT_PROJECT",
+        "core/src/main/java/org/apache/calcite/tools/RelBuilder.java:project (identity removal, bloat)"
+      ],
+      "summary": "Merges stacked projects (bounded by 'bloat' to avoid expression blow-up), removes identity projects, converts Project/Filter into Calc and merges Calcs, merges a Project into an Aggregate's input mapping, and pulls projects above joins (JoinProjectTransposeRule) / into MultiJoin.",
+      "conditions": "ProjectMergeRule skips merges that would duplicate expensive expressions beyond bloat (default 100); does not merge if it would create nested windowed aggregates.",
+      "default": "PROJECT_MERGE (unless calcite.enable.join.commute), PROJECT_REMOVE, AGGREGATE_PROJECT_MERGE, PROJECT_AGGREGATE_MERGE, CALC_REMOVE, CALC rules: rule available; included in standard program; JOIN_PROJECT_*_TRANSPOSE, MULTI_JOIN_*_PROJECT: opt-in rule",
+      "verified": true
+    },
+    {
+      "id": "proj.late-mat",
+      "support": "none",
+      "where": [],
+      "summary": "No late materialization; Calcite carries columns as row types without row-id fetch-back.",
+      "verified": true
+    },
+    {
+      "id": "proj.unused-cte",
+      "support": "partial",
+      "name": "CTE inlining",
+      "where": [
+        "core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java:convertFrom (case WITH_ITEM)"
+      ],
+      "summary": "WITH items are only converted at their reference sites, so unreferenced CTEs never produce relational operators; unused output columns are removed by RelFieldTrimmer.",
+      "default": "always (built into SqlToRelConverter / RelBuilder / standard program)",
+      "verified": true
+    },
+    {
+      "id": "proj.expr-pushdown",
+      "support": "full",
+      "name": "JoinPushExpressionsRule / ProjectJoinTransposeRule / PushProjector",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:JOIN_PUSH_EXPRESSIONS",
+        "core/src/main/java/org/apache/calcite/rel/rules/JoinPushExpressionsRule.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/PushProjector.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:PROJECT_JOIN_TRANSPOSE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:PROJECT_FILTER_TRANSPOSE_WHOLE_EXPRESSIONS",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:PROJECT_FILTER_TRANSPOSE_WHOLE_PROJECT_EXPRESSIONS",
+        "core/src/main/java/org/apache/calcite/rel/rules/AggregateExtractProjectRule.java"
+      ],
+      "summary": "JoinPushExpressionsRule computes non-trivial expressions in equi-join conditions (e.g. a.x + 1 = b.y) as projected columns below the join so the join becomes an equi-join; PushProjector-based rules push whole expressions (not just field refs) below joins/filters so they are computed once on the narrower side.",
+      "default": "JOIN_PUSH_EXPRESSIONS: rule available; included in standard program; others opt-in rule",
+      "example": "-- before\nJoin(=(+($1, 1), $5))\n-- after\nProject(...) <- Join(=($3, $5)) <- Project($0..$2, +($1,1)) ...",
+      "verified": true
+    },
+    {
+      "id": "subq.exists-semijoin",
+      "support": "full",
+      "name": "SubQueryRemoveRule + SemiJoinRule",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:FILTER_SUB_QUERY_TO_CORRELATE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:PROJECT_SUB_QUERY_TO_CORRELATE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:JOIN_SUB_QUERY_TO_CORRELATE",
+        "core/src/main/java/org/apache/calcite/rel/rules/SubQueryRemoveRule.java:rewriteExists",
+        "core/src/main/java/org/apache/calcite/rel/rules/SubQueryRemoveRule.java:rewriteIn",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:PROJECT_TO_SEMI_JOIN",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:JOIN_TO_SEMI_JOIN",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:JOIN_ON_UNIQUE_TO_SEMI_JOIN",
+        "core/src/main/java/org/apache/calcite/rel/rules/SemiJoinRule.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:MARK_TO_SEMI_OR_ANTI_JOIN_RULE",
+        "core/src/main/java/org/apache/calcite/tools/Programs.java:subQuery"
+      ],
+      "summary": "IN/EXISTS sub-queries (RexSubQuery) are removed by SubQueryRemoveRule: in WHERE with TRUE logic they become an INNER join against a DISTINCT (aggregated) sub-query (Correlate if correlated, later decorrelated); SemiJoinRule then converts Join-over-Aggregate where only left columns are used into a SEMI join, and JoinOnUniqueToSemiJoinRule converts an inner join with a unique right key into a semi-join. In the mark-join path, MarkToSemiOrAntiJoinRule turns LEFT MARK joins into SEMI/ANTI.",
+      "conditions": "Three-valued IN in SELECT lists keeps a LEFT join with null/count bookkeeping instead of a semi-join.",
+      "default": "subQuery() phase is the first program of Programs.standard; semi-join rules are in Programs.RULE_SET/ABSTRACT_RELATIONAL_RULES (rule available; included in standard program)",
+      "example": "-- before\nSELECT * FROM emp WHERE deptno IN (SELECT deptno FROM dept)\n-- after\nJoin(type=semi, =($7, $9)) <- emp, Project(deptno) <- dept",
+      "verified": true
+    },
+    {
+      "id": "subq.notexists-antijoin",
+      "support": "partial",
+      "name": "SubQueryRemoveRule (LEFT join + IS NULL/count) / OuterJoinToAntiJoinRule / MarkToSemiOrAntiJoinRule",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/SubQueryRemoveRule.java:rewriteExists",
+        "core/src/main/java/org/apache/calcite/rel/rules/SubQueryRemoveRule.java:rewriteIn",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:OUTER_JOIN_TO_ANTI_JOIN",
+        "core/src/main/java/org/apache/calcite/rel/rules/OuterJoinToAntiJoinRule.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:MARK_TO_SEMI_OR_ANTI_JOIN_RULE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:MINUS_TO_ANTI_JOIN"
+      ],
+      "summary": "NOT EXISTS becomes LEFT JOIN to (SELECT DISTINCT ..., TRUE AS i) + 'i IS NULL'; NOT IN uses LEFT JOIN plus cross-joined COUNT(*)/COUNT(key) to implement null-aware semantics via CASE. OuterJoinToAntiJoinRule converts LEFT JOIN ... WHERE right.key IS NULL into a real ANTI join; the mark-join path produces ANTI directly.",
+      "conditions": "No dedicated null-aware anti-join operator; anti-join only when the IS NULL is on a non-nullable/join-key column of the null-generating side.",
+      "default": "SubQueryRemoveRule: rule available; included in standard program; OUTER_JOIN_TO_ANTI_JOIN: opt-in rule; MARK path: config topDownGeneralDecorrelationEnabled (off by default)",
+      "example": "-- before\nSELECT e.* FROM emp e LEFT JOIN dept d ON e.deptno = d.deptno WHERE d.deptno IS NULL\n-- after\nJoin(type=anti, =($7, $8)) <- emp, dept",
+      "verified": true
+    },
+    {
+      "id": "subq.scalar-decorrelate",
+      "support": "full",
+      "name": "RelDecorrelator (RemoveCorrelationForScalarAggregateRule, AdjustProjectForCountAggregateRule)",
+      "where": [
+        "core/src/main/java/org/apache/calcite/sql2rel/RelDecorrelator.java:decorrelateQuery",
+        "core/src/main/java/org/apache/calcite/sql2rel/RelDecorrelator.java:RemoveCorrelationForScalarAggregateRule",
+        "core/src/main/java/org/apache/calcite/sql2rel/RelDecorrelator.java:RemoveCorrelationForScalarProjectRule",
+        "core/src/main/java/org/apache/calcite/sql2rel/RelDecorrelator.java:AdjustProjectForCountAggregateRule",
+        "core/src/main/java/org/apache/calcite/sql2rel/RelDecorrelator.java:RemoveSingleAggregateRule",
+        "core/src/main/java/org/apache/calcite/rel/rules/SubQueryRemoveRule.java:rewriteScalarQuery",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:TABLE_FUNCTION_SCAN_SCALAR_QUERY_TO_CORRELATE",
+        "core/src/main/java/org/apache/calcite/sql2rel/TopDownGeneralDecorrelator.java"
+      ],
+      "summary": "Scalar sub-queries become LEFT Correlate with SINGLE_VALUE aggregate; RelDecorrelator rewrites Correlate(left, Aggregate(...$cor...)) into LEFT JOIN + GROUP BY on the correlation keys, handling the COUNT bug (AdjustProjectForCountAggregateRule wraps COUNT in CASE/COALESCE to return 0 for empty groups) and removing redundant SINGLE_VALUE aggregates.",
+      "conditions": "Requires forceDecorrelate (default true). Falls back to leaving Correlate (nested-loop) if decorrelation fails.",
+      "default": "DecorrelateProgram in Programs.standard (config: forceDecorrelate, default true)",
+      "example": "-- before\nSELECT e.ename, (SELECT COUNT(*) FROM emp e2 WHERE e2.deptno = e.deptno) FROM emp e\n-- after\nemp LEFT JOIN (SELECT deptno, COUNT(*) c FROM emp GROUP BY deptno) ON ...\n  SELECT CASE WHEN c IS NULL THEN 0 ELSE c END",
+      "verified": true
+    },
+    {
+      "id": "subq.lateral-decorrelate",
+      "support": "full",
+      "name": "RelDecorrelator / TopDownGeneralDecorrelator / Uncollect decorrelation",
+      "where": [
+        "core/src/main/java/org/apache/calcite/sql2rel/RelDecorrelator.java",
+        "core/src/main/java/org/apache/calcite/sql2rel/TopDownGeneralDecorrelator.java",
+        "core/src/main/java/org/apache/calcite/sql2rel/CorrelateProjectExtractor.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:UNNEST_DECORRELATE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:UNNEST_PROJECT_DECORRELATE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:CORRELATE_UNCOLLECT_MERGE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:CORRELATE_UNCOLLECT_OUTER",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:FILTER_CORRELATE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:PROJECT_CORRELATE_TRANSPOSE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:JOIN_TO_CORRELATE"
+      ],
+      "summary": "General Correlate (APPLY / LATERAL) removal: RelDecorrelator visits each operator with frames mapping correlation variables to produced columns, joining a value generator where needed. TopDownGeneralDecorrelator (experimental) implements 'Unnesting Arbitrary Queries' / 'Improving Unnesting of Complex Queries' (Neumann et al.) and handles deep nesting using LEFT MARK joins. UNNEST/Uncollect-specific rules turn Correlate over Uncollect into a generalized Uncollect.",
+      "conditions": "TopDownGeneralDecorrelator only when topDownGeneralDecorrelationEnabled (default false).",
+      "default": "RelDecorrelator: in standard program (forceDecorrelate default true); TopDownGeneralDecorrelator: config topDownGeneralDecorrelationEnabled (off by default); UNNEST/CORRELATE_UNCOLLECT rules: opt-in rule",
+      "verified": true
+    },
+    {
+      "id": "subq.uncorrelated-once",
+      "support": "partial",
+      "name": "Uncorrelated sub-query -> join",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/SubQueryRemoveRule.java:rewriteScalarQuery",
+        "core/src/main/java/org/apache/calcite/rel/rules/SubQueryRemoveRule.java:rewriteSome",
+        "core/src/main/java/org/apache/calcite/rel/rules/SubQueryRemoveRule.java:rewriteExists"
+      ],
+      "summary": "Uncorrelated scalar/EXISTS/SOME sub-queries become a join (LEFT/INNER with literal TRUE condition) against a single-row aggregate of the sub-query, so the sub-query plan is evaluated once as a join input rather than per row. EXISTS over a never-empty input folds to TRUE.",
+      "conditions": "No init-plan / parameter mechanism.",
+      "default": "rule available; included in standard program",
+      "verified": true
+    },
+    {
+      "id": "subq.cache",
+      "support": "none",
+      "where": [],
+      "summary": "No per-parameter memoization of correlated sub-query results; EnumerableCorrelate re-executes the right side per left row (EnumerableBatchNestedLoopJoin batches keys instead, see phys.bka-mrr).",
+      "verified": true
+    },
+    {
+      "id": "subq.magic-decorrelate",
+      "support": "full",
+      "name": "RelDecorrelator value generator",
+      "where": [
+        "core/src/main/java/org/apache/calcite/sql2rel/RelDecorrelator.java:createValueGenerator",
+        "core/src/main/java/org/apache/calcite/sql2rel/RelDecorrelator.java:decorrelateInputWithValueGenerator",
+        "core/src/main/java/org/apache/calcite/sql2rel/TopDownGeneralDecorrelator.java"
+      ],
+      "summary": "When a correlated sub-tree cannot be decorrelated locally, RelDecorrelator builds a 'value generator': the DISTINCT set of outer correlation columns (relBuilder.distinct()) which is joined into the inner side so the inner computation is done once per distinct outer key (magic-set style); TopDownGeneralDecorrelator uses the same domain (D) idea from Neumann's algorithm.",
+      "default": "DecorrelateProgram in standard program",
+      "verified": true
+    },
+    {
+      "id": "subq.any-all",
+      "support": "full",
+      "name": "SubQueryRemoveRule.rewriteSome",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/SubQueryRemoveRule.java:rewriteSome",
+        "core/src/main/java/org/apache/calcite/rel/rules/SubQueryRemoveRule.java:rewriteSomeColumn"
+      ],
+      "summary": "x < SOME (subq) is rewritten using MAX/MIN plus COUNT(*) and COUNT(col) of the sub-query, with CASE to implement three-valued logic (empty -> FALSE, nulls present -> UNKNOWN); '= SOME' is treated as IN; ALL is handled as NOT SOME of the negated comparison; row-valued comparisons are decomposed column-wise/lexicographically.",
+      "default": "rule available; included in standard program",
+      "example": "-- before\nSELECT e.deptno < SOME (SELECT deptno FROM emp) FROM emp e\n-- after\nCASE WHEN q.c = 0 THEN FALSE WHEN e.deptno < q.m THEN TRUE WHEN q.c > q.d THEN UNKNOWN ELSE e.deptno < q.m END\n... CROSS JOIN (SELECT MAX(deptno) m, COUNT(*) c, COUNT(deptno) d FROM emp) q",
+      "verified": true
+    },
+    {
+      "id": "subq.exists-limit",
+      "support": "partial",
+      "name": "isRemoveSortInSubQuery / EXISTS folding",
+      "where": [
+        "core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java:removeSortInSubQuery",
+        "core/src/main/java/org/apache/calcite/rel/rules/SubQueryRemoveRule.java:rewriteExists"
+      ],
+      "summary": "SqlToRelConverter drops ORDER BY without OFFSET/FETCH in any non-top-level query (Config.isRemoveSortInSubQuery, default true); EXISTS whose sub-query is provably non-empty (min row count >= 1) becomes TRUE, and provably empty becomes FALSE. EXISTS is executed as a DISTINCT join / semi-join (no explicit stop-at-first-match operator).",
+      "default": "always (built into SqlToRelConverter / RelBuilder / standard program)",
+      "verified": true
+    },
+    {
+      "id": "merge.view",
+      "support": "full",
+      "name": "View expansion + derived-table flattening",
+      "where": [
+        "core/src/main/java/org/apache/calcite/plan/ViewExpanders.java",
+        "core/src/main/java/org/apache/calcite/schema/impl/ViewTable.java",
+        "core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java:convertFrom",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:PROJECT_MERGE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:FILTER_PROJECT_TRANSPOSE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:FILTER_MERGE"
+      ],
+      "summary": "Views are expanded into the plan (ViewTable.toRel parses and converts the view SQL), and derived tables are just nested Project/Filter/Aggregate operators that merge via project/filter merge and transpose rules. There is no opaque 'derived table' boundary.",
+      "default": "always (built into SqlToRelConverter / RelBuilder / standard program)",
+      "verified": true
+    },
+    {
+      "id": "merge.cte-inline",
+      "support": "full",
+      "name": "Always-inline WITH",
+      "where": [
+        "core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java:convertFrom (case WITH_ITEM)"
+      ],
+      "summary": "Non-recursive CTEs are always inlined at each reference; there is no materialized-CTE choice in the core planner.",
+      "default": "always (built into SqlToRelConverter / RelBuilder / standard program)",
+      "verified": true
+    },
+    {
+      "id": "merge.setop-flatten",
+      "support": "full",
+      "name": "UnionMergeRule (UNION/INTERSECT/MINUS)",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:UNION_MERGE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:INTERSECT_MERGE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:MINUS_MERGE",
+        "core/src/main/java/org/apache/calcite/rel/rules/UnionMergeRule.java"
+      ],
+      "summary": "Flattens a set operation whose input is a set operation of the same kind and ALL-ness into one N-ary set op (MINUS only through its first input).",
+      "default": "rule available; included in standard program (RelOptRules.ABSTRACT_RULES)",
+      "example": "-- before\nUnion(all) <- [Union(all) <- [A, B], C]\n-- after\nUnion(all) <- [A, B, C]",
+      "verified": true
+    },
+    {
+      "id": "merge.cte-reuse",
+      "support": "partial",
+      "name": "Spool / Combine / CommonRelSubExpr",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/core/Spool.java",
+        "core/src/main/java/org/apache/calcite/rel/core/TableSpool.java",
+        "core/src/main/java/org/apache/calcite/rel/core/Combine.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/CombineSimpleEquivalenceRule.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/CommonRelSubExprRegisterRule.java",
+        "core/src/main/java/org/apache/calcite/plan/hep/HepProgramBuilder.java:addCommonRelSubExprInstruction"
+      ],
+      "summary": "Shared sub-plans can be materialized once with TableSpool (producer) and read via TableScan (consumers); CombineSimpleEquivalenceRule introduces spools for equivalent sub-plans across the inputs of a multi-root Combine. Recursive CTEs use a spool to feed iterations. Ordinary CTE references are inlined, not shared.",
+      "default": "opt-in rule",
+      "verified": true
+    },
+    {
+      "id": "join.elim-fk",
+      "support": "partial",
+      "name": "FK-based join handling in MV rewriting",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/materialize/MaterializedViewRule.java:generateTableMappings / cardinality-preserving join check",
+        "core/src/main/java/org/apache/calcite/schema/Statistic.java:getReferentialConstraints",
+        "core/src/main/java/org/apache/calcite/plan/RelOptTable.java:getReferentialConstraints"
+      ],
+      "summary": "Referential constraints declared via Statistic.getReferentialConstraints are used only by the materialized-view rewriting rules to treat FK-PK joins in a view as cardinality-preserving, so a view with extra FK-joined tables can still answer a query. There is no general inner-join elimination by FK for ordinary queries.",
+      "conditions": "FK and NOT NULL must be declared in the schema's Statistic.",
+      "default": "materialization rules (materializationsEnabled)",
+      "verified": true
+    },
+    {
+      "id": "join.elim-outer-unique",
+      "support": "full",
+      "name": "ProjectJoinRemoveRule / AggregateJoinRemoveRule / ProjectJoinJoinRemoveRule / AggregateJoinJoinRemoveRule",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:PROJECT_JOIN_REMOVE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:AGGREGATE_JOIN_REMOVE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:PROJECT_JOIN_JOIN_REMOVE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:AGGREGATE_JOIN_JOIN_REMOVE",
+        "core/src/main/java/org/apache/calcite/rel/rules/ProjectJoinRemoveRule.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/AggregateJoinRemoveRule.java"
+      ],
+      "summary": "Removes a LEFT/RIGHT join whose null-generating side contributes no used columns and is unique on the join keys (RelMetadataQuery.areColumnsUnique); the Aggregate variants remove it when the aggregate has no calls or only DISTINCT calls (so duplicates do not matter). The *JoinJoin* variants remove a middle table in a chain of two left joins when the outer join can be re-anchored.",
+      "conditions": "Uniqueness via RelMdColumnUniqueness (keys declared in Statistic or derived).",
+      "default": "opt-in rule",
+      "example": "-- before\nSELECT s.product_id FROM sales s LEFT JOIN product p ON s.product_id = p.product_id\n-- after\nSELECT s.product_id FROM sales s",
+      "verified": true
+    },
+    {
+      "id": "join.elim-self",
+      "support": "partial",
+      "name": "LoptOptimizeJoinRule.findRemovableSelfJoins",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/LoptOptimizeJoinRule.java:findRemovableSelfJoins",
+        "core/src/main/java/org/apache/calcite/rel/rules/LoptMultiJoin.java"
+      ],
+      "summary": "During heuristic MultiJoin ordering, pairs of factors that scan the same table joined by equality on unique keys are detected and one factor is removed.",
+      "conditions": "Only inside MULTI_JOIN_OPTIMIZE (requires JOIN_TO_MULTI_JOIN first); inner joins on unique keys only.",
+      "default": "opt-in rule (MULTI_JOIN_OPTIMIZE, used by Programs.heuristicJoinOrder)",
+      "verified": true
+    },
+    {
+      "id": "join.outer-to-inner",
+      "support": "full",
+      "name": "FilterJoinRule smart mode (RelOptUtil.simplifyJoin + Strong)",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/FilterJoinRule.java:perform",
+        "core/src/main/java/org/apache/calcite/plan/RelOptUtil.java:simplifyJoin",
+        "core/src/main/java/org/apache/calcite/plan/Strong.java:isNotTrue"
+      ],
+      "summary": "When a filter above an outer join is null-rejecting on the null-generating side (Strong.isNotTrue over the side's columns), the join type's nulls are cancelled: LEFT->INNER, RIGHT->INNER, FULL->LEFT/RIGHT/INNER. Happens before pushing the filter.",
+      "conditions": "FilterIntoJoinRuleConfig.smart (default true).",
+      "default": "rule available; included in standard program",
+      "example": "-- before\nSELECT * FROM emp e LEFT JOIN dept d ON e.deptno = d.deptno WHERE d.name = 'X'\n-- after\nemp INNER JOIN dept ... WHERE d.name = 'X'",
+      "verified": true
+    },
+    {
+      "id": "join.full-to-left",
+      "support": "full",
+      "name": "simplifyJoin + FullToLeftAndRightJoinRule",
+      "where": [
+        "core/src/main/java/org/apache/calcite/plan/RelOptUtil.java:simplifyJoin",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:FULL_TO_LEFT_AND_RIGHT_JOIN",
+        "core/src/main/java/org/apache/calcite/rel/rules/FullToLeftAndRightJoinRule.java"
+      ],
+      "summary": "FULL joins degrade to LEFT/RIGHT/INNER under null-rejecting filters (smart FilterJoinRule). Separately, FullToLeftAndRightJoinRule rewrites FULL JOIN into LEFT JOIN UNION ALL (RIGHT JOIN filtered to left-null rows) for engines without full outer join.",
+      "default": "simplifyJoin: rule available; included in standard program; FULL_TO_LEFT_AND_RIGHT_JOIN: opt-in rule",
+      "verified": true
+    },
+    {
+      "id": "join.semi-reduce",
+      "support": "full",
+      "name": "SemiJoinRule family / JoinAddRedundantSemiJoinRule / LoptSemiJoinOptimizer",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:PROJECT_TO_SEMI_JOIN",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:JOIN_TO_SEMI_JOIN",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:AGGREGATE_TO_SEMI_JOIN",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:JOIN_ON_UNIQUE_TO_SEMI_JOIN",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:JOIN_ADD_REDUNDANT_SEMI_JOIN",
+        "core/src/main/java/org/apache/calcite/rel/rules/LoptSemiJoinOptimizer.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:SEMI_JOIN_FILTER_TRANSPOSE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:SEMI_JOIN_PROJECT_TRANSPOSE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:SEMI_JOIN_JOIN_TRANSPOSE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:SEMI_JOIN_REMOVE"
+      ],
+      "summary": "Converts a join to a semi-join when only the left side's columns are needed and the right side is distinct (Aggregate on join keys) or unique on the keys; AggregateToSemiJoinRule handles Aggregate-over-Join. For star joins, LoptSemiJoinOptimizer/JoinAddRedundantSemiJoinRule add advisory semi-joins (fact filtered by dimension keys) that can be pushed through filters/projects/joins and later removed (SemiJoinRemoveRule) if not useful.",
+      "conditions": "Advisory semi-joins must be removed if not converted to index access.",
+      "default": "PROJECT_TO_SEMI_JOIN, JOIN_TO_SEMI_JOIN, JOIN_ON_UNIQUE_TO_SEMI_JOIN: rule available; included in standard program; others opt-in rule",
+      "example": "-- before\nSELECT e.* FROM emp e JOIN (SELECT DISTINCT deptno FROM dept) d ON e.deptno = d.deptno\n-- after\nJoin(type=semi, =($7,$9)) <- emp, dept",
+      "verified": true
+    },
+    {
+      "id": "join.empty-prune",
+      "support": "full",
+      "name": "PruneEmptyRules",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/PruneEmptyRules.java",
+        "core/src/main/java/org/apache/calcite/plan/RelOptRules.java:ABSTRACT_RULES",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:AGGREGATE_VALUES",
+        "core/src/main/java/org/apache/calcite/tools/RelBuilder.java:empty"
+      ],
+      "summary": "Propagates empty relations (empty Values or tables with maxRowCount 0): Union drops empty inputs, Minus/Intersect simplify, Project/Filter/Calc/Sort/Aggregate(non-empty group key)/Window over empty -> empty, inner/semi join with an empty side -> empty, LEFT join with empty right -> left + NULLs, anti join with empty right -> left, Correlate variants, LIMIT 0 (SORT_FETCH_ZERO) -> empty. AggregateValuesRule computes a global aggregate over empty VALUES (COUNT=0, SUM=NULL).",
+      "default": "rule available; included in standard program (ABSTRACT_RULES)",
+      "example": "-- before\nSELECT * FROM emp WHERE FALSE UNION ALL SELECT * FROM emp\n-- after\nScan(emp)",
+      "verified": true
+    },
+    {
+      "id": "join.cross-to-inner",
+      "support": "full",
+      "name": "FilterIntoJoinRule / JoinPushThroughJoinRule / MultiJoin",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:FILTER_INTO_JOIN",
+        "core/src/main/java/org/apache/calcite/rel/rules/JoinPushThroughJoinRule.java:LEFT/RIGHT",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:JOIN_TO_MULTI_JOIN"
+      ],
+      "summary": "Comma-joins become cartesian Join(condition=TRUE) with a Filter above; FilterIntoJoinRule moves join predicates into the ON clause. JoinPushThroughJoinRule ((A x B) join C -> (A join C) join B) and MultiJoin-based ordering avoid cartesian products when connecting predicates exist.",
+      "default": "rule available; included in standard program",
+      "verified": true
+    },
+    {
+      "id": "join.redundant-distinct",
+      "support": "full",
+      "name": "AggregateRemoveRule / uniqueness metadata",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:AGGREGATE_REMOVE",
+        "core/src/main/java/org/apache/calcite/rel/rules/AggregateRemoveRule.java",
+        "core/src/main/java/org/apache/calcite/rel/metadata/RelMdColumnUniqueness.java",
+        "core/src/main/java/org/apache/calcite/rel/metadata/RelMdUniqueKeys.java",
+        "core/src/main/java/org/apache/calcite/tools/RelBuilder.java:Config.aggregateUnique",
+        "core/src/main/java/org/apache/calcite/tools/RelBuilder.java:Config.removeRedundantDistinct",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:JOIN_ON_UNIQUE_TO_SEMI_JOIN"
+      ],
+      "summary": "DISTINCT/GROUP BY over an input already unique on the group keys (incl. join outputs whose uniqueness is derived through joins by RelMdUniqueKeys) is removed, keeping splittable aggregate calls as projections; RelBuilder can avoid creating such aggregates.",
+      "default": "AGGREGATE_REMOVE: rule available; included in standard program; RelBuilder aggregateUnique/removeRedundantDistinct: config (off by default)",
+      "verified": true
+    },
+    {
+      "id": "order.dp",
+      "support": "full",
+      "name": "DphypJoinReorderRule (DPhyp + CD-C conflict detection)",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:JOIN_TO_HYPER_GRAPH",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:HYPER_GRAPH_OPTIMIZE",
+        "core/src/main/java/org/apache/calcite/rel/rules/DpHyp.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/HyperGraph.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/JoinToHyperGraphRule.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/ConflictDetectionHelper.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/ConflictRule.java"
+      ],
+      "summary": "JoinToHyperGraphRule collapses a join tree into a HyperGraph (complex predicates as hyperedges); DphypJoinReorderRule enumerates connected-subgraph/complement pairs with the DPhyp algorithm, picking the cheapest plan by cumulative cost, and uses conflict rules (CD-C, Moerkotte et al. 2013) to stay correct with non-inner joins.",
+      "conditions": "Supports INNER, LEFT, FULL, SEMI, ANTI joins; exponential in the worst case.",
+      "default": "opt-in rule (run in a HepProgram: JOIN_TO_HYPER_GRAPH then HYPER_GRAPH_OPTIMIZE)",
+      "verified": true
+    },
+    {
+      "id": "order.greedy",
+      "support": "full",
+      "name": "LoptOptimizeJoinRule / MultiJoinOptimizeBushyRule / Programs.heuristicJoinOrder; default Volcano exhaustive",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:JOIN_TO_MULTI_JOIN",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:MULTI_JOIN_OPTIMIZE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:MULTI_JOIN_OPTIMIZE_BUSHY",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:PROJECT_MULTI_JOIN_MERGE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:FILTER_MULTI_JOIN_MERGE",
+        "core/src/main/java/org/apache/calcite/rel/rules/LoptOptimizeJoinRule.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/MultiJoinOptimizeBushyRule.java",
+        "core/src/main/java/org/apache/calcite/tools/Programs.java:heuristicJoinOrder",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:JOIN_COMMUTE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:JOIN_ASSOCIATE",
+        "core/src/main/java/org/apache/calcite/rel/rules/JoinPushThroughJoinRule.java"
+      ],
+      "summary": "JoinToMultiJoinRule flattens inner joins into one MultiJoin; LoptOptimizeJoinRule greedily builds left-deep trees from each starting factor (using row counts, selectivities, semi-join reducers, self-join removal), MultiJoinOptimizeBushyRule greedily builds bushy trees. Programs.heuristicJoinOrder switches to this when there are >= minJoinCount joins, removing JoinCommute/Associate/PushThroughJoin which cause exhaustive search. By default the Volcano planner explores orders with JOIN_COMMUTE + JoinPushThroughJoinRule (and JOIN_ASSOCIATE if calcite.enable.join.commute).",
+      "default": "Volcano commute/push-through: rule available; included in standard program; MultiJoin/LOPT: opt-in rule (via Programs.heuristicJoinOrder)",
+      "verified": true
+    },
+    {
+      "id": "order.genetic",
+      "support": "none",
+      "where": [],
+      "summary": "No randomized/genetic join enumeration.",
+      "verified": true
+    },
+    {
+      "id": "order.outer-reorder",
+      "support": "full",
+      "name": "DPhyp conflict detection / JoinCommuteRule outer variants",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/ConflictDetectionHelper.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/JoinToHyperGraphRule.java:supportedJoinType",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:JOIN_COMMUTE_OUTER",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:JOIN_COMMUTE_RIGHT_TO_LEFT"
+      ],
+      "summary": "The DPhyp path reorders across LEFT/FULL/SEMI/ANTI joins using CD-C conflict rules to block invalid associations; JoinCommuteRule can swap outer joins (LEFT<->RIGHT) and normalize RIGHT to LEFT. MultiJoin can carry outer joins as non-reorderable factors.",
+      "default": "opt-in rule",
+      "verified": true
+    },
+    {
+      "id": "order.bushy",
+      "support": "full",
+      "name": "MultiJoinOptimizeBushyRule / DPhyp / Volcano",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:MULTI_JOIN_OPTIMIZE_BUSHY",
+        "core/src/main/java/org/apache/calcite/rel/rules/DpHyp.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:JOIN_ASSOCIATE"
+      ],
+      "summary": "Bushy trees are produced by MultiJoinOptimizeBushyRule and DPhyp, and explored by Volcano when JoinAssociateRule is enabled.",
+      "default": "opt-in rule",
+      "verified": true
+    },
+    {
+      "id": "order.cardinality",
+      "support": "partial",
+      "name": "RelMetadataQuery row count / selectivity / distinct row count",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/metadata/RelMdRowCount.java",
+        "core/src/main/java/org/apache/calcite/rel/metadata/RelMdSelectivity.java",
+        "core/src/main/java/org/apache/calcite/rel/metadata/RelMdDistinctRowCount.java",
+        "core/src/main/java/org/apache/calcite/rel/metadata/RelMdUtil.java:guessSelectivity",
+        "core/src/main/java/org/apache/calcite/rel/metadata/RelMdPopulationSize.java",
+        "core/src/main/java/org/apache/calcite/schema/Statistic.java"
+      ],
+      "summary": "Cardinality comes from pluggable metadata handlers: table row count and keys from Statistic, join cardinality via distinct row counts and uniqueness, and fixed guesses for predicates (= 0.15, other comparisons 0.5, IS NOT NULL 0.9, others 0.25). Adapters can plug in better providers.",
+      "conditions": "No histograms or column statistics in core.",
+      "default": "always",
+      "verified": true
+    },
+    {
+      "id": "order.hints",
+      "support": "partial",
+      "name": "RelHint / HintStrategyTable",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/hint/RelHint.java",
+        "core/src/main/java/org/apache/calcite/rel/hint/HintStrategyTable.java",
+        "core/src/main/java/org/apache/calcite/rel/hint/Hintable.java",
+        "core/src/main/java/org/apache/calcite/plan/RelHintsPropagator.java"
+      ],
+      "summary": "A hint framework: SQL /*+ ... */ hints are attached to Hintable rels, propagated through rule rewrites, and can be checked by rules/convention rules (e.g. to force a join algorithm). No built-in join-order or algorithm hint strategies are registered by default; the embedding system defines them.",
+      "default": "framework only",
+      "verified": true
+    },
+    {
+      "id": "phys.join-algo",
+      "support": "full",
+      "name": "Enumerable join implementations chosen by Volcano cost",
+      "where": [
+        "core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableJoinRule.java",
+        "core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableHashJoin.java",
+        "core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableMergeJoin.java",
+        "core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableNestedLoopJoin.java",
+        "core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableCorrelate.java",
+        "core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableBatchNestedLoopJoin.java",
+        "core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableIEJoin.java",
+        "core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableAsofJoin.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:JOIN_TO_CORRELATE"
+      ],
+      "summary": "The Enumerable convention offers hash join (equi), sort-merge join (with collation trait enforcement), nested-loop join (theta), Correlate (nested apply), IEJoin for inequality joins, ASOF join and (opt-in) batched index nested loops; Volcano picks by cost. JoinToCorrelateRule converts a join to a Correlate (index-nested-loop style) where the inner side can use the outer value.",
+      "default": "cost-based (Enumerable rules in RelOptUtil.registerDefaultRules); BATCH_NESTED_LOOP_JOIN and JOIN_TO_CORRELATE: opt-in rule",
+      "verified": true
+    },
+    {
+      "id": "phys.build-side",
+      "support": "partial",
+      "name": "JoinCommuteRule under cost",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:JOIN_COMMUTE",
+        "core/src/main/java/org/apache/calcite/rel/rules/JoinCommuteRule.java",
+        "core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableHashJoin.java:computeSelfCost"
+      ],
+      "summary": "Hash-join build side is fixed by input position; the planner explores swapped inputs via JoinCommuteRule and the cost model (which charges for the hashed side) picks the cheaper orientation.",
+      "default": "rule available; included in standard program",
+      "verified": true
+    },
+    {
+      "id": "phys.runtime-filter",
+      "support": "none",
+      "where": [],
+      "summary": "No runtime/bloom/dynamic filters in core.",
+      "verified": true
+    },
+    {
+      "id": "phys.partitionwise",
+      "support": "none",
+      "where": [],
+      "summary": "No partition-wise join/aggregate in core.",
+      "verified": true
+    },
+    {
+      "id": "phys.bka-mrr",
+      "support": "partial",
+      "name": "EnumerableBatchNestedLoopJoin",
+      "where": [
+        "core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableBatchNestedLoopJoin.java",
+        "core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableBatchNestedLoopJoinRule.java"
+      ],
+      "summary": "Batches a configurable number of outer rows and evaluates the inner side once per batch with a correlated OR-of-keys condition (batched key access, useful when the inner side is an index/remote source).",
+      "conditions": "Not in EnumerableRules.ENUMERABLE_RULES.",
+      "default": "opt-in rule",
+      "verified": true
+    },
+    {
+      "id": "phys.memoize",
+      "support": "none",
+      "where": [],
+      "summary": "No parameterized inner-side result cache.",
+      "verified": true
+    },
+    {
+      "id": "phys.parallel",
+      "support": "partial",
+      "name": "Exchange / RelDistribution / RelMdParallelism (framework)",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/core/Exchange.java",
+        "core/src/main/java/org/apache/calcite/rel/RelDistributionTraitDef.java",
+        "core/src/main/java/org/apache/calcite/rel/metadata/RelMdParallelism.java"
+      ],
+      "summary": "Calcite models distribution as a trait with Exchange/SortExchange operators and parallelism metadata, for use by distributed engines built on it; the bundled Enumerable runtime is single-threaded.",
+      "default": "framework only",
+      "verified": true
+    },
+    {
+      "id": "phys.adaptive",
+      "support": "none",
+      "where": [],
+      "summary": "No runtime re-optimization in core.",
+      "verified": true
+    },
+    {
+      "id": "phys.vectorize",
+      "support": "full",
+      "name": "Enumerable code generation (linq4j + Janino) / Bindable interpreter",
+      "where": [
+        "core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableRelImplementor.java",
+        "core/src/main/java/org/apache/calcite/adapter/enumerable/RexToLixTranslator.java",
+        "core/src/main/java/org/apache/calcite/interpreter/Interpreter.java",
+        "core/src/main/java/org/apache/calcite/interpreter/JaninoRexCompiler.java",
+        "core/src/main/java/org/apache/calcite/rel/metadata/janino/"
+      ],
+      "summary": "Physical Enumerable plans are compiled to Java source via linq4j expression trees and compiled with Janino (whole-query code generation); the interpreter (Bindable convention) is the alternative. Metadata handlers themselves are also code-generated with Janino.",
+      "conditions": "Row-at-a-time, not vectorized.",
+      "default": "always (Enumerable convention)",
+      "verified": true
+    },
+    {
+      "id": "phys.distribution",
+      "support": "partial",
+      "name": "RelDistribution trait + ExchangeRemoveConstantKeysRule + trait pass-through",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/RelDistributionTraitDef.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:EXCHANGE_REMOVE_CONSTANT_KEYS",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:SORT_EXCHANGE_REMOVE_CONSTANT_KEYS",
+        "core/src/main/java/org/apache/calcite/plan/volcano/TopDownRuleDriver.java",
+        "core/src/main/java/org/apache/calcite/rel/PhysicalNode.java"
+      ],
+      "summary": "Distribution is a physical trait enforced/converted by the planner; constant keys are removed from Exchange/SortExchange distribution and collation keys; in top-down mode, physical nodes pass required traits to inputs (passThroughTraits) and derive traits from inputs (deriveTraits) to avoid redundant exchanges/sorts.",
+      "default": "rule available; included in standard program (exchange rules in BASE_RULES)",
+      "verified": true
+    },
+    {
+      "id": "agg.eager",
+      "support": "full",
+      "name": "AggregateJoinTransposeRule",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:AGGREGATE_JOIN_TRANSPOSE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:AGGREGATE_JOIN_TRANSPOSE_EXTENDED",
+        "core/src/main/java/org/apache/calcite/rel/rules/AggregateJoinTransposeRule.java",
+        "core/src/main/java/org/apache/calcite/sql/SqlSplittableAggFunction.java"
+      ],
+      "summary": "Pushes an Aggregate below a Join by grouping each input on its join keys + needed group keys; the EXTENDED variant also splits aggregate functions (SUM, COUNT, MIN, MAX via SqlSplittableAggFunction) into partial aggregates per side combined with multiplication by counts, and skips pushing to a side already unique on the keys.",
+      "conditions": "Inner joins only when aggregate calls exist; all calls must be splittable.",
+      "default": "AGGREGATE_JOIN_TRANSPOSE: rule available; included in standard program (ABSTRACT_RELATIONAL_RULES); EXTENDED: opt-in rule",
+      "example": "-- before\nSELECT d.name, SUM(e.sal) FROM emp e JOIN dept d USING (deptno) GROUP BY d.name\n-- after (EXTENDED)\nAggregate(name, SUM(s*c)) <- Join(Aggregate(emp by deptno: SUM(sal) s), Aggregate(dept by deptno,name: COUNT(*) c))",
+      "verified": true
+    },
+    {
+      "id": "agg.pullup",
+      "support": "full",
+      "name": "JoinAggregateTransposeRule",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:JOIN_AGGREGATE_TRANSPOSE",
+        "core/src/main/java/org/apache/calcite/rel/rules/JoinAggregateTransposeRule.java"
+      ],
+      "summary": "Pulls an Aggregate from the left input of a join above the join (group-by pull-up), so that a selective join can be applied before aggregating.",
+      "conditions": "Join keys from the aggregate side must be grouping keys; right side must be unique on its join keys.",
+      "default": "opt-in rule",
+      "example": "-- before\nSELECT s.sales FROM (SELECT sk, SUM(p) sales FROM ss GROUP BY sk) s JOIN date_dim d ON s.sk = d.d_date_sk WHERE d.d_year = 2000\n-- after\nAggregate(sk, SUM(p)) <- Join(ss, Filter(d_year=2000)(date_dim))",
+      "verified": true
+    },
+    {
+      "id": "agg.two-phase",
+      "support": "partial",
+      "name": "SqlSplittableAggFunction (partial/merge) used by rewrite rules",
+      "where": [
+        "core/src/main/java/org/apache/calcite/sql/SqlSplittableAggFunction.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/AggregateUnionTransposeRule.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:AGGREGATE_MERGE",
+        "core/src/main/java/org/apache/calcite/rel/rules/AggregateJoinTransposeRule.java"
+      ],
+      "summary": "Aggregates declare how to split into partial and merge parts (SUM->SUM/SUM, COUNT->COUNT/SUM0, MIN/MAX); rules use this for partial aggregation below joins/unions and to merge stacked aggregates. No physical local/global aggregation operator in core.",
+      "default": "used by rules",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-split",
+      "support": "full",
+      "name": "AggregateExpandDistinctAggregatesRule / AggregateExpandWithinDistinctRule",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:AGGREGATE_EXPAND_DISTINCT_AGGREGATES",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:AGGREGATE_EXPAND_DISTINCT_AGGREGATES_TO_JOIN",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:AGGREGATE_EXPAND_WITHIN_DISTINCT",
+        "core/src/main/java/org/apache/calcite/rel/rules/AggregateExpandDistinctAggregatesRule.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/AggregateExpandWithinDistinctRule.java"
+      ],
+      "summary": "Rewrites COUNT(DISTINCT x) etc. into a two-level aggregate: a single distinct arg becomes Aggregate over Aggregate; multiple distinct args use GROUPING SETS with FILTER on GROUPING() (or, in the _TO_JOIN variant, separate aggregates joined on group keys). WITHIN DISTINCT aggregates are rewritten into grouping-sets plus MIN/ANY_VALUE checks.",
+      "default": "AGGREGATE_EXPAND_DISTINCT_AGGREGATES, AGGREGATE_EXPAND_WITHIN_DISTINCT: rule available; included in standard program; _TO_JOIN: opt-in rule",
+      "example": "-- before\nSELECT deptno, COUNT(DISTINCT sal), COUNT(DISTINCT comm) FROM emp GROUP BY deptno\n-- after\nAggregate(deptno, COUNT(sal) FILTER $g1, COUNT(comm) FILTER $g2) <- Aggregate(groups [{deptno,sal},{deptno,comm}])",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-reduce",
+      "support": "full",
+      "name": "AggregateRemoveDuplicateKeysRule / AggregateReduceFunctionsOnGroupKeysRule",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:AGGREGATE_REMOVE_DUPLICATE_KEYS",
+        "core/src/main/java/org/apache/calcite/rel/rules/AggregateRemoveDuplicateKeysRule.java",
+        "core/src/main/java/org/apache/calcite/rel/metadata/RelMdFunctionalDependency.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:AGGREGATE_REDUCE_FUNCTIONS_ON_GROUP_KEYS"
+      ],
+      "summary": "Removes grouping keys functionally determined by earlier keys (FDs from RelMdFunctionalDependency, e.g. from unique keys), restoring them with ANY_VALUE and a Project. MIN/MAX/ANY_VALUE of a group key is replaced by the key itself.",
+      "default": "opt-in rule",
+      "example": "-- before\nSELECT deptno, name, COUNT(*) FROM dept GROUP BY deptno, name  -- deptno is key\n-- after\nProject(deptno, name, c) <- Aggregate(group {deptno}, ANY_VALUE(name), COUNT())",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-elim",
+      "support": "full",
+      "name": "AggregateRemoveRule",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:AGGREGATE_REMOVE",
+        "core/src/main/java/org/apache/calcite/rel/rules/AggregateRemoveRule.java",
+        "core/src/main/java/org/apache/calcite/rel/metadata/RelMdColumnUniqueness.java"
+      ],
+      "summary": "Removes an Aggregate (DISTINCT or GROUP BY with splittable calls) when the input is already unique on the group keys, replacing calls with per-row equivalents (COUNT(x) -> CASE WHEN x IS NULL THEN 0 ELSE 1).",
+      "default": "rule available; included in standard program",
+      "verified": true
+    },
+    {
+      "id": "agg.minmax-index",
+      "support": "partial",
+      "name": "AggregateMinMaxToLimitRule",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:AGGREGATE_MIN_MAX_TO_LIMIT",
+        "core/src/main/java/org/apache/calcite/rel/rules/AggregateMinMaxToLimitRule.java"
+      ],
+      "summary": "Rewrites a global aggregate consisting only of MIN/MAX calls into scalar sub-queries 'ORDER BY c LIMIT 1' (NULLS LAST / IS NOT NULL) that an ordered access path can satisfy. No COUNT(*)-from-metadata.",
+      "conditions": "No GROUP BY; all calls MIN or MAX.",
+      "default": "opt-in rule",
+      "example": "-- before\nSELECT MIN(c1), MAX(c2) FROM t\n-- after\nSELECT (SELECT c1 FROM t WHERE c1 IS NOT NULL ORDER BY c1 LIMIT 1), (SELECT c2 FROM t WHERE c2 IS NOT NULL ORDER BY c2 DESC LIMIT 1)",
+      "verified": true
+    },
+    {
+      "id": "agg.reuse",
+      "support": "full",
+      "name": "RelBuilder.dedupAggregateCalls / ProjectAggregateMergeRule / RelFieldTrimmer",
+      "where": [
+        "core/src/main/java/org/apache/calcite/tools/RelBuilder.java:Config.dedupAggregateCalls",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:PROJECT_AGGREGATE_MERGE",
+        "core/src/main/java/org/apache/calcite/rel/rules/ProjectAggregateMergeRule.java",
+        "core/src/main/java/org/apache/calcite/sql2rel/RelFieldTrimmer.java:trimFields(Aggregate)",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:AGGREGATE_REMOVE_LITERAL_AGG",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:AGGREGATE_REDUCE_FUNCTIONS"
+      ],
+      "summary": "RelBuilder merges duplicate aggregate calls (default true); ProjectAggregateMergeRule removes aggregate calls not used above and rewrites COALESCE(SUM(x),0) to SUM0; RelFieldTrimmer drops unused calls; AggregateReduceFunctionsRule shares SUM/COUNT between e.g. AVG and VAR expansions; LITERAL_AGG calls are replaced by literals.",
+      "default": "dedup and trimming: always; PROJECT_AGGREGATE_MERGE: rule available; included in standard program; AGGREGATE_REMOVE_LITERAL_AGG: opt-in rule",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-to-groupby",
+      "support": "full",
+      "name": "DISTINCT as Aggregate / set-op to Aggregate",
+      "where": [
+        "core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java:distinctify",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:UNION_TO_DISTINCT",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:INTERSECT_TO_DISTINCT",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:INTERSECT_TO_DISTINCT_NO_AGGREGATE_PUSHDOWN",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:MINUS_TO_DISTINCT"
+      ],
+      "summary": "SELECT DISTINCT is represented directly as an Aggregate without calls; UNION (distinct) becomes Aggregate over UNION ALL; INTERSECT/EXCEPT become UNION ALL of tagged branches + Aggregate with COUNT filters.",
+      "default": "UNION_TO_DISTINCT, INTERSECT_TO_DISTINCT, MINUS_TO_DISTINCT: rule available; included in standard program",
+      "verified": true
+    },
+    {
+      "id": "agg.grouping-sets",
+      "support": "full",
+      "name": "Aggregate with groupSets / AggregateGroupingSetsToUnionRule",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/core/Aggregate.java:groupSets",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:AGGREGATE_GROUPING_SETS_TO_UNION",
+        "core/src/main/java/org/apache/calcite/rel/rules/AggregateGroupingSetsToUnionRule.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:AGGREGATE_MERGE",
+        "core/src/main/java/org/apache/calcite/rel/rules/AggregateExpandDistinctAggregatesRule.java"
+      ],
+      "summary": "ROLLUP/CUBE/GROUPING SETS are a native Aggregate with a list of group sets (and GROUPING/GROUP_ID functions). AggregateGroupingSetsToUnionRule expands them into UNION ALL of plain GROUP BYs for engines without grouping sets; AggregateMergeRule merges rollup-able stacked aggregates.",
+      "default": "native; AGGREGATE_GROUPING_SETS_TO_UNION: opt-in rule",
+      "verified": true
+    },
+    {
+      "id": "agg.filter-extract",
+      "support": "full",
+      "name": "AggregateCaseToFilterRule / AggregateFilterToCaseRule / AggregateFilterToFilteredAggregateRule",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:AGGREGATE_CASE_TO_FILTER",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:AGGREGATE_FILTER_TO_CASE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:AGGREGATE_FILTER_TO_FILTERED_AGGREGATE",
+        "core/src/main/java/org/apache/calcite/rel/rules/AggregateCaseToFilterRule.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/AggregateFilterToFilteredAggregateRule.java"
+      ],
+      "summary": "Converts SUM(CASE WHEN p THEN x END) into SUM(x) FILTER (WHERE p) (and COUNT(CASE ...) similarly); the reverse rule for engines without FILTER; and turns Aggregate-over-Filter into a filtered aggregate (helps view-based rewriting).",
+      "default": "AGGREGATE_CASE_TO_FILTER: rule available; included in standard program; others opt-in rule",
+      "example": "-- before\nSELECT SUM(CASE WHEN gender = 'F' THEN salary END) FROM emp\n-- after\nSELECT SUM(salary) FILTER (WHERE gender = 'F') FROM emp",
+      "verified": true
+    },
+    {
+      "id": "agg.streaming",
+      "support": "partial",
+      "name": "EnumerableSortedAggregate",
+      "where": [
+        "core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableSortedAggregate.java",
+        "core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableSortedAggregateRule.java"
+      ],
+      "summary": "A sort-based aggregate requiring input collation on the group keys (enforced/derived via the collation trait).",
+      "conditions": "Not in EnumerableRules.ENUMERABLE_RULES.",
+      "default": "opt-in rule",
+      "verified": true
+    },
+    {
+      "id": "agg.const-keys",
+      "support": "full",
+      "name": "AggregateProjectPullUpConstantsRule / AggregateProjectConstantToDummyJoinRule",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:AGGREGATE_PROJECT_PULL_UP_CONSTANTS",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:AGGREGATE_ANY_PULL_UP_CONSTANTS",
+        "core/src/main/java/org/apache/calcite/rel/rules/AggregateProjectPullUpConstantsRule.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/AggregateProjectConstantToDummyJoinRule.java"
+      ],
+      "summary": "Removes grouping keys known to be constant (from RelMdPredicates, e.g. WHERE deptno = 10) and re-projects them on top; literal group keys can be moved into a one-row dummy join.",
+      "conditions": "At least one key must remain unless grouping is global-safe.",
+      "default": "AGGREGATE_ANY_PULL_UP_CONSTANTS: rule available; included in standard program (ABSTRACT_RULES); others opt-in rule",
+      "example": "-- before\nSELECT deptno, COUNT(*) FROM emp WHERE deptno = 10 GROUP BY deptno, job\n-- after\nProject(10, job, c) <- Aggregate(group {job})",
+      "verified": true
+    },
+    {
+      "id": "sort.elim",
+      "support": "full",
+      "name": "SortRemoveRule / collation trait / SortRemoveRedundantRule",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:SORT_REMOVE",
+        "core/src/main/java/org/apache/calcite/rel/rules/SortRemoveRule.java",
+        "core/src/main/java/org/apache/calcite/rel/RelCollationTraitDef.java",
+        "core/src/main/java/org/apache/calcite/rel/metadata/RelMdCollation.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:SORT_REMOVE_REDUNDANT",
+        "core/src/main/java/org/apache/calcite/rel/rules/SortRemoveRedundantRule.java"
+      ],
+      "summary": "With the collation trait enabled, a Sort whose input already satisfies the required collation is removed (Volcano converts instead of sorting); RelMdCollation derives orders through Project (incl. monotonic expressions), Filter, merge join, Values, sorted tables. SortRemoveRedundantRule drops ORDER BY/LIMIT when input maxRowCount <= 1 (or <= fetch).",
+      "default": "SORT_REMOVE: rule available; included in standard program (requires calcite.enable.collation.trait, default true); SORT_REMOVE_REDUNDANT: opt-in rule",
+      "verified": true
+    },
+    {
+      "id": "sort.limit-pushdown",
+      "support": "full",
+      "name": "SortUnionTransposeRule / SortJoinTransposeRule / SortProjectTransposeRule / SortJoinCopyRule / SortMergeRule",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:SORT_UNION_TRANSPOSE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:SORT_UNION_TRANSPOSE_MATCH_NULL_FETCH",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:SORT_JOIN_TRANSPOSE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:SORT_PROJECT_TRANSPOSE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:SORT_JOIN_COPY",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:LIMIT_MERGE",
+        "core/src/main/java/org/apache/calcite/rel/rules/SortJoinTransposeRule.java",
+        "core/src/main/java/org/apache/calcite/tools/RelBuilder.java:Config.simplifyLimit"
+      ],
+      "summary": "Pushes ORDER BY ... LIMIT into each UNION ALL branch (keeping the top sort), into the preserved side of LEFT/RIGHT outer joins (if not already small/sorted), and below projects; SortJoinCopyRule copies a sort (without limit) to join inputs; LIMIT_MERGE merges stacked LIMITs/Top-Ns; RelBuilder turns LIMIT 0 into empty.",
+      "conditions": "SortJoinTransposeRule: only outer joins, not when the sort has an offset on the non-preserved side.",
+      "default": "SORT_UNION_TRANSPOSE, SORT_JOIN_TRANSPOSE, SORT_PROJECT_TRANSPOSE: rule available; included in standard program; others opt-in rule",
+      "example": "-- before\n(SELECT * FROM a UNION ALL SELECT * FROM b) ORDER BY x LIMIT 10\n-- after\nSort(x, fetch 10) <- Union(all) <- [Sort(x, fetch 10)(a), Sort(x, fetch 10)(b)]",
+      "verified": true
+    },
+    {
+      "id": "sort.topn",
+      "support": "partial",
+      "name": "EnumerableLimitSort",
+      "where": [
+        "core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableLimitSort.java",
+        "core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableLimitSortRule.java",
+        "core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableLimit.java"
+      ],
+      "summary": "EnumerableLimitSort implements ORDER BY + LIMIT/OFFSET in one bounded (heap/partial sort) operator; by default Sort with fetch is split into EnumerableLimit over EnumerableSort.",
+      "conditions": "ENUMERABLE_LIMIT_SORT_RULE is not in EnumerableRules.ENUMERABLE_RULES.",
+      "default": "opt-in rule",
+      "verified": true
+    },
+    {
+      "id": "sort.incremental",
+      "support": "none",
+      "where": [],
+      "summary": "No incremental/partial sort on presorted prefix.",
+      "verified": true
+    },
+    {
+      "id": "sort.subquery-drop",
+      "support": "full",
+      "name": "SqlToRelConverter.Config.isRemoveSortInSubQuery",
+      "where": [
+        "core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java:removeSortInSubQuery",
+        "core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java:convertOrder"
+      ],
+      "summary": "ORDER BY without OFFSET/FETCH in sub-queries, derived tables and views is dropped during conversion (the top-level ORDER BY is kept).",
+      "conditions": "Kept when OFFSET/FETCH present.",
+      "default": "always (config isRemoveSortInSubQuery, default true)",
+      "example": "-- before\nSELECT * FROM (SELECT * FROM emp ORDER BY sal) WHERE deptno = 10\n-- after\nFilter(deptno=10) <- Scan(emp)",
+      "verified": true
+    },
+    {
+      "id": "sort.key-reduce",
+      "support": "full",
+      "name": "SortRemoveConstantKeysRule / SortRemoveDuplicateKeysRule",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:SORT_REMOVE_CONSTANT_KEYS",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:SORT_REMOVE_DUPLICATE_KEYS",
+        "core/src/main/java/org/apache/calcite/rel/rules/SortRemoveConstantKeysRule.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/SortRemoveDuplicateKeysRule.java"
+      ],
+      "summary": "Removes sort keys known to be constant (RelMdPredicates), removing the whole Sort if no keys remain and no limit; removes duplicate sort keys.",
+      "default": "SORT_REMOVE_CONSTANT_KEYS: rule available; included in standard program; SORT_REMOVE_DUPLICATE_KEYS: opt-in rule",
+      "verified": true
+    },
+    {
+      "id": "setop.union-distinct",
+      "support": "partial",
+      "name": "SetOpToFilterRule (UNION of same-source filters)",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:UNION_FILTER_TO_FILTER",
+        "core/src/main/java/org/apache/calcite/rel/rules/SetOpToFilterRule.java"
+      ],
+      "summary": "No disjointness-based UNION -> UNION ALL conversion. SetOpToFilterRule rewrites UNION of branches that filter the same input into one DISTINCT over a Filter with OR'ed conditions, removing the union entirely.",
+      "default": "opt-in rule",
+      "verified": true
+    },
+    {
+      "id": "setop.intersect-except-join",
+      "support": "full",
+      "name": "IntersectToSemiJoinRule / IntersectToExistsRule / MinusToAntiJoinRule / *ToDistinct / *FilterToFilter",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:INTERSECT_TO_SEMI_JOIN",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:INTERSECT_TO_EXISTS",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:MINUS_TO_ANTI_JOIN",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:INTERSECT_TO_DISTINCT",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:MINUS_TO_DISTINCT",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:INTERSECT_FILTER_TO_FILTER",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:MINUS_FILTER_TO_FILTER",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:MINUS_TO_FILTER"
+      ],
+      "summary": "INTERSECT DISTINCT -> semi-join (IS NOT DISTINCT FROM on all columns) + DISTINCT, or EXISTS sub-query; EXCEPT DISTINCT -> anti-join + DISTINCT; both alternatively -> UNION ALL of tagged branches + Aggregate with COUNT filters (with optional partial aggregation pushdown into branches); same-source filter branches -> one Filter (p1 AND p2 / p1 AND NOT p2).",
+      "default": "INTERSECT_TO_DISTINCT, MINUS_TO_DISTINCT: rule available; included in standard program; others opt-in rule",
+      "example": "-- before\nSELECT deptno FROM emp INTERSECT SELECT deptno FROM dept\n-- after\nAggregate(group {0}) <- Join(type=semi, IS NOT DISTINCT FROM($0,$1)) <- emp, dept",
+      "verified": true
+    },
+    {
+      "id": "setop.merge",
+      "support": "full",
+      "name": "UnionMergeRule / UnionPullUpConstantsRule / UnionEliminatorRule / UnionToValuesRule / IntersectReorderRule",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:UNION_MERGE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:UNION_PULL_UP_CONSTANTS",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:UNION_REMOVE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:INTERSECT_REMOVE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:MINUS_REMOVE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:UNION_TO_VALUES",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:INTERSECT_REORDER",
+        "core/src/main/java/org/apache/calcite/rel/rules/UnionPullUpConstantsRule.java"
+      ],
+      "summary": "Flattens nested set ops, pulls columns that are the same constant in every branch above the union, removes single-input set ops, folds union of VALUES, and reorders INTERSECT inputs smallest-first.",
+      "default": "UNION_PULL_UP_CONSTANTS, *_MERGE, UNION_TO_VALUES: rule available; included in standard program; others opt-in rule",
+      "example": "-- before\nSELECT 2 AS k, a FROM t1 UNION ALL SELECT 2, b FROM t2\n-- after\nProject(2, $0) <- Union(all) <- [Project(a)(t1), Project(b)(t2)]",
+      "verified": true
+    },
+    {
+      "id": "setop.agg-pushdown",
+      "support": "full",
+      "name": "AggregateUnionTransposeRule / AggregateUnionAggregateRule / ProjectSetOpTransposeRule / AggregateUnionNullBranchRule",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:AGGREGATE_UNION_TRANSPOSE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:AGGREGATE_UNION_AGGREGATE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:AGGREGATE_UNION_AGGREGATE_FIRST",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:AGGREGATE_UNION_AGGREGATE_SECOND",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:AGGREGATE_UNION_NULL_BRANCH",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:PROJECT_SET_OP_TRANSPOSE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:SORT_UNION_TRANSPOSE",
+        "core/src/main/java/org/apache/calcite/rel/rules/AggregateUnionTransposeRule.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/AggregateUnionNullBranchRule.java"
+      ],
+      "summary": "Pushes a partial aggregate into each UNION ALL branch (rolled up on top using SqlSplittableAggFunction), merges a union input that is already an aggregate on the same keys, pushes projections into set-op branches, and drops/narrows UNION ALL branches that contribute only NULLs to an enclosing aggregate (metrics-view pattern).",
+      "conditions": "Only for aggregates whose functions roll up (SUM, COUNT, MIN, MAX, ...).",
+      "default": "opt-in rule",
+      "example": "-- before\nSELECT SUM(m) FROM (SELECT deptno, SUM(sal) m FROM emp GROUP BY deptno UNION ALL SELECT deptno, CAST(NULL AS INT) FROM emp GROUP BY deptno)\n-- after (AGGREGATE_UNION_NULL_BRANCH)\nsecond branch removed from the SUM input",
+      "verified": true
+    },
+    {
+      "id": "win.merge",
+      "support": "partial",
+      "name": "LogicalWindow.create grouping by WindowKey",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/logical/LogicalWindow.java:create",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:PROJECT_TO_LOGICAL_PROJECT_AND_WINDOW",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:CALC_TO_WINDOW",
+        "core/src/main/java/org/apache/calcite/rel/rules/ProjectToWindowRule.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/CalcRelSplitter.java"
+      ],
+      "summary": "Windowed aggregates (RexOver) in a Project/Calc are extracted into one LogicalWindow; calls with the same partition/order/frame (WindowKey) share one Window.Group, so they are computed in a single pass/sort. CalcRelSplitter separates windowed and non-windowed expressions into levels.",
+      "conditions": "Groups with different partitioning are separate groups (separate sorts) inside one Window.",
+      "default": "PROJECT_TO_LOGICAL_PROJECT_AND_WINDOW: rule available; included in standard program (ABSTRACT_RULES); CALC_TO_WINDOW: opt-in rule",
+      "verified": true
+    },
+    {
+      "id": "win.topn",
+      "support": "none",
+      "where": [],
+      "summary": "No ROW_NUMBER/RANK filter -> Top-N rewrite in core.",
+      "verified": true
+    },
+    {
+      "id": "win.to-agg",
+      "support": "none",
+      "where": [],
+      "summary": "No window <-> aggregate+join rewrite in core (see win.sum-to-sum0 for the only window-function rewrite).",
+      "verified": true
+    },
+    {
+      "id": "win.prune",
+      "support": "partial",
+      "name": "ProjectWindowTransposeRule",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:PROJECT_WINDOW_TRANSPOSE",
+        "core/src/main/java/org/apache/calcite/rel/rules/ProjectWindowTransposeRule.java"
+      ],
+      "summary": "Pushes a Project below a Window keeping only input columns referenced by the project above or by the window, adjusting window field indices. Windows are created only for RexOver calls present in the (already trimmed) projection.",
+      "conditions": "Does not drop unused aggregate calls inside an existing Window group.",
+      "default": "rule available; included in standard program",
+      "verified": true
+    },
+    {
+      "id": "access.index-scan",
+      "support": "none",
+      "where": [],
+      "summary": "No index model in core; index access is an adapter concern (adapters such as InnoDB/Elasticsearch register their own rules).",
+      "verified": true
+    },
+    {
+      "id": "access.index-only",
+      "support": "none",
+      "where": [],
+      "summary": "No index-only scan in core.",
+      "verified": true
+    },
+    {
+      "id": "access.bitmap",
+      "support": "none",
+      "where": [],
+      "summary": "No bitmap/index-merge in core.",
+      "verified": true
+    },
+    {
+      "id": "access.skip-scan",
+      "support": "none",
+      "where": [],
+      "summary": "No skip scan in core.",
+      "verified": true
+    },
+    {
+      "id": "access.icp",
+      "support": "partial",
+      "name": "ProjectableFilterableTable filter/projection push",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:FILTER_SCAN",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:PROJECT_TABLE_SCAN",
+        "core/src/main/java/org/apache/calcite/schema/ProjectableFilterableTable.java",
+        "core/src/main/java/org/apache/calcite/interpreter/Bindables.java:BindableTableScan"
+      ],
+      "summary": "Filters and projections can be handed to the storage via FilterableTable/ProjectableFilterableTable scan(filters, projects); the table removes from the list the filters it fully evaluates.",
+      "default": "rule available; included in standard program",
+      "verified": true
+    },
+    {
+      "id": "access.partition-prune",
+      "support": "none",
+      "where": [],
+      "summary": "No partition model/pruning in core.",
+      "verified": true
+    },
+    {
+      "id": "access.zonemap",
+      "support": "none",
+      "where": [],
+      "summary": "No zone maps / min-max stats pruning in core.",
+      "verified": true
+    },
+    {
+      "id": "access.sample",
+      "support": "full",
+      "name": "Sample operator / SampleToFilterRule / FilterSampleTransposeRule",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/core/Sample.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:SAMPLE_TO_FILTER",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:FILTER_SAMPLE_TRANSPOSE",
+        "core/src/main/java/org/apache/calcite/plan/RelOptSchemaWithSampling.java"
+      ],
+      "summary": "TABLESAMPLE BERNOULLI/SYSTEM is a Sample operator; Bernoulli sampling is rewritten into a Filter on RAND()/RAND(seed) < rate; filters are pushed below Sample; schemas can supply pre-sampled datasets (RelOptSchemaWithSampling).",
+      "default": "rule available; included in standard program",
+      "example": "-- before\nSELECT deptno FROM dept TABLESAMPLE BERNOULLI(50)\n-- after\nSELECT deptno FROM dept WHERE RAND() < 0.5",
+      "verified": true
+    },
+    {
+      "id": "mat.mv-rewrite",
+      "support": "full",
+      "name": "MaterializedViewRules + SubstitutionVisitor + lattices",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/materialize/MaterializedViewRules.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/materialize/MaterializedViewRule.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/materialize/MaterializedViewJoinRule.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/materialize/MaterializedViewAggregateRule.java",
+        "core/src/main/java/org/apache/calcite/plan/SubstitutionVisitor.java:DEFAULT_RULES",
+        "core/src/main/java/org/apache/calcite/plan/MaterializedViewSubstitutionVisitor.java",
+        "core/src/main/java/org/apache/calcite/plan/RelOptMaterializations.java:useMaterializedViews",
+        "core/src/main/java/org/apache/calcite/rel/rules/MaterializedViewFilterScanRule.java",
+        "core/src/main/java/org/apache/calcite/plan/volcano/VolcanoPlanner.java:registerMaterializations"
+      ],
+      "summary": "Two engines: (1) SubstitutionVisitor unify rules (Scan/Calc/Join/Aggregate/Union/Intersect) match a view's plan bottom-up against the query and splice in compensating Calc/Aggregate; (2) rule-based rewriting (Goldstein & Larson style) over SPJ and aggregate views using expression lineage and table references, with equivalence classes, residual predicate compensation, rollup of aggregates, union rewriting with view + base table, and FK-based cardinality-preserving joins.",
+      "conditions": "Materializations must be registered (schema/lattice or Hook); materializationsEnabled connection property.",
+      "default": "materialization rules registered when materializationsEnabled (RelOptUtil.registerDefaultRules); SubstitutionVisitor path in VolcanoPlanner.registerMaterializations",
+      "example": "-- MV: SELECT deptno, SUM(sal) s, COUNT(*) c FROM emp GROUP BY deptno, job\n-- query\nSELECT deptno, SUM(sal) FROM emp GROUP BY deptno\n-- after\nAggregate(group {deptno}, SUM(s)) <- Scan(mv)",
+      "verified": true
+    },
+    {
+      "id": "mat.subplan-reuse",
+      "support": "partial",
+      "name": "Volcano memo digest dedup / HepPlanner DAG / Spool",
+      "where": [
+        "core/src/main/java/org/apache/calcite/plan/volcano/VolcanoPlanner.java:registerImpl",
+        "core/src/main/java/org/apache/calcite/plan/volcano/RelSet.java",
+        "core/src/main/java/org/apache/calcite/plan/hep/HepPlanner.java:noDag=false",
+        "core/src/main/java/org/apache/calcite/rel/rules/CommonRelSubExprRegisterRule.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/CombineSimpleEquivalenceRule.java",
+        "core/src/main/java/org/apache/calcite/rel/core/Combine.java"
+      ],
+      "summary": "Identical sub-plans (same digest) are registered once in the planner (memo RelSet / Hep DAG vertex), so optimization work is shared; at execution, reuse requires an explicit Spool (TableSpool) — CombineSimpleEquivalenceRule introduces spools for shared sub-plans across Combine (multi-query) roots.",
+      "conditions": "Execution-time sharing only via Combine/Spool (opt-in).",
+      "default": "memo dedup: always; spool reuse: opt-in rule",
+      "verified": true
+    },
+    {
+      "id": "mat.result-cache",
+      "support": "none",
+      "where": [],
+      "summary": "No query result cache in core.",
+      "verified": true
+    },
+    {
+      "id": "mat.plan-cache",
+      "support": "partial",
+      "name": "PreparedStatement signature reuse",
+      "where": [
+        "core/src/main/java/org/apache/calcite/jdbc/CalciteConnectionImpl.java:parseQuery",
+        "core/src/main/java/org/apache/calcite/jdbc/CalcitePreparedStatement.java"
+      ],
+      "summary": "A JDBC PreparedStatement keeps the compiled CalciteSignature (plan + generated code) and re-executes it with new parameter values; there is no cross-statement plan cache and no custom-vs-generic plan choice.",
+      "default": "always (JDBC prepared statements)",
+      "notes": "Prepared-statement handle reuse is narrower than a shared planner-level cache.",
+      "verified": true
+    },
+    {
+      "id": "mat.partial",
+      "support": "none",
+      "where": [],
+      "summary": "No split of plans between a continuous engine and a residual query.",
+      "verified": true
+    },
+    {
+      "id": "rec.semi-naive",
+      "support": "partial",
+      "name": "RepeatUnion + TableSpool + transient table",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/core/RepeatUnion.java",
+        "core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableRepeatUnion.java",
+        "linq4j/src/main/java/org/apache/calcite/linq4j/EnumerableDefaults.java:repeatUnion"
+      ],
+      "summary": "WITH RECURSIVE becomes RepeatUnion(seed, iterative) where the iterative input reads a transient table written by a TableSpool; each iteration evaluates the iterative part over the previous iteration's output until empty or an iteration limit; UNION (not ALL) discards duplicates.",
+      "conditions": "Iteration runtime is linq4j EnumerableDefaults.repeatUnion (outside the checkout).",
+      "default": "always for recursive queries",
+      "notes": "The prior iteration feeds the next step through a transient relation. This is the single recursive working-table case, rather than multi-rule Datalog rewriting.",
+      "verified": true
+    },
+    {
+      "id": "rec.pred-pushdown",
+      "support": "none",
+      "where": [],
+      "summary": "No predicate pushdown into recursive base/step.",
+      "verified": true
+    },
+    {
+      "id": "rec.magic-sets",
+      "support": "none",
+      "where": [],
+      "summary": "No magic-sets rewrite.",
+      "verified": true
+    },
+    {
+      "id": "rec.reach",
+      "support": "none",
+      "where": [],
+      "summary": "No reachability-specific rewrite.",
+      "verified": true
+    },
+    {
+      "id": "rec.direction",
+      "support": "none",
+      "where": [],
+      "summary": "No recursion-direction choice.",
+      "verified": true
+    },
+    {
+      "id": "rec.unroll",
+      "support": "none",
+      "where": [],
+      "summary": "No recursion unrolling (only an optional iteration limit on RepeatUnion).",
+      "verified": true
+    },
+    {
+      "id": "rec.cycle-elide",
+      "support": "none",
+      "where": [],
+      "summary": "No cycle-detection elision.",
+      "verified": true
+    },
+    {
+      "id": "rec.using-key",
+      "support": "none",
+      "where": [],
+      "summary": "No keyed recursion.",
+      "verified": true
+    },
+    {
+      "id": "rec.late-mat",
+      "support": "none",
+      "where": [],
+      "summary": "No late materialization out of recursive CTEs.",
+      "verified": true
+    },
+    {
+      "id": "rec.distinct",
+      "support": "none",
+      "where": [],
+      "summary": "Only UNION (distinct) semantics of RepeatUnion; no optimization deriving distinctness.",
+      "verified": true
+    },
+    {
+      "id": "graph.anchor",
+      "support": "n/a",
+      "where": [],
+      "summary": "Relational framework; no graph pattern language in core.",
+      "verified": true
+    },
+    {
+      "id": "graph.expand-order",
+      "support": "n/a",
+      "where": [],
+      "summary": "Relational framework; no graph pattern language in core.",
+      "verified": true
+    },
+    {
+      "id": "graph.expand-into",
+      "support": "n/a",
+      "where": [],
+      "summary": "Relational framework; no graph pattern language in core.",
+      "verified": true
+    },
+    {
+      "id": "graph.varlength-prune",
+      "support": "n/a",
+      "where": [],
+      "summary": "Relational framework; no graph pattern language in core.",
+      "verified": true
+    },
+    {
+      "id": "graph.shortest-path",
+      "support": "n/a",
+      "where": [],
+      "summary": "Relational framework; no graph pattern language in core.",
+      "verified": true
+    },
+    {
+      "id": "graph.label-infer",
+      "support": "n/a",
+      "where": [],
+      "summary": "Relational framework; no graph pattern language in core.",
+      "verified": true
+    },
+    {
+      "id": "graph.rel-uniqueness",
+      "support": "n/a",
+      "where": [],
+      "summary": "Relational framework; no graph pattern language in core.",
+      "verified": true
+    },
+    {
+      "id": "graph.count-store",
+      "support": "n/a",
+      "where": [],
+      "summary": "Relational framework; no graph pattern language in core.",
+      "verified": true
+    },
+    {
+      "id": "graph.optional-elim",
+      "support": "n/a",
+      "where": [],
+      "summary": "Relational framework; no graph pattern language in core.",
+      "verified": true
+    },
+    {
+      "id": "graph.eager",
+      "support": "n/a",
+      "where": [],
+      "summary": "Relational framework; no graph pattern language in core.",
+      "verified": true
+    },
+    {
+      "id": "graph.triadic",
+      "support": "n/a",
+      "where": [],
+      "summary": "Relational framework; no graph pattern language in core.",
+      "verified": true
+    },
+    {
+      "id": "graph.filter-into-expand",
+      "support": "n/a",
+      "where": [],
+      "summary": "Relational framework; no graph pattern language in core.",
+      "verified": true
+    },
+    {
+      "id": "graph.matrix-traverse",
+      "support": "n/a",
+      "where": [],
+      "summary": "Relational framework; no graph pattern language in core.",
+      "verified": true
+    },
+    {
+      "id": "graph.or-leaf",
+      "support": "n/a",
+      "where": [],
+      "summary": "Relational framework; no graph pattern language in core.",
+      "verified": true
+    },
+    {
+      "id": "graph.cartesian-to-join",
+      "support": "n/a",
+      "where": [],
+      "summary": "Relational framework; no graph pattern language in core.",
+      "verified": true
+    },
+    {
+      "id": "graph.ordered",
+      "support": "n/a",
+      "where": [],
+      "summary": "Relational framework; no graph pattern language in core.",
+      "verified": true
+    },
+    {
+      "id": "graph.cypher-to-sql",
+      "support": "n/a",
+      "where": [],
+      "summary": "Relational framework; no graph pattern language in core.",
+      "verified": true
+    },
+    {
+      "id": "stream.changelog-infer",
+      "support": "none",
+      "where": [],
+      "summary": "No changelog-mode inference in core (downstream engines like Flink add it).",
+      "verified": true
+    },
+    {
+      "id": "stream.upsert-key",
+      "support": "none",
+      "where": [],
+      "summary": "No upsert-key derivation.",
+      "verified": true
+    },
+    {
+      "id": "stream.minibatch",
+      "support": "none",
+      "where": [],
+      "summary": "No mini-batch processing.",
+      "verified": true
+    },
+    {
+      "id": "stream.local-global",
+      "support": "none",
+      "where": [],
+      "summary": "No streaming local/global aggregation.",
+      "verified": true
+    },
+    {
+      "id": "stream.split-distinct",
+      "support": "none",
+      "where": [],
+      "summary": "No streaming distinct split.",
+      "verified": true
+    },
+    {
+      "id": "stream.window-agg",
+      "support": "none",
+      "name": "TUMBLE/HOP/SESSION group functions and table functions",
+      "where": [
+        "site/_docs/stream.md"
+      ],
+      "summary": "The core streaming SQL layer models windowed aggregation syntax. The scoped implementation review found no pane/slice sharing optimizer. Applications such as Flink provide their own implementations.",
+      "default": "SQL feature",
+      "verified": true
+    },
+    {
+      "id": "stream.window-join",
+      "support": "none",
+      "where": [],
+      "summary": "No window/interval join conversion; stream.md lists stream-to-stream join as not implemented.",
+      "verified": true
+    },
+    {
+      "id": "stream.temporal-join",
+      "support": "partial",
+      "name": "Snapshot (FOR SYSTEM_TIME AS OF)",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/core/Snapshot.java",
+        "core/src/main/java/org/apache/calcite/rel/logical/LogicalSnapshot.java"
+      ],
+      "summary": "Temporal table access is represented by a Snapshot operator over a scan, which downstream engines (e.g. Flink) turn into temporal/lookup joins; no join-conversion rule in core.",
+      "default": "SQL feature",
+      "verified": true
+    },
+    {
+      "id": "stream.dedup",
+      "support": "none",
+      "where": [],
+      "summary": "No dedup operator.",
+      "verified": true
+    },
+    {
+      "id": "stream.topn",
+      "support": "none",
+      "where": [],
+      "summary": "No streaming Top-N.",
+      "verified": true
+    },
+    {
+      "id": "stream.watermark-pushdown",
+      "support": "none",
+      "where": [],
+      "summary": "No watermark concept in core.",
+      "verified": true
+    },
+    {
+      "id": "stream.state-ttl",
+      "support": "none",
+      "where": [],
+      "summary": "No state retention control in core.",
+      "verified": true
+    },
+    {
+      "id": "stream.multi-join",
+      "support": "none",
+      "where": [],
+      "summary": "No streaming multi-way join.",
+      "verified": true
+    },
+    {
+      "id": "stream.subplan-reuse",
+      "support": "none",
+      "where": [],
+      "summary": "No streaming sub-plan reuse.",
+      "verified": true
+    },
+    {
+      "id": "stream.async-lookup",
+      "support": "none",
+      "where": [],
+      "summary": "No async lookup join in core.",
+      "verified": true
+    },
+    {
+      "id": "stream.incremental",
+      "support": "partial",
+      "name": "StreamRules (Delta transposition, 'differential calculus')",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/stream/StreamRules.java:RULES",
+        "core/src/main/java/org/apache/calcite/rel/stream/StreamRules.java:DeltaJoinTransposeRule",
+        "core/src/main/java/org/apache/calcite/rel/stream/Delta.java",
+        "core/src/main/java/org/apache/calcite/rel/stream/Chi.java",
+        "core/src/main/java/org/apache/calcite/plan/RelOptUtil.java:registerDefaultRules (ENABLE_STREAM)"
+      ],
+      "summary": "SELECT STREAM wraps the query in Delta; StreamRules push Delta down through Project, Filter, Aggregate, Sort, Union and Join (stream(x join y) -> x join stream(y) UNION ALL stream(x) join y) to a StreamableTable scan (or to empty for non-streamable tables).",
+      "default": "rule available; registered by default when calcite.enable.stream (default true)",
+      "example": "-- before\nDelta <- Join(orders, products)\n-- after\nUnion(all) <- [Join(orders, Delta(products)), Join(Delta(orders), products)]",
+      "verified": true
+    },
+    {
+      "id": "cost.histograms",
+      "support": "partial",
+      "name": "Profiler (HyperLogLog sketches) for lattices",
+      "where": [
+        "core/src/main/java/org/apache/calcite/profile/ProfilerImpl.java",
+        "core/src/main/java/org/apache/calcite/profile/Profiler.java",
+        "core/src/main/java/org/apache/calcite/materialize/ProfilerLatticeStatisticProvider.java",
+        "core/src/main/java/org/apache/calcite/materialize/SqlLatticeStatisticProvider.java"
+      ],
+      "summary": "The Profiler computes distinct counts (HLL sketches), functional dependencies and uniqueness over data sets; it feeds lattice statistics (tile suggestion). The query planner itself has no histograms/MCVs; Statistic provides only row count, keys, collations, FKs.",
+      "default": "lattice statistics only",
+      "verified": true
+    },
+    {
+      "id": "cost.extended-stats",
+      "support": "partial",
+      "name": "Statistic keys/FKs + RelMdFunctionalDependency",
+      "where": [
+        "core/src/main/java/org/apache/calcite/schema/Statistic.java",
+        "core/src/main/java/org/apache/calcite/rel/metadata/RelMdFunctionalDependency.java",
+        "core/src/main/java/org/apache/calcite/rel/metadata/RelMdUniqueKeys.java"
+      ],
+      "summary": "Multi-column information is limited to declared unique keys, referential constraints and collations, plus FDs derived by RelMdFunctionalDependency; no correlated-column statistics.",
+      "default": "always",
+      "verified": true
+    },
+    {
+      "id": "cost.feedback",
+      "support": "none",
+      "where": [],
+      "summary": "No cardinality feedback.",
+      "verified": true
+    },
+    {
+      "id": "cost.framework",
+      "support": "full",
+      "name": "VolcanoPlanner (Cascades-style, optional top-down) + HepPlanner + Programs",
+      "where": [
+        "core/src/main/java/org/apache/calcite/plan/volcano/VolcanoPlanner.java",
+        "core/src/main/java/org/apache/calcite/plan/volcano/TopDownRuleDriver.java",
+        "core/src/main/java/org/apache/calcite/plan/volcano/IterativeRuleDriver.java",
+        "core/src/main/java/org/apache/calcite/plan/hep/HepPlanner.java",
+        "core/src/main/java/org/apache/calcite/plan/hep/HepMatchOrder.java",
+        "core/src/main/java/org/apache/calcite/tools/Programs.java:standard",
+        "core/src/main/java/org/apache/calcite/plan/RelOptRules.java",
+        "core/src/main/java/org/apache/calcite/plan/RelOptUtil.java:registerDefaultRules",
+        "core/src/main/java/org/apache/calcite/plan/RelOptCost.java",
+        "core/src/main/java/org/apache/calcite/rel/metadata/RelMdLowerBoundCost.java"
+      ],
+      "summary": "Two planners: VolcanoPlanner (memo of RelSets/RelSubsets keyed by trait sets, rule queue, cost-based, with an optional TopDownRuleDriver implementing Cascades-style top-down tasks, trait pass-through/derive and lower-bound pruning) and HepPlanner (heuristic rule application with ARBITRARY/BOTTOM_UP/TOP_DOWN/DEPTH_FIRST match orders, fixpoint, rule collections, DAG mode). Programs.standard runs: subQuery (Hep) -> decorrelate -> measure -> trim fields -> Volcano (default rule set) -> calc (Hep).",
+      "conditions": "Top-down Cascades mode off by default (calcite.planner.topdown.opt / topDownOpt).",
+      "default": "always",
+      "verified": true
+    },
+    {
+      "id": "cost.metadata",
+      "support": "full",
+      "name": "RelMetadataQuery (pluggable, Janino-compiled handlers)",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/metadata/RelMetadataQuery.java",
+        "core/src/main/java/org/apache/calcite/rel/metadata/RelMdUniqueKeys.java",
+        "core/src/main/java/org/apache/calcite/rel/metadata/RelMdColumnUniqueness.java",
+        "core/src/main/java/org/apache/calcite/rel/metadata/RelMdPredicates.java",
+        "core/src/main/java/org/apache/calcite/rel/metadata/RelMdAllPredicates.java",
+        "core/src/main/java/org/apache/calcite/rel/metadata/RelMdCollation.java",
+        "core/src/main/java/org/apache/calcite/rel/metadata/RelMdFunctionalDependency.java",
+        "core/src/main/java/org/apache/calcite/rel/metadata/RelMdMaxRowCount.java",
+        "core/src/main/java/org/apache/calcite/rel/metadata/RelMdMinRowCount.java",
+        "core/src/main/java/org/apache/calcite/rel/metadata/RelMdRowCount.java",
+        "core/src/main/java/org/apache/calcite/rel/metadata/RelMdDistinctRowCount.java",
+        "core/src/main/java/org/apache/calcite/rel/metadata/RelMdSelectivity.java",
+        "core/src/main/java/org/apache/calcite/rel/metadata/RelMdExpressionLineage.java",
+        "core/src/main/java/org/apache/calcite/rel/metadata/RelMdTableReferences.java",
+        "core/src/main/java/org/apache/calcite/rel/metadata/RelMdColumnOrigins.java",
+        "core/src/main/java/org/apache/calcite/rel/metadata/RelMdDistribution.java",
+        "core/src/main/java/org/apache/calcite/rel/metadata/RelMdSize.java",
+        "core/src/main/java/org/apache/calcite/rel/metadata/RelMdMemory.java",
+        "core/src/main/java/org/apache/calcite/rel/metadata/RelMdParallelism.java",
+        "core/src/main/java/org/apache/calcite/rel/metadata/RelMdLowerBoundCost.java",
+        "core/src/main/java/org/apache/calcite/rel/metadata/RelMdPopulationSize.java",
+        "core/src/main/java/org/apache/calcite/rel/metadata/janino/"
+      ],
+      "summary": "Rich derived-property framework: unique keys, column uniqueness, pulled-up predicates and all-predicates, collations, functional dependencies, min/max row counts, row count, distinct row count, selectivity, expression lineage and table references (used by MV rewriting), column origins, distribution, size/memory/parallelism, lower-bound cost. Handlers are pluggable (ChainedRelMetadataProvider) and dispatched through Janino-generated code with caching.",
+      "default": "always",
+      "verified": true
+    },
+    {
+      "id": "cost.proof",
+      "support": "none",
+      "where": [],
+      "summary": "No machine-checked rewrite proofs.",
+      "verified": true
+    },
+    {
+      "id": "expr.date-extract-range",
+      "support": "full",
+      "name": "DateRangeRules",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/DateRangeRules.java:FILTER_INSTANCE",
+        "core/src/main/java/org/apache/calcite/plan/RelOptRules.java:ABSTRACT_RULES"
+      ],
+      "summary": "Converts EXTRACT(unit FROM ts) = c, FLOOR(ts TO unit) = c and CEIL(ts TO unit) = c (and combinations of year/month/day predicates, including IN lists) into ts range predicates so that they can use sorted data/partitions/MVs.",
+      "conditions": "Requires the timestamp/date operand to be the same column across predicates; time zone aware.",
+      "default": "rule available; included in standard program (ABSTRACT_RULES)",
+      "example": "-- before\nWHERE EXTRACT(YEAR FROM the_date) = 1997 AND EXTRACT(MONTH FROM the_date) IN (4, 5, 6)\n-- after\nWHERE the_date >= DATE '1997-04-01' AND the_date < DATE '1997-07-01'",
+      "verified": true
+    },
+    {
+      "id": "expr.spatial-index",
+      "support": "full",
+      "name": "SpatialRules (Hilbert curve)",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/SpatialRules.java"
+      ],
+      "summary": "Rewrites spatial predicates such as ST_DWithin(point, ST_Point(x, y), d) into a range test on a Hilbert-curve column 'h' (OR of BETWEEN ranges) AND the original predicate, letting a sorted/indexed h column prune.",
+      "conditions": "Requires a table with a Hilbert index column declared.",
+      "default": "opt-in rule",
+      "example": "-- before\nWHERE ST_DWithin(ST_Point(10, 20), ST_Point(r.longitude, r.latitude), 5)\n-- after\nWHERE (r.h BETWEEN 100 AND 150 OR r.h BETWEEN 170 AND 185) AND ST_DWithin(...)",
+      "verified": true
+    },
+    {
+      "id": "expr.decimal-reduce",
+      "support": "full",
+      "name": "ReduceDecimalsRule / CalcSplitRule",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:CALC_REDUCE_DECIMALS",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:CALC_SPLIT",
+        "core/src/main/java/org/apache/calcite/rel/rules/ReduceDecimalsRule.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/CalcRelSplitter.java"
+      ],
+      "summary": "Expands DECIMAL casts/arithmetic in a Calc into BIGINT/DOUBLE operations on unscaled values (for engines lacking DECIMAL); CalcSplitRule/CalcRelSplitter split a Calc into multiple Calcs implementable by different engines.",
+      "conditions": "Deprecated.",
+      "default": "opt-in rule",
+      "verified": true
+    },
+    {
+      "id": "agg.reduce-functions",
+      "support": "full",
+      "name": "AggregateReduceFunctionsRule",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:AGGREGATE_REDUCE_FUNCTIONS",
+        "core/src/main/java/org/apache/calcite/rel/rules/AggregateReduceFunctionsRule.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:PROJECT_OVER_SUM_TO_SUM0_RULE"
+      ],
+      "summary": "Reduces composite aggregates to primitive ones: AVG -> SUM/COUNT, STDDEV_POP/SAMP, VAR_POP/SAMP, COVAR_*, REGR_* -> SUM(x*x), SUM(x), COUNT(x) arithmetic, SUM -> CASE COUNT=0 THEN NULL ELSE SUM0, MODE/ARG_MIN etc. as configured; shared sub-aggregates are reused.",
+      "conditions": "Configurable set of functions (Config.functionsToReduce).",
+      "default": "rule available; included in standard program",
+      "example": "-- before\nSELECT AVG(sal) FROM emp\n-- after\nProject(CAST(/($0, $1))) <- Aggregate(SUM(sal), COUNT(sal))",
+      "verified": true
+    },
+    {
+      "id": "agg.merge-stacked",
+      "support": "full",
+      "name": "AggregateMergeRule",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:AGGREGATE_MERGE",
+        "core/src/main/java/org/apache/calcite/rel/rules/AggregateMergeRule.java"
+      ],
+      "summary": "Merges an Aggregate over an Aggregate when the top group key is a subset of the bottom one and the top calls roll up the bottom ones (SUM of SUM -> SUM, SUM of COUNT -> COUNT, MIN of MIN, MAX of MAX).",
+      "conditions": "AVG of AVG or COUNT of COUNT do not merge.",
+      "default": "rule available; included in standard program (ABSTRACT_RELATIONAL_RULES)",
+      "example": "-- before\nSELECT deptno, SUM(s) FROM (SELECT deptno, job, SUM(sal) s FROM emp GROUP BY deptno, job) GROUP BY deptno\n-- after\nAggregate(group {deptno}, SUM(sal))",
+      "verified": true
+    },
+    {
+      "id": "agg.measures",
+      "support": "full",
+      "name": "MeasureRules / Programs.measure",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/MeasureRules.java",
+        "core/src/main/java/org/apache/calcite/tools/Programs.java:measure"
+      ],
+      "summary": "Calcite supports measures (AS MEASURE columns, M2V/V2M/AGG_M2V internal operators); MeasureRules push M2V(measure) down until it meets V2M(expression), expanding measures into aggregate sub-queries that are then removed and decorrelated.",
+      "conditions": "Runs only when the plan contains AGG_M2V/M2V.",
+      "default": "in standard program (conditional measure() phase)",
+      "verified": true
+    },
+    {
+      "id": "join.single-row-values",
+      "support": "full",
+      "name": "SingleValuesOptimizationRules",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/SingleValuesOptimizationRules.java",
+        "core/src/main/java/org/apache/calcite/plan/RelOptRules.java:ABSTRACT_RULES"
+      ],
+      "summary": "A join where one input is a single-row constant VALUES (optionally under a Project) is replaced by a Project (and Filter for the join condition) over the other input, substituting the constants.",
+      "default": "rule available; included in standard program (ABSTRACT_RULES)",
+      "example": "-- before\nSELECT * FROM emp JOIN (VALUES (10)) AS v(d) ON emp.deptno = v.d\n-- after\nProject(emp.*, 10) <- Filter(deptno = 10) <- emp",
+      "verified": true
+    },
+    {
+      "id": "subq.mark-join",
+      "support": "full",
+      "name": "LEFT MARK join sub-query removal",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:FILTER_SUB_QUERY_TO_MARK_CORRELATE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:PROJECT_SUB_QUERY_TO_MARK_CORRELATE",
+        "core/src/main/java/org/apache/calcite/rel/rules/SubQueryRemoveRule.java:rewriteToMarkJoin",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:MARK_TO_SEMI_OR_ANTI_JOIN_RULE",
+        "core/src/main/java/org/apache/calcite/tools/Programs.java:subQuery"
+      ],
+      "summary": "Alternative sub-query pipeline: SOME/EXISTS/IN become a LEFT MARK Correlate/Join producing a three-valued marker column, which the top-down general decorrelator unnests, and MarkToSemiOrAntiJoinRule turns into semi/anti joins when the marker is used only as a filter.",
+      "default": "config: topDownGeneralDecorrelationEnabled (off by default)",
+      "verified": true
+    },
+    {
+      "id": "subq.unnest-uncollect",
+      "support": "full",
+      "name": "Correlate/Uncollect (UNNEST) decorrelation",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:UNNEST_DECORRELATE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:UNNEST_PROJECT_DECORRELATE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:CORRELATE_UNCOLLECT_MERGE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:CORRELATE_UNCOLLECT_OUTER",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:PROJECT_UNCOLLECT_MERGE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CorrelateUncollectMergeRule.java",
+        "core/src/main/java/org/apache/calcite/rel/rules/ProjectUncollectMergeRule.java"
+      ],
+      "summary": "Lateral UNNEST of a column of the outer row (Correlate over Uncollect over a correlated Project of Values) is replaced by a generalized Uncollect that reads the left input directly with passthrough fields; outer (LEFT) semantics are moved onto the Uncollect; projections narrow the Uncollect.",
+      "default": "opt-in rule",
+      "verified": true
+    },
+    {
+      "id": "setop.join-distribute",
+      "support": "full",
+      "name": "JoinUnionTransposeRule",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:JOIN_LEFT_UNION_TRANSPOSE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:JOIN_RIGHT_UNION_TRANSPOSE",
+        "core/src/main/java/org/apache/calcite/rel/rules/JoinUnionTransposeRule.java"
+      ],
+      "summary": "Pushes a Join below a UNION ALL input: (A UNION ALL B) JOIN C -> (A JOIN C) UNION ALL (B JOIN C), enabling per-branch join optimization.",
+      "conditions": "Non-distinct union only; inner joins (or outer where the union is on the preserved side).",
+      "default": "opt-in rule",
+      "verified": true
+    },
+    {
+      "id": "setop.to-filter",
+      "support": "full",
+      "name": "SetOpToFilterRule",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:UNION_FILTER_TO_FILTER",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:INTERSECT_FILTER_TO_FILTER",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:MINUS_FILTER_TO_FILTER",
+        "core/src/main/java/org/apache/calcite/rel/rules/SetOpToFilterRule.java"
+      ],
+      "summary": "When all set-op branches are Filters over the same input, the set op becomes a single Filter: UNION -> OR, INTERSECT -> AND, EXCEPT -> p1 AND NOT p2 (with DISTINCT for distinct set ops).",
+      "default": "opt-in rule",
+      "example": "-- before\nSELECT mgr, comm FROM emp WHERE mgr = 12 UNION SELECT mgr, comm FROM emp WHERE comm = 5\n-- after\nSELECT DISTINCT mgr, comm FROM emp WHERE mgr = 12 OR comm = 5",
+      "verified": true
+    },
+    {
+      "id": "win.sum-to-sum0",
+      "support": "full",
+      "name": "ProjectOverSumToSum0Rule",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:PROJECT_OVER_SUM_TO_SUM0_RULE",
+        "core/src/main/java/org/apache/calcite/rel/rules/ProjectOverSumToSum0Rule.java"
+      ],
+      "summary": "Rewrites windowed SUM(x) OVER w into CASE WHEN COUNT(x) OVER w > 0 THEN SUM0(x) OVER w ELSE NULL END so that the window can be computed with a non-null-returning incremental SUM0 that is cheaper and shares COUNT.",
+      "default": "rule available; included in standard program (ABSTRACT_RULES and subQuery program)",
+      "verified": true
+    },
+    {
+      "id": "mat.lattice-tiles",
+      "support": "full",
+      "name": "Lattices / AggregateStarTableRule / TileSuggester",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:AGGREGATE_STAR_TABLE",
+        "core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java:AGGREGATE_PROJECT_STAR_TABLE",
+        "core/src/main/java/org/apache/calcite/rel/rules/AggregateStarTableRule.java",
+        "core/src/main/java/org/apache/calcite/materialize/Lattice.java",
+        "core/src/main/java/org/apache/calcite/materialize/TileSuggester.java",
+        "core/src/main/java/org/apache/calcite/materialize/LatticeSuggester.java",
+        "core/src/main/java/org/apache/calcite/plan/RelOptMaterializations.java:useLattices",
+        "site/_docs/lattice.md"
+      ],
+      "summary": "A lattice declares a star schema; queries over the star are recognized as StarTableScan and AggregateStarTableRule answers aggregates from the best materialized tile (rolling up). TileSuggester picks tiles to materialize (cost/benefit from Profiler statistics) and LatticeSuggester infers lattices from a query workload.",
+      "default": "rule available; included in standard program (AGGREGATE_STAR_TABLE in BASE_RULES); lattice use requires lattices in schema",
+      "verified": true
+    },
+    {
+      "id": "phys.asof-join",
+      "support": "full",
+      "where": [
+        "core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableAsofJoinRule.java",
+        "core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableAsofJoin.java"
+      ],
+      "summary": "Converts the logical ASOF join to an Enumerable implementation preserving the SQL match condition and time comparison.",
+      "verified": true
+    },
+    {
+      "id": "access.remote-pushdown",
+      "support": "full",
+      "where": [
+        "core/src/main/java/org/apache/calcite/adapter/jdbc/JdbcRules.java"
+      ],
+      "summary": "The JDBC convention pushes supported relational operators into an adapter plan that is rendered as remote SQL.",
+      "verified": true
+    },
+    {
+      "id": "access.agg-pushdown",
+      "support": "full",
+      "where": [
+        "core/src/main/java/org/apache/calcite/adapter/jdbc/JdbcRules.java",
+        "druid/src/main/java/org/apache/calcite/adapter/druid/DruidRules.java"
+      ],
+      "summary": "JDBC and Druid adapters can execute supported aggregates at the source, subject to dialect and aggregate restrictions.",
+      "verified": true
+    },
+    {
+      "id": "setop.union-streaming",
+      "support": "full",
+      "where": [
+        "core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableUnion.java"
+      ],
+      "summary": "UNION ALL concatenates input Enumerables without constructing a distinct set.",
+      "verified": true
+    },
+    {
+      "id": "agg.function-rewrite",
+      "support": "full",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/AggregateReduceFunctionsRule.java"
+      ],
+      "summary": "Reduces AVG, variance and other aggregates to simpler states shared by the final projection.",
+      "verified": true
+    },
+    {
+      "id": "subq.table-to-derived",
+      "support": "partial",
+      "where": [
+        "core/src/main/java/org/apache/calcite/rel/rules/SubQueryRemoveRule.java"
+      ],
+      "summary": "Join-based subquery removal uses aggregate and join shapes for certain IN and EXISTS contexts. This overlaps the result shape of MySQL's switchable mechanism.",
+      "verified": true
+    },
+    {
+      "id": "proj.nested-field-prune",
+      "support": "partial",
+      "where": [
+        "core/src/main/java/org/apache/calcite/sql2rel/RelFieldTrimmer.java",
+        "elasticsearch/src/main/java/org/apache/calcite/adapter/elasticsearch/MapProjectionFieldVisitor.java"
+      ],
+      "summary": "Field trimming serves core plans. The Elasticsearch adapter translates supported nested item accesses into source field names.",
+      "verified": true
+    },
+    {
+      "id": "access.constraint-exclusion",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "access.derived-keys",
+      "support": "n/a",
+      "summary": "This row describes an access path tied to a different kind of storage or temporary table.",
+      "verified": true
+    },
+    {
+      "id": "access.fulltext",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "access.index-extensions",
+      "support": "n/a",
+      "summary": "This row describes an access path tied to a different kind of storage or temporary table.",
+      "verified": true
+    },
+    {
+      "id": "access.partial-index",
+      "support": "n/a",
+      "summary": "This row describes an access path tied to a different kind of storage or temporary table.",
+      "verified": true
+    },
+    {
+      "id": "access.row-group-reorder",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "access.search-index",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "access.tid-scan",
+      "support": "n/a",
+      "summary": "This row describes an access path tied to a different kind of storage or temporary table.",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-shared-state",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "agg.domain-restriction",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-top-key",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "agg.limited-distinct",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "agg.scalar-aggregate-merge",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "cost.index-dives",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "cost.plan-choice",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "cost.support-functions",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "expr.gc-substitute",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "graph.anonymous-chain-fuse",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.bfs-depth-reuse",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.cartesian-index-seek",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.collect-distinct",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.degree-lookup",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.delta-mxm",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.edge-bind-elide",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.edge-multiplicity-collapse",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.id-seek",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.into-vs-all-heuristic",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.label-scan-join",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.limit-before-count",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.merge-specialize",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.multi-label-scan",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.optional-traverse-fuse",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.path-mat-elide",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.qpp-boundary-predicates",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.qpp-to-varexpand",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.redundant-label-check",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.selective-path-nfa",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.shortest-fixed-length",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.split-trail",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.tx-batching",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.undirected-union",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "graph.varlen-anchor-promotion",
+      "support": "n/a",
+      "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
+      "verified": true
+    },
+    {
+      "id": "join.const-table",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "join.inner-unique",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "join.self-join-to-aggregate",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "mat.batch-rollup",
+      "support": "n/a",
+      "summary": "The row concerns continuous workload materialization with a separate residual query.",
+      "verified": true
+    },
+    {
+      "id": "mat.param-sink",
+      "support": "n/a",
+      "summary": "The row concerns continuous workload materialization with a separate residual query.",
+      "verified": true
+    },
+    {
+      "id": "mat.residual-agg-factor",
+      "support": "n/a",
+      "summary": "The row concerns continuous workload materialization with a separate residual query.",
+      "verified": true
+    },
+    {
+      "id": "mat.scan-reuse-union",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "mat.sink-coalesce",
+      "support": "n/a",
+      "summary": "The row concerns continuous workload materialization with a separate residual query.",
+      "verified": true
+    },
+    {
+      "id": "mat.stream-semijoin",
+      "support": "n/a",
+      "summary": "The row concerns continuous workload materialization with a separate residual query.",
+      "verified": true
+    },
+    {
+      "id": "merge.sql-function-inline",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "order.graph-simplify",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "phys.async-udf",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "phys.compressed-materialization",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "phys.deadlock-breakup",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "phys.hash-skew",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "phys.inequality-join",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "phys.materialize-inner",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "phys.multiple-input",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "phys.perfect-hash-agg",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "phys.perfect-hash-join",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "phys.secondary-engine",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "phys.stats-range-partitioning",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "pred.security-barrier",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "proj.cached-properties",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "rec.invariant-build-side",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "rec.key-state-join",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "rec.schema-shape-reduce",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "sort.interesting-orders-fsm",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "sort.ordered-append",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "stream.append-only-promotion",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "stream.changelog-normalize-pushdown",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "stream.duplicate-changes",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "stream.early-late-fire",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "stream.join-state-layout",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "stream.ndu-resolve",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "stream.temporal-sort",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "stream.window-tvf-fusion",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.batched-apply",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.checked-output",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.correlate-topn-to-rank",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.delim-elim",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.hashed-subplan",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.in-to-exists",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.mat-vs-exists",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.or-apply-multiplexer",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-dupsweedout",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-firstmatch",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-loosescan",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-materialization",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-table-pullout",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "win.frame-optimize",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "win.join-pushdown",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "win.row-number-virtual-column",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    }
+  ],
+  "new_ids": [
+    {
+      "id": "expr.date-extract-range",
+      "category": "expr",
+      "name": "Date-part predicate to range",
+      "description": "EXTRACT/FLOOR/CEIL(date) = const (and conjunctions/IN of year/month/day) rewritten to a contiguous date/timestamp range."
+    },
+    {
+      "id": "expr.spatial-index",
+      "category": "expr",
+      "name": "Spatial predicate to space-filling-curve ranges",
+      "description": "Spatial distance/containment predicates rewritten to Hilbert-curve range filters plus the exact predicate."
+    },
+    {
+      "id": "expr.decimal-reduce",
+      "category": "expr",
+      "name": "DECIMAL arithmetic lowering",
+      "description": "Expand DECIMAL operations into primitive integer/double arithmetic on unscaled values; split expression programs by implementing engine."
+    },
+    {
+      "id": "agg.reduce-functions",
+      "category": "agg",
+      "name": "Reduce composite aggregate functions",
+      "description": "AVG/STDDEV/VAR/COVAR/REGR rewritten into SUM/COUNT/SUM-of-squares arithmetic with shared primitive aggregates."
+    },
+    {
+      "id": "agg.merge-stacked",
+      "category": "agg",
+      "name": "Merge stacked aggregates",
+      "description": "Aggregate over Aggregate collapsed into one when the outer keys are a subset and functions roll up (SUM of SUM, MIN of MIN)."
+    },
+    {
+      "id": "agg.measures",
+      "category": "agg",
+      "name": "Measure expansion",
+      "description": "Semantic-layer measures (AS MEASURE) expanded/pushed down to the defining aggregate expression."
+    },
+    {
+      "id": "join.single-row-values",
+      "category": "join",
+      "name": "Join with single-row constant relation",
+      "description": "Join against a one-row VALUES replaced by projection/filter of constants over the other input."
+    },
+    {
+      "id": "subq.mark-join",
+      "category": "subq",
+      "name": "Mark-join sub-query unnesting",
+      "description": "IN/EXISTS/SOME converted into LEFT MARK joins carrying a 3-valued marker, later simplified to semi/anti joins."
+    },
+    {
+      "id": "subq.unnest-uncollect",
+      "category": "subq",
+      "name": "UNNEST/Uncollect decorrelation",
+      "description": "Correlated lateral UNNEST of outer-row collections replaced by a generalized Uncollect with passthrough columns."
+    },
+    {
+      "id": "setop.join-distribute",
+      "category": "setop",
+      "name": "Join distributed over UNION ALL",
+      "description": "(A UNION ALL B) JOIN C -> (A JOIN C) UNION ALL (B JOIN C)."
+    },
+    {
+      "id": "setop.to-filter",
+      "category": "setop",
+      "name": "Set operation of same-source filters to a single filter",
+      "description": "UNION/INTERSECT/EXCEPT of Filters over the same input replaced by one Filter with OR/AND/AND NOT."
+    },
+    {
+      "id": "win.sum-to-sum0",
+      "category": "win",
+      "name": "Windowed SUM to SUM0 + COUNT",
+      "description": "SUM OVER rewritten to CASE COUNT OVER > 0 THEN SUM0 OVER, enabling cheaper incremental window evaluation."
+    },
+    {
+      "id": "mat.lattice-tiles",
+      "category": "mat",
+      "name": "Lattice / star-schema tile rewriting",
+      "description": "Aggregates over a declared star schema answered from materialized aggregate tiles; tiles and lattices suggested from statistics/workload."
+    }
+  ]
+}

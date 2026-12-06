@@ -1,0 +1,16 @@
+{
+  "name": "optimization-catalog",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "eleventy",
+    "serve": "eleventy --serve",
+    "scaffold": "node scripts/scaffold.mjs",
+    "check": "node scripts/check.mjs"
+  },
+  "devDependencies": {
+    "@11ty/eleventy": "^3.1.8",
+    "markdown-it": "^15.0.3",
+    "prismjs": "^1.30.0"
+  }
+}
