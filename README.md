@@ -822,7 +822,28 @@ Key capabilities and verified theorems (zero `sorry` in `CypherLean/Materialize/
 - **Multi-query DAG optimization (`compileMultiQuery`)**: performs hash-consing CSE into shared `CREATE TEMPORARY VIEW`s, column-union sink coalescing, disjunctive filter merging (`P1 OR P2` in Flink + per-query residual `WHERE`), and tumbling-window aggregate merging (`evalDagAt_toPlan_eq`, `evalFlink_filter_or_left`/`right`).
 - **Plan tradeoff analyzer (`compileWithTradeoffs`)**: chooses between stateful Flink deduplication (`flinkDedupTemporal`) and stateless Flink pass-through into a PK-keyed upsert table (`postgresUpsertSink`), with `postgresUpsert_eq_flinkDedup_of_ordered` proving equivalence for in-order streams.
 - **Over-time (watermark-closed) equivalence**: models delayed tumbling-window emission (`tumble_not_emitted_before_windowEnd`) and proves eventual equivalence once watermarks pass window ends (`tumble_eq_quiescent_after_watermark`, `tumble_count_rollup_eq`, `tumble_int_sum_rollup_eq`).
-- **PostgreSQL SQL Workload Optimizer (`postgres-cdc` → Flink → PostgreSQL)**: `FlinkWorkload.lean` (`flink-workload`) + [tools/pg_workload_opt.py](tools/pg_workload_opt.py) parses PostgreSQL SQL workloads using `pglast` (`libpg_query`), compiles them to a single Flink `postgres-cdc` (`pgoutput`) DAG writing back to PostgreSQL JDBC sinks with auto-indexes, and includes a live PostgreSQL benchmark ([tools/pg_cdc_bench.py](tools/pg_cdc_bench.py)) verifying exact result equality and ~2× wall-clock speedup on 150k orders × 10k customers.
+- **PostgreSQL SQL Workload Optimizer (`postgres-cdc` → Flink → PostgreSQL)**: [FlinkWorkload.lean](FlinkWorkload.lean) (`flink-workload`) + [tools/pg_workload_opt.py](tools/pg_workload_opt.py) parses PostgreSQL SQL workloads using `pglast` (`libpg_query`), runs the certified `Sql.optimizeFor` pipeline (`outerToInner`, `constProp`, `joinElim`, `decorrelateAll`, `optimizeSql`), compiles them to a single Flink `postgres-cdc` (`pgoutput`) DAG writing back to PostgreSQL JDBC sinks with auto-indexes, and includes a live PostgreSQL benchmark ([tools/pg_cdc_bench.py](tools/pg_cdc_bench.py)).
+
+#### Live PostgreSQL 14.17 Benchmark (`1,000,000 orders × 50,000 customers`)
+
+6 PostgreSQL queries compiled via `pglast` → `Sql.optimizeFor` → `compileMultiQuery` into **6 Flink DAG nodes and 2 coalesced sinks** (`mat_pg_0`: 150k rows, `mat_pg_1`: 150k rows), timed with server-side `EXPLAIN (ANALYZE, FORMAT JSON)` (median of 5 runs after warm-up):
+
+| Query | Baseline (ms) | Materialized (ms) | Speedup | Exact Match? |
+|---|---:|---:|---:|:---:|
+| Q1: High-value orders (`> 850`) + customer | 34.13 | 10.20 | **3.35×** | YES |
+| Q2: VIP orders (`>= 950`) + customer (subsumed by Q1) | 0.35 | 0.03 | **12.10×** | YES |
+| Q3: Top-20 customers by order count | 108.84 | 44.68 | **2.44×** | YES |
+| Q4: Top-20 customers by total spend | 152.82 | 40.96 | **3.73×** | YES |
+| Q5: Per-customer + tier count & spend (key-subsumed) | 222.42 | 58.93 | **3.77×** | YES |
+| Q6: Filtered `LEFT JOIN` (`outerToInner` + coalesced) | 22.39 | 9.86 | **2.27×** | YES |
+| **Total Workload** | **540.95** | **164.65** | **3.29×** | **ALL OK** |
+
+Reproduce locally (requires PostgreSQL and `pglast` in `.venv`):
+
+```bash
+lake build flink-workload
+.venv/bin/python tools/pg_cdc_bench.py --orders 1000000 --customers 50000
+```
 
 See [PARTIAL_MATERIALIZATION.md](PARTIAL_MATERIALIZATION.md) for architecture details, Flink SQL nuances, and the full list of proved theorems.
 

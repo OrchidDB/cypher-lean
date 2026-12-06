@@ -17,6 +17,8 @@ Live PostgreSQL Benchmark for Flink Postgres-CDC Partial Materialization.
 
 from __future__ import annotations
 
+import argparse
+import json
 import statistics
 import subprocess
 import sys
@@ -145,19 +147,21 @@ def psql_exec(sql: str, fetch: bool = False) -> str:
     return proc.stdout.strip()
 
 
-def time_query(sql: str, runs: int = 5) -> tuple[str, float]:
-    # Warm up once
+def explain_time_ms(sql: str, runs: int = 5) -> tuple[str, float]:
+    # Verify exact rows once (also warms PostgreSQL buffer pool)
     out = psql_exec(sql, fetch=True)
     times = []
+    explain_sql = f"EXPLAIN (ANALYZE, FORMAT JSON)\n{sql}"
     for _ in range(runs):
-        t0 = time.perf_counter()
-        out = psql_exec(sql, fetch=True)
-        times.append((time.perf_counter() - t0) * 1000.0)
+        raw = psql_exec(explain_sql, fetch=True)
+        plan = json.loads(raw)
+        exec_ms = float(plan[0]["Execution Time"])
+        times.append(exec_ms)
     return out, statistics.median(times)
 
 
-def setup_benchmark_db() -> None:
-    print("Setting up PostgreSQL benchmark schema (10,000 customers, 150,000 orders)...")
+def setup_benchmark_db(num_orders: int, num_customers: int) -> None:
+    print(f"Setting up PostgreSQL benchmark schema ({num_customers:,} customers, {num_orders:,} orders)...")
     psql_exec(
         f"""
         DROP SCHEMA IF EXISTS {SCHEMA} CASCADE;
@@ -180,21 +184,21 @@ def setup_benchmark_db() -> None:
 
         INSERT INTO customers (id, name, tier, updated_at)
         SELECT
-            g,
+            g::BIGINT,
             'Customer_' || g,
             CASE WHEN g % 10 = 0 THEN 'platinum'
                  WHEN g % 3 = 0 THEN 'gold'
                  ELSE 'standard' END,
             TIMESTAMP '2026-01-01 00:00:00'
-        FROM generate_series(1, 10000) AS g;
+        FROM generate_series(1, {num_customers}) AS g;
 
         INSERT INTO orders (order_id, customer_id, amount, event_time)
         SELECT
             g::BIGINT,
-            1 + ((g::BIGINT * 7919) % 10000),
+            1 + ((g::BIGINT * 7919) % {num_customers}),
             1 + ((g::BIGINT * 104729) % 1000),
-            TIMESTAMP '2026-01-01 00:00:00' + ((g % 600) * INTERVAL '1 second')
-        FROM generate_series(1, 150000) AS g;
+            TIMESTAMP '2026-01-01 00:00:00' + ((g % 300) * INTERVAL '1 second')
+        FROM generate_series(1, {num_orders}) AS g;
 
         ANALYZE customers;
         ANALYZE orders;
@@ -203,7 +207,13 @@ def setup_benchmark_db() -> None:
 
 
 def main() -> None:
-    setup_benchmark_db()
+    parser = argparse.ArgumentParser(description="Live PostgreSQL Flink-CDC Partial Materialization Benchmark")
+    parser.add_argument("--orders", type=int, default=1_000_000, help="Number of orders rows (default: 1,000,000)")
+    parser.add_argument("--customers", type=int, default=50_000, help="Number of customers rows (default: 50,000)")
+    parser.add_argument("--runs", type=int, default=5, help="Timed runs per query (default: 5)")
+    args = parser.parse_args()
+
+    setup_benchmark_db(args.orders, args.customers)
 
     sql_list = [q for _, q in WORKLOAD_QUERIES]
     compiled = optimize_pg_workload(
@@ -242,16 +252,21 @@ def main() -> None:
         psql_exec(backfill)
     psql_exec("ANALYZE;")
 
-    # Verify exact equality and benchmark!
-    print("\n=== Live PostgreSQL Benchmark Results (median of 5 runs) ===")
+    # Print materialized table sizes vs base table
+    mat0_cnt = psql_exec('SELECT COUNT(*) FROM "mat_pg_0";', fetch=True)
+    mat1_cnt = psql_exec('SELECT COUNT(*) FROM "mat_pg_1";', fetch=True)
+    print(f"Materialized row counts: orders={args.orders:,} → mat_pg_0={int(mat0_cnt):,}, mat_pg_1={int(mat1_cnt):,}")
+
+    # Verify exact equality and benchmark using PostgreSQL server-side EXPLAIN ANALYZE!
+    print(f"\n=== Live PostgreSQL EXPLAIN ANALYZE Results ({args.orders:,} orders × {args.customers:,} customers, median of {args.runs} runs) ===")
     print(f"{'Query':<52} | {'Baseline (ms)':>13} | {'Mat (ms)':>10} | {'Speedup':>8} | {'Exact?':>6}")
     print("-" * 102)
 
     total_base = 0.0
     total_mat = 0.0
     for (label, orig_sql), res_sql in zip(WORKLOAD_QUERIES, compiled["residualQueries"]):
-        base_out, base_ms = time_query(orig_sql)
-        mat_out, mat_ms = time_query(res_sql)
+        base_out, base_ms = explain_time_ms(orig_sql, runs=args.runs)
+        mat_out, mat_ms = explain_time_ms(res_sql, runs=args.runs)
         exact = base_out == mat_out
         if not exact:
             print(f"MISMATCH on {label}!")
