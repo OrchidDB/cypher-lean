@@ -502,6 +502,19 @@ def _lower_expr(
         if node.agg_filter is not None:
             raise ValueError("FILTER aggregates are not supported in Flink lowering")
         fname = _sval(node.funcname[-1]).lower()
+        # Handle sqlc.arg('name') and sqlc.narg('name') as typed bind parameters!
+        if len(node.funcname) == 2 and _sval(node.funcname[0]).lower() == "sqlc" and fname in ("arg", "narg"):
+            arg_name = _sval(node.args[0].val) if (node.args and isinstance(node.args[0], pg_ast.A_Const)) else "p"
+            pnum = 1 + (sum(ord(ch) * (i + 1) for i, ch in enumerate(arg_name)) % 99)
+            return {
+                "fn": {
+                    "name": "__pg_param",
+                    "args": [
+                        {"lit": {"value": {"int": {"value": pnum}}}},
+                        {"lit": {"value": {"string": {"value": param_ty_hint}}}},
+                    ],
+                }
+            }
         if fname == "count" and node.agg_star:
             return {"countStar": {}}
         if fname in AGG_FNS:
@@ -656,6 +669,9 @@ def lower_pg_select(
                 if it["expr"] == e:
                     ordinal = i
                     break
+            if ordinal is None and group_by is None:
+                ordinal = len(items)
+                items.append({"expr": e, "name": f"__ord_{ordinal}"})
         if ordinal is None:
             raise ValueError(f"could not resolve ORDER BY item to output ordinal: {sb.node}")
         direction = "desc" if sb.sortby_dir == pglast.enums.SortByDir.SORTBY_DESC else "asc"

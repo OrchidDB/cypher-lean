@@ -83,7 +83,7 @@ def _map_pg_type(type_name: str) -> str:
     if t in ("float4", "float8", "real", "double precision", "numeric", "decimal"):
         return "double"
     if t in ("bool", "boolean"):
-        return "bool"
+        return "boolean"
     if t in ("timestamp", "timestamptz", "timestamp without time zone", "timestamp with time zone"):
         return "timestamp"
     if t == "date":
@@ -233,17 +233,18 @@ def analyze_sql_workload(
     dml_stmts: list[str] = []
     select_stmts: list[str] = []
 
+    from pglast.stream import RawStream
+
     for script in sql_texts:
-        raw_bytes = script.encode("utf-8")
+        # Strip Goose `-- +goose Down` rollback sections if present
+        import re
+        m_down = re.search(r"^\s*--\s*\+goose\s+Down\b", script, flags=re.IGNORECASE | re.MULTILINE)
+        if m_down:
+            script = script[: m_down.start()]
         parsed = pglast.parse_sql(script)
         for raw_stmt in parsed:
             stmt = raw_stmt.stmt
-            loc = raw_stmt.stmt_location or 0
-            slen = raw_stmt.stmt_len
-            if slen and slen > 0:
-                stmt_sql = raw_bytes[loc : loc + slen].decode("utf-8", errors="replace").strip()
-            else:
-                stmt_sql = raw_bytes[loc:].decode("utf-8", errors="replace").strip()
+            stmt_sql = RawStream()(stmt).strip()
             if stmt_sql.endswith(";"):
                 stmt_sql = stmt_sql[:-1].strip()
 
@@ -281,7 +282,24 @@ def analyze_sql_workload(
                 tname = stmt.relation.relname
                 prof = profiles.setdefault(tname, TableProfile(name=tname))
                 for cmd in stmt.cmds or ():
-                    if isinstance(cmd, pg_ast.AlterTableCmd) and isinstance(cmd.def_, pg_ast.Constraint):
+                    if not isinstance(cmd, pg_ast.AlterTableCmd):
+                        continue
+                    if cmd.subtype == pglast.enums.AlterTableType.AT_AddColumn and isinstance(cmd.def_, pg_ast.ColumnDef):
+                        cname = cmd.def_.colname
+                        ctype = _map_pg_type(_extract_type_name(cmd.def_.typeName))
+                        nullable = True
+                        for cons in cmd.def_.constraints or ():
+                            if cons.contype == pglast.enums.ConstrType.CONSTR_NOTNULL:
+                                nullable = False
+                            elif cons.contype == pglast.enums.ConstrType.CONSTR_PRIMARY:
+                                nullable = False
+                                if cname not in prof.primary_key:
+                                    prof.primary_key.append(cname)
+                        if not any(c["name"] == cname for c in prof.columns):
+                            prof.columns.append({"name": cname, "type": ctype, "nullable": nullable})
+                    elif cmd.subtype == pglast.enums.AlterTableType.AT_DropColumn and cmd.name:
+                        prof.columns = [c for c in prof.columns if c["name"] != cmd.name]
+                    elif isinstance(cmd.def_, pg_ast.Constraint):
                         if cmd.def_.contype == pglast.enums.ConstrType.CONSTR_PRIMARY:
                             for k in cmd.def_.keys or ():
                                 kname = _sval(k)
