@@ -1281,7 +1281,7 @@ private def tryRollupDependentEntity (cfg : MultiSplitConfig) (m : Mapping)
             let name := s!"{cfg.sinkPrefix}{newIdx}"
             let sinkCols : List Column := [
               { name := fkCol, type := fkTy, nullable := false, sqlType := fkSqlTy },
-              { name := "__json_items", type := .text, nullable := true, sqlType := some "text" }
+              { name := "__json_items", type := .jsonb, nullable := true, sqlType := some "jsonb" }
             ]
             let sink : SinkSpec := {
               tableName := name

@@ -1853,7 +1853,17 @@ private def splitSelectCore (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) (
               rawProjFp
             let adjCols := baseSinkCols.map fun col =>
               if partCols.contains col.name then { col with nullable := false } else col
-            (FlinkPlan.topN guardedProj partCols ob lim,
+            -- Append driving table PK columns as deterministic tie-breakers so Flink TopN
+            -- and PostgreSQL ROW_NUMBER() always select the same row when ordering keys tie.
+            let drivePkCols := match absorbedTbls.find? (fun (q : Nat × String) => q.1 == drivePos) with
+              | some (_, driveTbl) =>
+                match m.tables.find? (fun (t : Table) => t.name == driveTbl) with
+                | some t => (t.stream.getD {}).primaryKey.filter fun pk =>
+                    baseSinkCols.any (·.name == pk) && !ob.any (·.1 == pk) && !partCols.contains pk
+                | none => []
+              | none => []
+            let obDet := ob ++ drivePkCols.map (·, .asc)
+            (FlinkPlan.topN guardedProj partCols obDet lim,
              adjCols ++ [{ name := "__rn", type := .int64, nullable := false }])
           | none => (rawProjFp, baseSinkCols)
         -- Guard against poor flat `project` plans: do NOT materialize a multi-table `streamJoin`

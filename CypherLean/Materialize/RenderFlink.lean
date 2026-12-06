@@ -51,7 +51,7 @@ def flinkTypeName : Ty → String
   | .boolean => "BOOLEAN"
   | .text => "STRING"
   | .date => "DATE"
-  | .timestamp => "TIMESTAMP(3)"
+  | .timestamp => "TIMESTAMP(6)"
   | .jsonb => "STRING"
   | .list elem => s!"ARRAY<{flinkTypeName elem}>"
 
@@ -315,17 +315,22 @@ def renderWithOpts (opts : List (String × String)) : String :=
 /-- Render a Flink source `CREATE TABLE` DDL from a `Mapping.Table` using `SourceConnector`. -/
 def renderFlinkSourceDDLFor (src : SourceConnector) (tbl : Table) : String :=
   let sm := tbl.stream.getD {}
+  let directWmCol : Option String := match sm.watermark with
+    | some { column := col, metadata := none, computed := none, .. } => some col
+    | _ => none
   let colDefs := tbl.columns.map fun c =>
     let nullStr := if c.nullable && !sm.primaryKey.contains c.name then "" else " NOT NULL"
-    s!"  {backtick c.name} {flinkTypeName c.type}{nullStr}"
-  -- A metadata version time (CDC `op_ts`, TIMESTAMP_LTZ) is exposed as a TIMESTAMP(3) rowtime,
-  -- the type of the tables' own event-time columns (temporal joins need equal rowtime types;
-  -- the job runs with `table.local-time-zone = UTC`).
+    let tyStr := if directWmCol == some c.name && c.type == .timestamp then "TIMESTAMP(3)" else flinkTypeName c.type
+    s!"  {backtick c.name} {tyStr}{nullStr}"
+  -- A metadata version time (CDC `op_ts`, TIMESTAMP_LTZ) or computed watermark expression is
+  -- exposed as a TIMESTAMP(3) rowtime (Flink WATERMARK requires precision <= 3, and temporal
+  -- joins need equal rowtime types; non-rowtime columns keep TIMESTAMP(6) for PG microseconds).
   let mdDefs := match sm.watermark with
     | some { column := col, metadata := some md, .. } =>
       [s!"  {backtick (col ++ "_ltz")} TIMESTAMP_LTZ(3) METADATA FROM '{md}' VIRTUAL",
        s!"  {backtick col} AS CAST({backtick (col ++ "_ltz")} AS TIMESTAMP(3))"]
-    | some { column := col, computed := some e, .. } => [s!"  {backtick col} AS {e}"]
+    | some { column := col, computed := some e, .. } =>
+      [s!"  {backtick col} AS CAST({e} AS TIMESTAMP(3))"]
     | _ => []
   let wmDef := match sm.watermark with
     | some wm =>
