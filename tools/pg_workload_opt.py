@@ -499,9 +499,36 @@ def _lower_expr(
             raise ValueError("window functions (OVER ...) are not supported in Flink lowering")
         if node.agg_distinct:
             raise ValueError("DISTINCT aggregates are not supported in Flink lowering")
-        if node.agg_filter is not None:
-            raise ValueError("FILTER aggregates are not supported in Flink lowering")
         fname = _sval(node.funcname[-1]).lower()
+        # Lower `AGG(...) FILTER (WHERE cond)` → `AGG(CASE WHEN cond THEN ... ELSE ... END)`!
+        if node.agg_filter is not None:
+            cond = _lower_expr(node.agg_filter, alias_map, outer_scopes, table_cols, table_types, ctes)
+            if fname == "count" and node.agg_star:
+                return {
+                    "agg": {
+                        "fn": "sum",
+                        "arg": {
+                            "caseWhen": {
+                                "arms": [{"when": cond, "then": {"lit": {"value": {"int": {"value": 1}}}}}],
+                                "else": {"lit": {"value": {"int": {"value": 0}}}},
+                            }
+                        },
+                    }
+                }
+            if fname in AGG_FNS and node.args:
+                inner_arg = _lower_expr(node.args[0], alias_map, outer_scopes, table_cols, table_types, ctes)
+                return {
+                    "agg": {
+                        "fn": AGG_FNS[fname],
+                        "arg": {
+                            "caseWhen": {
+                                "arms": [{"when": cond, "then": inner_arg}],
+                                "else": {"lit": {"value": "null"}},
+                            }
+                        },
+                    }
+                }
+            raise ValueError(f"unsupported FILTER aggregate '{fname}'")
         # Handle sqlc.arg('name') and sqlc.narg('name') as typed bind parameters!
         if len(node.funcname) == 2 and _sval(node.funcname[0]).lower() == "sqlc" and fname in ("arg", "narg"):
             arg_name = _sval(node.args[0].val) if (node.args and isinstance(node.args[0], pg_ast.A_Const)) else "p"
@@ -621,6 +648,22 @@ def lower_pg_select(
     items: list[dict[str, Any]] = []
     for idx, rt in enumerate(stmt.targetList or ()):
         assert isinstance(rt, pg_ast.ResTarget)
+        # Expand `sqlc.embed(alias)` → `alias.*`
+        if (
+            isinstance(rt.val, pg_ast.FuncCall)
+            and len(rt.val.funcname) == 2
+            and _sval(rt.val.funcname[0]).lower() == "sqlc"
+            and _sval(rt.val.funcname[1]).lower() == "embed"
+            and rt.val.args
+            and isinstance(rt.val.args[0], pg_ast.ColumnRef)
+        ):
+            al = _sval(rt.val.args[0].fields[-1])
+            if al not in alias_map:
+                raise ValueError(f"unknown alias '{al}' in sqlc.embed({al})")
+            pos, cols, _ = alias_map[al]
+            for c in cols:
+                items.append({"expr": {"col": {"lvl": 0, "pos": pos, "column": c}}, "name": c})
+            continue
         if isinstance(rt.val, pg_ast.ColumnRef) and isinstance(rt.val.fields[-1], pg_ast.A_Star):
             if len(rt.val.fields) == 1:
                 for _al, (pos, cols, _) in alias_map.items():

@@ -585,6 +585,8 @@ structure MultiSplitConfig where
   /-- Use retract-capable `streamJoin` instead of point-in-time `temporalJoin` when joining
   mutable `versionedTable`s for exact current-state SQL semantics under `UPDATE`/`DELETE`. -/
   exactCurrentState : Bool := false
+  /-- Push unfiltered `ORDER BY ... LIMIT K` (`K ≤ 200`) into Flink `TopN`. -/
+  pushTopN : Bool := false
   deriving Repr, DecidableEq
 
 /-- Replace table name `oldTbl` with `newTbl` and optionally rename level-0 pos-0 columns
@@ -924,6 +926,7 @@ private def registerQuery (cfg : MultiSplitConfig) (m : Mapping)
       pruneColumns := false
       allowMutableDrive := cfg.allowMutableDrive
       exactCurrentState := cfg.exactCurrentState
+      pushTopN := cfg.pushTopN
     }
     let sp := splitSelect qCfg m q
     match sp.flink with
@@ -976,6 +979,7 @@ def compileMultiQuery (cfg : MultiSplitConfig) (m : Mapping) (queries : List Sql
           pruneColumns := false
           allowMutableDrive := cfg.allowMutableDrive
           exactCurrentState := cfg.exactCurrentState
+          pushTopN := cfg.pushTopN
         }
         let sp := splitSelect qCfg m q
         match sp.flink with

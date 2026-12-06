@@ -270,6 +270,13 @@ private def renderPgBackfillSelect : FlinkPlan → Except String String
     let partStr := String.intercalate ", " (partKeys.map pgQ)
     let dir := if keepLast then "DESC" else "ASC"
     pure s!"SELECT DISTINCT ON ({partStr}) * FROM ({sub}) AS \"d_in\" ORDER BY {partStr}, {pgQ timeCol} {dir}"
+  | .topN input partKeys orderBy lim => do
+    let sub ← renderPgBackfillSelect input
+    let partClause := if partKeys.isEmpty then "" else s!"PARTITION BY {String.intercalate ", " (partKeys.map pgQ)} "
+    let ordClause := String.intercalate ", " (orderBy.map fun (c, d) =>
+      let dir := match d with | .asc => "ASC NULLS LAST" | .desc => "DESC NULLS LAST"
+      s!"{pgQ c} {dir}")
+    pure s!"SELECT * FROM (SELECT *, ROW_NUMBER() OVER ({partClause}ORDER BY {ordClause}) AS \"__rn\" FROM ({sub}) AS \"t_in\") AS \"t_rn\" WHERE \"__rn\" <= {lim}"
   | _ => throw "backfill SQL not supported for this FlinkPlan operator"
 
 private partial def jsonToWire : Json → WireValue
@@ -293,6 +300,7 @@ private def handleWorkload (raw : String) : Except String Json := do
   let mergeDisj := (cfgObj.getObjValAs? Bool "mergeDisjunctiveFilters").toOption.getD true
   let allowMutable := (cfgObj.getObjValAs? Bool "allowMutableDrive").toOption.getD false
   let exactCurr := (cfgObj.getObjValAs? Bool "exactCurrentState").toOption.getD false
+  let pushTopN := (cfgObj.getObjValAs? Bool "pushTopN").toOption.getD true
   let runSqlOpt := (cfgObj.getObjValAs? Bool "optimizeSql").toOption.getD true
   let srcStr := (cfgObj.getObjValAs? String "source").toOption.getD "postgres-cdc"
   let pgHost := (cfgObj.getObjValAs? String "pgHost").toOption.getD "localhost"
@@ -319,6 +327,7 @@ private def handleWorkload (raw : String) : Except String Json := do
     mergeDisjunctiveFilters := mergeDisj
     allowMutableDrive := allowMutable
     exactCurrentState := exactCurr
+    pushTopN := pushTopN
   }
   -- Run the certified SQL optimization pipeline (`decorrelateAll`, `outerToInner`, `constProp`,
   -- `joinElim`, `derivedFlatten`, `columnPrune`, `optimizeSql`) BEFORE Flink DAG splitting!
@@ -342,6 +351,7 @@ private def handleWorkload (raw : String) : Except String Json := do
       | some (.project _ _) => "project"
       | some (.streamJoin _ _ _ _ _ _) => "streamJoin"
       | some (.temporalJoin _ _ _ _ _ _ _ _ _) => "temporalJoin"
+      | some (.topN _ _ _ _) => "topN"
       | _ => "other"
     Json.mkObj [
       ("tableName", Json.str s.spec.tableName),

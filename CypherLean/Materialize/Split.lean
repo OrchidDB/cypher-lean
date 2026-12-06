@@ -55,6 +55,9 @@ structure SplitConfig where
   `streamJoin` (exact current-state SQL semantics under `UPDATE`/`DELETE`) rather than
   point-in-time `FOR SYSTEM_TIME AS OF` temporal joins. -/
   exactCurrentState : Bool := false
+  /-- Push unfiltered `ORDER BY ... LIMIT K` (`K ≤ 200`) into Flink `FlinkPlan.topN`
+  so Flink maintains only the top K rows incrementally in a tiny PK-upsert sink. -/
+  pushTopN : Bool := false
   deriving Repr, DecidableEq
 
 /-! ## Expression inspection and rewriting helpers -/
@@ -497,7 +500,11 @@ def pruneFlinkPlan (needed : List String) : FlinkPlan → FlinkPlan
     let childNeed := dedupList (gk.flatMap (fun (e, _) => colsAtPos 0 e) ++ aggCols)
     .upsertAgg (pruneFlinkPlan childNeed input) gk ag
   | .dedup input pk rt kl => .dedup input pk rt kl
-  | .topN input pk ob lim => .topN input pk ob lim
+  | .topN input pk ob lim =>
+    let childNeed :=
+      if needed.isEmpty then []
+      else dedupList ((needed.filter (· != "__rn")) ++ pk ++ ob.map (·.1))
+    .topN (pruneFlinkPlan childNeed input) pk ob lim
 
 /-! ## Main splitter -/
 
@@ -885,9 +892,8 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
           carriedPairs.map fun (p, c) =>
             let mc := matColName drivePos p c
             (.col 0 0 mc, mc)
-        let rawFp := FlinkPlan.project projItems planAfterJoins
-        let flinkPlan := if cfg.pruneColumns then pruneFlinkPlan (projItems.map (·.2)) rawFp else rawFp
-        let sinkCols : List Column :=
+        let rawProjFp := FlinkPlan.project projItems planAfterJoins
+        let baseSinkCols : List Column :=
           carriedPairs.map fun (p, c) =>
             let mc := matColName drivePos p c
             let (ty, nul) :=
@@ -897,6 +903,30 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
                 | some (_, tblName) => lookupColSchema m tblName c
                 | none => (.text, true)
             { name := mc, type := ty, nullable := nul || leftJoinedPositions.contains p }
+        -- Push unfiltered `ORDER BY ... LIMIT K` (K ≤ 200) into Flink `TopN`!
+        let topNOrd? : Option (List (String × GraphIR.SortDir) × Nat) :=
+          if cfg.pushTopN && !distinct && remFroms.isEmpty && remFilters.isEmpty &&
+             groupBy.isNone && offset == 0 && !orderBy.isEmpty then
+            match limit with
+            | some lim =>
+              if lim > 0 && lim <= 200 then
+                match orderBy.mapM (fun (ord, dir, _) =>
+                  match items[ord]? with
+                  | some (.col 0 p c, _) =>
+                    if absPositions.contains p then some (matColName drivePos p c, dir) else none
+                  | _ => none) with
+                | some ob => some (ob, lim)
+                | none => none
+              else none
+            | none => none
+          else none
+        let (rawFp, sinkCols) : FlinkPlan × List Column :=
+          match topNOrd? with
+          | some (ob, lim) =>
+            (FlinkPlan.topN rawProjFp [] ob lim,
+             baseSinkCols ++ [{ name := "__rn", type := .int64, nullable := false }])
+          | none => (rawProjFp, baseSinkCols)
+        let flinkPlan := if cfg.pruneColumns then pruneFlinkPlan (sinkCols.map (·.name)) rawFp else rawFp
         let inferredSinkMeta := (flinkPlan.inferMeta m).toOption
         let sink : SinkSpec := {
           tableName := cfg.sinkTable
