@@ -1,6 +1,7 @@
 import CypherLean.Frontend
 import CypherLean.Render
 import CypherLean.Sql.Portable
+import CypherLean.Sql.RenderDml
 import CypherLean.MappedResults
 import CypherLean.TemporalResults
 import CypherLean.Cypher.Parser
@@ -73,6 +74,7 @@ private inductive Emit where
 
 private structure CliOptions where
   emit : Emit := .ir
+  language : GraphIR.Language := .cypher
   params : WireValue := WireValue.mkObj []
   reportStage : Bool := false
   exactTemporalResults : Bool := false
@@ -84,9 +86,20 @@ private structure CliOptions where
   statistics : Statistics := {}
   statisticsPath : Option String := none
 
+private def parseLanguage (name : String) : Except String GraphIR.Language :=
+  match name.toLower with
+  | "cypher" => pure .cypher
+  | "gremlin" => pure .gremlin
+  | "sparql" => pure .sparql
+  | "gql" => pure .gql
+  | _ => throw s!"unknown query language {name}"
+
 private def options : List String → CliOptions → Except String CliOptions
   | [], opts => pure opts
   | "--lean-frontend" :: rest, opts => options rest opts
+  | "--lang" :: name :: rest, opts => do
+    let language ← parseLanguage name
+    options rest { opts with language }
   | "--emit" :: format :: rest, opts => do
     let emit ← match format with
       | "ast" => pure .ast | "graph" => pure .graph | "explain" => pure .explain
@@ -103,6 +116,7 @@ private def options : List String → CliOptions → Except String CliOptions
     options rest { opts with dialect }
   | "--no-fold" :: rest, opts => options rest { opts with fold := false }
   | "--statistics" :: path :: rest, opts => options rest { opts with statisticsPath := some path }
+  | ["--lang"], _ => throw "missing value for --lang"
   | ["--statistics"], _ => throw "missing value for --statistics"
   | ["--dialect"], _ => throw "missing value for --dialect"
   | ["--emit"], _ => throw "missing value for --emit"
@@ -196,11 +210,35 @@ private def compileAst (opts : CliOptions) (m : Mapping) (ast : WireValue) : Exc
     return ← (Sql.renderPostgres m sql).mapError (context "render")
   return SExpr.encode (sql.wireWithJoins ⟨Sql.planJoinPredicates, some m⟩ [])
 
+private def renderCompiledStatement (opts : CliOptions) (m : Mapping) (stmt : Sql.Statement) :
+    Except String String := do
+  let context (stage message : String) := if opts.reportStage then s!"{stage}: {message}" else message
+  if opts.emit == .sql then
+    if opts.dialect == .postgres then
+      return ← (Sql.renderPostgresStatement m stmt).mapError (context "render")
+    else
+      return ← (Sql.renderPortableStatement opts.dialect m stmt opts.fold).mapError (context "render")
+  return SExpr.encode (stmt.wireWithJoins ⟨Sql.planJoinPredicates, some m⟩)
+
 private def compileText (opts : CliOptions) (mapping source : String) : Except String String := do
-  let ast ← Cypher.parseWire source
-  if opts.emit == .ast then return SExpr.encode ast
-  let m : Mapping ← SExpr.decode mapping >>= fromWire?
-  compileAst opts m ast
+  match opts.language with
+  | .gremlin =>
+    let m : Mapping ← SExpr.decode mapping >>= fromWire?
+    opts.statistics.validate m
+    let choice := opts.statistics.planChoice m
+    let stmt ← compileGremlin m choice source
+    renderCompiledStatement opts m stmt
+  | .sparql =>
+    let m : Mapping ← SExpr.decode mapping >>= fromWire?
+    opts.statistics.validate m
+    let choice := opts.statistics.planChoice m
+    let stmt ← compileSparql m choice source
+    renderCompiledStatement opts m stmt
+  | _ =>
+    let ast ← Cypher.parseWire source
+    if opts.emit == .ast then return SExpr.encode ast
+    let m : Mapping ← SExpr.decode mapping >>= fromWire?
+    compileAst opts m ast
 
 private def requestProcedures (request : WireValue) : Except String (List Cypher.TableProc) :=
   match Wire.opt request "procedures" with
@@ -229,14 +267,10 @@ private def validateRequest (input : String) : Except String String := do
 private def compileRequest (input : String) : Except String String := do
   let request ← SExpr.decode input
   let source ← Wire.str request "query"
-  let ast ← (Cypher.parseWireDiagnostic source).mapError fun e => s!"parse: {e.code}: {e.message}"
+  let language ← match Wire.opt request "language" with
+    | some value => value.getStr? >>= parseLanguage
+    | none => pure .cypher
   let mapping : Mapping ← (request.getObjValAs? _ "mapping").mapError ("mapping: " ++ ·)
-  let params := (Wire.opt request "params").getD (WireValue.mkObj [])
-  let .obj _ := params | throw "parameters: expected a (map ...) expression"
-  let exactTemporalResults ← match Wire.opt request "exact_temporal_results" with
-    | some value => value.getBool?
-    | none => pure false
-  let procedures ← requestProcedures request
   let dialect ← match Wire.opt request "dialect" with
     | some value => do
       let name ← value.getStr?
@@ -248,8 +282,22 @@ private def compileRequest (input : String) : Except String String := do
   let statistics ← match Wire.opt request "statistics" with
     | some value => (fromWire? value : Except String Statistics).mapError (s!"statistics: {·}")
     | none => pure {}
+  if language == .gremlin || language == .sparql then
+    statistics.validate mapping
+    let choice := statistics.planChoice mapping
+    let stmt ← if language == .gremlin then compileGremlin mapping choice source
+      else compileSparql mapping choice source
+    let opts : CliOptions := { emit := .sql, language, reportStage := true, dialect, fold, statistics }
+    return ← renderCompiledStatement opts mapping stmt
+  let ast ← (Cypher.parseWireDiagnostic source).mapError fun e => s!"parse: {e.code}: {e.message}"
+  let params := (Wire.opt request "params").getD (WireValue.mkObj [])
+  let .obj _ := params | throw "parameters: expected a (map ...) expression"
+  let exactTemporalResults ← match Wire.opt request "exact_temporal_results" with
+    | some value => value.getBool?
+    | none => pure false
+  let procedures ← requestProcedures request
   let opts : CliOptions :=
-    { emit := .sql, params, reportStage := true, exactTemporalResults, procedures, dialect, fold }
+    { emit := .sql, language, params, reportStage := true, exactTemporalResults, procedures, dialect, fold }
   compileAst { opts with statistics } mapping ast
 
 private partial def fixtureJson (value : WireValue) : Json :=
@@ -284,7 +332,7 @@ private def fixtureRequest (input : String) : Except String String := do
     ("dst", toWire e.dst), ("properties", props e.props)]
   return (fixtureJson (WireValue.mkObj [("nodes", toWire nodes), ("edges", toWire edges)])).compress
 
-private def usage := "usage: cypher-lean MAPPING.sexp [--emit ast|explain|graph|ir|sql] [--dialect postgres|duckdb|trino|mysql|sqlite|spark|clickhouse] [--no-fold] [--params SEXP] [--statistics STATS.sexp] < query.cypher\n       cypher-lean --compile-request < request.sexp"
+private def usage := "usage: cypher-lean MAPPING.sexp [--lang cypher|gremlin|sparql] [--emit ast|explain|graph|ir|sql] [--dialect postgres|duckdb|trino|mysql|sqlite|spark|clickhouse] [--no-fold] [--params SEXP] [--statistics STATS.sexp] < query\n       cypher-lean --compile-request < request.sexp"
 
 private def report (r : Except String String) : IO UInt32 := do
   match r with

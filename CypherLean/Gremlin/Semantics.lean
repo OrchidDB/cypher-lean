@@ -1760,7 +1760,7 @@ partial def connectedComponentStep (c : CStep) (ts : Array Traverser) : M (Array
   modify fun s => { s with graph := g' }
   return ts
 
--- ### Writes (setup mode only)
+-- ### Writes
 
 partial def requireWritable (step : String) : M Unit := do
   unless (← get).writable do
@@ -1778,6 +1778,41 @@ partial def endpoint (a : Arg) (t : Traverser) : M Value := do
     | v@(.vertex _) => return v
     | v => return .vertex v
 
+partial def setVertexProp (vi : Nat) (card : String) (key : String) (v : Value)
+    (metas : Array (String × Value) := #[]) : M Unit := do
+  let g ← graph
+  let (id, g) := g.freshId
+  let p : VProp := { id, key, value := v, meta := metas }
+  let g :=
+    if card == "list" then g.addVProp vi p
+    else if card == "set" then
+      match (g.vertices[vi]!).props.findIdx? (fun q => q.key == key && Value.javaEq q.value v) with
+      | some pi =>
+        metas.foldl (fun g' (mk, mv) => g'.setMetaProp vi pi mk mv) g
+      | none => g.addVProp vi p
+    else g.setVProp vi p
+  modify fun s => { s with graph := g }
+
+partial def applyPropKV (obj : Value) (card : String) (k v : Value)
+    (metas : Array (String × Value) := #[]) : M Unit := do
+  match obj, k with
+  | .vertex _, .token "T" "id" => throw "Property key can not be a hidden key: ~id"
+  | .vertex _, .token "T" "label" => throw "Property key can not be a hidden key: ~label"
+  | .vertex _, .str key =>
+    let vi ← vertexIdxOf obj
+    setVertexProp vi card key v metas
+  | .edge _, .token "T" "id" => throw "Property key can not be a hidden key: ~id"
+  | .edge _, .token "T" "label" => throw "Property key can not be a hidden key: ~label"
+  | .edge _, .str key =>
+    let ei ← edgeIdxOf obj
+    modify fun s => { s with graph := s.graph.setEdgeProp ei key v }
+  | .vprop pid _ _ _, .str key =>
+    let g ← graph
+    let some (vi, pi) := g.vpIndex.get? (idKey pid) | throw "Vertex property not found"
+    modify fun s => { s with graph := s.graph.setMetaProp vi pi key v }
+  | _, .null => throw "Property key can not be null"
+  | _, _ => throw s!"property() cannot be applied to {obj.javaString}"
+
 partial def propertyStep (c : CStep) (t : Traverser) : M Unit := do
   requireWritable "property"
   let mut args := c.args
@@ -1787,7 +1822,22 @@ partial def propertyStep (c : CStep) (t : Traverser) : M Unit := do
     | .enum ty n => if mkToken ty n matches .token "Cardinality" _ then
         card := n; args := args.extract 1 args.size
     | _ => pure ()
-  let k ← argVal args[0]!
+  if args.isEmpty then return
+  if args.size == 1 then
+    -- property(Map) or property(Cardinality, Map)
+    let mv ← match args[0]! with
+      | .trav steps => do pure ((← firstOf steps t).getD .null)
+      | a => argVal a
+    match mv with
+    | .null => return
+    | .map kvs =>
+      for (k, v) in kvs do
+        applyPropKV t.obj card k v
+      return
+    | _ => throw s!"property() expects a map or key/value, got {mv.javaString}"
+  let k ← match args[0]! with
+    | .trav steps => do pure ((← firstOf steps t).getD .null)
+    | a => argVal a
   let v ← match args[1]? with
     | some (Arg.trav steps) => do pure ((← firstOf steps t).getD .null)
     | some a => argVal a
@@ -1797,22 +1847,229 @@ partial def propertyStep (c : CStep) (t : Traverser) : M Unit := do
   while j + 1 < args.size do
     metas := metas.push (← argStr args[j]!, ← argVal args[j+1]!)
     j := j + 2
-  match t.obj, k with
-  | .vertex _, .token "T" "id" => throw "Property key can not be a hidden key: ~id"
-  | .vertex _, .str key =>
-    let vi ← vertexIdxOf t.obj
+  applyPropKV t.obj card k v metas
+
+partial def dropStep (ts : Array Traverser) : M (Array Traverser) := do
+  requireWritable "drop"
+  for t in ts do
     let g ← graph
-    let (id, g) := g.freshId
-    let p : VProp := { id, key, value := v, meta := metas }
-    let g := if card == "list" then g.addVProp vi p
-      else if card == "set" && ((g.vertices[vi]!).props.any fun q => q.key == key && Value.javaEq q.value v) then g
-      else if card == "set" then g.addVProp vi p
-      else g.setVProp vi p
-    modify fun s => { s with graph := g }
-  | .edge _, .str key =>
-    let ei ← edgeIdxOf t.obj
-    modify fun s => { s with graph := s.graph.setEdgeProp ei key v }
-  | _, _ => throw s!"property() cannot be applied to {t.obj.javaString}"
+    match t.obj with
+    | .vertex id =>
+      if let some vi := g.vertexIdx? id then
+        modify fun s => { s with graph := s.graph.dropVertex vi }
+    | .edge id =>
+      if let some ei := g.edgeIdx? id then
+        modify fun s => { s with graph := s.graph.dropEdge ei }
+    | .vprop pid _ _ _ =>
+      if let some (vi, pi) := g.vpIndex.get? (idKey pid) then
+        modify fun s => { s with graph := s.graph.dropVProp vi pi }
+    | .prop key _ (.edge eid) =>
+      if let some ei := g.edgeIdx? eid then
+        modify fun s => { s with graph := s.graph.dropEdgeProp ei key }
+    | .prop key _ (.vprop pid _ _ _) =>
+      if let some (vi, pi) := g.vpIndex.get? (idKey pid) then
+        modify fun s => { s with graph := s.graph.dropMetaProp vi pi key }
+    | _ => pure ()
+  return #[]
+
+/-- Resolve a `mergeV` / `mergeE` criteria or option argument to a map of key-value pairs. -/
+partial def evalMergeMap (a? : Option Arg) (t : Traverser) : M (Array (Value × Value)) := do
+  match a? with
+  | none => return #[]
+  | some (.trav steps) =>
+    match ← firstOf steps t with
+    | none | some .null => return #[]
+    | some (.map kvs) => return kvs
+    | some v => throw s!"merge expected a Map, got {v.javaString}"
+  | some a =>
+    match ← argVal a with
+    | .null => return #[]
+    | .map kvs => return kvs
+    | v => throw s!"merge expected a Map, got {v.javaString}"
+
+/-- Find an `option(Merge.<name>, ...)` modulator on a merge step. -/
+partial def findMergeOption (c : CStep) (name : String) : M (Option (Arg × String)) := do
+  for m in c.mods do
+    if m.name == "option" && m.args.size ≥ 2 then
+      let tok ← argVal m.args[0]!
+      if tok matches .token "Merge" _ then
+        let .token _ n := tok | continue
+        if n == name then
+          let card ← match (m.args[2]? : Option Arg) with
+            | some (Arg.enum ty cn) =>
+              if mkToken ty cn matches .token "Cardinality" _ then pure cn else pure "default"
+            | _ => pure "default"
+          return some (m.args[1]!, card)
+  return none
+
+partial def mergeVertexMatches (v : VertexRec) (kvs : Array (Value × Value)) : Bool :=
+  kvs.all fun (k, val) =>
+    match k with
+    | .token "T" "id" => idKey v.id == idKey val
+    | .token "T" "label" => match val with | .str l => v.label == l | _ => false
+    | .str key => v.props.any fun p => p.key == key && Value.javaEq p.value val
+    | _ => false
+
+partial def mergeVStep (c : CStep) (ts : Array Traverser) (start : Bool) : M (Array Traverser) := do
+  requireWritable "mergeV"
+  let onCreateOpt ← findMergeOption c "onCreate"
+  let onMatchOpt ← findMergeOption c "onMatch"
+  let handle (tOpt : Option Traverser) : M (Array Traverser) := do
+    let t := tOpt.getD (Traverser.fresh .null)
+    let search ← match c.args[0]? with
+      | some a => evalMergeMap (some a) t
+      | none =>
+        match t.obj with
+        | .map kvs => pure kvs
+        | _ => pure #[]
+    let g ← graph
+    let matched := g.vertices.filter fun v => mergeVertexMatches v search
+    if !matched.isEmpty then
+      let mut out := #[]
+      for v in matched do
+        let vObj := Value.vertex v.id
+        if let some (omArg, card) := onMatchOpt then
+          let omKvs ← evalMergeMap (some omArg) (t.ext vObj)
+          for (k, val) in omKvs do
+            match k with
+            | .token "T" "id" => throw "onMatch cannot update T.id"
+            | .token "T" "label" => throw "onMatch cannot update T.label"
+            | _ => applyPropKV vObj card k val
+        out := out.push (match tOpt with | some t0 => t0.ext vObj | none => Traverser.fresh vObj)
+      return out
+    else
+      let ocKvs ← match onCreateOpt with
+        | some (ocArg, _) => evalMergeMap (some ocArg) t
+        | none => pure #[]
+      -- Combine search + onCreate (onCreate overrides/extends search)
+      let mut combined := search
+      for (k, val) in ocKvs do
+        combined := (combined.filter fun (k0, _) => !Value.javaEq k0 k).push (k, val)
+      let g ← graph
+      let (id, g) ← match combined.find? (fun (k, _) => k matches .token "T" "id") with
+        | some (_, idv) => pure (idv, g)
+        | none => pure g.freshId
+      let label ← match combined.find? (fun (k, _) => k matches .token "T" "label") with
+        | some (_, .str l) => pure l
+        | some (_, _) => throw "T.label must be a String"
+        | none => pure "vertex"
+      match g.addVertex id label with
+      | .ok g' => modify fun s => { s with graph := g' }
+      | .error e => throw e
+      let vObj := Value.vertex id
+      let card := (onCreateOpt.map Prod.snd).getD "default"
+      for (k, val) in combined do
+        match k with
+        | .token "T" "id" | .token "T" "label" => pure ()
+        | _ => applyPropKV vObj card k val
+      return #[match tOpt with | some t0 => t0.ext vObj | none => Traverser.fresh vObj]
+  if start then handle none
+  else concatMapM ts fun t => handle (some t)
+
+partial def mergeEdgeMatches (g : Graph) (e : EdgeRec) (kvs : Array (Value × Value)) : Bool :=
+  kvs.all fun (k, val) =>
+    match k with
+    | .token "T" "id" => idKey e.id == idKey val
+    | .token "T" "label" => match val with | .str l => e.label == l | _ => false
+    | .token "Direction" "OUT" =>
+      match g.vertices[e.outV]? with
+      | some v => idKey v.id == idKey (match val with | .vertex vid => vid | x => x)
+      | none => false
+    | .token "Direction" "IN" =>
+      match g.vertices[e.inV]? with
+      | some v => idKey v.id == idKey (match val with | .vertex vid => vid | x => x)
+      | none => false
+    | .str key => e.props.any fun (pk, pv) => pk == key && Value.javaEq pv val
+    | _ => false
+
+partial def resolveMergeEndpoint (dirTok : String) (optName : String) (c : CStep)
+    (combined : Array (Value × Value)) (t : Traverser) : M Nat := do
+  let fromMap := combined.find? fun (k, _) => k matches .token "Direction" _ && (match k with | .token _ d => d == dirTok | _ => false)
+  let vVal ← match fromMap with
+    | some (_, .token "Merge" _) =>
+      match ← findMergeOption c optName with
+      | some (arg, _) => endpoint arg t
+      | none => throw s!"Missing {optName} endpoint for mergeE"
+    | some (_, v) => pure (match v with | .vertex _ => v | id => .vertex id)
+    | none =>
+      match ← findMergeOption c optName with
+      | some (arg, _) => endpoint arg t
+      | none =>
+        match t.obj with
+        | .vertex _ => pure t.obj
+        | _ => throw s!"Out/In Vertex not specified for mergeE ({optName})"
+  let g ← graph
+  let some vi := g.vertexIdx? (← idOf vVal) | throw s!"Vertex not found for mergeE ({optName})"
+  return vi
+
+partial def mergeEStep (c : CStep) (ts : Array Traverser) (start : Bool) : M (Array Traverser) := do
+  requireWritable "mergeE"
+  let onCreateOpt ← findMergeOption c "onCreate"
+  let onMatchOpt ← findMergeOption c "onMatch"
+  let handle (tOpt : Option Traverser) : M (Array Traverser) := do
+    let t := tOpt.getD (Traverser.fresh .null)
+    let search ← match c.args[0]? with
+      | some a => evalMergeMap (some a) t
+      | none =>
+        match t.obj with
+        | .map kvs => pure kvs
+        | _ => pure #[]
+    -- Resolve Merge.outV / Merge.inV placeholders inside search if present
+    let mut resolvedSearch : Array (Value × Value) := #[]
+    for (k, val) in search do
+      match k, val with
+      | .token "Direction" "OUT", .token "Merge" "outV" =>
+        if let some (arg, _) ← findMergeOption c "outV" then
+          resolvedSearch := resolvedSearch.push (k, ← endpoint arg t)
+        else resolvedSearch := resolvedSearch.push (k, val)
+      | .token "Direction" "IN", .token "Merge" "inV" =>
+        if let some (arg, _) ← findMergeOption c "inV" then
+          resolvedSearch := resolvedSearch.push (k, ← endpoint arg t)
+        else resolvedSearch := resolvedSearch.push (k, val)
+      | _, _ => resolvedSearch := resolvedSearch.push (k, val)
+    let g ← graph
+    let matched := g.edges.filter fun e => mergeEdgeMatches g e resolvedSearch
+    if !matched.isEmpty then
+      let mut out := #[]
+      for e in matched do
+        let eObj := Value.edge e.id
+        if let some (omArg, card) := onMatchOpt then
+          let omKvs ← evalMergeMap (some omArg) (t.ext eObj)
+          for (k, val) in omKvs do
+            match k with
+            | .token "T" "id" | .token "T" "label" | .token "Direction" _ =>
+              throw "onMatch cannot update edge id, label, or endpoints"
+            | _ => applyPropKV eObj card k val
+        out := out.push (match tOpt with | some t0 => t0.ext eObj | none => Traverser.fresh eObj)
+      return out
+    else
+      let ocKvs ← match onCreateOpt with
+        | some (ocArg, _) => evalMergeMap (some ocArg) t
+        | none => pure #[]
+      let mut combined := resolvedSearch
+      for (k, val) in ocKvs do
+        combined := (combined.filter fun (k0, _) => !Value.javaEq k0 k).push (k, val)
+      let outV ← resolveMergeEndpoint "OUT" "outV" c combined t
+      let inV ← resolveMergeEndpoint "IN" "inV" c combined t
+      let g ← graph
+      let (id, g) ← match combined.find? (fun (k, _) => k matches .token "T" "id") with
+        | some (_, idv) => pure (idv, g)
+        | none => pure g.freshId
+      let label ← match combined.find? (fun (k, _) => k matches .token "T" "label") with
+        | some (_, .str l) => pure l
+        | some (_, _) => throw "T.label must be a String"
+        | none => pure "edge"
+      match g.addEdge id label outV inV with
+      | .ok g' => modify fun s => { s with graph := g' }
+      | .error e => throw e
+      let eObj := Value.edge id
+      for (k, val) in combined do
+        match k with
+        | .token "T" "id" | .token "T" "label" | .token "Direction" _ => pure ()
+        | _ => applyPropKV eObj "default" k val
+      return #[match tOpt with | some t0 => t0.ext eObj | none => Traverser.fresh eObj]
+  if start then handle none
+  else concatMapM ts fun t => handle (some t)
 
 -- ### The step table
 
@@ -2397,49 +2654,78 @@ partial def applyStep (c : CStep) (ts : Array Traverser) (start : Bool) : M (Arr
       | .date a, .date b => return .num (.int .long ((a - b) / 1000))
       | .date a, .null => return .num (.int .long (a / 1000))
       | v, _ => throw s!"dateDiff accepts Date only, encountered {v.javaString}"
-  -- writes: setup only
+  -- writes
   | "addV" =>
     requireWritable "addV"
-    let mk (t : Option Traverser) : M Traverser := do
+    let mk (t : Option Traverser) : M (Array Traverser) := do
       let label ← match c.args[0]? with
         | some (Arg.trav steps) => do
           match ← firstOf steps (t.getD (Traverser.fresh .null)) with
           | some (.str s) => pure s
-          | _ => pure "vertex"
-        | some a => argStr a
+          | some .null => pure "vertex"
+          | none => return #[]
+          | some v => throw s!"addV() label must be a string, got {v.javaString}"
+        | some a =>
+          match ← argVal a with
+          | .str s => pure s
+          | .null => pure "vertex"
+          | v => throw s!"addV() label must be a string, got {v.javaString}"
         | none => pure "vertex"
-      let g ← graph
-      let (id, g) := g.freshId
-      match g.addVertex id label with
-      | .ok g => set { (← get) with graph := g }
-      | .error e => throw e
-      let v := Value.vertex id
-      return match t with
-        | some t => t.ext v
-        | none => Traverser.fresh v
-    if start then return #[← mk none]
-    ts.mapM fun t => mk (some t)
+      let n := match t with | some t0 => t0.bulk | none => 1
+      let mut out := #[]
+      for _ in [0:n] do
+        let g ← graph
+        let (id, g) := g.freshId
+        match g.addVertex id label with
+        | .ok g => set { (← get) with graph := g }
+        | .error e => throw e
+        let v := Value.vertex id
+        out := out.push (match t with
+          | some t0 => { t0.ext v with bulk := 1 }
+          | none => Traverser.fresh v)
+      return out
+    if start then mk none
+    else concatMapM ts fun t => mk (some t)
   | "addE" =>
     requireWritable "addE"
-    let label ← argStr c.args[0]!
-    ts.mapM fun t => do
+    let mkE (t : Option Traverser) : M (Array Traverser) := do
+      let t0 := t.getD (Traverser.fresh .null)
+      let label ← match c.args[0]? with
+        | some (Arg.trav steps) => do
+          match ← firstOf steps t0 with
+          | some (.str s) => pure s
+          | none => return #[]
+          | some v => throw s!"addE() label must be a string, got {v.javaString}"
+        | some a => argStr a
+        | none => throw "addE() requires an edge label"
       let fromV ← match c.mod? "from" with
-        | some f => endpoint f.args[0]! t
-        | none => pure t.obj
+        | some f => endpoint f.args[0]! t0
+        | none => pure t0.obj
       let toV ← match c.mod? "to" with
-        | some f => endpoint f.args[0]! t
-        | none => pure t.obj
-      let g ← graph
-      let (id, g) := g.freshId
-      let some o := g.vertexIdx? (← idOf fromV) | throw "Out Vertex not specified"
-      let some i := g.vertexIdx? (← idOf toV) | throw "In Vertex not specified"
-      match g.addEdge id label o i with
-      | .ok g => set { (← get) with graph := g }
-      | .error e => throw e
-      return t.ext (.edge id)
+        | some f => endpoint f.args[0]! t0
+        | none => pure t0.obj
+      let n := match t with | some t0 => t0.bulk | none => 1
+      let mut out := #[]
+      for _ in [0:n] do
+        let g ← graph
+        let (id, g) := g.freshId
+        let some o := g.vertexIdx? (← idOf fromV) | throw "Out Vertex not specified"
+        let some i := g.vertexIdx? (← idOf toV) | throw "In Vertex not specified"
+        match g.addEdge id label o i with
+        | .ok g => set { (← get) with graph := g }
+        | .error e => throw e
+        out := out.push (match t with
+          | some t0 => { t0.ext (.edge id) with bulk := 1 }
+          | none => Traverser.fresh (.edge id))
+      return out
+    if start then mkE none
+    else concatMapM ts fun t => mkE (some t)
   | "property" =>
     for t in ts do propertyStep c t
     return ts
+  | "drop" => dropStep ts
+  | "mergeV" => mergeVStep c ts start
+  | "mergeE" => mergeEStep c ts start
   | "call" => callStep c ts start
   | "shortestPath" => shortestPathStep c ts
   | "connectedComponent" => connectedComponentStep c ts

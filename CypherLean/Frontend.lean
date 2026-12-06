@@ -1,6 +1,8 @@
 import CypherLean.Optimize.InnerJoin
 import CypherLean.Cypher.Run
 import CypherLean.Elaborate.Frontend
+import CypherLean.Elaborate.Gremlin
+import CypherLean.Elaborate.Sparql
 import CypherLean.Proof.EndToEnd
 
 namespace CypherLean
@@ -78,5 +80,15 @@ def compileCypherResponse (value : WireValue) : Except String WireValue := do
   let m : Mapping ← fromWire? (← Cypher.Wire.field value "mapping")
   let plan ← elaborateCypher m ast
   compileResponse ⟨plan, m⟩
+
+/-- Compile a Gremlin read or write traversal through the certified SQL optimizer. -/
+def compileGremlin (m : Mapping) (choice : Sql.PlanChoice := {}) (source : String) :
+    Except String Sql.Statement :=
+  Elaborate.Gremlin.compileGremlinText m choice source
+
+/-- Compile a SPARQL 1.1 query or update request through the certified SQL optimizer. -/
+def compileSparql (m : Mapping) (choice : Sql.PlanChoice := {}) (source : String)
+    (base : String := "") : Except String Sql.Statement :=
+  Elaborate.Sparql.compileSparqlText m choice source base
 
 end CypherLean

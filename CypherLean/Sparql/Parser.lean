@@ -1043,4 +1043,237 @@ def parse (text : String) (base : String := "") : Except String Query := do
   let (q, _) ← query.run { input := text.toList.toArray, base }
   return q
 
+/-! ## SPARQL 1.1 Update parser -/
+
+private def ptermHasVar : PTerm → Bool
+  | .var _ => true
+  | .term _ => false
+
+private def ptermHasBnode : PTerm → Bool
+  | .term (.bnode _) => true
+  | .var v => v.startsWith "_:"
+  | _ => false
+
+private def tripleHasVar (t : PTerm × PTerm × PTerm) : Bool :=
+  ptermHasVar t.1 || ptermHasVar t.2.1 || ptermHasVar t.2.2
+
+private def tripleHasBnode (t : PTerm × PTerm × PTerm) : Bool :=
+  ptermHasBnode t.1 || ptermHasBnode t.2.1 || ptermHasBnode t.2.2
+
+private def checkQuadData (q : QuadPattern) (allowBnodes : Bool) : P Unit := do
+  for t in q.dflt do
+    if tripleHasVar t then fail "variables are not allowed in DATA block"
+    if !allowBnodes && tripleHasBnode t then fail "blank nodes are not allowed in DELETE DATA"
+  for (g, ts) in q.named do
+    if ptermHasVar g then fail "variables are not allowed in DATA GRAPH name"
+    if !allowBnodes && ptermHasBnode g then fail "blank nodes are not allowed in DELETE DATA"
+    for t in ts do
+      if tripleHasVar t then fail "variables are not allowed in DATA block"
+      if !allowBnodes && tripleHasBnode t then fail "blank nodes are not allowed in DELETE DATA"
+
+private def checkNoBnodesQuad (q : QuadPattern) : P Unit := do
+  for t in q.dflt do
+    if tripleHasBnode t then fail "blank nodes are not allowed in DELETE template"
+  for (g, ts) in q.named do
+    if ptermHasBnode g then fail "blank nodes are not allowed in DELETE template"
+    for t in ts do
+      if tripleHasBnode t then fail "blank nodes are not allowed in DELETE template"
+
+private partial def parseQuads (isData : Bool) (allowBnodes : Bool) : P QuadPattern := do
+  expect "{"
+  let prevTmpl := (← get).template
+  modify fun s => { s with template := true }
+  let mut dflt : List (PTerm × PTerm × PTerm) := []
+  let mut named : List (PTerm × List (PTerm × PTerm × PTerm)) := []
+  repeat
+    if ← sym "}" then break
+    if ← sym "." then continue
+    if ← kw "GRAPH" then
+      let g ← match ← var? with
+        | some v =>
+          if isData then fail "variables are not allowed in DATA GRAPH name"
+          pure (PTerm.var v)
+        | none =>
+          match ← iri? with
+          | some i => pure (PTerm.term (.iri i))
+          | none => fail "expected IRI or variable after GRAPH"
+      expect "{"
+      let ts ← templateTriples
+      named := named ++ [(g, ts)]
+    else
+      match ← triplesSameSubject? false with
+      | some ts =>
+        for t in ts do
+          match t.p with
+          | .var v => dflt := dflt ++ [(t.s, .var v, t.o)]
+          | .path (.iri i) => dflt := dflt ++ [(t.s, .term (.iri i), t.o)]
+          | _ => fail "property paths are not allowed in quad templates"
+      | none => fail "expected a triple or GRAPH block in quads"
+  modify fun s => { s with template := prevTmpl }
+  let q : QuadPattern := { dflt, named }
+  if isData then checkQuadData q allowBnodes
+  else if !allowBnodes then checkNoBnodesQuad q
+  return q
+
+private def parseGraphRef : P GraphRef := do
+  expectKw "GRAPH"
+  let some i ← iri? | fail "expected IRI after GRAPH"
+  return .graph i
+
+private def parseGraphRefAll : P GraphRef := do
+  if ← kw "DEFAULT" then return .default
+  if ← kw "NAMED" then return .named
+  if ← kw "ALL" then return .all
+  parseGraphRef
+
+private def parseGraphOrDefault : P GraphRef := do
+  if ← kw "DEFAULT" then return .default
+  let _ ← kw "GRAPH"
+  let some i ← iri? | fail "expected IRI for graph"
+  return .graph i
+
+private def parseUpdate1 : P UpdateOp := do
+  if ← kw "LOAD" then
+    let silent ← kw "SILENT"
+    let some src ← iri? | fail "expected IRI after LOAD"
+    let into ← if ← kw "INTO" then
+      expectKw "GRAPH"
+      let some i ← iri? | fail "expected IRI after INTO GRAPH"
+      pure (some i)
+    else pure none
+    return .load silent src into
+  if ← kw "CLEAR" then
+    let silent ← kw "SILENT"
+    return .clear silent (← parseGraphRefAll)
+  if ← kw "DROP" then
+    let silent ← kw "SILENT"
+    return .drop silent (← parseGraphRefAll)
+  if ← kw "CREATE" then
+    let silent ← kw "SILENT"
+    expectKw "GRAPH"
+    let some i ← iri? | fail "expected IRI after CREATE GRAPH"
+    return .create silent i
+  if ← kw "ADD" then
+    let silent ← kw "SILENT"
+    let src ← parseGraphOrDefault
+    expectKw "TO"
+    let dst ← parseGraphOrDefault
+    return .add silent src dst
+  if ← kw "MOVE" then
+    let silent ← kw "SILENT"
+    let src ← parseGraphOrDefault
+    expectKw "TO"
+    let dst ← parseGraphOrDefault
+    return .move silent src dst
+  if ← kw "COPY" then
+    let silent ← kw "SILENT"
+    let src ← parseGraphOrDefault
+    expectKw "TO"
+    let dst ← parseGraphOrDefault
+    return .copy silent src dst
+  -- Modify / INSERT DATA / DELETE DATA / DELETE WHERE
+  let withGraph ← if ← kw "WITH" then
+    let some i ← iri? | fail "expected IRI after WITH"
+    pure (some i)
+  else pure none
+  if withGraph.isNone then
+    if ← kw "INSERT" then
+      if ← kw "DATA" then
+        return .insertData (← parseQuads true true)
+      else
+        let ins ← parseQuads false true
+        let mut usingD : List String := []
+        let mut usingN : List String := []
+        while ← kw "USING" do
+          if ← kw "NAMED" then
+            let some i ← iri? | fail "expected IRI after USING NAMED"
+            usingN := usingN ++ [i]
+          else
+            let some i ← iri? | fail "expected IRI after USING"
+            usingD := usingD ++ [i]
+        expectKw "WHERE"
+        let p ← groupGraphPattern
+        return .modify none none (some ins) usingD usingN p
+    if ← kw "DELETE" then
+      if ← kw "DATA" then
+        return .deleteData (← parseQuads true false)
+      if ← kw "WHERE" then
+        return .deleteWhere (← parseQuads false false)
+      let del ← parseQuads false false
+      let ins ← if ← kw "INSERT" then pure (some (← parseQuads false true)) else pure none
+      let mut usingD : List String := []
+      let mut usingN : List String := []
+      while ← kw "USING" do
+        if ← kw "NAMED" then
+          let some i ← iri? | fail "expected IRI after USING NAMED"
+          usingN := usingN ++ [i]
+        else
+          let some i ← iri? | fail "expected IRI after USING"
+          usingD := usingD ++ [i]
+      expectKw "WHERE"
+      let p ← groupGraphPattern
+      return .modify none (some del) ins usingD usingN p
+    fail "expected SPARQL Update operation"
+  else
+    -- WITH <iri> must be followed by DELETE or INSERT (not DATA / DELETE WHERE)
+    let del ← if ← kw "DELETE" then
+      if ← peekKw "DATA" then fail "WITH cannot be used with DELETE DATA"
+      if ← peekKw "WHERE" then fail "WITH cannot be used with DELETE WHERE"
+      pure (some (← parseQuads false false))
+    else pure none
+    let ins ← if ← kw "INSERT" then
+      if ← peekKw "DATA" then fail "WITH cannot be used with INSERT DATA"
+      pure (some (← parseQuads false true))
+    else pure none
+    if del.isNone && ins.isNone then
+      fail "expected DELETE or INSERT after WITH"
+    let mut usingD : List String := []
+    let mut usingN : List String := []
+    while ← kw "USING" do
+      if ← kw "NAMED" then
+        let some i ← iri? | fail "expected IRI after USING NAMED"
+        usingN := usingN ++ [i]
+      else
+        let some i ← iri? | fail "expected IRI after USING"
+        usingD := usingD ++ [i]
+    expectKw "WHERE"
+    let p ← groupGraphPattern
+    return .modify withGraph del ins usingD usingN p
+
+private def collectBnodeLabels (q : QuadPattern) : List String :=
+  let ofPT : PTerm → List String
+    | .term (.bnode l) => [l]
+    | _ => []
+  let ofT (t : PTerm × PTerm × PTerm) := ofPT t.1 ++ ofPT t.2.1 ++ ofPT t.2.2
+  (q.dflt.flatMap ofT ++ q.named.flatMap fun (g, ts) => ofPT g ++ ts.flatMap ofT).eraseDups
+
+private partial def updateSeq (usedBnodes : List String := []) : P (List UpdateOp) := do
+  prologue
+  ws
+  let s ← get
+  if s.pos ≥ s.input.size then return []
+  let op ← parseUpdate1
+  let usedBnodes' ← match op with
+    | .insertData quads =>
+      let bns := collectBnodeLabels quads
+      for b in bns do
+        if usedBnodes.contains b then
+          fail s!"blank node label '_:{b}' cannot be reused across INSERT DATA operations"
+      pure (usedBnodes ++ bns)
+    | _ => pure usedBnodes
+  if ← sym ";" then
+    let rest ← updateSeq usedBnodes'
+    return op :: rest
+  return [op]
+
+def parseUpdate (text : String) (base : String := "") : Except String UpdateRequest := do
+  let text ← unescapeCodepoints text
+  let (ops, st) ← (do
+    let ops ← updateSeq
+    ws
+    let s ← get
+    if s.pos < s.input.size then fail "unexpected trailing input"
+    return ops).run { input := text.toList.toArray, base }
+  return { base := st.base, ops }
+
 end CypherLean.Sparql.Parser

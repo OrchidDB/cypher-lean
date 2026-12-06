@@ -40,25 +40,29 @@ private def unrollNext (rs : Array Value) : Array Value :=
   | some (.path os) => os.map (·.1)
   | some v => #[v]
 
-private def runScenario (graphs : Array (String × Graph)) (msg : WireValue) : WireValue := Id.run do
+private def runScenario (graphs : Array (String × Graph)) (msg : WireValue) :
+    WireValue × Option Graph := Id.run do
   let gname := (str msg "graph").toOption.getD "empty"
-  let some (_, g) := graphs.find? (·.1 == gname) | return errorWire "error" s!"unknown graph {gname}"
+  let some (_, g) := graphs.find? (·.1 == gname) | return (errorWire "error" s!"unknown graph {gname}", none)
   let text := (str msg "traversal").toOption.getD ""
   let mode := (str msg "mode").toOption.getD "list"
+  let writable := match opt msg "writable" with
+    | some (.bool b) => b
+    | _ => true
   let params : Except String (Array (String × Value)) := match opt msg "params" with
     | some (.obj fs) => fs.toArray.mapM fun (k, v) => do return (k, ← Wire.decode v)
     | _ => pure #[]
   let params ← match params with
     | .ok p => p
-    | .error e => return errorWire "error" s!"bad parameters: {e}"
+    | .error e => return (errorWire "error" s!"bad parameters: {e}", none)
   let t ← match Parser.parse text with
     | .ok t => t
-    | .error e => return errorWire "parse_error" e
-  match (evalTraversal t).run' { graph := g, params } with
-  | .ok rs =>
+    | .error e => return (errorWire "parse_error" e, none)
+  match (evalTraversal t).run { graph := g, params, writable } with
+  | .ok (rs, st) =>
     let rs := if mode == "next" then unrollNext rs else rs
-    WireValue.mkObj [("results", .arr (rs.map Wire.encode))]
-  | .error e => errorWire "error" e
+    (WireValue.mkObj [("results", .arr (rs.map Wire.encode))], some st.graph)
+  | .error e => (errorWire "error" e, none)
 
 private def runInit (graphs : Array (String × Graph)) (msg : WireValue) :
     Except String (Graph × WireValue) := do
@@ -99,7 +103,11 @@ def main : IO Unit := do
             graphs := putGraph graphs ((str msg "as").toOption.getD "__init") g
             pure (WireValue.mkObj [("graph", w)])
           | .error e => pure (errorWire "error" e)
-        | .ok "scenario" => pure (runScenario graphs msg)
+        | .ok "scenario" =>
+          let (w, g?) := runScenario graphs msg
+          if let (some saveAs, some g') := ((str msg "save_as").toOption, g?) then
+            graphs := putGraph graphs saveAs g'
+          pure w
         | .ok "parse" =>
           match str msg "traversal" >>= Parser.parse with
           | .ok _ => pure (WireValue.mkObj [("ok", .bool true)])

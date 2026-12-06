@@ -70,6 +70,31 @@ def reply (msg : WireValue) : Except String WireValue := do
   let op ← (← msg.getObjVal? "op").getStr?
   let text ← (← msg.getObjVal? "query").getStr?
   let base ← match field? msg "base" with | some b => b.getStr? | none => pure ""
+  if op == "parse_update" then
+    match Parser.parseUpdate text base with
+    | .error e => return errorWire "parse_error" e
+    | .ok req =>
+      return WireValue.mkObj [("ok", .bool true), ("ops", toWire req.ops.length)]
+  if op == "update" then
+    match Parser.parseUpdate text base with
+    | .error e => return errorWire "parse_error" e
+    | .ok req =>
+      let dflt ← match field? msg "default" with | some g => graphOf g | none => pure #[]
+      let named ← namedOf (field? msg "named")
+      let pool ← namedOf (field? msg "graphs")
+      let now ← match field? msg "now" with
+        | some n => pure (Term.lit (← n.getStr?) xsdDateTime "")
+        | none => pure (Term.lit "2000-01-01T00:00:00Z" xsdDateTime "")
+      let seed ← match field? msg "seed" with | some s => s.getNat? | none => pure 1
+      match runUpdate req { dflt, named } pool now (UInt64.ofNat seed) with
+      | .error e => return errorWire "error" e
+      | .ok ds' =>
+        let namedWire := ds'.named.map fun (iri, g) =>
+          WireValue.arr #[.str iri, .arr (g.map tripleWire)]
+        return WireValue.mkObj [
+          ("kind", .str "update"),
+          ("default", .arr (ds'.dflt.map tripleWire)),
+          ("named", .arr namedWire.toArray)]
   match Parser.parse text base with
   | .error e => return errorWire "parse_error" e
   | .ok q =>

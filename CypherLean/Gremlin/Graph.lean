@@ -109,6 +109,70 @@ def setEdgeProp (g : Graph) (ei : Nat) (k : String) (v : Value) : Graph :=
   { g with edges := g.edges.modify ei (fun e =>
       { e with props := (e.props.filter (·.1 != k)).push (k, v) }) }
 
+def dropEdgeProp (g : Graph) (ei : Nat) (k : String) : Graph :=
+  { g with edges := g.edges.modify ei (fun e =>
+      { e with props := e.props.filter (·.1 != k) }) }
+
+def setMetaProp (g : Graph) (vi pi : Nat) (k : String) (v : Value) : Graph :=
+  { g with vertices := g.vertices.modify vi fun vtx =>
+      { vtx with props := vtx.props.modify pi fun p =>
+          { p with meta := (p.meta.filter (·.1 != k)).push (k, v) } } }
+
+def dropMetaProp (g : Graph) (vi pi : Nat) (k : String) : Graph :=
+  { g with vertices := g.vertices.modify vi fun vtx =>
+      { vtx with props := vtx.props.modify pi fun p =>
+          { p with meta := p.meta.filter (·.1 != k) } } }
+
+/-- Rebuild all indices and adjacency lists from dense vertex/edge arrays. -/
+def rebuild (vs : Array VertexRec) (es : Array EdgeRec) (nextId : Int) : Graph := Id.run do
+  let mut verts := vs.map fun v => { v with outE := #[], inE := #[] }
+  let mut vIdx : Std.HashMap String Nat := {}
+  let mut vpIdx : Std.HashMap String (Nat × Nat) := {}
+  for vi in [0:verts.size] do
+    let v := verts[vi]!
+    vIdx := vIdx.insert (idKey v.id) vi
+    for pi in [0:v.props.size] do
+      vpIdx := vpIdx.insert (idKey (v.props[pi]!).id) (vi, pi)
+  let mut eIdx : Std.HashMap String Nat := {}
+  for ei in [0:es.size] do
+    let e := es[ei]!
+    eIdx := eIdx.insert (idKey e.id) ei
+    verts := verts.modify e.outV fun v => { v with outE := v.outE.push ei }
+    verts := verts.modify e.inV fun v => { v with inE := v.inE.push ei }
+  return { vertices := verts, edges := es, vIndex := vIdx, eIndex := eIdx, vpIndex := vpIdx, nextId }
+
+/-- Drop vertex at index `vi` and all incident edges. -/
+def dropVertex (g : Graph) (vi : Nat) : Graph := Id.run do
+  if vi ≥ g.vertices.size then return g
+  let mut vs : Array VertexRec := #[]
+  for i in [0:g.vertices.size] do
+    if i != vi then vs := vs.push g.vertices[i]!
+  let remap (idx : Nat) : Nat := if idx > vi then idx - 1 else idx
+  let mut es : Array EdgeRec := #[]
+  for e in g.edges do
+    if e.outV != vi && e.inV != vi then
+      es := es.push { e with outV := remap e.outV, inV := remap e.inV }
+  return rebuild vs es g.nextId
+
+/-- Drop edge at index `ei`. -/
+def dropEdge (g : Graph) (ei : Nat) : Graph := Id.run do
+  if ei ≥ g.edges.size then return g
+  let mut es : Array EdgeRec := #[]
+  for i in [0:g.edges.size] do
+    if i != ei then es := es.push g.edges[i]!
+  return rebuild g.vertices es g.nextId
+
+/-- Drop vertex property `pi` on vertex `vi`. -/
+def dropVProp (g : Graph) (vi pi : Nat) : Graph := Id.run do
+  if vi ≥ g.vertices.size then return g
+  let v := g.vertices[vi]!
+  if pi ≥ v.props.size then return g
+  let mut ps : Array VProp := #[]
+  for i in [0:v.props.size] do
+    if i != pi then ps := ps.push v.props[i]!
+  let vs := g.vertices.set! vi { v with props := ps }
+  return rebuild vs g.edges g.nextId
+
 end Graph
 
 end CypherLean.Gremlin

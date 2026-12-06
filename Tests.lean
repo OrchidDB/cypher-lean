@@ -2,6 +2,8 @@ import Lean.Data.Json.Parser
 import CypherLean
 import CypherLean.MappedResults
 import CypherLean.TemporalResults
+import CypherLean.Gremlin.Semantics
+import CypherLean.Sparql.Eval
 
 open Lean CypherLean
 open CypherLean.Cypher (parseWire)
@@ -1475,6 +1477,125 @@ def partialMaterializationRegressions : IO Unit := do
       (cdcSrc.splitOn "'hostname' = 'pg.internal'").length >= 2)
       s!"expected postgres-cdc source DDL:\n{cdcSrc}"
 
+private def gremlinSparqlWriteRegressions : IO Unit := do
+  let require (cond : Bool) (msg : String) : IO Unit :=
+    if !cond then throw (IO.userError msg) else pure ()
+  -- 1) Gremlin reference evaluator writes: addV, property, addE, mergeV, drop, ReadOnlyStrategy
+  let runG (g : Gremlin.Graph) (src : String) (writable : Bool := true) :
+      Except String (Array Gremlin.Value × Gremlin.Graph) := do
+    let t ← Gremlin.Parser.parse src
+    let (rs, st) ← (Gremlin.evalTraversal t).run { graph := g, writable }
+    pure (rs, st.graph)
+  let (_, g1) ← IO.ofExcept (runG {} "g.addV('person').property('name', 'marko').as('a').addV('person').property('name', 'josh').addE('knows').from('a')")
+  require (g1.vertices.size == 2 && g1.edges.size == 1)
+    s!"expected 2 vertices and 1 edge after Gremlin addV/addE, got {g1.vertices.size}v/{g1.edges.size}e"
+  let (_, g2) ← IO.ofExcept (runG g1 "g.mergeV([(T.label): 'person', name: 'marko']).option(Merge.onMatch, [age: 29])")
+  require (g2.vertices.size == 2)
+    s!"expected mergeV to match existing marko vertex without duplicating, got {g2.vertices.size}"
+  let (_, g3) ← IO.ofExcept (runG g2 "g.V().has('name', 'josh').drop()")
+  require (g3.vertices.size == 1 && g3.edges.size == 0)
+    s!"expected drop() to remove vertex and incident edge, got {g3.vertices.size}v/{g3.edges.size}e"
+  match runG g3 "g.withStrategies(ReadOnlyStrategy).addV('person')" true with
+  | .error _ => pure ()
+  | .ok _ => throw (IO.userError "expected ReadOnlyStrategy to reject addV")
+
+  -- 2) SPARQL 1.1 Update reference evaluator: INSERT DATA, DELETE/INSERT WHERE, CLEAR
+  let runU (ds : Sparql.Dataset) (src : String) : Except String Sparql.Dataset := do
+    let req ← Sparql.Parser.parseUpdate src
+    Sparql.runUpdate req ds
+  let ds1 ← IO.ofExcept (runU {} "PREFIX ex: <http://ex.org/> INSERT DATA { ex:a ex:name 'Alice' ; ex:age 30 . ex:b ex:name 'Bob' }")
+  require (ds1.dflt.size == 3)
+    s!"expected 3 triples after SPARQL INSERT DATA, got {ds1.dflt.size}"
+  let ds2 ← IO.ofExcept (runU ds1 "PREFIX ex: <http://ex.org/> DELETE { ?s ex:name 'Alice' } INSERT { ?s ex:name 'Alicia' } WHERE { ?s ex:name 'Alice' }")
+  require (ds2.dflt.size == 3 && ds2.dflt.any fun (_, _, o) => o == .lit "Alicia" Sparql.xsdString "")
+    "expected SPARQL DELETE/INSERT WHERE to replace Alice with Alicia"
+  let ds3 ← IO.ofExcept (runU ds2 "PREFIX ex: <http://ex.org/> DELETE WHERE { ex:b ?p ?o }")
+  require (ds3.dflt.size == 2)
+    s!"expected 2 triples after SPARQL DELETE WHERE, got {ds3.dflt.size}"
+  let ds4 ← IO.ofExcept (runU ds3 "CLEAR DEFAULT")
+  require (ds4.dflt.size == 0)
+    s!"expected 0 triples after SPARQL CLEAR DEFAULT, got {ds4.dflt.size}"
+
+  -- 3) Mapping for Gremlin & SPARQL compilation + optimizer wiring + multi-dialect rendering
+  let m : Mapping := {
+    tables := [
+      { name := "persons", columns := [
+          { name := "id", type := .int64, nullable := false },
+          { name := "name", type := .text, nullable := false }] },
+      { name := "knows", columns := [
+          { name := "src", type := .int64, nullable := false },
+          { name := "dst", type := .int64, nullable := false }] }
+    ]
+    nodes := [
+      { label := "Person", table := "persons", key := ["id"],
+        properties := [("id", "id"), ("name", "name")] }
+    ]
+    edges := [
+      { relationship := "KNOWS", table := "knows",
+        sourceLabel := "Person", targetLabel := "Person",
+        sourceKey := ["src"], targetKey := ["dst"], id := ["src", "dst"], properties := [] }
+    ]
+    computed := []
+  }
+  -- Gremlin read + writes through optimizer
+  let gRead ← IO.ofExcept (compileGremlin m {} "g.V().hasLabel('Person').out('KNOWS').values('name')")
+  let gReadPg ← IO.ofExcept (Sql.renderPostgresStatement m gRead)
+  require ((gReadPg.splitOn "SELECT").length >= 2) s!"expected SELECT for Gremlin read:\n{gReadPg}"
+
+  let gIns ← IO.ofExcept (compileGremlin m {} "g.addV('Person').property('id', 10).property('name', 'Dana')")
+  let gInsPg ← IO.ofExcept (Sql.renderPostgresStatement m gIns)
+  require ((gInsPg.splitOn "INSERT INTO").length >= 2 && (gInsPg.splitOn "'Dana'").length >= 2)
+    s!"expected INSERT INTO for Gremlin addV:\n{gInsPg}"
+
+  let gUpd ← IO.ofExcept (compileGremlin m {} "g.V().hasLabel('Person').has('name', 'Alice').property('name', 'Alicia')")
+  let gDel ← IO.ofExcept (compileGremlin m {} "g.V().hasLabel('Person').out('KNOWS').has('name', 'Bob').drop()")
+  let gAddE ← IO.ofExcept (compileGremlin m {} "g.V().hasLabel('Person').has('id', 1).addE('KNOWS').to(V().hasLabel('Person').has('id', 2))")
+  let gAddEPg ← IO.ofExcept (Sql.renderPostgresStatement m gAddE)
+  require ((gAddEPg.splitOn "INSERT INTO").length >= 2 && (gAddEPg.splitOn "SELECT").length >= 2)
+    s!"expected INSERT INTO ... SELECT for Gremlin addE:\n{gAddEPg}"
+
+  -- SPARQL read + writes through optimizer
+  let sRead ← IO.ofExcept (compileSparql m {} "PREFIX ex: <http://ex.org/> SELECT ?n WHERE { ?p a ex:Person . ?p ex:KNOWS ?q . ?q ex:name ?n }")
+  let sReadPg ← IO.ofExcept (Sql.renderPostgresStatement m sRead)
+  require ((sReadPg.splitOn "SELECT").length >= 2) s!"expected SELECT for SPARQL read:\n{sReadPg}"
+
+  let sIns ← IO.ofExcept (compileSparql m {} "PREFIX ex: <http://ex.org/> INSERT DATA { ex:p10 a ex:Person ; ex:id 10 ; ex:name 'Dana' }")
+  let sInsPg ← IO.ofExcept (Sql.renderPostgresStatement m sIns)
+  require ((sInsPg.splitOn "INSERT INTO").length >= 2) s!"expected INSERT INTO for SPARQL INSERT DATA:\n{sInsPg}"
+
+  let sUpd ← IO.ofExcept (compileSparql m {} "PREFIX ex: <http://ex.org/> DELETE { ?p ex:name ?old } INSERT { ?p ex:name 'Alicia' } WHERE { ?p a ex:Person . ?p ex:name 'Alice' }")
+  let sDel ← IO.ofExcept (compileSparql m {} "PREFIX ex: <http://ex.org/> DELETE WHERE { ?p a ex:Person . ?p ex:name 'Bob' }")
+  let sClr ← IO.ofExcept (compileSparql m {} "CLEAR DEFAULT")
+  let sClrPg ← IO.ofExcept (Sql.renderPostgresStatement m sClr)
+  require ((sClrPg.splitOn "DELETE FROM").length >= 2) s!"expected DELETE FROM for SPARQL CLEAR:\n{sClrPg}"
+
+  -- 4) Verify multi-dialect rendering across all 7 dialects for UPDATE FROM and DELETE USING
+  let allDialects : List Sql.Dialect := [.postgres, .duckdb, .trino, .spark, .clickhouse, .mysql, .sqlite]
+  for d in allDialects do
+    let uSql ← IO.ofExcept (Sql.renderPortableStatement d m gUpd)
+    let dSql ← IO.ofExcept (Sql.renderPortableStatement d m gDel)
+    let suSql ← IO.ofExcept (Sql.renderPortableStatement d m sUpd)
+    let sdSql ← IO.ofExcept (Sql.renderPortableStatement d m sDel)
+    require (!uSql.isEmpty && !dSql.isEmpty && !suSql.isEmpty && !sdSql.isEmpty)
+      s!"expected non-empty rendered DML for dialect {reprStr d}"
+    -- Dialect-specific syntax sanity checks
+    match d with
+    | .clickhouse =>
+      require ((uSql.splitOn "ALTER TABLE").length >= 2 && (dSql.splitOn "ALTER TABLE").length >= 2)
+        s!"expected ClickHouse ALTER TABLE syntax:\n{uSql}\n{dSql}"
+    | .trino | .spark =>
+      require ((uSql.splitOn "MERGE INTO").length >= 2 && (dSql.splitOn "WHERE EXISTS").length >= 2)
+        s!"expected {reprStr d} MERGE INTO / WHERE EXISTS syntax:\n{uSql}\n{dSql}"
+    | .mysql =>
+      require ((uSql.splitOn "INNER JOIN").length >= 2 && (dSql.splitOn "INNER JOIN").length >= 2)
+        s!"expected MySQL INNER JOIN DML syntax:\n{uSql}\n{dSql}"
+    | .sqlite =>
+      require ((dSql.splitOn "WHERE EXISTS").length >= 2)
+        s!"expected SQLite DELETE WHERE EXISTS syntax:\n{dSql}"
+    | .postgres | .duckdb =>
+      require ((uSql.splitOn "FROM (").length >= 2 && (dSql.splitOn "USING (").length >= 2)
+        s!"expected {reprStr d} UPDATE FROM / DELETE USING syntax:\n{uSql}\n{dSql}"
+
 def main : IO Unit := do
   let parser ← fixtures "tests/golden/parser.jsonl"
   for fixture in parser do
@@ -1492,4 +1613,5 @@ def main : IO Unit := do
   derivedFlattenRegressions
   columnPruneRegressions
   partialMaterializationRegressions
+  gremlinSparqlWriteRegressions
   IO.println s!"Passed {parser.length} parser fixtures and {compiled} compilation fixtures"

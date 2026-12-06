@@ -714,4 +714,196 @@ def runQuery (q : Query) (ds : Dataset) (now : Term) (seed : UInt64 := 0x2545F49
     for v in vars do rs := rs ++ (rows.toList.filterMap (·.lookup v))
     return .graph (describe ds.dflt rs.eraseDups)
 
+/-! ## SPARQL 1.1 Update evaluation -/
+
+def Dataset.getGraph (ds : Dataset) : GraphRef → Option Graph
+  | .default => some ds.dflt
+  | .graph i => ds.named.lookup i
+  | _ => none
+
+def Dataset.setGraph (ds : Dataset) (iri? : Option String) (g : Graph) : Dataset :=
+  let g := dedupTriples g
+  match iri? with
+  | none => { ds with dflt := g }
+  | some i =>
+    if ds.named.any (·.1 == i) then
+      { ds with named := ds.named.map fun (k, old) => if k == i then (k, g) else (k, old) }
+    else
+      { ds with named := ds.named ++ [(i, g)] }
+
+def Dataset.addToGraph (ds : Dataset) (iri? : Option String) (ts : Array Triple) : Dataset :=
+  if ts.isEmpty then ds
+  else
+    let cur := match iri? with
+      | none => ds.dflt
+      | some i => (ds.named.lookup i).getD #[]
+    ds.setGraph iri? (cur ++ ts)
+
+def Dataset.delFromGraph (ds : Dataset) (iri? : Option String) (ts : Array Triple) : Dataset :=
+  if ts.isEmpty then ds
+  else
+    match iri? with
+    | none => { ds with dflt := ds.dflt.filter (!ts.contains ·) }
+    | some i =>
+      if ds.named.any (·.1 == i) then
+        { ds with named := ds.named.map fun (k, g) =>
+            if k == i then (k, g.filter (!ts.contains ·)) else (k, g) }
+      else ds
+
+def Dataset.dropGraph (ds : Dataset) (iri : String) : Dataset :=
+  { ds with named := ds.named.filter (·.1 != iri) }
+
+private def instantiateWithPrefix (pfx : String) (tmpl : List (PTerm × PTerm × PTerm))
+    (μ : Sol) (rowIdx : Nat) : Array Triple := Id.run do
+  let mut out := #[]
+  for (s, p, o) in tmpl do
+    let inst := fun (pt : PTerm) => match pt with
+      | .var v => μ.lookup v
+      | .term (.bnode l) => some (Term.bnode s!"{pfx}_{rowIdx}_{l}")
+      | .term t => some t
+    match inst s, inst p, inst o with
+    | some s', some p'@(.iri _), some o' =>
+      if !s'.isLit then out := out.push (s', p', o')
+    | _, _, _ => pure ()
+  return dedupTriples out
+
+private def quadToPattern (qp : QuadPattern) : Pattern :=
+  let toTP (t : PTerm × PTerm × PTerm) : TriplePath :=
+    ⟨t.1, (match t.2.1 with | .var v => .var v | .term (.iri i) => .path (.iri i) | _ => .path (.iri "")), t.2.2⟩
+  let elems : List Elem :=
+    (if qp.dflt.isEmpty then [] else [.triples (qp.dflt.map toTP)]) ++
+    (qp.named.map fun (g, ts) => .graph g (.group [.triples (ts.map toTP)]))
+  .group elems
+
+private def applyDeleteQuads (ds : Dataset) (withGraph : Option String)
+    (dq : QuadPattern) (rows : Array Sol) : Dataset := Id.run do
+  let mut ds := ds
+  let mut dfltDel : Array Triple := #[]
+  for μ in rows do
+    dfltDel := dfltDel ++ instantiateWithPrefix "d" dq.dflt μ 0
+  ds := ds.delFromGraph withGraph (dedupTriples dfltDel)
+  for (gPT, ts) in dq.named do
+    for μ in rows do
+      if let some (.iri gIri) := resolvePT μ gPT then
+        ds := ds.delFromGraph (some gIri) (instantiateWithPrefix "d" ts μ 0)
+  return ds
+
+private def applyInsertQuads (ds : Dataset) (withGraph : Option String)
+    (iq : QuadPattern) (rows : Array Sol) (opIdx : Nat) : Dataset := Id.run do
+  let mut ds := ds
+  let mut rowIdx := 0
+  for μ in rows do
+    let pfx := s!"u{opIdx}"
+    let dfltIns := instantiateWithPrefix pfx iq.dflt μ rowIdx
+    ds := ds.addToGraph withGraph dfltIns
+    for (gPT, ts) in iq.named do
+      if let some (.iri gIri) := resolvePT μ gPT then
+        let gIns := instantiateWithPrefix pfx ts μ rowIdx
+        ds := ds.addToGraph (some gIri) gIns
+    rowIdx := rowIdx + 1
+  return ds
+
+def runUpdateOp (op : UpdateOp) (ds : Dataset) (pool : List (String × Graph))
+    (base : String) (now : Term) (seed : UInt64) (opIdx : Nat) : Except String Dataset := do
+  match op with
+  | .insertData quads =>
+    return applyInsertQuads ds none quads #[[]] opIdx
+  | .deleteData quads =>
+    return applyDeleteQuads ds none quads #[[]]
+  | .deleteWhere quads =>
+    let pat := quadToPattern quads
+    let q : Query := { form := .select .star false false, base, where_ := pat }
+    let alg ← translate q
+    let ctx : Ctx := { ds, active := ds.dflt, base, now }
+    let rows ← (evalAlg ctx alg).run' { seed := if seed == 0 then 1 else seed }
+    return applyDeleteQuads ds none quads rows
+  | .modify withGraph del ins usingD usingN where_ =>
+    let evalDs : Dataset :=
+      if !usingD.isEmpty || !usingN.isEmpty then
+        { dflt := dedupTriples (usingD.foldl (fun acc i => acc ++ (ds.named.lookup i).getD #[]) #[])
+          named := usingN.eraseDups.filterMap fun i => (ds.named.lookup i).map (i, ·) }
+      else if let some w := withGraph then
+        { dflt := (ds.named.lookup w).getD #[], named := ds.named }
+      else ds
+    let q : Query := { form := .select .star false false, base, where_ }
+    let alg ← translate q
+    let ctx : Ctx := { ds := evalDs, active := evalDs.dflt, base, now }
+    let rows ← (evalAlg ctx alg).run' { seed := if seed == 0 then 1 else seed }
+    let ds := match del with
+      | some dq => applyDeleteQuads ds withGraph dq rows
+      | none => ds
+    let ds := match ins with
+      | some iq => applyInsertQuads ds withGraph iq rows opIdx
+      | none => ds
+    return ds
+  | .load silent src into =>
+    match pool.lookup src with
+    | some g => return ds.addToGraph into g
+    | none => if silent then return ds else throw s!"LOAD: source graph not found: {src}"
+  | .clear silent target =>
+    match target with
+    | .default => return { ds with dflt := #[] }
+    | .named => return { ds with named := ds.named.map fun (k, _) => (k, #[]) }
+    | .all => return { dflt := #[], named := ds.named.map fun (k, _) => (k, #[]) }
+    | .graph i =>
+      if ds.named.any (·.1 == i) then return ds.setGraph (some i) #[]
+      else if silent then return ds
+      else throw s!"CLEAR: graph does not exist: {i}"
+  | .drop silent target =>
+    match target with
+    | .default => return { ds with dflt := #[] }
+    | .named => return { ds with named := [] }
+    | .all => return { dflt := #[], named := [] }
+    | .graph i =>
+      if ds.named.any (·.1 == i) then return ds.dropGraph i
+      else if silent then return ds
+      else throw s!"DROP: graph does not exist: {i}"
+  | .create silent iri =>
+    if ds.named.any (·.1 == iri) then
+      if silent then return ds else throw s!"CREATE: graph already exists: {iri}"
+    else return ds.setGraph (some iri) #[]
+  | .add silent src dst =>
+    if src == dst then return ds
+    match ds.getGraph src with
+    | none => if silent then return ds else throw "ADD: source graph does not exist"
+    | some g =>
+      let dstIri := match dst with | .graph i => some i | _ => none
+      return ds.addToGraph dstIri g
+  | .copy silent src dst =>
+    if src == dst then return ds
+    match ds.getGraph src with
+    | none => if silent then return ds else throw "COPY: source graph does not exist"
+    | some g =>
+      match dst with
+      | .default => return { ds with dflt := dedupTriples g }
+      | .graph i =>
+        if g.isEmpty then return ds.dropGraph i
+        else return ds.setGraph (some i) g
+      | _ => return ds
+  | .move silent src dst =>
+    if src == dst then return ds
+    match ds.getGraph src with
+    | none => if silent then return ds else throw "MOVE: source graph does not exist"
+    | some g =>
+      let ds := match dst with
+        | .default => { ds with dflt := dedupTriples g }
+        | .graph i =>
+          if g.isEmpty then ds.dropGraph i
+          else ds.setGraph (some i) g
+        | _ => ds
+      match src with
+      | .default => return { ds with dflt := #[] }
+      | .graph i => return ds.dropGraph i
+      | _ => return ds
+
+def runUpdate (req : UpdateRequest) (ds : Dataset) (pool : List (String × Graph) := [])
+    (now : Term := Term.lit "2000-01-01T00:00:00Z" xsdDateTime "")
+    (seed : UInt64 := 0x2545F4914F6CDD1D) : Except String Dataset := do
+  let mut ds := ds
+  let mut idx := 0
+  for op in req.ops do
+    ds ← runUpdateOp op ds pool req.base now seed idx
+    idx := idx + 1
+  return ds
+
 end CypherLean.Sparql

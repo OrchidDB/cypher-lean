@@ -51,12 +51,12 @@ INTEGER_TYPES = {str(XSD[t]) for t in (
     'unsignedLong unsignedInt unsignedShort unsignedByte positiveInteger').split()}
 
 SKIP_TYPES = {
-    'UpdateEvaluationTest': 'update', 'PositiveUpdateSyntaxTest11': 'update',
-    'NegativeUpdateSyntaxTest11': 'update', 'ProtocolTest': 'protocol',
+    'ProtocolTest': 'protocol',
     'GraphStoreProtocolTest': 'protocol', 'ServiceDescriptionTest': 'service description',
 }
 RUN_TYPES = {'QueryEvaluationTest', 'PositiveSyntaxTest', 'NegativeSyntaxTest',
-             'PositiveSyntaxTest11', 'NegativeSyntaxTest11', 'CSVResultFormatTest'}
+             'PositiveSyntaxTest11', 'NegativeSyntaxTest11', 'CSVResultFormatTest',
+             'UpdateEvaluationTest', 'PositiveUpdateSyntaxTest11', 'NegativeUpdateSyntaxTest11'}
 SKIP_DIRS = {'entailment': 'entailment', 'service': 'service', 'syntax-fed': 'service',
              'protocol': 'protocol', 'graph-store-protocol': 'protocol',
              'http-rdf-update': 'protocol', 'service-description': 'service description'}
@@ -120,9 +120,9 @@ def describe_test(g, t, manifest):
     if isinstance(action, URIRef):
         test['query'] = action
     else:
-        test['query'] = g.value(action, QT.query)
-        test['data'] = list(g.objects(action, QT.data))
-        for gd in g.objects(action, QT.graphData):
+        test['query'] = g.value(action, QT.query) or g.value(action, UT.request)
+        test['data'] = list(g.objects(action, QT.data)) + list(g.objects(action, UT.data))
+        for gd in list(g.objects(action, QT.graphData)) + list(g.objects(action, UT.graphData)):
             if isinstance(gd, URIRef):
                 test['graph_data'].append((gd, gd))
             else:
@@ -132,6 +132,20 @@ def describe_test(g, t, manifest):
         test['service'] = (action, QT.serviceData, None) in g
         if g.value(action, UT.request) is not None:
             test['type'] = 'UpdateEvaluationTest'
+            res_node = test['result']
+            if res_node is not None and not isinstance(res_node, URIRef):
+                test['result_data'] = list(g.objects(res_node, UT.data))
+                res_gd = []
+                for gd in g.objects(res_node, UT.graphData):
+                    if isinstance(gd, URIRef):
+                        res_gd.append((gd, gd))
+                    else:
+                        name = g.value(gd, rdflib.RDFS.label)
+                        src = g.value(gd, UT.graph) or g.value(gd, QT.graph)
+                        res_gd.append((URIRef(str(name)) if name else src, src))
+                test['result_graph_data'] = res_gd
+                res_status = g.value(res_node, UT.result)
+                test['result_status'] = local(res_status) if res_status else None
     return test
 
 
@@ -149,8 +163,6 @@ def skip_reason(test):
         return f"approval {test['approval']}"
     if test['query'] is None:
         return 'no query'
-    if str(test['query']).endswith('.ru'):
-        return 'update'
     return None
 
 
@@ -455,7 +467,8 @@ def run_test(test, server, files, strict, now):
     base = str(test['query'])
     kind = test['type']
     if 'Syntax' in kind:
-        reply = server.ask({'op': 'parse', 'query': query, 'base': base})
+        op = 'parse_update' if 'Update' in kind else 'parse'
+        reply = server.ask({'op': op, 'query': query, 'base': base})
         for k in ('timeout', 'crash', 'error'):
             if k in reply:
                 return k, reply[k]
@@ -463,6 +476,56 @@ def run_test(test, server, files, strict, now):
         if kind.startswith('Negative'):
             return ('pass', None) if bad else ('fail', 'accepted an invalid query')
         return ('fail', reply['parse_error']) if bad else ('pass', None)
+
+    if kind == 'UpdateEvaluationTest':
+        try:
+            default = [t for d in test['data'] for t in files.graph(d)]
+            named = [[str(name), files.graph(src)] for name, src in test['graph_data']]
+        except Exception as e:  # noqa: BLE001
+            return 'harness-error', f'{type(e).__name__}: {e}'
+        msg = {'op': 'update', 'query': query, 'base': base, 'default': default, 'named': named,
+               'graphs': [], 'now': now, 'seed': 1}
+        reply = server.ask(msg)
+        for k in ('timeout', 'crash', 'parse_error'):
+            if k in reply:
+                return k.replace('_', '-'), reply[k]
+        if test.get('result_status') == 'failure':
+            return ('pass', None) if 'error' in reply else ('fail', 'expected update failure')
+        if 'error' in reply:
+            return 'error', reply['error']
+        if test.get('result_status') == 'success' and not test.get('result_data') and not test.get('result_graph_data'):
+            return 'pass', None
+        # Compare default graph and named graphs up to isomorphism
+        try:
+            exp_default = Graph()
+            for d in test.get('result_data', []):
+                p = uri_path(d)
+                exp_default.parse(p, format=rdflib.util.guess_format(str(p)) or 'turtle', publicID=str(d))
+            act_default = Graph()
+            for s, p, o in reply['default']:
+                act_default.add((rdflib_term(s), rdflib_term(p), rdflib_term(o)))
+            if not isomorphic(act_default, exp_default):
+                return 'fail', 'default graph mismatch'
+            exp_named = {}
+            for name, src in test.get('result_graph_data', []):
+                eg = Graph()
+                p = uri_path(src)
+                eg.parse(p, format=rdflib.util.guess_format(str(p)) or 'turtle', publicID=str(src))
+                exp_named[str(name)] = eg
+            act_named = {}
+            for iri, triples in reply['named']:
+                ag = Graph()
+                for s, p, o in triples:
+                    ag.add((rdflib_term(s), rdflib_term(p), rdflib_term(o)))
+                act_named[iri] = ag
+            if set(act_named.keys()) != set(exp_named.keys()):
+                return 'fail', {'expected_graphs': sorted(exp_named.keys()), 'actual_graphs': sorted(act_named.keys())}
+            for iri, eg in exp_named.items():
+                if not isomorphic(act_named[iri], eg):
+                    return 'fail', f'named graph mismatch: {iri}'
+            return 'pass', None
+        except Exception as e:  # noqa: BLE001
+            return 'harness-error', f'{type(e).__name__}: {e}'
 
     info = server.ask({'op': 'parse', 'query': query, 'base': base})
     for k in ('timeout', 'crash', 'error'):

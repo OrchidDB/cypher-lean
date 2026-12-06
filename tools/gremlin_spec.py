@@ -467,8 +467,6 @@ class Runner:
             return 'skip', 'no traversal', None
         if 'Lambda.' in traversal or any(re.search(r'(^|[\[,"])c\[', p[2]) for p in params):
             return 'skip', 'lambda', None
-        if is_write(traversal):
-            return 'skip', 'writes', None
         if '@AllowNullPropertyValues' in sc.tags:
             return 'skip', 'null property values', None
         if graph_name is None:
@@ -494,13 +492,14 @@ class Runner:
         except Unsupported as e:
             return 'skip', str(e), None
         msg = {'op': 'scenario', 'graph': server_graph, 'params': wparams, 'traversal': traversal,
-               'mode': mode or 'list'}
+               'mode': mode or 'list', 'save_as': '__after'}
         reply = self.server.request(msg, self.timeout)
         if reply.get('timeout'):
             # the respawned server lost its graphs
             return 'error', 'timeout', None
         errored = 'error' in reply or 'parse_error' in reply
         results = reply.get('results')
+        after_graph = '__after' if not errored else server_graph
         detail = None
         for st in then:
             t = st.text
@@ -531,9 +530,7 @@ class Runner:
             m = re.fullmatch(r'the graph should return (\d+) for count of "(.*)"', t)
             if m:
                 control = m[2].replace('\\"', '"')
-                if is_write(control):
-                    return 'skip', 'graph count check', None
-                r = self.server.request({'op': 'scenario', 'graph': server_graph, 'params': wparams,
+                r = self.server.request({'op': 'scenario', 'graph': after_graph, 'params': wparams,
                                          'traversal': control, 'mode': 'list'}, self.timeout)
                 if 'results' not in r or len(r['results']) != int(m[1]):
                     return 'fail', f'graph count check: {r}', results

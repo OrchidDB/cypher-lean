@@ -112,4 +112,38 @@ structure Query where
   deriving Inhabited, Repr
 end
 
+/-! ## SPARQL 1.1 Update syntax -/
+
+inductive GraphRef where
+  | default
+  | named
+  | all
+  | graph (iri : String)
+  deriving BEq, Inhabited, Repr
+
+structure QuadPattern where
+  dflt : List (PTerm × PTerm × PTerm) := []
+  named : List (PTerm × List (PTerm × PTerm × PTerm)) := []
+  deriving BEq, Inhabited, Repr
+
+inductive UpdateOp where
+  | insertData (quads : QuadPattern)
+  | deleteData (quads : QuadPattern)
+  | deleteWhere (quads : QuadPattern)
+  | modify (withGraph : Option String) (delete : Option QuadPattern) (insert : Option QuadPattern)
+      (usingDefault : List String) (usingNamed : List String) (where_ : Pattern)
+  | load (silent : Bool) (src : String) (into : Option String)
+  | clear (silent : Bool) (target : GraphRef)
+  | drop (silent : Bool) (target : GraphRef)
+  | create (silent : Bool) (iri : String)
+  | add (silent : Bool) (src dst : GraphRef)
+  | move (silent : Bool) (src dst : GraphRef)
+  | copy (silent : Bool) (src dst : GraphRef)
+  deriving Inhabited, Repr
+
+structure UpdateRequest where
+  base : String := ""
+  ops : List UpdateOp := []
+  deriving Inhabited, Repr
+
 end CypherLean.Sparql
