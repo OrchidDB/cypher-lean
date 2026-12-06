@@ -666,6 +666,12 @@
       "verified": true
     },
     {
+      "id": "phys.factorized-rows",
+      "support": "none",
+      "summary": "The reviewed compiler combines Gremlin steps in SQL and groups input traversers for JDBC calls. No factorized join-output representation was found.",
+      "verified": true
+    },
+    {
       "id": "phys.distribution",
       "support": "none",
       "summary": "No corresponding physical operator choice in Sqlg’s traversal strategies. The relational backend plans the emitted SQL.",

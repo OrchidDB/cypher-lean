@@ -1008,6 +1008,12 @@
       "verified": true
     },
     {
+      "id": "phys.factorized-rows",
+      "support": "none",
+      "summary": "The reviewed community Cypher planner and runtime have no factorized row-group rewrite.",
+      "verified": true
+    },
+    {
       "id": "phys.distribution",
       "support": "partial",
       "name": "Sharded property database pushdown (SPD)",

@@ -19,6 +19,10 @@ export default [
     repo: "https://github.com/FalkorDB/FalkorDB", sha: "617955cf660770f33e69fb9765e8b75df03636c1" },
   { key: "sqlg", col: "sqlg", label: "Sqlg", kind: ["graph", "relational"],
     repo: "https://github.com/pietermartin/sqlg", sha: "f930b4df7fcd9f2c2b6c615493642541801c8dbe" },
+  { key: "ladybug", col: "ladybug", label: "LadybugDB", kind: ["graph"],
+    repo: "https://github.com/LadybugDB/ladybug", sha: "ea5848c65e85c5fc5c746154dafdfec2945fc266" },
+  { key: "age", col: "age", label: "Apache AGE", kind: ["graph", "relational"],
+    repo: "https://github.com/apache/age", sha: "e43dc1a12b78fba4acef9835b2b10379b8d243b4" },
   { key: "flink", col: "flink", label: "Flink", kind: ["streaming", "relational"],
     repo: "https://github.com/apache/flink", sha: "b285dbd808c1d4ab40ab2217d5d1b66f55998b3d" },
 ];

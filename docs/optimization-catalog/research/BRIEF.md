@@ -2,7 +2,7 @@
 
 Goal: a source-grounded inventory of one system's query optimizations, mapped onto the
 canonical taxonomy in `../taxonomy.md`. The results feed a cross-system comparison
-catalog (Calcite, PostgreSQL 15/16, MySQL, DuckDB, Neo4j, FalkorDB, Sqlg, Flink, and our own
+catalog (Calcite, PostgreSQL 15/16, MySQL, DuckDB, Neo4j, FalkorDB, Sqlg, LadybugDB, Apache AGE, Flink, and our own
 compiler cypher-lean).
 
 ## Updating the inventory

@@ -1,0 +1,1791 @@
+{
+  "system": "age",
+  "display": "Apache AGE",
+  "kind": [
+    "graph",
+    "relational"
+  ],
+  "checkout": "https://github.com/apache/age/tree/e43dc1a12b78fba4acef9835b2b10379b8d243b4",
+  "revision": "PG18/v1.8.0-rc0 @ e43dc1a12b",
+  "architecture": "Apache AGE is a PostgreSQL extension. Its parse-analysis hook recognizes cypher() calls and replaces them with PostgreSQL query trees. Fixed-length MATCH uses label tables and graphid joins. Cypher writes use custom paths via the relation pathlist hook. PostgreSQL supplies the usual relational cost model and physical plan choices. This column rates mechanisms implemented by AGE.\n\nVariable-length edges use a set-returning function that traverses cached graph adjacency arrays, applies inline edge predicates and exposes endpoint graph IDs to PostgreSQL. AGE also provides explicit shortest-path functions over the cached graph. The snapshot is the PostgreSQL 18 release tag. [Apache AGE release](https://github.com/apache/age/releases/tag/PG18/v1.8.0-rc0).",
+  "entries": [
+    {
+      "id": "expr.const-fold",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "expr.bool-simplify",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "expr.null-simplify",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "expr.contradiction",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "expr.redundant-pred",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "expr.transitive-pred",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "expr.in-list",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "expr.like-range",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "expr.range-merge",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "expr.case-simplify",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "expr.cast-simplify",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "expr.cse",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "expr.arith-simplify",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "expr.monotonic",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "expr.param-fold",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "expr.date-extract-range",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "expr.spatial-index",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "expr.decimal-reduce",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "expr.gc-substitute",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-project",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-join",
+      "support": "partial",
+      "name": "OPTIONAL MATCH filters in the LEFT JOIN condition",
+      "where": [
+        "src/backend/parser/cypher_clause.c:transform_cypher_optional_match_clause"
+      ],
+      "summary": "Keeps the optional pattern's WHERE predicate as a join qualifier, preserving unmatched outer rows.",
+      "conditions": "Applies to a WHERE attached to OPTIONAL MATCH.",
+      "example": "MATCH (a:Person) OPTIONAL MATCH (a)-[:Knows]->(b) WHERE b.age > 30 RETURN a.name, b.name",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-agg",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-setop",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-window",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-scan",
+      "support": "full",
+      "name": "Lower property maps into scan-level qualifiers",
+      "where": [
+        "src/backend/parser/cypher_clause.c:create_property_constraints",
+        "src/backend/parser/cypher_clause.c:transform_map_to_ind"
+      ],
+      "summary": "Lowers inline maps into agtype containment by default, or recognized property equalities with containment disabled.",
+      "conditions": "Property equality decomposition requires known keys at parse time. Parameter maps fall back to containment.",
+      "example": "MATCH (p:Person {city: 'Paris'}) RETURN p.name",
+      "verified": true,
+      "default": "config: age.enable_containment selects the lowering"
+    },
+    {
+      "id": "pred.pushdown-cte",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "pred.pullup",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "pred.join-derive",
+      "support": "partial",
+      "name": "VLE endpoint graphid equality quals",
+      "where": [
+        "src/backend/parser/cypher_clause.c:make_join_condition_for_edge",
+        "src/backend/utils/adt/age_vle.c:age_vle"
+      ],
+      "summary": "Exposes VLE start and end identifiers as equality join predicates instead of an opaque terminal-edge predicate for matched endpoints.",
+      "conditions": "Both endpoint entities must be in the join tree for the two-key form.",
+      "example": "MATCH (a:Person)-[:Knows*1..3]->(b:Person) RETURN a.name, b.name",
+      "verified": true
+    },
+    {
+      "id": "pred.reorder",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "pred.or-expansion",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "pred.security-barrier",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "proj.prune",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "proj.merge",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "proj.late-mat",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "proj.unused-cte",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "proj.expr-pushdown",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "proj.nested-field-prune",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "proj.cached-properties",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "subq.exists-semijoin",
+      "support": "partial",
+      "name": "Lower Cypher existence into a PostgreSQL sublink",
+      "where": [
+        "src/backend/parser/cypher_expr.c:transform_SubLink",
+        "src/backend/parser/cypher_analyze.c:convert_cypher_to_subquery"
+      ],
+      "summary": "Represents a pattern existence check as a PostgreSQL EXISTS subquery so the host optimizer can use its normal semi-join rules.",
+      "conditions": "Pull-up depends on the lowered query shape and PostgreSQL's rules.",
+      "example": "MATCH (a:Person) WHERE EXISTS((a)-[:Knows]->()) RETURN a.name",
+      "verified": true
+    },
+    {
+      "id": "subq.notexists-antijoin",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "subq.scalar-decorrelate",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "subq.lateral-decorrelate",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "subq.uncorrelated-once",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "subq.cache",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "subq.magic-decorrelate",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "subq.any-all",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "subq.exists-limit",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "subq.mark-join",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "subq.unnest-uncollect",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "subq.checked-output",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "subq.delim-elim",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "subq.batched-apply",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "subq.or-apply-multiplexer",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "subq.correlate-topn-to-rank",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-table-pullout",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-firstmatch",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-loosescan",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-dupsweedout",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-materialization",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "subq.in-to-exists",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "subq.mat-vs-exists",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "subq.table-to-derived",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "subq.hashed-subplan",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "merge.view",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "merge.cte-inline",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "merge.setop-flatten",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "merge.cte-reuse",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "merge.sql-function-inline",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "join.elim-fk",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "join.elim-outer-unique",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "join.elim-self",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "join.outer-to-inner",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "join.full-to-left",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "join.semi-reduce",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "join.empty-prune",
+      "support": "partial",
+      "name": "Unknown or mismatched graph labels",
+      "where": [
+        "src/backend/parser/cypher_clause.c:transform_cypher_node",
+        "src/backend/parser/cypher_clause.c:transform_cypher_edge"
+      ],
+      "summary": "Tracks label validity during MATCH analysis and forces an empty match for an invalid label in eligible patterns.",
+      "conditions": "Depends on declared labels and valid vertex or edge kind.",
+      "example": "MATCH (p:UnknownLabel) RETURN p",
+      "verified": true
+    },
+    {
+      "id": "join.cross-to-inner",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "join.redundant-distinct",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "join.single-row-values",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "join.self-join-to-aggregate",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "join.const-table",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "join.inner-unique",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "order.dp",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "order.greedy",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "order.genetic",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "order.outer-reorder",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "order.bushy",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "order.cardinality",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "order.hints",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "order.graph-simplify",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "phys.join-algo",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "phys.build-side",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "phys.runtime-filter",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "phys.partitionwise",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "phys.bka-mrr",
+      "support": "partial",
+      "name": "Batched in-memory VLE edge lookups",
+      "where": [
+        "src/backend/utils/adt/age_vle.c:add_valid_vertex_edges",
+        "src/backend/utils/adt/age_global_graph.c:get_edge_entry_with_hash"
+      ],
+      "summary": "Batches candidate edge IDs from flat adjacency arrays, then performs independent hash lookups with precomputed hashes.",
+      "conditions": "AGE traversal batches in-memory edge lookups. PostgreSQL owns SQL join and index algorithms.",
+      "example": "// VLE stages up to eight edge IDs before looking up the corresponding edge and traversal state.",
+      "verified": true
+    },
+    {
+      "id": "phys.memoize",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "phys.parallel",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "phys.adaptive",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "phys.vectorize",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "phys.factorized-rows",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "phys.distribution",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "phys.perfect-hash-agg",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "phys.perfect-hash-join",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "phys.inequality-join",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "phys.asof-join",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "phys.compressed-materialization",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "phys.stats-range-partitioning",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "phys.multiple-input",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "phys.deadlock-breakup",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "phys.async-udf",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "phys.secondary-engine",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "phys.hash-skew",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "phys.materialize-inner",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "agg.eager",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "agg.pullup",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "agg.two-phase",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-split",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-reduce",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-elim",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "agg.minmax-index",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "agg.reuse",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-to-groupby",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "agg.grouping-sets",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "agg.filter-extract",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "agg.streaming",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "agg.const-keys",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "agg.reduce-functions",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "agg.merge-stacked",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "agg.measures",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "agg.domain-restriction",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "agg.function-rewrite",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "agg.scalar-aggregate-merge",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-top-key",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "agg.limited-distinct",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-shared-state",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "sort.elim",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "sort.limit-pushdown",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "sort.topn",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "sort.incremental",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "sort.subquery-drop",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "sort.key-reduce",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "sort.interesting-orders-fsm",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "sort.ordered-append",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "setop.union-distinct",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "setop.intersect-except-join",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "setop.merge",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "setop.agg-pushdown",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "setop.join-distribute",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "setop.to-filter",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "setop.union-streaming",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "win.merge",
+      "support": "n/a",
+      "summary": "Window optimization belongs to the host SQL planner. The reviewed AGE Cypher lowering has no window optimization layer.",
+      "verified": true
+    },
+    {
+      "id": "win.topn",
+      "support": "n/a",
+      "summary": "Window optimization belongs to the host SQL planner. The reviewed AGE Cypher lowering has no window optimization layer.",
+      "verified": true
+    },
+    {
+      "id": "win.to-agg",
+      "support": "n/a",
+      "summary": "Window optimization belongs to the host SQL planner. The reviewed AGE Cypher lowering has no window optimization layer.",
+      "verified": true
+    },
+    {
+      "id": "win.prune",
+      "support": "n/a",
+      "summary": "Window optimization belongs to the host SQL planner. The reviewed AGE Cypher lowering has no window optimization layer.",
+      "verified": true
+    },
+    {
+      "id": "win.sum-to-sum0",
+      "support": "n/a",
+      "summary": "Window optimization belongs to the host SQL planner. The reviewed AGE Cypher lowering has no window optimization layer.",
+      "verified": true
+    },
+    {
+      "id": "win.join-pushdown",
+      "support": "n/a",
+      "summary": "Window optimization belongs to the host SQL planner. The reviewed AGE Cypher lowering has no window optimization layer.",
+      "verified": true
+    },
+    {
+      "id": "win.row-number-virtual-column",
+      "support": "n/a",
+      "summary": "Window optimization belongs to the host SQL planner. The reviewed AGE Cypher lowering has no window optimization layer.",
+      "verified": true
+    },
+    {
+      "id": "win.frame-optimize",
+      "support": "n/a",
+      "summary": "Window optimization belongs to the host SQL planner. The reviewed AGE Cypher lowering has no window optimization layer.",
+      "verified": true
+    },
+    {
+      "id": "access.index-scan",
+      "support": "partial",
+      "name": "Indexable graph property expressions",
+      "where": [
+        "src/backend/parser/cypher_expr.c:transform_column_ref_for_indirection",
+        "src/backend/parser/cypher_clause.c:create_property_constraints",
+        "regress/sql/index.sql"
+      ],
+      "summary": "Exposes property expressions and containment predicates that match PostgreSQL expression or GIN indexes.",
+      "conditions": "Requires a matching index. PostgreSQL chooses the scan path.",
+      "example": "MATCH (p:Person) WHERE p.city = 'Paris' RETURN p.name",
+      "verified": true
+    },
+    {
+      "id": "access.index-only",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "access.bitmap",
+      "support": "partial",
+      "name": "agtype GIN containment support",
+      "where": [
+        "sql/agtype_gin.sql",
+        "src/backend/utils/adt/agtype_gin.c:gin_extract_agtype_query",
+        "src/backend/utils/adt/agtype_gin.c:gin_consistent_agtype",
+        "regress/sql/index.sql"
+      ],
+      "summary": "Registers a GIN operator class for agtype, providing extracted search keys and consistency checks for supported operators.",
+      "conditions": "The PostgreSQL planner picks a bitmap path when a suitable GIN index and predicate are present.",
+      "example": "// CREATE INDEX ON g.\"Person\" USING gin (properties);\nMATCH (p:Person {city: 'Paris'}) RETURN p.name",
+      "verified": true
+    },
+    {
+      "id": "access.skip-scan",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "access.icp",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "access.partition-prune",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "access.zonemap",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "access.sample",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "access.row-group-reorder",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "access.remote-pushdown",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "access.agg-pushdown",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "access.derived-keys",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "access.index-extensions",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "access.fulltext",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "access.search-index",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "access.constraint-exclusion",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "access.partial-index",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "access.tid-scan",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "mat.mv-rewrite",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "mat.subplan-reuse",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "mat.result-cache",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "mat.plan-cache",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "mat.partial",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "mat.lattice-tiles",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "mat.batch-rollup",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "mat.sink-coalesce",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "mat.residual-agg-factor",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "mat.param-sink",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "mat.stream-semijoin",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "mat.scan-reuse-union",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "rec.semi-naive",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "rec.pred-pushdown",
+      "support": "partial",
+      "name": "VLE edge constraints evaluated at each hop",
+      "where": [
+        "src/backend/utils/adt/age_vle.c:is_an_edge_match",
+        "src/backend/utils/adt/age_vle.c:add_valid_vertex_edges"
+      ],
+      "summary": "Evaluates inline per-edge conditions before extending the current path.",
+      "conditions": "Scope is the VLE graph traversal routine and its per-edge filters.",
+      "example": "MATCH p=()-[:Knows*1..3 {active: true}]->() RETURN p",
+      "verified": true
+    },
+    {
+      "id": "rec.magic-sets",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "rec.reach",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "rec.direction",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "rec.unroll",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "rec.cycle-elide",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "rec.using-key",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "rec.late-mat",
+      "support": "full",
+      "name": "VLE path containers with deferred materialization",
+      "where": [
+        "src/backend/utils/adt/age_vle.c:build_VLE_path_container",
+        "src/backend/utils/adt/age_vle.c:age_materialize_vle_path",
+        "src/backend/utils/adt/age_vle.c:age_materialize_vle_edges"
+      ],
+      "summary": "Represents a traversal path with alternating vertex and edge IDs and loads graph objects when a path or relationship list is materialized.",
+      "conditions": "Applies to AGE's variable-length traversal output and its materialization functions.",
+      "example": "MATCH p=(a)-[:Knows*1..3]->(b) RETURN p // Construct the full path from the ID container.",
+      "verified": true
+    },
+    {
+      "id": "rec.distinct",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "rec.schema-shape-reduce",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "rec.key-state-join",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "rec.invariant-build-side",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "graph.anchor",
+      "support": "partial",
+      "name": "Select graph label relation at parse analysis",
+      "where": [
+        "src/backend/parser/cypher_clause.c:transform_cypher_node",
+        "src/backend/parser/cypher_clause.c:transform_cypher_edge"
+      ],
+      "summary": "A fixed label constrains the underlying relation. PostgreSQL chooses whether an index or sequential scan is appropriate.",
+      "conditions": "Applies to an explicit valid label or the default inherited label relation.",
+      "example": "MATCH (p:Person {id: 7}) RETURN p.name",
+      "verified": true
+    },
+    {
+      "id": "graph.expand-order",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "graph.expand-into",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "graph.varlength-prune",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "graph.shortest-path",
+      "support": "partial",
+      "name": "Shortest-path and all-shortest-path functions",
+      "where": [
+        "src/backend/utils/adt/age_vle.c:sp_run_bfs",
+        "src/backend/utils/adt/age_vle.c:sp_minhops_fallback",
+        "src/backend/utils/adt/age_vle.c:age_shortest_path",
+        "regress/sql/age_shortest_path.sql"
+      ],
+      "summary": "Provides explicit shortest-path functions using BFS over cached adjacency. A minimum hop bound can trigger a path-search fallback.",
+      "conditions": "Explicit AGE functions take graph and endpoint IDs, with optional direction, relationship types and hop bounds.",
+      "example": "SELECT * FROM age_shortest_path('\"g\"'::agtype, start_id, end_id);\n-- start_id and end_id are AGE graph IDs supplied as agtype.",
+      "verified": true
+    },
+    {
+      "id": "graph.label-infer",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "graph.rel-uniqueness",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "graph.count-store",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "graph.optional-elim",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "graph.eager",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "graph.triadic",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "graph.filter-into-expand",
+      "support": "full",
+      "name": "VLE edge filtering in adjacency traversal",
+      "where": [
+        "src/backend/utils/adt/age_vle.c:is_an_edge_match",
+        "src/backend/utils/adt/age_vle.c:add_valid_vertex_edges"
+      ],
+      "summary": "Tests relationship label and inline property restrictions while collecting candidate edges. Per-edge state memoizes matching decisions during the traversal.",
+      "conditions": "Applies to eligible inline edge constraints on the variable-length relationship.",
+      "example": "MATCH p=()-[:Knows*1..3 {active: true}]->() RETURN p",
+      "verified": true
+    },
+    {
+      "id": "graph.matrix-traverse",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "graph.or-leaf",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "graph.cartesian-to-join",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "graph.ordered",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "graph.cypher-to-sql",
+      "support": "full",
+      "name": "Transform MATCH into PostgreSQL relational query trees",
+      "where": [
+        "src/backend/parser/cypher_analyze.c:convert_cypher_to_subquery",
+        "src/backend/parser/cypher_clause.c:transform_match_pattern",
+        "src/backend/parser/cypher_clause.c:make_directed_edge_join_conditions"
+      ],
+      "summary": "Lowers fixed graph patterns to label-table relations and graphid join conditions inside PostgreSQL.",
+      "conditions": "Uses AGE's graph schema and label relations. Variable-length edges use a traversal function.",
+      "example": "MATCH (a:Person)-[:Knows]->(b:Person) RETURN a.name, b.name",
+      "verified": true
+    },
+    {
+      "id": "graph.split-trail",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "graph.undirected-union",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "graph.edge-multiplicity-collapse",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "graph.edge-bind-elide",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "graph.path-mat-elide",
+      "support": "partial",
+      "name": "Expose VLE endpoint IDs separately from paths",
+      "where": [
+        "src/backend/utils/adt/age_vle.c:age_vle",
+        "src/backend/parser/cypher_clause.c:make_join_condition_for_edge",
+        "src/backend/utils/adt/age_vle.c:age_materialize_vle_path"
+      ],
+      "summary": "Allows endpoint joins on graphid columns without constructing the corresponding agtype path value for that join.",
+      "conditions": "The executor still enumerates the trail when the query requires path multiplicity. Projecting the path materializes it.",
+      "example": "MATCH (a:Person)-[:Knows*1..3]->(b:Person) RETURN b.name",
+      "verified": true
+    },
+    {
+      "id": "graph.anonymous-chain-fuse",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "graph.optional-traverse-fuse",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "graph.cartesian-index-seek",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "graph.id-seek",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "graph.redundant-label-check",
+      "support": "partial",
+      "name": "Label-table restriction",
+      "where": [
+        "src/backend/parser/cypher_clause.c:transform_cypher_node",
+        "src/backend/parser/cypher_clause.c:make_path_join_quals"
+      ],
+      "summary": "A newly scanned labeled vertex gets its label through the underlying relation. Correlated references that do not scan that relation can receive an explicit label-ID check.",
+      "conditions": "The relation or outer reference must provide the corresponding label guarantee.",
+      "example": "MATCH (n:Person) RETURN n.name // The Person relation supplies the label restriction.",
+      "verified": true
+    },
+    {
+      "id": "graph.varlen-anchor-promotion",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "graph.delta-mxm",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "graph.degree-lookup",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "graph.qpp-to-varexpand",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "graph.qpp-boundary-predicates",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "graph.label-scan-join",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "graph.multi-label-scan",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "graph.bfs-depth-reuse",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "graph.selective-path-nfa",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "graph.shortest-fixed-length",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "graph.merge-specialize",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "graph.limit-before-count",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "graph.collect-distinct",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "graph.into-vs-all-heuristic",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "graph.tx-batching",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "stream.changelog-infer",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
+    },
+    {
+      "id": "stream.upsert-key",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
+    },
+    {
+      "id": "stream.minibatch",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
+    },
+    {
+      "id": "stream.local-global",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
+    },
+    {
+      "id": "stream.split-distinct",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
+    },
+    {
+      "id": "stream.window-agg",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
+    },
+    {
+      "id": "stream.window-join",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
+    },
+    {
+      "id": "stream.temporal-join",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
+    },
+    {
+      "id": "stream.dedup",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
+    },
+    {
+      "id": "stream.topn",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
+    },
+    {
+      "id": "stream.watermark-pushdown",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
+    },
+    {
+      "id": "stream.state-ttl",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
+    },
+    {
+      "id": "stream.multi-join",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
+    },
+    {
+      "id": "stream.subplan-reuse",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
+    },
+    {
+      "id": "stream.async-lookup",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
+    },
+    {
+      "id": "stream.incremental",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
+    },
+    {
+      "id": "stream.append-only-promotion",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
+    },
+    {
+      "id": "stream.changelog-normalize-pushdown",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
+    },
+    {
+      "id": "stream.ndu-resolve",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
+    },
+    {
+      "id": "stream.join-state-layout",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
+    },
+    {
+      "id": "stream.duplicate-changes",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
+    },
+    {
+      "id": "stream.temporal-sort",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
+    },
+    {
+      "id": "stream.window-tvf-fusion",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
+    },
+    {
+      "id": "stream.early-late-fire",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
+    },
+    {
+      "id": "cost.histograms",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "cost.extended-stats",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "cost.feedback",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "cost.framework",
+      "support": "partial",
+      "name": "Cypher lowering and PostgreSQL planner integration",
+      "where": [
+        "src/backend/parser/cypher_analyze.c:convert_cypher_to_subquery",
+        "src/backend/optimizer/cypher_paths.c:set_rel_pathlist"
+      ],
+      "summary": "Rewrites cypher() into a PostgreSQL query tree and registers custom path hooks for Cypher writes. PostgreSQL plans relational reads from the lowered tree.",
+      "conditions": "AGE's hooks and parser implement graph behavior. Relational join enumeration and costing come from the host.",
+      "example": "SELECT * FROM cypher('g', $$ MATCH (n:Person) RETURN n.name $$) AS (name agtype)",
+      "verified": true
+    },
+    {
+      "id": "cost.metadata",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "cost.proof",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "cost.plan-choice",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "cost.index-dives",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    },
+    {
+      "id": "cost.support-functions",
+      "support": "none",
+      "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
+      "verified": true
+    }
+  ],
+  "new_ids": []
+}

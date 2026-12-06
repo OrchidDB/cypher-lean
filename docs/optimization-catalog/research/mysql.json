@@ -973,6 +973,12 @@
       "verified": true
     },
     {
+      "id": "phys.factorized-rows",
+      "support": "none",
+      "summary": "The reviewed classic and hypergraph planners use row-producing join algorithms. No factorized row-group rewrite was found.",
+      "verified": true
+    },
+    {
       "id": "phys.distribution",
       "support": "n/a",
       "summary": "Single-node optimizer; no exchange or distribution properties.",

@@ -89,6 +89,7 @@ will fold it into this list.
 - `phys.parallel` — parallel plans (gather, exchange, morsel-driven)
 - `phys.adaptive` — adaptive / runtime re-optimization (adaptive joins, re-planning, adaptive skew handling)
 - `phys.vectorize` — vectorized / compiled (JIT, code-gen) execution choices
+- `phys.factorized-rows` — preserve factorized join outputs and flatten on demand
 - `phys.distribution` — distribution / exchange placement & elimination (shuffle avoidance, broadcast vs hash)
 
 ## agg — Aggregation

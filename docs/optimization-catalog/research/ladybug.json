@@ -1,0 +1,2016 @@
+{
+  "system": "ladybug",
+  "display": "LadybugDB",
+  "kind": [
+    "graph"
+  ],
+  "checkout": "https://github.com/LadybugDB/ladybug/tree/ea5848c65e85c5fc5c746154dafdfec2945fc266",
+  "revision": "v0.23.1 @ ea5848c65e",
+  "architecture": "LadybugDB is an embedded Cypher engine with columnar node and relationship storage and adjacency indexes. The planner enumerates candidates for subgraphs of a MATCH pattern. For smaller patterns it considers bushy splits, hash joins, adjacency extensions and multiway intersections. For larger patterns it restricts enumeration. Its costs use cardinality and graph expansion estimates.\n\nThe optimizer runs an ordered sequence of rewrites over the selected plan. It rebuilds factorization after logical rewrites and inserts Flatten operators where consumers need individual tuples. Count specializations, semi masks and deferred property fetches can further reduce the data carried through high-fan-out patterns. [LadybugDB release](https://github.com/LadybugDB/ladybug/releases/tag/v0.23.1).",
+  "entries": [
+    {
+      "id": "expr.const-fold",
+      "support": "partial",
+      "name": "Constant predicates in filters",
+      "where": [
+        "src/optimizer/bool_folding_optimizer.cpp:visitFilterReplace",
+        "test/test_files/optimizer/bool_folding.test"
+      ],
+      "summary": "Evaluates supported constant filter terms and simplifies the surrounding predicate.",
+      "conditions": "The rule handles filter expressions it can evaluate safely.",
+      "example": "MATCH (p:Person) WHERE true AND p.age > 30 RETURN p.id",
+      "verified": true
+    },
+    {
+      "id": "expr.bool-simplify",
+      "support": "full",
+      "name": "Boolean filter folding",
+      "where": [
+        "src/optimizer/bool_folding_optimizer.cpp:visitFilterReplace",
+        "test/test_files/optimizer/bool_folding.test"
+      ],
+      "summary": "Simplifies supported boolean combinations with known truth values while preserving filter semantics.",
+      "conditions": "Uses the rule's guarded filter expression forms.",
+      "example": "MATCH (p:Person) WHERE true AND p.age > 30 RETURN p.id",
+      "verified": true
+    },
+    {
+      "id": "expr.null-simplify",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "expr.contradiction",
+      "support": "partial",
+      "name": "False filters become empty results",
+      "where": [
+        "src/optimizer/bool_folding_optimizer.cpp:visitFilterReplace",
+        "test/test_files/optimizer/bool_folding.test"
+      ],
+      "summary": "Replaces a filter with an empty-result operator when folding establishes it cannot pass any row.",
+      "conditions": "Depends on recognized constant and contradictory predicate forms.",
+      "example": "MATCH (p:Person) WHERE false RETURN p.id",
+      "verified": true
+    },
+    {
+      "id": "expr.redundant-pred",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "expr.transitive-pred",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "expr.in-list",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "expr.like-range",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "expr.range-merge",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "expr.case-simplify",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "expr.cast-simplify",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "expr.cse",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "expr.arith-simplify",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "expr.monotonic",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "expr.param-fold",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "expr.date-extract-range",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "expr.spatial-index",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "expr.decimal-reduce",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "expr.gc-substitute",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-project",
+      "support": "partial",
+      "name": "Recognize grouping filters through projections",
+      "where": [
+        "src/optimizer/group_key_predicate_push_down_optimizer.cpp:findAggregateThroughProjections",
+        "src/optimizer/group_key_predicate_push_down_optimizer.cpp:pushPredicate"
+      ],
+      "summary": "Walks through compatible projections to move grouping-key predicates toward the aggregate input.",
+      "conditions": "The intervening operators and expressions must be supported.",
+      "example": "// Push a filter on a projected grouping key through WITH to the aggregate input.",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-join",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-agg",
+      "support": "full",
+      "name": "Grouping-key predicate pushdown",
+      "where": [
+        "src/optimizer/group_key_predicate_push_down_optimizer.cpp:tryRewriteFilter",
+        "src/optimizer/group_key_predicate_push_down_optimizer.cpp:isComposedFromGroupKeys"
+      ],
+      "summary": "Moves eligible WITH filters below aggregation when they refer only to grouping keys.",
+      "conditions": "Preserves filters that depend on aggregate values at the original level.",
+      "example": "MATCH (p:Person) WITH p.city AS city, count(*) AS n WHERE city = 'Paris' RETURN city, n",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-setop",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-window",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-scan",
+      "support": "full",
+      "name": "Scan predicates and index fallback",
+      "where": [
+        "src/optimizer/filter_push_down_optimizer.cpp:visitScanNodeTableReplace",
+        "src/optimizer/filter_push_down_optimizer.cpp:visitTableFunctionCallReplace"
+      ],
+      "summary": "Pushes eligible restrictions to node scans or scan functions. Single-table primary-key restrictions can become indexed scans.",
+      "conditions": "Depends on the expressions, scan type and available indexes.",
+      "example": "MATCH (p:Person) WHERE p.id = 7 RETURN p.name",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-cte",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "pred.pullup",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "pred.join-derive",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "pred.reorder",
+      "support": "partial",
+      "name": "Statistics-aware filter placement",
+      "where": [
+        "src/optimizer/filter_push_down_optimizer.cpp:appendFiltersStatsAware",
+        "src/planner/join_order/cardinality_estimator.cpp:estimateFilter"
+      ],
+      "summary": "Orders eligible filters using estimated selectivity before appending them.",
+      "conditions": "Uses the statistics-aware filter path and available estimates.",
+      "example": "// Apply the more selective recognized predicate before a less selective filter.",
+      "verified": true
+    },
+    {
+      "id": "pred.or-expansion",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "pred.security-barrier",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "proj.prune",
+      "support": "full",
+      "name": "Projection pushdown and payload pruning",
+      "where": [
+        "src/optimizer/projection_push_down_optimizer.cpp:pruneExpressions",
+        "src/optimizer/projection_push_down_optimizer.cpp:visitHashJoin",
+        "src/optimizer/projection_push_down_optimizer.cpp:visitPathPropertyProbe"
+      ],
+      "summary": "Tracks used expressions and prunes operator payloads, including eligible path-property payloads.",
+      "conditions": "An expression needed by downstream operators remains in scope.",
+      "example": "MATCH (p:Person)-[:Knows]->(q:Person) RETURN q.name",
+      "verified": true
+    },
+    {
+      "id": "proj.merge",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "proj.late-mat",
+      "support": "full",
+      "name": "Late property fetch",
+      "where": [
+        "src/planner/plan/plan_single_query.cpp:planLatePropertyFetch",
+        "test/test_files/optimizer/late_property_fetch.test"
+      ],
+      "summary": "Defers eligible output properties, then fetches them for retained node IDs via lookup or a masked fetch join.",
+      "conditions": "Fires for eligible properties after selective operations. Single-table lookup and scan-and-join paths have separate guards.",
+      "example": "// Keep node IDs through a selective query part and fetch its wide output property afterward.",
+      "verified": true
+    },
+    {
+      "id": "proj.unused-cte",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "proj.expr-pushdown",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "proj.nested-field-prune",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "proj.cached-properties",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "subq.exists-semijoin",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "subq.notexists-antijoin",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "subq.scalar-decorrelate",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "subq.lateral-decorrelate",
+      "support": "partial",
+      "name": "Accumulated correlated plans",
+      "where": [
+        "src/planner/plan/plan_subquery.cpp:planSubquery",
+        "src/optimizer/correlated_subquery_unnest_solver.cpp:solveAccHashJoin"
+      ],
+      "summary": "Plans supported correlations via distinct expression scans over accumulated outer values and joins the results back.",
+      "conditions": "Covers supported Cypher correlation patterns.",
+      "example": "MATCH (p:Person) OPTIONAL MATCH (p)-[:Knows]->(q:Person) RETURN p.id, q.id",
+      "verified": true
+    },
+    {
+      "id": "subq.uncorrelated-once",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "subq.cache",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "subq.magic-decorrelate",
+      "support": "partial",
+      "name": "Seed expansion with distinct outer property keys",
+      "where": [
+        "src/planner/plan/plan_subquery.cpp:tryPlanScalarSeededChain",
+        "src/planner/plan/plan_subquery.cpp:tryPlanPropertySeededChain"
+      ],
+      "summary": "Builds a supported expansion from deduplicated outer binding values, then joins the result back.",
+      "conditions": "Requires the scalar- or property-seeded pattern and a recognized lookup anchor.",
+      "example": "// DISTINCT outer key values feed a PK lookup and a chain of extends.",
+      "verified": true
+    },
+    {
+      "id": "subq.any-all",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "subq.exists-limit",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "subq.mark-join",
+      "support": "full",
+      "name": "EXISTS mark join",
+      "where": [
+        "src/planner/plan/plan_subquery.cpp:planSubquery",
+        "src/planner/plan/append_join.cpp"
+      ],
+      "summary": "Computes an existence marker for eligible subqueries, preserving the outer bindings.",
+      "conditions": "Correlated plans use the available join keys and accumulation path.",
+      "example": "MATCH (p:Person) RETURN EXISTS { MATCH (p)-[:Knows]->() } AS hasFriend",
+      "verified": true
+    },
+    {
+      "id": "subq.unnest-uncollect",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "subq.checked-output",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "subq.delim-elim",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "subq.batched-apply",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "subq.or-apply-multiplexer",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "subq.correlate-topn-to-rank",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-table-pullout",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-firstmatch",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-loosescan",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-dupsweedout",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-materialization",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "subq.in-to-exists",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "subq.mat-vs-exists",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "subq.table-to-derived",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "subq.hashed-subplan",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "merge.view",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "merge.cte-inline",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "merge.setop-flatten",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "merge.cte-reuse",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "merge.sql-function-inline",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "join.elim-fk",
+      "support": "partial",
+      "name": "Remove redundant node scans",
+      "where": [
+        "src/optimizer/remove_unnecessary_join_optimizer.cpp:visitHashJoinReplace",
+        "src/optimizer/remove_unnecessary_join_optimizer.cpp:keptSideKeysCanBeNull"
+      ],
+      "summary": "Removes an inner join to a redundant node-ID scan when the surviving side already guarantees those node identities.",
+      "conditions": "The retained key cannot be NULL and the removable scan must meet the rule's full-scan restrictions.",
+      "example": "// An edge expansion already supplies the endpoint ID. A redundant identity-only node scan can disappear.",
+      "verified": true
+    },
+    {
+      "id": "join.elim-outer-unique",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "join.elim-self",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "join.outer-to-inner",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "join.full-to-left",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "join.semi-reduce",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "join.empty-prune",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "join.cross-to-inner",
+      "support": "full",
+      "name": "Cross product to equijoin",
+      "where": [
+        "src/optimizer/filter_push_down_optimizer.cpp:visitCrossProductReplace"
+      ],
+      "summary": "Uses supported equality conditions spanning two inputs to replace a cross product with an inner hash join.",
+      "conditions": "The extracted conditions must compare expressions from opposite inputs.",
+      "example": "MATCH (a:Person), (b:Person) WHERE a.city = b.city RETURN a.id, b.id",
+      "verified": true
+    },
+    {
+      "id": "join.redundant-distinct",
+      "support": "partial",
+      "name": "Drop DISTINCT on a multiplicity-one scan",
+      "where": [
+        "src/optimizer/remove_unnecessary_distinct_optimizer.cpp:isRedundantDistinct"
+      ],
+      "summary": "Removes DISTINCT when every key is a primary key or internal ID and input multiplicity is proven one.",
+      "conditions": "The proof covers a narrow non-multiplying operator chain above a node scan or lookup.",
+      "example": "MATCH (p:Person) RETURN DISTINCT p.id // id is the node primary key",
+      "verified": true
+    },
+    {
+      "id": "join.single-row-values",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "join.self-join-to-aggregate",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "join.const-table",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "join.inner-unique",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "order.dp",
+      "support": "full",
+      "name": "Subquery graph plan enumeration",
+      "where": [
+        "src/planner/plan/plan_join_order.cpp:planLevelExactly",
+        "src/planner/subplans_table.cpp"
+      ],
+      "summary": "Builds candidate subplans bottom-up by matched subgraph and compares their costs.",
+      "conditions": "Exact search is bounded by plan level and the plan budget.",
+      "example": "MATCH (a:Person)-[:Knows]->(b)-[:Knows]->(c) RETURN c.id",
+      "verified": true
+    },
+    {
+      "id": "order.greedy",
+      "support": "partial",
+      "name": "Restricted enumeration for larger patterns",
+      "where": [
+        "src/planner/plan/plan_join_order.cpp:planLevelApproximately"
+      ],
+      "summary": "Above the exact-search cutoff, joins a single level-one plan to a larger candidate.",
+      "conditions": "Applies beyond the exact enumeration level.",
+      "example": "// Large MATCH: grow retained partial plans by one component.",
+      "verified": true
+    },
+    {
+      "id": "order.genetic",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "order.outer-reorder",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "order.bushy",
+      "support": "full",
+      "name": "Bushy MATCH join enumeration",
+      "where": [
+        "src/planner/plan/plan_join_order.cpp:planLevelExactly",
+        "src/planner/plan/plan_join_order.cpp:planInnerJoin"
+      ],
+      "summary": "The exact search considers partitions with multiple relations on both sides.",
+      "conditions": "Within the bounded exact search on connected patterns.",
+      "example": "// A multi-edge MATCH can join two independently planned subgraphs.",
+      "verified": true
+    },
+    {
+      "id": "order.cardinality",
+      "support": "full",
+      "name": "Node, relationship and filter estimates",
+      "where": [
+        "src/planner/join_order/cardinality_estimator.cpp:estimateFilter",
+        "src/planner/join_order/cardinality_estimator.cpp:getOneHopExtensionRate",
+        "src/planner/join_order/cost_model.cpp:computeExtendCost"
+      ],
+      "summary": "Estimates node domains, predicate selectivity and hop expansion rates to compare candidate plans.",
+      "conditions": "Uses available statistics and fallback estimates.",
+      "example": "// Compare extending a small filtered anchor with scanning another part of the pattern.",
+      "verified": true
+    },
+    {
+      "id": "order.hints",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "order.graph-simplify",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "phys.join-algo",
+      "support": "full",
+      "name": "Hash, adjacency and multiway intersection candidates",
+      "where": [
+        "src/planner/plan/plan_join_order.cpp:tryPlanINLJoin",
+        "src/planner/plan/plan_join_order.cpp:planInnerHashJoin",
+        "src/planner/plan/plan_join_order.cpp:planWCOJoin"
+      ],
+      "summary": "Considers hash joins, adjacency-index nested-loop extension and multiway intersection for eligible shapes.",
+      "conditions": "Adjacency-based alternatives require compatible join keys and edge directions.",
+      "example": "MATCH (a:Person)-[:Knows]->(b)-[:Knows]->(c), (a)-[:Knows]->(c) RETURN a.id",
+      "verified": true
+    },
+    {
+      "id": "phys.build-side",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "phys.runtime-filter",
+      "support": "full",
+      "name": "Sideways information passing with semi masks",
+      "where": [
+        "src/optimizer/acc_hash_join_optimizer.cpp:visitHashJoin",
+        "src/optimizer/acc_hash_join_optimizer.cpp:visitIntersect",
+        "src/processor/operator/semi_masker.cpp"
+      ],
+      "summary": "Builds node-ID masks on one side of a plan and applies them to eligible scans or traversal on the other.",
+      "conditions": "Semi masks must be enabled and a legal consumer and direction must be available.",
+      "example": "// Restrict the probe-side node scan to IDs seen on the build side.",
+      "verified": true,
+      "default": "config: enable_semi_mask"
+    },
+    {
+      "id": "phys.partitionwise",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "phys.bka-mrr",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "phys.memoize",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "phys.parallel",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "phys.adaptive",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "phys.vectorize",
+      "support": "full",
+      "name": "Vectorized execution",
+      "where": [
+        "src/processor/operator/filter.cpp",
+        "src/processor/operator/hash_join/hash_join_probe.cpp",
+        "src/include/common/vector/value_vector.h"
+      ],
+      "summary": "Uses column vectors and selection vectors for batched expression evaluation and matching.",
+      "conditions": "Vectorized physical operators use flat or unflat groups as needed.",
+      "example": "// Filter a batch of age values and pass the surviving positions to the next operator.",
+      "verified": true
+    },
+    {
+      "id": "phys.factorized-rows",
+      "support": "full",
+      "name": "Factorized schema and selective flattening",
+      "where": [
+        "src/optimizer/factorization_rewriter.cpp:visitHashJoin",
+        "src/optimizer/factorization_rewriter.cpp:visitExtend",
+        "src/optimizer/factorization_rewriter.cpp:appendFlattenIfNecessary",
+        "src/planner/operator/schema.cpp"
+      ],
+      "summary": "Keeps independent groups of values grouped under shared bindings and inserts Flatten where an operator needs flat values.",
+      "conditions": "Depends on the group dependencies and the next operator's key or expression requirements.",
+      "example": "MATCH (a:Person)-[:Knows]->(b), (a)-[:Likes]->(c) RETURN a.id, b.id, c.id\n// Keep neighbor groups factorized until their combinations are needed.",
+      "verified": true
+    },
+    {
+      "id": "phys.distribution",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "phys.perfect-hash-agg",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "phys.perfect-hash-join",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "phys.inequality-join",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "phys.asof-join",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "phys.compressed-materialization",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "phys.stats-range-partitioning",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "phys.multiple-input",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "phys.deadlock-breakup",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "phys.async-udf",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "phys.secondary-engine",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "phys.hash-skew",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "phys.materialize-inner",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "agg.eager",
+      "support": "partial",
+      "name": "Staged DISTINCT counts over left-join chains",
+      "where": [
+        "src/planner/plan/plan_subquery.cpp:tryPreAggregateDistinctLeftChain"
+      ],
+      "summary": "Pre-aggregates recognized DISTINCT counts before later independent OPTIONAL branches multiply rows.",
+      "conditions": "The grouped keys and distinct sets must satisfy the restricted left-chain rewrite.",
+      "example": "// Count distinct neighbors for independent OPTIONAL branches before the later branch fans out.",
+      "verified": true
+    },
+    {
+      "id": "agg.pullup",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "agg.two-phase",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-split",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-reduce",
+      "support": "full",
+      "name": "Primary-key dependent aggregation keys",
+      "where": [
+        "src/optimizer/agg_key_dependency_optimizer.cpp:resolveKeysAndDependentKeys",
+        "src/optimizer/agg_key_dependency_optimizer.cpp:visitAggregate"
+      ],
+      "summary": "Separates properties determined by a node key from the actual aggregation keys.",
+      "conditions": "Depends on the expressions identifying a supported primary or internal node key and its properties.",
+      "example": "MATCH (p:Person)-[:Knows]->() RETURN p.id, p.name, count(*)",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-elim",
+      "support": "partial",
+      "name": "Distinct elimination on unique node keys",
+      "where": [
+        "src/optimizer/remove_unnecessary_distinct_optimizer.cpp:isRedundantDistinct",
+        "test/test_files/optimizer/remove_unnecessary_distinct.test"
+      ],
+      "summary": "Bypasses DISTINCT on each node's unique key when no intervening operator can multiply rows.",
+      "conditions": "Requires supported unique key expressions and single-result-per-key input.",
+      "example": "MATCH (p:Person) RETURN DISTINCT p.id",
+      "verified": true
+    },
+    {
+      "id": "agg.minmax-index",
+      "support": "partial",
+      "name": "Relationship count fast path",
+      "where": [
+        "src/optimizer/count_rel_table_optimizer.cpp:visitAggregateReplace",
+        "src/processor/operator/scan/count_rel_table.cpp"
+      ],
+      "summary": "Specializes eligible relationship counts using stored relationship counts or adjacency information.",
+      "conditions": "Restricted to recognized relationship counts with compatible filters and scan shape.",
+      "example": "MATCH ()-[r:Knows]->() RETURN count(r)",
+      "verified": true
+    },
+    {
+      "id": "agg.reuse",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-to-groupby",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "agg.grouping-sets",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "agg.filter-extract",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "agg.streaming",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "agg.const-keys",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "agg.reduce-functions",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "agg.merge-stacked",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "agg.measures",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "agg.domain-restriction",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "agg.function-rewrite",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "agg.scalar-aggregate-merge",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-top-key",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "agg.limited-distinct",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-shared-state",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "sort.elim",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "sort.limit-pushdown",
+      "support": "partial",
+      "name": "Limit metadata passed toward supported scans",
+      "where": [
+        "src/optimizer/limit_push_down_optimizer.cpp:visitOperator"
+      ],
+      "summary": "Passes finite row demand through compatible operators to eligible table functions, DISTINCT and a guarded recursive expand.",
+      "conditions": "The supported operator chain must preserve the limit semantics.",
+      "example": "MATCH (p:Person) RETURN DISTINCT p.age LIMIT 10\n// The DISTINCT operator can stop after ten distinct groups.",
+      "verified": true
+    },
+    {
+      "id": "sort.topn",
+      "support": "full",
+      "name": "Top-K operator",
+      "where": [
+        "src/optimizer/top_k_optimizer.cpp:visitLimitReplace",
+        "src/processor/operator/order_by/top_k.cpp"
+      ],
+      "summary": "Folds SKIP and LIMIT into a qualifying ORDER BY and uses a bounded Top-K operator.",
+      "conditions": "The operator chain must match the rule's projection and multiplicity guards.",
+      "example": "MATCH (p:Person) RETURN p.age ORDER BY p.age DESC LIMIT 10",
+      "verified": true
+    },
+    {
+      "id": "sort.incremental",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "sort.subquery-drop",
+      "support": "partial",
+      "name": "Remove ORDER BY consumed by COUNT",
+      "where": [
+        "src/optimizer/remove_unnecessary_order_by_optimizer.cpp:tryRemoveOrderByFromAggregate"
+      ],
+      "summary": "Skips an unobserved sort below a global COUNT. An associated row cap still determines the count.",
+      "conditions": "Only a supported count aggregate with no intervening filter qualifies.",
+      "example": "MATCH (p:Person) WITH p ORDER BY p.age LIMIT 10 RETURN count(*)",
+      "verified": true
+    },
+    {
+      "id": "sort.key-reduce",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "sort.interesting-orders-fsm",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "sort.ordered-append",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "setop.union-distinct",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "setop.intersect-except-join",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "setop.merge",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "setop.agg-pushdown",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "setop.join-distribute",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "setop.to-filter",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "setop.union-streaming",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "win.merge",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "win.topn",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "win.to-agg",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "win.prune",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "win.sum-to-sum0",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "win.join-pushdown",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "win.row-number-virtual-column",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "win.frame-optimize",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "access.index-scan",
+      "support": "full",
+      "name": "Primary and secondary node index scans",
+      "where": [
+        "src/optimizer/filter_push_down_optimizer.cpp:visitScanNodeTableReplace",
+        "src/processor/operator/scan/primary_key_scan_node_table.cpp"
+      ],
+      "summary": "Plans key seeks and eligible secondary index scans for recognized restrictions.",
+      "conditions": "The key or index and predicate shape must match.",
+      "example": "MATCH (p:Person) WHERE p.id = 7 RETURN p.name",
+      "verified": true
+    },
+    {
+      "id": "access.index-only",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "access.bitmap",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "access.skip-scan",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "access.icp",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "access.partition-prune",
+      "support": "full",
+      "name": "Node-table partition pruning",
+      "where": [
+        "src/optimizer/partition_pruning.cpp:prunePartitions"
+      ],
+      "summary": "Narrows a partitioned node scan to partitions compatible with recognized restrictions.",
+      "conditions": "Uses the partition scheme and supported static comparisons.",
+      "example": "// A recognized equality on the node partition key routes the scan to one partition.",
+      "verified": true
+    },
+    {
+      "id": "access.zonemap",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "access.sample",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "access.row-group-reorder",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "access.remote-pushdown",
+      "support": "partial",
+      "name": "Foreign scan and join pushdown",
+      "where": [
+        "src/optimizer/filter_push_down_optimizer.cpp:visitTableFunctionCallReplace",
+        "src/optimizer/foreign_join_push_down_optimizer.cpp:visitHashJoinReplace"
+      ],
+      "summary": "Pushes supported predicates and compatible joins into foreign sources.",
+      "conditions": "Requires a compatible connector and matching scan/query shapes.",
+      "example": "// Join eligible attached tables through one source query.",
+      "verified": true
+    },
+    {
+      "id": "access.agg-pushdown",
+      "support": "partial",
+      "name": "Push aggregate over compatible foreign scans",
+      "where": [
+        "src/optimizer/foreign_join_push_down_optimizer.cpp:visitAggregateReplace"
+      ],
+      "summary": "Folds supported aggregation into a foreign source query.",
+      "conditions": "The connector and aggregate expressions must support the generated query.",
+      "example": "// Execute a supported GROUP BY at the attached source.",
+      "verified": true
+    },
+    {
+      "id": "access.derived-keys",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "access.index-extensions",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "access.fulltext",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "access.search-index",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "access.constraint-exclusion",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "access.partial-index",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "access.tid-scan",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "mat.mv-rewrite",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "mat.subplan-reuse",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "mat.result-cache",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "mat.plan-cache",
+      "support": "partial",
+      "name": "Named prepared statements",
+      "where": [
+        "src/main/client_context.cpp:containsStatement"
+      ],
+      "summary": "Keeps explicitly prepared statements available by name.",
+      "conditions": "Requires use of the prepared-statement API.",
+      "example": "// Prepare a parameterized MATCH and execute it with different bindings.",
+      "verified": true
+    },
+    {
+      "id": "mat.partial",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "mat.lattice-tiles",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "mat.batch-rollup",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "mat.sink-coalesce",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "mat.residual-agg-factor",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "mat.param-sink",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "mat.stream-semijoin",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "mat.scan-reuse-union",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "rec.semi-naive",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "rec.pred-pushdown",
+      "support": "partial",
+      "summary": "Builds a node mask from a supported path-node predicate and passes it to the recursive expand.",
+      "verified": true,
+      "name": "Recursive path-node mask",
+      "where": [
+        "src/planner/plan/append_extend.cpp:appendRecursiveExtend",
+        "test/test_files/shortest_path/shortest_path_node_filter.test"
+      ],
+      "conditions": "The predicate is attached to the recursive relationship pattern and is eligible for a path-node mask.",
+      "example": "MATCH (a:Person {id: 7})-[:Knows* SHORTEST 1..3 (r, n | WHERE n.age >= 30)]->(b) RETURN b.id"
+    },
+    {
+      "id": "rec.magic-sets",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "rec.reach",
+      "support": "partial",
+      "name": "Count reachable endpoints directly",
+      "where": [
+        "src/optimizer/count_rel_table_optimizer.cpp:tryRewriteReachableCount",
+        "src/processor/operator/scan/reachable_count.cpp"
+      ],
+      "summary": "Replaces eligible bounded recursive DISTINCT endpoint counts with a specialized reachable-count operator.",
+      "conditions": "The direct count rule needs a primary-key anchored source, WALK semantics, and a supported bounded traversal on suitable storage.",
+      "example": "MATCH (p:Person {id: 7})-[:Knows*1..3]->(q:Person) RETURN count(DISTINCT q)",
+      "verified": true
+    },
+    {
+      "id": "rec.direction",
+      "support": "partial",
+      "summary": "The planner can seed a recursive expansion from either eligible endpoint and reverse reconstructed path order when needed.",
+      "verified": true,
+      "name": "Choose the recursive expansion direction",
+      "where": [
+        "src/planner/plan/plan_join_order.cpp:appendExtend",
+        "src/planner/plan/append_extend.cpp:appendRecursiveExtend"
+      ],
+      "conditions": "The chosen direction must be supported by the bound endpoint and the edge pattern.",
+      "example": "MATCH p=(a:Person)-[:Knows*1..3]->(b:Person {id: 9}) RETURN p"
+    },
+    {
+      "id": "rec.unroll",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "rec.cycle-elide",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "rec.using-key",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "rec.late-mat",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "rec.distinct",
+      "support": "partial",
+      "name": "Distinct endpoint count during reachability",
+      "where": [
+        "src/optimizer/count_rel_table_optimizer.cpp:tryRewriteReachableCount",
+        "src/optimizer/count_rel_table_optimizer.cpp:tryRewriteGroupedReachableCount"
+      ],
+      "summary": "Uses specialized reachability operators when the returned aggregate observes endpoint sets.",
+      "conditions": "Requires a recognized distinct or grouped reachable-count shape.",
+      "example": "// Count each reachable destination once without returning the paths.",
+      "verified": true
+    },
+    {
+      "id": "rec.schema-shape-reduce",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "rec.key-state-join",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "rec.invariant-build-side",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "graph.anchor",
+      "support": "full",
+      "name": "Costed anchor choice with lookup scans",
+      "where": [
+        "src/planner/plan/plan_join_order.cpp:planNodeScan",
+        "src/optimizer/filter_push_down_optimizer.cpp:visitScanNodeTableReplace"
+      ],
+      "summary": "Considers where to start an expansion and can turn a selective node predicate into a key or index scan.",
+      "conditions": "Depends on available keys and estimates.",
+      "example": "MATCH (a:Person {id: 7})-[:Knows]->(b:Person) RETURN b.id",
+      "verified": true
+    },
+    {
+      "id": "graph.expand-order",
+      "support": "full",
+      "name": "Costed traversal order",
+      "where": [
+        "src/planner/plan/plan_join_order.cpp:tryPlanINLJoin",
+        "src/planner/plan/plan_join_order.cpp:planLevelExactly",
+        "src/planner/join_order/cost_model.cpp:computeExtendCost"
+      ],
+      "summary": "Compares alternative extension orders and eligible directions as it enumerates graph subplans.",
+      "conditions": "The candidate must have a valid bound endpoint and direction.",
+      "example": "MATCH (a:Person)-[:Knows]->(b)-[:Knows]->(c:Person {id: 9}) RETURN a.id",
+      "verified": true
+    },
+    {
+      "id": "graph.expand-into",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "graph.varlength-prune",
+      "support": "partial",
+      "name": "Destination-only shortest paths",
+      "where": [
+        "src/function/gds/ssp_destinations.cpp",
+        "src/optimizer/projection_push_down_optimizer.cpp:visitPathPropertyProbe"
+      ],
+      "summary": "An endpoint-only shortest path can track destinations without reconstructing each path.",
+      "conditions": "A path value must be unobserved and the destination-only algorithm must be supported.",
+      "example": "MATCH (a:Person {id: 7})-[:Knows* SHORTEST 1..3]->(b) RETURN b.id",
+      "verified": true
+    },
+    {
+      "id": "graph.shortest-path",
+      "support": "full",
+      "name": "Shortest-path algorithms and bidirectional search",
+      "where": [
+        "src/function/gds/bidirectional_sp.cpp",
+        "src/function/gds/ssp_paths.cpp",
+        "src/function/gds/asp_paths.cpp",
+        "src/function/gds/wsp_paths.cpp"
+      ],
+      "summary": "Includes dedicated single, all, and weighted shortest-path algorithms and a bidirectional implementation for supported cases.",
+      "conditions": "Algorithm selection depends on endpoints, requested path semantics and filters.",
+      "example": "MATCH p=(a:Person {id: 7})-[:Knows* SHORTEST 1..3]->(b:Person {id: 9}) RETURN p",
+      "verified": true
+    },
+    {
+      "id": "graph.label-infer",
+      "support": "full",
+      "summary": "Intersects candidate node and relationship tables with the endpoint types declared by the pattern’s relationship tables.",
+      "verified": true,
+      "name": "Prune labels using relationship endpoints",
+      "where": [
+        "src/binder/query/query_graph_label_analyzer.cpp:pruneLabel",
+        "src/binder/query/query_graph_label_analyzer.cpp:pruneNode"
+      ],
+      "conditions": "Uses catalog topology for supported non-recursive hops.",
+      "example": "MATCH (p:Person)-[:WorksAt]->(c) RETURN c.id\n// Restrict c to Company if WorksAt can only target Company."
+    },
+    {
+      "id": "graph.rel-uniqueness",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "graph.count-store",
+      "support": "partial",
+      "name": "Specialized relationship count",
+      "where": [
+        "src/optimizer/count_rel_table_optimizer.cpp:visitAggregateReplace",
+        "src/processor/operator/scan/count_rel_table.cpp"
+      ],
+      "summary": "Uses a count operator for eligible edge patterns without constructing every relationship row.",
+      "conditions": "Eligibility depends on the relationship pattern and what the count observes.",
+      "example": "MATCH ()-[r:Knows]->() RETURN count(r)",
+      "verified": true
+    },
+    {
+      "id": "graph.optional-elim",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "graph.eager",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "graph.triadic",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "graph.filter-into-expand",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "graph.matrix-traverse",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "graph.or-leaf",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "graph.cartesian-to-join",
+      "support": "full",
+      "name": "Cross product to value hash join",
+      "where": [
+        "src/optimizer/filter_push_down_optimizer.cpp:visitCrossProductReplace"
+      ],
+      "summary": "Builds a hash join instead of pairing all node rows before evaluating an equality.",
+      "conditions": "Requires a recognized equijoin predicate spanning the two inputs.",
+      "example": "MATCH (a:Person), (b:Person) WHERE a.city = b.city RETURN a.id, b.id",
+      "verified": true
+    },
+    {
+      "id": "graph.ordered",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "graph.cypher-to-sql",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "graph.split-trail",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "graph.undirected-union",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "graph.edge-multiplicity-collapse",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "graph.edge-bind-elide",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "graph.path-mat-elide",
+      "support": "full",
+      "name": "Select destination-only recursive output",
+      "where": [
+        "src/optimizer/projection_push_down_optimizer.cpp:visitPathPropertyProbe",
+        "src/function/gds/ssp_destinations.cpp"
+      ],
+      "summary": "Skips path reconstruction for eligible shortest-path queries that only need the destination.",
+      "conditions": "Returning the path or inspecting path data keeps materialization.",
+      "example": "MATCH (a:Person {id: 7})-[:Knows* SHORTEST 1..3]->(b) RETURN b.id",
+      "verified": true
+    },
+    {
+      "id": "graph.anonymous-chain-fuse",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "graph.optional-traverse-fuse",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "graph.cartesian-index-seek",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "graph.id-seek",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "graph.redundant-label-check",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "graph.varlen-anchor-promotion",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "graph.delta-mxm",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "graph.degree-lookup",
+      "support": "full",
+      "name": "Degree operators for counts and Top-K",
+      "where": [
+        "src/optimizer/count_rel_table_optimizer.cpp:tryRewriteDegreeTopK",
+        "src/processor/operator/scan/rel_degree_table.cpp"
+      ],
+      "summary": "Uses relationship degree scans for eligible grouped counts and degree Top-K shapes.",
+      "conditions": "The rule checks edge direction, grouping, ordering and limit shape.",
+      "example": "MATCH (p:Person)-[:Knows]->() RETURN p.id, count(*) AS n ORDER BY n DESC LIMIT 5",
+      "verified": true
+    },
+    {
+      "id": "graph.qpp-to-varexpand",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "graph.qpp-boundary-predicates",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "graph.label-scan-join",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "graph.multi-label-scan",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "graph.bfs-depth-reuse",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "graph.selective-path-nfa",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "graph.shortest-fixed-length",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "graph.merge-specialize",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "graph.limit-before-count",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "graph.collect-distinct",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "graph.into-vs-all-heuristic",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "graph.tx-batching",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "stream.changelog-infer",
+      "support": "n/a",
+      "summary": "The reviewed embedded graph planner has no continuous-query planning layer.",
+      "verified": true
+    },
+    {
+      "id": "stream.upsert-key",
+      "support": "n/a",
+      "summary": "The reviewed embedded graph planner has no continuous-query planning layer.",
+      "verified": true
+    },
+    {
+      "id": "stream.minibatch",
+      "support": "n/a",
+      "summary": "The reviewed embedded graph planner has no continuous-query planning layer.",
+      "verified": true
+    },
+    {
+      "id": "stream.local-global",
+      "support": "n/a",
+      "summary": "The reviewed embedded graph planner has no continuous-query planning layer.",
+      "verified": true
+    },
+    {
+      "id": "stream.split-distinct",
+      "support": "n/a",
+      "summary": "The reviewed embedded graph planner has no continuous-query planning layer.",
+      "verified": true
+    },
+    {
+      "id": "stream.window-agg",
+      "support": "n/a",
+      "summary": "The reviewed embedded graph planner has no continuous-query planning layer.",
+      "verified": true
+    },
+    {
+      "id": "stream.window-join",
+      "support": "n/a",
+      "summary": "The reviewed embedded graph planner has no continuous-query planning layer.",
+      "verified": true
+    },
+    {
+      "id": "stream.temporal-join",
+      "support": "n/a",
+      "summary": "The reviewed embedded graph planner has no continuous-query planning layer.",
+      "verified": true
+    },
+    {
+      "id": "stream.dedup",
+      "support": "n/a",
+      "summary": "The reviewed embedded graph planner has no continuous-query planning layer.",
+      "verified": true
+    },
+    {
+      "id": "stream.topn",
+      "support": "n/a",
+      "summary": "The reviewed embedded graph planner has no continuous-query planning layer.",
+      "verified": true
+    },
+    {
+      "id": "stream.watermark-pushdown",
+      "support": "n/a",
+      "summary": "The reviewed embedded graph planner has no continuous-query planning layer.",
+      "verified": true
+    },
+    {
+      "id": "stream.state-ttl",
+      "support": "n/a",
+      "summary": "The reviewed embedded graph planner has no continuous-query planning layer.",
+      "verified": true
+    },
+    {
+      "id": "stream.multi-join",
+      "support": "n/a",
+      "summary": "The reviewed embedded graph planner has no continuous-query planning layer.",
+      "verified": true
+    },
+    {
+      "id": "stream.subplan-reuse",
+      "support": "n/a",
+      "summary": "The reviewed embedded graph planner has no continuous-query planning layer.",
+      "verified": true
+    },
+    {
+      "id": "stream.async-lookup",
+      "support": "n/a",
+      "summary": "The reviewed embedded graph planner has no continuous-query planning layer.",
+      "verified": true
+    },
+    {
+      "id": "stream.incremental",
+      "support": "n/a",
+      "summary": "The reviewed embedded graph planner has no continuous-query planning layer.",
+      "verified": true
+    },
+    {
+      "id": "stream.append-only-promotion",
+      "support": "n/a",
+      "summary": "The reviewed embedded graph planner has no continuous-query planning layer.",
+      "verified": true
+    },
+    {
+      "id": "stream.changelog-normalize-pushdown",
+      "support": "n/a",
+      "summary": "The reviewed embedded graph planner has no continuous-query planning layer.",
+      "verified": true
+    },
+    {
+      "id": "stream.ndu-resolve",
+      "support": "n/a",
+      "summary": "The reviewed embedded graph planner has no continuous-query planning layer.",
+      "verified": true
+    },
+    {
+      "id": "stream.join-state-layout",
+      "support": "n/a",
+      "summary": "The reviewed embedded graph planner has no continuous-query planning layer.",
+      "verified": true
+    },
+    {
+      "id": "stream.duplicate-changes",
+      "support": "n/a",
+      "summary": "The reviewed embedded graph planner has no continuous-query planning layer.",
+      "verified": true
+    },
+    {
+      "id": "stream.temporal-sort",
+      "support": "n/a",
+      "summary": "The reviewed embedded graph planner has no continuous-query planning layer.",
+      "verified": true
+    },
+    {
+      "id": "stream.window-tvf-fusion",
+      "support": "n/a",
+      "summary": "The reviewed embedded graph planner has no continuous-query planning layer.",
+      "verified": true
+    },
+    {
+      "id": "stream.early-late-fire",
+      "support": "n/a",
+      "summary": "The reviewed embedded graph planner has no continuous-query planning layer.",
+      "verified": true
+    },
+    {
+      "id": "cost.histograms",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "cost.extended-stats",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "cost.feedback",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "cost.framework",
+      "support": "full",
+      "name": "Rule pipeline over costed graph plans",
+      "where": [
+        "src/optimizer/optimizer.cpp:optimize",
+        "src/planner/plan/plan_join_order.cpp:planLevel"
+      ],
+      "summary": "Plans MATCH with a costed search, then runs an ordered sequence of logical rewrites.",
+      "conditions": "The optional logical rules depend on enable_plan_optimizer.",
+      "example": "EXPLAIN LOGICAL MATCH (a:Person)-[:Knows]->(b:Person) RETURN b.id",
+      "verified": true,
+      "default": "config: enable_plan_optimizer"
+    },
+    {
+      "id": "cost.metadata",
+      "support": "full",
+      "name": "Factorized schema and uniqueness facts",
+      "where": [
+        "src/planner/operator/schema.cpp",
+        "src/optimizer/agg_key_dependency_optimizer.cpp:resolveKeysAndDependentKeys",
+        "src/optimizer/remove_unnecessary_distinct_optimizer.cpp:isChildMultiplicityOne"
+      ],
+      "summary": "Tracks expression groups and multiplicity in the plan. Key dependency and multiplicity rules consume plan and catalog facts.",
+      "conditions": "Proofs of uniqueness depend on supported key and plan shapes.",
+      "example": "MATCH (p:Person) RETURN DISTINCT p.id // id is the node primary key",
+      "verified": true
+    },
+    {
+      "id": "cost.proof",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "cost.plan-choice",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "cost.index-dives",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "cost.support-functions",
+      "support": "none",
+      "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    }
+  ],
+  "new_ids": []
+}

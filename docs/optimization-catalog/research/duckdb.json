@@ -1091,6 +1091,12 @@
       "verified": true
     },
     {
+      "id": "phys.factorized-rows",
+      "support": "none",
+      "summary": "The reviewed core planner and vectorized operators use row-aligned data chunks. No factorized join-output rule was found in this revision.",
+      "verified": true
+    },
+    {
       "id": "phys.distribution",
       "support": "n/a",
       "name": "",

@@ -1029,6 +1029,12 @@
       "verified": true
     },
     {
+      "id": "phys.factorized-rows",
+      "support": "none",
+      "summary": "The verified SQL IR and renderers represent relational rows. They do not plan factorized runtime groups.",
+      "verified": true
+    },
+    {
       "id": "phys.distribution",
       "support": "n/a",
       "name": "Distribution / exchange placement: delegated to the target engine",

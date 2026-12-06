@@ -916,6 +916,12 @@
       "verified": true
     },
     {
+      "id": "phys.factorized-rows",
+      "support": "none",
+      "summary": "The reviewed runtime can batch traversal through a frontier matrix, and emits ordinary matched rows. No factorized row-group representation was found.",
+      "verified": true
+    },
+    {
       "id": "phys.distribution",
       "support": "n/a",
       "name": "",

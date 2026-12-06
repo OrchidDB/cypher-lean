@@ -897,6 +897,12 @@
       "verified": true
     },
     {
+      "id": "phys.factorized-rows",
+      "support": "none",
+      "summary": "The reviewed batch and streaming operators, including mini-batch and multi-join paths, have no factorized row-group rewrite.",
+      "verified": true
+    },
+    {
       "id": "phys.distribution",
       "support": "full",
       "name": "Distribution traits, FlinkExpandConversionRule, ForwardHashExchangeProcessor, keyed sink shuffle",

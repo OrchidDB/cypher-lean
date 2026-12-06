@@ -1077,6 +1077,12 @@
       "verified": true
     },
     {
+      "id": "phys.factorized-rows",
+      "support": "none",
+      "summary": "No factorized row-group representation was identified in the reviewed core relational operators or selected adapters.",
+      "verified": true
+    },
+    {
       "id": "phys.distribution",
       "support": "partial",
       "name": "RelDistribution trait + ExchangeRemoveConstantKeysRule + trait pass-through",

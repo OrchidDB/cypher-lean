@@ -26,7 +26,7 @@ const md = markdownIt({ html: true, linkify: true, typographer: false, highlight
 function guessLang(code, systemKey) {
   if (systemKey === "sqlg") return "groovy";
   if (/^\s*(MATCH|OPTIONAL MATCH|CALL|UNWIND|RETURN)\b/im.test(code) && !/^\s*SELECT\b/im.test(code)) return "cypher";
-  if (systemKey === "neo4j" || systemKey === "falkordb") return /\bSELECT\b/i.test(code) ? "sql" : "cypher";
+  if (["neo4j", "falkordb", "ladybug", "age"].includes(systemKey)) return /\bSELECT\b/i.test(code) ? "sql" : "cypher";
   return "sql";
 }
 

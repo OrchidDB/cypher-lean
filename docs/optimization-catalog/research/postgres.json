@@ -1215,6 +1215,15 @@
       "verified": true
     },
     {
+      "id": "phys.factorized-rows",
+      "support": {
+        "15": "none",
+        "16": "none"
+      },
+      "summary": "The reviewed PostgreSQL planner and executor produce tuples through joins. No factorized row-group rewrite was found.",
+      "verified": true
+    },
+    {
       "id": "phys.distribution",
       "support": {
         "15": "n/a",
