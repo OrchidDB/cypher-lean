@@ -70,7 +70,12 @@ PROPOSED_EVENT_TIME = "event_time"
 
 INSERT_TIME_NAMES = (
     "event_time", "occurred_at", "recorded_at", "observed_at", "created_at", "created",
-    "inserted_at", "ts", "timestamp", "received_at", "started_at",
+    "inserted_at", "ts", "timestamp", "received_at", "started_at", "at",
+    "uploaded_at", "completed_at", "verified_at", "acked_at", "cancelled_at",
+    "added_at", "assigned_at", "logged_at", "captured_at", "sent_at", "published_at",
+    "decided_at", "evaluated_at", "detected_at", "queued_at", "arrived_at",
+    "reversed_at", "approved_at", "reviewed_at", "submitted_at", "signed_at",
+    "closed_at", "resolved_at",
 )
 
 TRIGGER_TYPE_INSERT = 1 << 2
@@ -93,7 +98,7 @@ def load_config(path: Path) -> dict[str, Any]:
     if not out.is_absolute():
         out = (base / out).resolve()
     cfg.setdefault("output", {})["dir"] = out
-    for key in ("source", "sink", "flink", "policy", "stats"):
+    for key in ("source", "sink", "flink", "policy", "stats", "rules"):
         cfg.setdefault(key, {})
     return cfg
 
@@ -216,6 +221,7 @@ def _strip_goose_down(text: str) -> str:
 class Workload:
     def __init__(self) -> None:
         self.tables: dict[str, TableInfo] = {}
+        self.views: dict[str, Any] = {}                 # view name -> pg_ast.SelectStmt
         self.functions: dict[str, str] = {}             # name -> body
         self.triggers: list[tuple[str, str, int]] = []  # (table, function, events)
         # (child, child_cols, parent, parent_cols, on_delete, on_update); actions per pg: c/n/d/a/r
@@ -239,6 +245,15 @@ class Workload:
             self._apply_ddl(raw.stmt, path)
 
     def _apply_ddl(self, stmt: Any, path: Path) -> None:
+        if isinstance(stmt, pg_ast.ViewStmt) and stmt.view is not None and isinstance(stmt.query, pg_ast.SelectStmt):
+            self.views[stmt.view.relname] = stmt.query
+            return
+        if isinstance(stmt, pg_ast.DropStmt) and stmt.removeType == pg_enums.ObjectType.OBJECT_VIEW:
+            for obj in stmt.objects or ():
+                names = [_sval(n) for n in obj] if isinstance(obj, (list, tuple)) else [_sval(obj)]
+                if names:
+                    self.views.pop(names[-1], None)
+            return
         if isinstance(stmt, pg_ast.CreateStmt):
             t = TableInfo(name=stmt.relation.relname)
             self.tables[t.name] = t
@@ -738,7 +753,9 @@ def compile_plan(w: Workload, cfg: dict[str, Any]) -> tuple[dict[str, Any], list
         "minAggregateRows": int(policy.get("minAggregateRows", 10000)),
         "maxStreamJoinDepth": int(policy.get("maxStreamJoinDepth", 0)),
         "maxRegularJoinStateRows": int(policy.get("maxRegularJoinStateRows", 0)),
-        "materializeResidualCounts": bool(policy.get("materializeResidualCounts", False)),
+        "materializeResidualCounts": bool(policy.get("materializeResidualCounts", True)),
+        "rollupDependentEntities": bool(policy.get("rollupDependentEntities", False)),
+        "rules": cfg.get("rules") or {},
         "pushTopN": True,
         "mergeDisjunctiveFilters": True,
         "optimizeSql": True,
@@ -772,14 +789,28 @@ def compile_plan(w: Workload, cfg: dict[str, Any]) -> tuple[dict[str, Any], list
         res = optimize_pg_workload_resilient(
             mapping, sqls, config=config, exclude=excluded,
             skip_trivial_pk_lookups=True,
+            views=w.views,
         )
         bad = {
             i for i, r in enumerate(res["residualQueries"])
             if r.lstrip().startswith("-- unrenderable") and i not in excluded
         }
+        rule_report = res.get("ruleReport") or {}
+        rejected_sinks = set(rule_report.get("rejectedSinks") or [])
+        if rejected_sinks:
+            for i, r in enumerate(res["residualQueries"]):
+                if i not in excluded and (set(sink_re.findall(r)) & rejected_sinks):
+                    bad.add(i)
         if not bad:
             break
         excluded |= bad
+    rule_report = res.get("ruleReport") or {}
+    if rule_report.get("mode") == "error" and not rule_report.get("passed", True):
+        msgs = "; ".join(
+            f"[{v.get('rule')}] {v.get('message')}"
+            for v in (rule_report.get("violations") or [])[:10]
+        )
+        raise RuntimeError(f"Streaming rule enforcement failed: {msgs}")
     return res, sqls, excluded
 
 
@@ -850,6 +881,7 @@ def write_outputs(w: Workload, cfg: dict[str, Any], res: dict[str, Any], sqls: l
 
     # Query workload mirror
     residuals: list[str] = res["residualQueries"]
+    optimized_set: set[int] = set(res.get("optimizedQueryIndices") or [])
     qdir = out / "queries"
     by_file: dict[Path, list[tuple[QueryStmt, str]]] = {}
     decisions: list[dict[str, Any]] = []
@@ -862,6 +894,16 @@ def write_outputs(w: Workload, cfg: dict[str, Any], res: dict[str, Any], sqls: l
             by_file.setdefault(q.file, []).append((q, r))
             status = "materialized"
             why = None
+        elif (
+            i in optimized_set
+            and i not in excluded
+            and not r.lstrip().startswith("--")
+            and "sqlc.embed" not in q.sql
+            and r.strip() != q.sql.strip()
+        ):
+            by_file.setdefault(q.file, []).append((q, r))
+            status = "optimized"
+            why = "optimized by SQL optimizer (stays in PostgreSQL)"
         else:
             status = "source"
             why = reasons.get(i) or ("unrenderable serving query" if i in excluded else
@@ -902,6 +944,7 @@ def write_outputs(w: Workload, cfg: dict[str, Any], res: dict[str, Any], sqls: l
             "tableKinds": kinds,
             "queries": len(w.queries),
             "materializedQueries": sum(1 for d in decisions if d["status"] == "materialized"),
+            "optimizedQueries": sum(1 for d in decisions if d["status"] == "optimized"),
             "sinks": len(sinks),
             "capturedTables": captured,
             "temporalJoins": sum(s.get("temporalJoins", 0) for s in sinks),
@@ -910,6 +953,7 @@ def write_outputs(w: Workload, cfg: dict[str, Any], res: dict[str, Any], sqls: l
             "runtimeDmlStatements": w.runtime_dml,
         },
         "sinks": sinks,
+        "ruleReport": res.get("ruleReport"),
         "tables": {
             t.name: {
                 "kind": t.kind,

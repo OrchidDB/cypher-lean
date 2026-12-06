@@ -131,17 +131,31 @@ partial def renderFn (base depth : Nat) (name : String) (args : List Sql.Expr) :
   | "__pg_concat", _, [a, b] => pure s!"({a} || {b})"
   | "__pg_jsonb_text", _, [a, b] => pure s!"({a} ->> {b})"
   | "__pg_jsonb_get", _, [a, b] => pure s!"({a} -> {b})"
+  | "__pg_subscript", _, [a, b] => pure s!"({a})[{b}]"
+  | "__flink_cast_str", [_], [a] => pure s!"CAST({a} AS TEXT)"
   | "current_timestamp", [], _ => pure "CURRENT_TIMESTAMP"
   | "current_date", [], _ => pure "CURRENT_DATE"
   | "extract", [.lit (.string field), _], [_, x] => pure s!"EXTRACT({field} FROM {x})"
   | n, _, _ =>
-    if n.startsWith "__" then throw s!"function '{n}' has no PostgreSQL rendering"
+    if n.startsWith "__pg_agg_filter_distinct_" then
+      let fnName := n.drop "__pg_agg_filter_distinct_".length
+      match rs.reverse with
+      | condStr :: revArgs =>
+        let innerArgs := String.intercalate ", " revArgs.reverse
+        pure s!"{fnName}(DISTINCT {innerArgs}) FILTER (WHERE {condStr})"
+      | [] => throw s!"function '{n}' missing arguments"
+    else if n.startsWith "__pg_agg_distinct_" then
+      let fnName := n.drop "__pg_agg_distinct_".length
+      pure s!"{fnName}(DISTINCT {argList})"
+    else if n.startsWith "__" then throw s!"function '{n}' has no PostgreSQL rendering"
     else pure s!"{n}({argList})"
 
 partial def renderItem (base depth pos : Nat) : Sql.Item → Except String String
   | .table n => pure s!"{ident n} AS {alias depth pos}"
   | .derived q => do pure s!"({← renderSelect (depth + 1) (depth + 1) q}) AS {alias depth pos}"
   | .lateral q => do pure s!"LATERAL ({← renderSelect base (depth + 1) q}) AS {alias depth pos}"
+  | .unnest (.fn "__pg_jsonb_elements" [e]) => do
+    pure s!"LATERAL jsonb_array_elements(CAST({← renderExpr base depth e} AS jsonb)) AS {alias depth pos}(val)"
   | .unnest _ => throw "UNNEST items have no plain PostgreSQL rendering"
   | _ => throw "graph traversal items have no plain PostgreSQL rendering"
 
@@ -175,10 +189,24 @@ partial def renderSelect (base depth : Nat) : Sql.Select → Except String Strin
     let fromStr ←
       if froms.isEmpty then pure ""
       else do pure s!"\nFROM\n  {← renderFroms base depth froms}"
+    let distinctOnKeys : List Sql.Expr := filter.flatMap fun e =>
+      match e with
+      | .fn "__pg_distinct_on" ks => ks
+      | _ => []
+    let realFilter := filter.filter fun e =>
+      match e with
+      | .fn "__pg_distinct_on" _ => false
+      | _ => true
+    let distinctPrefix ←
+      if !distinctOnKeys.isEmpty then do
+        let ks ← distinctOnKeys.mapM (renderExpr base depth)
+        pure s!"DISTINCT ON ({String.intercalate ", " ks}) "
+      else if distinct then pure "DISTINCT "
+      else pure ""
     let whereStr ←
-      if filter.isEmpty then pure ""
+      if realFilter.isEmpty then pure ""
       else do
-        let fs ← filter.mapM (renderExpr base depth)
+        let fs ← realFilter.mapM (renderExpr base depth)
         pure s!"\nWHERE {String.intercalate "\n  AND " fs}"
     let grpStr ← match grp with
       | none => pure ""
@@ -199,7 +227,7 @@ partial def renderSelect (base depth : Nat) : Sql.Select → Except String Strin
     let ordStr := if ordStrs.isEmpty then "" else s!"\nORDER BY {String.intercalate ", " ordStrs}"
     let limStr := match limit with | some n => s!"\nLIMIT {n}" | none => ""
     let offStr := if offset == 0 then "" else s!"\nOFFSET {offset}"
-    pure s!"SELECT {if distinct then "DISTINCT " else ""}{sel}{fromStr}{whereStr}{grpStr}{ordStr}{limStr}{offStr}"
+    pure s!"SELECT {distinctPrefix}{sel}{fromStr}{whereStr}{grpStr}{ordStr}{limStr}{offStr}"
 end
 
 /-- Render workload queries with hidden sort expressions only in ORDER BY. -/

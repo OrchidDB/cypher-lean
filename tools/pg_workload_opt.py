@@ -97,9 +97,13 @@ SUPPORTED_SCALAR_FNS = {
     "array_position": "array_position",
     "cardinality": "cardinality",
     "bool_or": "bool_or",
+    "bool_and": "bool_and",
     "array_agg": "array_agg",
     "jsonb_agg": "jsonb_agg",
     "string_agg": "string_agg",
+    "to_jsonb": "to_jsonb",
+    "concat_ws": "concat_ws",
+    "like_escape": "like_escape",
     "ceil": "ceil",
     "ceiling": "ceil",
     "sqrt": "sqrt",
@@ -151,6 +155,109 @@ def _infer_col_ty(node: Any, alias_map: ScopeMap, outer_scopes: list[ScopeMap]) 
     return "int"
 
 
+def _expr_has_lvl0(e: Any) -> bool:
+    if not isinstance(e, dict):
+        return False
+    if "col" in e:
+        return e["col"].get("lvl") == 0
+    for v in e.values():
+        if isinstance(v, dict) and _expr_has_lvl0(v):
+            return True
+        if isinstance(v, list) and any(_expr_has_lvl0(x) for x in v):
+            return True
+    return False
+
+
+def _shift_lvl1_to_0(e: Any) -> Any:
+    if isinstance(e, list):
+        return [_shift_lvl1_to_0(x) for x in e]
+    if not isinstance(e, dict):
+        return e
+    if "col" in e:
+        c = e["col"]
+        lvl = c.get("lvl", 0)
+        return {"col": {**c, "lvl": max(0, lvl - 1)}}
+    return {k: _shift_lvl1_to_0(v) for k, v in e.items()}
+
+
+def _split_and_ir(e: dict[str, Any]) -> list[dict[str, Any]]:
+    if "and" in e:
+        return _split_and_ir(e["and"]["a"]) + _split_and_ir(e["and"]["b"])
+    return [e]
+
+
+def _try_decorrelate_lateral_agg(
+    sub_sel: dict[str, Any],
+    lat_pos: int,
+    on_expr: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """Rewrite `LEFT JOIN LATERAL (SELECT aggs... FROM child WHERE child.fk = outer.col [AND ...]) ON true`
+    into `LEFT JOIN (SELECT child.fk AS __lat_k0, aggs... FROM child [WHERE ...] GROUP BY child.fk) ON __lat_k0 = outer.col`
+    so Flink `upsertAgg` and Lean `Sql.optimizeFor` can materialize it without lateral execution."""
+    if on_expr != {"lit": {"value": {"bool": {"value": True}}}}:
+        return None
+    if sub_sel.get("unionAll") or sub_sel.get("distinct") or sub_sel.get("groupBy") != []:
+        return None
+    if sub_sel.get("orderBy") or sub_sel.get("limit") is not None or sub_sel.get("offset", 0) != 0:
+        return None
+    sfroms = sub_sel.get("from") or []
+    if len(sfroms) != 1 or "table" not in (sfroms[0].get("item", {}).get("item") or {}):
+        return None
+    flat_preds: list[dict[str, Any]] = []
+    for f in sub_sel.get("filter") or []:
+        flat_preds.extend(_split_and_ir(f))
+    corr: list[tuple[dict[str, Any], str]] = []
+    pure: list[dict[str, Any]] = []
+    for p in flat_preds:
+        cmp_d = p.get("cmp")
+        if cmp_d and cmp_d.get("op") == "eq":
+            a, b = cmp_d["a"], cmp_d["b"]
+            if "col" in a and a["col"]["lvl"] == 1 and a["col"]["pos"] == 0 and not _expr_has_lvl0(a):
+                if "col" in b and b["col"]["lvl"] == 0 and b["col"]["pos"] < lat_pos:
+                    corr.append((b, a["col"]["column"]))
+                    continue
+            if "col" in b and b["col"]["lvl"] == 1 and b["col"]["pos"] == 0 and not _expr_has_lvl0(b):
+                if "col" in a and a["col"]["lvl"] == 0 and a["col"]["pos"] < lat_pos:
+                    corr.append((a, b["col"]["column"]))
+                    continue
+        if _expr_has_lvl0(p):
+            return None
+        pure.append(p)
+    if not corr:
+        return None
+    if any(_expr_has_lvl0(it["expr"]) for it in sub_sel.get("items") or []):
+        return None
+    # Deduplicate child group keys
+    key_cols: list[str] = []
+    for _, cc in corr:
+        if cc not in key_cols:
+            key_cols.append(cc)
+    key_items = [
+        {"expr": {"col": {"lvl": 0, "pos": 0, "column": cc}}, "name": f"__lat_k{i}"}
+        for i, cc in enumerate(key_cols)
+    ]
+    key_name_map = {cc: f"__lat_k{i}" for i, cc in enumerate(key_cols)}
+    shifted_items = [{"expr": _shift_lvl1_to_0(it["expr"]), "name": it["name"]} for it in sub_sel["items"]]
+    new_sub = {
+        "distinct": False,
+        "items": key_items + shifted_items,
+        "from": sfroms,
+        "filter": [_shift_lvl1_to_0(p) for p in pure],
+        "groupBy": [{"col": {"lvl": 0, "pos": 0, "column": cc}} for cc in key_cols],
+        "orderBy": [],
+        "offset": 0,
+        "limit": None,
+    }
+    on_preds = [
+        {"cmp": {"op": "eq", "a": outer_col, "b": {"col": {"lvl": 0, "pos": lat_pos, "column": key_name_map[cc]}}}}
+        for outer_col, cc in corr
+    ]
+    new_on = on_preds[0]
+    for op in on_preds[1:]:
+        new_on = {"and": {"a": new_on, "b": op}}
+    return new_sub, new_on
+
+
 def _lower_from(
     node: Any,
     table_cols: dict[str, list[str]],
@@ -161,6 +268,7 @@ def _lower_from(
     alias_map: ScopeMap,
     outer_scopes: list[ScopeMap],
     pos_counter: list[int],
+    views: dict[str, Any] | None = None,
 ) -> list[str]:
     if isinstance(node, pg_ast.RangeVar):
         tname = node.relname
@@ -172,6 +280,13 @@ def _lower_from(
             cols = _select_out_names(cte_sel)
             alias_map[alias] = (pos, cols, {})
             froms.append({"item": {"item": {"derived": {"select": cte_sel}}}})
+        elif views and tname in views and tname not in table_cols:
+            # Expand SQL VIEW definition as a derived table (avoiding cycles by removing `tname`).
+            sub_views = {k: v for k, v in views.items() if k != tname}
+            view_sel = lower_pg_select(views[tname], table_cols, table_types, ctes, [], views=sub_views)
+            cols = _select_out_names(view_sel)
+            alias_map[alias] = (pos, cols, {})
+            froms.append({"item": {"item": {"derived": {"select": view_sel}}}})
         else:
             cols = table_cols.get(tname, [])
             ctypes = table_types.get(tname, {})
@@ -179,15 +294,15 @@ def _lower_from(
             froms.append({"item": {"item": {"table": {"name": tname}}}})
         return [alias]
     if isinstance(node, pg_ast.RangeSubselect):
-        if node.lateral:
-            raise ValueError("LATERAL subqueries are not supported in Flink lowering")
-        sub_sel = lower_pg_select(node.subquery, table_cols, table_types, ctes, outer_scopes)
+        sub_outer = [alias_map] + outer_scopes if node.lateral else outer_scopes
+        sub_sel = lower_pg_select(node.subquery, table_cols, table_types, ctes, sub_outer, views=views)
         alias = node.alias.aliasname if node.alias else f"_sub_{pos_counter[0]}"
         pos = pos_counter[0]
         pos_counter[0] += 1
         sub_cols = _select_out_names(sub_sel)
         alias_map[alias] = (pos, sub_cols, {})
-        froms.append({"item": {"item": {"derived": {"select": sub_sel}}}})
+        tag = "lateral" if node.lateral else "derived"
+        froms.append({"item": {"item": {tag: {"select": sub_sel}}}})
         return [alias]
     if isinstance(node, pg_ast.JoinExpr):
         jtype = node.jointype
@@ -201,11 +316,11 @@ def _lower_from(
                 quals=node.quals,
             )
             return _lower_from(
-                flipped, table_cols, table_types, ctes, froms, extra_filters, alias_map, outer_scopes, pos_counter
+                flipped, table_cols, table_types, ctes, froms, extra_filters, alias_map, outer_scopes, pos_counter, views=views
             )
 
         left_aliases = _lower_from(
-            node.larg, table_cols, table_types, ctes, froms, extra_filters, alias_map, outer_scopes, pos_counter
+            node.larg, table_cols, table_types, ctes, froms, extra_filters, alias_map, outer_scopes, pos_counter, views=views
         )
 
         def _using_quals(l_aliases: list[str], r_aliases: list[str]) -> list[dict[str, Any]]:
@@ -225,7 +340,7 @@ def _lower_from(
 
         if jtype == pglast.enums.JoinType.JOIN_INNER:
             right_aliases = _lower_from(
-                node.rarg, table_cols, table_types, ctes, froms, extra_filters, alias_map, outer_scopes, pos_counter
+                node.rarg, table_cols, table_types, ctes, froms, extra_filters, alias_map, outer_scopes, pos_counter, views=views
             )
             if node.quals is not None:
                 extra_filters.append(_lower_expr(node.quals, alias_map, outer_scopes, table_cols, table_types, ctes))
@@ -235,8 +350,9 @@ def _lower_from(
         if jtype == pglast.enums.JoinType.JOIN_LEFT:
             r_froms: list[dict[str, Any]] = []
             r_filters: list[dict[str, Any]] = []
+            lat_start_pos = pos_counter[0]
             right_aliases = _lower_from(
-                node.rarg, table_cols, table_types, ctes, r_froms, r_filters, alias_map, outer_scopes, pos_counter
+                node.rarg, table_cols, table_types, ctes, r_froms, r_filters, alias_map, outer_scopes, pos_counter, views=views
             )
             if r_filters or any("leftJoin" in rf for rf in r_froms):
                 raise ValueError("nested complex join on right side of LEFT JOIN not supported")
@@ -252,6 +368,12 @@ def _lower_from(
                 on_expr = on_preds[0]
                 for p in on_preds[1:]:
                     on_expr = {"and": {"a": on_expr, "b": p}}
+            if len(r_items) == 1 and "lateral" in r_items[0]:
+                decorr = _try_decorrelate_lateral_agg(r_items[0]["lateral"]["select"], lat_start_pos, on_expr)
+                if decorr is not None:
+                    new_sub, new_on = decorr
+                    r_items = [{"derived": {"select": new_sub}}]
+                    on_expr = new_on
             froms.append({"leftJoin": {"items": r_items, "on": on_expr}})
             return left_aliases + right_aliases
         raise ValueError(f"unsupported join type: {jtype}")
@@ -643,6 +765,15 @@ def _lower_expr(
             arms.append({"when": cond, "then": _lower_expr(w.result, alias_map, outer_scopes, table_cols, table_types, ctes)})
         els = _lower_expr(node.defresult, alias_map, outer_scopes, table_cols, table_types, ctes) if node.defresult is not None else {"lit": {"value": "null"}}
         return {"caseWhen": {"arms": arms, "else": els}}
+    if isinstance(node, pg_ast.A_Indirection):
+        base = _lower_expr(node.arg, alias_map, outer_scopes, table_cols, table_types, ctes)
+        for ind in node.indirection or ():
+            if isinstance(ind, pg_ast.A_Indices) and not ind.is_slice and ind.uidx is not None:
+                idx = _lower_expr(ind.uidx, alias_map, outer_scopes, table_cols, table_types, ctes)
+                base = {"fn": {"name": "__pg_subscript", "args": [base, idx]}}
+            else:
+                raise ValueError(f"unsupported A_Indirection element: {type(ind).__name__}")
+        return base
     if isinstance(node, pg_ast.CoalesceExpr):
         args = [_lower_expr(a, alias_map, outer_scopes, table_cols, table_types, ctes) for a in node.args or ()]
         if not args:
@@ -667,6 +798,12 @@ def _lower_expr(
                         }
                     }
                 return {"agg": {"fn": "countDistinct", "arg": inner_arg}}
+            if fname in SUPPORTED_SCALAR_FNS and node.args:
+                largs = [_lower_expr(a, alias_map, outer_scopes, table_cols, table_types, ctes) for a in node.args]
+                if node.agg_filter is not None:
+                    cond = _lower_expr(node.agg_filter, alias_map, outer_scopes, table_cols, table_types, ctes)
+                    return {"fn": {"name": f"__pg_agg_filter_distinct_{SUPPORTED_SCALAR_FNS[fname]}", "args": largs + [cond]}}
+                return {"fn": {"name": f"__pg_agg_distinct_{SUPPORTED_SCALAR_FNS[fname]}", "args": largs}}
             raise ValueError("DISTINCT aggregates other than COUNT(DISTINCT) are not supported in Flink lowering")
         # Lower `AGG(...) FILTER (WHERE cond)` → `AGG(CASE WHEN cond THEN ... ELSE ... END)`!
         if node.agg_filter is not None:
@@ -674,11 +811,11 @@ def _lower_expr(
             if fname == "count" and node.agg_star:
                 return {
                     "agg": {
-                        "fn": "sum",
+                        "fn": "count",
                         "arg": {
                             "caseWhen": {
                                 "arms": [{"when": cond, "then": {"lit": {"value": {"int": {"value": 1}}}}}],
-                                "else": {"lit": {"value": {"int": {"value": 0}}}},
+                                "else": {"lit": {"value": "null"}},
                             }
                         },
                     }
@@ -696,6 +833,15 @@ def _lower_expr(
                         },
                     }
                 }
+            if fname in SUPPORTED_SCALAR_FNS and node.args:
+                largs = [_lower_expr(a, alias_map, outer_scopes, table_cols, table_types, ctes) for a in node.args]
+                largs[0] = {
+                    "caseWhen": {
+                        "arms": [{"when": cond, "then": largs[0]}],
+                        "else": {"lit": {"value": "null"}},
+                    }
+                }
+                return {"fn": {"name": SUPPORTED_SCALAR_FNS[fname], "args": largs}}
             raise ValueError(f"unsupported FILTER aggregate '{fname}'")
         # Handle sqlc.arg('name') and sqlc.narg('name') as typed bind parameters!
         if len(node.funcname) == 2 and _sval(node.funcname[0]).lower() == "sqlc" and fname in ("arg", "narg"):
@@ -716,9 +862,18 @@ def _lower_expr(
     raise ValueError(f"unsupported expression node: {type(node).__name__}")
 
 
+_PG_SCALAR_AGG_FNS = frozenset({"array_agg", "jsonb_agg", "string_agg", "bool_or", "bool_and"})
+
+
 def _expr_has_agg(e: dict[str, Any]) -> bool:
     if "countStar" in e or "agg" in e:
         return True
+    if "sub" in e or "exists" in e:
+        return False
+    if "fn" in e:
+        fn_name = e["fn"].get("name", "")
+        if fn_name in _PG_SCALAR_AGG_FNS or fn_name.startswith("__pg_agg_"):
+            return True
     for v in e.values():
         if isinstance(v, dict) and _expr_has_agg(v):
             return True
@@ -764,6 +919,8 @@ def lower_pg_select(
     table_types: dict[str, dict[str, str]] | None = None,
     parent_ctes: dict[str, dict[str, Any]] | None = None,
     outer_scopes: list[ScopeMap] | None = None,
+    views: dict[str, Any] | None = None,
+    allow_distinct_on: bool = False,
 ) -> dict[str, Any]:
     t_types = table_types or {}
     o_scopes = outer_scopes or []
@@ -773,8 +930,14 @@ def lower_pg_select(
     if stmt.lockingClause:
         raise ValueError("locking clause (FOR UPDATE / FOR SHARE) must read the source tables")
 
-    # The IR's DISTINCT flag only represents full-row deduplication.
-    if stmt.distinctClause and any(key is not None for key in stmt.distinctClause):
+    # Capture DISTINCT ON (...) keys when plain PG rendering is enabled so bounded single-table
+    # DISTINCT ON can lower to Flink topN(limit=1), while unmaterialized DISTINCT ON renders verbatim.
+    distinct_on_nodes = (
+        [k for k in stmt.distinctClause if k is not None]
+        if stmt.distinctClause and any(k is not None for k in stmt.distinctClause)
+        else []
+    )
+    if distinct_on_nodes and not allow_distinct_on:
         raise ValueError("DISTINCT ON must read the source tables")
 
     # Handle UNION ALL (both branches compiled into the shared Flink DAG!)
@@ -787,9 +950,9 @@ def lower_pg_select(
                 if stmt.withClause.recursive:
                     raise ValueError("RECURSIVE CTEs are not supported in Flink lowering")
                 for cte in stmt.withClause.ctes or ():
-                    ctes_u[cte.ctename] = lower_pg_select(cte.ctequery, table_cols, t_types, ctes_u, o_scopes)
-            a_ir = lower_pg_select(stmt.larg, table_cols, t_types, ctes_u, o_scopes)
-            b_ir = lower_pg_select(stmt.rarg, table_cols, t_types, ctes_u, o_scopes)
+                    ctes_u[cte.ctename] = lower_pg_select(cte.ctequery, table_cols, t_types, ctes_u, o_scopes, views=views)
+            a_ir = lower_pg_select(stmt.larg, table_cols, t_types, ctes_u, o_scopes, views=views)
+            b_ir = lower_pg_select(stmt.rarg, table_cols, t_types, ctes_u, o_scopes, views=views)
             return {"unionAll": {"names": _select_out_names(a_ir), "a": a_ir, "b": b_ir}}
         raise ValueError("set operations other than UNION ALL are not supported in Flink lowering")
 
@@ -800,7 +963,7 @@ def lower_pg_select(
         for cte in stmt.withClause.ctes or ():
             if not isinstance(cte.ctequery, pg_ast.SelectStmt):
                 raise ValueError("non-SELECT CTE not supported")
-            ctes[cte.ctename] = lower_pg_select(cte.ctequery, table_cols, t_types, ctes, o_scopes)
+            ctes[cte.ctename] = lower_pg_select(cte.ctequery, table_cols, t_types, ctes, o_scopes, views=views)
 
     froms: list[dict[str, Any]] = []
     filters: list[dict[str, Any]] = []
@@ -808,7 +971,7 @@ def lower_pg_select(
     pos_counter = [0]
 
     for f in stmt.fromClause or ():
-        _lower_from(f, table_cols, t_types, ctes, froms, filters, alias_map, o_scopes, pos_counter)
+        _lower_from(f, table_cols, t_types, ctes, froms, filters, alias_map, o_scopes, pos_counter, views=views)
 
     if stmt.whereClause is not None:
         filters.append(_lower_expr(stmt.whereClause, alias_map, o_scopes, table_cols, t_types, ctes))
@@ -908,6 +1071,10 @@ def lower_pg_select(
     limit = _const_int(stmt.limitCount, "LIMIT")
     offset = _const_int(stmt.limitOffset, "OFFSET") or 0
 
+    if distinct_on_nodes:
+        d_exprs = [_lower_expr(k, alias_map, o_scopes, table_cols, t_types, ctes) for k in distinct_on_nodes]
+        filters.append({"fn": {"name": "__pg_distinct_on", "args": d_exprs}})
+
     # Lower HAVING by wrapping the inner GROUP BY in a derived table so Flink materializes the GROUP BY!
     if stmt.havingClause is not None:
         raw_having = _lower_expr(stmt.havingClause, alias_map, o_scopes, table_cols, t_types, ctes)
@@ -923,14 +1090,51 @@ def lower_pg_select(
             "offset": 0,
             "limit": None,
         }
-        outer_items = [
-            {"expr": {"col": {"lvl": 0, "pos": 0, "column": it["name"]}}, "name": it["name"]}
-            for it in items
-        ]
+        cur_lvl = len(o_scopes)
+        if cur_lvl > 0:
+            # Inside a correlated subquery / LATERAL: bump inner_sel's own level from cur_lvl -> cur_lvl + 1
+            # and wrap with LATERAL so outer references (< cur_lvl) stay valid in PostgreSQL.
+            def _bump_lvl(obj: Any) -> Any:
+                if isinstance(obj, dict):
+                    if "col" in obj and isinstance(obj["col"], dict):
+                        c = dict(obj["col"])
+                        if c.get("lvl") == cur_lvl:
+                            c["lvl"] = cur_lvl + 1
+                        return {"col": c}
+                    if "derived" in obj:
+                        return obj
+                    return {k: _bump_lvl(v) for k, v in obj.items()}
+                if isinstance(obj, list):
+                    return [_bump_lvl(x) for x in obj]
+                return obj
+            inner_sel = _bump_lvl(inner_sel)
+            def _set_zero_lvl(obj: Any) -> Any:
+                if isinstance(obj, dict):
+                    if "col" in obj and isinstance(obj["col"], dict):
+                        c = dict(obj["col"])
+                        if c.get("lvl") == 0:
+                            c["lvl"] = cur_lvl
+                        return {"col": c}
+                    return {k: _set_zero_lvl(v) for k, v in obj.items()}
+                if isinstance(obj, list):
+                    return [_set_zero_lvl(x) for x in obj]
+                return obj
+            rewritten_having = _set_zero_lvl(rewritten_having)
+            outer_items = [
+                {"expr": {"col": {"lvl": cur_lvl, "pos": 0, "column": it["name"]}}, "name": it["name"]}
+                for it in items
+            ]
+            wrap_from = [{"item": {"item": {"lateral": {"select": inner_sel}}}}]
+        else:
+            outer_items = [
+                {"expr": {"col": {"lvl": 0, "pos": 0, "column": it["name"]}}, "name": it["name"]}
+                for it in items
+            ]
+            wrap_from = [{"item": {"item": {"derived": {"select": inner_sel}}}}]
         return {
-            "distinct": bool(stmt.distinctClause),
+            "distinct": bool(stmt.distinctClause) and not distinct_on_nodes,
             "items": outer_items,
-            "from": [{"item": {"item": {"derived": {"select": inner_sel}}}}],
+            "from": wrap_from,
             "filter": [rewritten_having],
             "groupBy": None,
             "orderBy": order_by,
@@ -1009,7 +1213,7 @@ def lower_pg_select(
         items = new_items
 
     return {
-        "distinct": bool(stmt.distinctClause),
+        "distinct": bool(stmt.distinctClause) and not distinct_on_nodes,
         "items": items,
         "from": froms,
         "filter": filters,
@@ -1154,6 +1358,7 @@ def optimize_pg_workload_resilient(
     min_frequency: int = 1,
     skip_trivial_pk_lookups: bool = True,
     exclude: set[int] | None = None,
+    views: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Scalable, production-grade workload compiler for hundreds of real PostgreSQL queries:
@@ -1192,7 +1397,10 @@ def optimize_pg_workload_resilient(
             suffix = _param_limit_suffix(stmt)
             if suffix:
                 stmt = _without_limit(stmt)
-            ir = lower_pg_select(stmt, table_cols, table_types)
+            ir = lower_pg_select(
+                stmt, table_cols, table_types, views=views,
+                allow_distinct_on=((config or {}).get("residualDialect") == "plain"),
+            )
             if suffix:
                 limit_suffix[q_idx] = suffix
             if skip_trivial_pk_lookups and _is_trivial_pk_lookup(ir, table_pks):
@@ -1263,14 +1471,19 @@ def optimize_pg_workload_resilient(
     res = json.loads(proc.stdout)
 
     unique_residuals: list[str] = res["residualQueries"]
+    unique_opt_active: set[int] = set(res.get("optimizedQueryIndices") or [])
     mapped_residuals: list[str] = []
+    mapped_optimized: list[int] = []
     compiled_count = 0
     for q_idx, (kind, val) in enumerate(query_map):
         if kind == "compiled" and val in uid_to_active:
-            r = unique_residuals[uid_to_active[val]]
+            aidx = uid_to_active[val]
+            r = unique_residuals[aidx]
             if q_idx in limit_suffix and not r.lstrip().startswith("--"):
                 r = r.rstrip().rstrip(";") + "\n" + limit_suffix[q_idx]
             mapped_residuals.append(r)
+            if aidx in unique_opt_active:
+                mapped_optimized.append(q_idx)
             compiled_count += 1
         elif kind == "compiled":
             mapped_residuals.append(sql_queries[q_idx])
@@ -1278,6 +1491,7 @@ def optimize_pg_workload_resilient(
             mapped_residuals.append(val)
 
     res["residualQueries"] = mapped_residuals
+    res["optimizedQueryIndices"] = mapped_optimized
     res["stats"] = {
         "totalQueries": len(sql_queries),
         "compiledQueries": compiled_count,

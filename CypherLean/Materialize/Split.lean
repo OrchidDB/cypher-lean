@@ -96,8 +96,9 @@ partial def isFlinkSafeExpr : Sql.Expr → Bool
     if name == "__pg_param" || name == "now" || name == "current_timestamp" ||
        name == "current_date" || name == "random" || name.startsWith "__pg_" ||
        name == "jsonb_build_object" || name == "jsonb_typeof" || name == "split_part" ||
-       name == "array_position" || name == "bool_or" || name == "array_agg" ||
-       name == "jsonb_agg" || name == "string_agg" then
+       name == "array_position" || name == "bool_or" || name == "bool_and" ||
+       name == "array_agg" || name == "jsonb_agg" || name == "string_agg" ||
+       name == "to_jsonb" || name == "concat_ws" || name == "like_escape" then
       false
     else args.all isFlinkSafeExpr
   | .array args => args.all isFlinkSafeExpr
@@ -378,7 +379,7 @@ partial def simpleExprTy (colTy : Nat → String → Option Ty) : Sql.Expr → O
 
 /-- Plan a single `SELECT` item for Flink partial-aggregation + Postgres rollup.
 Returns `(flinkPartialAggs, postgresRollupExpr, sinkColumns)`. -/
-def decomposeAggItem (idx : Nat) (isGlobal : Bool) (allowCountDistinct : Bool)
+partial def decomposeAggItem (idx : Nat) (isGlobal : Bool) (allowCountDistinct : Bool)
     (groupKeys : List (Sql.Expr × String))
     (rewriteToFlink : Sql.Expr → Sql.Expr)
     (item : Sql.Expr × String)
@@ -403,6 +404,16 @@ def decomposeAggItem (idx : Nat) (isGlobal : Bool) (allowCountDistinct : Bool)
   | some (_, kName) =>
     some ([], (.col 0 0 kName, outName), [])
   | none =>
+    -- 1b) `COALESCE(agg, defLit)` (lowered to `CASE WHEN agg IS NOT NULL THEN agg ELSE defLit END`):
+    --     decompose `agg` and re-wrap the PG rollup expression in `COALESCE(..., defLit)`.
+    match e with
+    | .caseWhen [(.isNotNull a1, a2)] (.lit defLit) =>
+      if exprBeq a1 a2 then
+        (decomposeAggItem idx isGlobal allowCountDistinct groupKeys rewriteToFlink (a1, outName)
+            exprTy exactTypes exprSqlType).map fun (aggs, (pe, n), cols) =>
+          (aggs, (.caseWhen [(.isNotNull pe, pe)] (.lit defLit), n), cols)
+      else none
+    | _ =>
     if outerCast.isSome && !(match e with | .countStar | .agg _ _ => true | _ => false) then none else
     -- 2) Decomposable algebraic aggregate?
     match e with
@@ -635,6 +646,7 @@ def pruneFlinkPlan (m : Mapping) (needed : List String) : FlinkPlan → FlinkPla
       match a with
       | .countStar => []
       | .count e | .countDistinct e | .sum e | .min e | .max e => colsAtPos 0 e
+      | .jsonbObjAgg fs => fs.flatMap fun (_, e) => colsAtPos 0 e
     let childNeed := dedupList (rt :: gk.flatMap (fun (e, _) => colsAtPos 0 e) ++ aggCols)
     .tumbleAgg (pruneFlinkPlan m childNeed input) rt sz gk ag
   | .windowAgg input rt sp gk ag =>
@@ -642,6 +654,7 @@ def pruneFlinkPlan (m : Mapping) (needed : List String) : FlinkPlan → FlinkPla
       match a with
       | .countStar => []
       | .count e | .countDistinct e | .sum e | .min e | .max e => colsAtPos 0 e
+      | .jsonbObjAgg fs => fs.flatMap fun (_, e) => colsAtPos 0 e
     let childNeed := dedupList (rt :: gk.flatMap (fun (e, _) => colsAtPos 0 e) ++ aggCols)
     .windowAgg (pruneFlinkPlan m childNeed input) rt sp gk ag
   | .upsertAgg input gk ag =>
@@ -649,6 +662,7 @@ def pruneFlinkPlan (m : Mapping) (needed : List String) : FlinkPlan → FlinkPla
       match a with
       | .countStar => []
       | .count e | .countDistinct e | .sum e | .min e | .max e => colsAtPos 0 e
+      | .jsonbObjAgg fs => fs.flatMap fun (_, e) => colsAtPos 0 e
     let childNeed := dedupList (gk.flatMap (fun (e, _) => colsAtPos 0 e) ++ aggCols)
     .upsertAgg (pruneFlinkPlan m childNeed input) gk ag
   | .dedup input pk rt kl => .dedup input pk rt kl
@@ -669,6 +683,78 @@ private def matchParamEq (absPositions : List Nat) (e : Sql.Expr) : Option (Nat 
   | .cmp .eq lhs (.col 0 p c) =>
     if absPositions.contains p && (collectLevel0Cols lhs).isEmpty then some (p, c, lhs) else none
   | _ => none
+
+/-- Parameterized filter on an absorbed column:
+- `eq`: `col = param` (NULL rows never match; 1 group per call)
+- `optEq`: `param IS NULL OR col = param` (NULL rows MUST be preserved when `param IS NULL`;
+  multiple groups match when `param IS NULL`, so PG keeps the rollup `SUM`/`GROUP BY`)
+- `timeBound`: `ts >= bound` / `ts > bound` (NULL rows never match; rolled up by hour bucket
+  `FLOOR(ts TO HOUR)` in Flink `upsertAgg` or 1h `tumbleAgg` on append-only streams). -/
+private inductive ParamFilterKind where
+  | eq (pos : Nat) (col : String) (rhs : Sql.Expr)
+  | optEq (pos : Nat) (col : String) (nullParam : Sql.Expr) (rhs : Sql.Expr)
+  | timeBound (pos : Nat) (col : String) (op : CmpOp) (bound : Sql.Expr)
+
+private def ParamFilterKind.colPair : ParamFilterKind → Nat × String
+  | .eq p c _ | .optEq p c _ _ | .timeBound p c _ _ => (p, c)
+
+private def ParamFilterKind.isOptional : ParamFilterKind → Bool
+  | .optEq _ _ _ _ => true
+  | _ => false
+
+private def ParamFilterKind.isTimeBound : ParamFilterKind → Bool
+  | .timeBound _ _ _ _ => true
+  | _ => false
+
+/-- Match `col = param`, optional `param IS NULL OR col = param`, or a timestamp lower-bound
+`ts >= bound` / `ts > bound` (e.g. `shipped_at >= now() - interval '90 days'`). -/
+private def matchParamFilter (isTimestampCol : Nat → String → Bool) (absPositions : List Nat)
+    (e : Sql.Expr) : Option ParamFilterKind :=
+  match matchParamEq absPositions e with
+  | some (p, c, rhs) => some (.eq p c rhs)
+  | none =>
+    match e with
+    | .or (.isNull pNull) other =>
+      if (collectLevel0Cols pNull).isEmpty then
+        (matchParamEq absPositions other).map fun (p, c, rhs) => .optEq p c pNull rhs
+      else none
+    | .or other (.isNull pNull) =>
+      if (collectLevel0Cols pNull).isEmpty then
+        (matchParamEq absPositions other).map fun (p, c, rhs) => .optEq p c pNull rhs
+      else none
+    | .cmp .ge (.col 0 p c) bound =>
+      if absPositions.contains p && isTimestampCol p c && (collectLevel0Cols bound).isEmpty then
+        some (.timeBound p c .ge bound)
+      else none
+    | .cmp .gt (.col 0 p c) bound =>
+      if absPositions.contains p && isTimestampCol p c && (collectLevel0Cols bound).isEmpty then
+        some (.timeBound p c .gt bound)
+      else none
+    | .cmp .le bound (.col 0 p c) =>
+      if absPositions.contains p && isTimestampCol p c && (collectLevel0Cols bound).isEmpty then
+        some (.timeBound p c .ge bound)
+      else none
+    | .cmp .lt bound (.col 0 p c) =>
+      if absPositions.contains p && isTimestampCol p c && (collectLevel0Cols bound).isEmpty then
+        some (.timeBound p c .gt bound)
+      else none
+    | .cmp .lt (.col 0 p c) bound =>
+      if absPositions.contains p && isTimestampCol p c && (collectLevel0Cols bound).isEmpty then
+        some (.timeBound p c .lt bound)
+      else none
+    | .cmp .le (.col 0 p c) bound =>
+      if absPositions.contains p && isTimestampCol p c && (collectLevel0Cols bound).isEmpty then
+        some (.timeBound p c .le bound)
+      else none
+    | .cmp .gt bound (.col 0 p c) =>
+      if absPositions.contains p && isTimestampCol p c && (collectLevel0Cols bound).isEmpty then
+        some (.timeBound p c .lt bound)
+      else none
+    | .cmp .ge bound (.col 0 p c) =>
+      if absPositions.contains p && isTimestampCol p c && (collectLevel0Cols bound).isEmpty then
+        some (.timeBound p c .le bound)
+      else none
+    | _ => none
 
 /-- Check whether an expression inside a level-1 subquery references only `(lvl=1, pos=0)` columns
 and uses only Flink-safe operators (no level-0 refs, no nested subqueries, no params). -/
@@ -773,7 +859,15 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
     -- 1. Find the first appendStream table with a watermark as the driving stream.
     --    If none exists and `cfg.allowMutableDrive` is enabled, fall back to a mutable
     --    `versionedTable` (or unwatermarked `appendStream`) with a non-empty PRIMARY KEY.
-    let flatConjuncts0 := filter.flatMap splitConjuncts
+    let distinctOnKeys : List Sql.Expr := filter.flatMap fun e =>
+      match e with
+      | .fn "__pg_distinct_on" ks => ks
+      | _ => []
+    let cleanFilter := filter.filter fun e =>
+      match e with
+      | .fn "__pg_distinct_on" _ => false
+      | _ => true
+    let flatConjuncts0 := cleanFilter.flatMap splitConjuncts
     -- The drive is an event table: the one that the most other tables decorate through
     -- event-time temporal joins (first in FROM order on ties).
     let eventDrive : Option (Nat × String × StreamMeta × Bool) :=
@@ -827,7 +921,7 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
       let hasDriveWm := driveSm.watermark.isSome && !driveIsMutable
       -- An event table with deletes drives a changelog (deletes retract at the row's own time).
       let driveAppendOnly := driveSm.kind == .appendStream
-      let flatConjuncts := filter.flatMap splitConjuncts
+      let flatConjuncts := cleanFilter.flatMap splitConjuncts
       -- Every (pos, col) this query touches at its own level (including correlated references).
       let queryRefs : List (Nat × String) := refsAtDepthSelect 0 q
       -- A temporal join against `bTable` at `bPos` is exactly the current-state join when
@@ -1087,13 +1181,23 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
           match f with
           | .leftJoin _ _ => some pos
           | _ => none
-      -- Check if all residual filters are simple equality predicates `col = param` on absorbed cols.
+      -- Check if all residual filters are simple equality predicates `col = param` on absorbed cols,
+      -- optional-parameter predicates `($1 IS NULL OR col = $1)`, or timestamp lower bounds `ts >= now() - ...`.
+      let isTimestampCol (p : Nat) (c : String) : Bool :=
+        match absorbedTbls.find? (fun (q : Nat × String) => q.1 == p) with
+        | some (_, tblName) => (lookupColSchema m tblName c).1 == .timestamp
+        | none => false
       let paramEqMatches? : Option (List (Nat × String × Sql.Expr)) :=
         if remFilters.isEmpty then some []
         else remFilters.mapM (matchParamEq absPositions)
+      let paramFilterMatches? : Option (List ParamFilterKind) :=
+        if remFilters.isEmpty then some []
+        else remFilters.mapM (matchParamFilter isTimestampCol absPositions)
       -- 4. Check for Tumble-Window Pre-Aggregation, Upsert Aggregation (including parameterized
-      --    `WHERE col = $1` folded into GROUP BY + `COUNT(DISTINCT)`), or Streaming `SELECT DISTINCT`.
+      --    `WHERE col = $1`, optional `WHERE ($1 IS NULL OR col = $1)`, and hour-bucketed rolling
+      --    time-window rollups `WHERE ts >= now() - interval '...'`), or Streaming `SELECT DISTINCT`.
       let aggSplit? : Option SplitPlan :=
+        if !distinctOnKeys.isEmpty then none else
         match groupBy with
         | some grpExprs =>
           let effWindow : Option WindowSpec :=
@@ -1102,21 +1206,83 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
               match cfg.windowSpec with
               | some ws => some ws
               | none => cfg.tumbleWindowMs.map WindowSpec.tumble
-          let canUseParamEq := effWindow.isNone && (cfg.allowUpsertAgg || !planIsAppendOnly) && paramEqMatches?.isSome
-          if remFroms.isEmpty && (remFilters.isEmpty || canUseParamEq) &&
+          let canUseParamFilter := effWindow.isNone && (cfg.allowUpsertAgg || !planIsAppendOnly) && paramFilterMatches?.isSome
+          if remFroms.isEmpty && (remFilters.isEmpty || canUseParamFilter) &&
              grpExprs.all (fun e => isFlinkSafeExpr e && exprOnlyUses absPositions.contains e) then
-            let paramEqs := paramEqMatches?.getD []
-            -- Extra equality-filter columns not already in `grpExprs` (folded into Flink GROUP BY!).
+            let paramFilters := paramFilterMatches?.getD []
+            let hasOptParam := paramFilters.any ParamFilterKind.isOptional
+            let hasTimeBound := paramFilters.any ParamFilterKind.isTimeBound
+            let needsPgRollup := hasOptParam || hasTimeBound
+            let optColPairs := dedupList (paramFilters.filterMap fun pf =>
+              if pf.isOptional then some pf.colPair else none)
+            let timeBoundPairs := dedupList (paramFilters.filterMap fun pf =>
+              if pf.isTimeBound then some pf.colPair else none)
+            let reqEqOnlyPairs := dedupList (paramFilters.filterMap fun pf =>
+              match pf with
+              | .eq p c _ => if optColPairs.contains (p, c) then none else some (p, c)
+              | .timeBound p c _ _ => if optColPairs.contains (p, c) then none else some (p, c)
+              | .optEq _ _ _ _ => none)
+            -- Extra equality/optional-equality/time-bound filter columns not already in `grpExprs`.
             let extraParamExprs : List (Nat × String) :=
-              dedupList (paramEqs.filterMap fun (p, c, _) =>
+              dedupList (paramFilters.filterMap fun pf =>
+                let (p, c) := pf.colPair
                 let ce := Sql.Expr.col 0 p c
-                if grpExprs.any (exprBeq ce) then none else some (p, c))
-            let allGrpExprs : List Sql.Expr :=
-              grpExprs ++ extraParamExprs.map fun (p, c) => .col 0 p c
+                if grpExprs.any (exprBeq ce) && !pf.isTimeBound then none else some (p, c))
+            let origGrpNamed : List (Sql.Expr × String) :=
+              (grpExprs.zip (List.range grpExprs.length)).map fun (e, i) => (e, s!"__g_{i}")
+            let lookupCol (p : Nat) (c : String) : Ty × Bool × Option String :=
+              match absorbedTbls.find? (fun (q : Nat × String) => q.1 == p) with
+              | some (_, tblName) =>
+                let (ty, nul) := lookupColSchema m tblName c
+                (ty, nul || leftJoinedPositions.contains p, lookupColSqlType m tblName c)
+              | none => (.text, true, none)
+            -- Build extra group specs: `(origPair, gName, optNullFlagName?, flinkKeys, sinkCols)`
+            let extraSpecs? : Option (List ((Nat × String) × String × Option String × List (Sql.Expr × String) × List Column)) :=
+              (extraParamExprs.zip (List.range extraParamExprs.length)).mapM fun ((p, c), j) =>
+                let idx := grpExprs.length + j
+                let gName := s!"__g_{idx}"
+                let ce := Sql.Expr.col 0 p c
+                let (ty, nul, sqlTy) := lookupCol p c
+                let isTb := timeBoundPairs.contains (p, c)
+                let isOpt := optColPairs.contains (p, c)
+                if isTb then
+                  -- Time-bounded rollup: bucket by hour (`FLOOR(ts TO HOUR)` in Flink, `date_trunc('hour', ts)` in PG).
+                  let tbName := s!"__tb_{idx}"
+                  let bucketExpr : Sql.Expr := .fn "date_trunc" [.lit (.string "hour"), ce]
+                  some ((p, c), tbName, none,
+                    [(rewriteAbsorbed bucketExpr, tbName)],
+                    [{ name := tbName, type := .timestamp, nullable := false, sqlType := sqlTy }])
+                else if isOpt && nul then
+                  -- Nullable optional-param column: preserve NULL rows in a NOT NULL composite PK
+                  -- when canonical string representation matches between Flink and Postgres.
+                  if ty == .text || ty == .int64 || ty == .boolean then
+                    let nName := s!"__g_{idx}_null"
+                    let nullFlagExpr : Sql.Expr :=
+                      .caseWhen [(.isNull ce, .lit (.bool true))] (.lit (.bool false))
+                    let valStrExpr : Sql.Expr :=
+                      .caseWhen [(.isNull ce, .lit (.string ""))] (.fn "__flink_cast_str" [ce])
+                    some ((p, c), gName, some nName,
+                      [(rewriteAbsorbed nullFlagExpr, nName), (rewriteAbsorbed valStrExpr, gName)],
+                      [{ name := nName, type := .boolean, nullable := false, sqlType := some "boolean" },
+                       { name := gName, type := .text, nullable := false, sqlType := some "text" }])
+                  else none
+                else
+                  -- Non-nullable or required-equality (guarded by IS NOT NULL in Flink).
+                  some ((p, c), gName, none,
+                    [(rewriteAbsorbed ce, gName)],
+                    [{ name := gName, type := ty, nullable := false, sqlType := sqlTy }])
+            match extraSpecs? with
+            | none => none
+            | some extraSpecs =>
+            -- Also check if any existing `grpExprs` column is nullable AND used in an optional param.
+            let optOnNullableGrp := optColPairs.any fun (p, c) =>
+              grpExprs.any (exprBeq (.col 0 p c)) && (lookupCol p c).2.1
+            if optOnNullableGrp then none else
             let grpNamed : List (Sql.Expr × String) :=
-              (allGrpExprs.zip (List.range allGrpExprs.length)).map fun (e, i) => (e, s!"__g_{i}")
+              origGrpNamed ++ extraSpecs.map fun ((p, c), gName, _, _, _) => (.col 0 p c, gName)
             let flinkGrpKeys : List (Sql.Expr × String) :=
-              grpNamed.map fun (e, n) => (rewriteAbsorbed e, n)
+              origGrpNamed.map (fun (e, n) => (rewriteAbsorbed e, n)) ++
+              extraSpecs.flatMap (fun (_, _, _, fks, _) => fks)
             let isGlobal := grpExprs.isEmpty
             let allowCD := effWindow.isNone && (cfg.allowUpsertAgg || !planIsAppendOnly)
             let exprTy := simpleExprTy fun p c =>
@@ -1134,13 +1300,13 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
                 | .min _ | .max _ | .countDistinct _ => true
                 | _ => false
             -- Rows PostgreSQL aggregates per call of the source query: the table's rows, divided
-            -- by the distinct values of each column bound to a parameter (an index lookup reads
-            -- one group). Below `minAggregateRows` PostgreSQL answers from the index about as
-            -- fast as from a materialized row, so the sink only adds state.
+            -- by the distinct values of each column bound to a required equality parameter.
+            let strictEqPairs := dedupList (paramFilters.filterMap fun pf =>
+              match pf with | .eq p c _ => some (p, c) | _ => none)
             let tooSmall : Bool :=
               cfg.requireBenefit && !planIsAppendOnly && cfg.minAggregateRows > 0 &&
                 absorbedTbls.length == 1 &&
-                match perCallRows driveSm (dedupList (paramEqs.map fun (_, c, _) => c)) with
+                match perCallRows driveSm (dedupList (strictEqPairs.map (·.2))) with
                 | some n => n < cfg.minAggregateRows
                 | none => false
             match decomposed? with
@@ -1150,7 +1316,7 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
               let partialAggs := parts.flatMap (·.1)
               let pgItems := parts.map (·.2.1)
               let aggSinkCols := parts.flatMap (·.2.2)
-              let grpSinkCols : List Column := grpNamed.map fun (e, n) =>
+              let origGrpSinkCols : List Column := origGrpNamed.map fun (e, n) =>
                 let (ty, nul) :=
                   match e with
                   | .col 0 p c =>
@@ -1158,22 +1324,81 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
                     | some (_, tblName) => lookupColSchema m tblName c
                     | none => (.text, true)
                   | _ => (.text, true)
-                -- Filter-equality columns are guarded by IS NOT NULL in Flink.
-                let isParamCol := paramEqs.any fun (pp, pc, _) => exprBeq e (.col 0 pp pc)
+                let isReqParamCol := reqEqOnlyPairs.any fun (pp, pc) => exprBeq e (.col 0 pp pc)
                 let sqlTy : Option String :=
                   match e with
                   | .col 0 p c => (absorbedTbls.find? (fun (q : Nat × String) => q.1 == p)).bind
                       fun (_, t) => lookupColSqlType m t c
                   | _ => none
-                { name := n, type := ty, nullable := if isParamCol then false else nul, sqlType := sqlTy }
-              -- Rewrite residual `col = param` filters to `__g_k = param` on the sink table!
+                { name := n, type := ty, nullable := if isReqParamCol then false else nul, sqlType := sqlTy }
+              let grpSinkCols : List Column :=
+                origGrpSinkCols ++ extraSpecs.flatMap (fun (_, _, _, _, cols) => cols)
+              -- Rewrite residual param filters to sink columns.
+              let findSinkKey (p : Nat) (c : String) : Option (String × Option String) :=
+                match extraSpecs.find? (fun (pc, _, _, _, _) => pc == (p, c)) with
+                | some (_, gName, nName?, _, _) => some (gName, nName?)
+                | none =>
+                  (origGrpNamed.find? (fun (ke, _) => exprBeq ke (.col 0 p c))).map fun (_, gName) => (gName, none)
               let pgParamFilters : List Sql.Expr :=
-                paramEqs.filterMap fun (p, c, rhs) =>
-                  match grpNamed.find? (fun (ke, _) => exprBeq ke (.col 0 p c)) with
-                  | some (_, gName) => some (.cmp .eq (.col 0 0 gName) rhs)
-                  | none => none
-              match effWindow with
-              | some (.tumble sz) =>
+                paramFilters.filterMap fun pf =>
+                  match pf with
+                  | .eq p c rhs =>
+                    (findSinkKey p c).map fun (gName, nName?) =>
+                      match nName? with
+                      | some nName => .and (.not (.col 0 0 nName)) (.cmp .eq (.col 0 0 gName) (pgCast rhs "text"))
+                      | none => .cmp .eq (.col 0 0 gName) rhs
+                  | .optEq p c pNull rhs =>
+                    (findSinkKey p c).map fun (gName, nName?) =>
+                      let eqPred :=
+                        match nName? with
+                        | some nName => .and (.not (.col 0 0 nName)) (.cmp .eq (.col 0 0 gName) (pgCast rhs "text"))
+                        | none => .cmp .eq (.col 0 0 gName) rhs
+                      .or (.isNull pNull) eqPred
+                  | .timeBound p c op bound =>
+                    (findSinkKey p c).map fun (tbName, _) =>
+                      match op with
+                      | .lt => .cmp .lt (.col 0 0 tbName) bound
+                      | .le => .cmp .le (.col 0 0 tbName) (.fn "date_trunc" [.lit (.string "hour"), bound])
+                      | _ => .cmp .ge (.col 0 0 tbName) (.fn "date_trunc" [.lit (.string "hour"), bound])
+              -- On append-only watermarked streams with time-bounds on the event-time column
+              -- and no other filters, prefer a bounded 1-hour `tumbleAgg` (append-only, watermark-gated)!
+              let autoTumbleBounds? : Option (List (CmpOp × Sql.Expr)) :=
+                if planIsAppendOnly && hasTimeBound && !paramFilters.isEmpty &&
+                   paramFilters.all (fun pf => match pf with
+                     | .timeBound p c _ _ => p == drivePos && c == driveWm.column
+                     | _ => false) then
+                  some (paramFilters.filterMap fun pf => match pf with
+                    | .timeBound _ _ op bound => some (op, bound)
+                    | _ => none)
+                else none
+              match effWindow, autoTumbleBounds? with
+              | _, some bounds =>
+                let origFlinkKeys := origGrpNamed.map fun (e, n) => (rewriteAbsorbed e, n)
+                let rawFp := FlinkPlan.tumbleAgg planAfterJoins driveWm.column 3600000 origFlinkKeys partialAggs
+                let fp := if cfg.pruneColumns then pruneFlinkPlan m [] rawFp else rawFp
+                let winCols : List Column := [
+                  { name := "window_start", type := .timestamp, nullable := false },
+                  { name := "window_end", type := .timestamp, nullable := false },
+                  { name := "window_time", type := .timestamp, nullable := false }
+                ]
+                let pkCols := ["window_start", "window_end"] ++ origGrpNamed.map (·.2)
+                let sink : SinkSpec := {
+                  tableName := cfg.sinkTable
+                  columns := winCols ++ origGrpSinkCols ++ aggSinkCols
+                  primaryKey := pkCols
+                  eventTimeCol := some "window_time"
+                  changelog := .appendOnly
+                }
+                let pgGroupBy : Option (List Sql.Expr) :=
+                  some (origGrpNamed.map fun (_, n) => .col 0 0 n)
+                let winFilters : List Sql.Expr := bounds.map fun (op, bound) =>
+                  match op with
+                  | .lt | .le => Sql.Expr.cmp .lt (.col 0 0 "window_start") bound
+                  | _ => Sql.Expr.cmp .gt (.col 0 0 "window_end") bound
+                let pgSelect : Sql.Select :=
+                  .mk distinct pgItems [.item (.table cfg.sinkTable)] winFilters pgGroupBy orderBy offset limit
+                some { flink := some (fp, sink), postgres := pgSelect }
+              | some (.tumble sz), none =>
                 if sz > 0 then
                   let rawFp := FlinkPlan.tumbleAgg planAfterJoins driveWm.column sz flinkGrpKeys partialAggs
                   let fp := if cfg.pruneColumns then pruneFlinkPlan m [] rawFp else rawFp
@@ -1182,7 +1407,7 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
                     { name := "window_end", type := .timestamp, nullable := false },
                     { name := "window_time", type := .timestamp, nullable := false }
                   ]
-                  let pkCols := ["window_start", "window_end"] ++ grpNamed.map (·.2)
+                  let pkCols := ["window_start", "window_end"] ++ flinkGrpKeys.map (·.2)
                   let sink : SinkSpec := {
                     tableName := cfg.sinkTable
                     columns := winCols ++ grpSinkCols ++ aggSinkCols
@@ -1191,12 +1416,12 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
                     changelog := .appendOnly
                   }
                   let pgGroupBy : Option (List Sql.Expr) :=
-                    some (grpNamed.map fun (_, n) => .col 0 0 n)
+                    some (origGrpNamed.map fun (_, n) => .col 0 0 n)
                   let pgSelect : Sql.Select :=
                     .mk distinct pgItems [.item (.table cfg.sinkTable)] [] pgGroupBy orderBy offset limit
                   some { flink := some (fp, sink), postgres := pgSelect }
                 else none
-              | some ws =>
+              | some ws, none =>
                 if ws.isValid then
                   let rawFp := FlinkPlan.windowAgg planAfterJoins driveWm.column ws flinkGrpKeys partialAggs
                   let fp := if cfg.pruneColumns then pruneFlinkPlan m [] rawFp else rawFp
@@ -1205,7 +1430,7 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
                     { name := "window_end", type := .timestamp, nullable := false },
                     { name := "window_time", type := .timestamp, nullable := false }
                   ]
-                  let pkCols := ["window_start", "window_end"] ++ grpNamed.map (·.2)
+                  let pkCols := ["window_start", "window_end"] ++ flinkGrpKeys.map (·.2)
                   let sink : SinkSpec := {
                     tableName := cfg.sinkTable
                     columns := winCols ++ grpSinkCols ++ aggSinkCols
@@ -1214,24 +1439,24 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
                     changelog := .appendOnly
                   }
                   let pgGroupBy : Option (List Sql.Expr) :=
-                    some (grpNamed.map fun (_, n) => .col 0 0 n)
+                    some (origGrpNamed.map fun (_, n) => .col 0 0 n)
                   let pgSelect : Sql.Select :=
                     .mk distinct pgItems [.item (.table cfg.sinkTable)] [] pgGroupBy orderBy offset limit
                   some { flink := some (fp, sink), postgres := pgSelect }
                 else none
-              | none =>
+              | none, none =>
                 if cfg.allowUpsertAgg || !planIsAppendOnly then
-                  -- Guard param-equality columns with IS NOT NULL (rows with NULL never match `col = $1`).
-                  let guardedInput := (dedupList (paramEqs.map fun (p, c, _) => (p, c))).foldl
+                  -- Guard ONLY required-equality and time-bound columns with IS NOT NULL (optional params keep NULL rows!).
+                  let guardedInput := reqEqOnlyPairs.foldl
                     (fun acc (p, c) => .filter (.isNotNull (.col 0 0 (matColName drivePos p c))) acc)
                     planAfterJoins
                   let rawFp := FlinkPlan.upsertAgg guardedInput flinkGrpKeys partialAggs
                   let fp := if cfg.pruneColumns then pruneFlinkPlan m [] rawFp else rawFp
                   let (pkCols, extraPkCols) :=
-                    if grpNamed.isEmpty then
+                    if flinkGrpKeys.isEmpty then
                       (["__pk"], [{ name := "__pk", type := .int64, nullable := false }])
                     else
-                      (grpNamed.map (·.2), [])
+                      (flinkGrpKeys.map (·.2), [])
                   let sink : SinkSpec := {
                     tableName := cfg.sinkTable
                     columns := extraPkCols ++ grpSinkCols ++ aggSinkCols
@@ -1239,11 +1464,10 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
                     eventTimeCol := none
                     changelog := .upsert pkCols
                   }
-                  -- When `grpExprs` is non-empty, there is at most 1 row per `(param, groupKey)` → direct read!
-                  -- When `grpExprs` is empty AND parameterized, keep `pgItems` (with `COALESCE(SUM(...), 0)`)
-                  -- so non-existent parameter values still return 1 row with `0` instead of 0 rows!
                   let (finalPgItems, finalPgGroupBy) :=
-                    if isGlobal && (!pgParamFilters.isEmpty || cfg.requireBenefit) then
+                    if needsPgRollup then
+                      (pgItems, some (origGrpNamed.map fun (_, n) => .col 0 0 n))
+                    else if isGlobal && (!pgParamFilters.isEmpty || cfg.requireBenefit) then
                       (pgItems, some [])
                     else
                       (pgItems.map fun (e, n) => (stripRollupAgg e, n), none)
@@ -1335,11 +1559,46 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
             let sqlTy : Option String :=
               (absorbedTbls.find? (fun (q : Nat × String) => q.1 == p)).bind fun (_, t) => lookupColSqlType m t c
             { name := mc, type := ty, nullable := nul || leftJoinedPositions.contains p, sqlType := sqlTy }
-        -- Push global OR partitioned `ORDER BY ... LIMIT K` (K ≤ 200) into Flink `TopN`!
-        -- When `remFilters` are pure equality predicates `col = $1`, partition by those columns
-        -- (with an IS NOT NULL guard) so Flink maintains only K rows per partition key!
+        -- Push global OR partitioned `ORDER BY ... LIMIT K` (K ≤ 200) into Flink `TopN`,
+        -- OR bounded `DISTINCT ON (k1, ...) ... ORDER BY k1, ..., ord [DESC|ASC]` into `TopN(limit=1)`!
+        let distinctOnTopN? : Option (List String × List (String × GraphIR.SortDir) × Nat) :=
+          if !distinctOnKeys.isEmpty && cfg.pushTopN && remFroms.isEmpty && paramEqMatches?.isSome &&
+             groupBy.isNone && offset == 0 && limit.isNone && !orderBy.isEmpty then
+            let dCols? : Option (List String) := distinctOnKeys.mapM fun ke =>
+              match ke with
+              | .col 0 p c => if absPositions.contains p then some (matColName drivePos p c) else none
+              | _ => none
+            let ordCols? : Option (List (Nat × String × String × GraphIR.SortDir)) :=
+              orderBy.mapM fun (ord, dir, _) =>
+                match items[ord]? with
+                | some (.col 0 p c, _) =>
+                  if absPositions.contains p then some (p, c, matColName drivePos p c, dir) else none
+                | _ => none
+            match dCols?, ordCols? with
+            | some dCols, some ordCols =>
+              let prefixCols := (ordCols.take dCols.length).map (·.2.2.1)
+              let trailing := ordCols.drop dCols.length
+              if !trailing.isEmpty && dCols.all prefixCols.contains && prefixCols.all dCols.contains then
+                -- Bounded O(1)/key check: append-only, or no hard deletes + immutable trailing order cols.
+                let bounded :=
+                  planIsAppendOnly ||
+                  (absorbedTbls.all (fun (_, tName) => !(tableStreamMeta m tName).hardDeletes) &&
+                   trailing.all fun (p, c, _, _) =>
+                     match absorbedTbls.find? (fun (q : Nat × String) => q.1 == p) with
+                     | some (_, tName) => (tableStreamMeta m tName).isImmutableCol c
+                     | none => false)
+                if bounded then
+                  let paramCols := (paramEqMatches?.getD []).map fun (p, c, _) => matColName drivePos p c
+                  let partCols := dedupList (dCols ++ paramCols)
+                  let ob := trailing.map fun (_, _, mc, dir) => (mc, dir)
+                  some (partCols, ob, 1)
+                else none
+              else none
+            | _, _ => none
+          else none
         let topNOrd? : Option (List String × List (String × GraphIR.SortDir) × Nat) :=
-          if cfg.pushTopN && !distinct && remFroms.isEmpty && paramEqMatches?.isSome &&
+          if !distinctOnKeys.isEmpty then distinctOnTopN?
+          else if cfg.pushTopN && !distinct && remFroms.isEmpty && paramEqMatches?.isSome &&
              groupBy.isNone && offset == 0 && !orderBy.isEmpty then
             match limit with
             | some lim =>
@@ -1395,9 +1654,12 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : SplitPlan :
           | some n => n < cfg.minAggregateRows
           | none => false
         let flatBeneficial :=
+          (!distinctOnKeys.isEmpty && topNOrd?.isSome) ||
           planAfterJoins.hasIntervalJoin ||
           (joinedInFlink && crossTableAccess && !narrowCall && (topNOrd?.isNone || planIsAppendOnly))
-        if cfg.requireBenefit && !flatBeneficial then
+        if !distinctOnKeys.isEmpty && topNOrd?.isNone then
+          { flink := none, postgres := q }
+        else if cfg.requireBenefit && !flatBeneficial then
           { flink := none, postgres := q }
         else if topNOrd?.isNone && usedStreamJoin && remFilters.any exprHasDynLike then
           { flink := none, postgres := q }

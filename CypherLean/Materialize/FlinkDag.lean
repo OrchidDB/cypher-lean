@@ -80,6 +80,9 @@ def partialAggBeq : PartialAgg → PartialAgg → Bool
   | .sum a, .sum b => sqlExprBeq a b
   | .min a, .min b => sqlExprBeq a b
   | .max a, .max b => sqlExprBeq a b
+  | .jsonbObjAgg fs1, .jsonbObjAgg fs2 =>
+    fs1.length == fs2.length &&
+      (fs1.zip fs2).all fun ((k1, e1), (k2, e2)) => k1 == k2 && sqlExprBeq e1 e2
   | _, _ => false
 
 def partialAggNamedListBeq : List (PartialAgg × String) → List (PartialAgg × String) → Bool
@@ -592,6 +595,7 @@ structure MultiSplitConfig where
   maxStreamJoinDepth : Nat := 0
   maxRegularJoinStateRows : Nat := 0
   materializeResidualCounts : Bool := false
+  rollupDependentEntities : Bool := false
   exactTemporalJoins : Bool := false
   requireBenefit : Bool := false
   minAggregateRows : Nat := 0
@@ -974,29 +978,596 @@ private def registerQuery (cfg : MultiSplitConfig) (m : Mapping)
         let pg' := rewriteResidualSelect sink.tableName newSinkName [] [] sp.postgres
         (sinks.push { plan := fp, sink := renamedSink }, pgs, pg')
 
-/-- Maintain reusable per-key counts in Flink while PostgreSQL serves the residual LEFT JOIN.
-Only consider independent grouped counts over a single source, which have their own query root. -/
+/-- Check whether a derived `LEFT JOIN` child is an independent grouped aggregate over a single
+source table whose first output column is the single `GROUP BY` key `fk`. -/
+private def matchGroupedChild (child : Sql.Select) : Option (String × String) :=
+  match child with
+  | .mk false ((.col 0 0 fk, keyName) :: restItems) [.item (.table _)] _ (some [.col 0 0 gk]) [] 0 none =>
+    if fk == gk && !restItems.isEmpty then some (fk, keyName) else none
+  | _ => none
+
+/-- Shift all column scope levels in an expression by `delta` (`+1` or `-1`). -/
+private partial def shiftExprLvl (delta : Int) : Sql.Expr → Sql.Expr
+  | .col l p c =>
+    let l' : Int := (l : Int) + delta
+    .col (if l' < 0 then 0 else l'.toNat) p c
+  | .lit v => .lit v
+  | .cmp op a b => .cmp op (shiftExprLvl delta a) (shiftExprLvl delta b)
+  | .arith op a b => .arith op (shiftExprLvl delta a) (shiftExprLvl delta b)
+  | .and a b => .and (shiftExprLvl delta a) (shiftExprLvl delta b)
+  | .or a b => .or (shiftExprLvl delta a) (shiftExprLvl delta b)
+  | .not a => .not (shiftExprLvl delta a)
+  | .isNull a => .isNull (shiftExprLvl delta a)
+  | .isNotNull a => .isNotNull (shiftExprLvl delta a)
+  | .abs a => .abs (shiftExprLvl delta a)
+  | .size a => .size (shiftExprLvl delta a)
+  | .strPred op a b => .strPred op (shiftExprLvl delta a) (shiftExprLvl delta b)
+  | .caseWhen arms d =>
+    .caseWhen (arms.map fun (c, v) => (shiftExprLvl delta c, shiftExprLvl delta v)) (shiftExprLvl delta d)
+  | .fn n args => .fn n (args.map (shiftExprLvl delta))
+  | .array xs => .array (xs.map (shiftExprLvl delta))
+  | .countStar => .countStar
+  | .agg fn a => .agg fn (shiftExprLvl delta a)
+  | .exists q => .exists (shiftSelectLvl delta q)
+  | .sub q => .sub (shiftSelectLvl delta q)
+where
+  shiftItemLvl (delta : Int) : Sql.Item → Sql.Item
+    | .derived q => .derived q
+    | .lateral q => .lateral (shiftSelectLvl delta q)
+    | .unnest e => .unnest (shiftExprLvl delta e)
+    | i => i
+  shiftSelectLvl (delta : Int) : Sql.Select → Sql.Select
+    | .unionAll ns a b => .unionAll ns (shiftSelectLvl delta a) (shiftSelectLvl delta b)
+    | .mk d items froms filter grp ord off lim =>
+      .mk d
+        (items.map fun (e, n) => (shiftExprLvl delta e, n))
+        (froms.map fun fr => match fr with
+          | .item i => .item (shiftItemLvl delta i)
+          | .leftJoin is on => .leftJoin (is.map (shiftItemLvl delta)) (shiftExprLvl delta on))
+        (filter.map (shiftExprLvl delta))
+        (grp.map fun ks => ks.map (shiftExprLvl delta))
+        ord off lim
+
+/-- Shift `(lvl=1, pos=0, c)` to `(lvl=0, pos=0, c)` inside a child expression. -/
+private partial def shiftSubExprTo0 : Sql.Expr → Sql.Expr
+  | .col 1 0 c => .col 0 0 c
+  | .cmp op a b => .cmp op (shiftSubExprTo0 a) (shiftSubExprTo0 b)
+  | .arith op a b => .arith op (shiftSubExprTo0 a) (shiftSubExprTo0 b)
+  | .and a b => .and (shiftSubExprTo0 a) (shiftSubExprTo0 b)
+  | .or a b => .or (shiftSubExprTo0 a) (shiftSubExprTo0 b)
+  | .not a => .not (shiftSubExprTo0 a)
+  | .isNull a => .isNull (shiftSubExprTo0 a)
+  | .isNotNull a => .isNotNull (shiftSubExprTo0 a)
+  | .caseWhen arms d =>
+    .caseWhen (arms.map fun (c, v) => (shiftSubExprTo0 c, shiftSubExprTo0 v)) (shiftSubExprTo0 d)
+  | .abs a => .abs (shiftSubExprTo0 a)
+  | .strPred op a b => .strPred op (shiftSubExprTo0 a) (shiftSubExprTo0 b)
+  | .fn n args => .fn n (args.map shiftSubExprTo0)
+  | e => e
+
+/-- Collect `(pos, col)` references at `lvl = 1` inside an expression. -/
+private partial def collectLevel1Cols : Sql.Expr → List (Nat × String)
+  | .col 1 p c => [(p, c)]
+  | .cmp _ a b | .arith _ a b | .and a b | .or a b | .strPred _ a b =>
+    collectLevel1Cols a ++ collectLevel1Cols b
+  | .not a | .isNull a | .isNotNull a | .abs a | .size a | .agg _ a => collectLevel1Cols a
+  | .caseWhen arms d =>
+    arms.flatMap (fun (c, v) => collectLevel1Cols c ++ collectLevel1Cols v) ++ collectLevel1Cols d
+  | .fn _ args | .array args => args.flatMap collectLevel1Cols
+  | _ => []
+
+/-- Check whether an expression contains any aggregate node (`COUNT`, `SUM`, etc.). -/
+private partial def exprHasAgg : Sql.Expr → Bool
+  | .countStar | .agg _ _ => true
+  | .cmp _ a b | .arith _ a b | .and a b | .or a b | .strPred _ a b => exprHasAgg a || exprHasAgg b
+  | .not a | .isNull a | .isNotNull a | .abs a | .size a => exprHasAgg a
+  | .caseWhen arms d => arms.any (fun (c, v) => exprHasAgg c || exprHasAgg v) || exprHasAgg d
+  | .fn _ args | .array args => args.any exprHasAgg
+  | _ => false
+
+/-- Parse alternating `('k1', e1, 'k2', e2, ...)` arguments of `jsonb_build_object(...)`. -/
+private def parseJsonbBuildObjectPairs : List Sql.Expr → Option (List (String × Sql.Expr))
+  | [] => some []
+  | .lit (.string k) :: e :: rest =>
+    (parseJsonbBuildObjectPairs rest).map fun tail => (k, e) :: tail
+  | _ => none
+
+/-- Materialize a correlated scalar subquery
+`(SELECT jsonb_agg(jsonb_build_object('k1', e1, ...)) FROM child WHERE child.fk = outer.col [AND ...])`
+into a single-table Flink `upsertAgg` sink `(fk PK, __json_items TEXT)` using `JSON_ARRAYAGG(JSON_OBJECT(...))`
+when `child` is a bounded-fanout `versionedTable` (never `appendStream`). -/
+private def tryMaterializeJsonbAggSubquery (cfg : MultiSplitConfig) (m : Mapping)
+    (sinks : Array CoalescedSink) (innerQ : Sql.Select) : Option (Array CoalescedSink × Sql.Select) :=
+  match innerQ with
+  | .mk false [(itemExpr, outName)] [.item (.table childTbl)] childFilters (some []) [] 0 none =>
+    let childSm := tableStreamMeta m childTbl
+    if childSm.kind != .versionedTable || childSm.primaryKey.isEmpty then none else
+    -- Strip optional outer CAST(... AS jsonb).
+    let rawAgg := match itemExpr with
+      | .fn "__pg_cast" [x, _] => x
+      | x => x
+    match rawAgg with
+    | .fn "jsonb_agg" [.fn "jsonb_build_object" objArgs] =>
+      match parseJsonbBuildObjectPairs objArgs with
+      | some pairs =>
+        if pairs.isEmpty then none else
+        let flat := childFilters.flatMap splitConjuncts
+        -- Find correlation `child.fk = outerExpr` (`lvl=1, pos=0` equated to a pure `lvl=0` expr).
+        let corrOpt : Option (String × Sql.Expr × List Sql.Expr) :=
+          match flat.findIdx? (fun e => match e with
+            | .cmp .eq (.col 1 0 _) rhs => !(collectLevel0Cols rhs).isEmpty && (collectLevel1Cols rhs).isEmpty
+            | .cmp .eq lhs (.col 1 0 _) => !(collectLevel0Cols lhs).isEmpty && (collectLevel1Cols lhs).isEmpty
+            | _ => false) with
+          | some idx =>
+            match flat[idx]? with
+            | some (.cmp .eq (.col 1 0 fk) rhs) => some (fk, rhs, flat.eraseIdx idx)
+            | some (.cmp .eq lhs (.col 1 0 fk)) => some (fk, lhs, flat.eraseIdx idx)
+            | _ => none
+          | none => none
+        match corrOpt with
+        | none => none
+        | some (fkCol, outerExpr, restPreds) =>
+          let preds0 := restPreds.map shiftSubExprTo0
+          let fields0 := pairs.map fun (k, e) => (k, shiftSubExprTo0 e)
+          let allSafe :=
+            restPreds.all (fun e => (collectLevel0Cols e).isEmpty) &&
+            preds0.all (fun e => isFlinkSafeExpr e && exprOnlyUses (· == 0) e) &&
+            pairs.all (fun (_, e) => (collectLevel0Cols e).isEmpty) &&
+            fields0.all (fun (_, e) => isFlinkSafeExpr e && exprOnlyUses (· == 0) e)
+          if !allSafe then none else
+          let baseScan : FlinkPlan := .scan childTbl
+          let filteredScan : FlinkPlan := preds0.foldl (fun acc p => .filter p acc) baseScan
+          let guardedScan : FlinkPlan := .filter (.isNotNull (.col 0 0 fkCol)) filteredScan
+          let aggPlan : FlinkPlan := .upsertAgg guardedScan [(.col 0 0 fkCol, fkCol)] [(.jsonbObjAgg fields0, "__json_items")]
+          let (fkTy, _) := lookupColSchema m childTbl fkCol
+          let fkSqlTy := lookupColSqlType m childTbl fkCol
+          let existingIdx? := sinks.findIdx? fun cs =>
+            let (d1, n1) := (FlinkDag.insertPlan {} cs.plan)
+            let (_, n2) := (FlinkDag.insertPlan d1 aggPlan)
+            n1 == n2
+          let (sinks', sinkName) :=
+            match existingIdx?.bind (fun idx => sinks[idx]?) with
+            | some cs => (sinks, cs.sink.tableName)
+            | none =>
+              let newIdx := sinks.size
+              let name := s!"{cfg.sinkPrefix}{newIdx}"
+              let sinkCols : List Column := [
+                { name := fkCol, type := fkTy, nullable := false, sqlType := fkSqlTy },
+                { name := "__json_items", type := .text, nullable := true, sqlType := some "text" }
+              ]
+              let sink : SinkSpec := {
+                tableName := name
+                columns := sinkCols
+                primaryKey := [fkCol]
+                eventTimeCol := none
+                changelog := .upsert [fkCol]
+              }
+              (sinks.push { plan := aggPlan, sink := sink }, name)
+          let newSub : Sql.Select :=
+            .mk false
+              [(.fn "__pg_cast" [.col 1 0 "__json_items", .lit (.string "jsonb")], outName)]
+              [.item (.table sinkName)]
+              [.cmp .eq (.col 1 0 fkCol) outerExpr]
+              none [] 0 none
+          some (sinks', newSub)
+      | none => none
+    | _ => none
+  | _ => none
+
+/-- Roll up a bounded-fanout 1:N dependent entity `parent LEFT JOIN child ON child.fk = parent.pk`
+into a single-table Flink `upsertAgg` JSONB array sink `(fk PK, __json_items TEXT)` (eliminating
+multi-table join state in Flink!), and unroll in PostgreSQL via
+`LEFT JOIN LATERAL jsonb_array_elements(CAST(mat.__json_items AS jsonb)) AS t0_2(val) ON TRUE`. -/
+private def tryRollupDependentEntity (cfg : MultiSplitConfig) (m : Mapping)
+    (sinks : Array CoalescedSink) (q : Sql.Select) : Option (Array CoalescedSink × Sql.Select) :=
+  if !cfg.rollupDependentEntities then none else
+  match q with
+  | .mk distinct items [.item (.table parentTbl), .leftJoin [.table childTbl] onExpr] filters none orderBy offset limit =>
+    let parentSm := tableStreamMeta m parentTbl
+    let childSm := tableStreamMeta m childTbl
+    if parentSm.kind == .static || childSm.kind != .versionedTable || childSm.primaryKey.isEmpty then none else
+    if !filters.all (exprOnlyUses (· == 0)) then none else
+    if items.any (fun (e, _) => exprHasAgg e) then none else
+    let onConjs := splitConjuncts onExpr
+    let fkOpt : Option (String × String × List Sql.Expr) :=
+      match onConjs.findIdx? (fun e => match e with
+        | .cmp .eq (.col 0 1 _) (.col 0 0 _) | .cmp .eq (.col 0 0 _) (.col 0 1 _) => true
+        | _ => false) with
+      | some idx =>
+        match onConjs[idx]? with
+        | some (.cmp .eq (.col 0 1 fk) (.col 0 0 pk)) | some (.cmp .eq (.col 0 0 pk) (.col 0 1 fk)) =>
+          let rest := onConjs.eraseIdx idx
+          if rest.all (fun e => isFlinkSafeExpr e && exprOnlyUses (· == 1) e) then some (fk, pk, rest) else none
+        | _ => none
+      | none => none
+    match fkOpt with
+    | none => none
+    | some (fkCol, pkCol, childOnPreds) =>
+      let usedChildCols : List String := ((items.flatMap fun (e, _) => collectLevel0Cols e).filterMap fun (p, c) =>
+        if p == 1 then some c else none).eraseDups
+      if usedChildCols.isEmpty then none else
+      -- Require every referenced child column to have a clean scalar type for JSONB unroll.
+      let childFieldSpecs? : Option (List (String × Option String)) :=
+        usedChildCols.mapM fun c =>
+          let (ty, _) := lookupColSchema m childTbl c
+          let sqlTy := lookupColSqlType m childTbl c
+          match sqlTy with
+          | some st => some (c, if st == "text" || st == "varchar" then none else some st)
+          | none =>
+            match ty with
+            | .text => some (c, none)
+            | .int64 => some (c, some "bigint")
+            | .double => some (c, some "double precision")
+            | .boolean => some (c, some "boolean")
+            | .timestamp => some (c, some "timestamptz")
+            | _ => none
+      match childFieldSpecs? with
+      | none => none
+      | some fieldSpecs =>
+        let rewriteChildTo0 : Sql.Expr → Sql.Expr := rewriteLevel0Expr (fun _ c => .col 0 0 c)
+        let preds0 := childOnPreds.map rewriteChildTo0
+        let baseScan : FlinkPlan := .scan childTbl
+        let filteredScan : FlinkPlan := preds0.foldl (fun acc p => .filter p acc) baseScan
+        let guardedScan : FlinkPlan := .filter (.isNotNull (.col 0 0 fkCol)) filteredScan
+        let fields0 := usedChildCols.map fun c => (c, .col 0 0 c)
+        let aggPlan : FlinkPlan := .upsertAgg guardedScan [(.col 0 0 fkCol, fkCol)] [(.jsonbObjAgg fields0, "__json_items")]
+        let (fkTy, _) := lookupColSchema m childTbl fkCol
+        let fkSqlTy := lookupColSqlType m childTbl fkCol
+        let existingIdx? := sinks.findIdx? fun cs =>
+          let (d1, n1) := (FlinkDag.insertPlan {} cs.plan)
+          let (_, n2) := (FlinkDag.insertPlan d1 aggPlan)
+          n1 == n2
+        let (sinks', sinkName) :=
+          match existingIdx?.bind (fun idx => sinks[idx]?) with
+          | some cs => (sinks, cs.sink.tableName)
+          | none =>
+            let newIdx := sinks.size
+            let name := s!"{cfg.sinkPrefix}{newIdx}"
+            let sinkCols : List Column := [
+              { name := fkCol, type := fkTy, nullable := false, sqlType := fkSqlTy },
+              { name := "__json_items", type := .text, nullable := true, sqlType := some "text" }
+            ]
+            let sink : SinkSpec := {
+              tableName := name
+              columns := sinkCols
+              primaryKey := [fkCol]
+              eventTimeCol := none
+              changelog := .upsert [fkCol]
+            }
+            (sinks.push { plan := aggPlan, sink := sink }, name)
+        -- Unroll in Postgres:
+        --   pos 0: parentTbl
+        --   pos 1: LEFT JOIN sinkName ON sinkName.fkCol = parentTbl.pkCol
+        --   pos 2: LEFT JOIN LATERAL jsonb_array_elements(CAST(sinkName.__json_items AS jsonb)) AS t0_2(val) ON TRUE
+        let rewriteItem := rewriteLevel0Expr fun p c =>
+          if p == 1 then
+            let rawText : Sql.Expr := .fn "__pg_jsonb_text" [.col 0 2 "val", .lit (.string c)]
+            match fieldSpecs.find? (·.1 == c) with
+            | some (_, some pgTy) => .fn "__pg_cast" [rawText, .lit (.string pgTy)]
+            | _ => rawText
+          else .col 0 p c
+        let newItems := items.map fun (e, n) => (rewriteItem e, n)
+        let newFroms : List Sql.From := [
+          .item (.table parentTbl),
+          .leftJoin [.table sinkName] (.cmp .eq (.col 0 1 fkCol) (.col 0 0 pkCol)),
+          .leftJoin [.unnest (.fn "__pg_jsonb_elements" [.col 0 1 "__json_items"])] (.lit (.bool true))
+        ]
+        some (sinks', .mk distinct newItems newFroms filters none orderBy offset limit)
+  | _ => none
+
+/-- Recursively materialize uncorrelated scalar aggregate subqueries `(SELECT agg... FROM ...)`
+and correlated single-table `jsonb_agg(jsonb_build_object(...))` child rollups embedded in expressions. -/
+private partial def materializeScalarSubqueriesExpr (cfg : MultiSplitConfig) (m : Mapping)
+    (sinks : Array CoalescedSink) (e : Sql.Expr) : Array CoalescedSink × Sql.Expr :=
+  match e with
+  | .sub innerQ =>
+    match tryMaterializeJsonbAggSubquery cfg m sinks innerQ with
+    | some (sinks', newSub) => (sinks', .sub newSub)
+    | none =>
+    match innerQ with
+    | .mk _ _ _ _ (some _) _ _ _ =>
+      if (collectLevel0Select innerQ).isEmpty then
+        let subCfg := { cfg with mergeDisjunctiveFilters := false }
+        let shifted0 := shiftExprLvl.shiftSelectLvl (-1) innerQ
+        let (sinks', _, res0) := registerQuery subCfg m sinks #[] shifted0
+        (sinks', .sub (shiftExprLvl.shiftSelectLvl 1 res0))
+      else (sinks, e)
+    | _ => (sinks, e)
+  | .fn name args =>
+    let (sinks', argsRev) := args.foldl (fun (ss, acc) a =>
+      let (ss', a') := materializeScalarSubqueriesExpr cfg m ss a
+      (ss', a' :: acc)) (sinks, [])
+    (sinks', .fn name argsRev.reverse)
+  | .arith op a b =>
+    let (s1, a') := materializeScalarSubqueriesExpr cfg m sinks a
+    let (s2, b') := materializeScalarSubqueriesExpr cfg m s1 b
+    (s2, .arith op a' b')
+  | .cmp op a b =>
+    let (s1, a') := materializeScalarSubqueriesExpr cfg m sinks a
+    let (s2, b') := materializeScalarSubqueriesExpr cfg m s1 b
+    (s2, .cmp op a' b')
+  | .and a b =>
+    let (s1, a') := materializeScalarSubqueriesExpr cfg m sinks a
+    let (s2, b') := materializeScalarSubqueriesExpr cfg m s1 b
+    (s2, .and a' b')
+  | .or a b =>
+    let (s1, a') := materializeScalarSubqueriesExpr cfg m sinks a
+    let (s2, b') := materializeScalarSubqueriesExpr cfg m s1 b
+    (s2, .or a' b')
+  | .not a =>
+    let (s1, a') := materializeScalarSubqueriesExpr cfg m sinks a
+    (s1, .not a')
+  | .isNull a =>
+    let (s1, a') := materializeScalarSubqueriesExpr cfg m sinks a
+    (s1, .isNull a')
+  | .isNotNull a =>
+    let (s1, a') := materializeScalarSubqueriesExpr cfg m sinks a
+    (s1, .isNotNull a')
+  | .caseWhen arms els =>
+    let (s1, armsRev) := arms.foldl (fun (ss, acc) (c, v) =>
+      let (ss1, c') := materializeScalarSubqueriesExpr cfg m ss c
+      let (ss2, v') := materializeScalarSubqueriesExpr cfg m ss1 v
+      (ss2, (c', v') :: acc)) (sinks, [])
+    let (s2, els') := materializeScalarSubqueriesExpr cfg m s1 els
+    (s2, .caseWhen armsRev.reverse els')
+  | .array xs =>
+    let (s1, xsRev) := xs.foldl (fun (ss, acc) x =>
+      let (ss', x') := materializeScalarSubqueriesExpr cfg m ss x
+      (ss', x' :: acc)) (sinks, [])
+    (s1, .array xsRev.reverse)
+  | _ => (sinks, e)
+
+/-- Check whether an expression inside a level-1 LATERAL subquery only references `(lvl=1, pos=0)`
+and is Flink-safe. -/
+private partial def isPureSubFlinkSafe : Sql.Expr → Bool
+  | .col l p _ => l == 1 && p == 0
+  | .lit _ => true
+  | .cmp _ a b | .arith _ a b | .and a b | .or a b | .strPred _ a b =>
+    isPureSubFlinkSafe a && isPureSubFlinkSafe b
+  | .not a | .isNull a | .isNotNull a | .abs a => isPureSubFlinkSafe a
+  | .caseWhen arms d =>
+    arms.all (fun (c, v) => isPureSubFlinkSafe c && isPureSubFlinkSafe v) && isPureSubFlinkSafe d
+  | .fn n args =>
+    !n.startsWith "__pg_" && n != "now" && n != "current_timestamp" && n != "current_date" &&
+    args.all isPureSubFlinkSafe
+  | _ => false
+
+/-- Try to materialize a correlated Top-1 `LEFT JOIN LATERAL` over a single table:
+`LEFT JOIN LATERAL (SELECT ... FROM child WHERE child.fk = outer.col [AND purePreds] ORDER BY ... LIMIT 1) ON TRUE`
+into a bounded Flink `topN(partitionBy = [fk], limit = 1)` sink when `child` is append-only
+(or has no hard deletes and immutable order-by columns, so Flink state is O(1) per key). -/
+private def tryMaterializeLateralTop1 (cfg : MultiSplitConfig) (m : Mapping)
+    (sinks : Array CoalescedSink) (pos : Nat) (latQ : Sql.Select) (onExpr : Sql.Expr) :
+    Option (Array CoalescedSink × Sql.From) :=
+  -- Require `ON TRUE` (or trivial constant true) so replacing LATERAL with LEFT JOIN ON fk = outer.col is exact.
+  let onIsTrue := match onExpr with | .lit (.bool true) => true | _ => false
+  if !onIsTrue then none else
+  match latQ with
+  | .mk false items [.item (.table cTable)] filters none orderBy 0 (some 1) =>
+    if orderBy.isEmpty then none else
+    let cSm := tableStreamMeta m cTable
+    if cSm.kind == .static || cSm.primaryKey.isEmpty then none else
+    let flat := filters.flatMap splitConjuncts
+    let rec splitPreds (xs : List Sql.Expr) (corr : List (Nat × String × String)) (pureC : List Sql.Expr) :
+        Option (List (Nat × String × String) × List Sql.Expr) :=
+      match xs with
+      | [] => some (corr.reverse, pureC.reverse)
+      | x :: rest =>
+        match x with
+        | .cmp .eq (.col 0 p pc) (.col 1 0 cc) =>
+          if p < pos then splitPreds rest ((p, pc, cc) :: corr) pureC else none
+        | .cmp .eq (.col 1 0 cc) (.col 0 p pc) =>
+          if p < pos then splitPreds rest ((p, pc, cc) :: corr) pureC else none
+        | _ =>
+          if isPureSubFlinkSafe x then splitPreds rest corr (shiftSubExprTo0 x :: pureC) else none
+    match splitPreds flat [] [] with
+    | none => none
+    | some (corr, pureC) =>
+      if corr.isEmpty then none else
+      -- Order-by items must be simple child columns.
+      let ordCols? : Option (List (String × GraphIR.SortDir)) :=
+        orderBy.mapM fun (ord, dir, _) =>
+          match items[ord]? with
+          | some (.col 1 0 c, _) => some (c, dir)
+          | _ => none
+      -- Output items must be simple Flink-safe child expressions.
+      let allItemsSafe := items.all fun (e, _) => isPureSubFlinkSafe e
+      match ordCols? with
+      | none => none
+      | some ordCols =>
+        if !allItemsSafe then none else
+        -- Sound Flink semantics: only materialize Top-1 when O(1) state per partition key
+        -- (append-only stream, or no hard deletes + immutable sort columns).
+        let stateSafe :=
+          cSm.kind == .appendStream ||
+          (!cSm.hardDeletes && ordCols.all (fun (oc, _) => cSm.isImmutableCol oc))
+        if cfg.requireBenefit && !stateSafe then none else
+        let partCols := corr.foldl (fun acc (_, _, cc) => if acc.contains cc then acc else acc ++ [cc]) []
+        let shiftedItems : List (Sql.Expr × String) := items.map fun (e, n) => (shiftSubExprTo0 e, n)
+        -- Ensure partition keys and order-by columns are present in the projected schema.
+        let existingNames := shiftedItems.map (·.2)
+        let extraCols := (partCols ++ ordCols.map (·.1)).foldl
+          (fun acc c => if existingNames.contains c || acc.contains c then acc else acc ++ [c]) []
+        let projItems := shiftedItems ++ extraCols.map fun c => (.col 0 0 c, c)
+        let filteredScan := pureC.foldl (fun acc p => .filter p acc) (.scan cTable)
+        let nonNullPart := partCols.foldl (fun acc pc => .filter (.isNotNull (.col 0 0 pc)) acc) filteredScan
+        let projPlan := FlinkPlan.project projItems nonNullPart
+        -- Map order-by columns to their projected output names.
+        let findOutName (srcCol : String) : String :=
+          match shiftedItems.find? (fun (e, _) => match e with | .col 0 0 c => c == srcCol | _ => false) with
+          | some (_, n) => n
+          | none => srcCol
+        let partOutCols := partCols.map findOutName
+        let ordOutCols := ordCols.map fun (c, d) => (findOutName c, d)
+        let topNPlan := FlinkPlan.topN projPlan partOutCols ordOutCols 1
+        let sinkName := s!"{cfg.sinkPrefix}{sinks.size}"
+        let sinkCols : List Column :=
+          (projItems.map fun (e, n) =>
+            let (ty, nul, sqlTy) :=
+              match e with
+              | .col 0 0 c =>
+                let (t, nl) := lookupColSchema m cTable c
+                (t, nl, lookupColSqlType m cTable c)
+              | _ => (.text, true, none)
+            { name := n, type := ty, nullable := if partOutCols.contains n then false else nul, sqlType := sqlTy }) ++
+          [{ name := "__rn", type := .int64, nullable := false }]
+        let pkCols := partOutCols ++ ["__rn"]
+        let sink : SinkSpec := {
+          tableName := sinkName
+          columns := sinkCols
+          primaryKey := pkCols
+          eventTimeCol := none
+          changelog := .upsert pkCols
+        }
+        if !sink.isValid then none else
+        let newOn := corr.foldl (fun acc (p, pc, cc) =>
+          let eq := Sql.Expr.cmp .eq (.col 0 p pc) (.col 0 pos (findOutName cc))
+          match acc with | none => some eq | some prev => some (.and prev eq)) none
+        match newOn with
+        | none => none
+        | some on' =>
+          -- Reuse an identical existing sink if one already exists (via FlinkDag CSE)!
+          let existing? := sinks.toList.find? fun cs =>
+            let (d1, id1) := FlinkDag.insertPlan {} cs.plan
+            let (_, id2) := d1.insertPlan topNPlan
+            id1 == id2
+          match existing? with
+          | some cs =>
+            some (sinks, .leftJoin [.table cs.sink.tableName] on')
+          | none =>
+            some (sinks.push { plan := topNPlan, sink := sink }, .leftJoin [.table sinkName] on')
+  | _ => none
+
+/-- Factor `SELECT <base cols>, <child aggs> FROM base LEFT JOIN child ON child.fk = base.pk GROUP BY base.pk`
+into a reusable Flink `upsertAgg` on `child` + PG `LEFT JOIN mat ON mat.fk = base.pk` (zero Flink join state!). -/
+private def tryFactorLeftJoinAgg (cfg : MultiSplitConfig) (m : Mapping)
+    (sinks : Array CoalescedSink) (q : Sql.Select) : Option (Array CoalescedSink × Sql.Select) :=
+  match q with
+  | .mk false items [.item (.table baseTbl), .leftJoin [.table childTbl] onExpr] filters (some [.col 0 0 pkCol]) orderBy offset limit =>
+    let baseSm := tableStreamMeta m baseTbl
+    let childSm := tableStreamMeta m childTbl
+    if baseSm.primaryKey != [pkCol] || childSm.kind == .static || childSm.primaryKey.isEmpty then none else
+    -- Require `onExpr` to contain `child.fk = base.pk` and only child/base equality.
+    let onConjs := splitConjuncts onExpr
+    let fkOpt : Option (String × List Sql.Expr) :=
+      match onConjs.findIdx? (fun e => match e with
+        | .cmp .eq (.col 0 1 _) (.col 0 0 p) => p == pkCol
+        | .cmp .eq (.col 0 0 p) (.col 0 1 _) => p == pkCol
+        | _ => false) with
+      | some idx =>
+        match onConjs[idx]? with
+        | some (.cmp .eq (.col 0 1 fk) (.col 0 0 _)) | some (.cmp .eq (.col 0 0 _) (.col 0 1 fk)) =>
+          let rest := onConjs.eraseIdx idx
+          if rest.all (fun e => isFlinkSafeExpr e && exprOnlyUses (· == 1) e) then some (fk, rest) else none
+        | _ => none
+      | none => none
+    -- Outer WHERE must only reference base table (pos 0).
+    if !filters.all (exprOnlyUses (· == 0)) then none else
+    match fkOpt with
+    | none => none
+    | some (fkCol, childOnPreds) =>
+      -- Partition `items` into base-only expressions and child-only aggregates (`COUNT`/`SUM`).
+      let rewriteChildTo0 : Sql.Expr → Sql.Expr := rewriteLevel0Expr (fun _ c => .col 0 0 c)
+      let childPreds0 := childOnPreds.map rewriteChildTo0
+      let (childAggItems, newOuterItems, ok, aggIdx) :=
+        items.foldl (fun (cAggs, oItems, okAcc, idx) (e0, outName) =>
+          if !okAcc then (cAggs, oItems, false, idx)
+          else if !exprHasAgg e0 then
+            if exprOnlyUses (· == 0) e0 then
+              (cAggs, oItems ++ [(e0, outName)], true, idx)
+            else
+              (cAggs, oItems, false, idx)
+          else
+            let (e, castTy) :=
+              match e0 with
+              | .fn "__pg_cast" [inner, .lit (.string ty)] => (inner, some ty)
+              | _ => (e0, none)
+            match e with
+            | .agg .count arg =>
+              if isFlinkSafeExpr arg && exprOnlyUses (· == 1) arg then
+                let aCol := s!"__a_{idx}"
+                let ref : Sql.Expr := .col 0 1 aCol
+                let coal : Sql.Expr := .caseWhen [(.isNotNull ref, ref)] (.lit (.int 0))
+                let finalE := match castTy with | some ty => pgCast coal ty | none => coal
+                (cAggs ++ [(.agg .count (rewriteChildTo0 arg), aCol)], oItems ++ [(finalE, outName)], true, idx + 1)
+              else (cAggs, oItems, false, idx)
+            | .agg .sum arg =>
+              if isFlinkSafeExpr arg && exprOnlyUses (· == 1) arg then
+                let aCol := s!"__a_{idx}"
+                let ref : Sql.Expr := .col 0 1 aCol
+                let finalE := match castTy with | some ty => pgCast ref ty | none => ref
+                (cAggs ++ [(.agg .sum (rewriteChildTo0 arg), aCol)], oItems ++ [(finalE, outName)], true, idx + 1)
+              else (cAggs, oItems, false, idx)
+            | _ => (cAggs, oItems, false, idx))
+          ([(.col 0 0 fkCol, "__fk")], [], true, 0)
+      if !ok || aggIdx == 0 then none else
+      let childAggQ : Sql.Select :=
+        .mk false childAggItems [.item (.table childTbl)] childPreds0 (some [.col 0 0 fkCol]) [] 0 none
+      let countCfg := { cfg with mergeDisjunctiveFilters := false }
+      let (sinks', _, childAggQ') := registerQuery countCfg m sinks #[] childAggQ
+      -- Only apply the rewrite if Flink actually materialized `childAggQ` (new or coalesced sink).
+      let materialized :=
+        match childAggQ' with
+        | .mk _ _ [.item (.table t)] _ _ _ _ _ => t != childTbl
+        | _ => false
+      if !materialized then none else
+      let newOn := Sql.Expr.cmp .eq (.col 0 1 "__fk") (.col 0 0 pkCol)
+      let newQ : Sql.Select :=
+        .mk false newOuterItems [.item (.table baseTbl), .leftJoin [.derived childAggQ'] newOn]
+          filters none orderBy offset limit
+      some (sinks', newQ)
+  | _ => none
+
+/-- Maintain reusable per-key counts/aggregates, scalar subqueries, PK-grouped LEFT JOIN aggregates,
+and bounded Top-1 LATERAL subqueries in Flink while PostgreSQL serves the outer query. -/
 private def materializeResidualCounts (cfg : MultiSplitConfig) (m : Mapping)
     (sinks : Array CoalescedSink) (q : Sql.Select) : Array CoalescedSink × Sql.Select :=
+  -- First try factoring `SELECT base.*, agg(child) FROM base LEFT JOIN child ... GROUP BY base.pk`,
+  -- or rolling up a bounded-fanout dependent entity into JSONB + Postgres `jsonb_array_elements` unroll.
+  match tryFactorLeftJoinAgg cfg m sinks q with
+  | some res => res
+  | none =>
+  match tryRollupDependentEntity cfg m sinks q with
+  | some res => res
+  | none =>
   match q with
   | .mk distinct items froms filter group order offset limit =>
-    let (sinks', froms', _) := froms.foldl (fun (acc, built, pos) fr =>
+    -- 1. Materialize uncorrelated scalar aggregate subqueries inside `SELECT` items (e.g. `jsonb_build_object`).
+    let (sinks1, itemsRev) := items.foldl (fun (ss, acc) (e, n) =>
+      let (ss', e') := materializeScalarSubqueriesExpr cfg m ss e
+      (ss', (e', n) :: acc)) (sinks, [])
+    -- 2. Materialize independent grouped `LEFT JOIN (SELECT fk, agg... GROUP BY fk)` and Top-1 `LATERAL`.
+    let (sinks2, froms', _) := froms.foldl (fun (acc, built, pos) fr =>
       let next := pos + fr.width
       match fr with
-      | .leftJoin [.derived (child@(.mk false [(.col 0 0 fk, keyName), (.countStar, _)]
-          [.item (.table _)] [] (some [.col 0 0 gk]) [] 0 none))] on =>
-        -- The Flink sink key drops the NULL group. Equality guarantees it cannot match.
-        let keyEq := (splitConjuncts on).any fun e => match e with
-          | .cmp .eq (.col 0 a x) (.col 0 b y) =>
-            (a == pos && x == keyName && b < pos) || (b == pos && y == keyName && a < pos)
-          | _ => false
-        if fk == gk && keyEq then
-          let countCfg := { cfg with mergeDisjunctiveFilters := false }
-          let (acc', _, child') := registerQuery countCfg m acc #[] child
-          (acc', (.leftJoin [.derived child'] on) :: built, next)
-        else (acc, fr :: built, next)
-      | _ => (acc, fr :: built, next)) (sinks, [], 0)
-    (sinks', .mk distinct items froms'.reverse filter group order offset limit)
+      | .item (.derived child) =>
+        match child with
+        | .mk false _ _ _ (some _) _ _ _ =>
+          let innerCfg := { cfg with mergeDisjunctiveFilters := false }
+          let (acc', pgs', child') := registerQuery innerCfg m acc #[] child
+          if pgs'.any (fun (s, _) => s.isSome) then (acc', (.item (.derived child')) :: built, next)
+          else (acc, fr :: built, next)
+        | _ => (acc, fr :: built, next)
+      | .leftJoin [.derived child] on =>
+        match matchGroupedChild child with
+        | some (_, keyName) =>
+          -- The Flink sink key drops the NULL group. Equality guarantees it cannot match.
+          let keyEq := (splitConjuncts on).any fun e => match e with
+            | .cmp .eq (.col 0 a x) (.col 0 b y) =>
+              (a == pos && x == keyName && b < pos) || (b == pos && y == keyName && a < pos)
+            | _ => false
+          if keyEq then
+            let countCfg := { cfg with mergeDisjunctiveFilters := false }
+            let (acc', _, child') := registerQuery countCfg m acc #[] child
+            (acc', (.leftJoin [.derived child'] on) :: built, next)
+          else (acc, fr :: built, next)
+        | none => (acc, fr :: built, next)
+      | .leftJoin [.lateral latQ] on =>
+        match tryMaterializeLateralTop1 cfg m acc pos latQ on with
+        | some (acc', newFr) => (acc', newFr :: built, next)
+        | none => (acc, fr :: built, next)
+      | _ => (acc, fr :: built, next)) (sinks1, [], 0)
+    (sinks2, .mk distinct itemsRev.reverse froms'.reverse filter group order offset limit)
   | _ => (sinks, q)
 
 /-- Compile multiple `Sql.Select` queries into **one unified, optimized `FlinkDag`**

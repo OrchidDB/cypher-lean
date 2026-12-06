@@ -101,7 +101,10 @@ partial def renderFlinkExpr (colRef : Nat → String → String) : Sql.Expr → 
     | .contains => pure s!"(INSTR({sa}, {sb}) > 0)"
   | .fn name args => do
     let sArgs ← args.mapM (renderFlinkExpr colRef)
-    pure s!"{name}({String.intercalate ", " sArgs})"
+    match name, args, sArgs with
+    | "__flink_cast_str", [_], [a] => pure s!"CAST({a} AS STRING)"
+    | "date_trunc", [.lit (.string u), _], [_, a] => pure s!"FLOOR({a} TO {u.toUpper})"
+    | _, _, _ => pure s!"{name}({String.intercalate ", " sArgs})"
   | .array xs => do
     let sXs ← xs.mapM (renderFlinkExpr colRef)
     pure s!"ARRAY[{String.intercalate ", " sXs}]"
@@ -129,6 +132,11 @@ def renderPartialAgg (colRef : Nat → String → String) : PartialAgg → Excep
   | .sum e => do pure s!"SUM({← renderFlinkExpr colRef e})"
   | .min e => do pure s!"MIN({← renderFlinkExpr colRef e})"
   | .max e => do pure s!"MAX({← renderFlinkExpr colRef e})"
+  | .jsonbObjAgg fields => do
+    let pairs ← fields.mapM fun (k, e) => do
+      let kEsc := k.replace "'" "''"
+      pure s!"'{kEsc}' VALUE {← renderFlinkExpr colRef e}"
+    pure s!"JSON_ARRAYAGG(JSON_OBJECT({String.intercalate ", " pairs} NULL ON NULL) NULL ON NULL)"
 
 /-- Render a `FlinkPlan` into a Flink SQL `SELECT` query. -/
 def renderFlinkSelect : FlinkPlan → Except String String

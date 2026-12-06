@@ -1,5 +1,6 @@
 import CypherLean.Materialize.RenderDag
 import CypherLean.Materialize.Analyze
+import CypherLean.Materialize.Rules
 import CypherLean.Optimize.Pipeline
 import Lean.Data.Json.Parser
 import Lean.Data.Json.Printer
@@ -101,6 +102,7 @@ private partial def decodeSqlItem (j : WireValue) : Except String Sql.Item := do
   match tag with
   | "table" => pure (.table (← f.getObjValAs? String "name"))
   | "derived" => pure (.derived (← decodeSqlSelect (← f.getObjVal? "select")))
+  | "lateral" => pure (.lateral (← decodeSqlSelect (← f.getObjVal? "select")))
   | other => throw s!"unsupported Sql.Item tag '{other}'"
 
 private partial def decodeSqlFrom (j : WireValue) : Except String Sql.From := do
@@ -197,6 +199,7 @@ private partial def renderPgExpr (colRef : Nat → String → String) : Sql.Expr
     | "tolower", _, [a] | "lower", _, [a] => pure s!"LOWER({a})"
     | "toupper", _, [a] | "upper", _, [a] => pure s!"UPPER({a})"
     | "length", _, [a] | "char_length", _, [a] => pure s!"CHAR_LENGTH({a})"
+    | "__flink_cast_str", [_], [a] => pure s!"CAST({a} AS TEXT)"
     | "date_trunc", [.lit (.string u), _], [_, a] => pure s!"date_trunc('{u}', {a})"
     | "extract", [.lit (.string f), _], [_, a] => pure s!"EXTRACT({f} FROM {a})::BIGINT"
     | n, _, _ => pure s!"{n}({String.intercalate ", " sArgs})"
@@ -209,6 +212,11 @@ private def renderPgPartialAgg (colRef : Nat → String → String) : PartialAgg
   | .sum e => do pure s!"SUM({← renderPgExpr colRef e})"
   | .min e => do pure s!"MIN({← renderPgExpr colRef e})"
   | .max e => do pure s!"MAX({← renderPgExpr colRef e})"
+  | .jsonbObjAgg fields => do
+    let pairs ← fields.mapM fun (k, e) => do
+      let kEsc := k.replace "'" "''"
+      pure s!"'{kEsc}', {← renderPgExpr colRef e}"
+    pure s!"COALESCE(jsonb_agg(jsonb_build_object({String.intercalate ", " pairs})), '[]'::jsonb)::text"
 
 /-- Render the equivalent quiescent PostgreSQL `SELECT` for a `FlinkPlan`, allowing
 live PostgreSQL benchmarks to populate the materialized sink tables directly. -/
@@ -298,6 +306,65 @@ private def strPairs (v : WireValue) : List (String × String) :=
     | _ => none
   | _ => []
 
+mutual
+/-- Structural cost metrics of a `Sql.Select` used to detect when `Sql.optimizeFor`
+performed a real optimization (decorrelation, join elimination, outer-to-inner,
+derived flattening, or filter simplification) on a query that stays in PostgreSQL. -/
+private partial def exprSubqueryCount : Sql.Expr → Nat
+  | .exists q | .sub q => 1 + selectSubqueryCount q
+  | .cmp _ a b | .arith _ a b | .and a b | .or a b | .strPred _ a b =>
+    exprSubqueryCount a + exprSubqueryCount b
+  | .not a | .isNull a | .isNotNull a | .abs a | .size a | .agg _ a => exprSubqueryCount a
+  | .caseWhen arms d =>
+    arms.foldl (fun acc (c, v) => acc + exprSubqueryCount c + exprSubqueryCount v) (exprSubqueryCount d)
+  | .fn _ args | .array args => args.foldl (fun acc a => acc + exprSubqueryCount a) 0
+  | _ => 0
+
+private partial def selectSubqueryCount : Sql.Select → Nat
+  | .unionAll _ a b => selectSubqueryCount a + selectSubqueryCount b
+  | .mk _ items froms filter grp _ _ _ =>
+    items.foldl (fun acc (e, _) => acc + exprSubqueryCount e) 0 +
+    froms.foldl (fun acc f => acc + match f with
+      | .item (.derived q) | .item (.lateral q) => selectSubqueryCount q
+      | .leftJoin is on => is.foldl (fun a i => a + match i with | .derived q | .lateral q => selectSubqueryCount q | _ => 0) (exprSubqueryCount on)
+      | _ => 0) 0 +
+    filter.foldl (fun acc e => acc + exprSubqueryCount e) 0 +
+    (grp.getD []).foldl (fun acc e => acc + exprSubqueryCount e) 0
+end
+
+private partial def exprNodeCount : Sql.Expr → Nat
+  | .cmp _ a b | .arith _ a b | .and a b | .or a b | .strPred _ a b =>
+    1 + exprNodeCount a + exprNodeCount b
+  | .not a | .isNull a | .isNotNull a | .abs a | .size a | .agg _ a => 1 + exprNodeCount a
+  | .caseWhen arms d =>
+    arms.foldl (fun acc (c, v) => acc + exprNodeCount c + exprNodeCount v) (1 + exprNodeCount d)
+  | .fn _ args | .array args => args.foldl (fun acc a => acc + exprNodeCount a) 1
+  | _ => 1
+
+private partial def selectStructureMetrics : Sql.Select → Nat × Nat × Nat × Nat × Nat × Nat
+  | .unionAll _ a b =>
+    let (f1, l1, d1, s1, w1, e1) := selectStructureMetrics a
+    let (f2, l2, d2, s2, w2, e2) := selectStructureMetrics b
+    (f1 + f2, l1 + l2, d1 + d2, s1 + s2, w1 + w2, e1 + e2)
+  | q@(.mk _ _ froms filter _ _ _ _) =>
+    let nFroms := froms.length
+    let nLeft := froms.foldl (fun acc f => acc + match f with | .leftJoin _ _ => 1 | _ => 0) 0
+    let nDerived := froms.foldl (fun acc f => acc + match f with
+      | .item (.derived _) => 1
+      | .leftJoin is _ => is.foldl (fun a i => a + match i with | .derived _ => 1 | _ => 0) 0
+      | _ => 0) 0
+    let nSubq := selectSubqueryCount q
+    let nFilter := filter.length
+    let nFilterNodes := filter.foldl (fun acc e => acc + exprNodeCount e) 0
+    (nFroms, nLeft, nDerived, nSubq, nFilter, nFilterNodes)
+
+/-- True when `after` is structurally simpler than `before` (fewer joins, fewer left joins,
+fewer derived tables, fewer subqueries, or simplified filter expressions). -/
+private def isStructurallyOptimized (before after : Sql.Select) : Bool :=
+  let (f1, l1, d1, s1, w1, e1) := selectStructureMetrics before
+  let (f2, l2, d2, s2, w2, e2) := selectStructureMetrics after
+  f2 < f1 || l2 < l1 || d2 < d1 || s2 < s1 || w2 < w1 || e2 < e1
+
 private def handleWorkload (raw : String) : Except String Json := do
   let json ← Json.parse raw
   let wv := jsonToWire json
@@ -363,14 +430,35 @@ private def handleWorkload (raw : String) : Except String Json := do
     maxStreamJoinDepth := maxSJDepth
     maxRegularJoinStateRows := (cfgObj.getObjValAs? Nat "maxRegularJoinStateRows").toOption.getD 0
     materializeResidualCounts := (cfgObj.getObjValAs? Bool "materializeResidualCounts").toOption.getD false
+    rollupDependentEntities := (cfgObj.getObjValAs? Bool "rollupDependentEntities").toOption.getD false
     exactTemporalJoins := (cfgObj.getObjValAs? Bool "exactTemporalJoins").toOption.getD false
     requireBenefit := (cfgObj.getObjValAs? Bool "requireBenefit").toOption.getD false
     minAggregateRows := (cfgObj.getObjValAs? Nat "minAggregateRows").toOption.getD 0
   }
+  let rulesObj := (cfgObj.getObjVal? "rules").toOption.getD (WireValue.mkObj [])
+  let rules : StreamingRules := {
+    mode := RuleMode.ofString ((rulesObj.getObjValAs? String "mode").toOption.getD "warn")
+    requirePrimaryKeyOnUpsert := (rulesObj.getObjValAs? Bool "requirePrimaryKeyOnUpsert").toOption.getD true
+    requireWatermarkOnAppend := (rulesObj.getObjValAs? Bool "requireWatermarkOnAppend").toOption.getD true
+    noUnboundedAppendStreamJoin := (rulesObj.getObjValAs? Bool "noUnboundedAppendStreamJoin").toOption.getD true
+    maxStreamJoinDepth := (rulesObj.getObjValAs? Nat "maxStreamJoinDepth").toOption.getD 0
+    noRetractMinMax := (rulesObj.getObjValAs? Bool "noRetractMinMax").toOption.getD true
+    noRetractCountDistinct := (rulesObj.getObjValAs? Bool "noRetractCountDistinct").toOption.getD true
+    noUnboundedJsonbRollup := (rulesObj.getObjValAs? Bool "noUnboundedJsonbRollup").toOption.getD true
+    noMutableTopN := (rulesObj.getObjValAs? Bool "noMutableTopN").toOption.getD true
+    maxCapturedTables := (rulesObj.getObjValAs? Nat "maxCapturedTables").toOption.getD 0
+    maxSinks := (rulesObj.getObjValAs? Nat "maxSinks").toOption.getD 0
+  }
   -- Run the certified SQL optimization pipeline (`decorrelateAll`, `outerToInner`, `constProp`,
   -- `joinElim`, `derivedFlatten`, `columnPrune`, `optimizeSql`) BEFORE Flink DAG splitting!
   let optQueries := if runSqlOpt then queries.map (Sql.optimizeFor m) else queries
+  let optimizedIndices : List Nat :=
+    if !runSqlOpt then []
+    else
+      ((queries.zip optQueries).zip (List.range queries.length)).filterMap fun ((before, after), idx) =>
+        if isStructurallyOptimized before after then some idx else none
   let mp := compileMultiQuery mCfg m optQueries
+  let ruleReport := checkStreamingRules rules m mp.dag
   let rendered ← renderMultiSplitPlanFor target m mp source sinkProps plainResiduals tuning
   let backfillSqls : List String ← mp.dag.sinks.mapM fun s => do
     let some fp := mp.dag.toPlan s.nodeId
@@ -437,6 +525,8 @@ private def handleWorkload (raw : String) : Except String Json := do
   pure (Json.mkObj [
     ("dagNodes", Json.num mp.dag.nodes.size),
     ("dagSinks", Json.num mp.dag.sinks.length),
+    ("optimizedQueryIndices", Json.arr (optimizedIndices.map (fun (n : Nat) => Json.num n)).toArray),
+    ("ruleReport", ruleReport.toJson),
     ("sinkSummaries", Json.arr sinkSummaries.toArray),
     ("flinkConfigStatements", Json.arr (flinkConfigStmts.map Json.str).toArray),
     ("flinkSourceDDLs", Json.arr (rendered.flinkSourceDDLs.map Json.str).toArray),

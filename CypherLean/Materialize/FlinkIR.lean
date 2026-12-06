@@ -68,6 +68,7 @@ inductive PartialAgg where
   | sum (arg : Sql.Expr)
   | min (arg : Sql.Expr)
   | max (arg : Sql.Expr)
+  | jsonbObjAgg (fields : List (String × Sql.Expr))
 
 /-- Windowing TVF specification supported by Flink SQL:
 - `tumble sizeMs`: non-overlapping fixed windows `[ws, ws + sizeMs)`
@@ -803,6 +804,7 @@ def evalPartialAgg {α : Type} [Scalar α] [DecidableEq α]
   | .max e =>
     let vals := rows.filterMap fun r => Sql.evalExpr db [[r]] [] e
     Scalar.max vals
+  | .jsonbObjAgg _ => none
 
 /-- Construct a `Row α` from an association list of `(colName, value)`. -/
 def rowOfPairs {α : Type} (pairs : List (String × Option α)) : Row α :=

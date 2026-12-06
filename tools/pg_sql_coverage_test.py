@@ -353,8 +353,168 @@ def main() -> None:
     assert psql_exec(orig_sql, fetch=True) == psql_exec(plain_comp["residualQueries"][0], fetch=True), label
     print(f"  ✓ {label}: EXACT MATCH!")
 
+    # Additional plain-PG live exactness tests for factory_os lowering upgrades:
+    # optional-param aggregates, FILTER (WHERE ...), LEFT JOIN aggregate factoring,
+    # jsonb_build_object scalar subqueries, and LATERAL Top-1.
+    extra_cases = [
+        (
+            "16a. Optional-param aggregate ($1 bound)",
+            "SELECT COUNT(*) AS cnt FROM orders WHERE ($1::text IS NULL OR status = $1::text)",
+            "('paid')",
+        ),
+        (
+            "16b. Optional-param aggregate ($1 NULL)",
+            "SELECT COUNT(*) AS cnt FROM orders WHERE ($1::text IS NULL OR status = $1::text)",
+            "(NULL)",
+        ),
+        (
+            "17. LEFT JOIN aggregate factoring + FILTER (WHERE ...)",
+            """
+            SELECT c.id, c.name,
+                   COUNT(o.order_id)::bigint AS total_orders,
+                   COUNT(o.order_id) FILTER (WHERE o.status = 'paid')::bigint AS paid_orders
+            FROM customers c
+            LEFT JOIN orders o ON o.customer_id = c.id
+            GROUP BY c.id
+            ORDER BY c.id
+            """,
+            None,
+        ),
+        (
+            "18. jsonb_build_object with scalar aggregate subqueries",
+            """
+            SELECT jsonb_build_object(
+                'paid_count', (SELECT COUNT(*) FROM orders o WHERE o.status = 'paid'),
+                'total_count', (SELECT COUNT(*) FROM orders o)
+            ) AS metrics
+            """,
+            None,
+        ),
+        (
+            "19. LATERAL Top-1 lowered to Flink TopN sink",
+            """
+            SELECT o.order_id, r.reason
+            FROM orders o
+            LEFT JOIN LATERAL (
+                SELECT r2.reason FROM returns r2
+                WHERE r2.order_id = o.order_id
+                ORDER BY r2.created_at DESC
+                LIMIT 1
+            ) r ON true
+            ORDER BY o.order_id
+            """,
+            None,
+        ),
+        (
+            "20. DISTINCT ON lowered to Flink TopN(limit=1) sink",
+            """
+            SELECT DISTINCT ON (order_id) order_id, reason
+            FROM returns
+            ORDER BY order_id, created_at DESC
+            """,
+            None,
+        ),
+        (
+            "21. Correlated jsonb_agg(jsonb_build_object(...)) child rollup",
+            """
+            SELECT c.id, c.name,
+                   COALESCE((
+                       SELECT jsonb_agg(jsonb_build_object('order_id', o.order_id, 'status', o.status))
+                       FROM orders o
+                       WHERE o.customer_id = c.id
+                   ), '[]'::jsonb) AS orders_json
+            FROM customers c
+            ORDER BY c.id
+            """,
+            None,
+        ),
+        (
+            "22. Two-sided time-bound rollup (ts >= since AND ts < until)",
+            """
+            SELECT status, COUNT(*) AS cnt
+            FROM orders
+            WHERE event_time >= $1::timestamp AND event_time < $2::timestamp
+            GROUP BY status
+            ORDER BY status
+            """,
+            "('2025-12-31 00:00:00', '2026-01-02 00:00:00')",
+        ),
+    ]
+    extra_comp = optimize_pg_workload_resilient(
+        res["analysis"]["mapping"], [sql for _, sql, _ in extra_cases],
+        config={
+            "sinkPrefix": "mat_ext_", "pgSchema": SCHEMA, "residualDialect": "plain",
+            "allowUpsertAgg": True, "allowMutableDrive": True, "exactCurrentState": False,
+            "materializeResidualCounts": True, "requireBenefit": True, "optimizeSql": True,
+            "pushTopN": True, "rules": {"mode": "warn"},
+        },
+    )
+    assert extra_comp["dagSinks"] >= 6, f"Expected >= 6 sinks for extra cases, got {extra_comp['dagSinks']}"
+    assert "ruleReport" in extra_comp, "Expected ruleReport in flink-workload output"
+    apply_sinks_to_postgres(extra_comp, database="postgres", schema=SCHEMA)
+    for (elabel, esql, eargs), erew in zip(extra_cases, extra_comp["residualQueries"]):
+        assert "mat_ext_" in erew, f"Expected {elabel} to read a materialized sink, got:\n{erew}"
+        if eargs is not None:
+            b_out = psql_exec(f"PREPARE q_eo AS {esql};\nEXECUTE q_eo{eargs};", fetch=True)
+            m_out = psql_exec(f"PREPARE q_em AS {erew};\nEXECUTE q_em{eargs};", fetch=True)
+        else:
+            b_out = psql_exec(esql, fetch=True)
+            m_out = psql_exec(erew, fetch=True)
+        if "orders_json" in esql:
+            import json as _json
+            def _norm_json_rows(raw):
+                out = []
+                for r in raw.splitlines():
+                    if not r.strip():
+                        continue
+                    parts = r.split("\t") if "\t" in r else r.split("|")
+                    arr = sorted(_json.loads(parts[2]), key=lambda x: x["order_id"])
+                    out.append((parts[0], parts[1], arr))
+                return out
+            if _norm_json_rows(b_out) != _norm_json_rows(m_out):
+                print(f"MISMATCH on {elabel}!\nORIG:\n{esql}\nREW:\n{erew}\nBASE: {b_out}\nMAT : {m_out}")
+                sys.exit(1)
+        elif b_out != m_out:
+            print(f"MISMATCH on {elabel}!\nORIG:\n{esql}\nREW:\n{erew}\nBASE: {b_out}\nMAT : {m_out}")
+            sys.exit(1)
+        print(f"  ✓ {elabel}: EXACT MATCH!")
+
+    # 23. Dependent-entity JSONB rollup (Flink single-table upsertAgg) + PG jsonb_array_elements unroll!
+    import copy as _copy
+    dep_mapping = _copy.deepcopy(res["analysis"]["mapping"])
+    for t in dep_mapping["tables"]:
+        if t["name"] == "orders":
+            t["stream"]["kind"] = "versionedTable"
+    dep_sql = """
+        SELECT c.id, c.name, o.order_id, o.status
+        FROM customers c
+        LEFT JOIN orders o ON o.customer_id = c.id
+        ORDER BY c.id, o.order_id
+    """
+    dep_comp = optimize_pg_workload_resilient(
+        dep_mapping, [dep_sql],
+        config={
+            "sinkPrefix": "mat_dep_", "pgSchema": SCHEMA, "residualDialect": "plain",
+            "allowUpsertAgg": True, "allowMutableDrive": True, "exactCurrentState": False,
+            "materializeResidualCounts": True, "rollupDependentEntities": True,
+            "requireBenefit": True, "optimizeSql": True,
+            "rules": {"mode": "warn"},
+        },
+    )
+    dep_rew = dep_comp["residualQueries"][0]
+    assert "mat_dep_" in dep_rew and "jsonb_array_elements" in dep_rew, (
+        f"Expected dependent-entity JSONB unroll in PG query, got:\n{dep_rew}"
+    )
+    apply_sinks_to_postgres(dep_comp, database="postgres", schema=SCHEMA)
+    dep_b = psql_exec(dep_sql, fetch=True)
+    dep_m = psql_exec(dep_rew, fetch=True)
+    if dep_b != dep_m:
+        print(f"MISMATCH on 23. Dependent-entity JSONB rollup + unroll!\nORIG:\n{dep_sql}\nREW:\n{dep_rew}\nBASE: {dep_b}\nMAT : {dep_m}")
+        sys.exit(1)
+    print("  ✓ 23. Dependent-entity JSONB rollup + PG jsonb_array_elements unroll: EXACT MATCH!")
+
     psql_exec(f"DROP SCHEMA IF EXISTS {SCHEMA} CASCADE;")
-    print(f"\nALL {len(test_cases) + 1} POSTGRESQL SQL COVERAGE TESTS PASSED 100% EXACT!")
+    print(f"\nALL {len(test_cases) + 1 + len(extra_cases) + 1} POSTGRESQL SQL COVERAGE TESTS PASSED 100% EXACT!")
 
 
 if __name__ == "__main__":
