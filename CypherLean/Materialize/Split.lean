@@ -881,10 +881,57 @@ def temporalDecorationOrder (m : Mapping) (conjuncts : List Sql.Expr)
 
 /-! ## Main splitter -/
 
-/-- Split a `Sql.Select` into a Flink SQL continuous query + sink DDL + residual PostgreSQL query.
-If the query has no `appendStream` table (or is a `unionAll`), returns `flink := none`
-and leaves the entire query in PostgreSQL. -/
-def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) (stats : Statistics := {}) : SplitPlan :=
+/-- Pull `col = ANY($param)` predicates out of plain, `DISTINCT`, or key-grouped derived subqueries
+into the enclosing `WHERE` when the column is projected unchanged (and in `GROUP BY` when grouped).
+This lets Flink materialize the derived subquery or its join without trapping a bind-parameter
+array filter inside the inner CTE/subquery (e.g. `ListStationVersions`, `MfgOrderProgressBatch`). -/
+private def pullBatchAnyFromDerived (q : Sql.Select) : Sql.Select :=
+  match q with
+  | .mk distinct items froms filter groupBy orderBy offset limit =>
+    let indexed := indexFroms froms
+    let (newFromsRev, pulledRev) := indexed.foldl (fun (accF, accP) (pos, f) =>
+      match f with
+      | .item (.derived (.mk idist iItems iFroms iFilters iGrp [] 0 none)) =>
+        let flatIF := iFilters.flatMap splitConjuncts
+        let (pulledHere, keptHere) := flatIF.foldl (fun (pAcc, kAcc) cond =>
+          match cond with
+          | .fn "__pg_quant" [.col 0 ip ic, paramE, .lit (.string "= ANY")] =>
+            let outName? := (iItems.find? fun (ie, _) => exprBeq ie (.col 0 ip ic)).map Prod.snd
+            let grpOk := match iGrp with
+              | none => true
+              | some gks => gks.any fun gk => exprBeq gk (.col 0 ip ic)
+            match outName? with
+            | some oname =>
+              if grpOk then
+                (pAcc ++ [.fn "__pg_quant" [.col 0 pos oname, paramE, .lit (.string "= ANY")]], kAcc)
+              else (pAcc, kAcc ++ [cond])
+            | none => (pAcc, kAcc ++ [cond])
+          | _ => (pAcc, kAcc ++ [cond])) ([], [])
+        if pulledHere.isEmpty then (f :: accF, accP)
+        else
+          let inner' := Sql.Select.mk idist iItems iFroms keptHere iGrp [] 0 none
+          (.item (.derived inner') :: accF, accP ++ pulledHere)
+      | _ => (f :: accF, accP)) ([], [])
+    if pulledRev.isEmpty then q
+    else .mk distinct items newFromsRev.reverse (filter ++ pulledRev) groupBy orderBy offset limit
+  | _ => q
+
+private partial def isGuaranteedNonNullExpr (m : Mapping) (absorbedTbls : List (Nat × String)) : Sql.Expr → Bool
+  | .lit v => v != .null
+  | .col 0 p c =>
+    match absorbedTbls.find? (fun (q : Nat × String) => q.1 == p) with
+    | some (_, tblName) => !(lookupColSchema m tblName c).2
+    | none => false
+  | .fn "coalesce" args => args.any (isGuaranteedNonNullExpr m absorbedTbls)
+  | .fn "__pg_cast" [inner, _] => isGuaranteedNonNullExpr m absorbedTbls inner
+  | .fn "lower" [a] | .fn "upper" [a] | .fn "trim" [a] | .fn "btrim" [a] => isGuaranteedNonNullExpr m absorbedTbls a
+  | .fn "date_trunc" [_, a] => isGuaranteedNonNullExpr m absorbedTbls a
+  | .caseWhen arms defE =>
+    arms.all (fun (_, t) => isGuaranteedNonNullExpr m absorbedTbls t) && isGuaranteedNonNullExpr m absorbedTbls defE
+  | _ => false
+
+/-- Core splitter (structurally recursive on `q`). -/
+private def splitSelectCore (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) (stats : Statistics := {}) : SplitPlan :=
   match q with
   | .unionAll _ _ _ => { flink := none, postgres := q }
   | .mk distinct items froms filter groupBy orderBy offset limit =>
@@ -942,7 +989,7 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) (stats : Stat
       -- `SELECT ... FROM (SELECT ... GROUP BY ...) AS _sub WHERE ...`
       match froms with
       | [.item (.derived innerQ)] =>
-        let innerSp := splitSelect cfg m innerQ
+        let innerSp := splitSelectCore cfg m innerQ stats
         match innerSp.flink with
         | some f =>
           { flink := some f
@@ -1445,14 +1492,18 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) (stats : Stat
                     match absorbedTbls.find? (fun (q : Nat × String) => q.1 == p) with
                     | some (_, tblName) => lookupColSchema m tblName c
                     | none => (.text, true)
-                  | _ => (.text, true)
+                  | _ => (.text, !isGuaranteedNonNullExpr m absorbedTbls e)
                 let isReqParamCol := reqEqOnlyPairs.any fun (pp, pc) => exprBeq e (.col 0 pp pc)
+                let hasNotNullFilter := flatConjuncts0.any fun fc =>
+                  match fc with
+                  | .isNotNull inner => exprBeq inner e
+                  | _ => false
                 let sqlTy : Option String :=
                   match e with
                   | .col 0 p c => (absorbedTbls.find? (fun (q : Nat × String) => q.1 == p)).bind
                       fun (_, t) => lookupColSqlType m t c
                   | _ => none
-                { name := n, type := ty, nullable := if isReqParamCol then false else nul, sqlType := sqlTy }
+                { name := n, type := ty, nullable := if isReqParamCol || hasNotNullFilter || isGuaranteedNonNullExpr m absorbedTbls e then false else nul, sqlType := sqlTy }
               let grpSinkCols : List Column :=
                 origGrpSinkCols ++ extraSpecs.flatMap (fun (_, _, _, _, cols) => cols)
               -- Rewrite residual param filters to sink columns.
@@ -1572,6 +1623,8 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) (stats : Stat
                   let guardedInput := reqEqOnlyPairs.foldl
                     (fun acc (p, c) => .filter (.isNotNull (.col 0 0 (matColName drivePos p c))) acc)
                     planAfterJoins
+                  -- Never emit an upsert JDBC sink whose PRIMARY KEY contains a genuinely nullable GROUP BY column!
+                  if grpSinkCols.any (·.nullable) then none else
                   let rawFp := FlinkPlan.upsertAgg guardedInput flinkGrpKeys partialAggs
                   let fp := if cfg.pruneColumns then pruneFlinkPlan m [] rawFp else rawFp
                   let (pkCols, extraPkCols) :=
@@ -1911,5 +1964,10 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) (stats : Stat
         let pgSelect : Sql.Select :=
           .mk distinct pgItems pgFroms pgFilter pgGroupBy orderBy offset limit
         { flink := some (flinkPlan, sink), postgres := pgSelect }
+
+/-- Split a `Sql.Select` into a Flink SQL continuous query + sink DDL + residual PostgreSQL query.
+Pulls `= ANY($ids)` batch filters out of eligible derived subqueries before splitting. -/
+def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) (stats : Statistics := {}) : SplitPlan :=
+  splitSelectCore cfg m (pullBatchAnyFromDerived q) stats
 
 end CypherLean.Materialize

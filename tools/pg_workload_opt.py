@@ -927,12 +927,12 @@ def _try_lower_recursive_reach_cte(
     ctes: dict[str, dict[str, Any]],
     outer_scopes: list[ScopeMap],
 ) -> dict[str, Any] | None:
-    """Recognize a self-recursive reachability CTE:
-      SELECT a.key [AS out] FROM tbl a WHERE a.key = <seed>
+    """Recognize a self-recursive reachability / subtree CTE (1 or many columns):
+      SELECT a.c1 [AS o1], ... FROM tbl a WHERE a.key = <seed>
       UNION [ALL]
-      SELECT c.far FROM tbl c JOIN <cte_name> r ON c.near = r.out
+      SELECT c.c1, ... FROM tbl c JOIN <cte_name> r ON c.near = r.out_key
     Returns a `__reach_cte__` descriptor so `EXISTS` and `FROM <cte_name>` lower to
-    `Sql.Item.reach` and unlock Lean's proved `ReachDirection` / `MagicSets` passes."""
+    `Sql.Item.reach` (late-materializing wide columns after walking only the key!)."""
     if cte_stmt.op != pglast.enums.SetOperation.SETOP_UNION:
         return None
     base = cte_stmt.larg
@@ -944,30 +944,46 @@ def _try_lower_recursive_reach_cte(
     tbl = base.fromClause[0].relname
     if tbl not in table_cols:
         return None
-    base_alias = base.fromClause[0].alias.aliasname if base.fromClause[0].alias else tbl
-    if len(base.targetList or ()) != 1:
+    # Collect base projected columns `(src_col, out_col)`
+    proj_cols: list[tuple[str, str]] = []
+    for bt in base.targetList or ():
+        if not isinstance(bt, pg_ast.ResTarget) or not isinstance(bt.val, pg_ast.ColumnRef):
+            return None
+        if isinstance(bt.val.fields[-1], pg_ast.A_Star):
+            for c in table_cols[tbl]:
+                proj_cols.append((c, c))
+        else:
+            sc = _sval(bt.val.fields[-1])
+            proj_cols.append((sc, bt.name or sc))
+    if not proj_cols:
         return None
-    bt0 = base.targetList[0]
-    if not isinstance(bt0, pg_ast.ResTarget) or not isinstance(bt0.val, pg_ast.ColumnRef):
-        return None
-    key_col = _sval(bt0.val.fields[-1])
-    out_col = bt0.name or key_col
     # Base WHERE must be `key_col = <seed>`
     if not isinstance(base.whereClause, pg_ast.A_Expr) or _sval(base.whereClause.name[0]) != "=":
         return None
-    if isinstance(base.whereClause.lexpr, pg_ast.ColumnRef) and _sval(base.whereClause.lexpr.fields[-1]) == key_col:
+    if isinstance(base.whereClause.lexpr, pg_ast.ColumnRef):
+        key_col = _sval(base.whereClause.lexpr.fields[-1])
         seed_node = base.whereClause.rexpr
-    elif isinstance(base.whereClause.rexpr, pg_ast.ColumnRef) and _sval(base.whereClause.rexpr.fields[-1]) == key_col:
+    elif isinstance(base.whereClause.rexpr, pg_ast.ColumnRef):
+        key_col = _sval(base.whereClause.rexpr.fields[-1])
         seed_node = base.whereClause.lexpr
     else:
         return None
-    # Step must be `SELECT c.far FROM tbl c [INNER] JOIN cte_name r ON c.near = r.out`
-    if len(step.targetList or ()) != 1 or step.whereClause is not None:
+    out_key_col = next((oc for sc, oc in proj_cols if sc == key_col), None)
+    if out_key_col is None:
         return None
-    st0 = step.targetList[0]
-    if not isinstance(st0, pg_ast.ResTarget) or not isinstance(st0.val, pg_ast.ColumnRef):
+    # Step must project the same columns from `tbl` and have no extra WHERE
+    if step.whereClause is not None:
         return None
-    far_col = _sval(st0.val.fields[-1])
+    step_cols: list[str] = []
+    for st in step.targetList or ():
+        if not isinstance(st, pg_ast.ResTarget) or not isinstance(st.val, pg_ast.ColumnRef):
+            return None
+        if isinstance(st.val.fields[-1], pg_ast.A_Star):
+            step_cols.extend(table_cols[tbl])
+        else:
+            step_cols.append(_sval(st.val.fields[-1]))
+    if step_cols != [sc for sc, _ in proj_cols]:
+        return None
     if len(step.fromClause or ()) != 1 or not isinstance(step.fromClause[0], pg_ast.JoinExpr):
         return None
     je = step.fromClause[0]
@@ -989,22 +1005,21 @@ def _try_lower_recursive_reach_cte(
         return None
     lf = [_sval(f) for f in je.quals.lexpr.fields]
     rf = [_sval(f) for f in je.quals.rexpr.fields]
-    if (len(lf) == 2 and lf[0] == child_al and rf[-1] == out_col and (len(rf) == 1 or rf[0] == rec_al)):
+    if (len(lf) == 2 and lf[0] == child_al and rf[-1] == out_key_col and (len(rf) == 1 or rf[0] == rec_al)):
         near_col = lf[1]
-    elif (len(rf) == 2 and rf[0] == child_al and lf[-1] == out_col and (len(lf) == 1 or lf[0] == rec_al)):
+    elif (len(rf) == 2 and rf[0] == child_al and lf[-1] == out_key_col and (len(lf) == 1 or lf[0] == rec_al)):
         near_col = rf[1]
     else:
-        return None
-    if far_col != key_col:
         return None
     seed_ir = _lower_expr(seed_node, {}, outer_scopes, table_cols, table_types, ctes)
     return {
         "__reach_cte__": {
             "table": tbl,
             "near": near_col,
-            "far": far_col,
+            "far": key_col,
             "key_col": key_col,
-            "out_col": out_col,
+            "out_col": out_key_col,
+            "proj_cols": proj_cols,
             "seed_expr": seed_ir,
             "dedup": not cte_stmt.all,
         }
@@ -1130,8 +1145,8 @@ def _reach_cte_as_derived(rc: dict[str, Any]) -> dict[str, Any]:
         "limit": None,
     }
     union_sel = {"unionAll": {"names": [out_col], "a": depth0, "b": depth_ge1}}
-    if rc.get("dedup"):
-        return {
+    id_sel = (
+        {
             "distinct": True,
             "items": [{"expr": {"col": {"lvl": 0, "pos": 0, "column": out_col}}, "name": out_col}],
             "from": [{"item": {"item": {"derived": {"select": union_sel}}}}],
@@ -1141,7 +1156,37 @@ def _reach_cte_as_derived(rc: dict[str, Any]) -> dict[str, Any]:
             "offset": 0,
             "limit": None,
         }
-    return union_sel
+        if rc.get("dedup")
+        else union_sel
+    )
+    proj_cols = rc.get("proj_cols") or [(key_col, out_col)]
+    if len(proj_cols) == 1 and proj_cols[0] == (key_col, out_col):
+        return id_sel
+    # Late-materialize wide subtree columns: walk ONLY the key, then join `tbl` once on `key_col`.
+    return {
+        "distinct": False,
+        "items": [
+            {"expr": {"col": {"lvl": 0, "pos": 1, "column": sc}}, "name": oc}
+            for sc, oc in proj_cols
+        ],
+        "from": [
+            {"item": {"item": {"derived": {"select": id_sel}}}},
+            {"item": {"item": {"table": {"name": tbl}}}},
+        ],
+        "filter": [
+            {
+                "cmp": {
+                    "op": "eq",
+                    "a": {"col": {"lvl": 0, "pos": 1, "column": key_col}},
+                    "b": {"col": {"lvl": 0, "pos": 0, "column": out_col}},
+                }
+            }
+        ],
+        "groupBy": None,
+        "orderBy": [],
+        "offset": 0,
+        "limit": None,
+    }
 
 
 def lower_pg_select(

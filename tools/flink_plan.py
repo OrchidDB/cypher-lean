@@ -556,6 +556,107 @@ def _string_literals(text: str, suffix: str) -> list[str]:
 
 # --------------------------------------------------------------------------- classification
 
+def _extract_table_aliases(node: Any, valid_tables: set[str], out: dict[str, str]) -> None:
+    """Collect `{alias_or_table: table_name}` from RangeVars in a parsed SELECT AST."""
+    if node is None:
+        return
+    if isinstance(node, pg_ast.RangeVar):
+        if node.relname in valid_tables:
+            al = node.alias.aliasname if node.alias else node.relname
+            out[al] = node.relname
+            out.setdefault(node.relname, node.relname)
+        return
+    if isinstance(node, pg_ast.JoinExpr):
+        _extract_table_aliases(node.larg, valid_tables, out)
+        _extract_table_aliases(node.rarg, valid_tables, out)
+        return
+    if isinstance(node, pg_ast.RangeSubselect):
+        _extract_table_aliases(node.subquery, valid_tables, out)
+        return
+    if isinstance(node, pg_ast.SelectStmt):
+        if node.withClause:
+            for cte in node.withClause.ctes or ():
+                _extract_table_aliases(cte.ctequery, valid_tables, out)
+        for f in node.fromClause or ():
+            _extract_table_aliases(f, valid_tables, out)
+        _extract_table_aliases(node.larg, valid_tables, out)
+        _extract_table_aliases(node.rarg, valid_tables, out)
+
+
+def _find_any_param_cols(node: Any, out: list[tuple[str | None, str]]) -> None:
+    """Find `col = ANY($param)` expressions in a parsed AST."""
+    if node is None:
+        return
+    if isinstance(node, pg_ast.A_Expr) and node.kind == pg_enums.A_Expr_Kind.AEXPR_OP_ANY:
+        op = node.name[0].sval if node.name and hasattr(node.name[0], "sval") else ""
+        if op == "=" and isinstance(node.lexpr, pg_ast.ColumnRef):
+            fields = [f.sval for f in node.lexpr.fields if hasattr(f, "sval")]
+            if len(fields) == 2:
+                out.append((fields[0], fields[1]))
+            elif len(fields) == 1:
+                out.append((None, fields[0]))
+        return
+    if isinstance(node, (list, tuple)):
+        for x in node:
+            _find_any_param_cols(x, out)
+        return
+    if isinstance(node, pg_ast.Node):
+        for attr in node.__slots__:
+            val = getattr(node, attr, None)
+            if val is not None:
+                _find_any_param_cols(val, out)
+
+
+def detect_batch_hints(w: Workload, default_batch_size: int = 50) -> list[dict[str, Any]]:
+    """Auto-detect GraphQL / DataLoader `WHERE fk = ANY($ids)` batch queries from SQL files
+    (no GraphQL parser required) and emit reusable `Statistics.batches` entries."""
+    valid_tables = set(w.tables.keys())
+    hints: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for q in w.queries:
+        if "ANY(" not in q.sql.upper():
+            continue
+        try:
+            stmts = pglast.parse_sql(q.sql)
+        except Exception:
+            continue
+        if len(stmts) != 1 or not isinstance(stmts[0].stmt, pg_ast.SelectStmt):
+            continue
+        stmt = stmts[0].stmt
+        aliases: dict[str, str] = {}
+        _extract_table_aliases(stmt, valid_tables, aliases)
+        any_cols: list[tuple[str | None, str]] = []
+        _find_any_param_cols(stmt, any_cols)
+        for al, col in any_cols:
+            tname: str | None = None
+            if al and al in aliases:
+                tname = aliases[al]
+            elif al is None:
+                cands = [t for t in set(aliases.values()) if any(c["name"] == col for c in w.tables[t].columns)]
+                if len(cands) == 1:
+                    tname = cands[0]
+            if not tname or tname not in w.tables:
+                continue
+            tinfo = w.tables[tname]
+            if not any(c["name"] == col for c in tinfo.columns):
+                continue
+            # Single-table PK batch lookups (`WHERE id = ANY($ids)`) are 1:1 `loadByID` fetches,
+            # not 1:N child rollups; mark them `flat`, and mark FK / multi-table batches `auto`.
+            is_single_table_pk = (len(set(aliases.values())) == 1 and tinfo.primary_key == [col])
+            key = (q.name, tname, col)
+            if key in seen:
+                continue
+            seen.add(key)
+            hints.append({
+                "query": q.name,
+                "table": tname,
+                "keyColumn": col,
+                "expectedBatchSize": default_batch_size,
+                "rollupMode": "flat" if is_single_table_pk else "auto",
+            })
+    return hints
+
+
 def load_stats(w: Workload, cfg: dict[str, Any]) -> None:
     """Row estimates (`pg_class.reltuples`) and per-column distinct values (`pg_stats.n_distinct`):
     inline `stats.tableRows` / `stats.distinct`, a JSON file ({"tableRows": .., "distinct":
@@ -637,7 +738,20 @@ def load_stats(w: Workload, cfg: dict[str, Any]) -> None:
             if cols_list:
                 entry["columns"] = cols_list
             stat_tables.append(entry)
-        w.statistics = {"tables": stat_tables, "relationships": []}
+        w.statistics = {
+            "tables": stat_tables,
+            "relationships": w.statistics.get("relationships", []),
+            "batches": w.statistics.get("batches", []),
+        }
+    # Merge inline `stats.batches` or auto-detected batch hints into `w.statistics["batches"]`.
+    extra_batches: list[dict[str, Any]] = list(st.get("batches") or [])
+    if st.get("autoDetectBatches"):
+        extra_batches = detect_batch_hints(w, int(st.get("defaultBatchSize") or 50)) + extra_batches
+    if extra_batches:
+        existing = list(w.statistics.get("batches") or [])
+        w.statistics.setdefault("tables", [])
+        w.statistics.setdefault("relationships", [])
+        w.statistics["batches"] = existing + extra_batches
 
 
 def _pick_event_time(t: TableInfo) -> tuple[tuple[str, Any], str]:
@@ -1216,12 +1330,53 @@ def build(cfg: dict[str, Any]) -> dict[str, Any]:
     return write_outputs(w, cfg, res, sqls, excluded)
 
 
+def dump_stats(cfg: dict[str, Any], out_path: Path, default_batch_size: int = 50) -> dict[str, Any]:
+    """Export a reusable `Statistics` JSON file (`tables` from `pg_stats` + auto-detected
+    `batches` from `= ANY($ids)` queries) usable by `flink_plan.py`, `flink-workload`,
+    `cypher-lean`, and `optimize_pg_sql`."""
+    proj = cfg["project"]
+    root: Path = proj["root"]
+    excludes = list(proj.get("exclude") or ["**/*_test.go", "**/tests/**", "**/testdata/**", "**/node_modules/**"])
+    w = Workload()
+    for f in _iter_files(_resolve_paths(root, proj.get("schema") or []), (".sql",), excludes, root):
+        w.apply_schema_file(f)
+    for f in _iter_files(_resolve_paths(root, proj.get("queries") or []), (".sql",), excludes, root):
+        w.load_query_file(f)
+    load_stats(w, cfg)
+    batches = list(w.statistics.get("batches") or [])
+    detected = detect_batch_hints(w, default_batch_size=default_batch_size)
+    existing_keys = {(b.get("query"), b["table"], b["keyColumn"]) for b in batches}
+    for h in detected:
+        k = (h.get("query"), h["table"], h["keyColumn"])
+        if k not in existing_keys:
+            batches.append(h)
+    doc = {
+        "statistics": {
+            "tables": w.statistics.get("tables", []),
+            "relationships": w.statistics.get("relationships", []),
+            "batches": batches,
+        }
+    }
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(doc, indent=2) + "\n")
+    return doc
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", type=Path, required=True)
     ap.add_argument("--out-dir", type=Path, default=None, help="override output.dir")
+    ap.add_argument("--dump-stats", type=Path, default=None,
+                    help="write a reusable Statistics JSON (pg_stats + auto-detected batch hints) and exit")
+    ap.add_argument("--batch-size", type=int, default=50,
+                    help="default expectedBatchSize for auto-detected = ANY($ids) batch hints")
     args = ap.parse_args()
     cfg = load_config(args.config)
+    if args.dump_stats is not None:
+        doc = dump_stats(cfg, args.dump_stats, default_batch_size=args.batch_size)
+        st = doc["statistics"]
+        print(f"wrote {args.dump_stats}: {len(st['tables'])} tables, {len(st['batches'])} batch hints")
+        return
     if args.out_dir is not None:
         cfg["output"]["dir"] = args.out_dir.resolve()
     rep = build(cfg)

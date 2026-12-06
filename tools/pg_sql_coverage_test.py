@@ -839,8 +839,76 @@ def main() -> None:
             sys.exit(1)
     print("  ✓ 32. WITH RECURSIVE reachability lowering + PlainPg rendering via optimize_pg_sql: EXACT MATCH!")
 
+    # 33. Multi-column WITH RECURSIVE subtree (`ListLocationSubtree` pattern):
+    # late-materializes wide columns by walking only `id` via `Sql.Item.reach` and joining once!
+    psql_exec(f"""
+        ALTER TABLE {SCHEMA}.locations ADD COLUMN label TEXT;
+        UPDATE {SCHEMA}.locations SET label = 'loc_' || id::text;
+    """)
+    loc_wide_mapping = {
+        "tables": [
+            {
+                "name": "locations",
+                "columns": [
+                    {"name": "id", "type": "int64", "nullable": False, "sqlType": "bigint"},
+                    {"name": "parent_id", "type": "int64", "nullable": True, "sqlType": "bigint"},
+                    {"name": "label", "type": "text", "nullable": True, "sqlType": "text"},
+                ],
+                "stream": {"kind": "versionedTable", "primaryKey": ["id"]},
+            }
+        ],
+        "nodes": [{"label": "Location", "table": "locations", "key": ["id"], "properties": []}],
+        "edges": [],
+    }
+    sub_wide_sql = """
+        WITH RECURSIVE subtree AS (
+            SELECT l.id, l.parent_id, l.label FROM locations l WHERE l.id = $1::bigint
+            UNION
+            SELECT c.id, c.parent_id, c.label FROM locations c JOIN subtree s ON c.parent_id = s.id
+        )
+        SELECT id, parent_id, label FROM subtree ORDER BY id
+    """
+    sub_wide_opt = optimize_pg_sql(loc_wide_mapping, [sub_wide_sql])
+    sub_wide_rw = sub_wide_opt["residualQueries"][0]
+    assert "WITH RECURSIVE" in sub_wide_rw.upper(), (
+        f"Expected late-materialized WITH RECURSIVE subtree, got:\n{sub_wide_rw}"
+    )
+    sw_b = psql_exec(f"PREPARE q_swo AS {sub_wide_sql};\nEXECUTE q_swo(1);", fetch=True)
+    sw_m = psql_exec(f"PREPARE q_swm AS {sub_wide_rw};\nEXECUTE q_swm(1);", fetch=True)
+    if sw_b != sw_m:
+        print(f"MISMATCH on 33. Multi-column WITH RECURSIVE subtree!\nBASE: {sw_b}\nOPT : {sw_m}")
+        sys.exit(1)
+    print("  ✓ 33. Multi-column WITH RECURSIVE subtree late-materialization: EXACT MATCH!")
+
+    # 34. Pull `= ANY($ids)` out of derived subquery (ListStationVersions / CTE batch pattern):
+    pull_any_sql = """
+        SELECT d.customer_id, d.order_id, d.amount
+        FROM (
+            SELECT DISTINCT o.customer_id, o.order_id, o.amount
+            FROM orders o
+            WHERE o.customer_id = ANY($1::bigint[])
+        ) d
+        ORDER BY d.customer_id, d.order_id
+    """
+    pull_any_comp = optimize_pg_workload_resilient(
+        dep_mapping, [pull_any_sql],
+        config={
+            "sinkPrefix": "mat_pullany_", "pgSchema": SCHEMA, "residualDialect": "plain",
+            "allowUpsertAgg": True, "allowMutableDrive": True, "exactCurrentState": True,
+            "requireBenefit": True, "optimizeSql": True,
+        },
+        statistics=batch_stats,
+    )
+    apply_sinks_to_postgres(pull_any_comp, database="postgres", schema=SCHEMA)
+    pa_b = psql_exec(f"PREPARE q_pao AS {pull_any_sql};\nEXECUTE q_pao(ARRAY[1, 2]::bigint[]);", fetch=True)
+    pa_m = psql_exec(f"PREPARE q_pam AS {pull_any_comp['residualQueries'][0]};\nEXECUTE q_pam(ARRAY[1, 2]::bigint[]);", fetch=True)
+    if pa_b != pa_m:
+        print(f"MISMATCH on 34. Derived subquery = ANY($ids) pull-up!\nBASE: {pa_b}\nMAT : {pa_m}")
+        sys.exit(1)
+    print("  ✓ 34. Derived subquery = ANY($ids) pull-up: EXACT MATCH!")
+
     psql_exec(f"DROP SCHEMA IF EXISTS {SCHEMA} CASCADE;")
-    print(f"\nALL {len(test_cases) + 1 + len(extra_cases) + 10} POSTGRESQL SQL COVERAGE TESTS PASSED 100% EXACT!")
+    print(f"\nALL {len(test_cases) + 1 + len(extra_cases) + 12} POSTGRESQL SQL COVERAGE TESTS PASSED 100% EXACT!")
 
 
 if __name__ == "__main__":
