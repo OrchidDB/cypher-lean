@@ -845,6 +845,28 @@ lake build flink-workload
 .venv/bin/python tools/pg_cdc_bench.py --orders 1000000 --customers 50000
 ```
 
+#### Live PostgreSQL 14.17 Customer 360 (C360) 12-Join Snowflake Benchmark (`1,000,000 orders × 13 tables`)
+
+A 13-table Customer 360 snowflake schema (`orders` + 12 versioned dimension tables: `customers`, `segments`, `regions`, `countries`, `products`, `categories`, `brands`, `suppliers`, `stores`, `channels`, `promotions`, `payment_methods`) with **8 queries of 12 joins each** (**96 joins total**). Compiled via `pglast` → `Sql.optimizeFor` → `compileMultiQuery` into **73 Flink DAG nodes, 6 coalesced sinks, and 13 `postgres-cdc` sources**, timed with server-side `EXPLAIN (ANALYZE, FORMAT JSON)` (median of 5 runs after warm-up):
+
+| Query (each has 12 joins) | Baseline (ms) | Materialized (ms) | Speedup | Exact Match? |
+|---|---:|---:|---:|:---:|
+| Q1: High-value full C360 feed (`> 900`) | 33.44 | 14.39 | **2.32×** | YES |
+| Q2: VIP C360 feed (`>= 970`, range-subsumed by Q1) | 0.93 | 0.02 | **44.19×** | YES |
+| Q3: Revenue by segment (60s tumble rollup) | 384.92 | 0.08 | **4,637.60×** | YES |
+| Q4: Revenue by segment + channel (group-key subsumed) | 428.55 | 0.10 | **4,511.07×** | YES |
+| Q5: Revenue by category + brand | 411.44 | 0.63 | **649.98×** | YES |
+| Q6: Revenue by country + payment method | 403.76 | 0.19 | **2,081.25×** | YES |
+| Q7: Promo effectiveness by channel + promo | 424.79 | 0.28 | **1,533.54×** | YES |
+| Q8: Filtered `LEFT JOIN` C360 (`outerToInner` rewrite) | 33.93 | 8.89 | **3.82×** | YES |
+| **Total 8-Query Workload (96 joins eliminated)** | **2,121.77** | **24.59** | **86.30×** | **ALL OK** |
+
+Reproduce locally:
+
+```bash
+.venv/bin/python tools/c360_bench.py --orders 1000000 --customers 50000
+```
+
 See [PARTIAL_MATERIALIZATION.md](PARTIAL_MATERIALIZATION.md) for architecture details, Flink SQL nuances, and the full list of proved theorems.
 
 ## Building
