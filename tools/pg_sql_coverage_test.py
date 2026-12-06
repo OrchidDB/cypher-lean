@@ -21,7 +21,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from pg_full_workload import apply_sinks_to_postgres, compile_full_workload
-from pg_workload_opt import optimize_pg_workload_resilient
+from pg_workload_opt import optimize_pg_workload_resilient, optimize_pg_sql
 
 SCHEMA = "cov_test"
 
@@ -771,8 +771,76 @@ def main() -> None:
             sys.exit(1)
     print("  ✓ 30. Parent-anchored sibling batch-rollup coalescing (2 queries -> 1 sink): EXACT MATCH!")
 
+    # 31. Standalone SeQLean-style SQL-to-SQL optimizer (`optimize_pg_sql`):
+    # formally verified `LEFT JOIN LATERAL` filter pull-up eliminates LATERAL completely!
+    lat_left_sql = """
+        SELECT c.id, c.name, o.order_id, o.amount
+        FROM customers c
+        LEFT JOIN LATERAL (
+            SELECT ord.order_id, ord.amount
+            FROM orders ord
+            WHERE ord.customer_id = c.id AND ord.status = 'paid'
+        ) o ON TRUE
+        ORDER BY c.id, o.order_id
+    """
+    lat_opt = optimize_pg_sql(dep_mapping, [lat_left_sql], statistics=batch_stats)
+    lat_rewritten = lat_opt["residualQueries"][0]
+    assert "LATERAL" not in lat_rewritten.upper(), (
+        f"Expected certified pullupDecorrelate to eliminate LEFT JOIN LATERAL, got:\n{lat_rewritten}"
+    )
+    lat_b = psql_exec(lat_left_sql, fetch=True)
+    lat_m = psql_exec(lat_rewritten, fetch=True)
+    if lat_b != lat_m:
+        print(f"MISMATCH on 31. Certified LEFT JOIN LATERAL elimination!\nBASE: {lat_b}\nOPT : {lat_m}")
+        sys.exit(1)
+    print("  ✓ 31. Certified LEFT JOIN LATERAL elimination via optimize_pg_sql: EXACT MATCH!")
+
+    # 32. WITH RECURSIVE reachability (`IsLocationDescendant` pattern) lowered to `Sql.Item.reach`,
+    # optimized via `optimize_pg_sql`, and rendered back to PostgreSQL `WITH RECURSIVE`!
+    psql_exec(f"""
+        CREATE TABLE {SCHEMA}.locations (
+            id BIGINT PRIMARY KEY,
+            parent_id BIGINT
+        );
+        INSERT INTO {SCHEMA}.locations VALUES (1, NULL), (2, 1), (3, 1), (4, 2), (5, 4);
+    """)
+    loc_mapping = {
+        "tables": [
+            {
+                "name": "locations",
+                "columns": [
+                    {"name": "id", "type": "int64", "nullable": False, "sqlType": "bigint"},
+                    {"name": "parent_id", "type": "int64", "nullable": True, "sqlType": "bigint"},
+                ],
+                "stream": {"kind": "versionedTable", "primaryKey": ["id"]},
+            }
+        ],
+        "nodes": [{"label": "Location", "table": "locations", "key": ["id"], "properties": []}],
+        "edges": [],
+    }
+    rec_sql = """
+        WITH RECURSIVE subtree AS (
+            SELECT l.id FROM locations l WHERE l.id = $1::bigint
+            UNION
+            SELECT c.id FROM locations c JOIN subtree s ON c.parent_id = s.id
+        )
+        SELECT EXISTS (SELECT 1 FROM subtree st WHERE st.id = $2::bigint) AS is_descendant
+    """
+    rec_opt = optimize_pg_sql(loc_mapping, [rec_sql])
+    rec_rewritten = rec_opt["residualQueries"][0]
+    assert "WITH RECURSIVE" in rec_rewritten.upper(), (
+        f"Expected WITH RECURSIVE reach rendering, got:\n{rec_rewritten}"
+    )
+    for pair_idx, (a_id, b_id) in enumerate([(1, 1), (1, 5), (2, 5), (2, 1), (3, 4)]):
+        rb = psql_exec(f"PREPARE q_ro_{pair_idx} AS {rec_sql};\nEXECUTE q_ro_{pair_idx}({a_id}, {b_id});", fetch=True)
+        rm = psql_exec(f"PREPARE q_rm_{pair_idx} AS {rec_rewritten};\nEXECUTE q_rm_{pair_idx}({a_id}, {b_id});", fetch=True)
+        if rb != rm:
+            print(f"MISMATCH on 32. WITH RECURSIVE reach ({a_id}, {b_id})!\nBASE: {rb}\nOPT : {rm}")
+            sys.exit(1)
+    print("  ✓ 32. WITH RECURSIVE reachability lowering + PlainPg rendering via optimize_pg_sql: EXACT MATCH!")
+
     psql_exec(f"DROP SCHEMA IF EXISTS {SCHEMA} CASCADE;")
-    print(f"\nALL {len(test_cases) + 1 + len(extra_cases) + 8} POSTGRESQL SQL COVERAGE TESTS PASSED 100% EXACT!")
+    print(f"\nALL {len(test_cases) + 1 + len(extra_cases) + 10} POSTGRESQL SQL COVERAGE TESTS PASSED 100% EXACT!")
 
 
 if __name__ == "__main__":

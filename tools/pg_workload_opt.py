@@ -88,6 +88,7 @@ SUPPORTED_SCALAR_FNS = {
     "left": "left",
     "right": "right",
     "replace": "replace",
+    "regexp_replace": "regexp_replace",
     "reverse": "reverse",
     "round": "round",
     "floor": "floor",
@@ -277,6 +278,8 @@ def _lower_from(
         pos_counter[0] += 1
         if tname in ctes:
             cte_sel = ctes[tname]
+            if "__reach_cte__" in cte_sel:
+                cte_sel = _reach_cte_as_derived(cte_sel["__reach_cte__"])
             cols = _select_out_names(cte_sel)
             alias_map[alias] = (pos, cols, {})
             froms.append({"item": {"item": {"derived": {"select": cte_sel}}}})
@@ -531,6 +534,9 @@ def _lower_expr(
         sub_type = node.subLinkType
         new_outer = outer_scopes + [alias_map]
         if sub_type == pglast.enums.SubLinkType.EXISTS_SUBLINK:
+            reach_ex = _try_lower_reach_exists(node.subselect, alias_map, outer_scopes, table_cols, table_types, ctes)
+            if reach_ex is not None:
+                return reach_ex
             sub_ir = lower_pg_select(node.subselect, table_cols, table_types, ctes, new_outer)
             return {"exists": {"select": sub_ir}}
         if sub_type == pglast.enums.SubLinkType.EXPR_SUBLINK:
@@ -913,6 +919,231 @@ def _rewrite_having_expr(
     return out
 
 
+def _try_lower_recursive_reach_cte(
+    cte_name: str,
+    cte_stmt: pg_ast.SelectStmt,
+    table_cols: dict[str, list[str]],
+    table_types: dict[str, dict[str, str]],
+    ctes: dict[str, dict[str, Any]],
+    outer_scopes: list[ScopeMap],
+) -> dict[str, Any] | None:
+    """Recognize a self-recursive reachability CTE:
+      SELECT a.key [AS out] FROM tbl a WHERE a.key = <seed>
+      UNION [ALL]
+      SELECT c.far FROM tbl c JOIN <cte_name> r ON c.near = r.out
+    Returns a `__reach_cte__` descriptor so `EXISTS` and `FROM <cte_name>` lower to
+    `Sql.Item.reach` and unlock Lean's proved `ReachDirection` / `MagicSets` passes."""
+    if cte_stmt.op != pglast.enums.SetOperation.SETOP_UNION:
+        return None
+    base = cte_stmt.larg
+    step = cte_stmt.rarg
+    if not isinstance(base, pg_ast.SelectStmt) or not isinstance(step, pg_ast.SelectStmt):
+        return None
+    if len(base.fromClause or ()) != 1 or not isinstance(base.fromClause[0], pg_ast.RangeVar):
+        return None
+    tbl = base.fromClause[0].relname
+    if tbl not in table_cols:
+        return None
+    base_alias = base.fromClause[0].alias.aliasname if base.fromClause[0].alias else tbl
+    if len(base.targetList or ()) != 1:
+        return None
+    bt0 = base.targetList[0]
+    if not isinstance(bt0, pg_ast.ResTarget) or not isinstance(bt0.val, pg_ast.ColumnRef):
+        return None
+    key_col = _sval(bt0.val.fields[-1])
+    out_col = bt0.name or key_col
+    # Base WHERE must be `key_col = <seed>`
+    if not isinstance(base.whereClause, pg_ast.A_Expr) or _sval(base.whereClause.name[0]) != "=":
+        return None
+    if isinstance(base.whereClause.lexpr, pg_ast.ColumnRef) and _sval(base.whereClause.lexpr.fields[-1]) == key_col:
+        seed_node = base.whereClause.rexpr
+    elif isinstance(base.whereClause.rexpr, pg_ast.ColumnRef) and _sval(base.whereClause.rexpr.fields[-1]) == key_col:
+        seed_node = base.whereClause.lexpr
+    else:
+        return None
+    # Step must be `SELECT c.far FROM tbl c [INNER] JOIN cte_name r ON c.near = r.out`
+    if len(step.targetList or ()) != 1 or step.whereClause is not None:
+        return None
+    st0 = step.targetList[0]
+    if not isinstance(st0, pg_ast.ResTarget) or not isinstance(st0.val, pg_ast.ColumnRef):
+        return None
+    far_col = _sval(st0.val.fields[-1])
+    if len(step.fromClause or ()) != 1 or not isinstance(step.fromClause[0], pg_ast.JoinExpr):
+        return None
+    je = step.fromClause[0]
+    if je.jointype != pglast.enums.JoinType.JOIN_INNER:
+        return None
+    if not isinstance(je.larg, pg_ast.RangeVar) or not isinstance(je.rarg, pg_ast.RangeVar):
+        return None
+    if je.larg.relname == tbl and je.rarg.relname == cte_name:
+        child_al = je.larg.alias.aliasname if je.larg.alias else tbl
+        rec_al = je.rarg.alias.aliasname if je.rarg.alias else cte_name
+    elif je.rarg.relname == tbl and je.larg.relname == cte_name:
+        child_al = je.rarg.alias.aliasname if je.rarg.alias else tbl
+        rec_al = je.larg.alias.aliasname if je.larg.alias else cte_name
+    else:
+        return None
+    if not isinstance(je.quals, pg_ast.A_Expr) or _sval(je.quals.name[0]) != "=":
+        return None
+    if not isinstance(je.quals.lexpr, pg_ast.ColumnRef) or not isinstance(je.quals.rexpr, pg_ast.ColumnRef):
+        return None
+    lf = [_sval(f) for f in je.quals.lexpr.fields]
+    rf = [_sval(f) for f in je.quals.rexpr.fields]
+    if (len(lf) == 2 and lf[0] == child_al and rf[-1] == out_col and (len(rf) == 1 or rf[0] == rec_al)):
+        near_col = lf[1]
+    elif (len(rf) == 2 and rf[0] == child_al and lf[-1] == out_col and (len(lf) == 1 or lf[0] == rec_al)):
+        near_col = rf[1]
+    else:
+        return None
+    if far_col != key_col:
+        return None
+    seed_ir = _lower_expr(seed_node, {}, outer_scopes, table_cols, table_types, ctes)
+    return {
+        "__reach_cte__": {
+            "table": tbl,
+            "near": near_col,
+            "far": far_col,
+            "key_col": key_col,
+            "out_col": out_col,
+            "seed_expr": seed_ir,
+            "dedup": not cte_stmt.all,
+        }
+    }
+
+
+def _try_lower_reach_exists(
+    sub_stmt: pg_ast.SelectStmt,
+    alias_map: ScopeMap,
+    outer_scopes: list[ScopeMap],
+    table_cols: dict[str, list[str]],
+    table_types: dict[str, dict[str, str]],
+    ctes: dict[str, dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Lower `EXISTS (SELECT 1 FROM <reach_cte> WHERE <reach_cte>.out = <target>)` into
+    `(EXISTS depth-0) OR (EXISTS reach(...))` so Lean's `ReachDirection` pass can reverse it."""
+    if not isinstance(sub_stmt, pg_ast.SelectStmt):
+        return None
+    if len(sub_stmt.fromClause or ()) != 1 or not isinstance(sub_stmt.fromClause[0], pg_ast.RangeVar):
+        return None
+    cte_name = sub_stmt.fromClause[0].relname
+    entry = ctes.get(cte_name)
+    if not entry or "__reach_cte__" not in entry:
+        return None
+    rc = entry["__reach_cte__"]
+    if not isinstance(sub_stmt.whereClause, pg_ast.A_Expr) or _sval(sub_stmt.whereClause.name[0]) != "=":
+        return None
+    out_col = rc["out_col"]
+    if isinstance(sub_stmt.whereClause.lexpr, pg_ast.ColumnRef) and _sval(sub_stmt.whereClause.lexpr.fields[-1]) == out_col:
+        target_node = sub_stmt.whereClause.rexpr
+    elif isinstance(sub_stmt.whereClause.rexpr, pg_ast.ColumnRef) and _sval(sub_stmt.whereClause.rexpr.fields[-1]) == out_col:
+        target_node = sub_stmt.whereClause.lexpr
+    else:
+        return None
+    target_ir = _lower_expr(target_node, alias_map, outer_scopes, table_cols, table_types, ctes)
+    sub_lvl = len(outer_scopes) + 1
+    tbl, near_col, far_col, key_col, seed_ir = rc["table"], rc["near"], rc["far"], rc["key_col"], rc["seed_expr"]
+    depth0 = {
+        "exists": {
+            "select": {
+                "distinct": False,
+                "items": [{"expr": {"lit": {"value": {"int": {"value": 1}}}}, "name": "_one"}],
+                "from": [{"item": {"item": {"table": {"name": tbl}}}}],
+                "filter": [
+                    {"cmp": {"op": "eq", "a": {"col": {"lvl": sub_lvl, "pos": 0, "column": key_col}}, "b": seed_ir}},
+                    {"cmp": {"op": "eq", "a": {"col": {"lvl": sub_lvl, "pos": 0, "column": key_col}}, "b": target_ir}},
+                ],
+                "groupBy": None,
+                "orderBy": [],
+                "offset": 0,
+                "limit": None,
+            }
+        }
+    }
+    depth_ge1 = {
+        "exists": {
+            "select": {
+                "distinct": False,
+                "items": [{"expr": {"lit": {"value": {"int": {"value": 1}}}}, "name": "_one"}],
+                "from": [{
+                    "item": {
+                        "item": {
+                            "reach": {
+                                "edgeTable": tbl,
+                                "near": [near_col],
+                                "far": [far_col],
+                                "targetTable": tbl,
+                                "targetKey": [far_col],
+                                "startKey": [seed_ir],
+                            }
+                        }
+                    }
+                }],
+                "filter": [
+                    {"cmp": {"op": "eq", "a": {"col": {"lvl": sub_lvl, "pos": 0, "column": f"t.{far_col}"}}, "b": target_ir}},
+                ],
+                "groupBy": None,
+                "orderBy": [],
+                "offset": 0,
+                "limit": None,
+            }
+        }
+    }
+    return {"or": {"a": depth0, "b": depth_ge1}}
+
+
+def _reach_cte_as_derived(rc: dict[str, Any]) -> dict[str, Any]:
+    """Expand a `__reach_cte__` descriptor as a derived table for general `FROM <cte>` uses."""
+    tbl, near_col, far_col, key_col, out_col, seed_ir = (
+        rc["table"], rc["near"], rc["far"], rc["key_col"], rc["out_col"], rc["seed_expr"]
+    )
+    depth0 = {
+        "distinct": False,
+        "items": [{"expr": {"col": {"lvl": 0, "pos": 0, "column": key_col}}, "name": out_col}],
+        "from": [{"item": {"item": {"table": {"name": tbl}}}}],
+        "filter": [{"cmp": {"op": "eq", "a": {"col": {"lvl": 0, "pos": 0, "column": key_col}}, "b": seed_ir}}],
+        "groupBy": None,
+        "orderBy": [],
+        "offset": 0,
+        "limit": None,
+    }
+    depth_ge1 = {
+        "distinct": False,
+        "items": [{"expr": {"col": {"lvl": 0, "pos": 0, "column": f"t.{far_col}"}}, "name": out_col}],
+        "from": [{
+            "item": {
+                "item": {
+                    "reach": {
+                        "edgeTable": tbl,
+                        "near": [near_col],
+                        "far": [far_col],
+                        "targetTable": tbl,
+                        "targetKey": [far_col],
+                        "startKey": [seed_ir],
+                    }
+                }
+            }
+        }],
+        "filter": [],
+        "groupBy": None,
+        "orderBy": [],
+        "offset": 0,
+        "limit": None,
+    }
+    union_sel = {"unionAll": {"names": [out_col], "a": depth0, "b": depth_ge1}}
+    if rc.get("dedup"):
+        return {
+            "distinct": True,
+            "items": [{"expr": {"col": {"lvl": 0, "pos": 0, "column": out_col}}, "name": out_col}],
+            "from": [{"item": {"item": {"derived": {"select": union_sel}}}}],
+            "filter": [],
+            "groupBy": None,
+            "orderBy": [],
+            "offset": 0,
+            "limit": None,
+        }
+    return union_sel
+
+
 def lower_pg_select(
     stmt: pg_ast.SelectStmt,
     table_cols: dict[str, list[str]],
@@ -959,11 +1190,19 @@ def lower_pg_select(
     ctes = dict(parent_ctes or {})
     if stmt.withClause is not None:
         if stmt.withClause.recursive:
-            raise ValueError("RECURSIVE CTEs are not supported in Flink lowering")
-        for cte in stmt.withClause.ctes or ():
-            if not isinstance(cte.ctequery, pg_ast.SelectStmt):
-                raise ValueError("non-SELECT CTE not supported")
-            ctes[cte.ctename] = lower_pg_select(cte.ctequery, table_cols, t_types, ctes, o_scopes, views=views)
+            for cte in stmt.withClause.ctes or ():
+                if not isinstance(cte.ctequery, pg_ast.SelectStmt):
+                    raise ValueError("non-SELECT CTE not supported")
+                reach_desc = _try_lower_recursive_reach_cte(cte.ctename, cte.ctequery, table_cols, t_types, ctes, o_scopes)
+                if reach_desc is not None:
+                    ctes[cte.ctename] = reach_desc
+                else:
+                    raise ValueError("RECURSIVE CTEs are not supported in Flink lowering")
+        else:
+            for cte in stmt.withClause.ctes or ():
+                if not isinstance(cte.ctequery, pg_ast.SelectStmt):
+                    raise ValueError("non-SELECT CTE not supported")
+                ctes[cte.ctename] = lower_pg_select(cte.ctequery, table_cols, t_types, ctes, o_scopes, views=views)
 
     froms: list[dict[str, Any]] = []
     filters: list[dict[str, Any]] = []
@@ -1511,3 +1750,23 @@ def optimize_pg_workload_resilient(
     }
     res["passthroughReasons"] = passthrough_reasons
     return res
+
+
+def optimize_pg_sql(
+    mapping: dict[str, Any],
+    sql_queries: list[str],
+    statistics: dict[str, Any] | None = None,
+    views: dict[str, Any] | None = None,
+    query_names: list[str] | None = None,
+) -> dict[str, Any]:
+    """Standalone SeQLean-style certified SQL-to-SQL optimizer (no Flink sinks).
+    Runs `Sql.optimizeWith m (stats.planChoice m)` and renders plain PostgreSQL SQL."""
+    return optimize_pg_workload_resilient(
+        mapping,
+        sql_queries,
+        config={"sqlOnly": True, "residualDialect": "plain", "optimizeSql": True},
+        skip_trivial_pk_lookups=False,
+        views=views,
+        statistics=statistics,
+        query_names=query_names,
+    )

@@ -103,6 +103,14 @@ private partial def decodeSqlItem (j : WireValue) : Except String Sql.Item := do
   | "table" => pure (.table (← f.getObjValAs? String "name"))
   | "derived" => pure (.derived (← decodeSqlSelect (← f.getObjVal? "select")))
   | "lateral" => pure (.lateral (← decodeSqlSelect (← f.getObjVal? "select")))
+  | "reach" => do
+    let et ← f.getObjValAs? String "edgeTable"
+    let near ← (WireValue.decodeList (fun v => fromWire? v)) (← f.getObjVal? "near")
+    let far ← (WireValue.decodeList (fun v => fromWire? v)) (← f.getObjVal? "far")
+    let tt ← f.getObjValAs? String "targetTable"
+    let tk ← (WireValue.decodeList (fun v => fromWire? v)) (← f.getObjVal? "targetKey")
+    let sk ← (WireValue.decodeList decodeSqlExpr) (← f.getObjVal? "startKey")
+    pure (.reach et near far tt tk sk)
   | other => throw s!"unsupported Sql.Item tag '{other}'"
 
 private partial def decodeSqlFrom (j : WireValue) : Except String Sql.From := do
@@ -469,6 +477,26 @@ private def handleWorkload (raw : String) : Except String Json := do
     else
       ((queries.zip optQueries).zip (List.range queries.length)).filterMap fun ((before, after), idx) =>
         if isStructurallyOptimized before after then some idx else none
+  let sqlOnly := (cfgObj.getObjValAs? Bool "sqlOnly").toOption.getD false
+  if sqlOnly then
+    let renderedSqls : List String ← optQueries.mapM fun q =>
+      if plainResiduals then CypherLean.Materialize.PlainPg.render q
+      else CypherLean.Sql.renderPostgres m q
+    let out := Json.mkObj [
+      ("dagNodes", toJson (0 : Nat)),
+      ("dagSinks", toJson (0 : Nat)),
+      ("sinkSummaries", Json.arr #[]),
+      ("flinkConfigStatements", Json.arr #[]),
+      ("flinkSourceDDLs", Json.arr #[]),
+      ("flinkViewDDLs", Json.arr #[]),
+      ("flinkSinkDDLs", Json.arr #[]),
+      ("flinkStatementSet", Json.null),
+      ("targetSinkDDLs", Json.arr #[]),
+      ("residualQueries", Json.arr (renderedSqls.map toJson).toArray),
+      ("optimizedIndices", Json.arr (optimizedIndices.map toJson).toArray),
+      ("backfillSqls", Json.arr #[])
+    ]
+    return out
   let queryNames : List String :=
     (wv.getObjValAs? (List String) "queryNames").toOption.getD []
   let mp := compileMultiQuery mCfg m optQueries stats queryNames

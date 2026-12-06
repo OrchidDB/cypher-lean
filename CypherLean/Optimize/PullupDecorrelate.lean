@@ -164,10 +164,51 @@ def tryPullupSplit (lvl : Nat) (d : Bool) (items : List (Expr × String)) (filte
     else none
   | _ => none
 
+/-- Every split `L ++ [.leftJoin [.lateral q] onExpr] ++ R` of a `FROM` list. -/
+def leftLateralSplits : List From → List (List From × Select × Expr × List From)
+  | [] => []
+  | f :: rest =>
+    let here := match f with
+      | .leftJoin [.lateral q] onExpr => [([], q, onExpr, rest)]
+      | _ => []
+    here ++ (leftLateralSplits rest).map fun (L, q, onE, R) => (f :: L, q, onE, R)
+
+/-- Try pulling up correlated `WHERE` filters from a `LEFT JOIN LATERAL (...) AS t ON onExpr`
+at split `(L, q, onExpr, R)` into a plain uncorrelated `LEFT JOIN (...) AS t ON onExpr AND lifted`. -/
+def tryPullupLeftSplit (lvl : Nat) (d : Bool) (items : List (Expr × String)) (filter : List Expr)
+    (grp : Option (List Expr)) (ord : List (Nat × GraphIR.SortDir × GraphIR.NullsOrder))
+    (off : Nat) (lim : Option Nat) (L : List From) (q : Select) (onExpr : Expr) (R : List From) :
+    Option Select :=
+  match q with
+  | .mk false qItems qFroms qConds none [] 0 none =>
+    let p := width L
+    let (locals, corrs) := splitLocalCorr lvl p qConds
+    if !corrs.isEmpty && fromsNoLevel lvl qFroms && itemsNoLevel lvl qItems &&
+        exprsLiftable lvl p corrs then
+      let refs := uniqueBy id (exprsInnerCols (lvl + 1) corrs)
+      let aliases := liftNames refs.length
+      let pairs := refs.zip aliases
+      let qItems' := qItems ++ liftItems lvl pairs
+      if decide ((qItems.map Prod.snd ++ aliases).Nodup) &&
+          onExpr.noColNames lvl p aliases &&
+          fromsNoColNames lvl p aliases R &&
+          itemsNoColNames lvl p aliases items &&
+          exprsNoColNames lvl p aliases filter &&
+          optExprsNoColNames lvl p aliases grp then
+        let qDer := (Select.mk false qItems' qFroms locals none [] 0 none).shiftDown lvl
+        let lifted := exprsLiftInner lvl p pairs corrs
+        let newOn := lifted.foldl .and onExpr
+        some (.mk d items (L ++ [.leftJoin [.derived qDer] newOn] ++ R) filter grp ord off lim)
+      else none
+    else none
+  | _ => none
+
 def pullupStep (lvl : Nat) : Select → Option Select
   | .mk d items froms filter grp ord off lim =>
-    (itemSplits froms).findSome? fun (L, i, R) =>
-      tryPullupSplit lvl d items filter grp ord off lim L i R
+    ((itemSplits froms).findSome? fun (L, i, R) =>
+      tryPullupSplit lvl d items filter grp ord off lim L i R).orElse fun _ =>
+    (leftLateralSplits froms).findSome? fun (L, q, onExpr, R) =>
+      tryPullupLeftSplit lvl d items filter grp ord off lim L q onExpr R
   | .unionAll .. => none
 
 def pullupIter (lvl : Nat) : Nat → Select → Select
@@ -845,22 +886,328 @@ theorem tryPullupSplit_outputNames {lvl d items filter grp ord off lim L i R q'}
     · cases h
   · cases h
 
+theorem leftLateralSplits_spec : ∀ {froms : List From} {L : List From} {q : Select} {onExpr : Expr} {R : List From},
+    (L, q, onExpr, R) ∈ leftLateralSplits froms →
+    froms = L ++ [.leftJoin [.lateral q] onExpr] ++ R
+  | [], _, _, _, _, h => by simp [leftLateralSplits] at h
+  | f :: rest, L, q, onExpr, R, h => by
+    simp only [leftLateralSplits, List.mem_append, List.mem_map] at h
+    rcases h with h1 | ⟨⟨L', q', on', R'⟩, hm, heq⟩
+    · cases f with
+      | leftJoin is onE =>
+        cases is with
+        | nil => simp at h1
+        | cons it restIs =>
+          cases restIs with
+          | nil =>
+            cases it with
+            | lateral q0 =>
+              simp only [List.mem_singleton, Prod.mk.injEq] at h1
+              obtain ⟨rfl, rfl, rfl, rfl⟩ := h1
+              rfl
+            | _ => simp at h1
+          | cons _ _ => simp at h1
+      | _ => simp at h1
+    · simp only [Prod.mk.injEq] at heq
+      obtain ⟨rfl, rfl, rfl, rfl⟩ := heq
+      simp only [List.cons_append, List.cons.injEq, true_and]
+      exact leftLateralSplits_spec hm
+
+private theorem isTrue_andCell {a b : Option α} :
+    isTrue (andCell a b) = (isTrue a && isTrue b) := by
+  unfold andCell isTrue
+  cases ha : truthOf a with
+  | none => cases hb : truthOf b with
+    | none => simp [boolCell, and3, truthOf]
+    | some vb => cases vb <;> simp [boolCell, and3, truthOf, Scalar.truth_ofBool]
+  | some va => cases va with
+    | false => simp [boolCell, and3, truthOf, Scalar.truth_ofBool]
+    | true => cases hb : truthOf b with
+      | none => simp [boolCell, and3, truthOf]
+      | some vb => cases vb <;> simp [boolCell, and3, truthOf, Scalar.truth_ofBool]
+
+private theorem isTrue_foldl_and (db : Tables α) (st : Stack α) :
+    ∀ (es : List Expr) (e0 : Expr),
+      isTrue (evalExpr db st [] (es.foldl .and e0)) =
+        (isTrue (evalExpr db st [] e0) && holdsAll db st es)
+  | [], e0 => by simp [holdsAll]
+  | e :: rest, e0 => by
+    simp only [List.foldl_cons, holdsAll]
+    rw [isTrue_foldl_and db st rest (.and e0 e)]
+    simp only [evalExpr, isTrue_andCell, Bool.and_assoc]
+
+theorem evalSelect_pullupLeftStep (db : Tables α) (S : Stack α)
+    (d : Bool) (items : List (Expr × String)) (L R : List From)
+    (qItems : List (Expr × String)) (qFroms : List From) (qConds : List Expr) (onExpr : Expr)
+    (filter : List Expr) (grp : Option (List Expr))
+    (ord : List (Nat × GraphIR.SortDir × GraphIR.NullsOrder)) (off : Nat) (lim : Option Nat)
+    (locals corrs : List Expr) (hsp : splitLocalCorr S.length (width L) qConds = (locals, corrs))
+    (hF : fromsNoLevel S.length qFroms = true) (hQI : itemsNoLevel S.length qItems = true)
+    (hlf : exprsLiftable S.length (width L) corrs = true)
+    (hnd : (qItems.map Prod.snd ++ liftNames (uniqueBy id (exprsInnerCols (S.length + 1) corrs)).length).Nodup)
+    (hOn : onExpr.noColNames S.length (width L) (liftNames (uniqueBy id (exprsInnerCols (S.length + 1) corrs)).length) = true)
+    (hR : fromsNoColNames S.length (width L) (liftNames (uniqueBy id (exprsInnerCols (S.length + 1) corrs)).length) R = true)
+    (hIts : itemsNoColNames S.length (width L) (liftNames (uniqueBy id (exprsInnerCols (S.length + 1) corrs)).length) items = true)
+    (hFilt : exprsNoColNames S.length (width L) (liftNames (uniqueBy id (exprsInnerCols (S.length + 1) corrs)).length) filter = true)
+    (hGrp : optExprsNoColNames S.length (width L) (liftNames (uniqueBy id (exprsInnerCols (S.length + 1) corrs)).length) grp = true) :
+    let refs := uniqueBy id (exprsInnerCols (S.length + 1) corrs)
+    let aliases := liftNames refs.length
+    let pairs := refs.zip aliases
+    let qDer := (Select.mk false (qItems ++ liftItems S.length pairs) qFroms locals none [] 0 none).shiftDown S.length
+    let lifted := exprsLiftInner S.length (width L) pairs corrs
+    let newOn := lifted.foldl .and onExpr
+    evalSelect db S (.mk d items (L ++ [.leftJoin [.derived qDer] newOn] ++ R) filter grp ord off lim) =
+    evalSelect db S (.mk d items
+      (L ++ [.leftJoin [.lateral (.mk false qItems qFroms qConds none [] 0 none)] onExpr] ++ R)
+      filter grp ord off lim) := by
+  intro refs aliases pairs qDer lifted newOn
+  have hal_len : aliases.length = refs.length := by simp [aliases, liftNames]
+  have hrefs_nd : refs.Nodup := uniqueBy_id_nodup _
+  have hqnames_disj : ∀ x ∈ qItems.map Prod.snd, x ∉ aliases := fun x hx hm =>
+    (List.pairwise_append.mp hnd).2.2 x hx x hm rfl
+  have hal_nd : aliases.Nodup := (List.pairwise_append.mp hnd).2.1
+  have hloc_no : exprsNoLevel S.length locals = true := by
+    have h := splitLocalCorr_spec (α := α) db [] S.length (width L) qConds
+    rw [hsp] at h
+    exact h.1
+  have hli_no : itemsNoLevel S.length (liftItems S.length pairs) = true := by
+    induction pairs with
+    | nil => rfl
+    | cons pr rest ih =>
+      simp only [liftItems, List.map_cons, itemsAllCols, Bool.and_eq_true]
+      exact ⟨by simp [Expr.allCols, Nat.ne_of_gt (Nat.lt_succ_self S.length)], ih⟩
+  have hqItems'_no : itemsNoLevel S.length (qItems ++ liftItems S.length pairs) = true := by
+    have : ∀ xs ys : List (Expr × String), itemsNoLevel S.length xs = true →
+        itemsNoLevel S.length ys = true → itemsNoLevel S.length (xs ++ ys) = true := by
+      intro xs ys hx hy; induction xs with
+      | nil => exact hy
+      | cons pr rest ih =>
+        rcases pr with ⟨e, n⟩
+        simp only [itemsNoLevel, itemsAllCols_cons, Bool.and_eq_true] at hx
+        simp only [List.cons_append, itemsNoLevel, itemsAllCols_cons, hx.1, ih hx.2, Bool.and_self]
+    exact this qItems _ hQI hli_no
+  have hqDer_no : (Select.mk false (qItems ++ liftItems S.length pairs) qFroms locals none [] 0 none).noLevel S.length = true := by
+    simp [Select.noLevel, optExprsNoLevel, hqItems'_no, hF, hloc_no]
+  have hmid : Forall2 (LevAgree (width L) aliases)
+      (evalFroms db S (L ++ [.leftJoin [.lateral (.mk false qItems qFroms qConds none [] 0 none)] onExpr]) [[]])
+      (evalFroms db S (L ++ [.leftJoin [.derived qDer] newOn]) [[]]) := by
+    rw [evalFroms_append, evalFroms_append]
+    simp only [evalFroms, crossItems, List.flatMap_cons, List.flatMap_nil, List.append_nil,
+      List.map_cons, List.map_nil]
+    apply Forall2.flatMap_same
+    intro lv hlv
+    obtain ⟨ext0, hext0, hlen0⟩ := evalFroms_prefix db S L [] lv hlv
+    have hl : lv.length = width L := by rw [hext0, List.nil_append, hlen0]
+    have hshift := evalSelect_shiftDown db
+      (.mk false (qItems ++ liftItems S.length pairs) qFroms locals none [] 0 none) S [] lv hqDer_no
+    simp only [List.append_nil] at hshift
+    have hss : ∀ c : Level α, S ++ [lv] ++ [c] = S ++ [lv, c] := fun c => by simp [List.append_assoc]
+    have hevDer : evalItem db S lv (.derived qDer) =
+        ((evalFroms db (S ++ [lv]) qFroms [[]]).filter fun c => holdsAll db (S ++ [lv, c]) locals).map fun c =>
+          lookupCell (evalItems db (S ++ [lv, c]) [c] qItems ++
+            pairs.map fun pr => (pr.2, lookupCol (S ++ [lv, c]) (S.length + 1) pr.1.1 pr.1.2)) := by
+      simp only [evalItem, qDer, ← hshift, evalSelect, window, orderRows_nil, List.drop_zero,
+        Bool.false_eq_true, if_false, List.map_map, Function.comp_def, hss]
+      apply List.map_congr_left
+      intro c _
+      rw [evalItems_append, evalItems_liftItems]
+    have hevLat : evalItem db S lv (.lateral (.mk false qItems qFroms qConds none [] 0 none)) =
+        ((evalFroms db (S ++ [lv]) qFroms [[]]).filter fun c => holdsAll db (S ++ [lv, c]) qConds).map fun c =>
+          lookupCell (evalItems db (S ++ [lv, c]) [c] qItems) := by
+      simp only [evalItem, evalSelect, window, orderRows_nil, List.drop_zero,
+        Bool.false_eq_true, if_false, List.map_map, Function.comp_def, hss]
+    let keptLoc := (evalFroms db (S ++ [lv]) qFroms [[]]).filter fun c => holdsAll db (S ++ [lv, c]) locals
+    have hlat_filt : (evalFroms db (S ++ [lv]) qFroms [[]]).filter (fun c => holdsAll db (S ++ [lv, c]) qConds) =
+        keptLoc.filter fun c => holdsAll db (S ++ [lv, c]) corrs := by
+      rw [List.filter_filter]
+      apply List.filter_congr
+      intro c _
+      have h := splitLocalCorr_spec (α := α) db (S ++ [lv, c]) S.length (width L) qConds
+      rw [hsp] at h
+      rw [h.2, Bool.and_comm]
+    have hcov_r : ∀ (c : Level α) (qi : Nat) (ci : String),
+        (qi, ci) ∈ exprsInnerCols (S.length + 1) corrs →
+        ∃ a, findLiftAlias pairs qi ci = some a ∧
+          lookupCell (evalItems db (S ++ [lv, c]) [c] qItems ++
+            pairs.map fun pr => (pr.2, lookupCol (S ++ [lv, c]) (S.length + 1) pr.1.1 pr.1.2)) a =
+          lookupCol (S ++ [lv, c]) (S.length + 1) qi ci := by
+      intro c qi ci hmem
+      have hmr : (qi, ci) ∈ refs := mem_uniqueBy_id.mpr hmem
+      obtain ⟨a, hfa, hmp⟩ := findLiftAlias_some_of_mem hal_len hrefs_nd hmr
+      refine ⟨a, hfa, ?_⟩
+      have ha_mem : a ∈ aliases := (List.of_mem_zip hmp).2
+      have hdisj_row : ∀ x ∈ evalItems db (S ++ [lv, c]) [c] qItems, x.1 ≠ a := by
+        intro x hx heq
+        have hx1 : a ∈ qItems.map Prod.snd := by
+          rw [← evalItems_map_fst db (S ++ [lv, c]) [c] qItems]
+          exact List.mem_map.mpr ⟨x, hx, heq⟩
+        exact hqnames_disj a hx1 ha_mem
+      rw [lookupCell_append_eq _ _ a hdisj_row]
+      have hmap_nd : ((pairs.map fun pr => (pr.2, lookupCol (S ++ [lv, c]) (S.length + 1) pr.1.1 pr.1.2)).map Prod.fst).Nodup := by
+        have hfst : (pairs.map fun pr => (pr.2, lookupCol (S ++ [lv, c]) (S.length + 1) pr.1.1 pr.1.2)).map Prod.fst = aliases := by
+          rw [List.map_map]
+          have : (Prod.fst ∘ fun pr : (Nat × String) × String => (pr.2, lookupCol (S ++ [lv, c]) (S.length + 1) pr.1.1 pr.1.2)) = Prod.snd := rfl
+          rw [this]
+          exact List.map_snd_zip (by omega)
+        rw [hfst]; exact hal_nd
+      exact lookupCell_nodup_mem hmap_nd (List.mem_map.mpr ⟨((qi, ci), a), hmp, rfl⟩)
+    -- Show the matched lists are `Forall2 (LevAgree (width L) aliases)`.
+    have hrow_agree : ∀ c : Level α,
+        LevAgree (width L) aliases
+          (lv ++ [lookupCell (evalItems db (S ++ [lv, c]) [c] qItems)])
+          (lv ++ [lookupCell (evalItems db (S ++ [lv, c]) [c] qItems ++
+            pairs.map fun pr => (pr.2, lookupCol (S ++ [lv, c]) (S.length + 1) pr.1.1 pr.1.2))]) := by
+      intro c
+      refine ⟨lv, [], _, _, hl, (List.append_nil _).symm, (List.append_nil _).symm, ?_⟩
+      intro col hnot
+      unfold lookupCell
+      rw [List.find?_append]
+      cases (evalItems db (S ++ [lv, c]) [c] qItems).find? (·.1 == col) with
+      | some _ => rfl
+      | none =>
+        have hnone : (pairs.map fun pr => (pr.2, lookupCol (S ++ [lv, c]) (S.length + 1) pr.1.1 pr.1.2)).find? (·.1 == col) = none := by
+          apply List.find?_eq_none.mpr
+          intro x hx
+          obtain ⟨pr, hpr, rfl⟩ := List.mem_map.mp hx
+          have hal : pr.2 ∈ aliases := (List.of_mem_zip hpr).2
+          simp only [beq_iff_eq]
+          intro heq
+          subst heq
+          have : aliases.contains pr.2 = true := List.contains_iff_mem.mpr hal
+          rw [this] at hnot
+          simp at hnot
+        rw [hnone]; rfl
+    have hms_agree : Forall2 (LevAgree (width L) aliases)
+        ((List.map (fun r => lv ++ [r]) (evalItem db S lv (.lateral (.mk false qItems qFroms qConds none [] 0 none)))).filter
+          fun lv' => isTrue (evalExpr db (S ++ [lv']) [] onExpr))
+        ((List.map (fun r => lv ++ [r]) (evalItem db S lv (.derived qDer))).filter
+          fun lv' => isTrue (evalExpr db (S ++ [lv']) [] newOn)) := by
+      rw [hevLat, hevDer, hlat_filt, List.map_map, List.map_map, List.filter_map, List.filter_map]
+      simp only [Function.comp_def]
+      rw [List.filter_filter]
+      have hfilt_eq :
+          keptLoc.filter (fun c => isTrue (evalExpr db (S ++ [lv ++
+            [lookupCell (evalItems db (S ++ [lv, c]) [c] qItems ++
+              pairs.map fun pr => (pr.2, lookupCol (S ++ [lv, c]) (S.length + 1) pr.1.1 pr.1.2))]]) [] newOn)) =
+          keptLoc.filter (fun c => isTrue (evalExpr db (S ++ [lv ++
+            [lookupCell (evalItems db (S ++ [lv, c]) [c] qItems)]]) [] onExpr) && holdsAll db (S ++ [lv, c]) corrs) := by
+        apply List.filter_congr
+        intro c _
+        rw [show newOn = lifted.foldl .and onExpr from rfl, isTrue_foldl_and]
+        have hon_eq : isTrue (evalExpr db (S ++ [lv ++ [lookupCell (evalItems db (S ++ [lv, c]) [c] qItems)]]) [] onExpr) =
+            isTrue (evalExpr db (S ++ [lv ++ [lookupCell (evalItems db (S ++ [lv, c]) [c] qItems ++
+              pairs.map fun pr => (pr.2, lookupCol (S ++ [lv, c]) (S.length + 1) pr.1.1 pr.1.2))]]) [] onExpr) := by
+          have hha := holdsAll_agree db S (es := [onExpr]) (by simpa [exprsNoColNames, exprsAllCols] using hOn) (hrow_agree c)
+          simpa [holdsAll] using hha
+        rw [← hon_eq]
+        have hl' : lifted = exprsLiftInner S.length lv.length pairs corrs := by simp [lifted, hl]
+        rw [hl']
+        have hli := holdsAll_liftInner db S lv c
+          (lookupCell (evalItems db (S ++ [lv, c]) [c] qItems ++
+            pairs.map fun pr => (pr.2, lookupCol (S ++ [lv, c]) (S.length + 1) pr.1.1 pr.1.2)))
+          [] pairs corrs (by simpa [hl] using hlf) (hcov_r c)
+        simpa using congrArg (isTrue (evalExpr db (S ++ [lv ++ [lookupCell (evalItems db (S ++ [lv, c]) [c] qItems)]]) [] onExpr) && ·) hli
+      rw [hfilt_eq]
+      apply Forall2.of_map
+      intro c _
+      exact hrow_agree c
+    generalize hml : ((List.map (fun r => lv ++ [r]) (evalItem db S lv (.lateral (.mk false qItems qFroms qConds none [] 0 none)))).filter
+      fun lv' => isTrue (evalExpr db (S ++ [lv']) [] onExpr)) = msLat at hms_agree ⊢
+    generalize hmd : ((List.map (fun r => lv ++ [r]) (evalItem db S lv (.derived qDer))).filter
+      fun lv' => isTrue (evalExpr db (S ++ [lv']) [] newOn)) = msDer at hms_agree ⊢
+    cases hms_agree with
+    | nil =>
+      simp only [List.isEmpty_nil, ↓reduceIte]
+      exact Forall2.cons ⟨lv, [], nullRow, nullRow, hl, (List.append_nil _).symm, (List.append_nil _).symm, fun _ _ => rfl⟩ Forall2.nil
+    | cons h1 hrest =>
+      simp only [List.isEmpty_cons, Bool.false_eq_true, ↓reduceIte]
+      exact Forall2.cons h1 hrest
+  have hrows : Forall2 (LevAgree (width L) aliases)
+      (evalFroms db S (L ++ [.leftJoin [.lateral (.mk false qItems qFroms qConds none [] 0 none)] onExpr] ++ R) [[]])
+      (evalFroms db S (L ++ [.leftJoin [.derived qDer] newOn] ++ R) [[]]) := by
+    have ha := evalFroms_append db S (L ++ [.leftJoin [.lateral (.mk false qItems qFroms qConds none [] 0 none)] onExpr]) R [[]]
+    have hb := evalFroms_append db S (L ++ [.leftJoin [.derived qDer] newOn]) R [[]]
+    rw [ha, hb]
+    exact evalFroms_agree db S R hR hmid
+  have hkept : Forall2 (LevAgree (width L) aliases)
+      ((evalFroms db S (L ++ [.leftJoin [.lateral (.mk false qItems qFroms qConds none [] 0 none)] onExpr] ++ R) [[]]).filter
+        fun cur => holdsAll db (S ++ [cur]) filter)
+      ((evalFroms db S (L ++ [.leftJoin [.derived qDer] newOn] ++ R) [[]]).filter
+        fun cur => holdsAll db (S ++ [cur]) filter) :=
+    Forall2.filter (fun _ _ hab => holdsAll_agree db S hFilt hab) hrows
+  exact evalSelect_of_kept_agree db S d items _ _ filter filter grp ord off lim hIts hGrp hkept
+
+theorem tryPullupLeftSplit_sound (db : Tables α) (S : Stack α)
+    {d items filter grp ord off lim L q onExpr R q'}
+    (h : tryPullupLeftSplit S.length d items filter grp ord off lim L q onExpr R = some q') :
+    evalSelect db S q' = evalSelect db S (.mk d items (L ++ [.leftJoin [.lateral q] onExpr] ++ R) filter grp ord off lim) := by
+  unfold tryPullupLeftSplit at h
+  split at h
+  · rename_i qItems qFroms qConds
+    simp only at h
+    generalize hsp : splitLocalCorr S.length (width L) qConds = pr at h
+    obtain ⟨locals, corrs⟩ := pr
+    split at h
+    · rename_i h1
+      simp only at h
+      split at h
+      · rename_i h2
+        cases h
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at h1 h2
+        exact evalSelect_pullupLeftStep db S d items L R qItems qFroms qConds onExpr filter grp ord off lim
+          locals corrs hsp h1.1.1.2 h1.1.2 h1.2 h2.1.1.1.1.1 h2.1.1.1.1.2 h2.1.1.1.2 h2.1.1.2 h2.1.2 h2.2
+      · cases h
+    · cases h
+  · cases h
+
+theorem tryPullupLeftSplit_outputNames {lvl d items filter grp ord off lim L q onExpr R q'}
+    (h : tryPullupLeftSplit lvl d items filter grp ord off lim L q onExpr R = some q') :
+    q'.outputNames = items.map Prod.snd := by
+  unfold tryPullupLeftSplit at h
+  split at h
+  · simp only at h
+    split at h
+    · split at h
+      · cases h; rfl
+      · cases h
+    · cases h
+  · cases h
+
 theorem pullupStep_sound (db : Tables α) (S : Stack α) :
     ∀ {q q' : Select}, pullupStep S.length q = some q' → evalSelect db S q' = evalSelect db S q
   | .unionAll .., _, h => by simp [pullupStep] at h
   | .mk d items froms filter grp ord off lim, q', h => by
-    simp only [pullupStep] at h
-    obtain ⟨⟨L, i, R⟩, hmem, htry⟩ := findSome?_some h
-    rw [itemSplits_spec hmem]
-    exact tryPullupSplit_sound db S htry
+    simp only [pullupStep, Option.orElse] at h
+    cases h1 : (itemSplits froms).findSome? (fun (L, i, R) => tryPullupSplit S.length d items filter grp ord off lim L i R) with
+    | some q1 =>
+      rw [h1] at h
+      simp only [Option.some.injEq] at h
+      subst h
+      obtain ⟨⟨L, i, R⟩, hmem, htry⟩ := findSome?_some h1
+      rw [itemSplits_spec hmem]
+      exact tryPullupSplit_sound db S htry
+    | none =>
+      rw [h1] at h
+      obtain ⟨⟨L, q0, onE, R⟩, hmem, htry⟩ := findSome?_some h
+      rw [leftLateralSplits_spec hmem]
+      exact tryPullupLeftSplit_sound db S htry
 
 theorem pullupStep_outputNames {lvl : Nat} :
     ∀ {q q' : Select}, pullupStep lvl q = some q' → q'.outputNames = q.outputNames
   | .unionAll .., _, h => by simp [pullupStep] at h
   | .mk d items froms filter grp ord off lim, q', h => by
-    simp only [pullupStep] at h
-    obtain ⟨⟨L, i, R⟩, _, htry⟩ := findSome?_some h
-    exact tryPullupSplit_outputNames htry
+    simp only [pullupStep, Option.orElse] at h
+    cases h1 : (itemSplits froms).findSome? (fun (L, i, R) => tryPullupSplit lvl d items filter grp ord off lim L i R) with
+    | some q1 =>
+      rw [h1] at h
+      simp only [Option.some.injEq] at h
+      subst h
+      obtain ⟨⟨L, i, R⟩, _, htry⟩ := findSome?_some h1
+      exact tryPullupSplit_outputNames htry
+    | none =>
+      rw [h1] at h
+      obtain ⟨⟨L, q0, onE, R⟩, _, htry⟩ := findSome?_some h
+      exact tryPullupLeftSplit_outputNames htry
 
 theorem pullupIter_sound (db : Tables α) (S : Stack α) : ∀ (n : Nat) (q : Select),
     evalSelect db S (pullupIter S.length n q) = evalSelect db S q
