@@ -353,7 +353,8 @@ def renderFlinkSourceDDLFor (src : SourceConnector) (tbl : Table) : String :=
   | .postgresCdc hostname port username password dbName schemaName slotPrefix publication changelogMode props =>
     let cmMode := if !changelogMode.isEmpty then changelogMode
       else if sm.kind == .versionedTable && !sm.primaryKey.isEmpty then "upsert" else "all"
-    if !publication.isEmpty || !props.isEmpty || !changelogMode.isEmpty then
+    let skipOps := if sm.kind == .appendStream then [("debezium.skipped.operations", "u,d")] else []
+    if !publication.isEmpty || !props.isEmpty || !changelogMode.isEmpty || !skipOps.isEmpty then
       let opts : List (String × String) :=
         [("connector", "postgres-cdc"), ("hostname", hostname), ("port", toString port),
          ("username", username), ("password", password), ("database-name", dbName),
@@ -362,7 +363,7 @@ def renderFlinkSourceDDLFor (src : SourceConnector) (tbl : Table) : String :=
          ("changelog-mode", cmMode)] ++
         (if publication.isEmpty then []
          else [("debezium.publication.name", publication),
-               ("debezium.publication.autocreate.mode", "disabled")]) ++ props
+               ("debezium.publication.autocreate.mode", "disabled")]) ++ skipOps ++ props
       s!"CREATE TABLE {backtick tbl.name} (\n{body}\n) WITH (\n{renderWithOpts opts}\n);"
     else
     s!"CREATE TABLE {backtick tbl.name} (\n{body}\n) WITH (\n  'connector' = 'postgres-cdc',\n  'hostname' = '{hostname}',\n  'port' = '{port}',\n  'username' = '{username}',\n  'password' = '{password}',\n  'database-name' = '{dbName}',\n  'schema-name' = '{schemaName}',\n  'table-name' = '{tbl.name}',\n  'decoding.plugin.name' = 'pgoutput',\n  'slot.name' = '{slotPrefix}{tbl.name}',\n  'changelog-mode' = '{cmMode}'\n);"

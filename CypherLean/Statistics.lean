@@ -126,10 +126,19 @@ structure BatchAccessStats where
   directJsonb : Bool := false
   deriving Repr, Inhabited
 
+/-- Monotonic terminal-state declaration for a table column (e.g. `status IN ('completed', 'failed')`
+on a never-deleted table). Filtering to terminal states turns a CDC changelog into an append-only stream. -/
+structure TerminalStateHint where
+  table : String
+  column : String
+  values : List String := []
+  deriving Repr, Inhabited
+
 structure Statistics where
   tables : List TableStats := []
   relationships : List RelationshipStats := []
   batches : List BatchAccessStats := []
+  terminalStates : List TerminalStateHint := []
   deriving Repr
 
 /-- An optional field: absent or `null` gives `none`. -/
@@ -187,11 +196,18 @@ instance : FromWire BatchAccessStats where
            rollupMode := mode,
            directJsonb := (← optField v "directJsonb").getD false }
 
+instance : FromWire TerminalStateHint where
+  fromWire? v := do
+    pure { table := ← v.getObjValAs? String "table",
+           column := ← v.getObjValAs? String "column",
+           values := ← listField v "values" }
+
 instance : FromWire Statistics where
   fromWire? v := do
     pure { tables := ← listField v "tables",
            relationships := ← listField v "relationships",
-           batches := ← listField v "batches" }
+           batches := ← listField v "batches",
+           terminalStates := ← listField v "terminalStates" }
 
 /-- Check that the document describes the mapping's tables, columns and
 relationships. Numbers are not checked against each other: statistics may be
@@ -223,6 +239,11 @@ def Statistics.validate (s : Statistics) (m : Mapping) : Except String Unit := d
       let pk := b.parentKey.getD "id"
       unless ptable.columns.any (·.name == pk) do
         throw s!"statistics: batch hint parentTable {pt} has no column {pk}"
+  for ts in s.terminalStates do
+    let some table := m.tables.find? (·.name == ts.table)
+      | throw s!"statistics: terminalStates table {ts.table} is not in the mapping"
+    unless table.columns.any (·.name == ts.column) do
+      throw s!"statistics: terminalStates table {ts.table} has no column {ts.column}"
 
 def Statistics.table? (s : Statistics) (name : String) : Option TableStats :=
   s.tables.find? (·.name == name)
@@ -239,6 +260,10 @@ def Statistics.batchHint? (s : Statistics) (table : String) (keyColumn : String)
 /-- Look up a `BatchAccessStats` entry by query name alone (useful when the query joins multiple tables). -/
 def Statistics.batchHintByQuery? (s : Statistics) (queryName : String) : Option BatchAccessStats :=
   s.batches.find? fun b => b.query == some queryName
+
+/-- Whether `(table, column) = val` is declared a monotonic terminal state in `Statistics.terminalStates`. -/
+def Statistics.isTerminalValue (s : Statistics) (table : String) (column : String) (val : String) : Bool :=
+  s.terminalStates.any fun ts => ts.table == table && ts.column == column && ts.values.contains val
 
 /-- Expected batch size for `WHERE table.keyColumn = ANY($ids)` (defaults to `defaultSize` when absent). -/
 def Statistics.expectedBatchSize (s : Statistics) (table : String) (keyColumn : String)

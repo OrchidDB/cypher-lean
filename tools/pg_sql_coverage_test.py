@@ -991,8 +991,87 @@ def main() -> None:
         sys.exit(1)
     print("  ✓ 37. A_ArrayExpr (ARRAY[...]) lowering + PlainPg rendering: EXACT MATCH!")
 
+    # 38. Column-projected immutability changelog -> append-only promotion:
+    # `orders` is mutable (`mutableColumns: ["status"]`, `hardDeletes: false`), but this query
+    # only reads immutable columns (`customer_id`, `amount`), unlocking MIN/MAX/COUNT(DISTINCT)
+    # with `requireBenefit=True` and 0 `noRetractMinMax`/`noRetractCountDistinct` violations!
+    imm_mapping = {
+        "tables": [
+            dep_mapping["tables"][0],
+            {
+                **dep_mapping["tables"][1],
+                "stream": {
+                    **dep_mapping["tables"][1]["stream"],
+                    "hardDeletes": False,
+                    "mutableColumns": ["status"],
+                },
+            },
+        ],
+        "nodes": dep_mapping["nodes"],
+        "edges": [],
+    }
+    imm_sql = """
+        SELECT o.customer_id,
+               MIN(o.amount)::double precision AS min_amt,
+               MAX(o.amount)::double precision AS max_amt,
+               COUNT(DISTINCT o.order_id)::bigint AS uniq_orders
+        FROM orders o
+        GROUP BY o.customer_id
+        ORDER BY o.customer_id
+    """
+    imm_comp = optimize_pg_workload_resilient(
+        imm_mapping, [imm_sql],
+        config={
+            "sinkPrefix": "mat_imm_", "pgSchema": SCHEMA, "residualDialect": "plain",
+            "allowUpsertAgg": True, "allowMutableDrive": True, "requireBenefit": True, "optimizeSql": True,
+        },
+    )
+    assert imm_comp["dagSinks"] == 1, f"Expected column-projected immutability to unlock MIN/MAX/COUNT(DISTINCT), got {imm_comp['dagSinks']} sinks"
+    assert len(imm_comp.get("ruleReport", {}).get("violations", [])) == 0, (
+        f"Expected 0 rule violations on promoted append-only sink, got: {imm_comp.get('ruleReport')}"
+    )
+    apply_sinks_to_postgres(imm_comp, database="postgres", schema=SCHEMA)
+    ib = psql_exec(imm_sql, fetch=True)
+    im = psql_exec(imm_comp["residualQueries"][0], fetch=True)
+    if ib != im:
+        print(f"MISMATCH on 38. Column-projected immutability promotion!\nBASE: {ib}\nMAT : {im}")
+        sys.exit(1)
+    print("  ✓ 38. Column-projected immutability (changelog -> append-only) MIN/MAX/COUNT(DISTINCT): EXACT MATCH!")
+
+    # 39. Terminal-state changelog -> append-only promotion via `Statistics.terminalStates`:
+    term_stats = {
+        "tables": batch_stats["tables"],
+        "relationships": [],
+        "terminalStates": [
+            {"table": "orders", "column": "status", "values": ["paid"]}
+        ],
+    }
+    term_sql = """
+        SELECT o.customer_id, MAX(o.amount)::double precision AS max_paid
+        FROM orders o
+        WHERE o.status = 'paid'
+        GROUP BY o.customer_id
+        ORDER BY o.customer_id
+    """
+    term_comp = optimize_pg_workload_resilient(
+        imm_mapping, [term_sql],
+        config={
+            "sinkPrefix": "mat_term_", "pgSchema": SCHEMA, "residualDialect": "plain",
+            "allowUpsertAgg": True, "allowMutableDrive": True, "requireBenefit": True, "optimizeSql": True,
+        },
+        statistics=term_stats,
+    )
+    assert term_comp["dagSinks"] == 1, f"Expected terminalStates to unlock MAX over status='paid', got {term_comp['dagSinks']} sinks"
+    apply_sinks_to_postgres(term_comp, database="postgres", schema=SCHEMA)
+    tb = psql_exec(term_sql, fetch=True)
+    tm = psql_exec(term_comp["residualQueries"][0], fetch=True)
+    if tb != tm:
+        print(f"MISMATCH on 39. Terminal-state append-only promotion!\nBASE: {tb}\nMAT : {tm}")
+        sys.exit(1)
+    print("  ✓ 39. Terminal-state changelog -> append-only promotion (Statistics.terminalStates): EXACT MATCH!")
+
     psql_exec(f"DROP SCHEMA IF EXISTS {SCHEMA} CASCADE;")
-    print(f"\nALL {len(test_cases) + 1 + len(extra_cases) + 15} POSTGRESQL SQL COVERAGE TESTS PASSED 100% EXACT!")
+    print(f"\nALL {len(test_cases) + 1 + len(extra_cases) + 17} POSTGRESQL SQL COVERAGE TESTS PASSED 100% EXACT!")
 
 
 if __name__ == "__main__":

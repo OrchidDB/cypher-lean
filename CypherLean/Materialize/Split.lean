@@ -93,6 +93,30 @@ structure SplitConfig where
 
 /-! ## Expression inspection and rewriting helpers -/
 
+/-- Check whether an expression restricts `(pos, col)` exclusively to declared monotonic
+terminal state values in `Statistics.terminalStates`. -/
+private partial def isTerminalExpr (stats : Statistics) (tbl : String) (pos : Nat) : Sql.Expr → Bool
+  | .cmp .eq (.col 0 p c) (.lit (.string v))
+  | .cmp .eq (.lit (.string v)) (.col 0 p c) =>
+    p == pos && stats.isTerminalValue tbl c v
+  | .or a b => isTerminalExpr stats tbl pos a && isTerminalExpr stats tbl pos b
+  | .and a b => isTerminalExpr stats tbl pos a || isTerminalExpr stats tbl pos b
+  | _ => false
+
+/-- True when a mutable `versionedTable` scan can be **promoted to append-only** with exact
+SQL semantics: the table is never hard-deleted (`!sm.hardDeletes`), and either
+1. every column referenced by the query is immutable (`sm.isImmutableCol c`), OR
+2. `preds` restricts rows to a declared monotonic terminal state (`Statistics.terminalStates`). -/
+private def isPromotedAppendOnly (m : Mapping) (stats : Statistics) (tbl : String)
+    (pos : Nat) (usedCols : List String) (preds : List Sql.Expr) : Bool :=
+  let sm := tableStreamMeta m tbl
+  if sm.kind == .appendStream then true
+  else if sm.kind == .versionedTable && !sm.hardDeletes then
+    let allImmutable := !usedCols.isEmpty && usedCols.all sm.isImmutableCol
+    let terminalFilt := preds.any (isTerminalExpr stats tbl pos)
+    allImmutable || terminalFilt
+  else false
+
 /-- Match a batch-key filter `col = ANY($param)` on an absorbed table position. -/
 private def matchBatchAnyFilter (absPositions : List Nat) : Sql.Expr → Option (Nat × String)
   | .fn "__pg_quant" [.col 0 p c, _, .lit (.string "= ANY")] =>
@@ -1319,6 +1343,21 @@ private def splitSelectCore (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) (
           (planAfterJoins, remFilters, usedStreamJoin, sjCountAfterJoins)
       let planAfterJoins := planAfterExists
       let planIsAppendOnly := hasDriveWm && driveAppendOnly && !usedStreamJoin
+      -- Column-projected immutability & terminal-state changelog -> append-only promotion:
+      -- When every absorbed table is either `appendStream` or a never-deleted `versionedTable`
+      -- whose referenced columns are all immutable (or filtered to a declared terminal state),
+      -- the changelog emits no effective retractions on this query's output!
+      let allQueryLevel0Cols : List (Nat × String) :=
+        (items.flatMap fun (e, _) => collectLevel0Cols e) ++
+        (cleanFilter.flatMap collectLevel0Cols) ++
+        ((groupBy.getD []).flatMap collectLevel0Cols) ++
+        (remFroms.flatMap fun (_, f) => collectFromCols f)
+      let allAbsPromotedAppend : Bool :=
+        !absorbedTbls.isEmpty && !usedStreamJoin && absorbedTbls.all fun (p, t) =>
+          let colsForP := (allQueryLevel0Cols.filterMap fun (cp, cc) => if cp == p then some cc else none).eraseDups
+          let predsForP := if p == drivePos then drivePreds else flatConjuncts0
+          isPromotedAppendOnly m stats t p colsForP predsForP
+      let effAppendOnly : Bool := planIsAppendOnly || allAbsPromotedAppend
       -- Track positions that came from a `LEFT JOIN` (their columns are always nullable and not in PK).
       let leftJoinedPositions : List Nat :=
         indexed.filterMap fun (pos, f) =>
@@ -1456,8 +1495,9 @@ private def splitSelectCore (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) (
                       fun (_, t) => lookupColSqlType m t c
                   | _ => none)
             -- Retracting MIN / MAX / COUNT(DISTINCT) keep every input value per group in state.
+            -- Promoted append-only scans (immutable columns / terminal state) have zero retractions!
             let heavyOnRetract (parts : List (List (PartialAgg × String) × (Sql.Expr × String) × List Column)) : Bool :=
-              cfg.requireBenefit && !planIsAppendOnly && parts.any fun p => p.1.any fun (a, _) =>
+              cfg.requireBenefit && !effAppendOnly && parts.any fun p => p.1.any fun (a, _) =>
                 match a with
                 | .min _ | .max _ | .countDistinct _ => true
                 | _ => false
@@ -1882,7 +1922,7 @@ private def splitSelectCore (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) (
           (!distinctOnKeys.isEmpty && topNOrd?.isSome) ||
           planAfterJoins.hasIntervalJoin ||
           batchBeneficial ||
-          (joinedInFlink && crossTableAccess && !narrowCall && (topNOrd?.isNone || planIsAppendOnly))
+          (joinedInFlink && crossTableAccess && !narrowCall && (topNOrd?.isNone || effAppendOnly))
         if !distinctOnKeys.isEmpty && topNOrd?.isNone then
           { flink := none, postgres := q }
         else if cfg.requireBenefit && !flatBeneficial then

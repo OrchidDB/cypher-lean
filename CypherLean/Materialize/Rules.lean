@@ -185,15 +185,27 @@ private partial def checkNodeRules (rules : StreamingRules) (m : Mapping) (stats
     let childVs := checkNodeRules rules m stats dag sinkName i
     let isUpd := dagNodeIsUpdating m dag i
     let srcTbls := (dagSubgraphTables dag i).eraseDups
+    -- Check whether a single-table source is promoted append-only (never hard-deleted + all referenced cols immutable).
+    let aggArgCols : PartialAgg → List String
+      | .min e | .max e | .countDistinct e | .count e | .sum e => (collectLevel0Cols e).map (·.2)
+      | .jsonbObjAgg fs => fs.flatMap fun (_, e) => (collectLevel0Cols e).map (·.2)
+      | .countStar => []
+    let grpColsAll : List String := groupKeys.flatMap fun (e, _) => (collectLevel0Cols e).map (·.2)
+    let isPromotedImmutable (a : PartialAgg) : Bool :=
+      match srcTbls with
+      | [t] =>
+        let sm := tableStreamMeta m t
+        !sm.hardDeletes && (grpColsAll ++ aggArgCols a).all sm.isImmutableCol
+      | _ => false
     let aggVs : List RuleViolation := aggs.flatMap fun (a, outCol) =>
       match a with
       | .min _ | .max _ =>
-        if rules.noRetractMinMax && isUpd then
+        if rules.noRetractMinMax && isUpd && !isPromotedImmutable a then
           [{ rule := "noRetractMinMax", severity := "error", sink := some sinkName,
              message := s!"MIN/MAX ('{outCol}') over updating stream requires unbounded retract heap" }]
         else []
       | .countDistinct _ =>
-        if rules.noRetractCountDistinct && isUpd then
+        if rules.noRetractCountDistinct && isUpd && !isPromotedImmutable a then
           [{ rule := "noRetractCountDistinct", severity := "error", sink := some sinkName,
              message := s!"COUNT(DISTINCT) ('{outCol}') over updating stream keeps all distinct values in retract state" }]
         else []
