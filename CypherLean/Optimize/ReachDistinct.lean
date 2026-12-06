@@ -1884,7 +1884,7 @@ private theorem applyTrailReplacement_equiv {m : Mapping} {db : Tables α} (hv :
                   exact ⟨idx + 1, it', by omega, hget, hrest⟩
             · obtain ⟨idx, it', hpos, hget, hrest⟩ := ih (k + 1) hp h
               exact ⟨idx + 1, it', by omega, hget, hrest⟩
-          | table _ | derived _ | lateral _ | unnest _ | reach _ _ _ _ _ _ | minDepthReach _ _ _ _ _ _ =>
+          | table _ | derived _ | lateral _ | unnest _ | reach _ _ _ _ _ _ | minDepthReach _ _ _ _ _ _ | windowAgg _ _ _ _ =>
             obtain ⟨idx, it', hpos, hget, hrest⟩ := ih (k + 1) hp h
             exact ⟨idx + 1, it', by omega, hget, hrest⟩
     obtain ⟨idx, it, hpos, hget, hspec⟩ := hgo 0 froms hplain hfind

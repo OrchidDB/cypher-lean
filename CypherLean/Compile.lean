@@ -111,6 +111,15 @@ partial def Item.wireWithJoins (opts : WireOptions) (stack : TypeStack) : Item â
       ("targetKey", toWire tk),
       ("srcKey", WireValue.arr (sk.map (Expr.wireWithJoins opts stack)).toArray)
     ])]
+  | .windowAgg tbl partCols winFn winAlias =>
+    WireValue.mkObj [("windowAgg", WireValue.mkObj [
+      ("tableName", toWire tbl),
+      ("partCols", toWire partCols),
+      ("winFn", match winFn with
+        | none => WireValue.null
+        | some (fn, argCol) => WireValue.mkObj [("fn", toWire fn), ("argCol", toWire argCol)]),
+      ("winAlias", toWire winAlias)
+    ])]
 
 partial def From.wireWithJoins (opts : WireOptions) (stack : TypeStack) : From â†’ WireValue
   | .item i => WireValue.mkObj [("item", i.wireWithJoins opts stack)]

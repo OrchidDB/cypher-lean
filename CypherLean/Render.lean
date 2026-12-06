@@ -863,7 +863,7 @@ private partial def itemUsesRandom : Item → Bool
   | .magicRecTrail seed _ _ _ _ _ _ _ _ filters =>
     queryUsesRandom seed || filters.any (exprUsesRandom ∘ Prod.snd)
   | .reach _ _ _ _ _ keys | .minDepthReach _ _ _ _ _ keys => keys.any exprUsesRandom
-  | .table _ => false
+  | .table _ | .windowAgg .. => false
 
 private partial def queryUsesRandom : Select → Bool
   | .unionAll _ a b => queryUsesRandom a || queryUsesRandom b
@@ -1163,6 +1163,25 @@ private partial def renderItem (m : Mapping) (s : TypeStack) (pos : Nat)
     | .minDepthReach et near far tt tk sk =>
       let edgeOnly := lateMatTrail m et near far tt tk
       pure ("LATERAL " ++ paren (minDepthReach et near far tt tk (← sk.mapM render) edgeOnly))
+    | .windowAgg tbl partCols winFn winAlias =>
+      let overClause := if partCols.isEmpty then "OVER ()"
+        else s!"OVER (PARTITION BY {comma (partCols.map ident)})"
+      let winExpr := match winFn with
+        | none => s!"COUNT(*) {overClause}"
+        | some (fn, argCol) =>
+          let colSql := ident argCol
+          match fn with
+          | .countStar => s!"COUNT(*) {overClause}"
+          | .count => s!"COUNT({colSql}) {overClause}"
+          | .countDistinct => s!"COUNT(DISTINCT {colSql}) {overClause}"
+          | .sum => s!"COALESCE(SUM({colSql}) {overClause}, 0)"
+          | .avg => s!"AVG({colSql}) {overClause}"
+          | .min => s!"MIN({colSql}) {overClause}"
+          | .max => s!"MAX({colSql}) {overClause}"
+          | .collect => s!"COALESCE(ARRAY_AGG({colSql}) FILTER (WHERE {colSql} IS NOT NULL) {overClause}, {literal "{}"})"
+          | .collectDistinct => s!"COALESCE(ARRAY_AGG(DISTINCT {colSql}) FILTER (WHERE {colSql} IS NOT NULL) {overClause}, {literal "{}"})"
+          | .collectList => s!"COALESCE(ARRAY_AGG({colSql}) {overClause}, {literal "{}"})"
+      pure (paren s!"SELECT *, {winExpr} AS {ident winAlias} FROM {ident tbl}")
   pure s!"{relation} AS {a}"
 
 private partial def renderSelect (m : Mapping) (outer : TypeStack) (q : Select) :

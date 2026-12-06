@@ -79,6 +79,13 @@ inductive Item where
   columns `"t." ++ c` for `c ∈ targetKey` and `"_depth"`. -/
   | minDepthReach (edgeTable : String) (near far : List String)
       (targetTable : String) (targetKey : List String) (srcKey : List Expr)
+  /-- Partitioned window aggregate scan
+  (`SELECT *, <agg> OVER (PARTITION BY <partCols>) AS <winAlias> FROM <tableName>`):
+  evaluates `tableName` once, computing `winFn` (`none` = `COUNT(*)`, `some (fn, argCol)` = `fn(argCol)`)
+  over each row's partition (`partCols.map r' == partCols.map r`), attaching the result as column
+  `winAlias` while passing through all base columns of `tableName`. -/
+  | windowAgg (tableName : String) (partCols : List String)
+      (winFn : Option (AggFn × String)) (winAlias : String)
 
 inductive From where
   | item (i : Item)
@@ -258,6 +265,18 @@ def evalMinDepthReach (edges targets : List (Row α)) (near far targetKey : List
   else (minDepthFromN edges targets near far targetKey srcKey edges.length).map
     (minDepthReachRow targetKey)
 
+/-- Partitioned window aggregate scan (`Item.windowAgg`). -/
+def evalWindowAgg (rows : List (Row α)) (partCols : List String)
+    (winFn : Option (AggFn × String)) (winAlias : String) : List (Row α) :=
+  rows.map fun r =>
+    let key := partCols.map r
+    let part := rows.filter fun r' => partCols.map r' == key
+    let wval : Option α :=
+      match winFn with
+      | none => some (Scalar.ofNat part.length)
+      | some (fn, argCol) => aggCells fn (part.map fun r' => r' argCol)
+    fun c => if c == winAlias then wval else r c
+
 mutual
 /-- An expression on stack `S` (current level last). `grp` is the group of
 current-level rows that aggregates range over. -/
@@ -352,6 +371,8 @@ def evalItem (db : Tables α) (S : Stack α) (lv : Level α) : Item → List (Ro
     evalReach (db et) (db tt) near far tk (evalValues db (S ++ [lv]) [] sk)
   | .minDepthReach et near far tt tk sk =>
     evalMinDepthReach (db et) (db tt) near far tk (evalValues db (S ++ [lv]) [] sk)
+  | .windowAgg tbl partCols winFn winAlias =>
+    evalWindowAgg (db tbl) partCols winFn winAlias
 
 def crossItems (db : Tables α) (S : Stack α) : List Item → List (Level α) → List (Level α)
   | [], acc => acc

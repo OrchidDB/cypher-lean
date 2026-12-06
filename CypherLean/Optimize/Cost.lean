@@ -345,12 +345,44 @@ def magicChoice (s : Statistics) (m : Mapping) (site : MagicSite) : Bool :=
     | none => true
   | _ => true
 
-/-- Join order, greedily: start with the table that keeps the fewest rows after
-its own conjuncts, then repeatedly add the table that gives the smallest
-estimated join with the tables already chosen. Conjuncts that connect a new
-table to chosen ones count only once that table joins, so a table with no
-connecting predicate (a cross product) comes last. Without row counts for
-every table, the order stays as written. -/
+/-- Dynamic-programming (bitmask) join-order enumeration (`order.dp`) for `n ≤ 10`
+base tables, minimizing cumulative intermediate cardinality `∑ card(prefix)`.
+Falls back to greedy selection when `n > 10` or when any table lacks row counts. -/
+def dpJoinOrder (n : Nat) (rows : List Float) (conjuncts : List (List Nat × Float)) : List Nat :=
+  let totalMasks := 1 <<< n
+  let inf : Float := 1.0e300
+  -- Each entry stores `(bestCumCost, card, revOrder)` for subset `mask`.
+  let init : Array (Float × Float × List Nat) := Array.replicate totalMasks (inf, 1.0, [])
+  let maskContains (mask t : Nat) : Bool := (mask &&& (1 <<< t)) != 0
+  let singleCard (t : Nat) : Float :=
+    let base := rows.getD t 1.0
+    let applies := conjuncts.filter fun (ps, _) => !ps.isEmpty && ps.all (· == t)
+    base * (applies.map (·.2)).foldl (· * ·) 1.0
+  let init1 := (List.range n).foldl (fun dp t =>
+    let c := singleCard t
+    dp.set! (1 <<< t) (c, c, [t])) init
+  let finalDp := (List.range totalMasks).foldl (fun dp mask =>
+    if mask == 0 || (mask &&& (mask - 1)) == 0 then dp
+    else
+      let best := (List.range n).foldl (fun (acc : Float × Float × List Nat) t =>
+        if !maskContains mask t then acc
+        else
+          let prev := mask ^^^ (1 <<< t)
+          let (prevCost, prevCard, prevOrd) := dp.getD prev (inf, 1.0, [])
+          let applies := conjuncts.filter fun (ps, _) =>
+            !ps.isEmpty && ps.contains t && ps.all (maskContains mask)
+          let newCard := prevCard * rows.getD t 1.0 * (applies.map (·.2)).foldl (· * ·) 1.0
+          let newCost := prevCost + newCard
+          if newCost < acc.1 then (newCost, newCard, t :: prevOrd) else acc) (inf, 1.0, [])
+      dp.set! mask best) init1
+  let (_, _, revOrd) := finalDp.getD (totalMasks - 1) (inf, 1.0, [])
+  if revOrd.length == n then revOrd.reverse else List.range n
+
+/-- Order the base tables of a `SELECT`: uses exact bitmask DP (`dpJoinOrder`) for
+`2 ≤ n ≤ 10` tables, and greedy selection for larger joins. Conjuncts that connect
+a new table to chosen ones count only once that table joins, so a table with no
+connecting predicate (a cross product) comes last. Without row counts for every
+table, the order stays as written. -/
 def joinChoice (s : Statistics) (site : JoinSite) : List Nat :=
   let n := site.tables.length
   let identity := List.range n
@@ -360,27 +392,42 @@ def joinChoice (s : Statistics) (site : JoinSite) : List Nat :=
   | some rows =>
     let conjuncts := (site.filter.flatMap flattenAnd).filterMap fun e =>
       (colRefs site.lvl e).map fun refs => (refs.map (·.1), sc.selectivity e)
-    let joinRows (chosen : List Nat) (card : Float) (t : Nat) : Float :=
-      let all := t :: chosen
-      let applies := conjuncts.filter fun (ps, _) =>
-        !ps.isEmpty && ps.contains t && ps.all all.contains
-      card * rows.getD t 1 * (applies.map (·.2)).foldl (· * ·) 1
-    let rec go (fuel : Nat) (chosen : List Nat) (card : Float) : List Nat :=
-      match fuel with
-      | 0 => chosen.reverse
-      | fuel + 1 =>
-        let rest := identity.filter fun t => !chosen.contains t
-        match rest with
-        | [] => chosen.reverse
-        | t₀ :: ts =>
-          let best := ts.foldl (fun b t =>
-            if joinRows chosen card t < joinRows chosen card b then t else b) t₀
-          go fuel (best :: chosen) (joinRows chosen card best)
-    go n [] 1
+    if 2 ≤ n && n ≤ 10 then
+      dpJoinOrder n rows conjuncts
+    else
+      let joinRows (chosen : List Nat) (card : Float) (t : Nat) : Float :=
+        let all := t :: chosen
+        let applies := conjuncts.filter fun (ps, _) =>
+          !ps.isEmpty && ps.contains t && ps.all all.contains
+        card * rows.getD t 1 * (applies.map (·.2)).foldl (· * ·) 1
+      let rec go (fuel : Nat) (chosen : List Nat) (card : Float) : List Nat :=
+        match fuel with
+        | 0 => chosen.reverse
+        | fuel + 1 =>
+          let rest := identity.filter fun t => !chosen.contains t
+          match rest with
+          | [] => chosen.reverse
+          | t₀ :: ts =>
+            let best := ts.foldl (fun b t =>
+              if joinRows chosen card t < joinRows chosen card b then t else b) t₀
+            go fuel (best :: chosen) (joinRows chosen card best)
+      go n [] 1
+
+/-- Statistics-driven selectivity score (`0..1000`, lower runs first) for `WHERE`
+conjunct reordering (`pred.reorder`), penalizing subqueries so local filters run first. -/
+def predScoreChoice (s : Statistics) (lvl : Nat) (froms : List From) (e : Expr) : Nat :=
+  if e.hasSubquery then 900
+  else
+    let sc : Scope := ⟨s, lvl, fromTables froms⟩
+    let sel := min 1.0 (max 0.0 (sc.selectivity e))
+    (sel * 1000.0).toUInt64.toNat
 
 /-- The plan choice these statistics support. -/
 def planChoice (s : Statistics) (m : Mapping) : PlanChoice :=
-  { reach := s.reachChoice m, magic := s.magicChoice m, join := s.joinChoice }
+  { reach := s.reachChoice m
+    magic := s.magicChoice m
+    join := s.joinChoice
+    predScore := s.predScoreChoice }
 
 /-! ## Multiplicity and Selectivity Estimators for Flink Streaming Workloads -/
 

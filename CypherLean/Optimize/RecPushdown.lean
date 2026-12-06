@@ -874,7 +874,8 @@ private theorem pushRecFroms_sound (db : Tables α) (S : Stack α) :
   | .item (.unnest _) :: rest, pos, acc, filter, hacc
   | .item (.magicRecTrail ..) :: rest, pos, acc, filter, hacc
   | .item (.reach ..) :: rest, pos, acc, filter, hacc
-  | .item (.minDepthReach ..) :: rest, pos, acc, filter, hacc => by
+  | .item (.minDepthReach ..) :: rest, pos, acc, filter, hacc
+  | .item (.windowAgg ..) :: rest, pos, acc, filter, hacc => by
     simp only [pushRecFroms, evalFroms, From.width]
     apply pushRecFroms_sound db S rest (pos + 1) _ filter
     intro lv1 hlv1
@@ -920,7 +921,7 @@ private theorem recPushdownItem_sound (db : Tables α) :
     have hlen : S.length + 1 = (S ++ [cur]).length := by simp
     rw [hlen, recPushdownSelect_sound db q (S ++ [cur])]
   | .table _, _, _ | .unnest _, _, _ | .recTrail .., _, _ | .magicRecTrail .., _, _
-  | .reach .., _, _ | .minDepthReach .., _, _ => rfl
+  | .reach .., _, _ | .minDepthReach .., _, _ | .windowAgg .., _, _ => rfl
 
 private theorem recPushdownItemList_sound (db : Tables α) :
     ∀ (is : List Item) (S : Stack α) (acc : List (Level α)),

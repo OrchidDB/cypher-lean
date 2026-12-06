@@ -88,7 +88,12 @@ import CypherLean.Optimize.SemiJoinReduce
 import CypherLean.Optimize.ExprSimplify
 import CypherLean.Optimize.LeftJoinPushdown
 import CypherLean.Optimize.ShortestPath
+import CypherLean.Optimize.CaseSimplify
+import CypherLean.Optimize.SortElim
+import CypherLean.Optimize.SetOpFlatten
+import CypherLean.Optimize.WindowRewrite
 import CypherLean.Optimize.Pipeline
+import CypherLean.Optimize.Hints
 import CypherLean.Proof.EndToEnd
 import CypherLean.Proof.Completeness
 import CypherLean.Elaborate.MoreClauses
@@ -106,6 +111,7 @@ import CypherLean.Materialize.FlinkDag
 import CypherLean.Materialize.RenderDag
 import CypherLean.Materialize.DagProof
 import CypherLean.Materialize.Analyze
+import CypherLean.Materialize.MultiWay
 
 /-!
 # What is proved

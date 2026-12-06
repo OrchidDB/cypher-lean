@@ -93,7 +93,7 @@ def seedQuerySafe : Select → Bool
       off == 0 && lim.isNone
 
 def seedItemSafe : Item → Bool
-  | .table _ => true
+  | .table _ | .windowAgg .. => true
   | .derived q | .lateral q => seedQuerySafe q
   | .unnest e => seedFilterSafe e
   | .recTrail _ _ _ _ _ _ _ _ sk sc prior kf =>
@@ -561,7 +561,7 @@ private theorem magicSetsStep_sound (db : Tables α) (choose : MagicChooser) (q 
       | item it =>
         cases it with
         | table _ | derived _ | lateral _ | unnest _ | magicRecTrail _ _ _ _ _ _ _ _ _ _
-        | reach _ _ _ _ _ _ | minDepthReach _ _ _ _ _ _ =>
+        | reach _ _ _ _ _ _ | minDepthReach _ _ _ _ _ _ | windowAgg _ _ _ _ =>
           simp only [findMagicRec] at hf
           exact ih (pre ++ [.item _]) (by simp [List.append_assoc, hcat]) L magicItem R joinConds hf
         | recTrail et near far eid tt tk tc minD sk sc prior kf =>

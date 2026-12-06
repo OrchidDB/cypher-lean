@@ -557,6 +557,34 @@ private def itemColumns (m : OutputContext) (outer : TypeStack) (level : TypeLev
       let col ← lookupUnique ttab.columns (·.name == c)
       return ("t." ++ c, OutputType.ofTy col.type)
     return keyCols ++ [("_depth", .int64)]
+  | .windowAgg tbl partCols winFn winAlias => do
+    guard (validOutputName tbl && validOutputName winAlias)
+    let baseCols ← match lookupUnique m.mapping.tables (·.name == tbl) with
+      | some table => some (table.columns.map fun c => (c.name, OutputType.ofTy c.type))
+      | none =>
+        let dt ← lookupUnique m.mapping.dependentTables (·.name == tbl)
+        dependentTableSchema m.mapping dt
+    guard (partCols.all fun c => baseCols.any (·.1 == c))
+    let winTy ← match winFn with
+      | none => some .int64
+      | some (fn, argCol) => do
+        let (_, t) ← lookupUnique baseCols (·.1 == argCol)
+        match fn with
+        | .countStar => none
+        | .count | .countDistinct => some .int64
+        | .sum | .avg =>
+          guard (t.isNumeric || t == .nullLit || t == .jsonb)
+          some (if t == .int64 then .decimal else t)
+        | .min | .max =>
+          guard (t.isNumeric || t == .text || t == .boolean || t.isTemporal || t == .jsonb || t == .nullLit)
+          some t
+        | .collectList =>
+          match t with
+          | .array _ | .jsonb => some .jsonb
+          | _ => some (.array t.resolved)
+        | .collect | .collectDistinct =>
+          some (if t == .jsonb then .jsonb else .array t.resolved)
+    return baseCols ++ [(winAlias, winTy)]
 
 private def extendItems (m : OutputContext) (outer : TypeStack) (level : TypeLevel) : List Item → Option TypeLevel
   | [] => some level

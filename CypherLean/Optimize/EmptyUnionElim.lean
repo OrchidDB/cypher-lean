@@ -237,7 +237,8 @@ private theorem evalFroms_nil_of_hasEmptyInnerFrom (db : Tables Î±) (S : Stack Î
   | .item (.recTrail ..) :: rest, acc, h
   | .item (.magicRecTrail ..) :: rest, acc, h
   | .item (.reach ..) :: rest, acc, h
-  | .item (.minDepthReach ..) :: rest, acc, h => by
+  | .item (.minDepthReach ..) :: rest, acc, h
+  | .item (.windowAgg ..) :: rest, acc, h => by
     simp only [evalFroms]
     exact evalFroms_nil_of_hasEmptyInnerFrom db S _ h
   | .leftJoin _ _ :: rest, acc, h => by

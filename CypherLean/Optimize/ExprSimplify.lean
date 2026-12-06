@@ -675,6 +675,7 @@ def itemsConstFold : List (Expr × String) → List (Expr × String)
 
 def Item.constFold : Item → Item
   | .table n => .table n
+  | .windowAgg tbl pc wf wa => .windowAgg tbl pc wf wa
   | .derived q => .derived q.constFold
   | .lateral q => .lateral q.constFold
   | .unnest e => .unnest e.constFold
@@ -828,7 +829,7 @@ theorem evalItems_constFold (db : Tables α) (S : Stack α) (grp : List (Level �
 
 theorem evalItem_constFold (db : Tables α) (S : Stack α) (cur : Level α) :
     ∀ it : Item, evalItem db S cur it.constFold = evalItem db S cur it
-  | .table _ => rfl
+  | .table _ | .windowAgg .. => rfl
   | .derived q => by simp only [Item.constFold, evalItem, evalSelect_constFold db S q]
   | .lateral q => by simp only [Item.constFold, evalItem, evalSelect_constFold db (S ++ [cur]) q]
   | .unnest e => by simp only [Item.constFold, evalItem, evalExpr_constFold db (S ++ [cur]) [] e]

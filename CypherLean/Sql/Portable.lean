@@ -1541,6 +1541,40 @@ partial def renderSelect (d : Dialect) (m : Mapping) (outer : Stack) (want : Opt
         let keySchema : Schema := (targetKey.zip targetTypes).map fun (k, ty) =>
           ("t." ++ k, ⟨s!"{a}.{ident ("t." ++ k)}", ty⟩)
         level := level ++ [keySchema ++ [("_depth", ⟨s!"{a}.{ident "_depth"}", .int⟩)]]
+      | .windowAgg tbl partCols winFn winAlias => do
+        if m.dependentTables.any (·.name == tbl) then unsupported d "dependent table in windowAgg"
+        if m.tableFunctions.any (·.table == tbl) then unsupported d "table function in windowAgg"
+        let some t := m.tables.find? (·.name == tbl) | throw s!"unknown table {tbl}"
+        let cols ← t.columns.mapM fun c => do
+          let some ty := mappedColumnType c.type | unsupported d s!"column type {repr c.type}"
+          pure (c.name, ty)
+        if d == .clickhouse && cols.any (·.2 == .localdatetime) then
+          unsupported d "stored timestamp conversion (nullable localdatetime array carrier required)"
+        let overClause := if partCols.isEmpty then "OVER ()"
+          else s!"OVER (PARTITION BY {comma (partCols.map ident)})"
+        let (winExpr, winTy) ← match winFn with
+          | none => pure (s!"COUNT(*) {overClause}", VTy.int)
+          | some (fn, argCol) => do
+            let some (_, argTy) := cols.find? (·.1 == argCol) | throw s!"unknown column {tbl}.{argCol}"
+            let colSql := ident argCol
+            match fn with
+            | .countStar => pure (s!"COUNT(*) {overClause}", VTy.int)
+            | .count => pure (s!"COUNT({colSql}) {overClause}", VTy.int)
+            | .sum => pure (s!"COALESCE(SUM({colSql}) {overClause}, 0)", argTy)
+            | .avg => pure (s!"AVG(CAST({colSql} AS {doubleType d})) {overClause}", VTy.float)
+            | .min => pure (s!"MIN({colSql}) {overClause}", argTy)
+            | .max => pure (s!"MAX({colSql}) {overClause}", argTy)
+            | _ => unsupported d s!"window aggregate {repr fn}"
+        let baseExprs := cols.map fun (cn, ty) =>
+          if ty == .localdatetime then
+            let (days, nanos) := ofTimestamp d (ident cn)
+            s!"CASE WHEN {ident cn} IS NULL THEN NULL ELSE {rawArray d s!"{days}, {nanos}"} END AS {ident cn}"
+          else ident cn
+        let relSql := s!"(SELECT {comma (baseExprs ++ [s!"{winExpr} AS {ident winAlias}"])} FROM {ident tbl}) AS {a}"
+        fromSql := fromSql ++ [relSql]
+        let outCols := cols.map (fun (cn, ty) => (cn, ⟨s!"{a}.{ident cn}", ty⟩)) ++
+          [(winAlias, ⟨s!"{a}.{ident winAlias}", winTy⟩)]
+        level := level ++ [outCols]
     let stack := outer ++ [level]
     let ord := match ords with
       | [] => emptyOrd d

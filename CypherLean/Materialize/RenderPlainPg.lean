@@ -193,6 +193,25 @@ partial def renderItem (base depth pos : Nat) : Sql.Item → Except String Strin
       s!"  SELECT {recA}.\"_depth\" + 1, {recA}.\"_visited\" || ({nodeKey}), {proj}\n  FROM \"__sp\" AS {recA}\n  INNER JOIN {ident et} AS {edge} ON {stepCond}\n  INNER JOIN {ident tt} AS {target} ON {farEq}\n  WHERE NOT (({nodeKey}) = ANY({recA}.\"_visited\"))\n)\n" ++
       s!"SELECT {cols}, MIN(\"_depth\") AS \"_depth\" FROM \"__sp\" GROUP BY {cols}"
     pure s!"LATERAL ({body}) AS {alias depth pos}"
+  | .windowAgg tbl partCols winFn winAlias => do
+    let overClause := if partCols.isEmpty then "OVER ()"
+      else s!"OVER (PARTITION BY {String.intercalate ", " (partCols.map ident)})"
+    let winExpr := match winFn with
+      | none => s!"COUNT(*) {overClause}"
+      | some (fn, argCol) =>
+        let colSql := ident argCol
+        match fn with
+        | .countStar => s!"COUNT(*) {overClause}"
+        | .count => s!"COUNT({colSql}) {overClause}"
+        | .countDistinct => s!"COUNT(DISTINCT {colSql}) {overClause}"
+        | .sum => s!"COALESCE(SUM({colSql}) {overClause}, 0)"
+        | .avg => s!"AVG({colSql}) {overClause}"
+        | .min => s!"MIN({colSql}) {overClause}"
+        | .max => s!"MAX({colSql}) {overClause}"
+        | .collect => s!"COALESCE(ARRAY_AGG({colSql}) FILTER (WHERE {colSql} IS NOT NULL) {overClause}, " ++ "'{}')"
+        | .collectDistinct => s!"COALESCE(ARRAY_AGG(DISTINCT {colSql}) FILTER (WHERE {colSql} IS NOT NULL) {overClause}, " ++ "'{}')"
+        | .collectList => s!"COALESCE(ARRAY_AGG({colSql}) {overClause}, " ++ "'{}')"
+    pure s!"(SELECT *, {winExpr} AS {ident winAlias} FROM {ident tbl}) AS {alias depth pos}"
   | _ => throw "graph traversal items have no plain PostgreSQL rendering"
 
 partial def renderFroms (base depth : Nat) (froms : List Sql.From) : Except String String := do

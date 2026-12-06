@@ -1149,7 +1149,7 @@ private theorem optExprs_allCols_true (stop : Option Nat) (d : Nat) :
 
 private theorem item_allCols_true (stop : Option Nat) (d : Nat) :
     ∀ (it : Item), it.allCols stop (fun _ _ _ => true) d = true
-  | .table _ => rfl
+  | .table _ | .windowAgg .. => rfl
   | .derived q => by simp [Item.allCols, select_allCols_true stop d q]
   | .lateral q => select_allCols_true stop (nextDepth stop d) q
   | .unnest e => expr_allCols_true stop (nextDepth stop d) e

@@ -1694,6 +1694,114 @@ private def batch1OptimizationRegressions : IO Unit := IO.ofExcept do
     | .mk _ _ _ [.exists (.mk _ _ [.item (.reach ..)] _ _ _ _ _)] _ _ _ _ => true | _ => false)
     "minDepthToReach should downgrade minDepthReach to reach inside EXISTS"
 
+private def batch2OptimizationRegressions : IO Unit := IO.ofExcept do
+  let m : Mapping := {
+    nodes := [{ label := "Order", table := "orders", key := ["id"], properties := [("id", "id"), ("uid", "uid"), ("amt", "amt")] }]
+    edges := []
+    computed := []
+    tables := [
+      { name := "orders", columns := [⟨"id", .int64, false, none⟩, ⟨"uid", .int64, false, none⟩, ⟨"amt", .int64, false, none⟩] },
+      { name := "users", columns := [⟨"id", .int64, false, none⟩, ⟨"tier", .text, false, none⟩] },
+      { name := "items", columns := [⟨"id", .int64, false, none⟩, ⟨"oid", .int64, false, none⟩] }
+    ]
+  }
+  -- 1. Optimizer hints (PostgreSQL pg_hint_plan + Flink SQL)
+  let stats : Statistics := {
+    tables := [
+      { name := "orders", rows := some 100000, columns := [{ name := "uid", distinct := some 5000, nulls := some 0 }] },
+      { name := "users", rows := some 50, columns := [{ name := "id", distinct := some 50, nulls := some 0 }] },
+      { name := "items", rows := some 500000, columns := [{ name := "oid", distinct := some 100000, nulls := some 0 }] }
+    ]
+  }
+  let qJoin : Sql.Query :=
+    .mk false [(.col 0 0 "id", "id"), (.col 0 1 "tier", "tier")]
+      [.item (.table "orders"), .item (.table "users")]
+      [.cmp .eq (.col 0 0 "uid") (.col 0 1 "id")] none [] 0 none
+  let hq := Optimize.Hints.attachPgHints stats m qJoin
+  let pgHinted ← Optimize.Hints.renderPostgresHinted m hq
+  require ((pgHinted.splitOn "/*+").length >= 2 && (pgHinted.splitOn "Leading(").length >= 2)
+    s!"expected pg_hint_plan Leading/join hints:\n{pgHinted}"
+  let flHints := Optimize.Hints.chooseFlinkHints stats m
+    (.streamJoin false (.scan "orders") (.scan "users") [.cmp .eq (.col 0 0 "uid") (.col 0 1 "id")] [("id", "id")] [("tier", "tier")])
+  let flHintStr := Optimize.Hints.renderFlinkHintBlock flHints
+  require ((flHintStr.splitOn "BROADCAST").length >= 2)
+    s!"expected Flink BROADCAST hint for small right-side table:\n{flHintStr}"
+  -- 2. Multi-way streaming join + normal SQL re-expression + Feldera delta views
+  let mw : Materialize.MultiWayJoin := {
+    branches := [
+      { alias := "o", table := "orders", filter := [.cmp .gt (.col 0 0 "amt") (.lit (.int 10))] },
+      { alias := "u", table := "users", filter := [] },
+      { alias := "i", table := "items", filter := [] }
+    ]
+    joinPreds := [
+      .cmp .eq (.col 0 0 "uid") (.col 0 1 "id"),
+      .cmp .eq (.col 0 0 "id") (.col 0 2 "oid")
+    ]
+    outItems := [(.col 0 0 "id", "oid"), (.col 0 1 "tier", "tier"), (.col 0 2 "id", "iid")]
+    hints := ["BROADCAST(u)"]
+  }
+  let mwSql ← Materialize.renderMultiWaySql m mw
+  require ((mwSql.splitOn "BROADCAST(u)").length >= 2 && (mwSql.splitOn "SELECT").length >= 2)
+    s!"expected standard SQL re-expression of MultiWayJoin:\n{mwSql}"
+  let felderaSql ← Materialize.renderFelderaViews m "v_order_items" mw
+  require ((felderaSql.splitOn "CREATE VIEW").length >= 2 && (felderaSql.splitOn "__delta_orders").length >= 2)
+    s!"expected Feldera/DBSP delta views:\n{felderaSql}"
+  -- 3. expr.case-simplify
+  let qCase : Sql.Query :=
+    .mk false [(.caseWhen [(.lit (.bool false), .lit (.int 99)), (.cmp .eq (.col 0 0 "id") (.lit (.int 1)), .col 0 0 "amt")] (.col 0 0 "amt"), "v")]
+      [.item (.table "orders")] [] none [] 0 none
+  let qCase' := Sql.caseSimplify qCase
+  require (match qCase' with | .mk _ [(.col 0 0 "amt", "v")] _ _ _ _ _ _ => true | _ => false)
+    "caseSimplify should collapse FALSE arm and uniform-result CASE WHEN"
+  -- 4. sort.elim & sort.key-reduce
+  let qSortDup : Sql.Query :=
+    .mk false [(.col 0 0 "id", "id"), (.col 0 0 "amt", "amt")]
+      [.item (.table "orders")] [] none [(0, .asc, .last), (0, .asc, .first), (1, .desc, .last)] 0 none
+  let qSortDup' := Sql.sortKeyReduce qSortDup
+  require (match qSortDup' with | .mk _ _ _ _ _ [_, _] _ _ => true | _ => false)
+    "sortKeyReduce should drop duplicate sort key ordinal"
+  let qSortExists : Sql.Query :=
+    .mk false [(.col 0 0 "id", "id")] [.item (.table "orders")]
+      [.exists (.mk false [(.col 1 0 "id", "id")] [.item (.table "users")] [] none [(0, .asc, .last)] 0 none)]
+      none [] 0 none
+  let qSortExists' := Sql.sortElim qSortExists
+  require (match qSortExists' with
+    | .mk _ _ _ [.exists (.mk _ _ _ _ _ [] _ _)] _ _ _ _ => true | _ => false)
+    "sortElim should drop ORDER BY inside EXISTS"
+  -- 5. merge.setop-flatten
+  let sEmpty : Sql.Select := .mk false [(.col 0 0 "id", "id")] [] [.lit (.bool false)] none [] 0 none
+  let sNonEmpty : Sql.Select := .mk false [(.col 0 0 "id", "id")] [.item (.table "orders")] [] none [] 0 none
+  let qUnionFlat := Sql.setOpFlatten (.unionAll ["id"] sEmpty sNonEmpty)
+  require (match qUnionFlat with | .mk _ _ [.item (.table "orders")] _ _ _ _ _ => true | _ => false)
+    "setOpFlatten should drop provably empty UNION ALL branch"
+  -- 6. order.dp (bitmask DP join ordering)
+  let dpOrd := Statistics.dpJoinOrder 3 [500000.0, 50.0, 100000.0] [([1, 2], 0.001), ([0, 2], 0.01)]
+  require (dpOrd.length == 3 && dpOrd.head? == some 1)
+    s!"expected dpJoinOrder to start with smallest table 1, got {dpOrd}"
+  -- 7. Subquery-to-window rewrite (self-join grouped agg AND correlated scalar agg)
+  let gSub : Sql.Select :=
+    .mk false [(.col 0 0 "uid", "uid"), (.agg .max (.col 0 0 "amt"), "max_amt")]
+      [.item (.table "orders")] [] (some [.col 0 0 "uid"]) [] 0 none
+  let qSelfWin : Sql.Query :=
+    .mk false [(.col 0 0 "id", "id"), (.col 0 1 "max_amt", "max_amt")]
+      [.item (.table "orders"), .item (.derived gSub)]
+      [.cmp .eq (.col 0 0 "uid") (.col 0 1 "uid")] none [] 0 none
+  let qSelfWin' := Sql.windowRewrite qSelfWin
+  require (match qSelfWin' with | .mk _ _ [.item (.windowAgg "orders" ["uid"] (some (.max, "amt")) _)] _ _ _ _ _ => true | _ => false)
+    "windowRewrite should rewrite self-join grouped MAX subquery to Item.windowAgg"
+  let winSql ← Sql.renderPortable .postgres m qSelfWin'
+  require ((winSql.splitOn "OVER (PARTITION BY").length >= 2)
+    s!"expected OVER (PARTITION BY ...) in rendered window SQL:\n{winSql}"
+  let corrSub : Sql.Select :=
+    .mk false [(.countStar, "c")] [.item (.table "orders")]
+      [.cmp .eq (.col 1 0 "uid") (.col 0 0 "uid")] (some []) [] 0 none
+  let qCorrWin : Sql.Query :=
+    .mk false [(.col 0 0 "id", "id"), (.sub corrSub, "cnt")]
+      [.item (.table "orders")] [.isNotNull (.col 0 0 "uid")] none [] 0 none
+  let qCorrWin' := Sql.windowRewrite qCorrWin
+  require (match qCorrWin' with | .mk _ [_, (.col 0 0 _, "cnt")] [.item (.windowAgg "orders" ["uid"] none _)] _ _ _ _ _ => true | _ => false)
+    "windowRewrite should rewrite correlated COUNT(*) subquery to Item.windowAgg"
+
 def main : IO Unit := do
   let parser ← fixtures "tests/golden/parser.jsonl"
   for fixture in parser do
@@ -1713,4 +1821,5 @@ def main : IO Unit := do
   partialMaterializationRegressions
   gremlinSparqlWriteRegressions
   batch1OptimizationRegressions
+  batch2OptimizationRegressions
   IO.println s!"Passed {parser.length} parser fixtures and {compiled} compilation fixtures"

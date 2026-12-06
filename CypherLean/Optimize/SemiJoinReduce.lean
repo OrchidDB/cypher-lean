@@ -300,7 +300,7 @@ private theorem itemsAllCols_true : ∀ its : List (Expr × String), itemsAllCol
   | (e, _) :: rest => by simp [itemsAllCols, e.allCols_true, itemsAllCols_true rest]
 
 private theorem Item.allCols_true : ∀ i : Item, i.allCols none (fun _ _ _ => true) 0 = true
-  | .table _ => rfl
+  | .table _ | .windowAgg .. => rfl
   | .derived q => by simp [Item.allCols, q.allCols_true]
   | .lateral q => by simp [Item.allCols, nextDepth, q.allCols_true]
   | .unnest e => by simp [Item.allCols, nextDepth, e.allCols_true]
@@ -1022,7 +1022,7 @@ private theorem evalFroms_rewriteExists (db : Tables α) (S : Stack α) :
 
 theorem semiJoinReduceOnItem_sound (db : Tables α) (S : Stack α) (cur : Level α) :
     ∀ it : Item, evalItem db S cur (semiJoinReduceOnItem S.length it) = evalItem db S cur it
-  | .table _ | .derived _ | .lateral _ => rfl
+  | .table _ | .windowAgg .. | .derived _ | .lateral _ => rfl
   | .unnest e => by
     have hlen : S.length + 1 = (S ++ [cur]).length := by simp
     simp only [semiJoinReduceOnItem, evalItem, hlen,
