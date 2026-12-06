@@ -3,6 +3,7 @@ import CypherLean.Optimize.Rewrite
 import CypherLean.Optimize.ConstProp
 import CypherLean.Optimize.Decorrelate
 import CypherLean.Optimize.CountDecorrelate
+import CypherLean.Optimize.LateralAggDecorrelate
 import CypherLean.Optimize.SubqueryDecorrelate
 import CypherLean.Optimize.PullupDecorrelate
 import CypherLean.Optimize.UnionPullup
@@ -78,18 +79,18 @@ structure PlanChoice where
 decorrelation, filtered outer-to-inner join conversion, constant propagation,
 and recursive predicate pushdown passes. -/
 def decorrelateAll (magic : MagicChooser) (q : Query) : Query :=
-  existsSemijoin (outerToInner (magicSets magic (decorrelateSql (recPushdown (constProp (unionPullup (pullupDecorrelate (subqueryDecorrelate (countDecorrelate q)))))))))
+  existsSemijoin (outerToInner (magicSets magic (decorrelateSql (recPushdown (constProp (unionPullup (pullupDecorrelate (subqueryDecorrelate (lateralAggDecorrelate (countDecorrelate q))))))))))
 
 theorem decorrelateAll_sound {α : Type} [Scalar α] [DecidableEq α] (db : Tables α)
     (magic : MagicChooser) (q : Query) :
     evalQuery db (decorrelateAll magic q) = evalQuery db q := by
   rw [decorrelateAll, existsSemijoin_sound, outerToInner_sound, magicSets_sound, decorrelateSql_sound, recPushdown_sound, constProp_sound, unionPullup_sound,
-    pullupDecorrelate_sound, subqueryDecorrelate_sound, countDecorrelate_sound]
+    pullupDecorrelate_sound, subqueryDecorrelate_sound, lateralAggDecorrelate_sound, countDecorrelate_sound]
 
 theorem decorrelateAll_outputNames (magic : MagicChooser) (q : Query) :
     (decorrelateAll magic q).outputNames = q.outputNames := by
   rw [decorrelateAll, existsSemijoin_outputNames, outerToInner_outputNames, magicSets_outputNames, decorrelateSql_outputNames, recPushdown_outputNames, constProp_outputNames, unionPullup_outputNames,
-    pullupDecorrelate_outputNames, subqueryDecorrelate_outputNames, countDecorrelate_outputNames]
+    pullupDecorrelate_outputNames, subqueryDecorrelate_outputNames, lateralAggDecorrelate_outputNames, countDecorrelate_outputNames]
 
 /-- Decorrelate, keeping the result only when it passes the output checker. -/
 def decorrelateChecked (m : Mapping) (magic : MagicChooser) (q : Query) : Query :=

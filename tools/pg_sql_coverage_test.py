@@ -1070,8 +1070,31 @@ def main() -> None:
         sys.exit(1)
     print("  ✓ 39. Terminal-state changelog -> append-only promotion (Statistics.terminalStates): EXACT MATCH!")
 
+    # 40. Certified multi-aggregate LEFT JOIN LATERAL decorrelation (LateralAggDecorrelate.lean):
+    lat_agg_sql = """
+        SELECT c.id, c.name, agg.cnt, agg.uniq_status
+        FROM customers c
+        LEFT JOIN LATERAL (
+            SELECT COUNT(*) AS cnt, COUNT(DISTINCT o.status) AS uniq_status
+            FROM orders o
+            WHERE o.customer_id = c.id
+        ) agg ON TRUE
+        ORDER BY c.id
+    """
+    lat_agg_res = optimize_pg_sql(dep_mapping, [lat_agg_sql], statistics=batch_stats)
+    lat_agg_opt = lat_agg_res["residualQueries"][0]
+    assert "LATERAL" not in lat_agg_opt.upper(), (
+        f"Expected certified lateralAggDecorrelate to eliminate multi-aggregate LATERAL, got:\n{lat_agg_opt}"
+    )
+    lab = psql_exec(lat_agg_sql, fetch=True)
+    lam = psql_exec(lat_agg_opt, fetch=True)
+    if lab != lam:
+        print(f"MISMATCH on 40. Multi-aggregate LEFT JOIN LATERAL decorrelation!\nOPT:\n{lat_agg_opt}\nBASE: {lab}\nOPT : {lam}")
+        sys.exit(1)
+    print("  ✓ 40. Certified multi-aggregate LEFT JOIN LATERAL decorrelation (LateralAggDecorrelate): EXACT MATCH!")
+
     psql_exec(f"DROP SCHEMA IF EXISTS {SCHEMA} CASCADE;")
-    print(f"\nALL {len(test_cases) + 1 + len(extra_cases) + 17} POSTGRESQL SQL COVERAGE TESTS PASSED 100% EXACT!")
+    print(f"\nALL {len(test_cases) + 1 + len(extra_cases) + 18} POSTGRESQL SQL COVERAGE TESTS PASSED 100% EXACT!")
 
 
 if __name__ == "__main__":
