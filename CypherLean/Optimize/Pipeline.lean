@@ -50,6 +50,17 @@ import CypherLean.Optimize.ProjPushPrune
 import CypherLean.Optimize.AggRewrite
 import CypherLean.Optimize.AggTwoPhase
 import CypherLean.Optimize.AggDomainTopK
+import CypherLean.Optimize.SubqSemiAntiMark
+import CypherLean.Optimize.CteOpt
+import CypherLean.Optimize.WinFrameTopN
+import CypherLean.Optimize.InterestingOrders
+import CypherLean.Optimize.PlanProperties
+import CypherLean.Optimize.GraphSimplifyCost
+import CypherLean.Optimize.GraphLabelOpt
+import CypherLean.Optimize.GraphExpandOpt
+import CypherLean.Optimize.GraphPathOpt
+import CypherLean.Optimize.RangeTransitiveOuter
+import CypherLean.Optimize.EagerGroupingWinSetOp
 
 /-!
 # The certified SQL optimization pipeline
@@ -121,6 +132,41 @@ theorem batch67Passes_outputNames (q : Query) :
     aggDistinctSplit_outputNames, aggReuseWithinSelect_outputNames, aggFilterToCase_outputNames,
     pruneUnionAndJoinCols_outputNames, pushFilterIntoDerived_outputNames,
     boolAlgebraSimplify_outputNames]
+
+/-- Combined unconditional & schema-sound Batch 8–10 SQL optimization passes. -/
+def batch810Passes (m : Mapping) (q : Query) : Query :=
+  qppBoundaryPredCopy
+    (shortestFixedLengthToJoin
+      (pathMatElide
+        (varlenAnchorPromoteExists
+          (optionalTraverseFuse
+            (varLenExpandInto
+              (collectDistinctSimplify m
+                (propsSimplify m
+                  (dropSubqueryOrderBy
+                    (winTopNOptimize
+                      (unnestCorrelateDecorrelate
+                        (markJoinDecorrelate q)))))))))))
+
+theorem batch810Passes_sound {α : Type} [Scalar α] [DecidableEq α]
+    (m : Mapping) (db : Tables α) (hv : ValidDb m db) (hnn : NotNullDb m db) (q : Query) :
+    evalQuery db (batch810Passes m q) = evalQuery db q := by
+  rw [batch810Passes,
+    qppBoundaryPredCopy_sound, shortestFixedLengthToJoin_sound, pathMatElide_sound,
+    varlenAnchorPromoteExists_sound, optionalTraverseFuse_sound,
+    varLenExpandInto_sound, collectDistinctSimplify_sound hv,
+    propsSimplify_sound hv hnn, dropSubqueryOrderBy_sound, winTopNOptimize_sound,
+    unnestCorrelateDecorrelate_sound, markJoinDecorrelate_sound]
+
+theorem batch810Passes_outputNames (m : Mapping) (q : Query) :
+    (batch810Passes m q).outputNames = q.outputNames := by
+  rw [batch810Passes,
+    qppBoundaryPredCopy_outputNames, shortestFixedLengthToJoin_outputNames,
+    pathMatElide_outputNames, varlenAnchorPromoteExists_outputNames,
+    optionalTraverseFuse_outputNames,
+    varLenExpandInto_outputNames, collectDistinctSimplify_outputNames,
+    propsSimplify_outputNames, dropSubqueryOrderBy_outputNames, winTopNOptimize_outputNames,
+    unnestCorrelateDecorrelate_outputNames, markJoinDecorrelate_outputNames]
 
 /-- All verified LATERAL decorrelation, pattern comprehension / scalar aggregate
 decorrelation, filtered outer-to-inner join conversion, constant propagation,
@@ -669,7 +715,8 @@ def optimizeWithContext (ctx : OutputContext) (m : Mapping) (choice : PlanChoice
   let cf := checkedQueryCtx ctx nn (constFold nn)
   let cs := checkedQueryCtx ctx cf (caseSimplify cf)
   let b67 := checkedQueryCtx ctx cs (batch67Passes cs)
-  let rm := checkedQueryCtx ctx b67 (rangeMerge b67)
+  let b810 := checkedQueryCtx ctx b67 (batch810Passes m b67)
+  let rm := checkedQueryCtx ctx b810 (rangeMerge b810)
   let ep := checkedQueryCtx ctx rm (emptyPrune rm)
   let sf := checkedQueryCtx ctx ep (setOpFlatten ep)
   let sfp := checkedQueryCtx ctx sf (setOpFilterPush sf)
@@ -700,6 +747,7 @@ theorem optimizeWithContext_correct {α : Type} [Scalar α] [DecidableEq α]
     checkedQueryCtx_preserves (evalQuery db) (setOpFlatten_sound db _),
     checkedQueryCtx_preserves (evalQuery db) (emptyPrune_sound db _),
     checkedQueryCtx_preserves (evalQuery db) (rangeMerge_sound db _),
+    checkedQueryCtx_preserves (evalQuery db) (batch810Passes_sound m db hv hnn _),
     checkedQueryCtx_preserves (evalQuery db) (batch67Passes_sound db _),
     checkedQueryCtx_preserves (evalQuery db) (caseSimplify_sound db _),
     checkedQueryCtx_preserves (evalQuery db) (constFold_sound db _),
@@ -759,6 +807,7 @@ theorem optimizeWithContext_outputNames (ctx : OutputContext) (m : Mapping) (cho
     checkedQueryCtx_preserves Select.outputNames (setOpFlatten_outputNames _),
     checkedQueryCtx_preserves Select.outputNames (emptyPrune_outputNames _),
     checkedQueryCtx_preserves Select.outputNames (rangeMerge_outputNames _),
+    checkedQueryCtx_preserves Select.outputNames (batch810Passes_outputNames m _),
     checkedQueryCtx_preserves Select.outputNames (batch67Passes_outputNames _),
     checkedQueryCtx_preserves Select.outputNames (caseSimplify_outputNames _),
     checkedQueryCtx_preserves Select.outputNames (constFold_outputNames _),
@@ -854,7 +903,8 @@ def optimizeWith (m : Mapping) (choice : PlanChoice) (q : Query) : Query :=
   let cf := checkedQuery m nn (constFold nn)
   let cs := checkedQuery m cf (caseSimplify cf)
   let b67 := checkedQuery m cs (batch67Passes cs)
-  let rm := checkedQuery m b67 (rangeMerge b67)
+  let b810 := checkedQuery m b67 (batch810Passes m b67)
+  let rm := checkedQuery m b810 (rangeMerge b810)
   let ep := checkedQuery m rm (emptyPrune rm)
   let sf := checkedQuery m ep (setOpFlatten ep)
   let sfp := checkedQuery m sf (setOpFilterPush sf)
@@ -888,6 +938,7 @@ theorem optimizeWith_correct {α : Type} [Scalar α] [DecidableEq α]
     checkedQuery_preserves (evalQuery db) (setOpFlatten_sound db _),
     checkedQuery_preserves (evalQuery db) (emptyPrune_sound db _),
     checkedQuery_preserves (evalQuery db) (rangeMerge_sound db _),
+    checkedQuery_preserves (evalQuery db) (batch810Passes_sound m db hv hnn _),
     checkedQuery_preserves (evalQuery db) (batch67Passes_sound db _),
     checkedQuery_preserves (evalQuery db) (caseSimplify_sound db _),
     checkedQuery_preserves (evalQuery db) (constFold_sound db _),
@@ -946,6 +997,7 @@ theorem optimizeWith_outputNames (m : Mapping) (choice : PlanChoice) (q : Query)
     checkedQuery_preserves Select.outputNames (setOpFlatten_outputNames _),
     checkedQuery_preserves Select.outputNames (emptyPrune_outputNames _),
     checkedQuery_preserves Select.outputNames (rangeMerge_outputNames _),
+    checkedQuery_preserves Select.outputNames (batch810Passes_outputNames m _),
     checkedQuery_preserves Select.outputNames (batch67Passes_outputNames _),
     checkedQuery_preserves Select.outputNames (caseSimplify_outputNames _),
     checkedQuery_preserves Select.outputNames (constFold_outputNames _),

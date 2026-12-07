@@ -113,6 +113,17 @@ import CypherLean.Optimize.ProjPushPrune
 import CypherLean.Optimize.AggRewrite
 import CypherLean.Optimize.AggTwoPhase
 import CypherLean.Optimize.AggDomainTopK
+import CypherLean.Optimize.SubqSemiAntiMark
+import CypherLean.Optimize.CteOpt
+import CypherLean.Optimize.WinFrameTopN
+import CypherLean.Optimize.InterestingOrders
+import CypherLean.Optimize.PlanProperties
+import CypherLean.Optimize.GraphSimplifyCost
+import CypherLean.Optimize.GraphLabelOpt
+import CypherLean.Optimize.GraphExpandOpt
+import CypherLean.Optimize.GraphPathOpt
+import CypherLean.Optimize.RangeTransitiveOuter
+import CypherLean.Optimize.EagerGroupingWinSetOp
 import CypherLean.Optimize.Pipeline
 import CypherLean.Optimize.Hints
 import CypherLean.Proof.EndToEnd
@@ -123,6 +134,7 @@ import CypherLean.Proof.CompletenessWide
 import CypherLean.Proof.SchemaConstraints
 import CypherLean.Proof.TemporalLaws
 import CypherLean.Proof.ValueLaws
+import CypherLean.Proof.ScalarLawInstances
 import CypherLean.MappedResults
 import CypherLean.Materialize.FlinkIR
 import CypherLean.Materialize.Split
@@ -135,6 +147,10 @@ import CypherLean.Materialize.Analyze
 import CypherLean.Materialize.MultiWay
 import CypherLean.Materialize.StreamOpt
 import CypherLean.Materialize.NduStateLayout
+import CypherLean.Materialize.DbspDelta
+import CypherLean.Materialize.StreamTraits
+import CypherLean.Materialize.MvRewrite
+import CypherLean.Materialize.MatProofs
 
 /-!
 # What is proved
