@@ -101,6 +101,9 @@ import CypherLean.Optimize.GraphOpt
 import CypherLean.Optimize.SubqPullout
 import CypherLean.Optimize.JoinDerive
 import CypherLean.Optimize.SetOpDistribute
+import CypherLean.Optimize.AggSimplify
+import CypherLean.Optimize.JoinSimplify
+import CypherLean.Optimize.WinSubqGraph
 import CypherLean.Optimize.Pipeline
 import CypherLean.Optimize.Hints
 import CypherLean.Proof.EndToEnd
@@ -122,6 +125,7 @@ import CypherLean.Materialize.DagProof
 import CypherLean.Materialize.Analyze
 import CypherLean.Materialize.MultiWay
 import CypherLean.Materialize.StreamOpt
+import CypherLean.Materialize.NduStateLayout
 
 /-!
 # What is proved

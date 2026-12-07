@@ -2115,6 +2115,75 @@ private def batch4OptimizationRegressions : IO Unit := IO.ofExcept do
   require ((emitSql.splitOn "early-fire.enabled").length >= 2 && (emitSql.splitOn "late-fire.enabled").length >= 2)
     s!"expected Flink early/late fire SET options:\n{emitSql}"
 
+private def batch5OptimizationRegressions : IO Unit := IO.ofExcept do
+  let m : Mapping := {
+    nodes := [
+      { label := "User", table := "users", key := ["id"], properties := [("id", "id"), ("name", "name")] },
+      { label := "Order", table := "orders", key := ["id"], properties := [("id", "id"), ("uid", "uid"), ("amt", "amt")] }
+    ]
+    edges := []
+    computed := []
+    tables := [
+      { name := "users", columns := [⟨"id", .int64, false, none⟩, ⟨"name", .text, false, none⟩],
+        stream := some { kind := .versionedTable, primaryKey := ["id"] } },
+      { name := "orders", columns := [⟨"id", .int64, false, none⟩, ⟨"uid", .int64, false, none⟩, ⟨"amt", .int64, false, none⟩],
+        stream := some { kind := .appendStream, primaryKey := ["id"], watermark := some { column := "id" } } }
+    ]
+  }
+  -- 1. AggSimplify: aggReduceFunctions, aggScalarMerge, aggMergeStacked
+  let qRed := Sql.aggReduceFunctions m
+    (.mk false [(.agg .count (.col 0 0 "id"), "c1"), (.agg .countDistinct (.col 0 0 "id"), "c2")]
+      [.item (.table "users")] [] (some []) [] 0 none)
+  require (match qRed with | .mk _ [(.countStar, "c1"), (.countStar, "c2")] _ _ _ _ _ _ => true | _ => false)
+    "aggReduceFunctions should rewrite COUNT(nonNull) and COUNT(DISTINCT pk) to COUNT(*)"
+  let sMin : Sql.Select := .mk false [(.agg .min (.col 1 0 "amt"), "m")] [.item (.table "orders")] [] (some []) [] 0 none
+  let sMax : Sql.Select := .mk false [(.agg .max (.col 1 0 "amt"), "x")] [.item (.table "orders")] [] (some []) [] 0 none
+  let qSm := Sql.aggScalarMerge (.mk false [(.sub sMin, "lo"), (.sub sMax, "hi")] [] [] none [] 0 none)
+  require (match qSm with | .mk _ [(.agg .min _, "lo"), (.agg .max _, "hi")] [.item (.table "orders")] [] (some []) _ _ _ => true | _ => false)
+    "aggScalarMerge should fuse identical-scan scalar aggregate subqueries"
+  let qStackInner : Sql.Select := .mk false [(.col 0 0 "uid", "uid"), (.countStar, "cnt")]
+    [.item (.table "orders")] [] (some [.col 0 0 "uid"]) [] 0 none
+  let qStack := Sql.aggMergeStacked (.mk false [(.agg .sum (.col 0 0 "cnt"), "tot")]
+    [.item (.derived qStackInner)] [] (some []) [] 0 none)
+  require (match qStack with | .mk _ [(.countStar, "tot")] [.item (.table "orders")] [] (some []) _ _ _ => true | _ => false)
+    "aggMergeStacked should collapse SUM(COUNT(*)) over grouped derived table to COUNT(*)"
+  -- 2. JoinSimplify: singleRowValuesInline, constTableDistinctElim, selfJoinToAggregate
+  let constDerived : Sql.Select := .mk false [(.lit (.int 42), "v")] [] [] none [] 0 none
+  let qSrv := Sql.singleRowValuesInline (.mk false [(.col 0 0 "id", "id"), (.col 0 1 "v", "v")]
+    [.item (.table "orders"), .item (.derived constDerived)] [] none [] 0 none)
+  require (match qSrv with | .mk _ [(.col 0 0 "id", "id"), (.lit (.int 42), "v")] [.item (.table "orders")] _ _ _ _ _ => true | _ => false)
+    "singleRowValuesInline should inline single-row constant derived table"
+  let qConstDist := Sql.constTableDistinctElim m
+    (.mk true [(.col 0 0 "name", "name")] [.item (.table "users")]
+      [.cmp .eq (.col 0 0 "id") (.lit (.int 1))] none [] 0 none)
+  require (match qConstDist with | .mk false _ _ _ _ _ _ _ => true | _ => false)
+    "constTableDistinctElim should drop DISTINCT on PK-equated constant table"
+  let qSelfAgg := Sql.selfJoinToAggregate
+    (.mk true [(.col 0 0 "uid", "uid")] [.item (.table "orders"), .item (.table "orders")]
+      [.cmp .eq (.col 0 0 "uid") (.col 0 1 "uid"),
+       .cmp .eq (.col 0 0 "amt") (.lit (.int 10)),
+       .cmp .eq (.col 0 1 "amt") (.lit (.int 20))] none [] 0 none)
+  require (match qSelfAgg with | .mk false _ [.item (.derived _)] _ none _ _ _ => true | _ => false)
+    "selfJoinToAggregate should rewrite conditional self-join to grouped single scan"
+  -- 3. WinSubqGraph: winCountNonNull, limitBeforeCount, edgeBindElide
+  let qWinCnt := Sql.winCountNonNull m
+    (.mk false [(.col 0 0 "id", "id")] [.item (.windowAgg "orders" ["uid"] (some (.count, "amt")) "__w")] [] none [] 0 none)
+  require (match qWinCnt with | .mk _ _ [.item (.windowAgg "orders" ["uid"] none "__w")] _ _ _ _ _ => true | _ => false)
+    "winCountNonNull should rewrite COUNT(nonNull) OVER to COUNT(*) OVER"
+  let qLimCnt := Sql.limitBeforeCount
+    (.mk false [(.countStar, "n")]
+      [.item (.derived (.mk false [(.col 0 0 "id", "id")] [.item (.table "orders")] [] none [(0, .asc, .last)] 0 none))]
+      [] (some []) [] 0 none)
+  require (match qLimCnt with | .mk _ _ [.item (.derived (.mk _ _ _ _ _ [] _ _))] _ _ _ _ _ => true | _ => false)
+    "limitBeforeCount should drop ORDER BY inside derived COUNT(*)"
+  -- 4. NduStateLayout: checkNduSafe & classifyJoinSideLayout
+  let badNdu : Materialize.FlinkPlan :=
+    .filter (.cmp .gt (.fn "now" []) (.lit (.int 0))) (.scan "users")
+  require (!(Materialize.checkNduSafe m badNdu).isOk)
+    "checkNduSafe should reject non-deterministic filter on updating versionedTable"
+  require (Materialize.classifyJoinSideLayout m "users" ["id"] == .pkState ["id"])
+    "classifyJoinSideLayout should classify full PK join key as pkState"
+
 def main : IO Unit := do
   let parser ← fixtures "tests/golden/parser.jsonl"
   for fixture in parser do
@@ -2137,5 +2206,6 @@ def main : IO Unit := do
   batch2OptimizationRegressions
   batch3OptimizationRegressions
   batch4OptimizationRegressions
+  batch5OptimizationRegressions
   casePredicateInvertRegressions
   IO.println s!"Passed {parser.length} parser fixtures and {compiled} compilation fixtures"

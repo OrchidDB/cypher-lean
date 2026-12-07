@@ -2702,21 +2702,30 @@
     },
     {
       "id": "agg.merge-stacked",
-      "support": "none",
-      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
-      "verified": true
+      "support": "full",
+      "summary": "Collapses stacked decomposable aggregates (SUM(COUNT(*)), MIN(MIN), MAX(MAX)) under AggDecompLaws.",
+      "verified": true,
+      "where": [
+        "CypherLean/Optimize/AggSimplify.lean:aggMergeStacked_sound"
+      ]
     },
     {
       "id": "agg.reduce-functions",
-      "support": "none",
-      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
-      "verified": true
+      "support": "full",
+      "summary": "Rewrites COUNT(nonNull) and COUNT(DISTINCT pk) to COUNT(*) under ValidDb and NotNullDb.",
+      "verified": true,
+      "where": [
+        "CypherLean/Optimize/AggSimplify.lean:aggReduceFunctions_sound"
+      ]
     },
     {
       "id": "agg.scalar-aggregate-merge",
-      "support": "none",
-      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
-      "verified": true
+      "support": "full",
+      "summary": "Fuses multiple scalar aggregate subqueries over identical scans into a single GROUP BY () scan.",
+      "verified": true,
+      "where": [
+        "CypherLean/Optimize/AggSimplify.lean:aggScalarMerge_sound"
+      ]
     },
     {
       "id": "cost.index-dives",
@@ -2792,9 +2801,12 @@
     },
     {
       "id": "graph.edge-bind-elide",
-      "support": "none",
-      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
-      "verified": true
+      "support": "full",
+      "summary": "Prunes unreferenced projected columns from derived tables in multi-item FROMs.",
+      "verified": true,
+      "where": [
+        "CypherLean/Optimize/WinSubqGraph.lean:edgeBindElide_sound"
+      ]
     },
     {
       "id": "graph.edge-multiplicity-collapse",
@@ -2822,9 +2834,12 @@
     },
     {
       "id": "graph.limit-before-count",
-      "support": "none",
-      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
-      "verified": true
+      "support": "full",
+      "summary": "Drops ORDER BY inside derived COUNT(*) and folds LIMIT 0 -> 0.",
+      "verified": true,
+      "where": [
+        "CypherLean/Optimize/WinSubqGraph.lean:limitBeforeCount_sound"
+      ]
     },
     {
       "id": "graph.merge-specialize",
@@ -2894,27 +2909,39 @@
     },
     {
       "id": "join.const-table",
-      "support": "none",
-      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
-      "verified": true
+      "support": "full",
+      "summary": "Recognizes 0-or-1 row PK-equated tables under ValidDb and drops redundant DISTINCT.",
+      "verified": true,
+      "where": [
+        "CypherLean/Optimize/JoinSimplify.lean:constTableDistinctElim_sound"
+      ]
     },
     {
       "id": "join.inner-unique",
-      "support": "none",
-      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
-      "verified": true
+      "support": "full",
+      "summary": "Recognizes PK-unique right-side inner joins under ValidDb to preserve uniqueness and drop DISTINCT.",
+      "verified": true,
+      "where": [
+        "CypherLean/Optimize/JoinSimplify.lean:constTableDistinctElim_sound"
+      ]
     },
     {
       "id": "join.self-join-to-aggregate",
-      "support": "none",
-      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
-      "verified": true
+      "support": "full",
+      "summary": "Rewrites conditional same-table self-joins into a single-scan grouped aggregation under CountPosLaws.",
+      "verified": true,
+      "where": [
+        "CypherLean/Optimize/JoinSimplify.lean:selfJoinToAggregate_perm"
+      ]
     },
     {
       "id": "join.single-row-values",
-      "support": "none",
-      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
-      "verified": true
+      "support": "full",
+      "summary": "Inlines single-row constant derived tables directly into the enclosing SELECT.",
+      "verified": true,
+      "where": [
+        "CypherLean/Optimize/JoinSimplify.lean:singleRowValuesInline_sound"
+      ]
     },
     {
       "id": "mat.lattice-tiles",
@@ -3098,15 +3125,23 @@
     },
     {
       "id": "stream.join-state-layout",
-      "support": "none",
-      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
-      "verified": true
+      "support": "full",
+      "summary": "Classifies Flink join inputs into pkState, prefixPkState, or nonPkState with STATE_TTL recommendations.",
+      "verified": true,
+      "where": [
+        "CypherLean/Materialize/NduStateLayout.lean:classifyJoinSideLayout_pk_eq",
+        "CypherLean/Materialize/NduStateLayout.lean:analyzeJoinStateLayouts"
+      ]
     },
     {
       "id": "stream.ndu-resolve",
-      "support": "none",
-      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
-      "verified": true
+      "support": "full",
+      "summary": "Static Non-Deterministic Update (NDU) analyzer rejecting non-deterministic expressions on updating streams.",
+      "verified": true,
+      "where": [
+        "CypherLean/Materialize/NduStateLayout.lean:checkNduSafe_filter_det",
+        "CypherLean/Materialize/NduStateLayout.lean:checkNduSafe_project_det"
+      ]
     },
     {
       "id": "stream.temporal-sort",
@@ -3141,9 +3176,12 @@
     },
     {
       "id": "subq.delim-elim",
-      "support": "none",
-      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
-      "verified": true
+      "support": "full",
+      "summary": "Drops redundant DISTINCT on magicRecTrail seeds already unique by ValidDb PK.",
+      "verified": true,
+      "where": [
+        "CypherLean/Optimize/WinSubqGraph.lean:delimElim_sound"
+      ]
     },
     {
       "id": "subq.hashed-subplan",
@@ -3246,9 +3284,12 @@
     },
     {
       "id": "win.sum-to-sum0",
-      "support": "none",
-      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
-      "verified": true
+      "support": "full",
+      "summary": "Rewrites COUNT(nonNull) OVER (...) to COUNT(*) OVER (...) under NotNullDb.",
+      "verified": true,
+      "where": [
+        "CypherLean/Optimize/WinSubqGraph.lean:winCountNonNull_sound"
+      ]
     }
   ],
   "new_ids": [
