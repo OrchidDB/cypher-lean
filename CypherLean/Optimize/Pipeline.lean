@@ -44,6 +44,12 @@ import CypherLean.Optimize.SetOpDistribute
 import CypherLean.Optimize.AggSimplify
 import CypherLean.Optimize.JoinSimplify
 import CypherLean.Optimize.WinSubqGraph
+import CypherLean.Optimize.BoolNullSimplify
+import CypherLean.Optimize.DateAndGcRewrite
+import CypherLean.Optimize.ProjPushPrune
+import CypherLean.Optimize.AggRewrite
+import CypherLean.Optimize.AggTwoPhase
+import CypherLean.Optimize.AggDomainTopK
 
 /-!
 # The certified SQL optimization pipeline
@@ -98,6 +104,23 @@ structure PlanChoice where
   join : JoinChooser := fun site => List.range site.tables.length
   /-- Selectivity score for `WHERE` conjunct reordering (lower runs first). -/
   predScore : Nat → List From → Expr → Nat := defaultPredScore
+
+/-- Combined unconditional Batch 6–7 SQL optimization passes. -/
+def batch67Passes (q : Query) : Query :=
+  limitedDistinct (aggDomainRestrict (aggDistinctSplit (aggReuseWithinSelect (aggFilterToCase (pruneUnionAndJoinCols (pushFilterIntoDerived (boolAlgebraSimplify q)))))))
+
+theorem batch67Passes_sound {α : Type} [Scalar α] [DecidableEq α] (db : Tables α) (q : Query) :
+    evalQuery db (batch67Passes q) = evalQuery db q := by
+  rw [batch67Passes, limitedDistinct_sound, aggDomainRestrict_sound, aggDistinctSplit_sound,
+    aggReuseWithinSelect_sound, aggFilterToCase_sound, pruneUnionAndJoinCols_sound,
+    pushFilterIntoDerived_sound, boolAlgebraSimplify_sound]
+
+theorem batch67Passes_outputNames (q : Query) :
+    (batch67Passes q).outputNames = q.outputNames := by
+  rw [batch67Passes, limitedDistinct_outputNames, aggDomainRestrict_outputNames,
+    aggDistinctSplit_outputNames, aggReuseWithinSelect_outputNames, aggFilterToCase_outputNames,
+    pruneUnionAndJoinCols_outputNames, pushFilterIntoDerived_outputNames,
+    boolAlgebraSimplify_outputNames]
 
 /-- All verified LATERAL decorrelation, pattern comprehension / scalar aggregate
 decorrelation, filtered outer-to-inner join conversion, constant propagation,
@@ -645,7 +668,8 @@ def optimizeWithContext (ctx : OutputContext) (m : Mapping) (choice : PlanChoice
   let nn := checkedQueryCtx ctx cf1 (notNullFold m cf1)
   let cf := checkedQueryCtx ctx nn (constFold nn)
   let cs := checkedQueryCtx ctx cf (caseSimplify cf)
-  let rm := checkedQueryCtx ctx cs (rangeMerge cs)
+  let b67 := checkedQueryCtx ctx cs (batch67Passes cs)
+  let rm := checkedQueryCtx ctx b67 (rangeMerge b67)
   let ep := checkedQueryCtx ctx rm (emptyPrune rm)
   let sf := checkedQueryCtx ctx ep (setOpFlatten ep)
   let sfp := checkedQueryCtx ctx sf (setOpFilterPush sf)
@@ -676,6 +700,7 @@ theorem optimizeWithContext_correct {α : Type} [Scalar α] [DecidableEq α]
     checkedQueryCtx_preserves (evalQuery db) (setOpFlatten_sound db _),
     checkedQueryCtx_preserves (evalQuery db) (emptyPrune_sound db _),
     checkedQueryCtx_preserves (evalQuery db) (rangeMerge_sound db _),
+    checkedQueryCtx_preserves (evalQuery db) (batch67Passes_sound db _),
     checkedQueryCtx_preserves (evalQuery db) (caseSimplify_sound db _),
     checkedQueryCtx_preserves (evalQuery db) (constFold_sound db _),
     checkedQueryCtx_preserves (evalQuery db) (notNullFold_sound m db hnn _),
@@ -734,6 +759,7 @@ theorem optimizeWithContext_outputNames (ctx : OutputContext) (m : Mapping) (cho
     checkedQueryCtx_preserves Select.outputNames (setOpFlatten_outputNames _),
     checkedQueryCtx_preserves Select.outputNames (emptyPrune_outputNames _),
     checkedQueryCtx_preserves Select.outputNames (rangeMerge_outputNames _),
+    checkedQueryCtx_preserves Select.outputNames (batch67Passes_outputNames _),
     checkedQueryCtx_preserves Select.outputNames (caseSimplify_outputNames _),
     checkedQueryCtx_preserves Select.outputNames (constFold_outputNames _),
     checkedQueryCtx_preserves Select.outputNames (notNullFold_outputNames m _),
@@ -827,7 +853,8 @@ def optimizeWith (m : Mapping) (choice : PlanChoice) (q : Query) : Query :=
   let nn := checkedQuery m cf1 (notNullFold m cf1)
   let cf := checkedQuery m nn (constFold nn)
   let cs := checkedQuery m cf (caseSimplify cf)
-  let rm := checkedQuery m cs (rangeMerge cs)
+  let b67 := checkedQuery m cs (batch67Passes cs)
+  let rm := checkedQuery m b67 (rangeMerge b67)
   let ep := checkedQuery m rm (emptyPrune rm)
   let sf := checkedQuery m ep (setOpFlatten ep)
   let sfp := checkedQuery m sf (setOpFilterPush sf)
@@ -861,6 +888,7 @@ theorem optimizeWith_correct {α : Type} [Scalar α] [DecidableEq α]
     checkedQuery_preserves (evalQuery db) (setOpFlatten_sound db _),
     checkedQuery_preserves (evalQuery db) (emptyPrune_sound db _),
     checkedQuery_preserves (evalQuery db) (rangeMerge_sound db _),
+    checkedQuery_preserves (evalQuery db) (batch67Passes_sound db _),
     checkedQuery_preserves (evalQuery db) (caseSimplify_sound db _),
     checkedQuery_preserves (evalQuery db) (constFold_sound db _),
     checkedQuery_preserves (evalQuery db) (notNullFold_sound m db hnn _),
@@ -918,6 +946,7 @@ theorem optimizeWith_outputNames (m : Mapping) (choice : PlanChoice) (q : Query)
     checkedQuery_preserves Select.outputNames (setOpFlatten_outputNames _),
     checkedQuery_preserves Select.outputNames (emptyPrune_outputNames _),
     checkedQuery_preserves Select.outputNames (rangeMerge_outputNames _),
+    checkedQuery_preserves Select.outputNames (batch67Passes_outputNames _),
     checkedQuery_preserves Select.outputNames (caseSimplify_outputNames _),
     checkedQuery_preserves Select.outputNames (constFold_outputNames _),
     checkedQuery_preserves Select.outputNames (notNullFold_outputNames m _),

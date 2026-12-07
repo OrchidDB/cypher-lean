@@ -107,6 +107,12 @@ import CypherLean.Optimize.SetOpDistribute
 import CypherLean.Optimize.AggSimplify
 import CypherLean.Optimize.JoinSimplify
 import CypherLean.Optimize.WinSubqGraph
+import CypherLean.Optimize.BoolNullSimplify
+import CypherLean.Optimize.DateAndGcRewrite
+import CypherLean.Optimize.ProjPushPrune
+import CypherLean.Optimize.AggRewrite
+import CypherLean.Optimize.AggTwoPhase
+import CypherLean.Optimize.AggDomainTopK
 import CypherLean.Optimize.Pipeline
 import CypherLean.Optimize.Hints
 import CypherLean.Proof.EndToEnd
