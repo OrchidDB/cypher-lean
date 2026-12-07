@@ -43,7 +43,8 @@ inductive PgExpr where
   | array (xs : List PgExpr)
   | anyAll (op : String) (a : PgExpr) (isAll : Bool) (arg : PgExpr)
   | fn (name : String) (distinct : Bool) (args : List PgExpr)
-       (filter? : Option PgExpr) (orderBy : List PgOrderItem) (hasOver : Bool)
+       (filter? : Option PgExpr) (orderBy : List PgOrderItem)
+       (over? : Option (List PgExpr × List PgOrderItem))
   | countStar (filter? : Option PgExpr)
   | interval (val : String)
   deriving Inhabited
@@ -527,7 +528,7 @@ private partial def parsePrimary : PM PgExpr := do
     | none => throw s!"invalid integer literal '{t.text}'"
   | .realLit =>
     let _ ← advance
-    pure (.fn "__pg_real" false [.lit (.string t.text)] none [] false)
+    pure (.fn "__pg_real" false [.lit (.string t.text)] none [] none)
   | .param =>
     let _ ← advance
     pure (.param t.text t.text)
@@ -547,7 +548,7 @@ private partial def parsePrimary : PM PgExpr := do
           -- Row tuple `(a, b, ...)`
           let rest ← parseExprList
           expectSym ")"
-          pure (.fn "__pg_row" false (e :: rest) none [] false)
+          pure (.fn "__pg_row" false (e :: rest) none [] none)
         else
           expectSym ")"
           pure e
@@ -571,7 +572,7 @@ private partial def parsePrimary : PM PgExpr := do
     else if u == "FALSE" then
       let _ ← advance; pure (.lit (.bool false))
     else if u == "CURRENT_DATE" || u == "CURRENT_TIMESTAMP" then
-      let _ ← advance; pure (.fn u.toLower false [] none [] false)
+      let _ ← advance; pure (.fn u.toLower false [] none [] none)
     else if u == "INTERVAL" then
       let _ ← advance
       let s ← advance
@@ -605,7 +606,7 @@ private partial def parsePrimary : PM PgExpr := do
       else if ← eatSym "(" then
         let q ← parseSelect
         expectSym ")"
-        pure (.fn "__pg_array_subquery" false [.subquery q] none [] false)
+        pure (.fn "__pg_array_subquery" false [.subquery q] none [] none)
       else
         throw s!"expected '[' or '(' after ARRAY at pos {t.pos}"
     else if u == "EXTRACT" then
@@ -615,7 +616,7 @@ private partial def parsePrimary : PM PgExpr := do
       expectKw "FROM"
       let arg ← parseExpr
       expectSym ")"
-      pure (.fn "extract" false [.lit (.string field.toLower), arg] none [] false)
+      pure (.fn "extract" false [.lit (.string field.toLower), arg] none [] none)
     else
       let name ← parseIdent
       -- Qualified name `a.b` or `a.*` or `sqlc.arg(...)` / `sqlc.narg(...)` / `sqlc.embed(...)`
@@ -650,11 +651,10 @@ private partial def parseFnCallTail (name : String) : PM PgExpr := do
   if low == "count" && (← eatSym "*") then
     expectSym ")"
     let filter? ← parseOptFilter
-    let hasOver ← parseOptOver
-    if hasOver then
-      pure (.fn "count_star" false [] filter? [] true)
-    else
-      pure (.countStar filter?)
+    let over? ← parseOptOver
+    match over? with
+    | some ov => pure (.fn "count_star" false [] filter? [] (some ov))
+    | none => pure (.countStar filter?)
   else
     let distinct ← eatKw "DISTINCT"
     let args ←
@@ -671,8 +671,8 @@ private partial def parseFnCallTail (name : String) : PM PgExpr := do
       expectKw "GROUP"
       skipBalancedParens
     let filter? ← parseOptFilter
-    let hasOver ← parseOptOver
-    pure (.fn low distinct args filter? ord hasOver)
+    let over? ← parseOptOver
+    pure (.fn low distinct args filter? ord over?)
 
 private partial def parseOptFilter : PM (Option PgExpr) := do
   if ← eatKw "FILTER" then
@@ -684,16 +684,32 @@ private partial def parseOptFilter : PM (Option PgExpr) := do
   else
     pure none
 
-private partial def parseOptOver : PM Bool := do
+private partial def parseOptOver : PM (Option (List PgExpr × List PgOrderItem)) := do
   if ← eatKw "OVER" then
-    if ← isSym "(" then
-      skipBalancedParens
-      pure true
+    if ← eatSym "(" then
+      let partBy ←
+        if ← eatKw "PARTITION" then
+          expectKw "BY"
+          parseExprList
+        else pure []
+      let ordBy ←
+        if ← eatKw "ORDER" then
+          expectKw "BY"
+          parseOrderList
+        else pure []
+      -- Skip optional frame clause (ROWS/RANGE/GROUPS ...) until matching ')'
+      let mut depth : Nat := 1
+      while depth > 0 do
+        let t ← advance
+        if t.kind == .eof then throw "unterminated '(' in OVER clause"
+        else if t.kind == .sym && t.text == "(" then depth := depth + 1
+        else if t.kind == .sym && t.text == ")" then depth := depth - 1
+      pure (some (partBy, ordBy))
     else
       let _ ← parseIdent
-      pure true
+      pure (some ([], []))
   else
-    pure false
+    pure none
 
 private partial def parseCase : PM PgExpr := do
   expectKw "CASE"

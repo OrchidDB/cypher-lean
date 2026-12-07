@@ -123,9 +123,31 @@ partial def renderFn (base depth : Nat) (name : String) (args : List Sql.Expr) :
   | "__pg_param", [_, _, .lit (.string raw)], _ => pure raw
   | "__pg_param", .lit (.int idx) :: _, _ => pure s!"${idx}"
   | "__pg_cast", [_, .lit (.string ty)], [a, _] => pure s!"CAST({a} AS {ty})"
+  | "__pg_interval", [.lit (.string s)], _ => pure s!"INTERVAL '{s}'"
+  | "__pg_real", [.lit (.string s)], _ => pure s
+  | "__pg_count_star_filter", [_], [c] => pure s!"count(*) FILTER (WHERE {c})"
+  | "__pg_win", .lit (.string fnName) :: .array parts :: .array ords :: .array dirs :: rest, _ => do
+    let rParts ← parts.mapM (renderExpr base depth)
+    let rOrds ← ords.mapM (renderExpr base depth)
+    let rDirs := dirs.map fun
+      | .lit (.string s) => s
+      | _ => "ASC"
+    let rArgs ← rest.mapM (renderExpr base depth)
+    let partClause := if rParts.isEmpty then "" else "PARTITION BY " ++ String.intercalate ", " rParts
+    let ordPairs := rOrds.zipWith (fun o d => s!"{o} {d}") rDirs
+    let ordClause := if ordPairs.isEmpty then "" else "ORDER BY " ++ String.intercalate ", " ordPairs
+    let overBody := match partClause, ordClause with
+      | "", "" => ""
+      | p, "" => p
+      | "", o => o
+      | p, o => p ++ " " ++ o
+    let callStr := if fnName == "count_star" then "count(*)" else s!"{fnName}({String.intercalate ", " rArgs})"
+    pure s!"{callStr} OVER ({overBody})"
   | "__pg_quant", [_, _, .lit (.string opq)], [a, b, _] => pure s!"({a} {opq} ({b}))"
   | "__pg_like", _, [a, b] => pure s!"({a} LIKE {b})"
+  | "__pg_like", _, [a, b, e] => pure s!"({a} LIKE {b} ESCAPE {e})"
   | "__pg_ilike", _, [a, b] => pure s!"({a} ILIKE {b})"
+  | "__pg_ilike", _, [a, b, e] => pure s!"({a} ILIKE {b} ESCAPE {e})"
   | "__pg_regex", _, [a, b] => pure s!"({a} ~ {b})"
   | "__pg_iregex", _, [a, b] => pure s!"({a} ~* {b})"
   | "__pg_concat", _, [a, b] => pure s!"({a} || {b})"
@@ -137,7 +159,22 @@ partial def renderFn (base depth : Nat) (name : String) (args : List Sql.Expr) :
   | "current_date", [], _ => pure "CURRENT_DATE"
   | "extract", [.lit (.string field), _], [_, x] => pure s!"EXTRACT({field} FROM {x})"
   | n, _, _ =>
-    if n.startsWith "__pg_agg_filter_distinct_" then
+    if n.startsWith "__pg_op_" then
+      let op := n.drop "__pg_op_".length
+      match rs with
+      | [a, b] => pure s!"({a} {op} {b})"
+      | _ => throw s!"operator '{op}' expects 2 arguments"
+    else if n.startsWith "__pg_any_" then
+      let op := n.drop "__pg_any_".length
+      match rs with
+      | [a, b] => pure s!"({a} {op} ANY({b}))"
+      | _ => throw s!"ANY operator '{op}' expects 2 arguments"
+    else if n.startsWith "__pg_all_" then
+      let op := n.drop "__pg_all_".length
+      match rs with
+      | [a, b] => pure s!"({a} {op} ALL({b}))"
+      | _ => throw s!"ALL operator '{op}' expects 2 arguments"
+    else if n.startsWith "__pg_agg_filter_distinct_" then
       let fnName := n.drop "__pg_agg_filter_distinct_".length
       match rs.reverse with
       | condStr :: revArgs =>
@@ -146,6 +183,21 @@ partial def renderFn (base depth : Nat) (name : String) (args : List Sql.Expr) :
       | [] => throw s!"function '{n}' missing arguments"
     else if n.startsWith "__pg_agg_distinct_" then
       let fnName := n.drop "__pg_agg_distinct_".length
+      pure s!"{fnName}(DISTINCT {argList})"
+    else if n.startsWith "__pg_distinct___pg_filter_" then
+      let fnName := n.drop "__pg_distinct___pg_filter_".length
+      match rs.reverse with
+      | condStr :: revArgs =>
+        pure s!"{fnName}(DISTINCT {String.intercalate ", " revArgs.reverse}) FILTER (WHERE {condStr})"
+      | [] => throw s!"function '{n}' missing arguments"
+    else if n.startsWith "__pg_filter_" then
+      let fnName := n.drop "__pg_filter_".length
+      match rs.reverse with
+      | condStr :: revArgs =>
+        pure s!"{fnName}({String.intercalate ", " revArgs.reverse}) FILTER (WHERE {condStr})"
+      | [] => throw s!"function '{n}' missing arguments"
+    else if n.startsWith "__pg_distinct_" then
+      let fnName := n.drop "__pg_distinct_".length
       pure s!"{fnName}(DISTINCT {argList})"
     else if n.startsWith "__" then throw s!"function '{n}' has no PostgreSQL rendering"
     else pure s!"{n}({argList})"
@@ -156,7 +208,19 @@ partial def renderItem (base depth pos : Nat) : Sql.Item → Except String Strin
   | .lateral q => do pure s!"LATERAL ({← renderSelect base (depth + 1) q}) AS {alias depth pos}"
   | .unnest (.fn "__pg_jsonb_elements" [e]) => do
     pure s!"LATERAL jsonb_array_elements(CAST({← renderExpr base depth e} AS jsonb)) AS {alias depth pos}(val)"
-  | .unnest _ => throw "UNNEST items have no plain PostgreSQL rendering"
+  | .unnest (.fn "__pg_tvf" (.lit (.string fnName) :: args)) => do
+    let rs ← args.mapM (renderExpr base depth)
+    pure s!"LATERAL {fnName}({String.intercalate ", " rs}) AS {alias depth pos}"
+  | .unnest (.fn "__pg_rec_cte_all" [.lit (.string cteName), .sub bQ, .sub sQ]) => do
+    let rBase ← renderSelect (depth + 1) (depth + 1) bQ
+    let rStep ← renderSelect (depth + 1) (depth + 1) sQ
+    pure s!"LATERAL (WITH RECURSIVE {ident cteName} AS (\n  {rBase}\n  UNION ALL\n  {rStep}\n) SELECT * FROM {ident cteName}) AS {alias depth pos}"
+  | .unnest (.fn "__pg_rec_cte" [.lit (.string cteName), .sub bQ, .sub sQ]) => do
+    let rBase ← renderSelect (depth + 1) (depth + 1) bQ
+    let rStep ← renderSelect (depth + 1) (depth + 1) sQ
+    pure s!"LATERAL (WITH RECURSIVE {ident cteName} AS (\n  {rBase}\n  UNION\n  {rStep}\n) SELECT * FROM {ident cteName}) AS {alias depth pos}"
+  | .unnest e => do
+    pure s!"LATERAL unnest({← renderExpr base depth e}) AS {alias depth pos}(value)"
   | .reach et near far tt tk sk => do
     let keyStrs ← sk.mapM (renderExpr base depth)
     let edge := ident "_e"
