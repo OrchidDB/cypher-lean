@@ -120,6 +120,14 @@ private def aggFnOf (name : String) : Option AggFn :=
   | "avg" => some .avg
   | _ => none
 
+private partial def isIntExpr : Expr → Bool
+  | .countStar => true
+  | .agg .count _ => true
+  | .lit (.int _) => true
+  | .caseWhen arms d =>
+      isIntExpr d && arms.all (fun p => isIntExpr p.2)
+  | _ => false
+
 private partial def isStrLitOrStrCase : Expr → Bool
   | .lit (.string _) => true
   | .caseWhen arms d =>
@@ -144,7 +152,10 @@ private partial def lowerExpr (ctx : LowerCtx) (cur : Scope) : PgExpr → Except
   | .interval s => pure (.fn "__pg_interval" [.lit (.string s)])
   | .cast inner ty => do
     let e ← lowerExpr ctx cur inner
-    if ty.toLower == "text" && isStrLitOrStrCase e then
+    let tlow := ty.toLower
+    if tlow == "text" && isStrLitOrStrCase e then
+      pure e
+    else if (tlow == "bigint" || tlow == "int8") && isIntExpr e then
       pure e
     else
       pure (.fn "__pg_cast" [e, .lit (.string ty)])

@@ -280,27 +280,41 @@ end
 
 /-! ## 1. Certified Normalization-Based Equivalence Checker -/
 
-/-- Pure structural tie-breaker key for canonicalizing symmetric `=` comparisons. -/
-private def exprSortKey : Expr → String
+/-- Pure structural tie-breaker key for canonicalizing symmetric `=` comparisons
+and `WHERE` conjunct order. -/
+private partial def exprSortKey : Expr → String
   | .col l p c => s!"0:{l}:{p}:{c}"
-  | .lit _ => "1"
-  | .cmp _ _ _ => "2"
-  | .arith _ _ _ => "3"
-  | .and _ _ => "4"
-  | .or _ _ => "5"
-  | .not _ => "6"
-  | .isNull _ => "7"
-  | .isNotNull _ => "8"
+  | .lit (.int n) => s!"1i:{n}"
+  | .lit (.float f) => s!"1f:{f}"
+  | .lit (.string s) => s!"1s:{s}"
+  | .lit (.bool b) => s!"1b:{b}"
+  | .lit .null => "1n"
+  | .cmp _ a b => s!"2:{exprSortKey a}:{exprSortKey b}"
+  | .arith _ a b => s!"3:{exprSortKey a}:{exprSortKey b}"
+  | .and a b => s!"4:{exprSortKey a}:{exprSortKey b}"
+  | .or a b => s!"5:{exprSortKey a}:{exprSortKey b}"
+  | .not a => s!"6:{exprSortKey a}"
+  | .isNull a => s!"7:{exprSortKey a}"
+  | .isNotNull a => s!"8:{exprSortKey a}"
   | .caseWhen _ _ => "9"
-  | .size _ => "a"
-  | .abs _ => "b"
-  | .strPred _ _ _ => "c"
+  | .size a => s!"a:{exprSortKey a}"
+  | .abs a => s!"b:{exprSortKey a}"
+  | .strPred _ a b => s!"c:{exprSortKey a}:{exprSortKey b}"
   | .fn n _ => s!"d:{n}"
   | .countStar => "e"
-  | .agg _ _ => "f"
+  | .agg _ a => s!"f:{exprSortKey a}"
   | .exists _ => "g"
   | .sub _ => "h"
   | .array _ => "i"
+
+/-- Canonicalize `WHERE` conjunct order by sorting via `exprSortKey`. -/
+private def sortFilter (fl : List Expr) : List Expr :=
+  sortBy (fun a b => decide (exprSortKey a < exprSortKey b)) fl
+
+private theorem holdsAll_sortFilter {α : Type} [Scalar α] [DecidableEq α]
+    (db : Tables α) (S : Stack α) (fl : List Expr) :
+    holdsAll db S (sortFilter fl) = holdsAll db S fl :=
+  holdsAll_perm db S (perm_sortBy _ fl)
 
 mutual
 /-- Semantic-preserving canonicalizer for equivalence checking:
@@ -329,7 +343,7 @@ def normExpr : Expr → Expr
   | .countStar => .countStar
   | .agg f a => .agg f (normExpr a)
   | .exists (.mk false _ fs fl none [] 0 none) =>
-    .exists (.mk false [(.lit (.int 1), "_one")] (normFroms fs) (normExprs fl) none [] 0 none)
+    .exists (.mk false [(.lit (.int 1), "_one")] (normFroms fs) (sortFilter (normExprs fl)) none [] 0 none)
   | .exists q => .exists (normSelect q)
   | .sub q => .sub (normSelect q)
   | .array xs => .array (normExprs xs)
@@ -389,7 +403,7 @@ def normOptExprs : Option (List Expr) → Option (List Expr)
 
 def normSelect : Select → Select
   | .mk d items froms filter grp ord off lim =>
-    .mk d (normItems items) (normFroms froms) (normExprs filter)
+    .mk d (normItems items) (normFroms froms) (sortFilter (normExprs filter))
       (normOptExprs grp) ord off lim
   | .unionAll names a b => .unionAll names (normSelect a) (normSelect b)
 end
@@ -440,8 +454,8 @@ theorem evalExpr_normExpr {α : Type} [Scalar α] [DecidableEq α]
   | .exists (.mk false items fs fl none [] 0 none) => by
     simp only [normExpr, evalExpr]
     congr 2
-    rw [evalSelect_exists_items_irrel db S [(.lit (.int 1), "_one")] (normItems items) (normFroms fs) (normExprs fl)]
-    have hsel : evalSelect db S (.mk false (normItems items) (normFroms fs) (normExprs fl) none [] 0 none) =
+    rw [evalSelect_exists_items_irrel db S [(.lit (.int 1), "_one")] (normItems items) (normFroms fs) (sortFilter (normExprs fl))]
+    have hsel : evalSelect db S (.mk false (normItems items) (normFroms fs) (sortFilter (normExprs fl)) none [] 0 none) =
                 evalSelect db S (.mk false items fs fl none [] 0 none) :=
       evalSelect_normSelect db S (.mk false items fs fl none [] 0 none)
     rw [hsel]
@@ -593,11 +607,12 @@ theorem evalSelect_normSelect {α : Type} [Scalar α] [DecidableEq α]
     unfold normSelect evalSelect
     dsimp only
     have hkept : ((evalFroms db S (normFroms froms) [[]]).filter fun lv =>
-        holdsAll db (S ++ [lv]) (normExprs filter)) =
+        holdsAll db (S ++ [lv]) (sortFilter (normExprs filter))) =
       ((evalFroms db S froms [[]]).filter fun lv =>
         holdsAll db (S ++ [lv]) filter) := by
       rw [evalFroms_normFroms db S froms [[]]]
-      congr 1; funext lv; exact holdsAll_normExprs db (S ++ [lv]) filter
+      congr 1; funext lv
+      rw [holdsAll_sortFilter, holdsAll_normExprs]
     rw [hkept]
     have hout : ∀ gs : List (Level α × List (Level α)),
         (gs.map fun p => evalItems db (S ++ [p.1]) p.2 (normItems items)) =
