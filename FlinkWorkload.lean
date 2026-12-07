@@ -463,6 +463,13 @@ private def handleWorkload (raw : String) : Except String WireValue := do
   -- `joinElim`, `derivedFlatten`, `columnPrune`, `optimizeSql`) BEFORE Flink DAG splitting!
   let optQueries :=
     if !runSqlOpt then queries
+    else if plainResiduals then
+      let choice := if stats.tables.isEmpty then {} else stats.planChoice m
+      queries.map fun q =>
+        let opt := Sql.optimizeUnchecked m choice q
+        match CypherLean.Materialize.PlainPg.render opt with
+        | .ok _ => opt
+        | .error _ => q
     else if stats.tables.isEmpty then queries.map (Sql.optimizeFor m)
     else queries.map (Sql.optimizeWith m (stats.planChoice m))
   let optimizedIndices : List Nat :=

@@ -896,6 +896,108 @@ eligible trail is seeded set-at-a-time. -/
 def optimizeFor (m : Mapping) (q : Query) : Query :=
   optimizeWith m {} q
 
+/-- Certified SQL-to-SQL optimizer without the Cypher-only `checkOutput` gate,
+for plain PostgreSQL SQL workloads rendered by `PlainPg.render` (which support
+PostgreSQL-native functions, `$N` parameters, and `CAST`). -/
+def optimizeUnchecked (m : Mapping) (choice : PlanChoice := {}) (q : Query) : Query :=
+  let r1 := recTrailReduceSql (unchainedTrails m) q
+  let r2 := reachExists m r1
+  let r2e := reachExistsExt m r2
+  let shaped := reachDirection m choice.reach r2e
+  let sp := minDepthToReach shaped
+  let dec := decorrelateAll choice.magic sp
+  let wr := windowRewrite dec
+  let rcd := reachCountDistinct m wr
+  let df := derivedFlatten rcd
+  let ci := casePredicateInvert df
+  let o2i := outerToInner ci
+  let ljp := leftJoinPushdown o2i
+  let cp1 := pruneDerivedCols ljp
+  let gb0 := dropConstGroupByKeys cp1
+  let gb0b := groupByElim m gb0
+  let gb1 := minimizePkGroupBy m gb0b
+  let je1 := joinElim m gb1
+  let je1a := leftJoinElim m je1
+  let je1b := selfJoinElim m je1a
+  let je2 := joinElimCount m je1b
+  let oe := optionalElimForMapping m je2
+  let de := distinctElim m oe
+  let ude := unionDistinctElim m de
+  let sjr := semiJoinReduce ude
+  let cp := constProp sjr
+  let cf1 := constFold cp
+  let nn := notNullFold m cf1
+  let cf := constFold nn
+  let cs := caseSimplify cf
+  let rm := rangeMerge cs
+  let ep := emptyPrune rm
+  let sf := setOpFlatten ep
+  let se := sortElim sf
+  let rp := reorderPredicatesWith choice.predScore se
+  let simplified := optimizeSql rp
+  let cnt := joinOrderCount choice.join simplified
+  joinOrderExists choice.join cnt
+
+theorem optimizeUnchecked_correct {α : Type} [Scalar α] [DecidableEq α]
+    (m : Mapping) (db : Tables α) (hv : ValidDb m db) (href : RefIntegrity m db)
+    (hnn : NotNullDb m db) (choice : PlanChoice) (q : Query) :
+    evalQuery db (optimizeUnchecked m choice q) = evalQuery db q := by
+  simp only [optimizeUnchecked]
+  rw [joinOrderExists_sound db _ _,
+    joinOrderCount_sound db _ _,
+    optimization_correct db _,
+    reorderPredicatesWith_sound _ db _,
+    sortElim_sound db _,
+    setOpFlatten_sound db _,
+    emptyPrune_sound db _,
+    rangeMerge_sound db _,
+    caseSimplify_sound db _,
+    constFold_sound db _,
+    notNullFold_sound m db hnn _,
+    constFold_sound db _,
+    constProp_sound db _,
+    semiJoinReduce_sound db _,
+    unionDistinctElim_sound hv _,
+    distinctElim_sound hv _,
+    optionalElimForMapping_sound hv _,
+    joinElimCount_sound hv href _,
+    selfJoinElim_sound hv _,
+    leftJoinElim_sound hv href _,
+    joinElim_sound hv href _,
+    minimizePkGroupBy_sound hv _,
+    groupByElim_sound hv _,
+    dropConstGroupByKeys_sound db _,
+    pruneDerivedCols_sound db _,
+    leftJoinPushdown_sound db _,
+    outerToInner_sound db _,
+    casePredicateInvert_sound db _,
+    derivedFlatten_sound db _,
+    reachCountDistinct_sound hv _,
+    windowRewrite_sound db _,
+    decorrelateAll_sound db _ _,
+    minDepthToReach_sound db _,
+    reachDirection_sound hv href _ _,
+    reachExistsExt_sound hv _,
+    reachExists_sound hv _,
+    recTrailReduceSql_sound (hasNonChainable_of_validDb hv) _]
+
+theorem optimizeUnchecked_outputNames (m : Mapping) (choice : PlanChoice) (q : Query) :
+    (optimizeUnchecked m choice q).outputNames = q.outputNames := by
+  simp only [optimizeUnchecked]
+  rw [joinOrderExists_outputNames, joinOrderCount_outputNames, optimizeSql_outputNames,
+    reorderPredicatesWith_outputNames, sortElim_outputNames, setOpFlatten_outputNames,
+    emptyPrune_outputNames, rangeMerge_outputNames, caseSimplify_outputNames,
+    constFold_outputNames, notNullFold_outputNames, constFold_outputNames,
+    constProp_outputNames, semiJoinReduce_outputNames, unionDistinctElim_outputNames,
+    distinctElim_outputNames, optionalElimForMapping_outputNames, joinElimCount_outputNames,
+    selfJoinElim_outputNames, leftJoinElim_outputNames, joinElim_outputNames,
+    minimizePkGroupBy_outputNames, groupByElim_outputNames, dropConstGroupByKeys_outputNames,
+    pruneDerivedCols_outputNames, leftJoinPushdown_outputNames, outerToInner_outputNames,
+    casePredicateInvert_outputNames, derivedFlatten_outputNames, reachCountDistinct_outputNames,
+    windowRewrite_outputNames, decorrelateAll_outputNames, minDepthToReach_outputNames,
+    reachDirection_outputNames, reachExistsExt_outputNames, reachExists_outputNames,
+    recTrailReduceSql_outputNames]
+
 theorem optimizeFor_correct {α : Type} [Scalar α] [DecidableEq α]
     (m : Mapping) (db : Tables α) (hv : ValidDb m db) (href : RefIntegrity m db)
     (hnn : NotNullDb m db) (q : Query) :
