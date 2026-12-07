@@ -124,6 +124,7 @@ import CypherLean.Optimize.GraphExpandOpt
 import CypherLean.Optimize.GraphPathOpt
 import CypherLean.Optimize.RangeTransitiveOuter
 import CypherLean.Optimize.EagerGroupingWinSetOp
+import CypherLean.Optimize.CandidateKeys
 import CypherLean.Optimize.Pipeline
 import CypherLean.Optimize.Hints
 import CypherLean.Proof.EndToEnd

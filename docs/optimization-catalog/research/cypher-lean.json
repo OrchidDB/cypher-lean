@@ -734,19 +734,21 @@
         "CypherLean/Optimize/Passes.lean:optionalElimForMapping",
         "CypherLean/Optimize/Passes.lean:optionalElimSql",
         "CypherLean/Optimize/OptionalElim.lean:evalSelect_drop_unused_leftJoin",
-        "CypherLean/Optimize/LeftJoinElim.lean:leftJoinElim"
+        "CypherLean/Optimize/LeftJoinElim.lean:leftJoinElim",
+        "CypherLean/Optimize/CandidateKeys.lean:leftJoinElimCandidateKeys"
       ],
       "summary": "A trailing `LEFT JOIN` whose columns are never read is dropped when unique keys (mapping PKs, or a unique source key on the relationship + unique target key) prove it matches at most one row per outer row. Separately, inside a LEFT JOIN group, the endpoint node table is removed when only its key is read (FK=PK stripped from ON, keys remapped to the edge FK, NULL-padded case handled).",
       "conditions": "At-most-one-match must follow from declared keys; items/filter/group by scoped to the prefix.",
       "default": "always",
       "example": "MATCH (p:Person) OPTIONAL MATCH (p)-[:WORKS_AT]->(c:Company) RETURN p.name, c.id\n-- before\nFROM person t0 LEFT JOIN (works_at t1 CROSS JOIN company t2) ON t0.id = t1.pid AND t1.cid = t2.id\n-- after (leftJoinElim)\nFROM person t0 LEFT JOIN works_at t1 ON t0.id = t1.pid   -- c.id read as t1.cid",
-      "proved": true,
+      "proved": "full",
       "proof": [
         "CypherLean/Optimize/OptionalElim.lean:cardAtMostOne_of_uniqueKeys",
         "CypherLean/Optimize/OptionalElim.lean:evalSelect_drop_unused_leftJoin",
         "CypherLean/Optimize/Passes.lean:optionalElimForMapping_sound",
         "CypherLean/Optimize/Passes.lean:optionalElimChecked_correct",
-        "CypherLean/Optimize/LeftJoinElim.lean:leftJoinElim_sound"
+        "CypherLean/Optimize/LeftJoinElim.lean:leftJoinElim_sound",
+        "CypherLean/Optimize/CandidateKeys.lean:leftJoinElimCandidateKeys_sound"
       ],
       "verified": true
     },
@@ -755,15 +757,17 @@
       "support": "full",
       "name": "PK self-join elimination (selfJoinElim)",
       "where": [
-        "CypherLean/Optimize/LeftJoinElim.lean:selfJoinElim"
+        "CypherLean/Optimize/LeftJoinElim.lean:selfJoinElim",
+        "CypherLean/Optimize/CandidateKeys.lean:selfJoinElimCandidateKeys"
       ],
       "summary": "Two inner scans of the same node table equated on the full primary key are the same row (UniqueNodeKeys under ValidDb); the second scan is removed, the tautological PK equalities dropped, and all its columns remapped to the first.",
       "conditions": "Both scans are inner `.item (.table t)` at the same level; full PK equality in WHERE.",
       "default": "always",
       "example": "MATCH (a:Person), (b:Person) WHERE a.id = b.id RETURN a.name, b.age\n-- before\nFROM person t0, person t1 WHERE t0.id = t1.id\n-- after\nFROM person t0   -- b.age read as t0.age",
-      "proved": true,
+      "proved": "full",
       "proof": [
-        "CypherLean/Optimize/LeftJoinElim.lean:selfJoinElim_sound"
+        "CypherLean/Optimize/LeftJoinElim.lean:selfJoinElim_sound",
+        "CypherLean/Optimize/CandidateKeys.lean:selfJoinElimCandidateKeys_sound"
       ],
       "verified": true
     },
@@ -865,15 +869,17 @@
       "support": "full",
       "name": "Redundant DISTINCT elimination (distinctElim)",
       "where": [
-        "CypherLean/Optimize/DistinctTopK.lean:distinctElim"
+        "CypherLean/Optimize/DistinctTopK.lean:distinctElim",
+        "CypherLean/Optimize/CandidateKeys.lean:distinctElimCandidateKeys"
       ],
       "summary": "Drops `SELECT DISTINCT` when rows are provably duplicate-free: global aggregation (one row), GROUP BY whose keys are all projected directly, or a single node-table scan projecting the full primary key.",
       "default": "always",
       "example": "MATCH (p:Person) RETURN DISTINCT p.id, p.name\n-- before\nSELECT DISTINCT t0.id, t0.name FROM person t0\n-- after\nSELECT t0.id, t0.name FROM person t0",
-      "proved": true,
+      "proved": "full",
       "proof": [
         "CypherLean/Optimize/DistinctTopK.lean:distinctElimSelect_sound",
-        "CypherLean/Optimize/DistinctTopK.lean:distinctElim_sound"
+        "CypherLean/Optimize/DistinctTopK.lean:distinctElim_sound",
+        "CypherLean/Optimize/CandidateKeys.lean:distinctElimCandidateKeys_sound"
       ],
       "verified": true
     },
@@ -1158,16 +1164,18 @@
       "support": "full",
       "name": "PK GROUP BY minimization (minimizePkGroupBy)",
       "where": [
-        "CypherLean/Optimize/ColumnPrune.lean:minimizePkGroupBy"
+        "CypherLean/Optimize/ColumnPrune.lean:minimizePkGroupBy",
+        "CypherLean/Optimize/CandidateKeys.lean:groupByElimCandidateKeys"
       ],
       "summary": "When GROUP BY contains every primary-key column of a node-table scan, other non-key columns of that scan in GROUP BY are functionally determined by the key (ValidDb) and are dropped from GROUP BY.",
       "conditions": "Dropped columns must not be otherwise referenced in a way that needs them as keys.",
       "default": "always",
       "example": "-- before\nGROUP BY t0.id, t0.name, t0.age\n-- after\nGROUP BY t0.id",
-      "proved": true,
+      "proved": "full",
       "proof": [
         "CypherLean/Optimize/ColumnPrune.lean:minimizePkGroupByOnSelect_sound",
-        "CypherLean/Optimize/ColumnPrune.lean:minimizePkGroupBy_sound"
+        "CypherLean/Optimize/ColumnPrune.lean:minimizePkGroupBy_sound",
+        "CypherLean/Optimize/CandidateKeys.lean:groupByElimCandidateKeys_sound"
       ],
       "verified": true
     },
@@ -1176,13 +1184,15 @@
       "support": "full",
       "name": "DISTINCT dropped when input already unique (distinctElim)",
       "where": [
-        "CypherLean/Optimize/GroupByElim.lean:groupByElim_sound"
+        "CypherLean/Optimize/GroupByElim.lean:groupByElim_sound",
+        "CypherLean/Optimize/CandidateKeys.lean:groupByElimCandidateKeys"
       ],
       "summary": "Primary-key GROUP BY elimination rewrites singleton-group aggregates and drops redundant PK GROUP BY under ValidDb.",
       "default": "always",
-      "proved": true,
+      "proved": "full",
       "proof": [
-        "CypherLean/Optimize/DistinctTopK.lean:distinctElim_sound"
+        "CypherLean/Optimize/DistinctTopK.lean:distinctElim_sound",
+        "CypherLean/Optimize/CandidateKeys.lean:groupByElimCandidateKeys_sound"
       ],
       "gap": "",
       "verified": true
@@ -2436,14 +2446,16 @@
       "name": "Schema facts from the mapping used as proof evidence (keys, FKs, unchained/acyclic shapes, unique keys)",
       "where": [
         "CypherLean/Optimize/PlanProperties.lean:deriveQueryProps",
-        "CypherLean/Optimize/PlanProperties.lean:propsSimplify"
+        "CypherLean/Optimize/PlanProperties.lean:propsSimplify",
+        "CypherLean/Optimize/CandidateKeys.lean:allCandidateKeys"
       ],
       "summary": "Unified bottom-up PlanProps derivation (uniqueKeys, nonNullCols, constCols, functionalDeps, providedOrder, maxRows) proved sound under ValidDb/NotNullDb.",
       "default": "always",
       "proved": "full",
       "proof": [
         "CypherLean/Optimize/PlanProperties.lean:deriveQueryProps_sound",
-        "CypherLean/Optimize/PlanProperties.lean:propsSimplify_sound"
+        "CypherLean/Optimize/PlanProperties.lean:propsSimplify_sound",
+        "CypherLean/Optimize/CandidateKeys.lean:stats_ndv_not_sound_counterexample"
       ],
       "verified": true,
       "gap": ""
