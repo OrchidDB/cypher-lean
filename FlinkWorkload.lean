@@ -2,6 +2,7 @@ import CypherLean.Materialize.RenderDag
 import CypherLean.Materialize.Analyze
 import CypherLean.Materialize.Rules
 import CypherLean.Optimize.Pipeline
+import CypherLean.Optimize.QueryEquiv
 import CypherLean.SExpr
 
 /-!
@@ -370,6 +371,24 @@ private def isStructurallyOptimized (before after : Sql.Select) : Bool :=
 private def handleWorkload (raw : String) : Except String WireValue := do
   let wv ← SExpr.decode raw
   let m : Mapping ← fromWire? (← wv.getObjVal? "mapping")
+  if (wv.getObjValAs? String "mode").toOption == some "equiv" then
+    let pairsArr ← wv.getObjVal? "pairs"
+    let results ← (WireValue.decodeList (fun p => do
+      let name ← p.getObjValAs? String "name"
+      let before ← decodeSqlSelect (← p.getObjVal? "before")
+      let after ← decodeSqlSelect (← p.getObjVal? "after")
+      let eq := Sql.equivByNormalize m {} before after
+      let bOpt := Sql.optimizeUnchecked m {} before
+      let aOpt := Sql.optimizeUnchecked m {} after
+      let bSql := (CypherLean.Materialize.PlainPg.render bOpt).toOption.getD ""
+      let aSql := (CypherLean.Materialize.PlainPg.render aOpt).toOption.getD ""
+      pure (WireValue.mkObj [
+        ("name", .str name),
+        ("provedEqual", .bool eq),
+        ("beforeNormSql", .str bSql),
+        ("afterNormSql", .str aSql)
+      ]))) pairsArr
+    return WireValue.mkObj [("results", .arr results.toArray)]
   let queries ← (WireValue.decodeList decodeSqlSelect) (← wv.getObjVal? "queries")
   let cfgObj := (wv.getObjVal? "config").toOption.getD (WireValue.mkObj [])
   let sinkPrefix := (cfgObj.getObjValAs? String "sinkPrefix").toOption.getD "mat_pg_"
