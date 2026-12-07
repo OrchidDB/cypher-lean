@@ -98,6 +98,9 @@ import CypherLean.Optimize.ArithCastCse
 import CypherLean.Optimize.AggPullupOrExpand
 import CypherLean.Optimize.OuterReorder
 import CypherLean.Optimize.GraphOpt
+import CypherLean.Optimize.SubqPullout
+import CypherLean.Optimize.JoinDerive
+import CypherLean.Optimize.SetOpDistribute
 import CypherLean.Optimize.Pipeline
 import CypherLean.Optimize.Hints
 import CypherLean.Proof.EndToEnd
@@ -118,6 +121,7 @@ import CypherLean.Materialize.RenderDag
 import CypherLean.Materialize.DagProof
 import CypherLean.Materialize.Analyze
 import CypherLean.Materialize.MultiWay
+import CypherLean.Materialize.StreamOpt
 
 /-!
 # What is proved

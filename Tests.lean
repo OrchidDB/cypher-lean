@@ -2031,6 +2031,90 @@ private def batch3OptimizationRegressions : IO Unit := IO.ofExcept do
   require (match qTri' with | .mk true _ [_, _] _ none _ _ _ => true | _ => false)
     "triadicProbe should convert closing triangle edge to EXISTS probe"
 
+private def batch4OptimizationRegressions : IO Unit := IO.ofExcept do
+  let m : Mapping := {
+    nodes := [
+      { label := "User", table := "users", key := ["id"], properties := [("id", "id"), ("name", "name")] },
+      { label := "Order", table := "orders", key := ["id"], properties := [("id", "id"), ("uid", "uid"), ("amt", "amt")] }
+    ]
+    edges := []
+    computed := []
+    tables := [
+      { name := "users", columns := [⟨"id", .int64, false, none⟩, ⟨"name", .text, false, none⟩] },
+      { name := "orders", columns := [⟨"id", .int64, false, none⟩, ⟨"uid", .int64, false, none⟩, ⟨"amt", .int64, false, none⟩] }
+    ]
+  }
+  -- 1. subq.sj-table-pullout
+  let qSj : Sql.Query :=
+    .mk false [(.col 0 0 "id", "id")] [.item (.table "orders")]
+      [.exists (.mk false [(.lit (.int 1), "_")] [.item (.table "users")]
+        [.cmp .eq (.col 1 0 "id") (.col 0 0 "uid"), .cmp .eq (.col 1 0 "name") (.lit (.string "Alice"))]
+        none [] 0 none)] none [] 0 none
+  let qSj' := Sql.sjTablePullout m qSj
+  require (match qSj' with | .mk _ _ [.item (.table "orders"), .item (.table "users")] _ _ _ _ _ => true | _ => false)
+    "sjTablePullout should pull unique-PK EXISTS table into INNER JOIN"
+  -- 2. subq.in-to-exists & subq.correlate-topn-to-rank
+  let qIn : Sql.Query :=
+    .mk false [(.col 0 0 "id", "id")] [.item (.table "orders")]
+      [.fn "__pg_quant" [.col 0 0 "uid",
+        .sub (.mk false [(.col 1 0 "id", "id")] [.item (.table "users")] [] none [] 0 none),
+        .lit (.string "= ANY")]] none [] 0 none
+  let qIn' := Sql.inToExists qIn
+  require (match qIn' with | .mk _ _ _ [.exists _] _ _ _ _ => true | _ => false)
+    "inToExists should rewrite = ANY(subquery) to EXISTS"
+  let topKSql := Sql.renderTopKWindowSql "orders" ["uid"] "amt" true 3
+  require ((topKSql.splitOn "ROW_NUMBER() OVER (PARTITION BY").length >= 2 && (topKSql.splitOn "<= 3").length >= 2)
+    s!"expected ROW_NUMBER() OVER Top-K SQL:\n{topKSql}"
+  -- 3. pred.join-derive & expr.monotonic
+  let qJd : Sql.Query :=
+    .mk false [(.col 0 0 "id", "id")] [.item (.table "orders"), .item (.table "users")]
+      [.cmp .eq (.col 0 0 "uid") (.col 0 1 "id"), .cmp .gt (.col 0 0 "uid") (.lit (.int 10))]
+      none [] 0 none
+  let qJd' := Sql.joinPredDerive qJd
+  require (match qJd' with | .mk _ _ _ fs _ _ _ _ => fs.length >= 3 | _ => false)
+    "joinPredDerive should derive transitive literal comparison on joined column"
+  let qMono : Sql.Query :=
+    .mk false [(.col 0 0 "id", "id")] [.item (.table "orders")]
+      [.cmp .lt (.abs (.col 0 0 "amt")) (.lit (.int 0)),
+       .cmp .gt (.arith .add (.col 0 0 "amt") (.lit (.int 5))) (.lit (.int 12))]
+      none [] 0 none
+  let qMono' := Sql.monotonicSimplify qMono
+  require (match qMono' with
+    | .mk _ _ _ [.lit (.bool false), .cmp .gt (.col 0 0 "amt") (.lit (.int 7))] _ _ _ _ => true
+    | _ => false)
+    "monotonicSimplify should fold abs(x) < 0 -> FALSE and x + 5 > 12 -> x > 7"
+  -- 4. setop.join-distribute, setop.to-filter, proj.expr-pushdown
+  let bA : Sql.Select := .mk false [(.col 0 0 "id", "id")] [.item (.table "orders")] [.cmp .eq (.col 0 0 "amt") (.lit (.int 1))] none [] 0 none
+  let bB : Sql.Select := .mk false [(.col 0 0 "id", "id")] [.item (.table "orders")] [.cmp .eq (.col 0 0 "amt") (.lit (.int 2))] none [] 0 none
+  let qDist := Sql.setOpJoinDistribute
+    (.mk false [(.col 0 0 "id", "id")]
+      [.item (.derived (.unionAll ["id"] bA bB)), .item (.table "users")]
+      [.cmp .eq (.col 0 0 "id") (.col 0 1 "id")] none [] 0 none)
+  require (match qDist with | .unionAll _ _ _ => true | _ => false)
+    "setOpJoinDistribute should distribute inner join across UNION ALL"
+  let qToFilt := Sql.setOpToFilter (.unionAll ["id"] bA bB)
+  require (match qToFilt with | .mk _ _ [.item (.table "orders")] [.or _ _] _ _ _ _ => true | _ => false)
+    "setOpToFilter should collapse disjoint same-table UNION ALL to OR"
+  let qProj := Sql.projExprPushdown
+    (.mk false [(.arith .add (.col 0 0 "a") (.lit (.int 1)), "res")]
+      [.item (.derived (.mk false [(.col 0 0 "amt", "a")] [.item (.table "orders")] [] none [] 0 none))]
+      [] none [] 0 none)
+  require (match qProj with | .mk _ [(.arith .add (.col 0 0 "amt") (.lit (.int 1)), "res")] [.item (.table "orders")] _ _ _ _ _ => true | _ => false)
+    "projExprPushdown should push outer expression into derived table"
+  -- 5. StreamOpt: pushFilterBelowDedup, fuseWindowTvfs, EmitConfig
+  let dedupPlan : Materialize.FlinkPlan :=
+    .filter (.cmp .eq (.col 0 0 "id") (.lit (.int 5))) (.dedup (.scan "orders") ["id"] "ts" true)
+  let pushed := Materialize.pushFilterBelowDedup dedupPlan
+  require (match pushed with | .dedup (.filter _ (.scan "orders")) ["id"] "ts" true => true | _ => false)
+    "pushFilterBelowDedup should push PK-only filter below dedup"
+  let t1 : Materialize.FlinkPlan := .tumbleAgg (.scan "orders") "ts" 60000 [(.col 0 0 "uid", "uid")] [(.countStar, "cnt")]
+  let t2 : Materialize.FlinkPlan := .tumbleAgg (.scan "orders") "ts" 60000 [(.col 0 0 "uid", "uid")] [(.sum (.col 0 0 "amt"), "tot")]
+  require ((Materialize.fuseWindowTvfs t1 t2).isSome)
+    "fuseWindowTvfs should fuse two tumbleAggs on same input/window/keys"
+  let emitSql := Materialize.renderFlinkEmitBlock { earlyFireMs := some 1000, lateFireMs := some 5000 }
+  require ((emitSql.splitOn "early-fire.enabled").length >= 2 && (emitSql.splitOn "late-fire.enabled").length >= 2)
+    s!"expected Flink early/late fire SET options:\n{emitSql}"
+
 def main : IO Unit := do
   let parser ← fixtures "tests/golden/parser.jsonl"
   for fixture in parser do
@@ -2051,6 +2135,7 @@ def main : IO Unit := do
   gremlinSparqlWriteRegressions
   batch1OptimizationRegressions
   batch2OptimizationRegressions
-  casePredicateInvertRegressions
   batch3OptimizationRegressions
+  batch4OptimizationRegressions
+  casePredicateInvertRegressions
   IO.println s!"Passed {parser.length} parser fixtures and {compiled} compilation fixtures"
