@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Live PostgreSQL 16 result-equivalence checker for all changed sqlc queries.
+"""Live PostgreSQL 16 result-equivalence checker for changed sqlc queries.
 
 Extracts every modified `-- name: ...` query between `--base` and HEAD in a
 sqlc repository, expands sqlc macros (`sqlc.embed`, `sqlc.arg`, `sqlc.narg`,
-`@param`, `$N`) into valid PostgreSQL 16 SQL using real sample IDs from the
-database, and executes both `before` and `after` inside a rolled-back
-transaction to verify exact row-for-row equivalence (`old_rows == new_rows`).
+`@param`, `$N`) into valid PostgreSQL 16 SQL using sample IDs discovered from
+`information_schema`, and executes both `before` and `after` inside a
+rolled-back transaction to verify exact row-for-row equivalence.
 """
 
 from __future__ import annotations
@@ -43,15 +43,14 @@ def parse_named_queries(txt: str) -> dict[str, str]:
 
 def collect_sample_ids(cur: psycopg.Cursor) -> dict[str, str]:
     samples: dict[str, str] = {}
-    tables = [
-        "actor", "customer", "customer_order", "flow", "mfg_order", "nc",
-        "part", "primitive", "primitive_instance", "process", "product",
-        "purchase_order", "receipt", "shipment", "station", "step",
-        "supplier", "task", "thing", "workcell",
-    ]
+    cur.execute(
+        "SELECT table_name FROM information_schema.columns "
+        "WHERE table_schema = 'public' AND column_name = 'id'"
+    )
+    tables = [row[0] for row in cur.fetchall()]
     for tbl in tables:
         try:
-            cur.execute(f"SELECT id FROM {tbl} LIMIT 1")
+            cur.execute(f'SELECT id FROM "{tbl}" LIMIT 1')
             row = cur.fetchone()
             if row:
                 samples[tbl] = str(row[0])
@@ -74,28 +73,24 @@ def param_value_for_name(name: str, samples: dict[str, str], nullable: bool) -> 
         return "'2020-01-01T00:00:00Z'::timestamptz"
     if low.startswith("include_") or low.startswith("is_"):
         return "true"
-    if low == "module":
-        return "'tasks'"
-    if low in ("pattern", "query", "q", "search", "prefix", "label_name"):
+    if low in ("pattern", "query", "q", "search", "prefix", "label_name", "module"):
         return "'%a%'" if low == "pattern" else "'a'"
-    if low.endswith("_ids") or low in ("task_ids", "thing_ids", "part_ids", "ids"):
-        base = low[:-4] if low.endswith("_ids") else "task"
-        uid = samples.get(base, samples.get("task", ZERO_UUID))
+    if low.endswith("_ids") or low == "ids":
+        base = low[:-4] if low.endswith("_ids") else ""
+        uid = samples.get(base, ZERO_UUID)
         return f"ARRAY['{uid}'::uuid]"
     if low.endswith("_id"):
         base = low[:-3]
-        uid = samples.get(base, samples.get("task", ZERO_UUID))
+        uid = samples.get(base, ZERO_UUID)
         return f"'{uid}'::uuid"
     if low == "id":
-        return f"'{samples.get('task', ZERO_UUID)}'::uuid"
-    return f"'{samples.get('task', ZERO_UUID)}'"
+        return f"'{ZERO_UUID}'::uuid"
+    return f"'{ZERO_UUID}'"
 
 
-def expand_sqlc_to_pg(sql: str, fname: str, qname: str, samples: dict[str, str]) -> str:
-    # 1. sqlc.embed(alias) -> alias.*
+def expand_sqlc_to_pg(sql: str, fname: str, samples: dict[str, str]) -> str:
     sql = re.sub(r"sqlc\.embed\(\s*(\w+)\s*\)", r"\1.*", sql)
 
-    # 2. sqlc.narg(...) / sqlc.arg(...)
     def repl_sqlc(m: re.Match) -> str:
         kind = m.group(1)
         name = m.group(2).strip("'\"")
@@ -103,36 +98,22 @@ def expand_sqlc_to_pg(sql: str, fname: str, qname: str, samples: dict[str, str])
 
     sql = re.sub(r"sqlc\.(n?arg)\(([^)]+)\)", repl_sqlc, sql)
 
-    # 3. @named_param
     def repl_at(m: re.Match) -> str:
         return param_value_for_name(m.group(1), samples, nullable=False)
 
     sql = re.sub(r"@([a-zA-Z_][a-zA-Z0-9_]*)", repl_at, sql)
 
-    # 4. Positional $1..$N (infer types from context!)
     base_tbl = fname.replace(".sql", "")
-    default_uid = samples.get(base_tbl, samples.get("task", ZERO_UUID))
-
-    # Query-specific positional overrides for multi-type positional queries
-    overrides: dict[str, dict[int, str]] = {
-        "ListAssetsByStep": {1: f"'{samples.get('step', ZERO_UUID)}'::uuid", 2: "50", 3: "0"},
-        "ListMfgOrdersForCustomerOrder": {1: f"'{samples.get('customer_order', ZERO_UUID)}'::uuid", 2: "50", 3: "0"},
-        "ListProcesses": {1: "NULL", 2: "50", 3: "0"},
-        "GetReceipt": {1: f"'{samples.get('receipt', ZERO_UUID)}'::uuid"},
-        "ListReceipts": {1: "NULL", 2: "NULL", 3: "NULL", 4: "NULL", 5: "NULL", 6: "50", 7: "0"},
-        "GetTaskByProcessAndName": {1: f"'{samples.get('process', ZERO_UUID)}'::uuid", 2: "'test'"},
-        "ListTasks": {1: "NULL", 2: "50", 3: "0"},
-        "ListTaskParams": {1: "NULL", 2: "50", 3: "0"},
-    }
-    ov = overrides.get(qname, {})
+    default_uid = samples.get(base_tbl, ZERO_UUID)
 
     def repl_pos(m: re.Match) -> str:
         idx = int(m.group(1))
-        if idx in ov:
-            return ov[idx]
-        # Check if inside ANY($N)
-        start = max(0, m.start() - 10)
+        start = max(0, m.start() - 16)
         before = sql[start:m.start()]
+        if re.search(r"\bLIMIT\s+$", before, re.I):
+            return "50"
+        if re.search(r"\bOFFSET\s+$", before, re.I):
+            return "0"
         if re.search(r"ANY\s*\(\s*$", before, re.I):
             return f"ARRAY['{default_uid}'::uuid]"
         if idx == 1:
@@ -147,9 +128,14 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--repo", required=True)
     ap.add_argument("--base", default="origin/main")
-    ap.add_argument("--queries-dir", default="cloud/api/internal/store/queries")
-    ap.add_argument("--dsn", default="postgresql://postgres:postgres@127.0.0.1:15440/factoryos")
-    ap.add_argument("--dedup-primitive-version", action="store_true", default=True)
+    ap.add_argument("--queries-dir", required=True)
+    ap.add_argument("--dsn", required=True)
+    ap.add_argument(
+        "--dedup-table",
+        action="append",
+        default=[],
+        help="Optional table:col1,col2 to deduplicate inside the rolled-back tx",
+    )
     args = ap.parse_args()
 
     files = subprocess.check_output(
@@ -161,11 +147,12 @@ def main() -> int:
         with conn.cursor() as cur:
             samples = collect_sample_ids(cur)
 
-            if args.dedup_primitive_version:
-                # Match production migration constraint UNIQUE (primitive_id, version)
+            for spec in args.dedup_table:
+                tbl, cols = spec.split(":", 1)
+                col_list = ", ".join(c.strip() for c in cols.split(","))
                 cur.execute(
-                    "DELETE FROM primitive_version WHERE ctid NOT IN "
-                    "(SELECT min(ctid) FROM primitive_version GROUP BY primitive_id, version)"
+                    f'DELETE FROM "{tbl}" WHERE ctid NOT IN '
+                    f'(SELECT min(ctid) FROM "{tbl}" GROUP BY {col_list})'
                 )
 
             passed = 0
@@ -185,8 +172,8 @@ def main() -> int:
                     old_body = old_qs.get(name)
                     if old_body is None or old_body == new_body:
                         continue
-                    q_old = expand_sqlc_to_pg(old_body, fname, name, samples)
-                    q_new = expand_sqlc_to_pg(new_body, fname, name, samples)
+                    q_old = expand_sqlc_to_pg(old_body, fname, samples)
+                    q_new = expand_sqlc_to_pg(new_body, fname, samples)
                     try:
                         cur.execute("SAVEPOINT sp_equiv")
                         t0 = time.perf_counter()

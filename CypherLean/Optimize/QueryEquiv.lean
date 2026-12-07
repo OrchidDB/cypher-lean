@@ -774,9 +774,9 @@ theorem maxVersion_iff_noGreater {α κ : Type} (xs : List α)
     exact Nat.not_lt_of_ge (h r' hr' hk) hgt
 
 /-- **Uniqueness of the `DISTINCT ON (key) ORDER BY key, version DESC` winner**:
-When `(key, ver)` is unique across `xs` (e.g. `UNIQUE (task_id, version)` or
-`UNIQUE (primitive_id, version)`), at most one row per key is maximal, so `DISTINCT ON`
-and `ORDER BY version DESC LIMIT 1` select the exact same row as `NOT EXISTS (v2 > v)`
+When `(key, ver)` is unique across `xs` (e.g. `UNIQUE (entity_id, version)`),
+at most one row per key is maximal, so `DISTINCT ON` and
+`ORDER BY version DESC LIMIT 1` select the exact same row as `NOT EXISTS (v2 > v)`
 or `version = (SELECT max(version) ...)`. -/
 theorem maxVersion_unique_per_key {α κ : Type} (xs : List α)
     (key : α → κ) (ver : α → Nat)

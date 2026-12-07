@@ -90,9 +90,9 @@ def parse_named_queries(sql_text: str) -> dict[str, str]:
 
 
 def normalize_sqlc(sql: str) -> str:
-    """Replace sqlc.arg/narg macros with positional $N parameters for pglast."""
+    """Replace sqlc.embed / sqlc.arg / sqlc.narg / @name macros for pglast."""
+    sql = re.sub(r"sqlc\.embed\(\s*(\w+)\s*\)", r"\1.*", sql)
     seen: dict[str, int] = {}
-    # Find max existing $N
     existing = [int(x) for x in re.findall(r"\$(\d+)", sql)]
     nxt = max(existing, default=0) + 1
 
@@ -105,6 +105,7 @@ def normalize_sqlc(sql: str) -> str:
         return f"${seen[key]}"
 
     sql = re.sub(r"sqlc\.n?arg\(([^)]+)\)", repl, sql)
+    sql = re.sub(r"@([a-zA-Z_][a-zA-Z0-9_]*)", repl, sql)
     # Parameterized LIMIT/OFFSET are unchanged across rewrites; instantiate with
     # constants so pglast lowering can verify the query body via Lean's equivByNormalize.
     sql = re.sub(r"\bLIMIT\s+\$\d+(?:::\w+)?", "LIMIT 100", sql, flags=re.I)
@@ -116,10 +117,11 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--repo", required=True)
     ap.add_argument("--base", default="origin/main")
-    ap.add_argument("--queries-dir", default="cloud/api/internal/store/queries")
+    ap.add_argument("--queries-dir", required=True)
     ap.add_argument("--schema", required=True)
     ap.add_argument("--binary", default="")
     ap.add_argument("--lean-dir", default="", help="Run via `lake env lean --run FlinkWorkload.lean` in this dir")
+    ap.add_argument("--lean-parser", action="store_true", help="Parse and lower PostgreSQL SQL directly in Lean (no Python lowering)")
     args = ap.parse_args()
 
     mapping = parse_schema_mapping(Path(args.schema).read_text())
@@ -141,14 +143,21 @@ def main() -> int:
             if old_body is None or old_body == new_body:
                 continue
             qname = f"{fname}:{name}"
-            try:
-                b_ir = pwo.parse_pg_query(normalize_sqlc(old_body), mapping)
-                a_ir = pwo.parse_pg_query(normalize_sqlc(new_body), mapping)
-                pairs_ir.append({"name": qname, "before": b_ir, "after": a_ir})
-            except Exception as e:
-                skipped.append((qname, str(e).splitlines()[0][:120]))
+            if args.lean_parser:
+                pairs_ir.append({"name": qname, "beforeSql": old_body, "afterSql": new_body})
+            else:
+                try:
+                    b_ir = pwo.parse_pg_query(normalize_sqlc(old_body), mapping)
+                    a_ir = pwo.parse_pg_query(normalize_sqlc(new_body), mapping)
+                    pairs_ir.append({"name": qname, "before": b_ir, "after": a_ir})
+                except Exception as e:
+                    skipped.append((qname, str(e).splitlines()[0][:120]))
 
-    payload = {"mode": "equiv", "mapping": mapping, "pairs": pairs_ir}
+    payload = {
+        "mode": "pg-equiv" if args.lean_parser else "equiv",
+        "mapping": mapping,
+        "pairs": pairs_ir,
+    }
     if args.lean_dir:
         cmd = ["lake", "env", "lean", "--run", "FlinkWorkload.lean"]
         cwd = args.lean_dir
@@ -168,11 +177,15 @@ def main() -> int:
 
     resp = sexp.loads(proc.stdout)
     results = resp["results"]
-    proved = [r for r in results if r["provedEqual"]]
-    not_norm = [r for r in results if not r["provedEqual"]]
+    proved = [r for r in results if r.get("provedEqual")]
+    parse_errs = [r for r in results if r.get("status") == "parse_error"]
+    not_norm = [r for r in results if not r.get("provedEqual") and r.get("status") != "parse_error"]
+    for r in parse_errs:
+        skipped.append((r["name"], r.get("error", "")))
 
-    print(f"Total changed queries:            {len(pairs_ir) + len(skipped)}")
-    print(f"Lowered to Sql.Select IR (both):  {len(pairs_ir)}")
+    total_q = len(proved) + len(not_norm) + len(skipped)
+    print(f"Total changed queries:            {total_q}")
+    print(f"Lowered to Sql.Select IR (both):  {len(proved) + len(not_norm)}")
     print(f"Kernel-proved equal (equivByNorm): {len(proved)}")
     print(f"Different PG normal forms:        {len(not_norm)}")
     print(f"PG-extended (not lowered):        {len(skipped)}")
