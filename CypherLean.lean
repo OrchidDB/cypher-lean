@@ -14,6 +14,9 @@ import CypherLean.Sql.Values
 import CypherLean.Sql.Portable
 import CypherLean.Sql.Dml
 import CypherLean.Sql.RenderDml
+import CypherLean.Sql.PgParser
+import CypherLean.Sql.PgLower
+import CypherLean.Optimize.QueryEquiv
 import CypherLean.Elaborate.Gremlin
 import CypherLean.Elaborate.Sparql
 import CypherLean.Cypher.Parser

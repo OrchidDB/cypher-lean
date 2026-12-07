@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Verify SQL query rewrites against cypher-lean's certified equivalence checker.
+"""Verify SQL query rewrites end-to-end in Lean via `cypher-lean --pg-equiv`.
 
 Extracts all changed `-- name: ...` SQL queries between `--base` and HEAD in a
-sqlc repository, lowers both `before` and `after` through `pg_workload_opt.py`
-into `Sql.Select` IR, and invokes `flink-workload` in `mode = "equiv"`, which
-runs Lean's kernel-verified `Sql.equivByNormalize` (`equivByNormalize_sound`).
+sqlc repository and sends the raw PostgreSQL SQL pairs directly to Lean's
+`cypher-lean --pg-equiv` (which parses via `PgParser`, lowers via `PgLower`,
+and checks equivalence via kernel-verified `QueryEquiv.equivByNormalize`).
 """
 
 from __future__ import annotations
@@ -16,14 +16,12 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import pg_workload_opt as pwo  # noqa: E402
 import sexp  # noqa: E402
 
 
 def parse_schema_mapping(schema_sql: str) -> dict:
     """Build a cypher-lean Mapping dict from a PostgreSQL schema.sql dump."""
     tables = []
-    # Match CREATE TABLE [public.]name ( ... );
     for m in re.finditer(
         r"CREATE TABLE(?:\s+IF NOT EXISTS)?\s+(?:public\.)?\"?(\w+)\"?\s*\((.*?)\);",
         schema_sql,
@@ -43,7 +41,11 @@ def parse_schema_mapping(schema_sql: str) -> dict:
                 continue
             if re.match(r"^(CONSTRAINT|UNIQUE|FOREIGN|CHECK|EXCLUDE)\b", line, re.I):
                 continue
-            col_m = re.match(r'^"?(\w+)"?\s+([a-zA-Z0-9_\[\]\s]+?)(?:\s+(?:NOT NULL|NULL|DEFAULT|PRIMARY|REFERENCES|CHECK|UNIQUE|GENERATED|,|$))', line + " ", re.I)
+            col_m = re.match(
+                r'^"?(\w+)"?\s+([a-zA-Z0-9_\[\]\s]+?)(?:\s+(?:NOT NULL|NULL|DEFAULT|PRIMARY|REFERENCES|CHECK|UNIQUE|GENERATED|,|$))',
+                line + " ",
+                re.I,
+            )
             if not col_m:
                 continue
             cname = col_m.group(1)
@@ -89,39 +91,13 @@ def parse_named_queries(sql_text: str) -> dict[str, str]:
     return qs
 
 
-def normalize_sqlc(sql: str) -> str:
-    """Replace sqlc.embed / sqlc.arg / sqlc.narg / @name macros for pglast."""
-    sql = re.sub(r"sqlc\.embed\(\s*(\w+)\s*\)", r"\1.*", sql)
-    seen: dict[str, int] = {}
-    existing = [int(x) for x in re.findall(r"\$(\d+)", sql)]
-    nxt = max(existing, default=0) + 1
-
-    def repl(m: re.Match) -> str:
-        nonlocal nxt
-        key = m.group(1).strip("'\"")
-        if key not in seen:
-            seen[key] = nxt
-            nxt += 1
-        return f"${seen[key]}"
-
-    sql = re.sub(r"sqlc\.n?arg\(([^)]+)\)", repl, sql)
-    sql = re.sub(r"@([a-zA-Z_][a-zA-Z0-9_]*)", repl, sql)
-    # Parameterized LIMIT/OFFSET are unchanged across rewrites; instantiate with
-    # constants so pglast lowering can verify the query body via Lean's equivByNormalize.
-    sql = re.sub(r"\bLIMIT\s+\$\d+(?:::\w+)?", "LIMIT 100", sql, flags=re.I)
-    sql = re.sub(r"\bOFFSET\s+\$\d+(?:::\w+)?", "OFFSET 0", sql, flags=re.I)
-    return sql
-
-
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--repo", required=True)
     ap.add_argument("--base", default="origin/main")
     ap.add_argument("--queries-dir", required=True)
     ap.add_argument("--schema", required=True)
-    ap.add_argument("--binary", default="")
-    ap.add_argument("--lean-dir", default="", help="Run via `lake env lean --run FlinkWorkload.lean` in this dir")
-    ap.add_argument("--lean-parser", action="store_true", help="Parse and lower PostgreSQL SQL directly in Lean (no Python lowering)")
+    ap.add_argument("--binary", required=True, help="Path to cypher-lean binary")
     args = ap.parse_args()
 
     mapping = parse_schema_mapping(Path(args.schema).read_text())
@@ -130,8 +106,7 @@ def main() -> int:
         text=True,
     ).strip().splitlines()
 
-    pairs_ir = []
-    skipped = []
+    pairs = []
     for rel in files:
         old_txt = subprocess.check_output(["git", "-C", args.repo, "show", f"{args.base}:{rel}"], text=True)
         new_txt = (Path(args.repo) / rel).read_text()
@@ -142,37 +117,17 @@ def main() -> int:
             old_body = old_qs.get(name)
             if old_body is None or old_body == new_body:
                 continue
-            qname = f"{fname}:{name}"
-            if args.lean_parser:
-                pairs_ir.append({"name": qname, "beforeSql": old_body, "afterSql": new_body})
-            else:
-                try:
-                    b_ir = pwo.parse_pg_query(normalize_sqlc(old_body), mapping)
-                    a_ir = pwo.parse_pg_query(normalize_sqlc(new_body), mapping)
-                    pairs_ir.append({"name": qname, "before": b_ir, "after": a_ir})
-                except Exception as e:
-                    skipped.append((qname, str(e).splitlines()[0][:120]))
+            pairs.append({"name": f"{fname}:{name}", "beforeSql": old_body, "afterSql": new_body})
 
-    payload = {
-        "mode": "pg-equiv" if args.lean_parser else "equiv",
-        "mapping": mapping,
-        "pairs": pairs_ir,
-    }
-    if args.lean_dir:
-        cmd = ["lake", "env", "lean", "--run", "FlinkWorkload.lean"]
-        cwd = args.lean_dir
-    else:
-        cmd = [args.binary]
-        cwd = None
+    payload = {"mapping": mapping, "pairs": pairs}
     proc = subprocess.run(
-        cmd,
-        cwd=cwd,
+        [args.binary, "--pg-equiv"],
         input=sexp.dumps(payload),
         text=True,
         capture_output=True,
     )
     if proc.returncode != 0:
-        print("flink-workload failed:", proc.stderr, file=sys.stderr)
+        print("cypher-lean --pg-equiv failed:", proc.stderr, file=sys.stderr)
         return 1
 
     resp = sexp.loads(proc.stdout)
@@ -180,15 +135,12 @@ def main() -> int:
     proved = [r for r in results if r.get("provedEqual")]
     parse_errs = [r for r in results if r.get("status") == "parse_error"]
     not_norm = [r for r in results if not r.get("provedEqual") and r.get("status") != "parse_error"]
-    for r in parse_errs:
-        skipped.append((r["name"], r.get("error", "")))
 
-    total_q = len(proved) + len(not_norm) + len(skipped)
-    print(f"Total changed queries:            {total_q}")
+    print(f"Total changed queries:            {len(results)}")
     print(f"Lowered to Sql.Select IR (both):  {len(proved) + len(not_norm)}")
     print(f"Kernel-proved equal (equivByNorm): {len(proved)}")
     print(f"Different PG normal forms:        {len(not_norm)}")
-    print(f"PG-extended (not lowered):        {len(skipped)}")
+    print(f"PG-extended (not lowered):        {len(parse_errs)}")
     print()
     if proved:
         print("=== MACHINE-CHECKED EQUAL BY Lean Sql.equivByNormalize_sound ===")
@@ -198,10 +150,10 @@ def main() -> int:
         print("\n=== BOTH LOWERED, DIFFERENT NORMAL FORMS (covered by algebraic laws) ===")
         for r in not_norm:
             print(f"  [ALGEBRAIC] {r['name']}")
-    if skipped:
-        print("\n=== PG-EXTENDED SYNTAX (FILTER / DISTINCT ON / JSONB / RECURSIVE) ===")
-        for qname, err in skipped:
-            print(f"  [PG-EXT] {qname}: {err}")
+    if parse_errs:
+        print("\n=== PG-EXTENDED SYNTAX (not yet lowered into Sql.Select) ===")
+        for r in parse_errs:
+            print(f"  [PG-EXT] {r['name']}: {r.get('error', '')}")
     return 0
 
 

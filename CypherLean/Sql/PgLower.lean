@@ -135,6 +135,17 @@ private partial def lowerExpr (ctx : LowerCtx) (cur : Scope) : PgExpr → Except
     pure (.fn ("__pg_unop_" ++ op) [e])
   | .binOp "AND" a b => .and <$> lowerExpr ctx cur a <*> lowerExpr ctx cur b
   | .binOp "OR" a b => .or <$> lowerExpr ctx cur a <*> lowerExpr ctx cur b
+  | .binOp "IS DISTINCT FROM" a b => do
+    let ea ← lowerExpr ctx cur a
+    let eb ← lowerExpr ctx cur b
+    pure (.or (.and (.isNull ea) (.isNotNull eb))
+      (.or (.and (.isNotNull ea) (.isNull eb))
+        (.and (.isNotNull ea) (.and (.isNotNull eb) (.cmp .ne ea eb)))))
+  | .binOp "IS NOT DISTINCT FROM" a b => do
+    let ea ← lowerExpr ctx cur a
+    let eb ← lowerExpr ctx cur b
+    pure (.or (.and (.isNull ea) (.isNull eb))
+      (.and (.isNotNull ea) (.and (.isNotNull eb) (.cmp .eq ea eb))))
   | .binOp op a b => do
     let ea ← lowerExpr ctx cur a
     let eb ← lowerExpr ctx cur b
@@ -264,6 +275,12 @@ private partial def lowerFromNode (ctx : LowerCtx) (accFroms : List From) (accSc
     let cols := lq.outputNames
     let item := if lateral then Item.lateral lq else Item.derived lq
     pure (accFroms ++ [.item item], accScope ++ [{ alias, pos, cols }], accWhere)
+  | .fnCall _ "unnest" [arg] alias? colAliases => do
+    let pos := accScope.length
+    let le ← lowerExpr ctx accScope arg
+    let al := alias?.getD "unnest"
+    let cols := if colAliases.isEmpty then ["value"] else colAliases
+    pure (accFroms ++ [.item (.unnest le)], accScope ++ [{ alias := al, pos, cols }], accWhere)
   | .fnCall _ name _ _ _ =>
     throw s!"table-valued function '{name}(...)' in FROM is not supported in Sql.Select"
   | .join kind left right on? => do
@@ -344,9 +361,7 @@ private partial def lowerSelect (ctx : LowerCtx) : PgSelect → Except String Se
             | none => gxs := gxs.push (← lowerExpr ctx' scope g)
           | _ => gxs := gxs.push (← lowerExpr ctx' scope g)
         pure (some gxs.toList)
-    if having?.isSome then
-      throw "HAVING is not yet supported in direct PgLower"
-    -- ORDER BY (map expression/ordinal to 1-based output column ordinal if matching, else append hidden? No: use 0-based ordinal in Sql.Select)
+    -- ORDER BY
     let mut sqlOrd : Array (Nat × SortDir × NullsOrder) := #[]
     for oi in orderBy do
       let ordIdx? : Option Nat ← match oi.expr with
@@ -378,18 +393,39 @@ private partial def lowerSelect (ctx : LowerCtx) : PgSelect → Except String Se
     let sqlLimit : Option Nat ← match limit? with
       | none => pure none
       | some (.lit (.int n)) => pure (if n >= 0 then some n.toNat else some 0)
-      | some (.param _ _) => pure (some 100) -- parameterized LIMIT instantiated symbolically
+      | some (.param _ _) => pure (some 100)
       | some _ => throw "non-constant LIMIT expression is not supported"
     let sqlOffset : Nat ← match offset? with
       | none => pure 0
       | some (.lit (.int n)) => pure (if n >= 0 then n.toNat else 0)
       | some (.param _ _) => pure 0
       | some _ => throw "non-constant OFFSET expression is not supported"
-    pure (.mk distinct sqlItems.toList sqlFroms allFilter sqlGrp sqlOrd.toList sqlOffset sqlLimit)
+    -- HAVING: wrap grouped query in a derived table and apply HAVING in outer WHERE
+    let baseSelect := Select.mk distinct sqlItems.toList sqlFroms allFilter sqlGrp sqlOrd.toList sqlOffset sqlLimit
+    match having? with
+    | none => pure baseSelect
+    | some hExpr =>
+      -- Lower HAVING by adding it as a projected boolean expression on the grouped query,
+      -- then filtering in an outer SELECT that projects the original output columns.
+      let lh ← lowerExpr ctx' scope hExpr
+      let outNames := sqlItems.toList.map (·.2)
+      let innerItems := sqlItems.toList ++ [(lh, "__having")]
+      let innerSel := Select.mk false innerItems sqlFroms allFilter sqlGrp [] 0 none
+      let outerLvl := ctx'.outerScopes.length
+      let outerItems := outNames.map fun n => (Expr.col outerLvl 0 n, n)
+      let outerFilter := [Expr.cmp .eq (.col outerLvl 0 "__having") (.lit (.bool true))]
+      pure (.mk distinct outerItems [.item (.derived innerSel)] outerFilter none sqlOrd.toList sqlOffset sqlLimit)
   | .setOp .unionAll a b _ _ _ => do
     let la ← lowerSelect ctx a
     let lb ← lowerSelect ctx b
     pure (.unionAll la.outputNames la lb)
+  | .setOp .union a b _ _ _ => do
+    let la ← lowerSelect ctx a
+    let lb ← lowerSelect ctx b
+    let u := Select.unionAll la.outputNames la lb
+    let curLvl := ctx.outerScopes.length
+    let outItems := la.outputNames.map fun n => (Expr.col curLvl 0 n, n)
+    pure (.mk true outItems [.item (.derived u)] [] none [] 0 none)
   | .setOp op _ _ _ _ _ =>
     throw s!"set operation '{repr op}' is not supported in Sql.Select"
 end

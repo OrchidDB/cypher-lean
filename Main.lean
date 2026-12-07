@@ -8,6 +8,9 @@ import CypherLean.Cypher.Parser
 import CypherLean.Cypher.Snapshot
 import CypherLean.SExpr
 import CypherLean.Optimize.Cost
+import CypherLean.Optimize.QueryEquiv
+import CypherLean.Sql.PgLower
+import CypherLean.Materialize.RenderPlainPg
 
 open CypherLean
 open CypherLean.Cypher
@@ -312,7 +315,68 @@ private def fixtureRequest (input : String) : Except String String := do
     ("dst", toWire e.dst), ("properties", props e.props)]
   return SExpr.encode (WireValue.mkObj [("nodes", toWire nodes), ("edges", toWire edges)])
 
-private def usage := "usage: cypher-lean MAPPING.sexp [--lang cypher|gremlin|sparql] [--emit ast|explain|graph|ir|sql] [--dialect postgres|duckdb|trino|mysql|sqlite|spark|clickhouse] [--no-fold] [--params SEXP] [--statistics STATS.sexp] < query\n       cypher-lean --compile-request < request.sexp"
+private def pgOptRequest (input : String) : Except String String := do
+  let wv ← SExpr.decode input
+  let m : Mapping ← fromWire? (← wv.getObjVal? "mapping")
+  let sqls ← wv.getObjValAs? (List String) "queries"
+  let results ← sqls.mapM fun sql => do
+    match Sql.PgLower.parseAndLowerPg m sql with
+    | .ok q =>
+      let opt := Sql.optimizeUnchecked m {} q
+      let rendered := match CypherLean.Materialize.PlainPg.render opt with
+        | .ok s => s
+        | .error _ => sql
+      pure (WireValue.mkObj [
+        ("ok", .bool true),
+        ("sql", .str rendered)
+      ])
+    | .error e =>
+      pure (WireValue.mkObj [
+        ("ok", .bool false),
+        ("sql", .str sql),
+        ("error", .str e)
+      ])
+  pure (SExpr.encode (WireValue.mkObj [("results", .arr results.toArray)]))
+
+private def pgEquivRequest (input : String) : Except String String := do
+  let wv ← SExpr.decode input
+  let m : Mapping ← fromWire? (← wv.getObjVal? "mapping")
+  let pairsArr ← wv.getObjVal? "pairs"
+  let results ← (WireValue.decodeList (fun p => do
+    let name ← p.getObjValAs? String "name"
+    let beforeSql ← p.getObjValAs? String "beforeSql"
+    let afterSql ← p.getObjValAs? String "afterSql"
+    match Sql.PgLower.parseAndLowerPg m beforeSql, Sql.PgLower.parseAndLowerPg m afterSql with
+    | .ok before, .ok after =>
+      let eq := Sql.equivByNormalize m {} before after
+      let bOpt := Sql.optimizeUnchecked m {} before
+      let aOpt := Sql.optimizeUnchecked m {} after
+      let bSql := (CypherLean.Materialize.PlainPg.render bOpt).toOption.getD ""
+      let aSql := (CypherLean.Materialize.PlainPg.render aOpt).toOption.getD ""
+      pure (WireValue.mkObj [
+        ("name", .str name),
+        ("status", .str (if eq then "proved" else "different")),
+        ("provedEqual", .bool eq),
+        ("beforeNormSql", .str bSql),
+        ("afterNormSql", .str aSql)
+      ])
+    | .error e, _ =>
+      pure (WireValue.mkObj [
+        ("name", .str name),
+        ("status", .str "parse_error"),
+        ("provedEqual", .bool false),
+        ("error", .str ("before: " ++ e))
+      ])
+    | _, .error e =>
+      pure (WireValue.mkObj [
+        ("name", .str name),
+        ("status", .str "parse_error"),
+        ("provedEqual", .bool false),
+        ("error", .str ("after: " ++ e))
+      ]))) pairsArr
+  pure (SExpr.encode (WireValue.mkObj [("results", .arr results.toArray)]))
+
+private def usage := "usage: cypher-lean MAPPING.sexp [--lang cypher|gremlin|sparql] [--emit ast|explain|graph|ir|sql] [--dialect postgres|duckdb|trino|mysql|sqlite|spark|clickhouse] [--no-fold] [--params SEXP] [--statistics STATS.sexp] < query\n       cypher-lean --compile-request < request.sexp\n       cypher-lean --pg-opt < workload.sexp\n       cypher-lean --pg-equiv < pairs.sexp"
 
 private def report (r : Except String String) : IO UInt32 := do
   match r with
@@ -326,6 +390,8 @@ def main (args : List String) : IO UInt32 := do
     | ["--spec-server"] => specServer; pure 0
     | ["--validate-request"] => report (validateRequest (← readInput))
     | ["--compile-request"] => report (compileRequest (← readInput))
+    | ["--pg-opt"] => report (pgOptRequest (← readInput))
+    | ["--pg-equiv"] => report (pgEquivRequest (← readInput))
     | ["--fixture-request"] => report (fixtureRequest (← readInput))
     | ["--execute-snapshot"] =>
       report ((SExpr.decode (← readInput) >>= executeSnapshotRequest).map SExpr.encode)
