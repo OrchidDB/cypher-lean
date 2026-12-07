@@ -120,8 +120,10 @@ private def aggFnOf (name : String) : Option AggFn :=
   | "avg" => some .avg
   | _ => none
 
-private def isStrLitExpr : Expr → Bool
+private partial def isStrLitOrStrCase : Expr → Bool
   | .lit (.string _) => true
+  | .caseWhen arms d =>
+      isStrLitOrStrCase d && arms.all (fun p => isStrLitOrStrCase p.2)
   | _ => false
 
 private def dirTag (d : SortDir) (n : NullsOrder) : String :=
@@ -142,7 +144,7 @@ private partial def lowerExpr (ctx : LowerCtx) (cur : Scope) : PgExpr → Except
   | .interval s => pure (.fn "__pg_interval" [.lit (.string s)])
   | .cast inner ty => do
     let e ← lowerExpr ctx cur inner
-    if ty.toLower == "text" && isStrLitExpr e then
+    if ty.toLower == "text" && isStrLitOrStrCase e then
       pure e
     else
       pure (.fn "__pg_cast" [e, .lit (.string ty)])
@@ -381,7 +383,7 @@ private partial def lowerSelect (ctx : LowerCtx) : PgSelect → Except String Se
         | .setOp op baseQ stepQ _ _ _ =>
           let isAll := op == .unionAll
           let lBase ← lowerSelect ctx' baseQ
-          let cteCols := lBase.outputNames
+          let cteCols := if cte.colNames.isEmpty then lBase.outputNames else cte.colNames
           let stepCtx := { ctx' with tableCols := (cte.name, cteCols) :: ctx'.tableCols }
           let lStep ← lowerSelect stepCtx stepQ
           let entry : RecCteEntry := {

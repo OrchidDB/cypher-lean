@@ -64,6 +64,7 @@ inductive PgFrom where
 
 structure PgCte where
   name : String
+  colNames : List String := []
   query : PgSelect
 
 inductive PgSelect where
@@ -846,10 +847,13 @@ private partial def parseCtes : PM (List PgCte × Bool) := do
   repeat do
     let name ← parseIdent
     -- Optional CTE column list `(c1, c2)`
+    let mut colNames : List String := []
     if ← eatSym "(" then
-      let _ ← parseIdent
-      while (← eatSym ",") do let _ ← parseIdent
+      let mut cs : Array String := #[]
+      cs := cs.push (← parseIdent)
+      while (← eatSym ",") do cs := cs.push (← parseIdent)
       expectSym ")"
+      colNames := cs.toList
     expectKw "AS"
     if ← eatKw "NOT" then
       let _ ← expectKw "MATERIALIZED"
@@ -858,7 +862,7 @@ private partial def parseCtes : PM (List PgCte × Bool) := do
     expectSym "("
     let q ← parseSelect
     expectSym ")"
-    acc := acc.push { name, query := q }
+    acc := acc.push { name, colNames, query := q }
     if !(← eatSym ",") then break
   pure (acc.toList, recursive)
 
