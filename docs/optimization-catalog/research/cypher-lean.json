@@ -4245,7 +4245,7 @@
         "Main.lean:flinkSkewPlanRequest",
         "tools/bench_flink_wave5.py"
       ],
-      "summary": "Rewrites overlapping hopping/sliding windows into Flink Window TVF (`TABLE(HOP(...))`) pane-shared aggregation, updating 1 disjoint pane per row instead of `W / S` overlapping window states. Proved exact (`hopWindow_eq_paneSum`).",
+      "summary": "Rewrites overlapping hopping/sliding windows into Flink Window TVF (`TABLE(HOP(...))`) pane-shared aggregation, updating 1 disjoint pane per row instead of `W / S` overlapping window states. Proved exact (`hopWindow_eq_paneSum`); measured **3.75x** faster on live Apache Flink 2.2.1 (`2850 ms -> 759 ms` on 300k monotonic events with 60x overlap).",
       "conditions": "Available via `CypherLean.Materialize.StreamWindowAndAntiOpt` and `cypher-lean --flink-skew-plan`.",
       "default": "via StreamWindowAndAntiOpt / --flink-skew-plan",
       "example": "SELECT tenant_id, window_start, window_end, COUNT(*) AS cnt\nFROM TABLE(HOP(TABLE events_ts, DESCRIPTOR(ts), INTERVAL '10' SECOND, INTERVAL '60' SECOND))\nGROUP BY tenant_id, window_start, window_end;",

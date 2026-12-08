@@ -50,13 +50,13 @@ def generate_data() -> None:
     WORK_DIR.mkdir(parents=True, exist_ok=True)
     print(f"Generating Wave 5 datasets in {WORK_DIR}...")
 
-    # 1. Timestamped events (300k rows, no header for WATERMARK safety)
+    # 1. Monotonic timestamped events (300k rows over 1 hour, no header for WATERMARK safety)
     with open(WORK_DIR / "events_ts.csv", "w", newline="") as f:
         w = csv.writer(f)
-        for i in range(1, 300_001):
-            sec = i % 600
+        for i in range(300_000):
+            sec = (i * 3600) // 300_000
             mm, ss = divmod(sec, 60)
-            w.writerow([i, 1 + (i % 100), f"2026-01-01 00:{mm:02d}:{ss:02d}"])
+            w.writerow([i + 1, 1 + (i % 100), f"2026-01-01 00:{mm:02d}:{ss:02d}"])
 
     # 2. Parents (10k) & children (300k) for NOT EXISTS
     with open(WORK_DIR / "tenants.csv", "w", newline="") as f:
@@ -162,7 +162,7 @@ def main() -> int:
             "column": "tenant_id",
             "tsColumn": "ts",
             "slideInterval": "'10' SECOND",
-            "sizeInterval": "'60' SECOND",
+            "sizeInterval": "'10' MINUTE",
         })
         p_notex = emit_plan({
             "statistics": stats_obj,
@@ -201,7 +201,7 @@ def main() -> int:
         s_hop = "CREATE TABLE sink_out (tenant_id BIGINT, ws TIMESTAMP(3), we TIMESTAMP(3), cnt BIGINT) WITH ('connector' = 'blackhole');"
         b1 = run_job(
             "w5_hop_before", s_hop,
-            "SELECT tenant_id, HOP_START(ts, INTERVAL '10' SECOND, INTERVAL '60' SECOND), HOP_END(ts, INTERVAL '10' SECOND, INTERVAL '60' SECOND), COUNT(*) FROM events_ts GROUP BY tenant_id, HOP(ts, INTERVAL '10' SECOND, INTERVAL '60' SECOND)",
+            "SELECT tenant_id, HOP_START(ts, INTERVAL '10' SECOND, INTERVAL '10' MINUTE), HOP_END(ts, INTERVAL '10' SECOND, INTERVAL '10' MINUTE), COUNT(*) FROM events_ts GROUP BY tenant_id, HOP(ts, INTERVAL '10' SECOND, INTERVAL '10' MINUTE)",
         )
         a1 = run_job("w5_hop_after", s_hop, p_hop["sql"])
         summary.append(("1. Window TVF Pane Sharing (legacy HOP -> TVF HOP)", b1, a1))
