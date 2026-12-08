@@ -2806,6 +2806,36 @@
       "support": "none",
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
+    },
+    {
+      "id": "stream.skew-join-split",
+      "support": "none",
+      "summary": "Flink 2.2 does not automatically split skewed streaming joins into hot/cold UNION ALL branches from MCV statistics (runtime adaptive skew join applies only to batch adaptive hash joins).",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-agg-split",
+      "support": "none",
+      "summary": "Flink 2.2 supports partial-final splitting for COUNT DISTINCT (`stream.split-distinct`) and local-global aggregation (`stream.local-global`), but does not rewrite general GROUP BY into MCV-driven hot/cold UNION ALL branches.",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-salted-agg",
+      "support": "none",
+      "summary": "Flink 2.2 relies on local-global + mini-batch (`stream.local-global`, `stream.minibatch`) rather than MCV-targeted hot-branch key salting.",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-salted-join",
+      "support": "none",
+      "summary": "Flink 2.2 does not automatically rewrite skewed streaming joins into salted + replicated hot/cold UNION ALL branches.",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-salted-distinct",
+      "support": "none",
+      "summary": "Flink 2.2 offers global `table.optimizer.distinct-agg.split.enabled` (`stream.split-distinct`), which splits all keys rather than selectively salting MCV heavy hitters only.",
+      "verified": true
     }
   ],
   "new_ids": [

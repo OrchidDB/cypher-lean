@@ -687,12 +687,16 @@ def load_stats(w: Workload, cfg: dict[str, Any]) -> None:
         for line in proc.stdout.splitlines():
             name, n = line.split("\t")
             rows[name] = int(n)
-        # Collect n_distinct, null_frac, and peak MCV frequency (multiplicity + selectivity) in one catalog query.
+        # Collect n_distinct, null_frac, MCVs (frequent), and histogram_bounds in one catalog query.
+        from gather_skew_stats import parse_pg_array, parse_stat_value
         q = ("SELECT s.tablename, s.attname, "
              "CASE WHEN s.n_distinct < 0 THEN (-s.n_distinct * GREATEST(c.reltuples, 0))::bigint "
              "ELSE s.n_distinct::bigint END, "
              "(COALESCE(s.null_frac, 0) * GREATEST(c.reltuples, 0))::bigint, "
-             "COALESCE((SELECT (MAX(f) * GREATEST(c.reltuples, 0))::bigint FROM unnest(s.most_common_freqs) AS f), 0) "
+             "COALESCE((SELECT (MAX(f) * GREATEST(c.reltuples, 0))::bigint FROM unnest(s.most_common_freqs) AS f), 0), "
+             "COALESCE(s.most_common_vals::text, ''), "
+             "COALESCE(s.most_common_freqs::text, ''), "
+             "COALESCE(s.histogram_bounds::text, '') "
              "FROM pg_stats s JOIN pg_namespace n ON n.nspname = s.schemaname "
              "JOIN pg_class c ON c.relname = s.tablename AND c.relnamespace = n.oid "
              f"WHERE s.schemaname = '{schema}'")
@@ -700,7 +704,11 @@ def load_stats(w: Workload, cfg: dict[str, Any]) -> None:
         if proc.returncode != 0:
             raise RuntimeError(f"stats introspection failed: {proc.stderr}")
         for line in proc.stdout.splitlines():
-            tname, col, ndv_s, nulls_s, peak_s = line.split("\t")
+            parts = line.split("\t")
+            tname, col, ndv_s, nulls_s, peak_s = parts[:5]
+            mcv_s = parts[5] if len(parts) > 5 else ""
+            freq_s = parts[6] if len(parts) > 6 else ""
+            hist_s = parts[7] if len(parts) > 7 else ""
             ndv_i, nulls_i, peak_i = int(ndv_s), int(nulls_s), int(peak_s)
             distinct.setdefault(tname, {})[col] = ndv_i
             t_rows = rows.get(tname, 0)
@@ -710,6 +718,19 @@ def load_stats(w: Workload, cfg: dict[str, Any]) -> None:
                 cs_entry["avgMultiplicity"] = round(max(1.0, non_null / ndv_i), 3)
             if peak_i > 0:
                 cs_entry["maxMultiplicity"] = peak_i
+            mcv_vals = [parse_stat_value(v) for v in parse_pg_array(mcv_s)]
+            mcv_freqs = [float(f) for f in parse_pg_array(freq_s) if f]
+            frequent = [
+                [val, max(1, int(round(frac * t_rows)))]
+                for val, frac in list(zip(mcv_vals, mcv_freqs))[:16]
+                if val is not None
+            ]
+            if frequent:
+                cs_entry["frequent"] = frequent
+            hist_vals = [v for v in (parse_stat_value(x) for x in parse_pg_array(hist_s)) if v is not None]
+            if len(hist_vals) >= 2 and all(type(x) is type(hist_vals[0]) for x in hist_vals):
+                if all(hist_vals[i] <= hist_vals[i + 1] for i in range(len(hist_vals) - 1)):
+                    cs_entry["histogram"] = hist_vals
             col_stats.setdefault(tname, {})[col] = cs_entry
     rows.update({k: int(v) for k, v in (st.get("tableRows") or {}).items()})
     for tname, cols in (st.get("distinct") or {}).items():

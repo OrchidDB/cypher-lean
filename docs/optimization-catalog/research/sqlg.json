@@ -7,7 +7,7 @@
   ],
   "checkout": "https://github.com/pietermartin/sqlg/tree/f930b4df7fcd9f2c2b6c615493642541801c8dbe",
   "revision": "3.1.6 @ f930b4df7f",
-  "architecture": "Sqlg implements Apache TinkerPop on relational databases. Its strategies fold eligible Gremlin steps into `SqlgGraphStep` or `SqlgVertexStep`. `GremlinParser` walks the replaced-step tree against the graph topology, prunes impossible table paths, and hands the survivors to a dialect-aware SQL generator. A simple traversal can become one SQL query. A traversal that crosses multiple label-table paths can issue separate queries.\n\nAfter a step that breaks SQL folding, eligible residual steps can run behind barriers. A compiled vertex expansion can group incoming traversers by table and ship IDs with their input ordinals in one query per table path. Other distinctive paths include bulk membership via `VALUES` joins, supported recursive `repeat().simplePath()` shapes, and an explicit PostgreSQL pgRouting service.\n\nThe report covers Sqlg’s registered strategies, topology-aware lowering, result and barrier steps, SQL cache and PostgreSQL-specific SQL generation. Join algorithms, index selection, and SQL cost estimates belong to the relational backend. [Sqlg 3.1.6 documentation](https://sqlg.org/docs/3.1.6/).",
+  "architecture": "Sqlg implements Apache TinkerPop on relational databases. Its strategies fold eligible Gremlin steps into `SqlgGraphStep` or `SqlgVertexStep`. `GremlinParser` walks the replaced-step tree against the graph topology, prunes impossible table paths, and hands the survivors to a dialect-aware SQL generator. A simple traversal can become one SQL query. A traversal that crosses multiple label-table paths can issue separate queries.\n\nAfter a step that breaks SQL folding, eligible residual steps can run behind barriers. A compiled vertex expansion can group incoming traversers by table and ship IDs with their input ordinals in one query per table path. Other distinctive paths include bulk membership via `VALUES` joins, supported recursive `repeat().simplePath()` shapes, and an explicit PostgreSQL pgRouting service.\n\nThe report covers Sqlg\u2019s registered strategies, topology-aware lowering, result and barrier steps, SQL cache and PostgreSQL-specific SQL generation. Join algorithms, index selection, and SQL cost estimates belong to the relational backend. [Sqlg 3.1.6 documentation](https://sqlg.org/docs/3.1.6/).",
   "entries": [
     {
       "id": "expr.const-fold",
@@ -450,31 +450,31 @@
     {
       "id": "merge.view",
       "support": "none",
-      "summary": "No matching rewrite in Sqlg’s SQL generator, which builds SQL from traversal paths.",
+      "summary": "No matching rewrite in Sqlg\u2019s SQL generator, which builds SQL from traversal paths.",
       "verified": true
     },
     {
       "id": "merge.cte-inline",
       "support": "none",
-      "summary": "No matching rewrite in Sqlg’s SQL generator, which builds SQL from traversal paths.",
+      "summary": "No matching rewrite in Sqlg\u2019s SQL generator, which builds SQL from traversal paths.",
       "verified": true
     },
     {
       "id": "merge.setop-flatten",
       "support": "none",
-      "summary": "No matching rewrite in Sqlg’s SQL generator, which builds SQL from traversal paths.",
+      "summary": "No matching rewrite in Sqlg\u2019s SQL generator, which builds SQL from traversal paths.",
       "verified": true
     },
     {
       "id": "merge.cte-reuse",
       "support": "none",
-      "summary": "No matching rewrite in Sqlg’s SQL generator, which builds SQL from traversal paths.",
+      "summary": "No matching rewrite in Sqlg\u2019s SQL generator, which builds SQL from traversal paths.",
       "verified": true
     },
     {
       "id": "merge.sql-function-inline",
       "support": "none",
-      "summary": "No matching rewrite in Sqlg’s SQL generator, which builds SQL from traversal paths.",
+      "summary": "No matching rewrite in Sqlg\u2019s SQL generator, which builds SQL from traversal paths.",
       "verified": true
     },
     {
@@ -606,25 +606,25 @@
     {
       "id": "phys.join-algo",
       "support": "none",
-      "summary": "No corresponding physical operator choice in Sqlg’s traversal strategies. The relational backend plans the emitted SQL.",
+      "summary": "No corresponding physical operator choice in Sqlg\u2019s traversal strategies. The relational backend plans the emitted SQL.",
       "verified": true
     },
     {
       "id": "phys.build-side",
       "support": "none",
-      "summary": "No corresponding physical operator choice in Sqlg’s traversal strategies. The relational backend plans the emitted SQL.",
+      "summary": "No corresponding physical operator choice in Sqlg\u2019s traversal strategies. The relational backend plans the emitted SQL.",
       "verified": true
     },
     {
       "id": "phys.runtime-filter",
       "support": "none",
-      "summary": "No corresponding physical operator choice in Sqlg’s traversal strategies. The relational backend plans the emitted SQL.",
+      "summary": "No corresponding physical operator choice in Sqlg\u2019s traversal strategies. The relational backend plans the emitted SQL.",
       "verified": true
     },
     {
       "id": "phys.partitionwise",
       "support": "none",
-      "summary": "No corresponding physical operator choice in Sqlg’s traversal strategies. The relational backend plans the emitted SQL.",
+      "summary": "No corresponding physical operator choice in Sqlg\u2019s traversal strategies. The relational backend plans the emitted SQL.",
       "verified": true
     },
     {
@@ -644,25 +644,25 @@
     {
       "id": "phys.memoize",
       "support": "none",
-      "summary": "No corresponding physical operator choice in Sqlg’s traversal strategies. The relational backend plans the emitted SQL.",
+      "summary": "No corresponding physical operator choice in Sqlg\u2019s traversal strategies. The relational backend plans the emitted SQL.",
       "verified": true
     },
     {
       "id": "phys.parallel",
       "support": "none",
-      "summary": "No corresponding physical operator choice in Sqlg’s traversal strategies. The relational backend plans the emitted SQL.",
+      "summary": "No corresponding physical operator choice in Sqlg\u2019s traversal strategies. The relational backend plans the emitted SQL.",
       "verified": true
     },
     {
       "id": "phys.adaptive",
       "support": "none",
-      "summary": "No corresponding physical operator choice in Sqlg’s traversal strategies. The relational backend plans the emitted SQL.",
+      "summary": "No corresponding physical operator choice in Sqlg\u2019s traversal strategies. The relational backend plans the emitted SQL.",
       "verified": true
     },
     {
       "id": "phys.vectorize",
       "support": "none",
-      "summary": "No corresponding physical operator choice in Sqlg’s traversal strategies. The relational backend plans the emitted SQL.",
+      "summary": "No corresponding physical operator choice in Sqlg\u2019s traversal strategies. The relational backend plans the emitted SQL.",
       "verified": true
     },
     {
@@ -674,79 +674,79 @@
     {
       "id": "phys.distribution",
       "support": "none",
-      "summary": "No corresponding physical operator choice in Sqlg’s traversal strategies. The relational backend plans the emitted SQL.",
+      "summary": "No corresponding physical operator choice in Sqlg\u2019s traversal strategies. The relational backend plans the emitted SQL.",
       "verified": true
     },
     {
       "id": "phys.perfect-hash-agg",
       "support": "none",
-      "summary": "No corresponding physical operator choice in Sqlg’s traversal strategies. The relational backend plans the emitted SQL.",
+      "summary": "No corresponding physical operator choice in Sqlg\u2019s traversal strategies. The relational backend plans the emitted SQL.",
       "verified": true
     },
     {
       "id": "phys.perfect-hash-join",
       "support": "none",
-      "summary": "No corresponding physical operator choice in Sqlg’s traversal strategies. The relational backend plans the emitted SQL.",
+      "summary": "No corresponding physical operator choice in Sqlg\u2019s traversal strategies. The relational backend plans the emitted SQL.",
       "verified": true
     },
     {
       "id": "phys.inequality-join",
       "support": "none",
-      "summary": "No corresponding physical operator choice in Sqlg’s traversal strategies. The relational backend plans the emitted SQL.",
+      "summary": "No corresponding physical operator choice in Sqlg\u2019s traversal strategies. The relational backend plans the emitted SQL.",
       "verified": true
     },
     {
       "id": "phys.asof-join",
       "support": "none",
-      "summary": "No corresponding physical operator choice in Sqlg’s traversal strategies. The relational backend plans the emitted SQL.",
+      "summary": "No corresponding physical operator choice in Sqlg\u2019s traversal strategies. The relational backend plans the emitted SQL.",
       "verified": true
     },
     {
       "id": "phys.compressed-materialization",
       "support": "none",
-      "summary": "No corresponding physical operator choice in Sqlg’s traversal strategies. The relational backend plans the emitted SQL.",
+      "summary": "No corresponding physical operator choice in Sqlg\u2019s traversal strategies. The relational backend plans the emitted SQL.",
       "verified": true
     },
     {
       "id": "phys.stats-range-partitioning",
       "support": "none",
-      "summary": "No corresponding physical operator choice in Sqlg’s traversal strategies. The relational backend plans the emitted SQL.",
+      "summary": "No corresponding physical operator choice in Sqlg\u2019s traversal strategies. The relational backend plans the emitted SQL.",
       "verified": true
     },
     {
       "id": "phys.multiple-input",
       "support": "none",
-      "summary": "No corresponding physical operator choice in Sqlg’s traversal strategies. The relational backend plans the emitted SQL.",
+      "summary": "No corresponding physical operator choice in Sqlg\u2019s traversal strategies. The relational backend plans the emitted SQL.",
       "verified": true
     },
     {
       "id": "phys.deadlock-breakup",
       "support": "none",
-      "summary": "No corresponding physical operator choice in Sqlg’s traversal strategies. The relational backend plans the emitted SQL.",
+      "summary": "No corresponding physical operator choice in Sqlg\u2019s traversal strategies. The relational backend plans the emitted SQL.",
       "verified": true
     },
     {
       "id": "phys.async-udf",
       "support": "none",
-      "summary": "No corresponding physical operator choice in Sqlg’s traversal strategies. The relational backend plans the emitted SQL.",
+      "summary": "No corresponding physical operator choice in Sqlg\u2019s traversal strategies. The relational backend plans the emitted SQL.",
       "verified": true
     },
     {
       "id": "phys.secondary-engine",
       "support": "none",
-      "summary": "No corresponding physical operator choice in Sqlg’s traversal strategies. The relational backend plans the emitted SQL.",
+      "summary": "No corresponding physical operator choice in Sqlg\u2019s traversal strategies. The relational backend plans the emitted SQL.",
       "verified": true
     },
     {
       "id": "phys.hash-skew",
       "support": "none",
-      "summary": "No corresponding physical operator choice in Sqlg’s traversal strategies. The relational backend plans the emitted SQL.",
+      "summary": "No corresponding physical operator choice in Sqlg\u2019s traversal strategies. The relational backend plans the emitted SQL.",
       "verified": true
     },
     {
       "id": "phys.materialize-inner",
       "support": "none",
-      "summary": "No corresponding physical operator choice in Sqlg’s traversal strategies. The relational backend plans the emitted SQL.",
+      "summary": "No corresponding physical operator choice in Sqlg\u2019s traversal strategies. The relational backend plans the emitted SQL.",
       "verified": true
     },
     {
@@ -905,7 +905,7 @@
         "sqlg-core/src/main/java/org/umlg/sqlg/step/SqlgGraphStep.java:prepare",
         "sqlg-core/src/main/java/org/umlg/sqlg/sql/parse/SchemaTableTree.java:toRangeClause"
       ],
-      "summary": "Pushes eligible Gremlin range/limit into the SQL dialect’s range clause. Global ranges over multiple queries can be applied by the traversal step.",
+      "summary": "Pushes eligible Gremlin range/limit into the SQL dialect\u2019s range clause. Global ranges over multiple queries can be applied by the traversal step.",
       "conditions": "The compiled graph step must yield a single SQL query with compatible ordering.",
       "default": "always",
       "example": "g.V().hasLabel(\"Person\").order().by(\"age\", Order.desc).limit(10)\n// For a single SQL query, emit ORDER BY age DESC with a row limit.",
@@ -1040,61 +1040,61 @@
     {
       "id": "access.index-scan",
       "support": "none",
-      "summary": "No corresponding access-path rule in Sqlg’s traversal compiler. The SQL backend chooses physical scans and indexes.",
+      "summary": "No corresponding access-path rule in Sqlg\u2019s traversal compiler. The SQL backend chooses physical scans and indexes.",
       "verified": true
     },
     {
       "id": "access.index-only",
       "support": "none",
-      "summary": "No corresponding access-path rule in Sqlg’s traversal compiler. The SQL backend chooses physical scans and indexes.",
+      "summary": "No corresponding access-path rule in Sqlg\u2019s traversal compiler. The SQL backend chooses physical scans and indexes.",
       "verified": true
     },
     {
       "id": "access.bitmap",
       "support": "none",
-      "summary": "No corresponding access-path rule in Sqlg’s traversal compiler. The SQL backend chooses physical scans and indexes.",
+      "summary": "No corresponding access-path rule in Sqlg\u2019s traversal compiler. The SQL backend chooses physical scans and indexes.",
       "verified": true
     },
     {
       "id": "access.skip-scan",
       "support": "none",
-      "summary": "No corresponding access-path rule in Sqlg’s traversal compiler. The SQL backend chooses physical scans and indexes.",
+      "summary": "No corresponding access-path rule in Sqlg\u2019s traversal compiler. The SQL backend chooses physical scans and indexes.",
       "verified": true
     },
     {
       "id": "access.icp",
       "support": "none",
-      "summary": "No corresponding access-path rule in Sqlg’s traversal compiler. The SQL backend chooses physical scans and indexes.",
+      "summary": "No corresponding access-path rule in Sqlg\u2019s traversal compiler. The SQL backend chooses physical scans and indexes.",
       "verified": true
     },
     {
       "id": "access.partition-prune",
       "support": "none",
-      "summary": "No corresponding access-path rule in Sqlg’s traversal compiler. The SQL backend chooses physical scans and indexes.",
+      "summary": "No corresponding access-path rule in Sqlg\u2019s traversal compiler. The SQL backend chooses physical scans and indexes.",
       "verified": true
     },
     {
       "id": "access.zonemap",
       "support": "none",
-      "summary": "No corresponding access-path rule in Sqlg’s traversal compiler. The SQL backend chooses physical scans and indexes.",
+      "summary": "No corresponding access-path rule in Sqlg\u2019s traversal compiler. The SQL backend chooses physical scans and indexes.",
       "verified": true
     },
     {
       "id": "access.sample",
       "support": "none",
-      "summary": "No corresponding access-path rule in Sqlg’s traversal compiler. The SQL backend chooses physical scans and indexes.",
+      "summary": "No corresponding access-path rule in Sqlg\u2019s traversal compiler. The SQL backend chooses physical scans and indexes.",
       "verified": true
     },
     {
       "id": "access.row-group-reorder",
       "support": "none",
-      "summary": "No corresponding access-path rule in Sqlg’s traversal compiler. The SQL backend chooses physical scans and indexes.",
+      "summary": "No corresponding access-path rule in Sqlg\u2019s traversal compiler. The SQL backend chooses physical scans and indexes.",
       "verified": true
     },
     {
       "id": "access.remote-pushdown",
       "support": "none",
-      "summary": "No corresponding access-path rule in Sqlg’s traversal compiler. The SQL backend chooses physical scans and indexes.",
+      "summary": "No corresponding access-path rule in Sqlg\u2019s traversal compiler. The SQL backend chooses physical scans and indexes.",
       "verified": true
     },
     {
@@ -1115,13 +1115,13 @@
     {
       "id": "access.derived-keys",
       "support": "none",
-      "summary": "No corresponding access-path rule in Sqlg’s traversal compiler. The SQL backend chooses physical scans and indexes.",
+      "summary": "No corresponding access-path rule in Sqlg\u2019s traversal compiler. The SQL backend chooses physical scans and indexes.",
       "verified": true
     },
     {
       "id": "access.index-extensions",
       "support": "none",
-      "summary": "No corresponding access-path rule in Sqlg’s traversal compiler. The SQL backend chooses physical scans and indexes.",
+      "summary": "No corresponding access-path rule in Sqlg\u2019s traversal compiler. The SQL backend chooses physical scans and indexes.",
       "verified": true
     },
     {
@@ -1143,25 +1143,25 @@
     {
       "id": "access.search-index",
       "support": "none",
-      "summary": "No corresponding access-path rule in Sqlg’s traversal compiler. The SQL backend chooses physical scans and indexes.",
+      "summary": "No corresponding access-path rule in Sqlg\u2019s traversal compiler. The SQL backend chooses physical scans and indexes.",
       "verified": true
     },
     {
       "id": "access.constraint-exclusion",
       "support": "none",
-      "summary": "No corresponding access-path rule in Sqlg’s traversal compiler. The SQL backend chooses physical scans and indexes.",
+      "summary": "No corresponding access-path rule in Sqlg\u2019s traversal compiler. The SQL backend chooses physical scans and indexes.",
       "verified": true
     },
     {
       "id": "access.partial-index",
       "support": "none",
-      "summary": "No corresponding access-path rule in Sqlg’s traversal compiler. The SQL backend chooses physical scans and indexes.",
+      "summary": "No corresponding access-path rule in Sqlg\u2019s traversal compiler. The SQL backend chooses physical scans and indexes.",
       "verified": true
     },
     {
       "id": "access.tid-scan",
       "support": "none",
-      "summary": "No corresponding access-path rule in Sqlg’s traversal compiler. The SQL backend chooses physical scans and indexes.",
+      "summary": "No corresponding access-path rule in Sqlg\u2019s traversal compiler. The SQL backend chooses physical scans and indexes.",
       "verified": true
     },
     {
@@ -1361,7 +1361,7 @@
       "summary": "Starts traversal on tables selected by label and record ID and emits key predicates. Physical index or scan selection is delegated.",
       "conditions": "The anchor is given by the starting Gremlin steps and recorded graph IDs.",
       "default": "always",
-      "example": "g.V(person.id()).out(\"knows\")\n// Query the ID’s vertex table with its key restriction.",
+      "example": "g.V(person.id()).out(\"knows\")\n// Query the ID\u2019s vertex table with its key restriction.",
       "verified": true
     },
     {
@@ -1888,6 +1888,36 @@
       "id": "cost.support-functions",
       "support": "none",
       "summary": "No matching rule in the reviewed Sqlg traversal strategies or SQL generator.",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-join-split",
+      "support": "n/a",
+      "summary": "Sqlg optimizes transactional graph traversals and has no continuous-query planner.",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-agg-split",
+      "support": "n/a",
+      "summary": "Sqlg optimizes transactional graph traversals and has no continuous-query planner.",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-salted-agg",
+      "support": "n/a",
+      "summary": "Sqlg optimizes transactional graph traversals and has no continuous-query planner.",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-salted-join",
+      "support": "n/a",
+      "summary": "Sqlg optimizes transactional graph traversals and has no continuous-query planner.",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-salted-distinct",
+      "support": "n/a",
+      "summary": "Sqlg optimizes transactional graph traversals and has no continuous-query planner.",
       "verified": true
     }
   ],

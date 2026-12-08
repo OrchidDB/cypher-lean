@@ -1785,6 +1785,36 @@
       "support": "none",
       "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",
       "verified": true
+    },
+    {
+      "id": "stream.skew-join-split",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-agg-split",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-salted-agg",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-salted-join",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-salted-distinct",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
     }
   ],
   "new_ids": []

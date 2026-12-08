@@ -3657,6 +3657,51 @@
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
+    },
+    {
+      "id": "stream.skew-join-split",
+      "support": {
+        "15": "n/a",
+        "16": "n/a"
+      },
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-agg-split",
+      "support": {
+        "15": "n/a",
+        "16": "n/a"
+      },
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-salted-agg",
+      "support": {
+        "15": "n/a",
+        "16": "n/a"
+      },
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-salted-join",
+      "support": {
+        "15": "n/a",
+        "16": "n/a"
+      },
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-salted-distinct",
+      "support": {
+        "15": "n/a",
+        "16": "n/a"
+      },
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
     }
   ],
   "new_ids": [

@@ -334,4 +334,147 @@ def ColumnStats.selectivityEq (c : ColumnStats) (totalRows : Float) (val? : Opti
         | some d => if d == 0 then 0.0 else min 1.0 (max 0.0 ((nonNull / d.toFloat) / totalRows))
         | none => 0.1
 
+/-! ## Data Skew Analysis & Heavy-Hitter Detection
+
+Skew metrics classify columns and identify hot keys ("heavy hitters") and
+NULL-skewed columns from `Statistics`. These metrics drive verified skew-aware
+query rewrites (`Optimize/SkewRewrite.lean`): stale or inaccurate skew numbers
+can only affect performance, never query results. -/
+
+/-- Qualitative classification of value-frequency skew on a column. -/
+inductive SkewClass where
+  | uniform
+  | moderate
+  | heavy
+  | extreme
+  deriving Repr, BEq, DecidableEq, Inhabited
+
+/-- Configurable thresholds for data-skew detection and skew-driven query rewrites. -/
+structure SkewThresholds where
+  /-- Minimum fraction of table rows (`0.0..1.0`) a single value must hold to be a heavy hitter. -/
+  minHeavyFrac : Float := 0.05
+  /-- Minimum ratio `valueRows / avgMultiplicity` for a value to be considered skewed. -/
+  minSkewRatio : Float := 5.0
+  /-- Minimum table row count before skew rewrites trigger (avoids splitting tiny tables). -/
+  minTableRows : Nat := 1000
+  /-- Minimum NULL fraction (`0.0..1.0`) to trigger NULL-skew join pre-filtering. -/
+  minNullFrac : Float := 0.20
+  /-- Maximum number of heavy-hitter hot keys to split into the hot branch. -/
+  maxHotKeys : Nat := 8
+  deriving Repr, Inhabited
+
+/-- Convert a `StatValue` to an exact non-NULL `GraphIR.Lit` when possible.
+Only exact integers, strings, and booleans are converted so that every emitted
+literal is guaranteed non-NULL by `Scalar` (`ofLit_int_isSome`, `ofLit_string_isSome`,
+`ofLit_bool`). -/
+def StatValue.toLit? : StatValue → Option GraphIR.Lit
+  | .bool b => some (.bool b)
+  | .text s => some (.string s)
+  | .num f =>
+    if f.isFinite && !f.isNaN && f == Float.floor f && f >= -9.0e15 && f <= 9.0e15 then
+      some (.int f.toInt64.toInt)
+    else
+      none
+
+/-- Peak-to-average multiplicity ratio (`peak / max 1.0 avg`) measuring value skew.
+A uniform column has `skewRatio ≈ 1.0`; heavy-hitter / Zipfian columns have `skewRatio >> 1`. -/
+def ColumnStats.skewRatio (c : ColumnStats) (totalRows : Float) : Float :=
+  let (avg, peak) := c.multiplicity totalRows
+  if peak <= 0.0 then 1.0 else peak / max 1.0 avg
+
+/-- Fraction of table rows covered by the single most frequent value (`0.0..1.0`). -/
+def ColumnStats.topValueFraction (c : ColumnStats) (totalRows : Float) : Float :=
+  if totalRows <= 0.0 then 0.0
+  else
+    let (_, peak) := c.multiplicity totalRows
+    min 1.0 (max 0.0 (peak / totalRows))
+
+/-- Heavy-hitter `(value, rowCount)` pairs from `c.frequent` whose frequency meets both
+`minHeavyFrac * totalRows` and `minSkewRatio * avgMultiplicity`, sorted descending by
+row count and capped at `cfg.maxHotKeys`. -/
+def ColumnStats.heavyHitters (c : ColumnStats) (totalRows : Float)
+    (cfg : SkewThresholds := {}) : List (StatValue × Nat) :=
+  if totalRows < cfg.minTableRows.toFloat || totalRows <= 0.0 then []
+  else
+    let (avg, _) := c.multiplicity totalRows
+    let minByFrac := cfg.minHeavyFrac * totalRows
+    let minByRatio := cfg.minSkewRatio * max 1.0 avg
+    let hot := c.frequent.filter fun (_, cnt) =>
+      let cf := cnt.toFloat
+      cf >= minByFrac && cf >= minByRatio
+    let sorted := hot.mergeSort (fun a b => a.2 >= b.2)
+    sorted.take cfg.maxHotKeys
+
+/-- Non-NULL `GraphIR.Lit` values for the heavy hitters of column `c`. -/
+def ColumnStats.heavyHitterLits (c : ColumnStats) (totalRows : Float)
+    (cfg : SkewThresholds := {}) : List GraphIR.Lit :=
+  (c.heavyHitters totalRows cfg).filterMap fun (v, _) => v.toLit?
+
+/-- Whether column `c` exhibits NULL skew (high `nullFraction` on a non-trivial table). -/
+def ColumnStats.hasNullSkew (c : ColumnStats) (totalRows : Float)
+    (cfg : SkewThresholds := {}) : Bool :=
+  totalRows >= cfg.minTableRows.toFloat && c.nullFraction totalRows >= cfg.minNullFrac
+
+/-- Qualitative skew classification of column `c`. -/
+def ColumnStats.skewClass (c : ColumnStats) (totalRows : Float)
+    (cfg : SkewThresholds := {}) : SkewClass :=
+  let ratio := c.skewRatio totalRows
+  let topFrac := c.topValueFraction totalRows
+  if topFrac >= 0.25 || ratio >= 50.0 then .extreme
+  else if topFrac >= cfg.minHeavyFrac && ratio >= cfg.minSkewRatio then .heavy
+  else if ratio >= 2.0 then .moderate
+  else .uniform
+
+/-- Structured skew report for a single `(table, column)` pair. -/
+structure ColumnSkewReport where
+  table : String
+  column : String
+  totalRows : Nat
+  skewClass : SkewClass
+  skewRatio : Float
+  nullFraction : Float
+  hasNullSkew : Bool
+  heavyHitters : List (StatValue × Nat)
+  deriving Repr
+
+/-- Summarize all skewed columns (either heavy hitters or NULL skew) across `Statistics`. -/
+def Statistics.skewSummary (s : Statistics) (cfg : SkewThresholds := {}) : List ColumnSkewReport :=
+  s.tables.flatMap fun t =>
+    let rows := t.rows.getD 0
+    let rf := rows.toFloat
+    t.columns.filterMap fun c =>
+      let hh := c.heavyHitters rf cfg
+      let ns := c.hasNullSkew rf cfg
+      if hh.isEmpty && !ns then none
+      else some {
+        table := t.name
+        column := c.name
+        totalRows := rows
+        skewClass := c.skewClass rf cfg
+        skewRatio := c.skewRatio rf
+        nullFraction := c.nullFraction rf
+        hasNullSkew := ns
+        heavyHitters := hh
+      }
+
+/-- Look up heavy-hitter literals for `table.column` from `Statistics`. -/
+def Statistics.heavyHitterLits (s : Statistics) (table col : String)
+    (cfg : SkewThresholds := {}) : List GraphIR.Lit :=
+  match s.table? table with
+  | none => []
+  | some t =>
+    match t.column? col with
+    | none => []
+    | some c => c.heavyHitterLits (t.rows.getD 0).toFloat cfg
+
+/-- Whether `table.column` has NULL skew according to `Statistics`. -/
+def Statistics.hasNullSkew (s : Statistics) (table col : String)
+    (cfg : SkewThresholds := {}) : Bool :=
+  match s.table? table with
+  | none => false
+  | some t =>
+    match t.column? col with
+    | none => false
+    | some c => c.hasNullSkew (t.rows.getD 0).toFloat cfg
+
 end CypherLean

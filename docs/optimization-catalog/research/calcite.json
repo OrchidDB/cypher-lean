@@ -6,7 +6,7 @@
   ],
   "checkout": "~/orchiddb/db-sources/calcite",
   "revision": "main @ 7787830156 (2026-12-05)",
-  "architecture": "Calcite is an optimizer *framework* rather than a database: it parses and validates SQL, converts it to relational algebra (`SqlToRelConverter`, which already inlines views/CTEs, turns small IN-lists into ORs, drops ORDER BY in sub-queries and trims unused fields), and then runs a `Program` – by default `Programs.standard()`: (1) a HepPlanner pass of `SubQueryRemoveRule`s, (2) decorrelation (`RelDecorrelator`, or the experimental top-down general decorrelator based on Neumann's unnesting), (3) conditional measure expansion, (4) `RelFieldTrimmer`, (5) a cost-based VolcanoPlanner pass with the default rule set from `RelOptUtil.registerDefaultRules` (`RelOptRules.BASE_RULES`, `ABSTRACT_RULES`, `ABSTRACT_RELATIONAL_RULES`, materialization rules, Enumerable/Bindable convention rules, `StreamRules`, `FILTER_REDUCE_EXPRESSIONS`), and (6) a Hep pass converting to Calc.\n\nThere are two planners. `VolcanoPlanner` is a Volcano/Cascades memo (RelSet/RelSubset per trait set: convention, collation, distribution) with a rule queue; an optional `TopDownRuleDriver` (`topDownOpt`) applies Cascades-style top-down tasks with trait pass-through/derivation and lower-bound cost pruning. `HepPlanner` applies rule collections heuristically to fixpoint with configurable match order and DAG sharing. Rules (≈170 instances in `CoreRules`, plus `PruneEmptyRules`, `DateRangeRules`, `SingleValuesOptimizationRules`, `MaterializedViewRules`, `MeasureRules`, `SpatialRules`, `JoinPushThroughJoinRule`, `StreamRules`) are mostly opt-in building blocks: embedding systems (Flink, Hive, Drill, Druid, etc.) compose their own programs. Entries here mark `default` as included in the standard program vs opt-in rule.\n\nExpression simplification is centralized in `RexSimplify` (three-valued-logic aware, `RexUnknownAs` mode, Sarg/SEARCH range sets, predicate-aware simplification) and invoked by `RelBuilder` on every Filter/Project it builds, plus `ReduceExpressionsRule` which evaluates constant expressions by compiling them to Java with Janino.\n\nCost and statistics come from the pluggable metadata system (`RelMetadataQuery`): row count, selectivity (fixed guesses), distinct row count, unique keys, column uniqueness, pulled-up predicates, collations, functional dependencies, expression lineage and table references (used by MV rewriting), max/min row count, etc.; handlers are code-generated with Janino. Tables supply only row count, keys, FKs and collations (`Statistic`); there are no histograms (the `Profiler` with HLL sketches feeds lattice tile selection). Distinctive capabilities: two materialized-view rewriting engines (unification-based `SubstitutionVisitor` and Goldstein–Larson style `MaterializedViewRule`s) plus lattices/tiles; DPhyp with CD-C conflict detection; mark-join based decorrelation; measures.\n\nStreaming: Calcite has streaming SQL (`SELECT STREAM`, monotonicity checks, TUMBLE/HOP/SESSION) and `StreamRules` (registered by default when `calcite.enable.stream`) that push a `Delta` operator down to streamable scans using differential calculus (`stream(x JOIN y) = x JOIN stream(y) UNION ALL stream(x) JOIN y`); it does not implement changelog/state/watermark optimizations itself – those live in engines such as Flink. Execution in core is the Enumerable convention (linq4j code generation compiled by Janino) and the Bindable interpreter, single-threaded.",
+  "architecture": "Calcite is an optimizer *framework* rather than a database: it parses and validates SQL, converts it to relational algebra (`SqlToRelConverter`, which already inlines views/CTEs, turns small IN-lists into ORs, drops ORDER BY in sub-queries and trims unused fields), and then runs a `Program` \u2013 by default `Programs.standard()`: (1) a HepPlanner pass of `SubQueryRemoveRule`s, (2) decorrelation (`RelDecorrelator`, or the experimental top-down general decorrelator based on Neumann's unnesting), (3) conditional measure expansion, (4) `RelFieldTrimmer`, (5) a cost-based VolcanoPlanner pass with the default rule set from `RelOptUtil.registerDefaultRules` (`RelOptRules.BASE_RULES`, `ABSTRACT_RULES`, `ABSTRACT_RELATIONAL_RULES`, materialization rules, Enumerable/Bindable convention rules, `StreamRules`, `FILTER_REDUCE_EXPRESSIONS`), and (6) a Hep pass converting to Calc.\n\nThere are two planners. `VolcanoPlanner` is a Volcano/Cascades memo (RelSet/RelSubset per trait set: convention, collation, distribution) with a rule queue; an optional `TopDownRuleDriver` (`topDownOpt`) applies Cascades-style top-down tasks with trait pass-through/derivation and lower-bound cost pruning. `HepPlanner` applies rule collections heuristically to fixpoint with configurable match order and DAG sharing. Rules (\u2248170 instances in `CoreRules`, plus `PruneEmptyRules`, `DateRangeRules`, `SingleValuesOptimizationRules`, `MaterializedViewRules`, `MeasureRules`, `SpatialRules`, `JoinPushThroughJoinRule`, `StreamRules`) are mostly opt-in building blocks: embedding systems (Flink, Hive, Drill, Druid, etc.) compose their own programs. Entries here mark `default` as included in the standard program vs opt-in rule.\n\nExpression simplification is centralized in `RexSimplify` (three-valued-logic aware, `RexUnknownAs` mode, Sarg/SEARCH range sets, predicate-aware simplification) and invoked by `RelBuilder` on every Filter/Project it builds, plus `ReduceExpressionsRule` which evaluates constant expressions by compiling them to Java with Janino.\n\nCost and statistics come from the pluggable metadata system (`RelMetadataQuery`): row count, selectivity (fixed guesses), distinct row count, unique keys, column uniqueness, pulled-up predicates, collations, functional dependencies, expression lineage and table references (used by MV rewriting), max/min row count, etc.; handlers are code-generated with Janino. Tables supply only row count, keys, FKs and collations (`Statistic`); there are no histograms (the `Profiler` with HLL sketches feeds lattice tile selection). Distinctive capabilities: two materialized-view rewriting engines (unification-based `SubstitutionVisitor` and Goldstein\u2013Larson style `MaterializedViewRule`s) plus lattices/tiles; DPhyp with CD-C conflict detection; mark-join based decorrelation; measures.\n\nStreaming: Calcite has streaming SQL (`SELECT STREAM`, monotonicity checks, TUMBLE/HOP/SESSION) and `StreamRules` (registered by default when `calcite.enable.stream`) that push a `Delta` operator down to streamable scans using differential calculus (`stream(x JOIN y) = x JOIN stream(y) UNION ALL stream(x) JOIN y`); it does not implement changelog/state/watermark optimizations itself \u2013 those live in engines such as Flink. Execution in core is the Enumerable convention (linq4j code generation compiled by Janino) and the Bindable interpreter, single-threaded.",
   "entries": [
     {
       "id": "expr.const-fold",
@@ -1593,7 +1593,7 @@
         "core/src/main/java/org/apache/calcite/rel/rules/CombineSimpleEquivalenceRule.java",
         "core/src/main/java/org/apache/calcite/rel/core/Combine.java"
       ],
-      "summary": "Identical sub-plans (same digest) are registered once in the planner (memo RelSet / Hep DAG vertex), so optimization work is shared; at execution, reuse requires an explicit Spool (TableSpool) — CombineSimpleEquivalenceRule introduces spools for shared sub-plans across Combine (multi-query) roots.",
+      "summary": "Identical sub-plans (same digest) are registered once in the planner (memo RelSet / Hep DAG vertex), so optimization work is shared; at execution, reuse requires an explicit Spool (TableSpool) \u2014 CombineSimpleEquivalenceRule introduces spools for shared sub-plans across Combine (multi-query) roots.",
       "conditions": "Execution-time sharing only via Combine/Spool (opt-in).",
       "default": "memo dedup: always; spool reuse: opt-in rule",
       "verified": true
@@ -2866,6 +2866,36 @@
     },
     {
       "id": "win.row-number-virtual-column",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-join-split",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-agg-split",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-salted-agg",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-salted-join",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-salted-distinct",
       "support": "none",
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true

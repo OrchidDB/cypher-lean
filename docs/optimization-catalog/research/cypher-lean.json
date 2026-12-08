@@ -2379,13 +2379,15 @@
     {
       "id": "cost.histograms",
       "support": "full",
-      "name": "Consumes MCV lists, equi-depth histograms, NDV, null counts from a statistics document",
+      "name": "Consumes MCV lists, equi-depth histograms, NDV, null counts, and skew metrics from a statistics document",
       "where": [
         "CypherLean/Statistics.lean:ColumnStats",
+        "CypherLean/Statistics.lean:Statistics.skewSummary",
         "CypherLean/Optimize/Cost.lean:Scope.selectivity",
+        "tools/gather_skew_stats.py",
         "tools/flink_plan.py"
       ],
-      "summary": "Statistics (per table rows/indexes, per column distinct/nulls/frequent/histogram/multiplicity, per relationship edges/sources/targets) are supplied as a document validated against the mapping; a `--dump-stats` exporter builds it from PostgreSQL pg_stats. No sampling or sketch construction of our own.",
+      "summary": "Statistics (per table rows/indexes, per column distinct/nulls/frequent MCVs/histogram/multiplicity/skewRatio/heavyHitters, per relationship edges/sources/targets) are supplied as a document validated against the mapping; `tools/gather_skew_stats.py` and `tools/flink_plan.py --dump-stats` build it from PostgreSQL `pg_stats` (+ optional exact max/p99), SQLite, CSV, or JSONL.",
       "default": "only with --statistics",
       "proved": false,
       "proof": [],
@@ -2411,10 +2413,14 @@
     },
     {
       "id": "cost.feedback",
-      "support": "n/a",
+      "support": "full",
       "name": "No runtime feedback",
-      "where": [],
-      "summary": "",
+      "where": [
+        "tools/flink_skew_feedback.py",
+        "tools/gather_skew_stats.py",
+        "Main.lean:flinkSkewPlanRequest"
+      ],
+      "summary": "Closed-loop Flink runtime feedback (`tools/flink_skew_feedback.py`): polls Flink REST subtask `read-records` skew and backpressure, refreshes heavy-hitter MCVs via `tools/gather_skew_stats.py`, and regenerates formally verified salted Flink SQL via `cypher-lean --flink-skew-plan`.",
       "verified": true,
       "gap": "",
       "notes": "Out of scope for an ahead-of-time Cypher/SQL compiler (storage-engine internal, physical runtime operator, mutation-only, or engine-specific extension)."
@@ -2709,6 +2715,50 @@
       "proved": "full",
       "proof": [
         "CypherLean/Materialize/StreamTraits.lean:appendOnlyPromotion_sound"
+      ],
+      "verified": true,
+      "gap": ""
+    },
+    {
+      "id": "stream.skew-join-split",
+      "support": "full",
+      "name": "Data-skew hot/cold join splitting & NULL-skew pre-filtering",
+      "where": [
+        "CypherLean/Optimize/SkewRewrite.lean:skewJoinSplit",
+        "CypherLean/Optimize/SkewRewrite.lean:nullSkewJoinFilter",
+        "CypherLean/Statistics.lean:ColumnStats.heavyHitters",
+        "tools/gather_skew_stats.py",
+        "tools/bench_flink_skew.py"
+      ],
+      "summary": "Uses gathered MCV and null-fraction skew statistics to (1) inject `IS NOT NULL` pre-filters on NULL-skewed inner equi-joins (`1.55x` faster on live Flink 2.2.1 streaming join with 90% NULLs) and (2) split heavy-hitter equi-joins into a hot-key branch (broadcastable) `UNION ALL` a balanced cold-key branch (`1.26x` faster on live Flink 2.2.1 with hot-branch broadcast). Unconditionally sound regardless of statistics staleness.",
+      "conditions": "Enabled via `--skew-rewrite` (or `skewRewrite: true` in `--pg-opt`) with `--statistics`. Recommended for distributed/streaming engines (Flink, Spark, Trino, Citus); off by default on single-node PostgreSQL.",
+      "default": "only with --statistics --skew-rewrite",
+      "example": "SELECT o.id, t.name FROM orders o JOIN tenants t ON o.tenant_id = t.id;\n-- When orders.tenant_id has heavy hitters (1, 2), splits into hot-key branch (broadcastable) UNION ALL cold-key branch.",
+      "proved": "full",
+      "proof": [
+        "CypherLean/Optimize/SkewRewrite.lean:skewJoinSplit_perm",
+        "CypherLean/Optimize/SkewRewrite.lean:nullSkewJoinFilter_sound"
+      ],
+      "verified": true,
+      "gap": ""
+    },
+    {
+      "id": "stream.skew-agg-split",
+      "support": "full",
+      "name": "Data-skew hot/cold streaming aggregation splitting (3VL NULL-safe)",
+      "where": [
+        "CypherLean/Optimize/SkewRewrite.lean:skewAggSplit",
+        "CypherLean/Statistics.lean:ColumnStats.heavyHitters",
+        "tools/gather_skew_stats.py",
+        "tools/bench_flink_skew.py"
+      ],
+      "summary": "Splits single- or multi-column `GROUP BY` on heavy-hitter keys into a hot-key aggregation branch (`k IN H`) `UNION ALL` a 3VL-safe cold-key branch (`k IS NULL OR NOT (k IN H)`), isolating cold-tail subtasks from hot-key backpressure and state blowup. Verified on live Flink 2.2.1 streaming (`1.10x` speedup, cold subtasks balanced `[34k..48k]` vs `1.16M` straggler).",
+      "conditions": "Enabled via `--skew-rewrite` (or `skewRewrite: true` in `--pg-opt`) with `--statistics`. Unconditionally bag-equivalent for all databases and statistics.",
+      "default": "only with --statistics --skew-rewrite",
+      "example": "SELECT e.event_type, COUNT(*) FROM events e GROUP BY e.event_type;\n-- Isolates heavy hitters ('page_view', 'click') into a hot branch UNION ALL 3VL-safe cold branch.",
+      "proved": "full",
+      "proof": [
+        "CypherLean/Optimize/SkewRewrite.lean:skewAggSplit_perm"
       ],
       "verified": true,
       "gap": ""
@@ -3741,6 +3791,75 @@
         "CypherLean/Optimize/WinSubqGraph.lean:winCountNonNull_sound"
       ],
       "proved": "full"
+    },
+    {
+      "id": "stream.skew-salted-agg",
+      "support": "full",
+      "name": "Hot-branch key salting for skewed streaming GROUP BY",
+      "where": [
+        "CypherLean/Optimize/StreamSkewSalting.lean:renderSaltedSkewAggFlinkSql",
+        "CypherLean/Optimize/StreamSkewSalting.lean:saltBuckets",
+        "Main.lean:flinkSkewPlanRequest",
+        "tools/bench_flink_salted.py"
+      ],
+      "summary": "Rewrites the hot branch of a skew-split `GROUP BY` into a two-stage salted aggregation (`GROUP BY k, MOD(ABS(HASH_CODE(id)), B)` -> `GROUP BY k`), spreading heavy hitters across all subtasks while leaving the 3VL-safe cold branch single-stage. Note: in streaming mode, pair with `table.exec.mini-batch.enabled = true` so Stage-1 retractions coalesce before Stage 2.",
+      "conditions": "Invoked via `cypher-lean --flink-skew-plan` (`mode: salted_agg`) or `tools/flink_skew_feedback.py`. Algebraic aggregates (`COUNT(*)`, `COUNT`, `SUM`, `MIN`, `MAX`) proved exact via `SaltAggLaws`.",
+      "default": "via --flink-skew-plan / flink_skew_feedback.py",
+      "example": "SELECT event_type, SUM(__partial_cnt) FROM (SELECT event_type, MOD(ABS(HASH_CODE(CAST(id AS STRING))), 4) AS __salt, COUNT(*) AS __partial_cnt FROM events WHERE event_type = 'page_view' GROUP BY event_type, __salt) GROUP BY event_type UNION ALL ...",
+      "proved": "full",
+      "proof": [
+        "CypherLean/Optimize/StreamSkewSalting.lean:saltedCountStar_sound",
+        "CypherLean/Optimize/StreamSkewSalting.lean:saltedCount_sound",
+        "CypherLean/Optimize/StreamSkewSalting.lean:saltedSum_sound",
+        "CypherLean/Optimize/StreamSkewSalting.lean:saltedMin_sound",
+        "CypherLean/Optimize/StreamSkewSalting.lean:saltedMax_sound"
+      ],
+      "verified": true,
+      "gap": ""
+    },
+    {
+      "id": "stream.skew-salted-join",
+      "support": "full",
+      "name": "Salted + replicated streaming join for skewed keys",
+      "where": [
+        "CypherLean/Optimize/StreamSkewSalting.lean:renderSaltedSkewJoinFlinkSql",
+        "CypherLean/Optimize/StreamSkewSalting.lean:saltedReplicatedJoin",
+        "CypherLean/Optimize/StreamSkewSalting.lean:chooseSkewBranchHints",
+        "Main.lean:flinkSkewPlanRequest",
+        "tools/bench_flink_salted.py"
+      ],
+      "summary": "For stream-to-stream equi-joins (where Flink streaming cannot `BROADCAST`), salts the skewed stream with `MOD(ABS(HASH_CODE(id)), B)` and replicates the small side `B` times via `CROSS JOIN (VALUES (0), ..., (B-1))` on the hot branch `UNION ALL` the balanced cold branch. Verified `1.41x` faster on live Apache Flink 2.2.1 streaming (`2306 ms -> 1632 ms`, straggler dropped from 777k to 325k rows).",
+      "conditions": "Invoked via `cypher-lean --flink-skew-plan` (`mode: salted_join`). Unconditionally proved exact row equality for all `B >= 1` and all salt functions.",
+      "default": "via --flink-skew-plan / flink_skew_feedback.py",
+      "example": "SELECT l.id, r.name FROM (SELECT l.*, MOD(ABS(HASH_CODE(CAST(l.id AS STRING))), 4) AS __salt FROM orders l WHERE l.tenant_id IN (1, 2)) l JOIN (SELECT r.*, __s.__salt FROM tenants r CROSS JOIN (VALUES (0),(1),(2),(3)) AS __s(__salt) WHERE r.id IN (1, 2)) r ON l.tenant_id = r.id AND l.__salt = r.__salt UNION ALL ...",
+      "proved": "full",
+      "proof": [
+        "CypherLean/Optimize/StreamSkewSalting.lean:saltedReplicatedJoin_eq",
+        "CypherLean/Optimize/StreamSkewSalting.lean:saltedReplicatedJoin_perm"
+      ],
+      "verified": true,
+      "gap": ""
+    },
+    {
+      "id": "stream.skew-salted-distinct",
+      "support": "full",
+      "name": "Hot-branch salted COUNT(DISTINCT) on skewed group keys",
+      "where": [
+        "CypherLean/Optimize/StreamSkewSalting.lean:renderSaltedCountDistinctFlinkSql",
+        "CypherLean/Optimize/StreamSkewSalting.lean:saltedCountDistinct_sound",
+        "Main.lean:flinkSkewPlanRequest",
+        "tools/bench_flink_salted.py"
+      ],
+      "summary": "Partitions only the heavy-hitter group keys by a deterministic bucket of the distinct argument `MOD(ABS(HASH_CODE(x)), B)`, computes partial `COUNT(DISTINCT x)` per `(k, bucket)`, and sums partials per `k`, leaving the 3VL-safe cold branch single-stage. Proved unconditionally with zero extra `Scalar` laws; verified `1.12x` faster on live Apache Flink 2.2.1 streaming (`2304 ms -> 2049 ms`, Stage-2 traffic reduced 11.6x).",
+      "conditions": "Invoked via `cypher-lean --flink-skew-plan` (`mode: salted_distinct`).",
+      "default": "via --flink-skew-plan / flink_skew_feedback.py",
+      "example": "SELECT event_type, SUM(__partial_dcnt) FROM (SELECT event_type, MOD(ABS(HASH_CODE(CAST(user_id AS STRING))), 4) AS __salt, COUNT(DISTINCT user_id) AS __partial_dcnt FROM events WHERE event_type = 'page_view' GROUP BY event_type, __salt) GROUP BY event_type UNION ALL ...",
+      "proved": "full",
+      "proof": [
+        "CypherLean/Optimize/StreamSkewSalting.lean:saltedCountDistinct_sound"
+      ],
+      "verified": true,
+      "gap": ""
     }
   ],
   "new_ids": [
@@ -3815,6 +3934,36 @@
       "category": "stream",
       "name": "Append-only promotion from CDC",
       "description": "Recognize when an updating CDC source contributes insert-only rows to a query, allowing the compiler to consider plans that would be expensive with retractions."
+    },
+    {
+      "id": "stream.skew-join-split",
+      "category": "stream",
+      "name": "Data-skew hot/cold join splitting & NULL-skew pre-filtering",
+      "description": "Use MCV and null-fraction skew statistics to inject IS NOT NULL pre-filters on NULL-skewed equi-joins and split heavy-hitter joins into a hot-key branch (broadcastable) UNION ALL a balanced cold-key branch."
+    },
+    {
+      "id": "stream.skew-agg-split",
+      "category": "stream",
+      "name": "Data-skew hot/cold streaming aggregation splitting",
+      "description": "Split GROUP BY on heavy-hitter keys into a hot-key aggregation branch (for salting/mini-batch/local-global) UNION ALL a 3VL NULL-safe cold-key branch to eliminate straggler subtasks."
+    },
+    {
+      "id": "stream.skew-salted-agg",
+      "category": "stream",
+      "name": "Hot-branch key salting for skewed streaming GROUP BY",
+      "description": "Two-stage salted aggregation on heavy-hitter keys only (GROUP BY k, salt -> GROUP BY k) UNION ALL single-stage 3VL-safe cold branch."
+    },
+    {
+      "id": "stream.skew-salted-join",
+      "category": "stream",
+      "name": "Salted + replicated streaming join for skewed keys",
+      "description": "Salt the skewed stream and replicate the small side B times on hot keys UNION ALL balanced cold branch for stream-to-stream joins without BROADCAST."
+    },
+    {
+      "id": "stream.skew-salted-distinct",
+      "category": "stream",
+      "name": "Hot-branch salted COUNT(DISTINCT) on skewed group keys",
+      "description": "Hash-bucket the distinct argument on heavy-hitter group keys only (partial COUNT(DISTINCT) per bucket -> SUM) UNION ALL single-stage cold branch."
     }
   ]
 }

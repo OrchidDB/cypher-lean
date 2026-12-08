@@ -8,6 +8,8 @@ import CypherLean.Cypher.Parser
 import CypherLean.Cypher.Snapshot
 import CypherLean.SExpr
 import CypherLean.Optimize.Cost
+import CypherLean.Optimize.SkewRewrite
+import CypherLean.Optimize.StreamSkewSalting
 import CypherLean.Optimize.QueryEquiv
 import CypherLean.Sql.PgLower
 import CypherLean.Materialize.RenderPlainPg
@@ -86,6 +88,8 @@ private structure CliOptions where
   /-- Optional statistics: they choose among plans proved to return the same rows. -/
   statistics : Statistics := {}
   statisticsPath : Option String := none
+  /-- Apply formally verified data-skew rewrites (`nullSkewJoinFilter`, `skewAggSplit`, `skewJoinSplit`). -/
+  skewRewrite : Bool := false
 
 private def parseLanguage (name : String) : Except String GraphIR.Language :=
   match name.toLower with
@@ -116,6 +120,7 @@ private def options : List String → CliOptions → Except String CliOptions
     let some dialect := Sql.Dialect.ofString? name | throw s!"unknown SQL dialect {name}"
     options rest { opts with dialect }
   | "--no-fold" :: rest, opts => options rest { opts with fold := false }
+  | "--skew-rewrite" :: rest, opts => options rest { opts with skewRewrite := true }
   | "--statistics" :: path :: rest, opts => options rest { opts with statisticsPath := some path }
   | ["--lang"], _ => throw "missing value for --lang"
   | ["--statistics"], _ => throw "missing value for --statistics"
@@ -171,9 +176,11 @@ private def compileAst (opts : CliOptions) (m : Mapping) (ast : WireValue) : Exc
   let request : Request := ⟨plan, m⟩
   opts.statistics.validate m
   let choice := opts.statistics.planChoice m
+  let applySkew (q : Sql.Query) : Sql.Query :=
+    if opts.skewRewrite then Sql.skewRewriteQuery opts.statistics {} q else q
   -- Native SQL: the first lowering whose IR the portable renderer accepts.
   let portable (d : Sql.Dialect) : Except String String := do
-    let render := fun sql => (Sql.renderPortable d m sql opts.fold).mapError (context "render")
+    let render := fun sql => (Sql.renderPortable d m (applySkew sql) opts.fold).mapError (context "render")
     let lowerings := [compileChosenUnchecked request choice, compileMappedResults request choice]
     -- Report the first render refusal, else the last lowering error (as `<|>` did).
     let mut refused := none
@@ -205,7 +212,7 @@ private def compileAst (opts : CliOptions) (m : Mapping) (ast : WireValue) : Exc
           | .ok sql => .ok sql
           | .error mapped => .error s!"{error} (mapped PostgreSQL: {mapped})"
         else .error error
-  let sql ← lowered.mapError (context "lowering")
+  let sql := applySkew (← lowered.mapError (context "lowering"))
   if opts.emit == .sql then
     let sql := if opts.exactTemporalResults then exactTemporalProjection m bound sql else sql
     return ← (Sql.renderPostgres m sql).mapError (context "render")
@@ -283,6 +290,9 @@ private def compileRequest (input : String) : Except String String := do
   let statistics ← match Wire.opt request "statistics" with
     | some value => (fromWire? value : Except String Statistics).mapError (s!"statistics: {·}")
     | none => pure {}
+  let skewRewrite ← match Wire.opt request "skew_rewrite" with
+    | some value => (value.getBool?).mapError (s!"skew_rewrite: {·}")
+    | none => pure false
   if language == .gremlin || language == .sparql then
     statistics.validate mapping
     let choice := statistics.planChoice mapping
@@ -298,7 +308,7 @@ private def compileRequest (input : String) : Except String String := do
     | none => pure false
   let procedures ← requestProcedures request
   let opts : CliOptions :=
-    { emit := .sql, language, params, reportStage := true, exactTemporalResults, procedures, dialect, fold }
+    { emit := .sql, language, params, reportStage := true, exactTemporalResults, procedures, dialect, fold, skewRewrite }
   compileAst { opts with statistics } mapping ast
 
 private def fixtureRequest (input : String) : Except String String := do
@@ -318,11 +328,20 @@ private def fixtureRequest (input : String) : Except String String := do
 private def pgOptRequest (input : String) : Except String String := do
   let wv ← SExpr.decode input
   let m : Mapping ← fromWire? (← wv.getObjVal? "mapping")
+  let statistics ← match Wire.opt wv "statistics" with
+    | some value => (fromWire? value : Except String Statistics).mapError (s!"statistics: {·}")
+    | none => pure {}
+  let skewRewrite ← match Wire.opt wv "skewRewrite" with
+    | some value => (value.getBool?).mapError (s!"skewRewrite: {·}")
+    | none => pure false
+  statistics.validate m
+  let choice := statistics.planChoice m
   let sqls ← wv.getObjValAs? (List String) "queries"
   let results ← sqls.mapM fun sql => do
     match Sql.PgLower.parseAndLowerPg m sql with
     | .ok q =>
-      let opt := Sql.optimizeUnchecked m {} q
+      let opt := Sql.optimizeUnchecked m choice q
+      let opt := if skewRewrite then Sql.skewRewriteQuery statistics {} opt else opt
       let rendered := match CypherLean.Materialize.PlainPg.render opt with
         | .ok s => s
         | .error _ => sql
@@ -376,7 +395,48 @@ private def pgEquivRequest (input : String) : Except String String := do
       ]))) pairsArr
   pure (SExpr.encode (WireValue.mkObj [("results", .arr results.toArray)]))
 
-private def usage := "usage: cypher-lean MAPPING.sexp [--lang cypher|gremlin|sparql] [--emit ast|explain|graph|ir|sql] [--dialect postgres|duckdb|trino|mysql|sqlite|spark|clickhouse] [--no-fold] [--params SEXP] [--statistics STATS.sexp] < query\n       cypher-lean --compile-request < request.sexp\n       cypher-lean --pg-opt < workload.sexp\n       cypher-lean --pg-equiv < pairs.sexp"
+private def flinkSkewPlanRequest (input : String) : Except String String := do
+  let wv ← SExpr.decode input
+  let stats : Statistics ← (fromWire? (← wv.getObjVal? "statistics")).mapError (s!"statistics: {·}")
+  let mode ← wv.getObjValAs? String "mode"
+  let table ← wv.getObjValAs? String "table"
+  let col ← wv.getObjValAs? String "column"
+  let buckets := (wv.getObjValAs? Nat "buckets").toOption.getD 4
+  let isBatch := (wv.getObjValAs? Bool "isBatch").toOption.getD false
+  let hotLits := (stats.heavyHitterLits table col {}).map fun
+    | .int i => toString i
+    | .string s => "'" ++ s.replace "'" "''" ++ "'"
+    | .bool b => if b then "TRUE" else "FALSE"
+    | _ => "NULL"
+  let hints := Sql.chooseSkewBranchHints stats table col
+    ((wv.getObjValAs? String "rightAlias").toOption) isBatch buckets {}
+  let sql ← match mode with
+    | "salted_agg" =>
+      let saltCol := (wv.getObjValAs? String "saltColumn").toOption.getD "id"
+      pure (Sql.renderSaltedSkewAggFlinkSql table col saltCol hotLits buckets)
+    | "salted_distinct" =>
+      let distinctCol ← wv.getObjValAs? String "distinctColumn"
+      pure (Sql.renderSaltedCountDistinctFlinkSql table col distinctCol hotLits buckets)
+    | "salted_join" =>
+      let rightTable ← wv.getObjValAs? String "rightTable"
+      let rightKey ← wv.getObjValAs? String "rightKey"
+      let saltCol := (wv.getObjValAs? String "saltColumn").toOption.getD "id"
+      let selectCols := (wv.getObjValAs? String "selectCols").toOption.getD "l.*, r.*"
+      pure (Sql.renderSaltedSkewJoinFlinkSql table rightTable col rightKey saltCol selectCols hotLits buckets)
+    | other => throw s!"unknown flink-skew-plan mode '{other}' (expected salted_agg | salted_distinct | salted_join)"
+  let hintStr := match hints.hotJoinHint with
+    | some h => CypherLean.Optimize.Hints.renderFlinkHintBlock [h]
+    | none => ""
+  pure (SExpr.encode (WireValue.mkObj [
+    ("ok", .bool true),
+    ("hotKeys", toWire hotLits),
+    ("buckets", toWire hints.saltBuckets),
+    ("hotJoinHint", .str hintStr),
+    ("stateTtlMs", match hints.stateTtlMs with | some t => toWire t | none => .null),
+    ("sql", .str sql)
+  ]))
+
+private def usage := "usage: cypher-lean MAPPING.sexp [--lang cypher|gremlin|sparql] [--emit ast|explain|graph|ir|sql] [--dialect postgres|duckdb|trino|mysql|sqlite|spark|clickhouse] [--no-fold] [--params SEXP] [--statistics STATS.sexp] [--skew-rewrite] < query\n       cypher-lean --compile-request < request.sexp\n       cypher-lean --pg-opt < workload.sexp\n       cypher-lean --pg-equiv < pairs.sexp\n       cypher-lean --flink-skew-plan < plan.sexp"
 
 private def report (r : Except String String) : IO UInt32 := do
   match r with
@@ -392,6 +452,7 @@ def main (args : List String) : IO UInt32 := do
     | ["--compile-request"] => report (compileRequest (← readInput))
     | ["--pg-opt"] => report (pgOptRequest (← readInput))
     | ["--pg-equiv"] => report (pgEquivRequest (← readInput))
+    | ["--flink-skew-plan"] => report (flinkSkewPlanRequest (← readInput))
     | ["--fixture-request"] => report (fixtureRequest (← readInput))
     | ["--execute-snapshot"] =>
       report ((SExpr.decode (← readInput) >>= executeSnapshotRequest).map SExpr.encode)

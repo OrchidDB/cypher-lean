@@ -1544,7 +1544,7 @@
     {
       "id": "graph.label-infer",
       "support": "full",
-      "summary": "Intersects candidate node and relationship tables with the endpoint types declared by the pattern’s relationship tables.",
+      "summary": "Intersects candidate node and relationship tables with the endpoint types declared by the pattern\u2019s relationship tables.",
       "verified": true,
       "name": "Prune labels using relationship endpoints",
       "where": [
@@ -2009,6 +2009,36 @@
       "id": "cost.support-functions",
       "support": "none",
       "summary": "No matching mechanism identified in the reviewed LadybugDB planner, optimizer or physical operators.",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-join-split",
+      "support": "n/a",
+      "summary": "The reviewed embedded graph planner has no continuous-query planning layer.",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-agg-split",
+      "support": "n/a",
+      "summary": "The reviewed embedded graph planner has no continuous-query planning layer.",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-salted-agg",
+      "support": "n/a",
+      "summary": "The reviewed embedded graph planner has no continuous-query planning layer.",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-salted-join",
+      "support": "n/a",
+      "summary": "The reviewed embedded graph planner has no continuous-query planning layer.",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-salted-distinct",
+      "support": "n/a",
+      "summary": "The reviewed embedded graph planner has no continuous-query planning layer.",
       "verified": true
     }
   ],
