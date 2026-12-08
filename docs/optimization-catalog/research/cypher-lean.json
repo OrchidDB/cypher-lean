@@ -4072,6 +4072,169 @@
       ],
       "verified": true,
       "gap": ""
+    },
+    {
+      "id": "stream.stat-mat-cut",
+      "support": "full",
+      "name": "Statistics-driven materialization cut placement",
+      "where": [
+        "CypherLean/Materialize/StreamWorkloadOpt.lean",
+        "Main.lean:flinkSkewPlanRequest",
+        "tools/bench_flink_wave4.py"
+      ],
+      "summary": "Compares Flink streaming write amplification (`writeRate * (1 + updateRatio) * avgFanout`) against Postgres residual read cost (`readQps * rows`) to place the materialization boundary (`fullMaterialize`, `preAggAndResidual`, or `keepInPg`). Proved sound via `splitCut_sound`.",
+      "conditions": "Available via `CypherLean.Materialize.StreamWorkloadOpt` and `cypher-lean --flink-skew-plan`.",
+      "default": "via StreamWorkloadOpt / --flink-skew-plan",
+      "example": "-- Choose Flink sink vs. PG residual boundary from writeRatePerSec, updateRatio, avgMultiplicity, readQps\n-- High write amplification + low read QPS -> keepInPg; high fanout + high read QPS -> preAggAndResidual",
+      "proved": "full",
+      "proof": [
+        "CypherLean/Materialize/StreamWorkloadOpt.lean:splitCut_sound"
+      ],
+      "verified": true,
+      "gap": ""
+    },
+    {
+      "id": "stream.multi-query-dag-fusion",
+      "support": "full",
+      "name": "Multi-query shared CDC source & subplan DAG fusion",
+      "where": [
+        "CypherLean/Materialize/StreamWorkloadOpt.lean",
+        "Main.lean:flinkSkewPlanRequest",
+        "tools/bench_flink_wave4.py"
+      ],
+      "summary": "Fuses multiple workload queries sharing the same CDC table and common filter/projection into one Flink `STATEMENT SET` with a single replication slot and shared intermediate view. Proved exact (`fuseSharedSources_sound`); measured **2.22\u00d7** faster on live Flink 2.2.1 (`1102 ms \u2192 497 ms` across 3 sinks).",
+      "conditions": "Available via `CypherLean.Materialize.StreamWorkloadOpt` and `cypher-lean --flink-skew-plan`.",
+      "default": "via StreamWorkloadOpt / --flink-skew-plan",
+      "example": "CREATE TEMPORARY VIEW paid_orders AS SELECT tenant_id, amount FROM orders WHERE status = 'paid';\nEXECUTE STATEMENT SET BEGIN\n  INSERT INTO s1 SELECT tenant_id, COUNT(*) FROM paid_orders GROUP BY tenant_id;\n  INSERT INTO s2 SELECT tenant_id, SUM(amount) FROM paid_orders GROUP BY tenant_id;\nEND;",
+      "proved": "full",
+      "proof": [
+        "CypherLean/Materialize/StreamWorkloadOpt.lean:fuseSharedSources_sound"
+      ],
+      "verified": true,
+      "gap": ""
+    },
+    {
+      "id": "stream.nondet-time-rewrite",
+      "support": "full",
+      "name": "Non-deterministic NOW() / CURRENT_DATE time-bucket rewrite",
+      "where": [
+        "CypherLean/Materialize/StreamWorkloadOpt.lean",
+        "Main.lean:flinkSkewPlanRequest",
+        "tools/bench_flink_wave4.py"
+      ],
+      "summary": "Rewrites rolling `WHERE ts >= NOW() - INTERVAL \u0394` OLTP predicates into deterministic per-bucket Flink rollups (`GROUP BY DATE_TRUNC(...)`) paired with a thin Postgres serving filter `WHERE __time_bucket >= NOW() - INTERVAL \u0394`. Proved exact (`rollingTimeBucket_sound`).",
+      "conditions": "Available via `CypherLean.Materialize.StreamWorkloadOpt` and `cypher-lean --flink-skew-plan`.",
+      "default": "via StreamWorkloadOpt / --flink-skew-plan",
+      "example": "-- Flink sink (deterministic):\nSELECT tenant_id, DATE_TRUNC('HOUR', ts) AS __time_bucket, COUNT(*) AS cnt FROM events GROUP BY tenant_id, DATE_TRUNC('HOUR', ts);\n-- Postgres serving query:\nSELECT tenant_id, SUM(cnt) FROM sink_hourly WHERE __time_bucket >= NOW() - INTERVAL '7 days' GROUP BY tenant_id;",
+      "proved": "full",
+      "proof": [
+        "CypherLean/Materialize/StreamWorkloadOpt.lean:rollingTimeBucket_sound"
+      ],
+      "verified": true,
+      "gap": ""
+    },
+    {
+      "id": "stream.fk-join-and-upsert-align",
+      "support": "full",
+      "name": "FK join elimination & upsert-key SinkUpsertMaterializer removal",
+      "where": [
+        "CypherLean/Materialize/StreamWorkloadOpt.lean",
+        "Main.lean:flinkSkewPlanRequest",
+        "tools/bench_flink_wave4.py"
+      ],
+      "summary": "Uses schema PK/FK constraints to drop redundant dimension joins before instantiating stateful Flink `Join` operators (`fkJoinElimStream_sound`; **2.63\u00d7** faster on live Flink 2.2.1: `724 ms \u2192 275 ms`) and aligns upstream changelog keys with sink PKs to drop `SinkUpsertMaterializer` (`upsertKeyAligned_eq`).",
+      "conditions": "Available via `CypherLean.Materialize.StreamWorkloadOpt` and `cypher-lean --flink-skew-plan`.",
+      "default": "via StreamWorkloadOpt / --flink-skew-plan",
+      "example": "-- Before (stateful Flink Join: 724 ms):\nSELECT o.id, t.id FROM orders o JOIN tenants t ON o.tenant_id = t.id;\n-- After (FK referential integrity + PK uniqueness: 275 ms, 2.63x):\nSELECT id, tenant_id FROM orders;",
+      "proved": "full",
+      "proof": [
+        "CypherLean/Materialize/StreamWorkloadOpt.lean:fkJoinElimStream_sound",
+        "CypherLean/Materialize/StreamWorkloadOpt.lean:upsertKeyAligned_eq"
+      ],
+      "verified": true,
+      "gap": ""
+    },
+    {
+      "id": "stream.monotonic-agg-collapse",
+      "support": "full",
+      "name": "Monotonic MIN/MAX O(N) to O(1) state collapse",
+      "where": [
+        "CypherLean/Materialize/StreamWorkloadOpt.lean",
+        "Main.lean:flinkSkewPlanRequest",
+        "tools/bench_flink_wave4.py"
+      ],
+      "summary": "Proves that on insert-only (append-only) streams, `MIN`/`MAX` can be maintained in `O(1)` scalar state (`appendOnlyMin_O1_sound`, `appendOnlyMax_O1_sound`) instead of Flink's `O(N)` historical `MapState` heap required for retracting streams.",
+      "conditions": "Available via `CypherLean.Materialize.StreamWorkloadOpt` and `cypher-lean --flink-skew-plan`.",
+      "default": "via StreamWorkloadOpt / --flink-skew-plan",
+      "example": "-- Append-only source: MIN/MAX needs only 1 scalar value per key in RocksDB state\nSELECT tenant_id, MAX(amount) AS max_amt FROM immutable_orders GROUP BY tenant_id;",
+      "proved": "full",
+      "proof": [
+        "CypherLean/Materialize/StreamWorkloadOpt.lean:appendOnlyMax_O1_sound",
+        "CypherLean/Materialize/StreamWorkloadOpt.lean:appendOnlyMin_O1_sound"
+      ],
+      "verified": true,
+      "gap": ""
+    },
+    {
+      "id": "stream.stat-hybrid-rollup",
+      "support": "full",
+      "name": "Hybrid skew-safe JSONB rollup vs. flat sink split",
+      "where": [
+        "CypherLean/Materialize/StreamWorkloadOpt.lean",
+        "Main.lean:flinkSkewPlanRequest",
+        "tools/bench_flink_wave4.py"
+      ],
+      "summary": "For ORM/GraphQL batch queries (`WHERE parent_id = ANY($ids)`), routes cold parents into a parent-keyed JSONB rollup sink (`1 PK lookup per parent`) and whale parents into a flat `(parent_id, child_id)` sink to prevent multi-MB JSONB cells. Proved bag-equivalent upon unrolling (`hybridRollup_unroll_perm`).",
+      "conditions": "Available via `CypherLean.Materialize.StreamWorkloadOpt` and `cypher-lean --flink-skew-plan`.",
+      "default": "via StreamWorkloadOpt / --flink-skew-plan",
+      "example": "-- Cold parents: JSONB array rollup per parent_id (1 PK lookup)\n-- Whale parents (heavy hitters): flat (parent_id, child_id) sink UNION ALL unrolled cold branch",
+      "proved": "full",
+      "proof": [
+        "CypherLean/Materialize/StreamWorkloadOpt.lean:hybridRollup_unroll_perm"
+      ],
+      "verified": true,
+      "gap": ""
+    },
+    {
+      "id": "stream.param-sink-lift",
+      "support": "full",
+      "name": "Parameterized sink lifting",
+      "where": [
+        "CypherLean/Materialize/StreamWorkloadOpt.lean",
+        "Main.lean:flinkSkewPlanRequest",
+        "tools/bench_flink_wave4.py"
+      ],
+      "summary": "Lifts bind parameters (`WHERE tenant_id = $1`) into extra Flink `GROUP BY` / sink PK columns so a single maintained Flink sink serves every parameter value via a PK lookup. Proved exact (`paramSinkLift_sound`); measured **2.66\u00d7** faster on live Flink 2.2.1 (`1031 ms \u2192 387 ms` for 4 jobs \u2192 1 sink).",
+      "conditions": "Available via `CypherLean.Materialize.StreamWorkloadOpt` and `cypher-lean --flink-skew-plan`.",
+      "default": "via StreamWorkloadOpt / --flink-skew-plan",
+      "example": "-- One maintained Flink sink serves all 10,000 tenant_id parameter values:\nSELECT tenant_id, COUNT(*) AS cnt FROM orders GROUP BY tenant_id;",
+      "proved": "full",
+      "proof": [
+        "CypherLean/Materialize/StreamWorkloadOpt.lean:paramSinkLift_sound"
+      ],
+      "verified": true,
+      "gap": ""
+    },
+    {
+      "id": "stream.subq-stream-lower",
+      "support": "full",
+      "name": "Correlated EXISTS / scalar subquery stream lowering",
+      "where": [
+        "CypherLean/Materialize/StreamWorkloadOpt.lean",
+        "Main.lean:flinkSkewPlanRequest",
+        "tools/bench_flink_wave4.py"
+      ],
+      "summary": "Lowers correlated `WHERE EXISTS (SELECT 1 FROM child WHERE child.pid = p.id)` into either a retraction-free keep-first `Deduplicate(pid)` semi-join (`exists_eq_dedup_semijoin`; **2.68\u00d7** faster on live Flink 2.2.1: `949 ms \u2192 354 ms`) or a keyed `COUNT(*) > 0` stream join (`exists_eq_countPos_join`).",
+      "conditions": "Available via `CypherLean.Materialize.StreamWorkloadOpt` and `cypher-lean --flink-skew-plan`.",
+      "default": "via StreamWorkloadOpt / --flink-skew-plan",
+      "example": "-- Retraction-free keep-first Deduplicate semi-join (354 ms vs 949 ms, 2.68x):\nSELECT p.id, p.name FROM tenants AS p JOIN (\n  SELECT tenant_id FROM (SELECT tenant_id, ROW_NUMBER() OVER (PARTITION BY tenant_id ORDER BY proc_time ASC) AS __rn FROM orders) WHERE __rn = 1\n) AS c ON p.id = c.tenant_id;",
+      "proved": "full",
+      "proof": [
+        "CypherLean/Materialize/StreamWorkloadOpt.lean:exists_eq_dedup_semijoin",
+        "CypherLean/Materialize/StreamWorkloadOpt.lean:exists_eq_countPos_join"
+      ],
+      "verified": true,
+      "gap": ""
     }
   ],
   "new_ids": [
@@ -4236,6 +4399,54 @@
       "category": "stream",
       "name": "Statistics-driven COUNT(DISTINCT) strategy selector",
       "description": "Select between IS NOT NULL pre-filter, hot-branch salted COUNT(DISTINCT), global split-distinct, or single-stage from nullFraction, MCVs, and NDV."
+    },
+    {
+      "id": "stream.stat-mat-cut",
+      "category": "stream",
+      "name": "Statistics-driven materialization cut placement",
+      "description": "Compares Flink streaming write amplification (`writeRate * (1 + updateRatio) * avgFanout`) against Postgres residual read cost (`readQps * rows`) to place the materialization boundary (`fullMaterialize`, `preAggAndResidual`, or `keepInPg`)."
+    },
+    {
+      "id": "stream.multi-query-dag-fusion",
+      "category": "stream",
+      "name": "Multi-query shared CDC source & subplan DAG fusion",
+      "description": "Fuses multiple workload queries sharing the same CDC table and common filter/projection into one Flink `STATEMENT SET` with a single replication slot and shared intermediate view. Proved exact (`fuseSharedSources_sound`); measured **2.22\u00d7**"
+    },
+    {
+      "id": "stream.nondet-time-rewrite",
+      "category": "stream",
+      "name": "Non-deterministic NOW() / CURRENT_DATE time-bucket rewrite",
+      "description": "Rewrites rolling `WHERE ts >= NOW() - INTERVAL \u0394` OLTP predicates into deterministic per-bucket Flink rollups (`GROUP BY DATE_TRUNC(...)`) paired with a thin Postgres serving filter `WHERE __time_bucket >= NOW() - INTERVAL \u0394`. Proved exact "
+    },
+    {
+      "id": "stream.fk-join-and-upsert-align",
+      "category": "stream",
+      "name": "FK join elimination & upsert-key SinkUpsertMaterializer removal",
+      "description": "Uses schema PK/FK constraints to drop redundant dimension joins before instantiating stateful Flink `Join` operators (`fkJoinElimStream_sound`; **2.63\u00d7** faster on live Flink 2.2.1: `724 ms \u2192 275 ms`) and aligns upstream changelog keys with"
+    },
+    {
+      "id": "stream.monotonic-agg-collapse",
+      "category": "stream",
+      "name": "Monotonic MIN/MAX O(N) to O(1) state collapse",
+      "description": "Proves that on insert-only (append-only) streams, `MIN`/`MAX` can be maintained in `O(1)` scalar state (`appendOnlyMin_O1_sound`, `appendOnlyMax_O1_sound`) instead of Flink's `O(N)` historical `MapState` heap required for retracting streams"
+    },
+    {
+      "id": "stream.stat-hybrid-rollup",
+      "category": "stream",
+      "name": "Hybrid skew-safe JSONB rollup vs. flat sink split",
+      "description": "For ORM/GraphQL batch queries (`WHERE parent_id = ANY($ids)`), routes cold parents into a parent-keyed JSONB rollup sink (`1 PK lookup per parent`) and whale parents into a flat `(parent_id, child_id)` sink to prevent multi-MB JSONB cells. "
+    },
+    {
+      "id": "stream.param-sink-lift",
+      "category": "stream",
+      "name": "Parameterized sink lifting",
+      "description": "Lifts bind parameters (`WHERE tenant_id = $1`) into extra Flink `GROUP BY` / sink PK columns so a single maintained Flink sink serves every parameter value via a PK lookup. Proved exact (`paramSinkLift_sound`); measured **2.66\u00d7** faster on "
+    },
+    {
+      "id": "stream.subq-stream-lower",
+      "category": "stream",
+      "name": "Correlated EXISTS / scalar subquery stream lowering",
+      "description": "Lowers correlated `WHERE EXISTS (SELECT 1 FROM child WHERE child.pid = p.id)` into either a retraction-free keep-first `Deduplicate(pid)` semi-join (`exists_eq_dedup_semijoin`; **2.68\u00d7** faster on live Flink 2.2.1: `949 ms \u2192 354 ms`) or a k"
     }
   ]
 }

@@ -2908,6 +2908,57 @@
       "support": "none",
       "summary": "Flink 2.2 does not automatically apply this statistics-driven streaming rewrite from MCV/write-rate/null-fraction metadata.",
       "verified": true
+    },
+    {
+      "id": "stream.stat-mat-cut",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "stream.multi-query-dag-fusion",
+      "support": "full",
+      "summary": "Flink 2.2 executes shared subplans natively inside `EXECUTE STATEMENT SET` when queries are grouped into one statement set.",
+      "verified": true,
+      "where": [
+        "flink-table-planner"
+      ]
+    },
+    {
+      "id": "stream.nondet-time-rewrite",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "stream.fk-join-and-upsert-align",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "stream.monotonic-agg-collapse",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-hybrid-rollup",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "stream.param-sink-lift",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "stream.subq-stream-lower",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
     }
   ],
   "new_ids": [

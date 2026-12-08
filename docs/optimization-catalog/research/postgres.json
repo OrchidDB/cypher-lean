@@ -3792,6 +3792,78 @@
       },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
+    },
+    {
+      "id": "stream.stat-mat-cut",
+      "support": {
+        "15": "n/a",
+        "16": "n/a"
+      },
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.multi-query-dag-fusion",
+      "support": {
+        "15": "n/a",
+        "16": "n/a"
+      },
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.nondet-time-rewrite",
+      "support": {
+        "15": "n/a",
+        "16": "n/a"
+      },
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.fk-join-and-upsert-align",
+      "support": {
+        "15": "n/a",
+        "16": "n/a"
+      },
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.monotonic-agg-collapse",
+      "support": {
+        "15": "n/a",
+        "16": "n/a"
+      },
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-hybrid-rollup",
+      "support": {
+        "15": "n/a",
+        "16": "n/a"
+      },
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.param-sink-lift",
+      "support": {
+        "15": "n/a",
+        "16": "n/a"
+      },
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.subq-stream-lower",
+      "support": {
+        "15": "n/a",
+        "16": "n/a"
+      },
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
     }
   ],
   "new_ids": [

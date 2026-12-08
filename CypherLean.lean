@@ -129,6 +129,7 @@ import CypherLean.Optimize.SkewRewrite
 import CypherLean.Optimize.StreamSkewSalting
 import CypherLean.Materialize.StreamStateOpt
 import CypherLean.Materialize.StreamStatOpt
+import CypherLean.Materialize.StreamWorkloadOpt
 import CypherLean.Optimize.Pipeline
 import CypherLean.Optimize.Hints
 import CypherLean.Proof.EndToEnd

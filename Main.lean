@@ -12,6 +12,7 @@ import CypherLean.Optimize.SkewRewrite
 import CypherLean.Optimize.StreamSkewSalting
 import CypherLean.Materialize.StreamStateOpt
 import CypherLean.Materialize.StreamStatOpt
+import CypherLean.Materialize.StreamWorkloadOpt
 import CypherLean.Optimize.QueryEquiv
 import CypherLean.Sql.PgLower
 import CypherLean.Materialize.RenderPlainPg
@@ -494,6 +495,27 @@ private def flinkSkewPlanRequest (input : String) : Except String String := do
         pure s!"SELECT {col}, COUNT(DISTINCT {distinctCol}) AS dcnt\nFROM {table}\nGROUP BY {col}"
       | .singleStage =>
         pure s!"SELECT {col}, COUNT(DISTINCT {distinctCol}) AS dcnt\nFROM {table}\nGROUP BY {col}"
+    | "stat_mat_cut" =>
+      let readQps := (wv.getObjValAs? Nat "readQps").toOption.getD 50 |>.toFloat
+      let cut := Materialize.chooseMatCut stats table col readQps 1.0
+      let cutName := match cut with
+        | .fullMaterialize => "full_materialize"
+        | .preAggAndResidual => "pre_agg_and_residual"
+        | .keepInPg => "keep_in_pg"
+      pure s!"-- mat_cut={cutName}\nSELECT {col}, COUNT(*) AS cnt FROM {table} GROUP BY {col}"
+    | "rolling_time_bucket" =>
+      let tsCol ← wv.getObjValAs? String "tsColumn"
+      let unit := (wv.getObjValAs? String "bucketUnit").toOption.getD "HOUR"
+      pure (Materialize.renderRollingTimeBucketFlinkSql table tsCol col unit)
+    | "param_sink_lift" =>
+      pure (Materialize.renderParamSinkLiftFlinkSql table col)
+    | "exists_stream_lower" =>
+      let childTable ← wv.getObjValAs? String "childTable"
+      let childKey ← wv.getObjValAs? String "childKey"
+      let selectCols := (wv.getObjValAs? String "selectCols").toOption.getD "p.*"
+      let useCount := (wv.getObjValAs? Bool "useCountAgg").toOption.getD false
+      let orderCol := (wv.getObjValAs? String "orderColumn").toOption.getD "proc_time"
+      pure (Materialize.renderExistsStreamLowerFlinkSql table childTable col childKey selectCols useCount orderCol)
     | other => throw s!"unknown flink-skew-plan mode '{other}'"
   let hintStr := match hints.hotJoinHint with
     | some h => CypherLean.Optimize.Hints.renderFlinkHintBlock [h]
