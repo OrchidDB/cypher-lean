@@ -13,6 +13,7 @@ import CypherLean.Optimize.StreamSkewSalting
 import CypherLean.Materialize.StreamStateOpt
 import CypherLean.Materialize.StreamStatOpt
 import CypherLean.Materialize.StreamWorkloadOpt
+import CypherLean.Materialize.StreamWindowAndAntiOpt
 import CypherLean.Optimize.QueryEquiv
 import CypherLean.Sql.PgLower
 import CypherLean.Materialize.RenderPlainPg
@@ -516,6 +517,28 @@ private def flinkSkewPlanRequest (input : String) : Except String String := do
       let useCount := (wv.getObjValAs? Bool "useCountAgg").toOption.getD false
       let orderCol := (wv.getObjValAs? String "orderColumn").toOption.getD "proc_time"
       pure (Materialize.renderExistsStreamLowerFlinkSql table childTable col childKey selectCols useCount orderCol)
+    | "window_tvf_hop" =>
+      let tsCol ← wv.getObjValAs? String "tsColumn"
+      let slideInt ← wv.getObjValAs? String "slideInterval"
+      let sizeInt ← wv.getObjValAs? String "sizeInterval"
+      pure (Materialize.renderWindowTvfHopFlinkSql table tsCol col slideInt sizeInt)
+    | "not_exists_zero_count" =>
+      let childTable ← wv.getObjValAs? String "childTable"
+      let childKey ← wv.getObjValAs? String "childKey"
+      let selectCols := (wv.getObjValAs? String "selectCols").toOption.getD "p.*"
+      pure (Materialize.renderNotExistsZeroCountFlinkSql table childTable col childKey selectCols)
+    | "union_distinct_dedup" =>
+      let tableB ← wv.getObjValAs? String "tableB"
+      let orderCol := (wv.getObjValAs? String "orderColumn").toOption.getD "proc_time"
+      let selectCols := (wv.getObjValAs? String "selectCols").toOption.getD "*"
+      pure (Materialize.renderUnionDistinctDedupFlinkSql table tableB col orderCol selectCols)
+    | "or_join_split" =>
+      let rightTable ← wv.getObjValAs? String "rightTable"
+      let k1R ← wv.getObjValAs? String "k1R"
+      let k2L ← wv.getObjValAs? String "k2L"
+      let k2R ← wv.getObjValAs? String "k2R"
+      let selectCols := (wv.getObjValAs? String "selectCols").toOption.getD "l.*, r.*"
+      pure (Materialize.renderOrJoinSplitFlinkSql table rightTable col k1R k2L k2R selectCols)
     | other => throw s!"unknown flink-skew-plan mode '{other}'"
   let hintStr := match hints.hotJoinHint with
     | some h => CypherLean.Optimize.Hints.renderFlinkHintBlock [h]

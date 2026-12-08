@@ -2959,6 +2959,42 @@
       "support": "none",
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
+    },
+    {
+      "id": "stream.window-tvf-pane-share",
+      "support": "full",
+      "summary": "Supported natively in Flink 2.2 when written using Window TVF (`TABLE(HOP(...))`) or `FOR SYSTEM_TIME AS OF`.",
+      "verified": true,
+      "where": [
+        "flink-table-planner"
+      ]
+    },
+    {
+      "id": "stream.anti-join-zero-count",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "stream.union-distinct-dedup",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "stream.or-join-to-union",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "stream.temporal-versioned-join",
+      "support": "full",
+      "summary": "Supported natively in Flink 2.2 when written using Window TVF (`TABLE(HOP(...))`) or `FOR SYSTEM_TIME AS OF`.",
+      "verified": true,
+      "where": [
+        "flink-table-planner"
+      ]
     }
   ],
   "new_ids": [

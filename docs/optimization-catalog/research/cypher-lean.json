@@ -4235,6 +4235,106 @@
       ],
       "verified": true,
       "gap": ""
+    },
+    {
+      "id": "stream.window-tvf-pane-share",
+      "support": "full",
+      "name": "Window TVF pane sharing for overlapping hopping windows",
+      "where": [
+        "CypherLean/Materialize/StreamWindowAndAntiOpt.lean",
+        "Main.lean:flinkSkewPlanRequest",
+        "tools/bench_flink_wave5.py"
+      ],
+      "summary": "Rewrites overlapping hopping/sliding windows into Flink Window TVF (`TABLE(HOP(...))`) pane-shared aggregation, updating 1 disjoint pane per row instead of `W / S` overlapping window states. Proved exact (`hopWindow_eq_paneSum`).",
+      "conditions": "Available via `CypherLean.Materialize.StreamWindowAndAntiOpt` and `cypher-lean --flink-skew-plan`.",
+      "default": "via StreamWindowAndAntiOpt / --flink-skew-plan",
+      "example": "SELECT tenant_id, window_start, window_end, COUNT(*) AS cnt\nFROM TABLE(HOP(TABLE events_ts, DESCRIPTOR(ts), INTERVAL '10' SECOND, INTERVAL '60' SECOND))\nGROUP BY tenant_id, window_start, window_end;",
+      "proved": "full",
+      "proof": [
+        "CypherLean/Materialize/StreamWindowAndAntiOpt.lean:hopWindow_eq_paneSum"
+      ],
+      "verified": true,
+      "gap": ""
+    },
+    {
+      "id": "stream.anti-join-zero-count",
+      "support": "full",
+      "name": "Streaming NOT EXISTS anti-join via keyed zero-count",
+      "where": [
+        "CypherLean/Materialize/StreamWindowAndAntiOpt.lean",
+        "Main.lean:flinkSkewPlanRequest",
+        "tools/bench_flink_wave5.py"
+      ],
+      "summary": "Lowers correlated `NOT EXISTS` on updating CDC streams into a keyed `COUNT(*)` aggregate + `LEFT JOIN ... WHERE COALESCE(__cnt, 0) = 0`, coalescing child insert/delete churn into `0 <-> >0` transitions. Proved exact (`notExists_eq_zeroCount_leftJoin`).",
+      "conditions": "Available via `CypherLean.Materialize.StreamWindowAndAntiOpt` and `cypher-lean --flink-skew-plan`.",
+      "default": "via StreamWindowAndAntiOpt / --flink-skew-plan",
+      "example": "SELECT p.id, p.name FROM tenants AS p\nLEFT JOIN (SELECT tenant_id, COUNT(*) AS __cnt FROM orders GROUP BY tenant_id) AS c ON p.id = c.tenant_id\nWHERE COALESCE(c.__cnt, 0) = 0;",
+      "proved": "full",
+      "proof": [
+        "CypherLean/Materialize/StreamWindowAndAntiOpt.lean:notExists_eq_zeroCount_leftJoin"
+      ],
+      "verified": true,
+      "gap": ""
+    },
+    {
+      "id": "stream.union-distinct-dedup",
+      "support": "full",
+      "name": "Streaming UNION DISTINCT to keep-first Deduplicate",
+      "where": [
+        "CypherLean/Materialize/StreamWindowAndAntiOpt.lean",
+        "Main.lean:flinkSkewPlanRequest",
+        "tools/bench_flink_wave5.py"
+      ],
+      "summary": "Rewrites `A UNION B` (distinct) on key-determined append-only streams into `UNION ALL` + retraction-free keep-first `Deduplicate(key)`. Proved exact (`unionDistinct_eq_dedupKeepFirst_perm`); measured **1.50\u00d7** faster on live Apache Flink 2.2.1 (`763 ms \u2192 508 ms`).",
+      "conditions": "Available via `CypherLean.Materialize.StreamWindowAndAntiOpt` and `cypher-lean --flink-skew-plan`.",
+      "default": "via StreamWindowAndAntiOpt / --flink-skew-plan",
+      "example": "SELECT id, payload FROM (\n  SELECT *, ROW_NUMBER() OVER (PARTITION BY id ORDER BY proc_time ASC) AS __rn\n  FROM (SELECT * FROM stream_a UNION ALL SELECT * FROM stream_b)\n) WHERE __rn = 1;",
+      "proved": "full",
+      "proof": [
+        "CypherLean/Materialize/StreamWindowAndAntiOpt.lean:unionDistinct_eq_dedupKeepFirst_perm"
+      ],
+      "verified": true,
+      "gap": ""
+    },
+    {
+      "id": "stream.or-join-to-union",
+      "support": "full",
+      "name": "Streaming OR-predicate join to parallel UNION ALL equi-joins",
+      "where": [
+        "CypherLean/Materialize/StreamWindowAndAntiOpt.lean",
+        "Main.lean:flinkSkewPlanRequest",
+        "tools/bench_flink_wave5.py"
+      ],
+      "summary": "Splits an `O(N^2)` non-equi `a.k1 = b.k1 OR a.k2 = b.k2` streaming join (which forces `parallelism=1` nested-loop in Flink) into two disjoint parallel hash-partitioned equi-joins. Proved unconditionally bag-equivalent (`orJoin_split_perm`); measured **12.02\u00d7** faster on live Apache Flink 2.2.1 (`2910 ms \u2192 242 ms`).",
+      "conditions": "Available via `CypherLean.Materialize.StreamWindowAndAntiOpt` and `cypher-lean --flink-skew-plan`.",
+      "default": "via StreamWindowAndAntiOpt / --flink-skew-plan",
+      "example": "SELECT l.id, r.id FROM left_or AS l JOIN right_or AS r ON l.k1 = r.k1\nUNION ALL\nSELECT l.id, r.id FROM left_or AS l JOIN right_or AS r ON l.k2 = r.k2\nWHERE l.k1 <> r.k1 OR l.k1 IS NULL OR r.k1 IS NULL;",
+      "proved": "full",
+      "proof": [
+        "CypherLean/Materialize/StreamWindowAndAntiOpt.lean:orJoin_split_perm"
+      ],
+      "verified": true,
+      "gap": ""
+    },
+    {
+      "id": "stream.temporal-versioned-join",
+      "support": "full",
+      "name": "Versioned temporal join future-insert stability",
+      "where": [
+        "CypherLean/Materialize/StreamWindowAndAntiOpt.lean",
+        "Main.lean:flinkSkewPlanRequest",
+        "tools/bench_flink_wave5.py"
+      ],
+      "summary": "Converts stream-to-dimension joins into point-in-time versioned temporal joins (`FOR SYSTEM_TIME AS OF l.ts`), proving that lookups at `eventTs` are invariant to future dimension updates (`temporalVersion_stable_under_future`) and eliminate retroactive retraction storms.",
+      "conditions": "Available via `CypherLean.Materialize.StreamWindowAndAntiOpt` and `cypher-lean --flink-skew-plan`.",
+      "default": "via StreamWindowAndAntiOpt / --flink-skew-plan",
+      "example": "SELECT o.id, o.amount * r.rate FROM orders AS o\nJOIN currency_rates FOR SYSTEM_TIME AS OF o.order_time AS r ON o.currency = r.currency;",
+      "proved": "full",
+      "proof": [
+        "CypherLean/Materialize/StreamWindowAndAntiOpt.lean:temporalVersion_stable_under_future"
+      ],
+      "verified": true,
+      "gap": ""
     }
   ],
   "new_ids": [
@@ -4447,6 +4547,36 @@
       "category": "stream",
       "name": "Correlated EXISTS / scalar subquery stream lowering",
       "description": "Lowers correlated `WHERE EXISTS (SELECT 1 FROM child WHERE child.pid = p.id)` into either a retraction-free keep-first `Deduplicate(pid)` semi-join (`exists_eq_dedup_semijoin`; **2.68\u00d7** faster on live Flink 2.2.1: `949 ms \u2192 354 ms`) or a k"
+    },
+    {
+      "id": "stream.window-tvf-pane-share",
+      "category": "stream",
+      "name": "Window TVF pane sharing for overlapping hopping windows",
+      "description": "Rewrites overlapping hopping/sliding windows into Flink Window TVF (`TABLE(HOP(...))`) pane-shared aggregation, updating 1 disjoint pane per row instead of `W / S` overlapping window states. Proved exact (`hopWindow_eq_paneSum`)."
+    },
+    {
+      "id": "stream.anti-join-zero-count",
+      "category": "stream",
+      "name": "Streaming NOT EXISTS anti-join via keyed zero-count",
+      "description": "Lowers correlated `NOT EXISTS` on updating CDC streams into a keyed `COUNT(*)` aggregate + `LEFT JOIN ... WHERE COALESCE(__cnt, 0) = 0`, coalescing child insert/delete churn into `0 <-> >0` transitions. Proved exact (`notExists_eq_zeroCount"
+    },
+    {
+      "id": "stream.union-distinct-dedup",
+      "category": "stream",
+      "name": "Streaming UNION DISTINCT to keep-first Deduplicate",
+      "description": "Rewrites `A UNION B` (distinct) on key-determined append-only streams into `UNION ALL` + retraction-free keep-first `Deduplicate(key)`. Proved exact (`unionDistinct_eq_dedupKeepFirst_perm`); measured **1.50\u00d7** faster on live Apache Flink 2."
+    },
+    {
+      "id": "stream.or-join-to-union",
+      "category": "stream",
+      "name": "Streaming OR-predicate join to parallel UNION ALL equi-joins",
+      "description": "Splits an `O(N^2)` non-equi `a.k1 = b.k1 OR a.k2 = b.k2` streaming join (which forces `parallelism=1` nested-loop in Flink) into two disjoint parallel hash-partitioned equi-joins. Proved unconditionally bag-equivalent (`orJoin_split_perm`);"
+    },
+    {
+      "id": "stream.temporal-versioned-join",
+      "category": "stream",
+      "name": "Versioned temporal join future-insert stability",
+      "description": "Converts stream-to-dimension joins into point-in-time versioned temporal joins (`FOR SYSTEM_TIME AS OF l.ts`), proving that lookups at `eventTs` are invariant to future dimension updates (`temporalVersion_stable_under_future`) and eliminate"
     }
   ]
 }

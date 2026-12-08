@@ -3864,6 +3864,51 @@
       },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
+    },
+    {
+      "id": "stream.window-tvf-pane-share",
+      "support": {
+        "15": "n/a",
+        "16": "n/a"
+      },
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.anti-join-zero-count",
+      "support": {
+        "15": "n/a",
+        "16": "n/a"
+      },
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.union-distinct-dedup",
+      "support": {
+        "15": "n/a",
+        "16": "n/a"
+      },
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.or-join-to-union",
+      "support": {
+        "15": "n/a",
+        "16": "n/a"
+      },
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.temporal-versioned-join",
+      "support": {
+        "15": "n/a",
+        "16": "n/a"
+      },
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
     }
   ],
   "new_ids": [

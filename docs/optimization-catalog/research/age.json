@@ -1923,6 +1923,36 @@
       "support": "n/a",
       "summary": "AGE has no continuous-query planner in the reviewed extension.",
       "verified": true
+    },
+    {
+      "id": "stream.window-tvf-pane-share",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
+    },
+    {
+      "id": "stream.anti-join-zero-count",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
+    },
+    {
+      "id": "stream.union-distinct-dedup",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
+    },
+    {
+      "id": "stream.or-join-to-union",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
+    },
+    {
+      "id": "stream.temporal-versioned-join",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
     }
   ],
   "new_ids": []
