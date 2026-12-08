@@ -127,6 +127,7 @@ import CypherLean.Optimize.EagerGroupingWinSetOp
 import CypherLean.Optimize.CandidateKeys
 import CypherLean.Optimize.SkewRewrite
 import CypherLean.Optimize.StreamSkewSalting
+import CypherLean.Materialize.StreamStateOpt
 import CypherLean.Optimize.Pipeline
 import CypherLean.Optimize.Hints
 import CypherLean.Proof.EndToEnd

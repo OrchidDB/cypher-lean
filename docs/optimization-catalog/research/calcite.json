@@ -2899,6 +2899,36 @@
       "support": "none",
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
+    },
+    {
+      "id": "stream.skew-salted-minibatch",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "stream.noop-update-filter",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "stream.join-state-prune",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "stream.interval-join-convert",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
+    },
+    {
+      "id": "stream.dedup-append-fast",
+      "support": "none",
+      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
+      "verified": true
     }
   ],
   "new_ids": [

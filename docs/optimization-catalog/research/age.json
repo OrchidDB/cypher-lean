@@ -1815,6 +1815,36 @@
       "support": "n/a",
       "summary": "AGE has no continuous-query planner in the reviewed extension.",
       "verified": true
+    },
+    {
+      "id": "stream.skew-salted-minibatch",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
+    },
+    {
+      "id": "stream.noop-update-filter",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
+    },
+    {
+      "id": "stream.join-state-prune",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
+    },
+    {
+      "id": "stream.interval-join-convert",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
+    },
+    {
+      "id": "stream.dedup-append-fast",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
     }
   ],
   "new_ids": []

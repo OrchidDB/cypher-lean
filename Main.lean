@@ -10,6 +10,7 @@ import CypherLean.SExpr
 import CypherLean.Optimize.Cost
 import CypherLean.Optimize.SkewRewrite
 import CypherLean.Optimize.StreamSkewSalting
+import CypherLean.Materialize.StreamStateOpt
 import CypherLean.Optimize.QueryEquiv
 import CypherLean.Sql.PgLower
 import CypherLean.Materialize.RenderPlainPg
@@ -410,6 +411,8 @@ private def flinkSkewPlanRequest (input : String) : Except String String := do
     | _ => "NULL"
   let hints := Sql.chooseSkewBranchHints stats table col
     ((wv.getObjValAs? String "rightAlias").toOption) isBatch buckets {}
+  let mbCfg := Materialize.chooseMiniBatchConfig stats table col (mode == "salted_agg") {}
+  let mbSets := Materialize.renderMiniBatchFlinkSets mbCfg
   let sql ← match mode with
     | "salted_agg" =>
       let saltCol := (wv.getObjValAs? String "saltColumn").toOption.getD "id"
@@ -423,7 +426,29 @@ private def flinkSkewPlanRequest (input : String) : Except String String := do
       let saltCol := (wv.getObjValAs? String "saltColumn").toOption.getD "id"
       let selectCols := (wv.getObjValAs? String "selectCols").toOption.getD "l.*, r.*"
       pure (Sql.renderSaltedSkewJoinFlinkSql table rightTable col rightKey saltCol selectCols hotLits buckets)
-    | other => throw s!"unknown flink-skew-plan mode '{other}' (expected salted_agg | salted_distinct | salted_join)"
+    | "join_state_prune" =>
+      let rightTable ← wv.getObjValAs? String "rightTable"
+      let rightKey ← wv.getObjValAs? String "rightKey"
+      let leftCols ← wv.getObjValAs? (List String) "leftCols"
+      let rightCols ← wv.getObjValAs? (List String) "rightCols"
+      let selectCols := (wv.getObjValAs? String "selectCols").toOption.getD "l.*, r.*"
+      let lFilt := (wv.getObjValAs? String "leftFilter").toOption
+      let rFilt := (wv.getObjValAs? String "rightFilter").toOption
+      pure (Materialize.renderJoinStatePruneFlinkSql table rightTable col rightKey leftCols rightCols selectCols lFilt rFilt)
+    | "interval_join" =>
+      let rightTable ← wv.getObjValAs? String "rightTable"
+      let rightKey ← wv.getObjValAs? String "rightKey"
+      let leftTs ← wv.getObjValAs? String "leftTs"
+      let rightTs ← wv.getObjValAs? String "rightTs"
+      let loInt ← wv.getObjValAs? String "loInterval"
+      let hiInt ← wv.getObjValAs? String "hiInterval"
+      let selectCols := (wv.getObjValAs? String "selectCols").toOption.getD "l.*, r.*"
+      pure (Materialize.renderIntervalJoinFlinkSql table rightTable col rightKey leftTs rightTs selectCols loInt hiInt)
+    | "keep_first_dedup" =>
+      let orderCol ← wv.getObjValAs? String "orderColumn"
+      let selectCols := (wv.getObjValAs? String "selectCols").toOption.getD "*"
+      pure (Materialize.renderKeepFirstDedupFlinkSql table col orderCol selectCols)
+    | other => throw s!"unknown flink-skew-plan mode '{other}'"
   let hintStr := match hints.hotJoinHint with
     | some h => CypherLean.Optimize.Hints.renderFlinkHintBlock [h]
     | none => ""
@@ -432,6 +457,7 @@ private def flinkSkewPlanRequest (input : String) : Except String String := do
     ("hotKeys", toWire hotLits),
     ("buckets", toWire hints.saltBuckets),
     ("hotJoinHint", .str hintStr),
+    ("miniBatchSets", toWire mbSets),
     ("stateTtlMs", match hints.stateTtlMs with | some t => toWire t | none => .null),
     ("sql", .str sql)
   ]))

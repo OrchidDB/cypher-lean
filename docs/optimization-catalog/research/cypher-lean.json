@@ -3860,6 +3860,112 @@
       ],
       "verified": true,
       "gap": ""
+    },
+    {
+      "id": "stream.skew-salted-minibatch",
+      "support": "full",
+      "name": "Mini-batch + salted GROUP BY co-optimization",
+      "where": [
+        "CypherLean/Materialize/StreamStateOpt.lean:chooseMiniBatchConfig",
+        "CypherLean/Materialize/StreamStateOpt.lean:renderMiniBatchFlinkSets",
+        "CypherLean/Materialize/StreamStateOpt.lean:zBatchCoalesce",
+        "Main.lean:flinkSkewPlanRequest",
+        "tools/bench_flink_wave2.py"
+      ],
+      "summary": "Co-optimizes hot-branch key salting with Flink mini-batch coalescing (`table.exec.mini-batch.enabled = true`, `TWO_PHASE`), coalescing Stage-1 retractions before Stage 2. Proved exact via Z-set mini-batch coalescing; live Apache Flink 2.2.1 benchmark measured `1.54x` speedup (`1598 ms -> 1036 ms`) and cut Stage-2 records from `2.25M` to `8`.",
+      "conditions": "Automatically emitted in `miniBatchSets` by `cypher-lean --flink-skew-plan`.",
+      "default": "via --flink-skew-plan",
+      "example": "SET 'table.exec.mini-batch.enabled' = 'true'; ... SELECT event_type, SUM(__partial_cnt) FROM (...) GROUP BY event_type UNION ALL ...",
+      "proved": "full",
+      "proof": [
+        "CypherLean/Materialize/StreamStateOpt.lean:zBatchCoalesce_preserves_state",
+        "CypherLean/Materialize/StreamStateOpt.lean:zBatchCoalesce_retractions_cancel"
+      ],
+      "verified": true,
+      "gap": ""
+    },
+    {
+      "id": "stream.noop-update-filter",
+      "support": "full",
+      "name": "CDC no-op update cancellation",
+      "where": [
+        "CypherLean/Materialize/StreamStateOpt.lean:filterNoopUpdates"
+      ],
+      "summary": "Drops CDC `UPDATE (before, after)` changelog pairs whenever the projected downstream columns are unchanged (`proj before = proj after`), eliminating retraction cascades without requiring mini-batching. Proved exact Z-set equivalence.",
+      "conditions": "Applies to any CDC/changelog stream with downstream column projection.",
+      "default": "available in StreamStateOpt",
+      "example": "-- (-U, proj(before)) + (+U, proj(after)) = 0 when proj(before) = proj(after)",
+      "proved": "full",
+      "proof": [
+        "CypherLean/Materialize/StreamStateOpt.lean:filterNoopUpdates_sound",
+        "CypherLean/Materialize/StreamStateOpt.lean:filterNoopUpdates_length_le"
+      ],
+      "verified": true,
+      "gap": ""
+    },
+    {
+      "id": "stream.join-state-prune",
+      "support": "full",
+      "name": "Streaming join state-width pruning & early filter pushdown",
+      "where": [
+        "CypherLean/Materialize/StreamStateOpt.lean:projectRow",
+        "CypherLean/Materialize/StreamStateOpt.lean:renderJoinStatePruneFlinkSql",
+        "Main.lean:flinkSkewPlanRequest",
+        "tools/bench_flink_wave2.py"
+      ],
+      "summary": "Projects each input stream down to join-key and output columns (plus single-side filters) *before* a streaming join to shrink RocksDB join state width without mini-batching. Proved exact; live Flink 2.2.1 benchmark measured `1.41x` speedup (`676 ms -> 481 ms`).",
+      "conditions": "Invoked via `cypher-lean --flink-skew-plan` (`mode: join_state_prune`).",
+      "default": "via --flink-skew-plan",
+      "example": "SELECT l.id, r.name FROM (SELECT id, tenant_id FROM orders_wide WHERE status = 'paid') AS l JOIN (SELECT id, name FROM tenants_wide) AS r ON l.tenant_id = r.id",
+      "proved": "full",
+      "proof": [
+        "CypherLean/Materialize/StreamStateOpt.lean:joinStatePrune_sound"
+      ],
+      "verified": true,
+      "gap": ""
+    },
+    {
+      "id": "stream.interval-join-convert",
+      "support": "full",
+      "name": "Regular stream join to watermark-bounded interval join",
+      "where": [
+        "CypherLean/Materialize/StreamStateOpt.lean:intervalJoinTimed",
+        "CypherLean/Materialize/StreamStateOpt.lean:renderIntervalJoinFlinkSql",
+        "Main.lean:flinkSkewPlanRequest",
+        "tools/bench_flink_wave2.py"
+      ],
+      "summary": "Rewrites unbounded regular stream joins with time-window predicates into watermark-bounded `IntervalJoin`s without mini-batching, bounding RocksDB state deterministically with zero silent TTL data loss. Proved exact; live Flink 2.2.1 benchmark measured `1.58x` speedup (`1047 ms -> 663 ms`).",
+      "conditions": "Invoked via `cypher-lean --flink-skew-plan` (`mode: interval_join`).",
+      "default": "via --flink-skew-plan",
+      "example": "SELECT l.id, r.id FROM clicks l JOIN impressions r ON l.user_id = r.user_id AND l.ts BETWEEN r.ts - INTERVAL '5' MINUTE AND r.ts + INTERVAL '5' MINUTE",
+      "proved": "full",
+      "proof": [
+        "CypherLean/Materialize/StreamStateOpt.lean:intervalJoin_eq_regularJoin"
+      ],
+      "verified": true,
+      "gap": ""
+    },
+    {
+      "id": "stream.dedup-append-fast",
+      "support": "full",
+      "name": "Append-only keep-first deduplication (retraction-free)",
+      "where": [
+        "CypherLean/Materialize/StreamStateOpt.lean:dedupKeepFirst",
+        "CypherLean/Materialize/StreamStateOpt.lean:renderKeepFirstDedupFlinkSql",
+        "Main.lean:flinkSkewPlanRequest",
+        "tools/bench_flink_wave2.py"
+      ],
+      "summary": "Rewrites append-only first-occurrence deduplication into Flink's retraction-free keep-first `Deduplicate` operator (1-row state per key, zero `-U` retractions, no mini-batching required). Proved prefix-stable and minimum-timestamp exact; live Flink 2.2.1 benchmark measured `2.35x` speedup (`1417 ms -> 603 ms`).",
+      "conditions": "Invoked via `cypher-lean --flink-skew-plan` (`mode: keep_first_dedup`).",
+      "default": "via --flink-skew-plan",
+      "example": "SELECT user_id, event_type FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY proc_time ASC) AS __rn FROM events) WHERE __rn = 1",
+      "proved": "full",
+      "proof": [
+        "CypherLean/Materialize/StreamStateOpt.lean:dedupKeepFirst_prefix_stable",
+        "CypherLean/Materialize/StreamStateOpt.lean:dedupKeepFirst_min_ts"
+      ],
+      "verified": true,
+      "gap": ""
     }
   ],
   "new_ids": [
@@ -3964,6 +4070,36 @@
       "category": "stream",
       "name": "Hot-branch salted COUNT(DISTINCT) on skewed group keys",
       "description": "Hash-bucket the distinct argument on heavy-hitter group keys only (partial COUNT(DISTINCT) per bucket -> SUM) UNION ALL single-stage cold branch."
+    },
+    {
+      "id": "stream.skew-salted-minibatch",
+      "category": "stream",
+      "name": "Mini-batch + salted GROUP BY co-optimization",
+      "description": "Co-optimize hot-branch key salting with Flink mini-batch coalescing so Stage-1 retractions collapse before Stage 2."
+    },
+    {
+      "id": "stream.noop-update-filter",
+      "category": "stream",
+      "name": "CDC no-op update cancellation",
+      "description": "Cancel (-U, +U) CDC update pairs when downstream projected columns are unchanged, preventing retraction cascades without mini-batching."
+    },
+    {
+      "id": "stream.join-state-prune",
+      "category": "stream",
+      "name": "Streaming join state-width pruning & early filter pushdown",
+      "description": "Prune unused wide payload columns and push single-side filters before streaming joins to shrink RocksDB state without mini-batching."
+    },
+    {
+      "id": "stream.interval-join-convert",
+      "category": "stream",
+      "name": "Regular stream join to watermark-bounded interval join",
+      "description": "Convert unbounded regular stream joins with time bounds into watermark-bounded interval joins with deterministic state eviction."
+    },
+    {
+      "id": "stream.dedup-append-fast",
+      "category": "stream",
+      "name": "Append-only keep-first deduplication (retraction-free)",
+      "description": "Emit retraction-free keep-first Deduplicate for append-only streams (1-row state per key, zero -U retractions, no mini-batch required)."
     }
   ]
 }

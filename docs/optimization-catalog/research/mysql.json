@@ -2764,6 +2764,36 @@
       "support": "n/a",
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
+    },
+    {
+      "id": "stream.skew-salted-minibatch",
+      "support": "n/a",
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.noop-update-filter",
+      "support": "n/a",
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.join-state-prune",
+      "support": "n/a",
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.interval-join-convert",
+      "support": "n/a",
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.dedup-append-fast",
+      "support": "n/a",
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
     }
   ],
   "new_ids": [

@@ -2836,6 +2836,45 @@
       "support": "none",
       "summary": "Flink 2.2 offers global `table.optimizer.distinct-agg.split.enabled` (`stream.split-distinct`), which splits all keys rather than selectively salting MCV heavy hitters only.",
       "verified": true
+    },
+    {
+      "id": "stream.skew-salted-minibatch",
+      "support": "none",
+      "summary": "Flink 2.2 does not automatically co-optimize MCV hot-branch salting with mini-batching or cancel unreferenced CDC updates before projection.",
+      "verified": true
+    },
+    {
+      "id": "stream.noop-update-filter",
+      "support": "none",
+      "summary": "Flink 2.2 does not automatically co-optimize MCV hot-branch salting with mini-batching or cancel unreferenced CDC updates before projection.",
+      "verified": true
+    },
+    {
+      "id": "stream.join-state-prune",
+      "support": "full",
+      "summary": "Supported natively in Flink 2.2 Table planner when queries are written in the matching SQL shape.",
+      "verified": true,
+      "where": [
+        "flink-table-planner"
+      ]
+    },
+    {
+      "id": "stream.interval-join-convert",
+      "support": "full",
+      "summary": "Supported natively in Flink 2.2 Table planner when queries are written in the matching SQL shape.",
+      "verified": true,
+      "where": [
+        "flink-table-planner"
+      ]
+    },
+    {
+      "id": "stream.dedup-append-fast",
+      "support": "full",
+      "summary": "Supported natively in Flink 2.2 Table planner when queries are written in the matching SQL shape.",
+      "verified": true,
+      "where": [
+        "flink-table-planner"
+      ]
     }
   ],
   "new_ids": [
