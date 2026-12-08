@@ -2794,6 +2794,36 @@
       "support": "n/a",
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
+    },
+    {
+      "id": "stream.stat-join-order",
+      "support": "n/a",
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-window-topn",
+      "support": "n/a",
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-preagg-lookup",
+      "support": "n/a",
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-join-ttl",
+      "support": "n/a",
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-distinct-strategy",
+      "support": "n/a",
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
     }
   ],
   "new_ids": [

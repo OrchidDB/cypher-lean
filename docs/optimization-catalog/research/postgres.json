@@ -3747,6 +3747,51 @@
       },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
+    },
+    {
+      "id": "stream.stat-join-order",
+      "support": {
+        "15": "n/a",
+        "16": "n/a"
+      },
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-window-topn",
+      "support": {
+        "15": "n/a",
+        "16": "n/a"
+      },
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-preagg-lookup",
+      "support": {
+        "15": "n/a",
+        "16": "n/a"
+      },
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-join-ttl",
+      "support": {
+        "15": "n/a",
+        "16": "n/a"
+      },
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-distinct-strategy",
+      "support": {
+        "15": "n/a",
+        "16": "n/a"
+      },
+      "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
+      "verified": true
     }
   ],
   "new_ids": [

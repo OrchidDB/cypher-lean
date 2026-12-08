@@ -2070,6 +2070,36 @@
       "support": "n/a",
       "summary": "The reviewed embedded graph planner has no continuous-query planning layer.",
       "verified": true
+    },
+    {
+      "id": "stream.stat-join-order",
+      "support": "n/a",
+      "summary": "The reviewed embedded graph planner has no continuous-query planning layer.",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-window-topn",
+      "support": "n/a",
+      "summary": "The reviewed embedded graph planner has no continuous-query planning layer.",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-preagg-lookup",
+      "support": "n/a",
+      "summary": "The reviewed embedded graph planner has no continuous-query planning layer.",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-join-ttl",
+      "support": "n/a",
+      "summary": "The reviewed embedded graph planner has no continuous-query planning layer.",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-distinct-strategy",
+      "support": "n/a",
+      "summary": "The reviewed embedded graph planner has no continuous-query planning layer.",
+      "verified": true
     }
   ],
   "new_ids": []

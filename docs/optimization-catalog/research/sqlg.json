@@ -1949,6 +1949,36 @@
       "support": "n/a",
       "summary": "Sqlg optimizes transactional graph traversals and has no continuous-query planner.",
       "verified": true
+    },
+    {
+      "id": "stream.stat-join-order",
+      "support": "n/a",
+      "summary": "Sqlg optimizes transactional graph traversals and has no continuous-query planner.",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-window-topn",
+      "support": "n/a",
+      "summary": "Sqlg optimizes transactional graph traversals and has no continuous-query planner.",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-preagg-lookup",
+      "support": "n/a",
+      "summary": "Sqlg optimizes transactional graph traversals and has no continuous-query planner.",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-join-ttl",
+      "support": "n/a",
+      "summary": "Sqlg optimizes transactional graph traversals and has no continuous-query planner.",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-distinct-strategy",
+      "support": "n/a",
+      "summary": "Sqlg optimizes transactional graph traversals and has no continuous-query planner.",
+      "verified": true
     }
   ],
   "new_ids": []

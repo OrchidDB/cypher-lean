@@ -2875,6 +2875,39 @@
       "where": [
         "flink-table-planner"
       ]
+    },
+    {
+      "id": "stream.stat-join-order",
+      "support": "none",
+      "summary": "Flink 2.2 does not automatically apply this statistics-driven streaming rewrite from MCV/write-rate/null-fraction metadata.",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-window-topn",
+      "support": "none",
+      "summary": "Flink 2.2 does not automatically apply this statistics-driven streaming rewrite from MCV/write-rate/null-fraction metadata.",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-preagg-lookup",
+      "support": "none",
+      "summary": "Flink 2.2 does not automatically apply this statistics-driven streaming rewrite from MCV/write-rate/null-fraction metadata.",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-join-ttl",
+      "support": "partial",
+      "summary": "Flink 2.2 executes user-supplied `/*+ STATE_TTL(...) */` hints, but does not automatically derive asymmetric per-side TTLs from table write-rate statistics.",
+      "verified": true,
+      "where": [
+        "flink-table-planner"
+      ]
+    },
+    {
+      "id": "stream.stat-distinct-strategy",
+      "support": "none",
+      "summary": "Flink 2.2 does not automatically apply this statistics-driven streaming rewrite from MCV/write-rate/null-fraction metadata.",
+      "verified": true
     }
   ],
   "new_ids": [

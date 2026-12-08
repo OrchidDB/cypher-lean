@@ -3966,6 +3966,112 @@
       ],
       "verified": true,
       "gap": ""
+    },
+    {
+      "id": "stream.stat-join-order",
+      "support": "full",
+      "name": "Statistics-driven retraction-amplification streaming join ordering",
+      "where": [
+        "CypherLean/Materialize/StreamStatOpt.lean:streamJoinEdgeCost",
+        "CypherLean/Materialize/StreamStatOpt.lean:chooseThreeWayStreamJoinOrder",
+        "Main.lean:flinkSkewPlanRequest",
+        "tools/bench_flink_wave3.py"
+      ],
+      "summary": "Scores streaming join orders using `Statistics` (`rows`, `writeRatePerSec`, `updateRatio`, `avgMultiplicity`) to minimize RocksDB state + retraction amplification. Proved exact (`threeWayJoin_assoc_eq`); live Apache Flink 2.2.1 benchmark measured `1.72x` speedup (`901 ms -> 524 ms`).",
+      "conditions": "Invoked via `cypher-lean --flink-skew-plan` (`mode: stat_join_order`).",
+      "default": "via --flink-skew-plan",
+      "example": "SELECT a.id, c.name FROM orders a JOIN (items b JOIN categories c ON b.cat_id = c.id) ON a.item_id = b.id",
+      "proved": "full",
+      "proof": [
+        "CypherLean/Materialize/StreamStatOpt.lean:threeWayJoin_assoc_eq"
+      ],
+      "verified": true,
+      "gap": ""
+    },
+    {
+      "id": "stream.stat-window-topn",
+      "support": "full",
+      "name": "Statistics-driven two-stage salted Window Top-N",
+      "where": [
+        "CypherLean/Materialize/StreamStatOpt.lean:chooseWindowTopNPlan",
+        "CypherLean/Materialize/StreamStatOpt.lean:renderTwoStageTopNFlinkSql",
+        "Main.lean:flinkSkewPlanRequest",
+        "tools/bench_flink_wave3.py"
+      ],
+      "summary": "Uses `Statistics` (`rows`, `distinct`, `skewRatio`) to decide when `ROW_NUMBER() ... <= K` should split into Local Top-K per `(part, salt)` -> Global Top-K per `part` and dynamically sizes salt buckets `B`. Proved exact (`topK_twoStage_no_false_drops`).",
+      "conditions": "Invoked via `cypher-lean --flink-skew-plan` (`mode: stat_window_topn`). Best for multi-node / 10M+ row windows where `parallelism=1` global sort bottlenecks.",
+      "default": "via --flink-skew-plan",
+      "example": "SELECT id, score FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY bucket ORDER BY score DESC) AS __global_rn FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY bucket, MOD(ABS(HASH_CODE(CAST(id AS STRING))), 4) ORDER BY score DESC) AS __local_rn FROM scores) WHERE __local_rn <= 10) WHERE __global_rn <= 10",
+      "proved": "full",
+      "proof": [
+        "CypherLean/Materialize/StreamStatOpt.lean:topK_twoStage_no_false_drops"
+      ],
+      "verified": true,
+      "gap": ""
+    },
+    {
+      "id": "stream.stat-preagg-lookup",
+      "support": "full",
+      "name": "Statistics-driven pre-agg pushdown before async lookup join",
+      "where": [
+        "CypherLean/Materialize/StreamStatOpt.lean:choosePreAggLookupPlan",
+        "CypherLean/Materialize/StreamStatOpt.lean:renderPreAggAsyncLookupFlinkSql",
+        "Main.lean:flinkSkewPlanRequest",
+        "tools/bench_flink_wave3.py"
+      ],
+      "summary": "When `Statistics` shows `reductionRatio = rows / distinct >= 5x`, pushes mini-batch `GROUP BY fk` below a PK-unique dimension lookup join and sizes `/*+ LOOKUP(..., async=true, capacity=...) */` from dimension cardinality. Proved exact (`aggBeforePkLookup_eq`); live Apache Flink 2.2.1 benchmark measured `2.34x` speedup (`1406 ms -> 602 ms`).",
+      "conditions": "Invoked via `cypher-lean --flink-skew-plan` (`mode: stat_preagg_lookup`).",
+      "default": "via --flink-skew-plan",
+      "example": "SELECT /*+ LOOKUP('table'='d', 'async'='true', 'capacity'='2000') */ a.tenant_id, d.name, a.cnt FROM (SELECT tenant_id, COUNT(*) AS cnt FROM fact_events GROUP BY tenant_id) AS a JOIN tenants AS d ON a.tenant_id = d.id",
+      "proved": "full",
+      "proof": [
+        "CypherLean/Materialize/StreamStatOpt.lean:aggBeforePkLookup_eq"
+      ],
+      "verified": true,
+      "gap": ""
+    },
+    {
+      "id": "stream.stat-join-ttl",
+      "support": "full",
+      "name": "Statistics-driven asymmetric join STATE_TTL",
+      "where": [
+        "CypherLean/Materialize/StreamStatOpt.lean:chooseAsymmetricJoinTtl",
+        "CypherLean/Materialize/StreamStatOpt.lean:renderAsymmetricStateTtlHint",
+        "Main.lean:flinkSkewPlanRequest",
+        "tools/bench_flink_wave3.py"
+      ],
+      "summary": "Uses `Statistics` (`rows`, `writeRatePerSec`, `updateRatio`) to emit Flink 2.2 per-side `/*+ STATE_TTL('l' = ..., 'r' = ...) */` hints (tight TTL on high-churn facts, long TTL on slow-changing dimensions) to bound RocksDB state in long-running jobs.",
+      "conditions": "Invoked via `cypher-lean --flink-skew-plan` (`mode: stat_join_ttl`).",
+      "default": "via --flink-skew-plan",
+      "example": "SELECT /*+ STATE_TTL('l' = '1 h', 'r' = '7 d') */ l.id, r.name FROM orders AS l JOIN tenants AS r ON l.tenant_id = r.id",
+      "proved": "full",
+      "proof": [
+        "CypherLean/Materialize/StreamStatOpt.lean:AsymmetricJoinTtlPlan.eval_eq"
+      ],
+      "verified": true,
+      "gap": ""
+    },
+    {
+      "id": "stream.stat-distinct-strategy",
+      "support": "full",
+      "name": "Statistics-driven COUNT(DISTINCT) strategy selector",
+      "where": [
+        "CypherLean/Materialize/StreamStatOpt.lean:chooseDistinctStrategy",
+        "CypherLean/Materialize/StreamStatOpt.lean:nullDistinctFilter_sound",
+        "Main.lean:flinkSkewPlanRequest",
+        "tools/bench_flink_wave3.py"
+      ],
+      "summary": "Uses `Statistics` (`nullFraction`, `heavyHitters`, `skewRatio`, `distinct`, `avgMultiplicity`) to automatically select between `IS NOT NULL` pre-filtering, hot-branch salted `COUNT(DISTINCT)` (+ mini-batch), Flink global `distinct-agg.split`, or single-stage. Proved exact; live Apache Flink 2.2.1 benchmark measured `2.40x` speedup (`965 ms -> 402 ms` on 80% NULL `user_id`).",
+      "conditions": "Invoked via `cypher-lean --flink-skew-plan` (`mode: stat_distinct_strategy`).",
+      "default": "via --flink-skew-plan",
+      "example": "SELECT tenant_id, COUNT(DISTINCT user_id) AS dcnt FROM fact_events WHERE user_id IS NOT NULL GROUP BY tenant_id",
+      "proved": "full",
+      "proof": [
+        "CypherLean/Materialize/StreamStatOpt.lean:nullDistinctFilter_sound",
+        "CypherLean/Optimize/StreamSkewSalting.lean:saltedCountDistinct_sound"
+      ],
+      "verified": true,
+      "gap": ""
     }
   ],
   "new_ids": [
@@ -4100,6 +4206,36 @@
       "category": "stream",
       "name": "Append-only keep-first deduplication (retraction-free)",
       "description": "Emit retraction-free keep-first Deduplicate for append-only streams (1-row state per key, zero -U retractions, no mini-batch required)."
+    },
+    {
+      "id": "stream.stat-join-order",
+      "category": "stream",
+      "name": "Statistics-driven retraction-amplification streaming join ordering",
+      "description": "Order multi-way streaming joins from writeRatePerSec, updateRatio, and avgMultiplicity to minimize RocksDB state and retraction cascades."
+    },
+    {
+      "id": "stream.stat-window-topn",
+      "category": "stream",
+      "name": "Statistics-driven two-stage salted Window Top-N",
+      "description": "Use rows, distinct, and skewRatio to decide when to split global/window Top-N into Local Top-K per salt bucket -> Global Top-K."
+    },
+    {
+      "id": "stream.stat-preagg-lookup",
+      "category": "stream",
+      "name": "Statistics-driven pre-agg pushdown before async lookup join",
+      "description": "When rows/distinct >= 5x, push mini-batch GROUP BY fk below a PK-unique dimension lookup join and size async LOOKUP cache from dimension cardinality."
+    },
+    {
+      "id": "stream.stat-join-ttl",
+      "category": "stream",
+      "name": "Statistics-driven asymmetric join STATE_TTL",
+      "description": "Assign per-side Flink STATE_TTL hints from writeRatePerSec and updateRatio (tight TTL on high-churn facts, long TTL on slow dimensions)."
+    },
+    {
+      "id": "stream.stat-distinct-strategy",
+      "category": "stream",
+      "name": "Statistics-driven COUNT(DISTINCT) strategy selector",
+      "description": "Select between IS NOT NULL pre-filter, hot-branch salted COUNT(DISTINCT), global split-distinct, or single-stage from nullFraction, MCVs, and NDV."
     }
   ]
 }

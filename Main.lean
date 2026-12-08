@@ -11,6 +11,7 @@ import CypherLean.Optimize.Cost
 import CypherLean.Optimize.SkewRewrite
 import CypherLean.Optimize.StreamSkewSalting
 import CypherLean.Materialize.StreamStateOpt
+import CypherLean.Materialize.StreamStatOpt
 import CypherLean.Optimize.QueryEquiv
 import CypherLean.Sql.PgLower
 import CypherLean.Materialize.RenderPlainPg
@@ -448,6 +449,51 @@ private def flinkSkewPlanRequest (input : String) : Except String String := do
       let orderCol ← wv.getObjValAs? String "orderColumn"
       let selectCols := (wv.getObjValAs? String "selectCols").toOption.getD "*"
       pure (Materialize.renderKeepFirstDedupFlinkSql table col orderCol selectCols)
+    | "stat_join_order" =>
+      let tableB ← wv.getObjValAs? String "tableB"
+      let tableC ← wv.getObjValAs? String "tableC"
+      let bKeyL ← wv.getObjValAs? String "bKeyL"
+      let bKeyR ← wv.getObjValAs? String "bKeyR"
+      let cKey ← wv.getObjValAs? String "cKey"
+      let selectCols := (wv.getObjValAs? String "selectCols").toOption.getD "a.*, b.*, c.*"
+      let ord := Materialize.chooseThreeWayStreamJoinOrder stats table tableB tableC col bKeyL bKeyR cKey
+      pure (Materialize.renderOrderedThreeWayJoinFlinkSql ord table tableB tableC col bKeyL bKeyR cKey selectCols)
+    | "stat_window_topn" =>
+      let partCols := (wv.getObjValAs? String "partCols").toOption.getD ""
+      let orderCol ← wv.getObjValAs? String "orderColumn"
+      let saltCol := (wv.getObjValAs? String "saltColumn").toOption.getD "id"
+      let k := (wv.getObjValAs? Nat "k").toOption.getD 10
+      let selectCols := (wv.getObjValAs? String "selectCols").toOption.getD "*"
+      match Materialize.chooseWindowTopNPlan stats table col k buckets with
+      | .twoStageSalted b =>
+        pure (Materialize.renderTwoStageTopNFlinkSql table partCols orderCol saltCol k b selectCols)
+      | .singleStage =>
+        let partClause := if partCols.isEmpty then "" else s!"PARTITION BY {partCols} "
+        pure s!"SELECT {selectCols}\nFROM (\n  SELECT *, ROW_NUMBER() OVER ({partClause}ORDER BY {orderCol} DESC) AS __rn\n  FROM {table}\n) WHERE __rn <= {k}"
+    | "stat_preagg_lookup" =>
+      let dimTable ← wv.getObjValAs? String "dimTable"
+      let dimKey ← wv.getObjValAs? String "dimKey"
+      let dimAttr ← wv.getObjValAs? String "dimAttr"
+      let plan := Materialize.choosePreAggLookupPlan stats table col dimTable
+      pure (Materialize.renderPreAggAsyncLookupFlinkSql table col dimTable dimKey dimAttr plan)
+    | "stat_join_ttl" =>
+      let rightTable ← wv.getObjValAs? String "rightTable"
+      let rightKey ← wv.getObjValAs? String "rightKey"
+      let selectCols := (wv.getObjValAs? String "selectCols").toOption.getD "l.*, r.*"
+      let ttlPlan := Materialize.chooseAsymmetricJoinTtl stats table rightTable "l" "r"
+      let ttlHint := Materialize.renderAsymmetricStateTtlHint ttlPlan
+      pure s!"SELECT {ttlHint} {selectCols}\nFROM {table} AS l\nJOIN {rightTable} AS r ON l.{col} = r.{rightKey}"
+    | "stat_distinct_strategy" =>
+      let distinctCol ← wv.getObjValAs? String "distinctColumn"
+      match Materialize.chooseDistinctStrategy stats table col distinctCol buckets {} with
+      | .hotBranchSalted b _ =>
+        pure (Sql.renderSaltedCountDistinctFlinkSql table col distinctCol hotLits b)
+      | .nullFilteredSingle =>
+        pure s!"SELECT {col}, COUNT(DISTINCT {distinctCol}) AS dcnt\nFROM {table}\nWHERE {distinctCol} IS NOT NULL\nGROUP BY {col}"
+      | .globalSplit _ =>
+        pure s!"SELECT {col}, COUNT(DISTINCT {distinctCol}) AS dcnt\nFROM {table}\nGROUP BY {col}"
+      | .singleStage =>
+        pure s!"SELECT {col}, COUNT(DISTINCT {distinctCol}) AS dcnt\nFROM {table}\nGROUP BY {col}"
     | other => throw s!"unknown flink-skew-plan mode '{other}'"
   let hintStr := match hints.hotJoinHint with
     | some h => CypherLean.Optimize.Hints.renderFlinkHintBlock [h]

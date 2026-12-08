@@ -1845,6 +1845,36 @@
       "support": "n/a",
       "summary": "AGE has no continuous-query planner in the reviewed extension.",
       "verified": true
+    },
+    {
+      "id": "stream.stat-join-order",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-window-topn",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-preagg-lookup",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-join-ttl",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-distinct-strategy",
+      "support": "n/a",
+      "summary": "AGE has no continuous-query planner in the reviewed extension.",
+      "verified": true
     }
   ],
   "new_ids": []
