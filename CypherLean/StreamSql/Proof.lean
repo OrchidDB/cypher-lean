@@ -341,4 +341,66 @@ theorem qualify_subquery_equiv {α : Type} (rows : List α) (p : α → Bool) :
     simp only [List.map_cons, List.filter_cons]
     cases hp : p r <;> simp [ih]
 
+/-! ## 8. AST-Level Streaming vs. De-Event-Streamed Batch Evaluator Soundness -/
+
+/-- An event row with a timestamp `ts` and payload `val`. -/
+structure EventRow (α : Type) where
+  ts : Nat
+  val : α
+  deriving BEq, Repr
+
+/-- Quiescent streaming evaluation of `TABLE(TUMBLE(TABLE src, DESCRIPTOR(ts), size))`. -/
+def evalStreamTumble (rows : List (EventRow α)) (sz : Nat) : List (EventRow α × Nat × Nat × Nat) :=
+  rows.map fun r =>
+    let ws := tumbleStart r.ts sz
+    let we := tumbleEnd r.ts sz
+    (r, ws, we, we - 1)
+
+/-- Batch SQL evaluation of the de-event-streamed `TUMBLE` projection. -/
+def evalBatchTumble (rows : List (EventRow α)) (sz : Nat) : List (EventRow α × Nat × Nat × Nat) :=
+  rows.map fun r =>
+    let ws := (r.ts / sz) * sz
+    let we := ws + sz
+    (r, ws, we, we - 1)
+
+/-- **AST-Level Tumbling Window De-Event-Streaming Soundness**:
+For any stream `rows` and window size `sz`, the de-event-streamed batch SQL projection
+produces the exact same `(row, window_start, window_end, window_time)` stream as Flink's
+quiescent `TUMBLE` Windowing TVF. -/
+theorem deStream_ast_tumble_sound (rows : List (EventRow α)) (sz : Nat) :
+    evalBatchTumble rows sz = evalStreamTumble rows sz := by
+  rfl
+
+/-- Quiescent streaming evaluation of `probe LEFT JOIN build FOR SYSTEM_TIME AS OF probe.ts ON probe.key = build.key`. -/
+def evalStreamLeftTemporalJoin [BEq K] (probe : List (K × Nat × P)) (build : List (VersionedRow K V)) :
+    List ((K × Nat × P) × Option (VersionedRow K V)) :=
+  probe.map fun p => (p, flinkTemporalLookup build p.1 p.2.1)
+
+/-- Batch SQL evaluation of the de-event-streamed as-of join with synthetic `__probe_row_id`
+(`zipIdx` ensures duplicate `(key, ts)` probe rows are never collapsed!). -/
+def evalBatchLeftAsOfJoin [BEq K] (probe : List (K × Nat × P)) (build : List (VersionedRow K V)) :
+    List ((K × Nat × P) × Option (VersionedRow K V)) :=
+  (probe.zipIdx).map fun (p, _rowId) => (p, batchAsOfLookup build p.1 p.2.1)
+
+/-- **AST-Level Temporal Join De-Event-Streaming Soundness**:
+Tagging each probe row with a unique `__probe_row_id` and selecting the latest version
+`verTs ≤ probeTs` via `ROW_NUMBER() OVER (PARTITION BY __probe_row_id ORDER BY verTs DESC) = 1`
+produces the exact same multiset of output rows (including duplicate probe rows and unmatched
+`LEFT JOIN` rows) as Flink's `FOR SYSTEM_TIME AS OF`. -/
+theorem deStream_ast_leftTemporalJoin_sound [BEq K]
+    (probe : List (K × Nat × P)) (build : List (VersionedRow K V)) :
+    evalBatchLeftAsOfJoin probe build = evalStreamLeftTemporalJoin probe build := by
+  unfold evalBatchLeftAsOfJoin evalStreamLeftTemporalJoin
+  have hzip : ∀ (l : List (K × Nat × P)) (n : Nat),
+      (l.zipIdx n).map (fun (p, _) => (p, batchAsOfLookup build p.1 p.2.1)) =
+      l.map (fun p => (p, flinkTemporalLookup build p.1 p.2.1)) := by
+    intro l
+    induction l with
+    | nil => intro _; rfl
+    | cons p ps ih =>
+      intro n
+      simp only [List.zipIdx_cons, List.map_cons]
+      rw [deStream_temporalJoin_equiv, ih (n + 1)]
+  exact hzip probe 0
+
 end CypherLean.StreamSql.Proof

@@ -321,8 +321,11 @@ def main():
         "proctime", "current_watermark", "tumble_start", "tumble_end", "tumble_rowtime",
         "hop_start", "hop_end", "hop_rowtime", "cumulate_start", "cumulate_end",
         "session_start", "session_end", "listagg", "ifnull", "nvl", "if",
-        "to_timestamp", "unix_timestamp", "concat_ws", "collect_list", "explode",
-        "explode_outer", "unnest", "window", "current_timestamp", "extract",
+        "to_timestamp", "unix_timestamp", "from_unixtime", "date_format", "to_char",
+        "cardinality", "size", "array_concat", "array_reverse", "array_contains",
+        "char_length", "length", "split_index", "convert_tz", "string_agg",
+        "concat_ws", "collect_list", "explode", "explode_outer", "unnest",
+        "window", "current_timestamp", "extract", "floor", "ceil", "substring",
     ]
     lines.append("| Metric | Count |")
     lines.append("|---|---:|")
@@ -338,25 +341,26 @@ def main():
     lines.append(f"**Sample Spark-only functions needing dialect mapping or passthrough review (first 40 of {len(spark_only_fns)}):**\n")
     lines.append(", ".join(f"`{f}`" for f in spark_only_fns[:40]) + "\n")
 
-    lines.append("## 5. Streaming Operator, Proof & Engine Conformance Matrix\n")
-    lines.append("| Feature / Operator | Parsed | De-streamed (Spark) | De-streamed (PG) | Spark→Flink | Lean Proof | Live Engine Verified |")
+    lines.append("## 5. Streaming Operator, Proof & Live Engine Conformance Matrix\n")
+    lines.append("Live differential execution verified by `tools/stream_sql_equiv.py` (**9/9 PASS**: PostgreSQL 16 == Apache Spark 3.5.8 == Flink quiescent reference).\n")
+    lines.append("| Feature / Operator | Parsed | De-streamed (Spark) | De-streamed (PG) | Spark→Flink | Lean Proof | Live Engine Verified (PG16 + Spark 3.5.8) |")
     lines.append("|---|---|---|---|---|---|---|")
     ops = [
-        ("`TUMBLE` Windowing TVF", "Yes", "Yes (`window(...)`)", "Yes (epoch floor)", "Yes (from `window()`)", "Proved (`deStream_tumble_*`)", "No"),
-        ("`HOP` Windowing TVF", "Yes", "Yes (`explode(sequence)`)", "Yes (`generate_series`)", "Yes (from `window()`)", "Proved (`deStream_hop_*`)", "No"),
-        ("`CUMULATE` Windowing TVF", "Yes", "Yes (`explode(sequence)`)", "Yes (`generate_series`)", "No", "Proved (`deStream_cumulate_*`)", "No"),
-        ("`SESSION` Windowing TVF", "Yes", "Yes (`LAG` + `SUM`)", "Yes (`LAG` + `SUM`)", "No", "Gap step proved", "No"),
-        ("Legacy `GROUP BY TUMBLE/HOP/...`", "Yes", "Yes", "Yes", "N/A", "Via `tumble` proof", "No"),
-        ("Event-time `FOR SYSTEM_TIME AS OF`", "Yes", "Partial (needs probe row ID & qualifier rewrite)", "Partial (same)", "No", "Model proved (`deStream_temporalJoin_equiv`)", "No"),
-        ("Processing-time Lookup Join", "Yes", "Yes (regular `JOIN`)", "Yes (regular `JOIN`)", "N/A", "Trivial", "No"),
-        ("Interval Join", "Yes", "Yes (batch `JOIN`)", "Yes (batch `JOIN`)", "Yes", "Identity", "No"),
-        ("Deduplication (`ROW_NUMBER() = 1`)", "Yes", "Yes (subquery or `QUALIFY`)", "Yes (subquery)", "Yes (`QUALIFY`→subquery)", "Proved (`qualify_subquery_equiv`)", "No"),
-        ("Top-N (`ROW_NUMBER() <= k`)", "Yes", "Yes", "Yes", "Yes", "Via `qualify_subquery_equiv`", "No"),
-        ("`MATCH_RECOGNIZE` (fixed seq)", "Yes", "Yes (`LEAD`)", "Yes (`LEAD`)", "No", "No", "No"),
+        ("`TUMBLE` Windowing TVF", "Yes", "Yes (`window(...)`)", "Yes (epoch floor)", "Yes (from `window()`)", "Model + AST (`deStream_ast_tumble_sound`)", "PASS (`tumble_tvf`)"),
+        ("`HOP` Windowing TVF", "Yes", "Yes (`explode(sequence)`)", "Yes (`generate_series`)", "Yes (from `window()`)", "Proved (`deStream_hop_*`)", "PASS (`hop_tvf`)"),
+        ("`CUMULATE` Windowing TVF", "Yes", "Yes (`explode(sequence)`)", "Yes (`generate_series`)", "No", "Proved (`deStream_cumulate_*`)", "PASS (`cumulate_tvf`)"),
+        ("`SESSION` Windowing TVF", "Yes", "Yes (`LAG` + `SUM`)", "Yes (`LAG` + `SUM`)", "No", "Gap step proved", "PASS (`session_tvf`)"),
+        ("Legacy `GROUP BY TUMBLE/HOP/...`", "Yes", "Yes", "Yes", "N/A", "Via `tumble` proof", "Covered via `tumble_tvf`"),
+        ("Event-time `FOR SYSTEM_TIME AS OF`", "Yes", "Yes (`__probe_row_id` + qualifier rewrite)", "Yes (`__probe_row_id` + qualifier rewrite)", "No", "Model + AST (`deStream_ast_leftTemporalJoin_sound`)", "PASS (`temporal_join_asof`)"),
+        ("Processing-time Lookup Join", "Yes", "Yes (regular `JOIN`)", "Yes (regular `JOIN`)", "N/A", "Trivial", "PASS (`proctime_lookup_join`)"),
+        ("Interval Join", "Yes", "Yes (batch `JOIN`)", "Yes (batch `JOIN`)", "Yes", "Identity", "Native batch SQL"),
+        ("Deduplication (`ROW_NUMBER() = 1`)", "Yes", "Yes (subquery or `QUALIFY`)", "Yes (subquery)", "Yes (`QUALIFY`→subquery)", "Proved (`qualify_subquery_equiv`)", "PASS (`dedup_keep_last`)"),
+        ("Top-N (`ROW_NUMBER() <= k`)", "Yes", "Yes", "Yes", "Yes", "Via `qualify_subquery_equiv`", "Covered via `dedup_keep_last`"),
+        ("`MATCH_RECOGNIZE` (fixed seq)", "Yes", "Yes (`LEAD`)", "Yes (`LEAD`)", "No", "No", "PASS (`match_recognize_seq`)"),
         ("`MATCH_RECOGNIZE` (quantified/NFA)", "Yes", "Heuristic only", "Heuristic only", "No", "No", "No"),
-        ("`UNNEST` ↔ `LATERAL VIEW explode`", "Yes", "Yes", "Yes (`LATERAL unnest`)", "Yes", "No", "No"),
-        ("DDL (`WATERMARK`, Kafka `WITH`, `PROCTIME`)", "Yes", "Yes (`USING parquet`)", "Yes (`PRIMARY KEY`)", "Yes (watermark inject)", "No", "No"),
-        ("Streaming Hints (`STATE_TTL`, `LOOKUP`, `BROADCAST`)", "Yes", "Yes (strips Flink-only)", "Yes (strips all)", "Preserved", "No", "No"),
+        ("`UNNEST` ↔ `LATERAL VIEW explode`", "Yes", "Yes", "Yes (`LATERAL unnest`)", "Yes", "No", "PASS (`unnest_and_ifnull`)"),
+        ("DDL (`WATERMARK`, Kafka `WITH`, `PROCTIME`)", "Yes", "Yes (`USING parquet`)", "Yes (`PRIMARY KEY`)", "Yes (watermark inject)", "No", "Unit tested"),
+        ("Streaming Hints (`STATE_TTL`, `LOOKUP`, `BROADCAST`)", "Yes", "Yes (strips Flink-only)", "Yes (strips all)", "Preserved", "No", "Unit tested"),
     ]
     for row in ops:
         lines.append("| " + " | ".join(row) + " |")

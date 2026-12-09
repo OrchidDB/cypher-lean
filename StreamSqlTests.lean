@@ -169,14 +169,18 @@ def main : IO Unit := do
   checkConvert "flink-temporal-pipeline-to-spark" .flink .spark temporalPipelineSql
     ["-- stripped streaming SET 'pipeline.name'",
      "USING parquet",
-     "ROW_NUMBER() OVER (PARTITION BY o.order_time, r.currency ORDER BY r.update_time DESC NULLS LAST) AS __asof_rn",
+     "monotonically_increasing_id() AS __probe_row_id",
+     "ROW_NUMBER() OVER (PARTITION BY o.__probe_row_id ORDER BY r.update_time DESC NULLS LAST) AS __asof_rn",
+     "__asof_out.order_id",
      "r.update_time <= o.order_time",
      "__asof_rn = 1 OR __asof_rn IS NULL"]
     ["WATERMARK FOR", "PROCTIME()", "FOR SYSTEM_TIME AS OF", "'connector' = 'kafka'"]
 
   checkConvert "flink-temporal-pipeline-to-postgres" .flink .postgres temporalPipelineSql
     ["PRIMARY KEY (currency)",
-     "ROW_NUMBER() OVER (PARTITION BY o.order_time, r.currency ORDER BY r.update_time DESC NULLS LAST) AS __asof_rn",
+     "ROW_NUMBER() OVER () AS __probe_row_id",
+     "ROW_NUMBER() OVER (PARTITION BY o.__probe_row_id ORDER BY r.update_time DESC NULLS LAST) AS __asof_rn",
+     "__asof_out.order_id",
      "r.update_time <= o.order_time"]
     ["NOT ENFORCED", "WATERMARK FOR", "FOR SYSTEM_TIME AS OF", "USING parquet"]
 

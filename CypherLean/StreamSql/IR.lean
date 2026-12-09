@@ -70,6 +70,7 @@ def IntervalUnit.ofString? (s : String) : Option IntervalUnit :=
 structure IntervalLit where
   amount : Nat
   unit : IntervalUnit
+  negative : Bool := false
   deriving BEq, Repr, DecidableEq, Inhabited
 
 def IntervalLit.toMs (iv : IntervalLit) : Nat :=
@@ -231,6 +232,8 @@ inductive Expr where
   | exists (q : Query) (neg : Bool := false)
   | subquery (q : Query)
   | arrayLit (xs : List Expr)
+  | mapLit (entries : List Expr)
+  | tuple (xs : List Expr)
   | subscript (base idx : Expr)
   | fieldAccess (base : Expr) (field : String)
   | fn (name : String) (distinct : Bool) (args : List Expr)
@@ -323,6 +326,7 @@ inductive Query where
       (orderBy : List OrderItem)
       (limit? : Option Expr)
       (offset? : Option Expr)
+  | values (rows : List (List Expr))
   deriving Inhabited
 end
 
@@ -376,6 +380,7 @@ structure CreateViewStmt where
 structure InsertStmt where
   overwrite : Bool := false
   target : String
+  partitionSpec : List (String × Option Expr) := []
   targetCols : List String := []
   query : Query
   deriving Inhabited

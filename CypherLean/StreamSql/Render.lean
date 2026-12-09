@@ -53,14 +53,16 @@ private def unitPlural : IntervalUnit → String
 
 def renderDurationString (iv : IntervalLit) : String :=
   let u := if iv.amount == 1 then (unitSingular iv.unit).toLower else (unitPlural iv.unit).toLower
-  s!"{iv.amount} {u}"
+  let sign := if iv.negative then "-" else ""
+  s!"{sign}{iv.amount} {u}"
 
 def renderInterval (d : Dialect) (iv : IntervalLit) : String :=
+  let sign := if iv.negative then "-" else ""
   match d with
-  | .flink => s!"INTERVAL '{iv.amount}' {unitSingular iv.unit}"
+  | .flink => s!"INTERVAL '{sign}{iv.amount}' {unitSingular iv.unit}"
   | .spark =>
     let u := if iv.amount == 1 then unitSingular iv.unit else unitPlural iv.unit
-    s!"INTERVAL {iv.amount} {u}"
+    s!"INTERVAL {sign}{iv.amount} {u}"
   | .postgres => s!"INTERVAL '{renderDurationString iv}'"
 
 partial def renderSqlType (d : Dialect) : SqlType → String
@@ -235,6 +237,14 @@ partial def renderExpr (d : Dialect) : Expr → String
     match d with
     | .spark => s!"ARRAY({body})"
     | _ => s!"ARRAY[{body}]"
+  | .mapLit entries =>
+    let body := String.intercalate ", " (entries.map (renderExpr d))
+    match d with
+    | .flink => s!"MAP[{body}]"
+    | .spark => s!"map({body})"
+    | .postgres => s!"jsonb_build_object({body})"
+  | .tuple xs =>
+    s!"({String.intercalate ", " (xs.map (renderExpr d))})"
   | .subscript base idx => s!"{renderExpr d base}[{renderExpr d idx}]"
   | .fieldAccess base f => s!"{renderExpr d base}.{quoteIdent d f}"
   | .proctime =>
@@ -267,6 +277,13 @@ partial def renderExpr (d : Dialect) : Expr → String
     if u == "EXTRACT" && args.length == 2 then
       let field := match args[0]! with | .lit (.string s) => s | e => renderExpr d e
       s!"EXTRACT({field} FROM {renderExpr d args[1]!})"
+    else if (u == "FLOOR" || u == "CEIL" || u == "CEILING") && args.length == 2 then
+      match args[1]! with
+      | .lit (.string unit) =>
+        match d with
+        | .flink => s!"{u}({renderExpr d args[0]!} TO {unit})"
+        | _ => s!"date_trunc('{unit.toLower}', {renderExpr d args[0]!})"
+      | _ => s!"{name}({String.intercalate ", " (args.map (renderExpr d))})"
     else if (u == "CURRENT_TIMESTAMP" || u == "CURRENT_DATE") && args.isEmpty then
       match d with
       | .spark => s!"{name.toLower}()"
@@ -431,6 +448,10 @@ partial def renderQuery (d : Dialect) : Query → String
     let limStr := match lim with | some l => s!"\nLIMIT {renderExpr d l}" | none => ""
     let offStr := match off with | some o => s!"\nOFFSET {renderExpr d o}" | none => ""
     s!"{renderQuery d l}\n{renderSetOp op}\n{renderQuery d r}{ordStr}{limStr}{offStr}"
+  | .values rows =>
+    let rStr := String.intercalate ", " (rows.map fun r =>
+      s!"({String.intercalate ", " (r.map (renderExpr d))})")
+    s!"VALUES {rStr}"
 
 end
 
@@ -492,9 +513,16 @@ private def renderCreateView (d : Dialect) (cv : CreateViewStmt) : String :=
 
 private def renderInsert (d : Dialect) (ins : InsertStmt) : String :=
   let mode := if ins.overwrite && d != .postgres then "INSERT OVERWRITE" else "INSERT INTO"
+  let partStr := if ins.partitionSpec.isEmpty || d == .postgres then ""
+    else
+      let ps := String.intercalate ", " (ins.partitionSpec.map fun (k, v?) =>
+        match v? with
+        | some v => s!"{quoteIdent d k} = {renderExpr d v}"
+        | none => quoteIdent d k)
+      s!" PARTITION ({ps})"
   let cols := if ins.targetCols.isEmpty then ""
     else s!" ({String.intercalate ", " (ins.targetCols.map (quoteIdent d))})"
-  s!"{mode} {quoteDotted d ins.target}{cols}\n{renderQuery d ins.query}"
+  s!"{mode} {quoteDotted d ins.target}{partStr}{cols}\n{renderQuery d ins.query}"
 
 def renderStmt (d : Dialect) : Stmt → String
   | .createTable ct => renderCreateTable d ct

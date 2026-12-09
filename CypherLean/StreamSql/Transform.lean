@@ -106,33 +106,44 @@ def resolveVersionCol (cfg : DeStreamConfig) (cat : StreamCatalog) (tableName : 
 
 /-! ## Helper Constructors for Window Bucket Arithmetic -/
 
+private def epochFloorMsExpr (target : Dialect) (tsExpr : Expr) (stepMs : Nat) (offsetMsExpr? : Option Expr := none) : Expr :=
+  let ms := max 1 stepMs
+  if ms % 1000 == 0 then
+    let sec := ms / 1000
+    let secLit := Expr.lit (.int sec)
+    let base := match target with
+      | .spark =>
+        let ux := Expr.fn "unix_timestamp" false [tsExpr] none [] none
+        .binOp "*" (.fn "floor" false [.binOp "/" ux secLit] none [] none) secLit
+      | _ =>
+        let ep := Expr.fn "EXTRACT" false [.lit (.string "EPOCH"), tsExpr] none [] none
+        .binOp "*" (.fn "FLOOR" false [.binOp "/" ep secLit] none [] none) secLit
+    let shifted := match offsetMsExpr? with
+      | some off => .binOp "+" base off
+      | none => base
+    .fn "to_timestamp" false [shifted] none [] none
+  else
+    -- Sub-second millisecond precision
+    let msLit := Expr.lit (.int ms)
+    let baseMs := match target with
+      | .spark =>
+        let um := Expr.fn "unix_millis" false [tsExpr] none [] none
+        .binOp "*" (.fn "floor" false [.binOp "/" um msLit] none [] none) msLit
+      | _ =>
+        let epMs := Expr.binOp "*" (.fn "EXTRACT" false [.lit (.string "EPOCH"), tsExpr] none [] none) (.lit (.int 1000))
+        .binOp "*" (.fn "FLOOR" false [.binOp "/" epMs msLit] none [] none) msLit
+    let shiftedMs := match offsetMsExpr? with
+      | some off => .binOp "+" baseMs off
+      | none => baseMs
+    match target with
+    | .spark => .fn "timestamp_millis" false [shiftedMs] none [] none
+    | _ => .fn "to_timestamp" false [.binOp "/" shiftedMs (.lit (.float "1000.0"))] none [] none
+
 private def epochFloorExpr (target : Dialect) (tsExpr : Expr) (secs : Nat) : Expr :=
-  let s := max 1 secs
-  let secLit := Expr.lit (.int s)
-  match target with
-  | .spark =>
-    let ux := Expr.fn "unix_timestamp" false [tsExpr] none [] none
-    let fl := Expr.fn "floor" false [.binOp "/" ux secLit] none [] none
-    .fn "to_timestamp" false [.binOp "*" fl secLit] none [] none
-  | _ =>
-    let ep := Expr.fn "EXTRACT" false [.lit (.string "EPOCH"), tsExpr] none [] none
-    let fl := Expr.fn "FLOOR" false [.binOp "/" ep secLit] none [] none
-    .fn "to_timestamp" false [.binOp "*" fl secLit] none [] none
+  epochFloorMsExpr target tsExpr (max 1 secs * 1000) none
 
 private def epochFloorShiftExpr (target : Dialect) (tsExpr : Expr) (stepSecs : Nat) (offsetExpr : Expr) : Expr :=
-  let s := max 1 stepSecs
-  let secLit := Expr.lit (.int s)
-  match target with
-  | .spark =>
-    let ux := Expr.fn "unix_timestamp" false [tsExpr] none [] none
-    let fl := Expr.fn "floor" false [.binOp "/" ux secLit] none [] none
-    let base := Expr.binOp "*" fl secLit
-    .fn "to_timestamp" false [.binOp "+" base offsetExpr] none [] none
-  | _ =>
-    let ep := Expr.fn "EXTRACT" false [.lit (.string "EPOCH"), tsExpr] none [] none
-    let fl := Expr.fn "FLOOR" false [.binOp "/" ep secLit] none [] none
-    let base := Expr.binOp "*" fl secLit
-    .fn "to_timestamp" false [.binOp "+" base offsetExpr] none [] none
+  epochFloorMsExpr target tsExpr (max 1 stepSecs * 1000) (some offsetExpr)
 
 private def tumbleStartExpr (target : Dialect) (tsExpr : Expr) (size : IntervalLit) : Expr :=
   match target with
@@ -330,6 +341,57 @@ private def tryLiftDedupToQualify (q : Query) : Query :=
     | _ => q
   | _ => q
 
+/-- Collect `(probeAlias, buildAlias)` pairs from event-time temporal joins in a relation tree
+so outer `SELECT`/`WHERE`/`GROUP BY` qualifiers can be rewritten to `__asof_out`. -/
+private partial def collectTemporalAliases (cat : StreamCatalog) : Relation → List String
+  | .temporalJoin _ probe buildTable buildAlias? asOfExpr _ =>
+    if isProcTimeAsOf cat asOfExpr then []
+    else
+      let bAlias := buildAlias?.getD buildTable
+      let pAlias := match probe with
+        | .table n none _ => n
+        | .table _ (some a) _ => a
+        | .derived _ _ (some a) _ => a
+        | _ => "__probe"
+      [pAlias, bAlias] ++ collectTemporalAliases cat probe
+  | .join _ l r _ _ => collectTemporalAliases cat l ++ collectTemporalAliases cat r
+  | _ => []
+
+/-- Rewrite table qualifiers `alias.col` → `__asof_out.col` for lowered temporal joins. -/
+private partial def rewriteQualifiers (aliases : List String) (newAlias : String) : Expr → Expr
+  | .col (some tbl) c =>
+    if aliases.contains tbl then .col (some newAlias) c else .col (some tbl) c
+  | .star (some tbl) =>
+    if aliases.contains tbl then .star (some newAlias) else .star (some tbl)
+  | .cast e ty isTry => .cast (rewriteQualifiers aliases newAlias e) ty isTry
+  | .binOp op a b => .binOp op (rewriteQualifiers aliases newAlias a) (rewriteQualifiers aliases newAlias b)
+  | .unOp op a => .unOp op (rewriteQualifiers aliases newAlias a)
+  | .isNull a neg => .isNull (rewriteQualifiers aliases newAlias a) neg
+  | .isBool a v neg => .isBool (rewriteQualifiers aliases newAlias a) v neg
+  | .isDistinctFrom a b neg => .isDistinctFrom (rewriteQualifiers aliases newAlias a) (rewriteQualifiers aliases newAlias b) neg
+  | .inList a neg xs => .inList (rewriteQualifiers aliases newAlias a) neg (xs.map (rewriteQualifiers aliases newAlias))
+  | .between a lo hi neg =>
+    .between (rewriteQualifiers aliases newAlias a) (rewriteQualifiers aliases newAlias lo) (rewriteQualifiers aliases newAlias hi) neg
+  | .like a p ic neg rg => .like (rewriteQualifiers aliases newAlias a) (rewriteQualifiers aliases newAlias p) ic neg rg
+  | .caseWhen s arms els =>
+    .caseWhen (s.map (rewriteQualifiers aliases newAlias))
+      (arms.map fun (c, r) => (rewriteQualifiers aliases newAlias c, rewriteQualifiers aliases newAlias r))
+      (els.map (rewriteQualifiers aliases newAlias))
+  | .arrayLit xs => .arrayLit (xs.map (rewriteQualifiers aliases newAlias))
+  | .mapLit xs => .mapLit (xs.map (rewriteQualifiers aliases newAlias))
+  | .tuple xs => .tuple (xs.map (rewriteQualifiers aliases newAlias))
+  | .subscript b i => .subscript (rewriteQualifiers aliases newAlias b) (rewriteQualifiers aliases newAlias i)
+  | .fieldAccess b f => .fieldAccess (rewriteQualifiers aliases newAlias b) f
+  | .fn n d args f o ov =>
+    .fn n d (args.map (rewriteQualifiers aliases newAlias))
+      (f.map (rewriteQualifiers aliases newAlias))
+      (o.map fun oi => { oi with expr := rewriteQualifiers aliases newAlias oi.expr })
+      (ov.map fun w => { w with
+        partitionBy := w.partitionBy.map (rewriteQualifiers aliases newAlias),
+        orderBy := w.orderBy.map fun oi => { oi with expr := rewriteQualifiers aliases newAlias oi.expr } })
+  | .countStar f ov => .countStar (f.map (rewriteQualifiers aliases newAlias)) ov
+  | e => e
+
 mutual
 
 private partial def deStreamExpr (cfg : DeStreamConfig) (cat : StreamCatalog) : Expr → Expr
@@ -396,6 +458,8 @@ private partial def deStreamExpr (cfg : DeStreamConfig) (cat : StreamCatalog) : 
   | .exists q neg => .exists (deStreamQuery cfg cat q) neg
   | .subquery q => .subquery (deStreamQuery cfg cat q)
   | .arrayLit xs => .arrayLit (xs.map (deStreamExpr cfg cat))
+  | .mapLit xs => .mapLit (xs.map (deStreamExpr cfg cat))
+  | .tuple xs => .tuple (xs.map (deStreamExpr cfg cat))
   | .subscript base idx => .subscript (deStreamExpr cfg cat base) (deStreamExpr cfg cat idx)
   | .fieldAccess base f => .fieldAccess (deStreamExpr cfg cat base) f
   | .countStar filt over =>
@@ -422,6 +486,30 @@ private partial def deStreamExpr (cfg : DeStreamConfig) (cat : StreamCatalog) : 
       .fn "to_timestamp" false args' filt' ord' over'
     else if u == "UNIX_TIMESTAMP" && cfg.target == .postgres && args'.length == 1 then
       .fn "EXTRACT" false [.lit (.string "EPOCH"), args'[0]!] none [] none
+    else if u == "FROM_UNIXTIME" && cfg.target == .postgres && args'.length >= 1 then
+      .fn "to_timestamp" false [args'[0]!] none [] none
+    else if u == "DATE_FORMAT" && cfg.target == .postgres && args'.length == 2 then
+      .fn "TO_CHAR" false args' filt' ord' over'
+    else if u == "TO_CHAR" && cfg.target == .spark && args'.length == 2 then
+      .fn "date_format" false args' filt' ord' over'
+    else if u == "CARDINALITY" && cfg.target == .spark && args'.length == 1 then
+      .fn "size" false args' filt' ord' over'
+    else if u == "SIZE" && cfg.target == .postgres && args'.length == 1 then
+      .fn "cardinality" false args' filt' ord' over'
+    else if u == "ARRAY_CONCAT" && cfg.target == .spark then
+      .fn "concat" false args' filt' ord' over'
+    else if u == "ARRAY_CONCAT" && cfg.target == .postgres then
+      .fn "array_cat" false args' filt' ord' over'
+    else if u == "ARRAY_REVERSE" && cfg.target == .spark && args'.length == 1 then
+      .fn "reverse" false args' filt' ord' over'
+    else if u == "ARRAY_CONTAINS" && cfg.target == .postgres && args'.length == 2 then
+      .binOp "=" args'[1]! (.fn "ANY" false [args'[0]!] none [] none)
+    else if u == "CHAR_LENGTH" && cfg.target == .spark && args'.length == 1 then
+      .fn "length" false args' filt' ord' over'
+    else if u == "SPLIT_INDEX" && cfg.target == .spark && args'.length == 3 then
+      .subscript (.fn "split" false [args'[0]!, args'[1]!] none [] none) args'[2]!
+    else if u == "CONVERT_TZ" && cfg.target == .spark && args'.length == 3 then
+      .fn "from_utc_timestamp" false [.fn "to_utc_timestamp" false [args'[0]!, args'[1]!] none [] none, args'[2]!] none [] none
     else
       .fn name dist args' filt' ord' over'
   | e => e
@@ -568,7 +656,8 @@ private partial def deStreamRel (cfg : DeStreamConfig) (cat : StreamCatalog) : R
       -- Processing-time lookup join → standard dimension table join
       .join kind probe' (.table buildTable buildAlias? []) on' []
     else
-      -- Event-time temporal join → batch as-of join via ROW_NUMBER() OVER (... ORDER BY versionCol DESC) = 1
+      -- Event-time temporal join → batch as-of join with synthetic `__probe_row_id`
+      -- so duplicate `(probe_ts, key)` rows never collapse!
       let versionCol := resolveVersionCol cfg cat buildTable
       let asOf' := deStreamExpr cfg cat asOfExpr
       let verCond := Expr.binOp "<=" (.col (some bAlias) versionCol) asOf'
@@ -580,15 +669,18 @@ private partial def deStreamRel (cfg : DeStreamConfig) (cat : StreamCatalog) : R
         | .table _ (some a) _ => a
         | .derived _ _ (some a) _ => a
         | _ => "__probe"
-      let pkPart := match (cat.findTable buildTable).map (·.primaryKey) with
-        | some (k :: ks) => (k :: ks).map fun c => Expr.col (some bAlias) c
-        | _ => []
-      let rnPart := asOf' :: pkPart
+      let probeIdExpr := match cfg.target with
+        | .spark => Expr.fn "monotonically_increasing_id" false [] none [] none
+        | _ => Expr.fn "ROW_NUMBER" false [] none [] (some {})
+      let taggedProbeQ := Query.select [] false [] false []
+        [(.star none, none), (probeIdExpr, some "__probe_row_id")]
+        [probe'] none [] none none [] [] none none
+      let taggedProbe := Relation.derived false taggedProbeQ (some probeAlias) []
       let rnExpr := Expr.fn "ROW_NUMBER" false [] none [] (some {
-        partitionBy := rnPart
+        partitionBy := [.col (some probeAlias) "__probe_row_id"]
         orderBy := [{ expr := .col (some bAlias) versionCol, dir := .desc, nulls := .last }]
       })
-      let joined := Relation.join kind probe' (.table buildTable (some bAlias) []) fullOn []
+      let joined := Relation.join kind taggedProbe (.table buildTable (some bAlias) []) fullOn []
       let innerItems := [
         (.star (some probeAlias), none),
         (.star (some bAlias), none),
@@ -627,19 +719,22 @@ private partial def deStreamRel (cfg : DeStreamConfig) (cat : StreamCatalog) : R
 
 partial def deStreamQuery (cfg : DeStreamConfig) (cat : StreamCatalog) : Query → Query
   | .select ctes rec hints dist distOn items froms where? groupBy having? qualify? windows ord lim off =>
+    let temporalAliases := froms.flatMap (collectTemporalAliases cat)
+    let rwQual (e : Expr) : Expr :=
+      if temporalAliases.isEmpty then e else rewriteQualifiers temporalAliases "__asof_out" e
     let ctes' := ctes.map fun c => { c with query := deStreamQuery cfg cat c.query }
     let hints' := filterHints cfg hints
-    let items' := items.map fun (e, a) => (deStreamExpr cfg cat e, a)
+    let items' := items.map fun (e, a) => (rwQual (deStreamExpr cfg cat e), a)
     let froms' := froms.map (deStreamRel cfg cat)
-    let where' := where?.map (deStreamExpr cfg cat)
-    let groupBy' := groupBy.map (deStreamExpr cfg cat)
-    let having' := having?.map (deStreamExpr cfg cat)
-    let qualify' := qualify?.map (deStreamExpr cfg cat)
+    let where' := where?.map fun e => rwQual (deStreamExpr cfg cat e)
+    let groupBy' := groupBy.map fun e => rwQual (deStreamExpr cfg cat e)
+    let having' := having?.map fun e => rwQual (deStreamExpr cfg cat e)
+    let qualify' := qualify?.map fun e => rwQual (deStreamExpr cfg cat e)
     let windows' := windows.map fun w => { w with spec := deStreamOver cfg cat w.spec }
-    let ord' := ord.map fun o => { o with expr := deStreamExpr cfg cat o.expr }
+    let ord' := ord.map fun o => { o with expr := rwQual (deStreamExpr cfg cat o.expr) }
     let lim' := lim.map (deStreamExpr cfg cat)
     let off' := off.map (deStreamExpr cfg cat)
-    let q' := Query.select ctes' rec hints' dist (distOn.map (deStreamExpr cfg cat))
+    let q' := Query.select ctes' rec hints' dist (distOn.map fun e => rwQual (deStreamExpr cfg cat e))
       items' froms' where' groupBy' having' qualify' windows' ord' lim' off'
     if cfg.target == .spark && cfg.dedupMode == .qualify then
       tryLiftDedupToQualify q'
@@ -648,6 +743,8 @@ partial def deStreamQuery (cfg : DeStreamConfig) (cat : StreamCatalog) : Query �
     .setOp op (deStreamQuery cfg cat l) (deStreamQuery cfg cat r)
       (ord.map fun o => { o with expr := deStreamExpr cfg cat o.expr })
       (lim.map (deStreamExpr cfg cat)) (off.map (deStreamExpr cfg cat))
+  | .values rows =>
+    .values (rows.map fun r => r.map (deStreamExpr cfg cat))
 
 end
 
@@ -779,6 +876,8 @@ private partial def sparkToFlinkExpr : Expr → Expr
   | .exists q neg => .exists (sparkToFlinkQuery q) neg
   | .subquery q => .subquery (sparkToFlinkQuery q)
   | .arrayLit xs => .arrayLit (xs.map sparkToFlinkExpr)
+  | .mapLit xs => .mapLit (xs.map sparkToFlinkExpr)
+  | .tuple xs => .tuple (xs.map sparkToFlinkExpr)
   | .subscript b i => .subscript (sparkToFlinkExpr b) (sparkToFlinkExpr i)
   | .fieldAccess b f => .fieldAccess (sparkToFlinkExpr b) f
   | .countStar filt over =>
@@ -800,6 +899,14 @@ private partial def sparkToFlinkExpr : Expr → Expr
       | _ => .fn name dist args' filt' ord' over'
     else if u == "CURRENT_TIMESTAMP" then
       .fn "CURRENT_TIMESTAMP" false [] none [] none
+    else if u == "SIZE" && args'.length == 1 then
+      .fn "CARDINALITY" false args' filt' ord' over'
+    else if u == "TO_CHAR" && args'.length == 2 then
+      .fn "DATE_FORMAT" false args' filt' ord' over'
+    else if u == "LENGTH" && args'.length == 1 then
+      .fn "CHAR_LENGTH" false args' filt' ord' over'
+    else if u == "STRING_AGG" && args'.length == 2 then
+      .fn "LISTAGG" dist args' filt' ord' over'
     else
       .fn name dist args' filt' ord' over'
   | e => e
@@ -859,6 +966,8 @@ partial def sparkToFlinkQuery : Query → Query
     .setOp op (sparkToFlinkQuery l) (sparkToFlinkQuery r)
       (ord.map fun o => { o with expr := sparkToFlinkExpr o.expr })
       (lim.map sparkToFlinkExpr) (off.map sparkToFlinkExpr)
+  | .values rows =>
+    .values (rows.map fun r => r.map sparkToFlinkExpr)
 
 end
 
