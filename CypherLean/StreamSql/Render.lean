@@ -521,7 +521,10 @@ private def renderInsert (d : Dialect) (ins : InsertStmt) : String :=
       s!" PARTITION ({ps})"
   let cols := if ins.targetCols.isEmpty then ""
     else s!" ({String.intercalate ", " (ins.targetCols.map (quoteIdent d))})"
-  s!"{mode} {quoteDotted d ins.target}{partStr}{cols}\n{renderQuery d ins.query}"
+  let conflictStr := match ins.onConflict?, d with
+    | some act, .flink => s!"\nON CONFLICT DO {act}"
+    | _, _ => ""
+  s!"{mode} {quoteDotted d ins.target}{partStr}{cols}\n{renderQuery d ins.query}{conflictStr}"
 
 def renderStmt (d : Dialect) : Stmt → String
   | .createTable ct => renderCreateTable d ct

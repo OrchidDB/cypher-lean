@@ -233,11 +233,16 @@ def main():
         sys.exit(f"missing binary: {BIN} (run `lake build cypher-lean` first)")
 
     flink_dir = fetch_conformance.path("flink")
+    flink2_dir = fetch_conformance.path("flink2")
     spark_dir = fetch_conformance.path("spark")
 
-    print("Extracting Flink SQL streaming planner corpus...")
+    print("Extracting Flink 1.20.6 streaming planner corpus...")
     flink_cases = extract_flink_queries(flink_dir)
-    print(f"  -> {len(flink_cases)} Flink SQL queries across {len(set(c[0] for c in flink_cases))} XML suites")
+    print(f"  -> {len(flink_cases)} Flink 1.20.6 SQL queries across {len(set(c[0] for c in flink_cases))} XML suites")
+
+    print("Extracting Flink 2.3.1 streaming planner corpus...")
+    flink2_cases = extract_flink_queries(flink2_dir)
+    print(f"  -> {len(flink2_cases)} Flink 2.3.1 SQL queries across {len(set(c[0] for c in flink2_cases))} XML suites")
 
     print("Extracting Spark SQL golden test corpus...")
     spark_cases = extract_spark_queries(spark_dir)
@@ -255,19 +260,29 @@ def main():
 
     print("Extracting built-in function catalogs...")
     flink_fns = extract_flink_functions(flink_dir)
+    flink2_fns = extract_flink_functions(flink2_dir)
     spark_fns = extract_spark_functions(spark_dir)
     shared_fns = sorted(set(flink_fns) & set(spark_fns))
+    shared2_fns = sorted(set(flink2_fns) & set(spark_fns))
     flink_only_fns = sorted(set(flink_fns) - set(spark_fns))
     spark_only_fns = sorted(set(spark_fns) - set(flink_fns))
-    print(f"  -> Flink: {len(flink_fns)}, Spark: {len(spark_fns)}, Shared by name: {len(shared_fns)}")
+    print(f"  -> Flink 1.20.6: {len(flink_fns)}, Flink 2.3.1: {len(flink2_fns)}, Spark 3.5.8: {len(spark_fns)}, Shared(1.20/Spark): {len(shared_fns)}, Shared(2.3/Spark): {len(shared2_fns)}")
 
-    print("Auditing Flink -> Spark ...")
-    res_f2s = audit_corpus("Flink -> Spark", "flink", "spark", flink_cases, args.workers)
+    print("Auditing Flink 1.20.6 -> Spark ...")
+    res_f2s = audit_corpus("Flink 1.20.6 -> Spark", "flink", "spark", flink_cases, args.workers)
     print(f"  -> {res_f2s['passed']}/{res_f2s['total']} ({pct(res_f2s['passed'], res_f2s['total'])})")
 
-    print("Auditing Flink -> Postgres ...")
-    res_f2p = audit_corpus("Flink -> Postgres", "flink", "postgres", flink_cases, args.workers)
+    print("Auditing Flink 1.20.6 -> Postgres ...")
+    res_f2p = audit_corpus("Flink 1.20.6 -> Postgres", "flink", "postgres", flink_cases, args.workers)
     print(f"  -> {res_f2p['passed']}/{res_f2p['total']} ({pct(res_f2p['passed'], res_f2p['total'])})")
+
+    print("Auditing Flink 2.3.1 -> Spark ...")
+    res_f2_2s = audit_corpus("Flink 2.3.1 -> Spark", "flink", "spark", flink2_cases, args.workers)
+    print(f"  -> {res_f2_2s['passed']}/{res_f2_2s['total']} ({pct(res_f2_2s['passed'], res_f2_2s['total'])})")
+
+    print("Auditing Flink 2.3.1 -> Postgres ...")
+    res_f2_2p = audit_corpus("Flink 2.3.1 -> Postgres", "flink", "postgres", flink2_cases, args.workers)
+    print(f"  -> {res_f2_2p['passed']}/{res_f2_2p['total']} ({pct(res_f2_2p['passed'], res_f2_2p['total'])})")
 
     print("Auditing Spark (all statements) -> Flink ...")
     res_s2f = audit_corpus("Spark (all) -> Flink", "spark", "flink", spark_cases, args.workers)
@@ -286,12 +301,13 @@ def main():
     lines.append("# StreamSql Conformance Inventory (Flink SQL ↔ Spark SQL ↔ PostgreSQL)\n")
     lines.append("Generated automatically by `tools/stream_sql_inventory.py` against pinned upstream corpora:\n")
     lines.append(f"- **Apache Flink `release-1.20.6`** (`{fetch_conformance.SOURCES['flink']['revision']}`): {len(flink_cases)} streaming planner SQL cases across {len(set(c[0] for c in flink_cases))} XML suites, {len(flink_fns)} built-in functions")
+    lines.append(f"- **Apache Flink `release-2.3.1`** (`{fetch_conformance.SOURCES['flink2']['revision']}` — separate Flink 2.x track): {len(flink2_cases)} streaming planner SQL cases across {len(set(c[0] for c in flink2_cases))} XML suites, {len(flink2_fns)} built-in functions")
     lines.append(f"- **Apache Spark `v3.5.8`** (`{fetch_conformance.SOURCES['spark']['revision']}`): {len(spark_cases)} golden SQL statements across {len(set(c[0] for c in spark_cases))} `.sql` files ({len(spark_select_cases)} `SELECT`/`WITH`/`CREATE`/`INSERT`/`SET`), {len(spark_fns)} built-in functions\n")
 
     lines.append("## 1. Corpus Parse & Transform Baseline\n")
-    lines.append("| Direction | Corpus | Passed | Total | Pass Rate |")
+    lines.append("| Track / Direction | Corpus | Passed | Total | Pass Rate |")
     lines.append("|---|---|---:|---:|---:|")
-    for r in [res_f2s, res_f2p, res_s2f_valid, res_s2f_dml, res_s2f]:
+    for r in [res_f2s, res_f2p, res_f2_2s, res_f2_2p, res_s2f_valid, res_s2f_dml, res_s2f]:
         lines.append(f"| `{r['src']} -> {r['dst']}` | {r['name']} | {r['passed']} | {r['total']} | {pct(r['passed'], r['total'])} |")
     lines.append("")
     lines.append("> Note: These numbers measure **parse + IR transform + target SQL render** coverage. Live row-for-row execution conformance against Flink, Spark, and PostgreSQL is tracked separately in Section 5.\n")
@@ -303,16 +319,28 @@ def main():
         lines.append(f"| `{suite}` | {p} | {t} | {pct(p, t)} |")
     lines.append("")
 
-    lines.append("## 3. Top Parse/Transform Gaps Ranked by Frequency\n")
-    lines.append("### 3a. Apache Flink `release-1.20.6` (`flink -> spark`)\n")
-    lines.append("| Rank | Count | Error Signature | Example Suite & Snippet |")
-    lines.append("|---:|---:|---|---|")
-    for idx, (err, cnt) in enumerate(res_f2s["err_counts"].most_common(20), 1):
-        suite, snip = res_f2s["err_samples"][err]
-        safe_snip = snip.replace("|", "\\|").replace("`", "'")
-        safe_err = err.replace("|", "\\|")
-        lines.append(f"| {idx} | {cnt} | `{safe_err}` | `{suite}`: `{safe_snip}` |")
+    lines.append("## 2b. Flink 2.3.1 Streaming SQL Breakdown (New & Changed Suites vs. 1.20.6)\n")
+    lines.append("| Flink 2.3.1 Planner Suite | Passed | Total | Pass Rate |")
+    lines.append("|---|---:|---:|---:|")
+    for suite, (p, t) in sorted(res_f2_2s["by_suite"].items(), key=lambda kv: (-kv[1][1], kv[0])):
+        if suite not in res_f2s["by_suite"] or res_f2s["by_suite"][suite] != (p, t):
+            lines.append(f"| `{suite}` | {p} | {t} | {pct(p, t)} |")
     lines.append("")
+
+    lines.append("## 3. Top Parse/Transform Gaps Ranked by Frequency\n")
+    lines.append("### 3a. Apache Flink `release-1.20.6` (`flink -> spark`) & `release-2.3.1` (`flink2 -> spark`)\n")
+    if not res_f2s["err_counts"] and not res_f2_2s["err_counts"]:
+        lines.append("**Zero parse/transform failures** on both Flink `release-1.20.6` (1,207/1,207) and Flink `release-2.3.1` (1,422/1,422)!\n")
+    else:
+        lines.append("| Track | Count | Error Signature | Example Suite & Snippet |")
+        lines.append("|---|---:|---|---|")
+        for track, rr in [("1.20.6", res_f2s), ("2.3.1", res_f2_2s)]:
+            for err, cnt in rr["err_counts"].most_common(15):
+                suite, snip = rr["err_samples"][err]
+                safe_snip = snip.replace("|", "\\|").replace("`", "'")
+                safe_err = err.replace("|", "\\|")
+                lines.append(f"| {track} | {cnt} | `{safe_err}` | `{suite}`: `{safe_snip}` |")
+        lines.append("")
 
     lines.append("### 3b. Apache Spark `v3.5.8` (`SELECT`/`DDL`/`DML` → `flink`)\n")
     lines.append("| Rank | Count | Error Signature | Example File & Snippet |")
@@ -337,9 +365,11 @@ def main():
     ]
     lines.append("| Metric | Count |")
     lines.append("|---|---:|")
-    lines.append(f"| Flink `BuiltInFunctionDefinitions` (`release-1.20.6`) | {len(flink_fns)} |")
-    lines.append(f"| Spark `FunctionRegistry` (`v3.5.8`) | {len(spark_fns)} |")
-    lines.append(f"| Exact name overlap (Flink ∩ Spark) | {len(shared_fns)} |")
+    lines.append(f"| Flink 1.20.6 `BuiltInFunctionDefinitions` | {len(flink_fns)} |")
+    lines.append(f"| Flink 2.3.1 `BuiltInFunctionDefinitions` | {len(flink2_fns)} |")
+    lines.append(f"| Spark 3.5.8 `FunctionRegistry` | {len(spark_fns)} |")
+    lines.append(f"| Exact name overlap (Flink 1.20 ∩ Spark) | {len(shared_fns)} |")
+    lines.append(f"| Exact name overlap (Flink 2.3 ∩ Spark) | {len(shared2_fns)} |")
     lines.append(f"| Flink-only built-ins | {len(flink_only_fns)} |")
     lines.append(f"| Spark-only built-ins | {len(spark_only_fns)} |")
     lines.append(f"| Explicitly rewritten in `Transform.lean` | {len(explicitly_mapped)} |")

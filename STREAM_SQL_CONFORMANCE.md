@@ -3,17 +3,20 @@
 Generated automatically by `tools/stream_sql_inventory.py` against pinned upstream corpora:
 
 - **Apache Flink `release-1.20.6`** (`d0c1816e2f3c2b3f9de782e093e231d04409369a`): 1207 streaming planner SQL cases across 47 XML suites, 206 built-in functions
+- **Apache Flink `release-2.3.1`** (`ae887b4ee203565e859a7008a23dd4b86a6bbcfc` — separate Flink 2.x track): 1422 streaming planner SQL cases across 54 XML suites, 256 built-in functions
 - **Apache Spark `v3.5.8`** (`5a48a37b2dbd7b51e3640cd1d947438459556cc6`): 10661 golden SQL statements across 234 `.sql` files (10007 `SELECT`/`WITH`/`CREATE`/`INSERT`/`SET`), 415 built-in functions
 
 ## 1. Corpus Parse & Transform Baseline
 
-| Direction | Corpus | Passed | Total | Pass Rate |
+| Track / Direction | Corpus | Passed | Total | Pass Rate |
 |---|---|---:|---:|---:|
-| `flink -> spark` | Flink -> Spark | 1207 | 1207 | 100.0% |
-| `flink -> postgres` | Flink -> Postgres | 1207 | 1207 | 100.0% |
-| `spark -> flink` | Spark (valid SELECT/DDL/DML) -> Flink | 9706 | 9957 | 97.5% |
-| `spark -> flink` | Spark (SELECT/DDL/DML) -> Flink | 9754 | 10007 | 97.5% |
-| `spark -> flink` | Spark (all) -> Flink | 9763 | 10661 | 91.6% |
+| `flink -> spark` | Flink 1.20.6 -> Spark | 1207 | 1207 | 100.0% |
+| `flink -> postgres` | Flink 1.20.6 -> Postgres | 1207 | 1207 | 100.0% |
+| `flink -> spark` | Flink 2.3.1 -> Spark | 1422 | 1422 | 100.0% |
+| `flink -> postgres` | Flink 2.3.1 -> Postgres | 1422 | 1422 | 100.0% |
+| `spark -> flink` | Spark (valid SELECT/DDL/DML) -> Flink | 9843 | 9957 | 98.9% |
+| `spark -> flink` | Spark (SELECT/DDL/DML) -> Flink | 9893 | 10007 | 98.9% |
+| `spark -> flink` | Spark (all) -> Flink | 9902 | 10661 | 92.9% |
 
 > Note: These numbers measure **parse + IR transform + target SQL render** coverage. Live row-for-row execution conformance against Flink, Spark, and PostgreSQL is tracked separately in Section 5.
 
@@ -69,45 +72,105 @@ Generated automatically by `tools/stream_sql_inventory.py` against pinned upstre
 | `LegacyTableFactoryTest.xml` | 2 | 2 | 100.0% |
 | `TableSinkTest.xml` | 2 | 2 | 100.0% |
 
+## 2b. Flink 2.3.1 Streaming SQL Breakdown (New & Changed Suites vs. 1.20.6)
+
+| Flink 2.3.1 Planner Suite | Passed | Total | Pass Rate |
+|---|---:|---:|---:|
+| `agg/WindowAggregateTest.xml` | 120 | 120 | 100.0% |
+| `NonDeterministicDagTest.xml` | 105 | 105 | 100.0% |
+| `join/SemiAntiJoinTest.xml` | 81 | 81 | 100.0% |
+| `agg/DistinctAggregateTest.xml` | 72 | 72 | 100.0% |
+| `DeltaJoinTest.xml` | 70 | 70 | 100.0% |
+| `MultiJoinTest.xml` | 59 | 59 | 100.0% |
+| `SortLimitTest.xml` | 59 | 59 | 100.0% |
+| `join/JoinReorderTest.xml` | 50 | 50 | 100.0% |
+| `join/JoinTest.xml` | 47 | 47 | 100.0% |
+| `MLPredictTableFunctionTest.xml` | 46 | 46 | 100.0% |
+| `CalcTest.xml` | 37 | 37 | 100.0% |
+| `join/WindowJoinTest.xml` | 37 | 37 | 100.0% |
+| `agg/GroupingSetsTest.xml` | 36 | 36 | 100.0% |
+| `LimitTest.xml` | 34 | 34 | 100.0% |
+| `LimitableSourceTest.xml` | 34 | 34 | 100.0% |
+| `RankTest.xml` | 34 | 34 | 100.0% |
+| `TableScanTest.xml` | 30 | 30 | 100.0% |
+| `UnnestTest.xml` | 28 | 28 | 100.0% |
+| `join/LookupJoinTest.xml` | 28 | 28 | 100.0% |
+| `agg/OverAggregateTest.xml` | 27 | 27 | 100.0% |
+| `agg/GroupWindowTest.xml` | 25 | 25 | 100.0% |
+| `SubplanReuseTest.xml` | 23 | 23 | 100.0% |
+| `agg/AggregateTest.xml` | 23 | 23 | 100.0% |
+| `join/IntervalJoinTest.xml` | 23 | 23 | 100.0% |
+| `ProcessTableFunctionTest.xml` | 22 | 22 | 100.0% |
+| `ChangelogNormalizeOptimizationTest.xml` | 21 | 21 | 100.0% |
+| `PartitionableSourceTest.xml` | 21 | 21 | 100.0% |
+| `WindowTableFunctionTest.xml` | 21 | 21 | 100.0% |
+| `join/TemporalJoinTest.xml` | 20 | 20 | 100.0% |
+| `agg/IncrementalAggregateTest.xml` | 18 | 18 | 100.0% |
+| `TableSourceTest.xml` | 17 | 17 | 100.0% |
+| `RelTimeIndicatorConverterTest.xml` | 15 | 15 | 100.0% |
+| `MiniBatchIntervalInferTest.xml` | 13 | 13 | 100.0% |
+| `SetOperatorsTest.xml` | 12 | 12 | 100.0% |
+| `SourceWatermarkTest.xml` | 12 | 12 | 100.0% |
+| `VectorSearchTableFunctionTest.xml` | 11 | 11 | 100.0% |
+| `WindowRankTest.xml` | 11 | 11 | 100.0% |
+| `CalcMergeTest.xml` | 9 | 9 | 100.0% |
+| `SortTest.xml` | 9 | 9 | 100.0% |
+| `FilterableSourceTest.xml` | 7 | 7 | 100.0% |
+| `WindowDeduplicateTest.xml` | 7 | 7 | 100.0% |
+| `agg/TwoStageAggregateTest.xml` | 7 | 7 | 100.0% |
+| `ModifiedMonotonicityTest.xml` | 6 | 6 | 100.0% |
+| `MatchRecognizeTest.xml` | 5 | 5 | 100.0% |
+| `DynamicFunctionPlanTest.xml` | 4 | 4 | 100.0% |
+| `PartitionableSinkTest.xml` | 4 | 4 | 100.0% |
+| `UnionTest.xml` | 4 | 4 | 100.0% |
+| `ValuesTest.xml` | 4 | 4 | 100.0% |
+| `join/TemporalFunctionJoinTest.xml` | 4 | 4 | 100.0% |
+| `ToChangelogTest.xml` | 3 | 3 | 100.0% |
+| `FromChangelogTest.xml` | 2 | 2 | 100.0% |
+| `LegacyTableFactoryTest.xml` | 2 | 2 | 100.0% |
+| `TableSinkTest.xml` | 2 | 2 | 100.0% |
+| `InsertIntoValuesTest.xml` | 1 | 1 | 100.0% |
+
 ## 3. Top Parse/Transform Gaps Ranked by Frequency
 
-### 3a. Apache Flink `release-1.20.6` (`flink -> spark`)
+### 3a. Apache Flink `release-1.20.6` (`flink -> spark`) & `release-2.3.1` (`flink2 -> spark`)
 
-| Rank | Count | Error Signature | Example Suite & Snippet |
-|---:|---:|---|---|
+**Zero parse/transform failures** on both Flink `release-1.20.6` (1,207/1,207) and Flink `release-2.3.1` (1,422/1,422)!
 
 ### 3b. Apache Spark `v3.5.8` (`SELECT`/`DDL`/`DML` → `flink`)
 
 | Rank | Count | Error Signature | Example File & Snippet |
 |---:|---:|---|---|
-| 1 | 11 | `expected keyword 'USING' (near 'as')` | `higher-order-functions.sql`: `select transform(zs, z -> z) as v from nested` |
-| 2 | 9 | `expected keyword 'USING' (near 'ROW')` | `transform.sql`: `SELECT TRANSFORM(a, b, c, null) ROW FORMAT DELIMITED FIELDS TERMINATED BY '@' LINES TERMINATED BY '\n' NULL DE` |
-| 3 | 6 | `expected ')' (near 'AS')` | `group-by.sql`: `SELECT count(1) FROM testData GROUP BY struct(a + 0.1 AS aa)` |
-| 4 | 6 | `expected keyword 'SELECT' (near '2022-01-01 00:00:00')` | `timestamp-ntz.sql`: `select timestamp_ntz'2022-01-01 00:00:00' = date'2022-01-01'` |
-| 5 | 6 | `near 'UNPIVOT': expected keyword 'SELECT'` | `unpivot.sql`: `SELECT * FROM courseEarnings UNPIVOT ( earningsYear FOR year IN ('2012', '2013', '2014') )` |
-| 6 | 5 | `expected TABLE or VIEW after CREATE (near 'GLOBAL')` | `change-column.sql`: `CREATE GLOBAL TEMPORARY VIEW global_temp_view(a, b) AS SELECT 1, "one"` |
-| 7 | 5 | `expected ')' (near '1582-10-15 13:10:15')` | `date.sql`: `select dayofweek('2007-02-03'), dayofweek('2009-07-30'), dayofweek('2017-05-27'), dayofweek(null), dayofweek('` |
-| 8 | 5 | `expected keyword 'SELECT' (near 'cast')` | `higher-order-functions.sql`: `select exists(cast(null as array<int>), y -> y > 30) as v` |
-| 9 | 5 | `expected ')' (near '=>')` | `named-function-arguments.sql`: `SELECT * FROM explode(collection => array(1, 2))` |
-| 10 | 5 | `expected ')' (near 'int')` | `postgreSQL/join.sql`: `create or replace temporary view zt3(f3 int) using parquet` |
-| 11 | 5 | `expected ')' (near 'xyz')` | `string-functions.sql`: `SELECT trim(BOTH 'xyz' FROM 'yxTomxx'), trim('xyz' FROM 'yxTomxx')` |
-| 12 | 4 | `expected ')' (near '2011-11-11 12:12:12')` | `date.sql`: `select date_add(timestamp_ltz'2011-11-11 12:12:12', 1)` |
-| 13 | 4 | `expected ')' (near 'COMMENT')` | `describe-query.sql`: `CREATE table desc_temp1 (key int COMMENT 'column_comment', val string) USING PARQUET` |
-| 14 | 4 | `expected keyword 'SELECT' (near ')')` | `double-quoted-identifiers.sql`: `SELECT "not_exist"()` |
-| 15 | 4 | `expected keyword 'SELECT' (near 'ALL')` | `except-all.sql`: `SELECT * FROM tab1 MINUS ALL SELECT * FROM tab2` |
-| 16 | 4 | `expected keyword 'SELECT' (near 'MINUS')` | `except.sql`: `SELECT t1.k FROM t1 WHERE t1.v <= (SELECT max(t2.v) FROM t2 WHERE t2.k = t1.k) MINUS SELECT t1.k FROM t1 WHERE` |
-| 17 | 4 | `expected interval literal (near '(')` | `interval.sql`: `select interval (-30) day` |
-| 18 | 4 | `expected ')' (near 'integer')` | `postgreSQL/join.sql`: `create or replace temporary view a (i integer) using parquet` |
-| 19 | 4 | `expected ')' (near 'PLACING')` | `postgreSQL/strings.sql`: `SELECT OVERLAY('abcdef' PLACING '45' FROM 4) AS 'abc45f'` |
-| 20 | 4 | `expected ')' (near 'from')` | `postgreSQL/strings.sql`: `SELECT trim(binary('\\000') from binary('\\000Tom\\000'))` |
+| 1 | 6 | `expected ')' (near 'string')` | `transform.sql`: `SELECT a, b, decode(c, 'UTF-8'), d, e, f, g, h, i, j, k, l FROM ( SELECT TRANSFORM(a, b, c, d, e, f, g, h, i, ` |
+| 2 | 6 | `expected keyword 'SELECT' (near 'FORMAT')` | `transform.sql`: `SELECT TRANSFORM(a, b, c, null) ROW FORMAT DELIMITED FIELDS TERMINATED BY '@' LINES TERMINATED BY '\n' NULL DE` |
+| 3 | 3 | `expected identifier (near 'v')` | `identifier-clause.sql`: `CREATE OR REPLACE VIEW IDENTIFIER('v')(c1) AS VALUES(1)` |
+| 4 | 3 | `expected keyword 'SELECT' (near '12:11:10')` | `interval.sql`: `select interval '10-9' year to month '12:11:10' hour to second` |
+| 5 | 2 | `expected keyword 'SELECT' (near 'CLUSTERED')` | `describe.sql`: `CREATE TABLE t (a STRING, b INT, c STRING, d STRING) USING parquet OPTIONS (a '1', b '2', password 'password')` |
+| 6 | 2 | `near 'ROLLUP': expected keyword 'SELECT'` | `grouping_set.sql`: `SELECT a, b, c, count(d) FROM grouping GROUP BY WITH ROLLUP` |
+| 7 | 2 | `near 'CUBE': expected keyword 'SELECT'` | `grouping_set.sql`: `SELECT a, b, c, count(d) FROM grouping GROUP BY WITH CUBE` |
+| 8 | 2 | `expected identifier (near 'ta')` | `identifier-clause.sql`: `INSERT INTO IDENTIFIER('ta' \|\| 'b') VALUES(1)` |
+| 9 | 2 | `expected keyword 'SELECT' (near 'c1')` | `identifier-clause.sql`: `SELECT IDENTIFIER('abs')(c1) FROM VALUES(-1) AS T(c1)` |
+| 10 | 2 | `expected identifier (near 'a.b.c')` | `identifier-clause.sql`: `CREATE TABLE IDENTIFIER('a.b.c')(c1 INT) USING csv` |
+| 11 | 2 | `expected identifier (near 't2')` | `identifier-clause.sql`: `create table identifier('t2') using csv as (select my_col from (values (1), (2), (1) as (my_col)) group by 1)` |
+| 12 | 2 | `expected ')' (near '(')` | `identifier-clause.sql`: `SELECT T1.c1 FROM VALUES(1) AS T1(c1) JOIN VALUES(1) AS T2(c1) USING (IDENTIFIER('c1'))` |
+| 13 | 2 | `expected keyword 'SELECT' (near '.')` | `identifier-clause.sql`: `SELECT * FROM IDENTIFIER('s').IDENTIFIER('tab')` |
+| 14 | 2 | `expected SQL type name (near 'c1')` | `identifier-clause.sql`: `CREATE OR REPLACE VIEW v(IDENTIFIER('c1')) AS VALUES(1)` |
+| 15 | 2 | `expected keyword 'SELECT' (near '3')` | `interval.sql`: `select interval 4 month 2 weeks 3 microseconds * 1.5` |
+| 16 | 2 | `expected keyword 'SELECT' (near '9')` | `interval.sql`: `select interval 1 year 2 month 3 week 4 day 5 hour 6 minute 7 seconds 8 millisecond 9 microsecond` |
+| 17 | 2 | `expected keyword 'SELECT' (near '25')` | `interval.sql`: `select interval '30' year '25' month '-100' day '40' hour '80' minute '299.889987299' second` |
+| 18 | 2 | `expected keyword 'SELECT' (near '2-1')` | `interval.sql`: `select interval '10-9' year to month '2-1' year to month` |
+| 19 | 2 | `expected keyword 'SELECT' (near '1')` | `interval.sql`: `select interval '10-9' year to month '1' year` |
+| 20 | 2 | `near 'SORT': expected keyword 'SELECT'` | `order-by-ordinal.sql`: `select * from data sort by 1 desc` |
 
 ## 4. Built-in Function Inventory
 
 | Metric | Count |
 |---|---:|
-| Flink `BuiltInFunctionDefinitions` (`release-1.20.6`) | 206 |
-| Spark `FunctionRegistry` (`v3.5.8`) | 415 |
-| Exact name overlap (Flink ∩ Spark) | 108 |
+| Flink 1.20.6 `BuiltInFunctionDefinitions` | 206 |
+| Flink 2.3.1 `BuiltInFunctionDefinitions` | 256 |
+| Spark 3.5.8 `FunctionRegistry` | 415 |
+| Exact name overlap (Flink 1.20 ∩ Spark) | 108 |
+| Exact name overlap (Flink 2.3 ∩ Spark) | 125 |
 | Flink-only built-ins | 98 |
 | Spark-only built-ins | 307 |
 | Explicitly rewritten in `Transform.lean` | 42 |

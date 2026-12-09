@@ -33,6 +33,15 @@ SOURCES = {
             'flink-table/flink-table-planner/src/test/resources/org/apache/flink/table/planner/plan/stream/sql',
         ],
     },
+    'flink2': {
+        'url': 'https://github.com/apache/flink.git',
+        'revision': 'ae887b4ee203565e859a7008a23dd4b86a6bbcfc',  # release-2.3.1
+        'paths': [
+            'flink-table/flink-sql-parser/src/main/codegen/includes/parserImpls.ftl',
+            'flink-table/flink-table-common/src/main/java/org/apache/flink/table/functions/BuiltInFunctionDefinitions.java',
+            'flink-table/flink-table-planner/src/test/resources/org/apache/flink/table/planner/plan/stream/sql',
+        ],
+    },
     'spark': {
         'url': 'https://github.com/apache/spark.git',
         'revision': '5a48a37b2dbd7b51e3640cd1d947438459556cc6',  # v3.5.8

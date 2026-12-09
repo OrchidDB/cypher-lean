@@ -383,6 +383,7 @@ structure InsertStmt where
   partitionSpec : List (String × Option Expr) := []
   targetCols : List String := []
   query : Query
+  onConflict? : Option String := none
   deriving Inhabited
 
 /-- Top-level SQL statement in a Flink / Spark / PostgreSQL script. -/
