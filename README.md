@@ -8,7 +8,9 @@
 
 ## What `cypher-lean` Does
 
-1. **Multi-Language Graph-to-SQL Compilation**: Compiles **openCypher**, **Apache TinkerPop Gremlin**, **W3C SPARQL 1.1**, and **PostgreSQL 16 SQL** over relational tables (via a declarative schema `Mapping`) into native SQL for **7 dialects**: PostgreSQL, DuckDB, Trino, Apache Spark SQL, MySQL, SQLite, and ClickHouse.
+1. **Unified Graph + Streaming + Relational IR (`UnifiedIR`)**: Compiles **openCypher**, **Apache TinkerPop Gremlin**, **W3C SPARQL 1.1**, and **all 9 SQL/streaming dialects** (**PostgreSQL**, **DuckDB**, **Trino**, **Apache Spark SQL**, **Spark Structured Streaming**, **Apache Flink SQL**, **ClickHouse**, **MySQL**, **SQLite**) into **one unified algebraic IR** (`GraphIR.Plan` with shared core, graph, and streaming operators + unified `Mapping` carrying both graph topology and `StreamMeta`).
+   - **Optional Relational Lowering**: Lowers any graph, streaming, or SQL plan into `Sql.Select` to reuse all 76 verified relational optimization passes before rendering to any batch SQL target.
+   - **Bidirectional Lifting**: Lifts `Sql.Select` **back** into the unified IR as either a **streaming plan** (`streamTemporalJoin`, `streamWindowAgg`, `streamDedup`, `streamTopN` → Flink SQL / Spark Structured Streaming) or a **graph plan** (`graphNodeScan`, `graphExpand`, `OPTIONAL MATCH`, `EXISTS`, `UNWIND`, triangles → native Cypher).
 2. **Formally Verified SQL Optimizer (76 passes)**: Cost-guided and rule-based relational rewrites — join elimination, outer-to-inner, subquery decorrelation, magic sets, recursive CTE pushdown, window/top-N rewrites, two-phase aggregation, data-skew salting, and equivalence checking (`--pg-equiv`) — proved to preserve exact bag semantics, NULLs, and ordering.
 3. **Partial Materialization & Flink Streaming Planner**: Splits relational queries into a continuous **Apache Flink SQL** pipeline (tracking `ROWTIME`, watermarks, changelog modes, NDU state layout, DBSP deltas, and skew salting) plus a residual **PostgreSQL** query, with formal eventual-equivalence proofs.
 4. **Flink SQL ↔ Spark SQL ↔ PostgreSQL Transpiler & De-Event-Streamer (`StreamSql`)**:
@@ -23,44 +25,39 @@
 
 ```mermaid
 flowchart LR
-  subgraph Frontends["Query Frontends (Pure Lean 4)"]
-    CYP["openCypher"]
-    GRM["Gremlin"]
-    SPQ["SPARQL 1.1"]
-    PGQ["PostgreSQL 16 SQL"]
-    SSQ["Flink 1.20 / 2.3 &\nSpark 3.5 / Streaming SQL"]
+  subgraph Frontends["Symmetric Query Frontends (Pure Lean 4)"]
+    GRP["Graph Languages:\nopenCypher · Gremlin · SPARQL 1.1"]
+    SSQ["Streaming Engines:\nFlink 1.20 / 2.3 · Spark Streaming"]
+    SQLIN["SQL Databases:\nPostgreSQL · DuckDB · Trino · Spark ·\nClickHouse · MySQL · SQLite"]
   end
 
-  subgraph CoreIR["Verified IRs & Proof Kernel (5,221 theorems, 0 sorry)"]
-    GIR["GraphIR\n(Schema Mapping + Key/RI Discipline)"]
-    SQLIR["Sql.Select / Sql.Statement\n+ 76 Verified Optimize Passes\n+ Cost & Skew Statistics"]
-    MAT["Materialize / FlinkIR\n(Watermark, ROWTIME, Changelog,\nDBSP Delta, Multi-Way DAG)"]
-    STR["StreamSql.IR\n(Unified Streaming & Batch SQL AST\n+ De-Streaming / Streamify)"]
+  subgraph CoreIR["Unified IR & Proof Kernel (5,229+ theorems, 0 sorry)"]
+    UIR["Unified Logical IR (GraphIR + StreamOp)\nShared Core + GraphExpand + StreamOps\nUnified Mapping (Graph + StreamMeta)"]
+    SQLIR["Relational IR (Sql.Select / Statement)\n+ 76 Verified Optimize Passes\n+ Cost & Skew Statistics"]
+    MAT["Materialize / FlinkDag\n(Watermark, ROWTIME, Changelog,\nDBSP Delta, Multi-Way CSE)"]
   end
 
-  subgraph Backends["Native SQL Renderers"]
-    PG["PostgreSQL 16"]
-    PORT["Portable Profile:\nDuckDB · Trino · Spark ·\nMySQL · SQLite · ClickHouse"]
+  subgraph Backends["Symmetric Native Renderers"]
+    CYPOUT["openCypher"]
     FLK["Apache Flink SQL\n(1.20.x & 2.x)"]
-    SPB["Batch Spark SQL"]
     SPS["Spark Structured\nStreaming SQL"]
+    PG["PostgreSQL 16"]
+    PORT["Portable SQL:\nDuckDB · Trino · Spark ·\nClickHouse · MySQL · SQLite"]
   end
 
-  CYP --> GIR
-  GRM --> GIR
-  SPQ --> GIR
-  GIR -->|"compile_verified"| SQLIR
-  PGQ -->|"PgLower"| SQLIR
-  SQLIR -->|"optimizeFor_correct"| PG
-  SQLIR -->|"Portable.render"| PORT
-  SQLIR -->|"Split + FlinkDag"| MAT
+  GRP -->|"Elaborate"| UIR
+  SSQ -->|"Unified.Elaborate"| UIR
+  SQLIN -->|"Unified.Elaborate /\nPgLower"| UIR
+  UIR -->|"Unified.Lower\n(optional)"| SQLIR
+  SQLIR -->|"Unified.Lift\n(to Stream or Graph)"| UIR
+  UIR <-->|"Unified.Bridge"| MAT
+  UIR -->|"renderUnifiedCypher"| CYPOUT
+  UIR -->|"renderUnifiedFlink"| FLK
+  UIR -->|"renderUnifiedSparkStreaming"| SPS
   MAT -->|"RenderFlink / RenderDag"| FLK
   MAT -->|"Residual SQL"| PG
-  SSQ -->|"StreamSql.Parser"| STR
-  STR -->|"deStreamScript"| SPB
-  STR -->|"deStreamScript"| PG
-  STR -->|"flinkToSparkStreaming"| SPS
-  STR -->|"sparkToFlink"| FLK
+  SQLIR -->|"optimizeUnchecked /\nrenderPostgres"| PG
+  SQLIR -->|"Portable.render"| PORT
 ```
 
 ---
@@ -76,7 +73,8 @@ flowchart LR
 | [`CypherLean/Optimize/`](CypherLean/Optimize/) | 76 | Verified relational & graph optimizer passes: join elimination, outer-to-inner, left-join pushdown/elim, subquery decorrelation (`Decorrelate`, `CountDecorrelate`, `SubqueryDecorrelate`, `PullupDecorrelate`, `ExistsSemijoin`, `SubqSemiAntiMark`), magic sets, recursive CTE pushdown & trail reduction, shortest path, two-phase & eager aggregation, window/top-N rewrites, CTE optimization, data-skew rewrites & stream skew salting (`SkewRewrite`, `StreamSkewSalting`), query equivalence (`QueryEquiv`), cost model (`Cost`, `InterestingOrders`, `PlanProperties`, `CandidateKeys`), and pipeline orchestration (`Pipeline`). |
 | [`CypherLean/Proof/`](CypherLean/Proof/) | 47 | Formal semantic-preservation proofs: `compile_verified`, `compileOptimized_verified`, `compileChosen_verified`, `compileChosen_observable`, `end_to_end`, `WellFormed` (`ValidDb`, `RefIntegrity`), `Completeness`, `CompletenessWide`, `SchemaConstraints`, `TemporalLaws`, `ValueLaws`, `ScalarLawInstances`, `Recursive`, `SplitTrail`, `GremlinSparqlLaws`. |
 | [`CypherLean/Materialize/`](CypherLean/Materialize/) | 21 | Partial materialization & continuous Flink SQL planning: `FlinkIR`, `FlinkDag`, `Split`, `MultiWay`, `RenderFlink`, `RenderDag`, `RenderPlainPg`, `Analyze`, `DbspDelta`, `NduStateLayout`, `StreamTraits`, `StreamOpt`, `StreamStateOpt`, `StreamStatOpt`, `StreamWorkloadOpt`, `StreamWindowAndAntiOpt`, `MvRewrite`, plus zero-`sorry` proofs in `Proof.lean`, `DagProof.lean`, and `MatProofs.lean`. |
-| [`CypherLean/`](CypherLean/) (root) | 17 | Core types & drivers: `Basic`, `GraphIR`, `Mapping`, `Statistics`, `GraphSemantics`, `Sql`, `Lower`, `Compile`, `Frontend`, `Render`, `Output`, `SExpr`, `WireValue`, `MappedResults`, `TemporalResults`, `ExactTemporalSql`. |
+| [`CypherLean/`](CypherLean/) (root) | 18 | Core types & drivers: `Basic`, `GraphIR` (unified Graph + Streaming algebraic IR), `UnifiedIR`, `Mapping`, `Statistics`, `GraphSemantics`, `Sql`, `Lower`, `Compile`, `Frontend`, `Render`, `Output`, `SExpr`, `WireValue`, `MappedResults`, `TemporalResults`, `ExactTemporalSql`. |
+| [`CypherLean/Unified/`](CypherLean/Unified/) | 6 | Unified Graph + Streaming + Relational pipeline: `Bridge` (`FlinkPlan ↔ GraphIR.Node` + trait inference), `Elaborate` (all 9 SQL/streaming dialects + multi-statement scripts → `GraphIR.Plan`), `Lower` (unified lowering + `HOP`/`CUMULATE` expansion + `optimizeGeneralSql`), `Lift` (`Sql.Select` → Streaming or Graph `GraphIR.Plan` including `OPTIONAL MATCH`, `EXISTS`, `UNWIND`, triangles), `Render` (plan tree, Cypher, Flink, Spark Streaming, batch SQL), and `Proof` (zero-`sorry` bridge & optimizer soundness proofs). |
 | [`CypherLean/Elaborate/`](CypherLean/Elaborate/) | 12 | Frontends lowering parsed queries to `GraphIR`: Cypher (`Query`, `Clauses`, `MoreClauses`, `Expr`, `Hop`, `Trail`, `Existence`, `Order`, `Embed`, `Frontend`), `Gremlin`, `Sparql`. |
 | [`CypherLean/Cypher/`](CypherLean/Cypher/) | 11 | Pure Lean openCypher 9 parser, syntax AST, static checker (`Check`), reference evaluator (`Semantics`, `Run`, `Graph`, `Value`, `Functions`, `Temporal`), snapshot executor (`Snapshot`), and wire codec (`Wire`). |
 | [`CypherLean/Sparql/`](CypherLean/Sparql/) | 10 | Pure Lean W3C SPARQL 1.1 parser, algebra, IRI/RDF term model, regex, hashing, functions, and reference evaluator (`Eval`). |
@@ -88,8 +86,9 @@ flowchart LR
 
 | Executable | Root | Purpose |
 |---|---|---|
-| `cypher-lean` / `cypher-lower` | [`Main.lean`](Main.lean) | Main CLI: graph compilation (`--lang cypher\|gremlin\|sparql`), `--dialect`, `--skew-rewrite`, `--pg-opt`, `--pg-equiv`, `--flink-skew-plan`, `--stream-sql <src> <dst>`, `--spec-server`, `--compile-request`, `--execute-snapshot`. |
+| `cypher-lean` / `cypher-lower` | [`Main.lean`](Main.lean) | Main CLI: graph compilation (`--lang cypher\|gremlin\|sparql`), `--dialect`, `--skew-rewrite`, `--pg-opt`, `--pg-equiv`, `--flink-skew-plan`, `--stream-sql <src> <dst>`, `--unified <src> <dst> [MAPPING.sexp]` (symmetric across all 9 SQL/streaming DBs + Cypher/Gremlin/SPARQL), `--spec-server`, `--compile-request`, `--execute-snapshot`. |
 | `cypher-tests` | [`Tests.lean`](Tests.lean) | Core compiler, optimizer, portable dialect, and proof regression suite. |
+| `unified-ir-tests` | [`UnifiedIRTests.lean`](UnifiedIRTests.lean) | 8 cross-paradigm & all-database permutation tests (Flink ↔ Spark Streaming ↔ Postgres/DuckDB/Trino/ClickHouse/MySQL/SQLite ↔ Cypher, `HOP` lowering, `OPTIONAL MATCH` lift, round-trip optimization). |
 | `stream-sql-tests` | [`StreamSqlTests.lean`](StreamSqlTests.lean) | 27 end-to-end Flink ↔ Spark Batch ↔ Spark Streaming ↔ Postgres unit & round-trip tests. |
 | `gremlin-spec` / `gremlin-tests` | [`GremlinSpec.lean`](GremlinSpec.lean) / [`GremlinTests.lean`](GremlinTests.lean) | Gremlin reference evaluator and test suite. |
 | `sparql-spec` | [`SparqlSpec.lean`](SparqlSpec.lean) | SPARQL 1.1 W3C reference evaluator. |
@@ -120,6 +119,10 @@ make test
 # Run StreamSql tests (Flink <-> Spark Batch <-> Spark Streaming <-> Postgres)
 LEAN_CC=/usr/bin/clang LIBRARY_PATH=$(lean --print-prefix)/lib lake build stream-sql-tests
 .lake/build/bin/stream-sql-tests
+
+# Run Unified IR tests (Cypher <-> Flink <-> Spark Streaming <-> all 7 batch SQL DBs)
+LEAN_CC=/usr/bin/clang LIBRARY_PATH=$(lean --print-prefix)/lib lake build unified-ir-tests
+.lake/build/bin/unified-ir-tests
 ```
 
 ### Verify Formal Proofs & Axioms
@@ -146,6 +149,24 @@ Every theorem depends only on standard Lean axioms (`propext`, `Classical.choice
 # Cypher -> PostgreSQL (or --dialect duckdb|trino|spark|mysql|sqlite|clickhouse)
 echo "MATCH (p:Person) WHERE p.tenant = 1 RETURN p.name AS person" \
   | .lake/build/bin/cypher-lean examples/mapping.sexp --emit sql --dialect postgres
+```
+
+### Unified Cross-Database & Cross-Paradigm Compilation (`--unified`)
+
+```bash
+# Any supported input -> any supported output (or 'plan' to inspect the unified IR tree):
+# Inputs:  cypher | gremlin | sparql | flink | spark | spark-streaming | postgres | duckdb | trino | clickhouse | mysql | sqlite
+# Outputs: plan | cypher | flink | spark-streaming | postgres | duckdb | trino | spark | clickhouse | mysql | sqlite
+
+# Cypher -> Flink SQL (lifts mapped graph hops into temporal joins)
+.lake/build/bin/cypher-lean --unified cypher flink mapping.sexp < query.cypher
+
+# Flink SQL -> Spark Structured Streaming SQL (direct from Unified IR)
+.lake/build/bin/cypher-lean --unified flink spark-streaming < pipeline.sql
+
+# Postgres / DuckDB / ClickHouse / MySQL / SQLite -> Cypher or any other SQL dialect
+.lake/build/bin/cypher-lean --unified postgres cypher mapping.sexp < query.sql
+.lake/build/bin/cypher-lean --unified clickhouse duckdb mapping.sexp < analytics.sql
 ```
 
 ### Transpile & De-Event-Stream Flink SQL ↔ Spark SQL ↔ PostgreSQL
