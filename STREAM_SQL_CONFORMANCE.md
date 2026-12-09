@@ -11,8 +11,9 @@ Generated automatically by `tools/stream_sql_inventory.py` against pinned upstre
 |---|---|---:|---:|---:|
 | `flink -> spark` | Flink -> Spark | 1207 | 1207 | 100.0% |
 | `flink -> postgres` | Flink -> Postgres | 1207 | 1207 | 100.0% |
-| `spark -> flink` | Spark (SELECT/DDL/DML) -> Flink | 9508 | 10007 | 95.0% |
-| `spark -> flink` | Spark (all) -> Flink | 9517 | 10661 | 89.3% |
+| `spark -> flink` | Spark (valid SELECT/DDL/DML) -> Flink | 9706 | 9957 | 97.5% |
+| `spark -> flink` | Spark (SELECT/DDL/DML) -> Flink | 9754 | 10007 | 97.5% |
+| `spark -> flink` | Spark (all) -> Flink | 9763 | 10661 | 91.6% |
 
 > Note: These numbers measure **parse + IR transform + target SQL render** coverage. Live row-for-row execution conformance against Flink, Spark, and PostgreSQL is tracked separately in Section 5.
 
@@ -79,26 +80,26 @@ Generated automatically by `tools/stream_sql_inventory.py` against pinned upstre
 
 | Rank | Count | Error Signature | Example File & Snippet |
 |---:|---:|---|---|
-| 1 | 23 | `near 'USING': expected keyword 'SELECT'` | `transform.sql`: `SELECT TRANSFORM(a) USING 'cat' AS (a) FROM t` |
-| 2 | 16 | `expected keyword 'AS' (near '')` | `group-analytics.sql`: `SELECT a + b, b, SUM(a - b) FROM testData GROUP BY a + b, b WITH CUBE` |
-| 3 | 14 | `expected keyword 'SELECT' (near 'a')` | `identifier-clause.sql`: `SELECT map('a', 1).IDENTIFIER('a') FROM VALUES(1) AS T(c1)` |
-| 4 | 14 | `expected keyword 'SELECT' (near 'xx1')` | `postgreSQL/join.sql`: `select * from (x left join y on (x1 = y1)) left join x xx(xx1,xx2) on (x1 = xx1)` |
-| 5 | 12 | `expected keyword 'SELECT' (near 'AS')` | `column-resolution-aggregate.sql`: `CREATE TEMPORARY VIEW v1 AS VALUES (1, 1, 1), (2, 2, 1) AS t(a, b, k)` |
-| 6 | 12 | `expected keyword 'SELECT' (near '#')` | `ilike.sql`: `select 'Addb' ilike 'a%#%b' escape '#'` |
-| 7 | 12 | `expected keyword 'SELECT' (near 'ZONE')` | `timezone.sql`: `SET TIME ZONE 'Asia/Hong_Kong'` |
-| 8 | 11 | `expected keyword 'SELECT' (near '$')` | `ilike.sql`: `select 'Addb' ilike 'A%$%b' escape '$'` |
-| 9 | 9 | `expected ')' (near '2005-01-01')` | `group-by-filter.sql`: `CREATE OR REPLACE TEMPORARY VIEW EMP AS SELECT * FROM VALUES (100, "emp 1", date "2005-01-01", 100.00D, 10), (` |
-| 10 | 9 | `expected keyword 'SELECT' (near 'j')` | `postgreSQL/create_view.sql`: `create view v1a as select * from (tt2 natural join tt3) j` |
-| 11 | 9 | `near 'NULLS': expected keyword 'SELECT'` | `window.sql`: `SELECT content, id, v, lead(v, 0) IGNORE NULLS OVER w lead_0, lead(v, 1) IGNORE NULLS OVER w lead_1, lead(v, 2` |
-| 12 | 8 | `expected TABLE or VIEW after CREATE (near 'DATABASE')` | `columnresolution-negative.sql`: `CREATE DATABASE mydb1` |
-| 13 | 8 | `expected ')' (near 'SETS')` | `group-analytics.sql`: `SELECT a, b, count(1) FROM testData GROUP BY a, GROUPING SETS(GROUPING SETS((a, b), (a), ()))` |
-| 14 | 8 | `expected ')' (near '2003-01-01')` | `group-by-filter.sql`: `SELECT dept_id, SUM(salary) FILTER (WHERE hiredate > date "2003-01-01") FROM emp GROUP BY dept_id` |
-| 15 | 8 | `expected keyword 'SELECT' (near '1')` | `interval.sql`: `select -interval -1 month 1 day -1 second` |
-| 16 | 7 | `expected TABLE or VIEW after CREATE (near 'SCHEMA')` | `double-quoted-identifiers.sql`: `CREATE SCHEMA "myschema"` |
-| 17 | 7 | `expected ')' (near 'as')` | `higher-order-functions.sql`: `select aggregate(ys, (0 as sum, 0 as n), (acc, x) -> (acc.sum + x, acc.n + 1), acc -> acc.sum / acc.n) as v fr` |
-| 18 | 7 | `expected TABLE or VIEW after CREATE (near 'FUNCTION')` | `identifier-clause.sql`: `CREATE FUNCTION IDENTIFIER('ident.' \|\| 'myDoubleAvg') AS 'test.org.apache.spark.sql.MyDoubleAvg'` |
-| 19 | 6 | `expected ')' (near 'year')` | `cast.sql`: `SELECT CAST("interval '3-1' year to month" AS interval year to month)` |
-| 20 | 6 | `expected keyword 'SELECT' (near 'tbl')` | `except.sql`: `CREATE OR REPLACE TEMPORARY VIEW t3 AS VALUES (decimal(1)) tbl(v)` |
+| 1 | 11 | `expected keyword 'USING' (near 'as')` | `higher-order-functions.sql`: `select transform(zs, z -> z) as v from nested` |
+| 2 | 9 | `expected keyword 'USING' (near 'ROW')` | `transform.sql`: `SELECT TRANSFORM(a, b, c, null) ROW FORMAT DELIMITED FIELDS TERMINATED BY '@' LINES TERMINATED BY '\n' NULL DE` |
+| 3 | 6 | `expected ')' (near 'AS')` | `group-by.sql`: `SELECT count(1) FROM testData GROUP BY struct(a + 0.1 AS aa)` |
+| 4 | 6 | `expected keyword 'SELECT' (near '2022-01-01 00:00:00')` | `timestamp-ntz.sql`: `select timestamp_ntz'2022-01-01 00:00:00' = date'2022-01-01'` |
+| 5 | 6 | `near 'UNPIVOT': expected keyword 'SELECT'` | `unpivot.sql`: `SELECT * FROM courseEarnings UNPIVOT ( earningsYear FOR year IN ('2012', '2013', '2014') )` |
+| 6 | 5 | `expected TABLE or VIEW after CREATE (near 'GLOBAL')` | `change-column.sql`: `CREATE GLOBAL TEMPORARY VIEW global_temp_view(a, b) AS SELECT 1, "one"` |
+| 7 | 5 | `expected ')' (near '1582-10-15 13:10:15')` | `date.sql`: `select dayofweek('2007-02-03'), dayofweek('2009-07-30'), dayofweek('2017-05-27'), dayofweek(null), dayofweek('` |
+| 8 | 5 | `expected keyword 'SELECT' (near 'cast')` | `higher-order-functions.sql`: `select exists(cast(null as array<int>), y -> y > 30) as v` |
+| 9 | 5 | `expected ')' (near '=>')` | `named-function-arguments.sql`: `SELECT * FROM explode(collection => array(1, 2))` |
+| 10 | 5 | `expected ')' (near 'int')` | `postgreSQL/join.sql`: `create or replace temporary view zt3(f3 int) using parquet` |
+| 11 | 5 | `expected ')' (near 'xyz')` | `string-functions.sql`: `SELECT trim(BOTH 'xyz' FROM 'yxTomxx'), trim('xyz' FROM 'yxTomxx')` |
+| 12 | 4 | `expected ')' (near '2011-11-11 12:12:12')` | `date.sql`: `select date_add(timestamp_ltz'2011-11-11 12:12:12', 1)` |
+| 13 | 4 | `expected ')' (near 'COMMENT')` | `describe-query.sql`: `CREATE table desc_temp1 (key int COMMENT 'column_comment', val string) USING PARQUET` |
+| 14 | 4 | `expected keyword 'SELECT' (near ')')` | `double-quoted-identifiers.sql`: `SELECT "not_exist"()` |
+| 15 | 4 | `expected keyword 'SELECT' (near 'ALL')` | `except-all.sql`: `SELECT * FROM tab1 MINUS ALL SELECT * FROM tab2` |
+| 16 | 4 | `expected keyword 'SELECT' (near 'MINUS')` | `except.sql`: `SELECT t1.k FROM t1 WHERE t1.v <= (SELECT max(t2.v) FROM t2 WHERE t2.k = t1.k) MINUS SELECT t1.k FROM t1 WHERE` |
+| 17 | 4 | `expected interval literal (near '(')` | `interval.sql`: `select interval (-30) day` |
+| 18 | 4 | `expected ')' (near 'integer')` | `postgreSQL/join.sql`: `create or replace temporary view a (i integer) using parquet` |
+| 19 | 4 | `expected ')' (near 'PLACING')` | `postgreSQL/strings.sql`: `SELECT OVERLAY('abcdef' PLACING '45' FROM 4) AS 'abc45f'` |
+| 20 | 4 | `expected ')' (near 'from')` | `postgreSQL/strings.sql`: `SELECT trim(binary('\\000') from binary('\\000Tom\\000'))` |
 
 ## 4. Built-in Function Inventory
 
@@ -121,22 +122,23 @@ Generated automatically by `tools/stream_sql_inventory.py` against pinned upstre
 
 ## 5. Streaming Operator, Proof & Live Engine Conformance Matrix
 
-Live differential execution verified by `tools/stream_sql_equiv.py` (**9/9 PASS**: PostgreSQL 16 == Apache Spark 3.5.8 == Flink quiescent reference).
+Live differential execution verified by `tools/stream_sql_equiv.py` (**13/13 PASS**: 3-way `Apache Flink == Apache Spark 3.5.8 == PostgreSQL 16` + reverse `Spark 3.5.8 -> Apache Flink`).
 
-| Feature / Operator | Parsed | De-streamed (Spark) | De-streamed (PG) | Spark→Flink | Lean Proof | Live Engine Verified (PG16 + Spark 3.5.8) |
+| Feature / Operator | Parsed | De-streamed (Spark) | De-streamed (PG) | Spark→Flink | Lean Proof | Live Engine Verified |
 |---|---|---|---|---|---|---|
-| `TUMBLE` Windowing TVF | Yes | Yes (`window(...)`) | Yes (epoch floor) | Yes (from `window()`) | Model + AST (`deStream_ast_tumble_sound`) | PASS (`tumble_tvf`) |
-| `HOP` Windowing TVF | Yes | Yes (`explode(sequence)`) | Yes (`generate_series`) | Yes (from `window()`) | Proved (`deStream_hop_*`) | PASS (`hop_tvf`) |
-| `CUMULATE` Windowing TVF | Yes | Yes (`explode(sequence)`) | Yes (`generate_series`) | No | Proved (`deStream_cumulate_*`) | PASS (`cumulate_tvf`) |
-| `SESSION` Windowing TVF | Yes | Yes (`LAG` + `SUM`) | Yes (`LAG` + `SUM`) | No | Gap step proved | PASS (`session_tvf`) |
+| `TUMBLE` Windowing TVF | Yes | Yes (`window(...)`) | Yes (epoch floor) | Yes (from `window()`) | Model + AST (`deStream_ast_tumble_sound`) | 3-WAY + REVERSE PASS (`Flink == Spark == PG16`) |
+| `HOP` Windowing TVF | Yes | Yes (`explode(sequence)`) | Yes (`generate_series`) | Yes (from `window()`) | Model + AST (`deStream_ast_hop_sound`) | 3-WAY + REVERSE PASS (`Flink == Spark == PG16`) |
+| `CUMULATE` Windowing TVF | Yes | Yes (`explode(sequence)`) | Yes (`generate_series`) | No | Model + AST (`deStream_ast_cumulate_sound`) | 3-WAY PASS (`Flink == Spark == PG16`) |
+| `SESSION` Windowing TVF | Yes | Yes (`LAG` + `SUM`) | Yes (`LAG` + `SUM`) | No | Gap step proved | 2-WAY PASS (`Spark == PG16 == Flink ref`) |
 | Legacy `GROUP BY TUMBLE/HOP/...` | Yes | Yes | Yes | N/A | Via `tumble` proof | Covered via `tumble_tvf` |
-| Event-time `FOR SYSTEM_TIME AS OF` | Yes | Yes (`__probe_row_id` + qualifier rewrite) | Yes (`__probe_row_id` + qualifier rewrite) | No | Model + AST (`deStream_ast_leftTemporalJoin_sound`) | PASS (`temporal_join_asof`) |
-| Processing-time Lookup Join | Yes | Yes (regular `JOIN`) | Yes (regular `JOIN`) | N/A | Trivial | PASS (`proctime_lookup_join`) |
+| Event-time `FOR SYSTEM_TIME AS OF` | Yes | Yes (`__probe_row_id` + qualifier rewrite) | Yes (`__probe_row_id` + qualifier rewrite) | No | Model + AST (`deStream_ast_leftTemporalJoin_sound`) | 2-WAY PASS (`Spark == PG16 == Flink ref`) |
+| Processing-time Lookup Join | Yes | Yes (regular `JOIN`) | Yes (regular `JOIN`) | N/A | Trivial | 2-WAY PASS (`Spark == PG16 == Flink ref`) |
 | Interval Join | Yes | Yes (batch `JOIN`) | Yes (batch `JOIN`) | Yes | Identity | Native batch SQL |
-| Deduplication (`ROW_NUMBER() = 1`) | Yes | Yes (subquery or `QUALIFY`) | Yes (subquery) | Yes (`QUALIFY`→subquery) | Proved (`qualify_subquery_equiv`) | PASS (`dedup_keep_last`) |
+| Deduplication (`ROW_NUMBER() = 1`) | Yes | Yes (subquery or `QUALIFY`) | Yes (subquery) | Yes (`QUALIFY`→subquery) | Proved (`qualify_subquery_equiv`) | 3-WAY PASS (`Flink == Spark == PG16`) |
 | Top-N (`ROW_NUMBER() <= k`) | Yes | Yes | Yes | Yes | Via `qualify_subquery_equiv` | Covered via `dedup_keep_last` |
-| `MATCH_RECOGNIZE` (fixed seq) | Yes | Yes (`LEAD`) | Yes (`LEAD`) | No | No | PASS (`match_recognize_seq`) |
-| `MATCH_RECOGNIZE` (quantified/NFA) | Yes | Heuristic only | Heuristic only | No | No | No |
-| `UNNEST` ↔ `LATERAL VIEW explode` | Yes | Yes | Yes (`LATERAL unnest`) | Yes | No | PASS (`unnest_and_ifnull`) |
+| `MATCH_RECOGNIZE` (fixed seq) | Yes | Yes (`LEAD`) | Yes (`LEAD`) | No | No | 2-WAY PASS (`Spark == PG16 == Flink ref`) |
+| `MATCH_RECOGNIZE` (quantified/NFA) | Yes | Rejected in strict mode (`deStreamScriptChecked`) | Rejected in strict mode | No | N/A | Explicitly rejected in strict mode |
+| `UNNEST` ↔ `LATERAL VIEW explode` | Yes | Yes | Yes (`LATERAL unnest`) | Yes | No | 3-WAY + REVERSE PASS (`Flink == Spark == PG16`) |
+| `RLIKE` ↔ `REGEXP(a, pat)` ↔ `~` | Yes | Yes (`RLIKE`) | Yes (`~`) | Yes (`REGEXP(a, pat)`) | N/A | REVERSE PASS (`Spark == Flink`) |
 | DDL (`WATERMARK`, Kafka `WITH`, `PROCTIME`) | Yes | Yes (`USING parquet`) | Yes (`PRIMARY KEY`) | Yes (watermark inject) | No | Unit tested |
 | Streaming Hints (`STATE_TTL`, `LOOKUP`, `BROADCAST`) | Yes | Yes (strips Flink-only) | Yes (strips all) | Preserved | No | Unit tested |

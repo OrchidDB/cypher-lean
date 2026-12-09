@@ -215,14 +215,13 @@ partial def renderExpr (d : Dialect) : Expr → String
   | .between a lo hi neg =>
     s!"{renderExpr d a} {if neg then "NOT " else ""}BETWEEN {renderExpr d lo} AND {renderExpr d hi}"
   | .like a pat icase neg isRegex =>
-    let kw := if isRegex then
-        match d with | .spark => "RLIKE" | .flink => "REGEXP" | .postgres => "~"
-      else if icase then
-        match d with | .postgres => "ILIKE" | _ => "ILIKE"
-      else "LIKE"
-    if isRegex && d == .postgres then
+    if isRegex && d == .flink then
+      let call := s!"REGEXP({renderExpr d a}, {renderExpr d pat})"
+      if neg then s!"NOT ({call})" else call
+    else if isRegex && d == .postgres then
       s!"{renderExpr d a} {if neg then "!~" else "~"} {renderExpr d pat}"
     else
+      let kw := if isRegex then "RLIKE" else if icase then "ILIKE" else "LIKE"
       s!"{renderExpr d a} {if neg then "NOT " else ""}{kw} {renderExpr d pat}"
   | .caseWhen scrut? arms els? =>
     let sStr := match scrut? with | some s => s!" {renderExpr d s}" | none => ""

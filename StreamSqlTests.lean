@@ -357,7 +357,7 @@ def main : IO Unit := do
      "'format' = 'parquet'",
      "LEFT JOIN UNNEST(tags) AS t(tag) ON TRUE",
      "LISTAGG(COALESCE(tag, 'none'), ',') AS all_tags",
-     "tag REGEXP '^[a-z]+$'"]
+     "REGEXP(tag, '^[a-z]+$')"]
     ["USING parquet", "LATERAL VIEW", "RLIKE", "NVL"]
     {}
     { watermarks := [("raw_events", "event_ts", { amount := 5, unit := .second })] }

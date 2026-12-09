@@ -794,6 +794,41 @@ def deStreamScript (cfg : DeStreamConfig) (script : Script) : Script :=
   let cat := extractCatalog script
   script.filterMap (deStreamStmt cfg cat)
 
+/-- Check whether a relation stays inside the strictly verified de-event-streaming profile
+(rejecting general NFA/quantified `MATCH_RECOGNIZE` or `ALL ROWS PER MATCH`). -/
+private partial def checkStrictRel : Relation → Except String Unit
+  | .table _ _ _ => pure ()
+  | .derived _ q _ _ => checkStrictQuery q
+  | .join _ l r _ _ => do checkStrictRel l; checkStrictRel r
+  | .temporalJoin _ p _ _ _ _ => checkStrictRel p
+  | .windowTvf _ inp _ _ _ => checkStrictRel inp
+  | .matchRecognize inp spec _ => do
+    checkStrictRel inp
+    if spec.rowsPerMatch == .allRows then
+      throw "unsupported in strict mode: MATCH_RECOGNIZE ALL ROWS PER MATCH"
+    if (flatSeqVars? spec.pattern).isNone then
+      throw "unsupported in strict mode: quantified/NFA MATCH_RECOGNIZE pattern (only fixed sequences are exact)"
+  | .tableFunc _ _ _ _ _ _ _ => pure ()
+where
+  checkStrictQuery : Query → Except String Unit
+    | .select ctes _ _ _ _ _ froms _ _ _ _ _ _ _ _ => do
+      for c in ctes do checkStrictQuery c.query
+      for f in froms do checkStrictRel f
+    | .setOp _ l r _ _ _ => do checkStrictQuery l; checkStrictQuery r
+    | .values _ => pure ()
+
+/-- Strict checked de-event-streaming: rejects heuristic approximations with an explicit error. -/
+def deStreamScriptChecked (cfg : DeStreamConfig) (script : Script) : Except String Script := do
+  for st in script do
+    match st with
+    | .query q => checkStrictRel.checkStrictQuery q
+    | .createView cv => checkStrictRel.checkStrictQuery cv.query
+    | .insertInto ins => checkStrictRel.checkStrictQuery ins.query
+    | .createTable ct =>
+      if let some q := ct.asQuery? then checkStrictRel.checkStrictQuery q
+    | _ => pure ()
+  pure (deStreamScript cfg script)
+
 /-! ## Spark SQL → Flink SQL Streamification ("or vice versa") -/
 
 /-- Find a Spark `window(ts, size [, slide])` call inside a list of `GROUP BY` expressions. -/

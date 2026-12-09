@@ -403,4 +403,46 @@ theorem deStream_ast_leftTemporalJoin_sound [BEq K]
       rw [deStream_temporalJoin_equiv, ih (n + 1)]
   exact hzip probe 0
 
+/-- Quiescent streaming evaluation of `TABLE(HOP(TABLE src, DESCRIPTOR(ts), slide, size))`. -/
+def evalStreamHop (rows : List (EventRow α)) (slide size : Nat) : List (EventRow α × Nat × Nat) :=
+  rows.flatMap fun r => (hopWindowsBatch r.ts slide size).map fun (ws, we) => (r, ws, we)
+
+/-- Every `(r, ws, we)` emitted by the batch `HOP` expansion is `slide`-aligned,
+has width `size`, and contains `r.ts`. -/
+theorem deStream_ast_hop_sound (rows : List (EventRow α)) (slide size : Nat)
+    (hsl : slide > 0) (hdvd : size % slide = 0)
+    (r : EventRow α) (ws we : Nat)
+    (hmem : (r, ws, we) ∈ evalStreamHop rows slide size) :
+    ws % slide = 0 ∧ we = ws + size ∧ ws ≤ r.ts ∧ r.ts < we := by
+  unfold evalStreamHop at hmem
+  rw [List.mem_flatMap] at hmem
+  rcases hmem with ⟨r', _, hmem'⟩
+  rw [List.mem_map] at hmem'
+  rcases hmem' with ⟨⟨ws', we'⟩, hwin, heq⟩
+  injection heq with hr hrest
+  injection hrest with hws hwe
+  subst hr; subst hws; subst hwe
+  exact deStream_hop_sound r'.ts slide size ws' we' hsl hdvd hwin
+
+/-- Quiescent streaming evaluation of `TABLE(CUMULATE(TABLE src, DESCRIPTOR(ts), step, maxSize))`. -/
+def evalStreamCumulate (rows : List (EventRow α)) (step maxSize : Nat) : List (EventRow α × Nat × Nat) :=
+  rows.flatMap fun r => (cumulateWindowsBatch r.ts step maxSize).map fun (ws, we) => (r, ws, we)
+
+/-- Every `(r, ws, we)` emitted by the batch `CUMULATE` expansion starts at the
+`maxSize` epoch, contains `r.ts`, and ends at `≤ ws + maxSize`. -/
+theorem deStream_ast_cumulate_sound (rows : List (EventRow α)) (step maxSize : Nat)
+    (hmax : maxSize > 0) (hdvd : maxSize % step = 0)
+    (r : EventRow α) (ws we : Nat)
+    (hmem : (r, ws, we) ∈ evalStreamCumulate rows step maxSize) :
+    ws = (r.ts / maxSize) * maxSize ∧ ws ≤ r.ts ∧ r.ts < we ∧ we ≤ ws + maxSize := by
+  unfold evalStreamCumulate at hmem
+  rw [List.mem_flatMap] at hmem
+  rcases hmem with ⟨r', _, hmem'⟩
+  rw [List.mem_map] at hmem'
+  rcases hmem' with ⟨⟨ws', we'⟩, hwin, heq⟩
+  injection heq with hr hrest
+  injection hrest with hws hwe
+  subst hr; subst hws; subst hwe
+  exact deStream_cumulate_sound r'.ts step maxSize ws' we' hmax hdvd hwin
+
 end CypherLean.StreamSql.Proof

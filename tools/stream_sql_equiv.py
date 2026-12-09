@@ -15,7 +15,42 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 BIN = ROOT / ".lake/build/bin/cypher-lean"
 PG_CONTAINER = os.environ.get("PG_CONTAINER", "flink-plan-bench-postgres-1")
+FLINK_CONTAINER = os.environ.get("FLINK_CONTAINER", "flink-plan-bench-jobmanager-1")
 SPARK_SQL = os.environ.get("SPARK_SQL", shutil.which("spark-sql") or "spark-sql")
+
+FLINK_SETUP = """
+SET 'execution.runtime-mode' = 'batch';
+SET 'sql-client.execution.result-mode' = 'tableau';
+SET 'sql-client.display.max-column-width' = '120';
+SET 'table.local-time-zone' = 'UTC';
+
+CREATE TEMPORARY VIEW orders AS SELECT * FROM (VALUES
+  (CAST(1 AS BIGINT), CAST(10 AS BIGINT), 'EUR', CAST(100 AS BIGINT), TIMESTAMP '2026-01-01 00:01:00'),
+  (CAST(2 AS BIGINT), CAST(10 AS BIGINT), 'EUR', CAST(200 AS BIGINT), TIMESTAMP '2026-01-01 00:01:00'),
+  (CAST(3 AS BIGINT), CAST(10 AS BIGINT), 'EUR', CAST(50 AS BIGINT),  TIMESTAMP '2026-01-01 00:06:00'),
+  (CAST(4 AS BIGINT), CAST(20 AS BIGINT), 'GBP', CAST(300 AS BIGINT), TIMESTAMP '2026-01-01 00:07:00'),
+  (CAST(5 AS BIGINT), CAST(20 AS BIGINT), 'JPY', CAST(400 AS BIGINT), TIMESTAMP '2026-01-01 00:12:00')
+) AS t(order_id, user_id, currency, amount, order_time);
+
+CREATE TEMPORARY VIEW events AS SELECT * FROM (VALUES
+  (CAST(1 AS BIGINT), TIMESTAMP '2026-01-01 00:00:00'),
+  (CAST(1 AS BIGINT), TIMESTAMP '2026-01-01 00:04:00'),
+  (CAST(1 AS BIGINT), TIMESTAMP '2026-01-01 00:20:00'),
+  (CAST(2 AS BIGINT), TIMESTAMP '2026-01-01 00:02:00')
+) AS t(user_id, event_ts);
+
+CREATE TEMPORARY VIEW ticker AS SELECT * FROM (VALUES
+  ('ACME', TIMESTAMP '2026-01-01 00:00:00', CAST(120 AS BIGINT)),
+  ('ACME', TIMESTAMP '2026-01-01 00:05:00', CAST(90 AS BIGINT)),
+  ('ACME', TIMESTAMP '2026-01-01 00:25:00', CAST(150 AS BIGINT)),
+  ('ACME', TIMESTAMP '2026-01-01 00:30:00', CAST(160 AS BIGINT))
+) AS t(symbol, rowtime, price);
+
+CREATE TEMPORARY VIEW users AS SELECT * FROM (VALUES
+  (CAST(1 AS BIGINT), 'alice', CAST(NULL AS STRING), ARRAY['a', 'b']),
+  (CAST(2 AS BIGINT), 'bob', 'bobby', ARRAY['c'])
+) AS t(id, name, nick, tags);
+"""
 
 PG_SETUP = """
 SET TIME ZONE 'UTC';
@@ -286,14 +321,97 @@ def convert(src: str, dst: str, sql: str) -> str:
     return p.stdout
 
 
+REVERSE_CASES = [
+    (
+        "spark_to_flink_tumble",
+        """
+        SELECT window(order_time, '5 minutes').start AS ws, SUM(amount) AS total_amt
+        FROM orders
+        GROUP BY window(order_time, '5 minutes')
+        ORDER BY ws;
+        """,
+    ),
+    (
+        "spark_to_flink_hop",
+        """
+        SELECT window(order_time, '10 minutes', '5 minutes').start AS ws, COUNT(*) AS cnt
+        FROM orders
+        GROUP BY window(order_time, '10 minutes', '5 minutes')
+        ORDER BY ws;
+        """,
+    ),
+    (
+        "spark_to_flink_funcs_rlike",
+        """
+        SELECT user_id, SUM(amount) AS total_amt
+        FROM orders
+        WHERE currency RLIKE '^(EUR|GBP)$'
+        GROUP BY user_id
+        ORDER BY user_id;
+        """,
+    ),
+    (
+        "spark_to_flink_explode_nvl",
+        """
+        SELECT u.id, tag, NVL(u.nick, 'anon') AS nick
+        FROM users AS u
+        LATERAL VIEW OUTER explode(u.tags) t AS tag
+        ORDER BY u.id, tag;
+        """,
+    ),
+]
+
+
 def norm_cell(v: str) -> str:
     v = v.strip()
-    if v == "" or v.upper() == "NULL":
+    if v == "" or v.upper() == "NULL" or v == "<NULL>":
         return "NULL"
     # Strip trailing +00 timezone suffix from Postgres TIMESTAMPTZ
     if len(v) == 22 and v.endswith("+00"):
         v = v[:-3]
+    # Strip trailing .000 from Flink TIMESTAMP(3)
+    if len(v) == 23 and v.endswith(".000"):
+        v = v[:-4]
     return v
+
+
+def run_flink(queries: list[tuple[str, str]]) -> dict[str, list[tuple[str, ...]]]:
+    idx_to_name = {str(i): name for i, (name, _) in enumerate(queries)}
+    script = [FLINK_SETUP]
+    for i, (_, sql) in enumerate(queries):
+        script.append(f"SELECT '__M__:{i}';")
+        script.append(sql)
+    full = "\n".join(script) + "\n"
+    p = subprocess.run(
+        ["docker", "exec", "-i", FLINK_CONTAINER, "/opt/flink/bin/sql-client.sh", "-f", "/dev/stdin"],
+        input=full, text=True, capture_output=True,
+    )
+    if p.returncode != 0 or "[ERROR]" in p.stdout:
+        raise RuntimeError(f"Flink execution failed:\n{p.stderr}\n{p.stdout}")
+    results = {}
+    cur = None
+    # Parse Flink tableau blocks: border -> header -> border -> data rows... -> border
+    table_state = 0  # 0=outside, 1=expect header, 2=in data rows
+    for line in p.stdout.splitlines():
+        s = line.strip()
+        if "+-" in s and s.endswith("-+"):
+            if table_state == 0:
+                table_state = 1
+            elif table_state == 1:
+                table_state = 2
+            elif table_state == 2:
+                table_state = 0
+        elif s.startswith("|") and s.endswith("|"):
+            cells = [norm_cell(c) for c in s.strip("|").split("|")]
+            if table_state == 1:
+                continue  # skip column header row
+            if table_state == 2:
+                if len(cells) == 1 and cells[0].startswith("__M__:"):
+                    cur = idx_to_name[cells[0].split(":", 1)[1].strip()]
+                    results[cur] = []
+                elif cur is not None:
+                    results[cur].append(tuple(cells))
+    return results
 
 
 def run_pg(queries: list[tuple[str, str]]) -> dict[str, list[tuple[str, ...]]]:
@@ -367,14 +485,28 @@ def run_spark(queries: list[tuple[str, str]]) -> dict[str, list[tuple[str, ...]]
 def main():
     pg_queries = []
     spark_queries = []
+    flink_direct_queries = []
+    # Queries executable directly on Flink batch SQL without external Kafka/JDBC connectors
+    flink_direct_names = {"tumble_tvf", "hop_tvf", "cumulate_tvf", "dedup_keep_last", "unnest_and_ifnull"}
     for name, flink_sql, _ in CASES:
         pg_queries.append((name, convert("flink", "postgres", flink_sql)))
         spark_queries.append((name, convert("flink", "spark", flink_sql)))
+        if name in flink_direct_names:
+            flink_direct_queries.append((name, flink_sql))
+
+    # Reverse direction: Spark SQL -> Flink SQL
+    spark_rev_queries = []
+    flink_rev_queries = []
+    for name, spark_sql in REVERSE_CASES:
+        spark_rev_queries.append((name, spark_sql))
+        flink_rev_queries.append((name, convert("spark", "flink", spark_sql)))
 
     print("Running de-event-streamed queries on live PostgreSQL 16...")
     pg_res = run_pg(pg_queries)
-    print("Running de-event-streamed queries on live Apache Spark...")
-    spark_res = run_spark(spark_queries)
+    print("Running de-event-streamed + reverse queries on live Apache Spark 3.5.8...")
+    spark_res = run_spark(spark_queries + spark_rev_queries)
+    print("Running original + converted Flink SQL on live Apache Flink...")
+    flink_res = run_flink(flink_direct_queries + flink_rev_queries)
 
     failures = 0
     for name, _, expected in CASES:
@@ -382,18 +514,34 @@ def main():
         sp_rows = spark_res.get(name, [])
         ok_pg = pg_rows == expected
         ok_sp = sp_rows == expected
-        if ok_pg and ok_sp:
-            print(f"PASS [{name}] (PG == Spark == Flink expected: {len(expected)} rows)")
+        if name in flink_direct_names:
+            fl_rows = flink_res.get(name, [])
+            ok_fl = fl_rows == expected
+            if ok_pg and ok_sp and ok_fl:
+                print(f"PASS [{name}] (3-WAY LIVE: Flink == Spark 3.5.8 == PG 16: {len(expected)} rows)")
+            else:
+                failures += 1
+                print(f"FAIL [{name}]:\n  expected: {expected}\n  flink:    {fl_rows}\n  postgres: {pg_rows}\n  spark:    {sp_rows}")
+        else:
+            if ok_pg and ok_sp:
+                print(f"PASS [{name}] (2-WAY LIVE: Spark 3.5.8 == PG 16 == Flink ref: {len(expected)} rows)")
+            else:
+                failures += 1
+                print(f"FAIL [{name}]:\n  expected: {expected}\n  postgres: {pg_rows}\n  spark:    {sp_rows}")
+
+    for name, _ in REVERSE_CASES:
+        sp_rows = spark_res.get(name, [])
+        fl_rows = flink_res.get(name, [])
+        if sp_rows == fl_rows and len(sp_rows) > 0:
+            print(f"PASS [{name}] (REVERSE LIVE: Spark 3.5.8 == converted Flink: {len(sp_rows)} rows)")
         else:
             failures += 1
-            print(f"FAIL [{name}]:")
-            print(f"  expected: {expected}")
-            print(f"  postgres: {pg_rows}")
-            print(f"  spark:    {sp_rows}")
+            print(f"FAIL [{name}]:\n  spark: {sp_rows}\n  flink: {fl_rows}")
 
+    total = len(CASES) + len(REVERSE_CASES)
     if failures:
-        sys.exit(f"{failures} live execution conformance failures")
-    print(f"\nAll {len(CASES)}/{len(CASES)} live differential execution tests PASSED (PostgreSQL 16 == Apache Spark == Flink expected)!")
+        sys.exit(f"{failures}/{total} live execution conformance failures")
+    print(f"\nAll {total}/{total} live differential execution tests PASSED (3-way Flink + Spark 3.5.8 + PG 16 + reverse Spark->Flink)!")
 
 
 if __name__ == "__main__":

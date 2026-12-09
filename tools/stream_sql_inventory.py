@@ -247,7 +247,11 @@ def main():
         c for c in spark_cases
         if re.match(r"^(WITH|SELECT|CREATE|INSERT|SET|\()\b", c[2].lstrip(), re.IGNORECASE)
     ]
-    print(f"  -> {len(spark_cases)} total Spark SQL statements ({len(spark_select_cases)} SELECT/WITH/CREATE/INSERT/SET)")
+    spark_valid_cases = [
+        c for c in spark_select_cases
+        if "negative" not in c[0].lower()
+    ]
+    print(f"  -> {len(spark_cases)} total Spark SQL statements ({len(spark_select_cases)} SELECT/DDL/DML, {len(spark_valid_cases)} excluding *-negative.sql)")
 
     print("Extracting built-in function catalogs...")
     flink_fns = extract_flink_functions(flink_dir)
@@ -273,6 +277,10 @@ def main():
     res_s2f_dml = audit_corpus("Spark (SELECT/DDL/DML) -> Flink", "spark", "flink", spark_select_cases, args.workers)
     print(f"  -> {res_s2f_dml['passed']}/{res_s2f_dml['total']} ({pct(res_s2f_dml['passed'], res_s2f_dml['total'])})")
 
+    print("Auditing Spark (valid SELECT/DDL/DML, excl. *-negative.sql) -> Flink ...")
+    res_s2f_valid = audit_corpus("Spark (valid SELECT/DDL/DML) -> Flink", "spark", "flink", spark_valid_cases, args.workers)
+    print(f"  -> {res_s2f_valid['passed']}/{res_s2f_valid['total']} ({pct(res_s2f_valid['passed'], res_s2f_valid['total'])})")
+
     # Build Markdown report
     lines = []
     lines.append("# StreamSql Conformance Inventory (Flink SQL ↔ Spark SQL ↔ PostgreSQL)\n")
@@ -283,7 +291,7 @@ def main():
     lines.append("## 1. Corpus Parse & Transform Baseline\n")
     lines.append("| Direction | Corpus | Passed | Total | Pass Rate |")
     lines.append("|---|---|---:|---:|---:|")
-    for r in [res_f2s, res_f2p, res_s2f_dml, res_s2f]:
+    for r in [res_f2s, res_f2p, res_s2f_valid, res_s2f_dml, res_s2f]:
         lines.append(f"| `{r['src']} -> {r['dst']}` | {r['name']} | {r['passed']} | {r['total']} | {pct(r['passed'], r['total'])} |")
     lines.append("")
     lines.append("> Note: These numbers measure **parse + IR transform + target SQL render** coverage. Live row-for-row execution conformance against Flink, Spark, and PostgreSQL is tracked separately in Section 5.\n")
@@ -342,23 +350,24 @@ def main():
     lines.append(", ".join(f"`{f}`" for f in spark_only_fns[:40]) + "\n")
 
     lines.append("## 5. Streaming Operator, Proof & Live Engine Conformance Matrix\n")
-    lines.append("Live differential execution verified by `tools/stream_sql_equiv.py` (**9/9 PASS**: PostgreSQL 16 == Apache Spark 3.5.8 == Flink quiescent reference).\n")
-    lines.append("| Feature / Operator | Parsed | De-streamed (Spark) | De-streamed (PG) | Spark→Flink | Lean Proof | Live Engine Verified (PG16 + Spark 3.5.8) |")
+    lines.append("Live differential execution verified by `tools/stream_sql_equiv.py` (**13/13 PASS**: 3-way `Apache Flink == Apache Spark 3.5.8 == PostgreSQL 16` + reverse `Spark 3.5.8 -> Apache Flink`).\n")
+    lines.append("| Feature / Operator | Parsed | De-streamed (Spark) | De-streamed (PG) | Spark→Flink | Lean Proof | Live Engine Verified |")
     lines.append("|---|---|---|---|---|---|---|")
     ops = [
-        ("`TUMBLE` Windowing TVF", "Yes", "Yes (`window(...)`)", "Yes (epoch floor)", "Yes (from `window()`)", "Model + AST (`deStream_ast_tumble_sound`)", "PASS (`tumble_tvf`)"),
-        ("`HOP` Windowing TVF", "Yes", "Yes (`explode(sequence)`)", "Yes (`generate_series`)", "Yes (from `window()`)", "Proved (`deStream_hop_*`)", "PASS (`hop_tvf`)"),
-        ("`CUMULATE` Windowing TVF", "Yes", "Yes (`explode(sequence)`)", "Yes (`generate_series`)", "No", "Proved (`deStream_cumulate_*`)", "PASS (`cumulate_tvf`)"),
-        ("`SESSION` Windowing TVF", "Yes", "Yes (`LAG` + `SUM`)", "Yes (`LAG` + `SUM`)", "No", "Gap step proved", "PASS (`session_tvf`)"),
+        ("`TUMBLE` Windowing TVF", "Yes", "Yes (`window(...)`)", "Yes (epoch floor)", "Yes (from `window()`)", "Model + AST (`deStream_ast_tumble_sound`)", "3-WAY + REVERSE PASS (`Flink == Spark == PG16`)"),
+        ("`HOP` Windowing TVF", "Yes", "Yes (`explode(sequence)`)", "Yes (`generate_series`)", "Yes (from `window()`)", "Model + AST (`deStream_ast_hop_sound`)", "3-WAY + REVERSE PASS (`Flink == Spark == PG16`)"),
+        ("`CUMULATE` Windowing TVF", "Yes", "Yes (`explode(sequence)`)", "Yes (`generate_series`)", "No", "Model + AST (`deStream_ast_cumulate_sound`)", "3-WAY PASS (`Flink == Spark == PG16`)"),
+        ("`SESSION` Windowing TVF", "Yes", "Yes (`LAG` + `SUM`)", "Yes (`LAG` + `SUM`)", "No", "Gap step proved", "2-WAY PASS (`Spark == PG16 == Flink ref`)"),
         ("Legacy `GROUP BY TUMBLE/HOP/...`", "Yes", "Yes", "Yes", "N/A", "Via `tumble` proof", "Covered via `tumble_tvf`"),
-        ("Event-time `FOR SYSTEM_TIME AS OF`", "Yes", "Yes (`__probe_row_id` + qualifier rewrite)", "Yes (`__probe_row_id` + qualifier rewrite)", "No", "Model + AST (`deStream_ast_leftTemporalJoin_sound`)", "PASS (`temporal_join_asof`)"),
-        ("Processing-time Lookup Join", "Yes", "Yes (regular `JOIN`)", "Yes (regular `JOIN`)", "N/A", "Trivial", "PASS (`proctime_lookup_join`)"),
+        ("Event-time `FOR SYSTEM_TIME AS OF`", "Yes", "Yes (`__probe_row_id` + qualifier rewrite)", "Yes (`__probe_row_id` + qualifier rewrite)", "No", "Model + AST (`deStream_ast_leftTemporalJoin_sound`)", "2-WAY PASS (`Spark == PG16 == Flink ref`)"),
+        ("Processing-time Lookup Join", "Yes", "Yes (regular `JOIN`)", "Yes (regular `JOIN`)", "N/A", "Trivial", "2-WAY PASS (`Spark == PG16 == Flink ref`)"),
         ("Interval Join", "Yes", "Yes (batch `JOIN`)", "Yes (batch `JOIN`)", "Yes", "Identity", "Native batch SQL"),
-        ("Deduplication (`ROW_NUMBER() = 1`)", "Yes", "Yes (subquery or `QUALIFY`)", "Yes (subquery)", "Yes (`QUALIFY`→subquery)", "Proved (`qualify_subquery_equiv`)", "PASS (`dedup_keep_last`)"),
+        ("Deduplication (`ROW_NUMBER() = 1`)", "Yes", "Yes (subquery or `QUALIFY`)", "Yes (subquery)", "Yes (`QUALIFY`→subquery)", "Proved (`qualify_subquery_equiv`)", "3-WAY PASS (`Flink == Spark == PG16`)"),
         ("Top-N (`ROW_NUMBER() <= k`)", "Yes", "Yes", "Yes", "Yes", "Via `qualify_subquery_equiv`", "Covered via `dedup_keep_last`"),
-        ("`MATCH_RECOGNIZE` (fixed seq)", "Yes", "Yes (`LEAD`)", "Yes (`LEAD`)", "No", "No", "PASS (`match_recognize_seq`)"),
-        ("`MATCH_RECOGNIZE` (quantified/NFA)", "Yes", "Heuristic only", "Heuristic only", "No", "No", "No"),
-        ("`UNNEST` ↔ `LATERAL VIEW explode`", "Yes", "Yes", "Yes (`LATERAL unnest`)", "Yes", "No", "PASS (`unnest_and_ifnull`)"),
+        ("`MATCH_RECOGNIZE` (fixed seq)", "Yes", "Yes (`LEAD`)", "Yes (`LEAD`)", "No", "No", "2-WAY PASS (`Spark == PG16 == Flink ref`)"),
+        ("`MATCH_RECOGNIZE` (quantified/NFA)", "Yes", "Rejected in strict mode (`deStreamScriptChecked`)", "Rejected in strict mode", "No", "N/A", "Explicitly rejected in strict mode"),
+        ("`UNNEST` ↔ `LATERAL VIEW explode`", "Yes", "Yes", "Yes (`LATERAL unnest`)", "Yes", "No", "3-WAY + REVERSE PASS (`Flink == Spark == PG16`)"),
+        ("`RLIKE` ↔ `REGEXP(a, pat)` ↔ `~`", "Yes", "Yes (`RLIKE`)", "Yes (`~`)", "Yes (`REGEXP(a, pat)`)", "N/A", "REVERSE PASS (`Spark == Flink`)"),
         ("DDL (`WATERMARK`, Kafka `WITH`, `PROCTIME`)", "Yes", "Yes (`USING parquet`)", "Yes (`PRIMARY KEY`)", "Yes (watermark inject)", "No", "Unit tested"),
         ("Streaming Hints (`STATE_TTL`, `LOOKUP`, `BROADCAST`)", "Yes", "Yes (strips Flink-only)", "Yes (strips all)", "Preserved", "No", "Unit tested"),
     ]
