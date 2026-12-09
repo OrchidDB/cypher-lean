@@ -293,6 +293,10 @@ def main():
     res_f2s = audit_corpus("Flink 1.20.6 -> Spark", "flink", "spark", flink_cases, args.workers)
     print(f"  -> {res_f2s['passed']}/{res_f2s['total']} ({pct(res_f2s['passed'], res_f2s['total'])})")
 
+    print("Auditing Flink 1.20.6 -> Spark Streaming ...")
+    res_f2ss = audit_corpus("Flink 1.20.6 -> Spark Streaming", "flink", "spark-streaming", flink_cases, args.workers)
+    print(f"  -> {res_f2ss['passed']}/{res_f2ss['total']} ({pct(res_f2ss['passed'], res_f2ss['total'])})")
+
     print("Auditing Flink 1.20.6 -> Postgres ...")
     res_f2p = audit_corpus("Flink 1.20.6 -> Postgres", "flink", "postgres", flink_cases, args.workers)
     print(f"  -> {res_f2p['passed']}/{res_f2p['total']} ({pct(res_f2p['passed'], res_f2p['total'])})")
@@ -300,6 +304,10 @@ def main():
     print("Auditing Flink 2.3.1 -> Spark ...")
     res_f2_2s = audit_corpus("Flink 2.3.1 -> Spark", "flink", "spark", flink2_cases, args.workers)
     print(f"  -> {res_f2_2s['passed']}/{res_f2_2s['total']} ({pct(res_f2_2s['passed'], res_f2_2s['total'])})")
+
+    print("Auditing Flink 2.3.1 -> Spark Streaming ...")
+    res_f2_2ss = audit_corpus("Flink 2.3.1 -> Spark Streaming", "flink", "spark-streaming", flink2_cases, args.workers)
+    print(f"  -> {res_f2_2ss['passed']}/{res_f2_2ss['total']} ({pct(res_f2_2ss['passed'], res_f2_2ss['total'])})")
 
     print("Auditing Flink 2.3.1 -> Postgres ...")
     res_f2_2p = audit_corpus("Flink 2.3.1 -> Postgres", "flink", "postgres", flink2_cases, args.workers)
@@ -320,7 +328,7 @@ def main():
     lines.append("## 1. Corpus Parse & Transform Baseline\n")
     lines.append("| Track / Direction | Corpus | Passed | Total | Pass Rate |")
     lines.append("|---|---|---:|---:|---:|")
-    for r in [res_f2s, res_f2p, res_f2_2s, res_f2_2p, res_s2f_valid]:
+    for r in [res_f2s, res_f2ss, res_f2p, res_f2_2s, res_f2_2ss, res_f2_2p, res_s2f_valid]:
         lines.append(f"| `{r['src']} -> {r['dst']}` | {r['name']} | {r['passed']} | {r['total']} | {pct(r['passed'], r['total'])} |")
     lines.append("")
     lines.append("> Note: These numbers measure **parse + IR transform + target SQL render** coverage. Live row-for-row execution conformance against Flink, Spark, and PostgreSQL is tracked separately in Section 5.\n")

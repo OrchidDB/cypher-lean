@@ -60,7 +60,7 @@ def renderInterval (d : Dialect) (iv : IntervalLit) : String :=
   let sign := if iv.negative then "-" else ""
   match d with
   | .flink => s!"INTERVAL '{sign}{iv.amount}' {unitSingular iv.unit}"
-  | .spark =>
+  | .spark | .sparkStreaming =>
     let u := if iv.amount == 1 then unitSingular iv.unit else unitPlural iv.unit
     s!"INTERVAL {sign}{iv.amount} {u}"
   | .postgres => s!"INTERVAL '{renderDurationString iv}'"
@@ -83,7 +83,7 @@ partial def renderSqlType (d : Dialect) : SqlType → String
   | .bytes =>
     match d with
     | .flink => "BYTES"
-    | .spark => "BINARY"
+    | .spark | .sparkStreaming => "BINARY"
     | .postgres => "BYTEA"
   | .date => "DATE"
   | .time p? =>
@@ -95,7 +95,7 @@ partial def renderSqlType (d : Dialect) : SqlType → String
     | .flink =>
       let base := if ltz then "TIMESTAMP_LTZ" else "TIMESTAMP"
       match p? with | some p => s!"{base}({p})" | none => base
-    | .spark => if ltz then "TIMESTAMP" else "TIMESTAMP"
+    | .spark | .sparkStreaming => "TIMESTAMP"
     | .postgres => if ltz then "TIMESTAMPTZ" else "TIMESTAMP"
   | .array elem =>
     match d with
@@ -110,7 +110,7 @@ partial def renderSqlType (d : Dialect) : SqlType → String
     | .flink =>
       let fs := String.intercalate ", " (fields.map fun (n, t) => s!"{quoteIdent d n} {renderSqlType d t}")
       s!"ROW<{fs}>"
-    | .spark =>
+    | .spark | .sparkStreaming =>
       let fs := String.intercalate ", " (fields.map fun (n, t) => s!"{quoteIdent d n}: {renderSqlType d t}")
       s!"STRUCT<{fs}>"
     | .postgres => "JSONB"
@@ -234,13 +234,13 @@ partial def renderExpr (d : Dialect) : Expr → String
   | .arrayLit xs =>
     let body := String.intercalate ", " (xs.map (renderExpr d))
     match d with
-    | .spark => s!"ARRAY({body})"
+    | .spark | .sparkStreaming => s!"ARRAY({body})"
     | _ => s!"ARRAY[{body}]"
   | .mapLit entries =>
     let body := String.intercalate ", " (entries.map (renderExpr d))
     match d with
     | .flink => s!"MAP[{body}]"
-    | .spark => s!"map({body})"
+    | .spark | .sparkStreaming => s!"map({body})"
     | .postgres => s!"jsonb_build_object({body})"
   | .tuple xs =>
     s!"({String.intercalate ", " (xs.map (renderExpr d))})"
@@ -249,7 +249,7 @@ partial def renderExpr (d : Dialect) : Expr → String
   | .proctime =>
     match d with
     | .flink => "PROCTIME()"
-    | .spark => "current_timestamp()"
+    | .spark | .sparkStreaming => "current_timestamp()"
     | .postgres => "CURRENT_TIMESTAMP"
   | .currentWatermark col => s!"CURRENT_WATERMARK({renderExpr d col})"
   | .legacyWin kind ts params =>
@@ -260,6 +260,8 @@ partial def renderExpr (d : Dialect) : Expr → String
     match slide? with
     | some sl => s!"window({renderExpr d ts}, {sz}, '{renderDurationString sl}')"
     | none => s!"window({renderExpr d ts}, {sz})"
+  | .sparkSessionWindow ts gap =>
+    s!"session_window({renderExpr d ts}, '{renderDurationString gap}')"
   | .groupWindow kind ts =>
     let sTs := renderExpr d ts
     match kind with
@@ -285,7 +287,7 @@ partial def renderExpr (d : Dialect) : Expr → String
       | _ => s!"{name}({String.intercalate ", " (args.map (renderExpr d))})"
     else if (u == "CURRENT_TIMESTAMP" || u == "CURRENT_DATE") && args.isEmpty then
       match d with
-      | .spark => s!"{name.toLower}()"
+      | .spark | .sparkStreaming => s!"{name.toLower}()"
       | _ => u
     else
       let dStr := if dist then "DISTINCT " else ""
@@ -358,8 +360,8 @@ partial def renderRelation (d : Dialect) : Relation → String
     s!"{lat}({renderQuery d q}){aStr}{caStr}"
   | .join kind left right on? usingCols =>
     -- Spark `LATERAL VIEW [OUTER] explode(...)` syntax
-    match d, right with
-    | .spark, .tableFunc true outer fnName args _ alias? colAliases =>
+    match d.isSpark, right with
+    | true, .tableFunc true outer fnName args _ alias? colAliases =>
       let outerKw := if outer || kind == .left then "OUTER " else ""
       let aStr := match alias? with | some a => s!" {quoteIdent d a}" | none => ""
       let caStr := if colAliases.isEmpty then " AS __val"
@@ -469,12 +471,17 @@ private def renderColumnDef (d : Dialect) : ColumnDef → String
     s!"{quoteIdent d name} {renderSqlType d ty} METADATA{fk}{virt}"
 
 private def renderCreateTable (d : Dialect) (ct : CreateTableStmt) : String :=
-  let orRep := if ct.orReplace && d == .spark then "OR REPLACE " else ""
+  let orRep := if ct.orReplace && d.isSpark then "OR REPLACE " else ""
   let temp := if ct.temporary then "TEMPORARY " else ""
   let ine := if ct.ifNotExists then "IF NOT EXISTS " else ""
   let colLines := ct.columns.map (renderColumnDef d)
   let wmLine := match ct.watermark?, d with
     | some wm, .flink => [s!"WATERMARK FOR {quoteIdent d wm.column} AS {renderExpr d wm.expr}"]
+    | some wm, .sparkStreaming =>
+      let delayStr := match wm.expr with
+        | .binOp "-" _ iv => renderExpr d iv
+        | other => renderExpr d other
+      [s!"WATERMARK {quoteIdent d wm.column} DELAY OF {delayStr}"]
     | _, _ => []
   let pkLine := if ct.primaryKey.isEmpty then []
     else
@@ -484,16 +491,19 @@ private def renderCreateTable (d : Dialect) (ct : CreateTableStmt) : String :=
   let allLines := colLines ++ wmLine ++ pkLine
   let body := if allLines.isEmpty then ""
     else " (\n  " ++ String.intercalate ",\n  " allLines ++ "\n)"
-  let usingStr := match ct.usingFormat?, d with
-    | some fmt, .spark => s!"\nUSING {fmt}"
+  let usingStr := match ct.usingFormat?, d.isSpark with
+    | some fmt, true => s!"\nUSING {fmt}"
     | _, _ => ""
   let partStr := if ct.partitionBy.isEmpty then ""
     else s!"\nPARTITIONED BY ({String.intercalate ", " (ct.partitionBy.map (quoteIdent d))})"
   let withStr := if ct.withOptions.isEmpty then ""
+    else if d == .sparkStreaming then
+      let kvs := String.intercalate ", " (ct.withOptions.map fun (k, v) => s!"'{k}' = '{v}'")
+      s!"\nOPTIONS ({kvs})"
     else
       let kvs := String.intercalate ",\n  " (ct.withOptions.map fun (k, v) => s!"'{k}' = '{v}'")
       s!"\nWITH (\n  {kvs}\n)"
-  let tblPropsStr := if ct.tblProperties.isEmpty || d != .spark then ""
+  let tblPropsStr := if ct.tblProperties.isEmpty || !d.isSpark then ""
     else
       let kvs := String.intercalate ", " (ct.tblProperties.map fun (k, v) => s!"'{k}' = '{v}'")
       s!"\nTBLPROPERTIES ({kvs})"

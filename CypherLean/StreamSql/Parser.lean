@@ -666,6 +666,12 @@ private partial def parseAdditive : P Expr := do
       let _ ← advance
       let rhs ← parseMultiplicative
       lhs := .binOp t.text lhs rhs
+    else if (← eatKw "WATERMARK") then
+      -- Spark 3.5+ Structured Streaming SQL: `FROM tbl WATERMARK ts DELAY OF INTERVAL 5 SECONDS`
+      let _ ← parseIdent
+      expectKw "DELAY"
+      expectKw "OF"
+      let _ ← parseExpr
     else
       break
   pure lhs
@@ -681,6 +687,12 @@ private partial def parseMultiplicative : P Expr := do
     else if ← eatKw "DIV" then
       let rhs ← parseUnary
       lhs := .binOp "DIV" lhs rhs
+    else if (← eatKw "WATERMARK") then
+      -- Spark 3.5+ Structured Streaming SQL: `FROM tbl WATERMARK ts DELAY OF INTERVAL 5 SECONDS`
+      let _ ← parseIdent
+      expectKw "DELAY"
+      expectKw "OF"
+      let _ ← parseExpr
     else
       break
   pure lhs
@@ -723,6 +735,12 @@ private partial def parsePostfix : P Expr := do
         else match e with
           | .col none tbl => e := .col (some tbl) field
           | _ => e := .fieldAccess e field
+    else if (← eatKw "WATERMARK") then
+      -- Spark 3.5+ Structured Streaming SQL: `FROM tbl WATERMARK ts DELAY OF INTERVAL 5 SECONDS`
+      let _ ← parseIdent
+      expectKw "DELAY"
+      expectKw "OF"
+      let _ ← parseExpr
     else
       break
   pure e
@@ -1163,7 +1181,7 @@ private partial def parseFnCall (name : String) : P Expr := do
     if let [ts, gE] := args then
       if let some g := exprAsInterval? gE then
         return .groupWindow (.session g) ts
-  -- Spark `window(ts, '5 minutes' [, '1 minute'])`
+  -- Spark `window(ts, '5 minutes' [, '1 minute'])` and `session_window(ts, '30 minutes')`
   if u == "WINDOW" then
     match args with
     | [ts, szE] =>
@@ -1172,6 +1190,12 @@ private partial def parseFnCall (name : String) : P Expr := do
     | [ts, szE, slE] =>
       if let (some sz, some sl) := (exprAsInterval? szE, exprAsInterval? slE) then
         return .sparkWindow ts sz (some sl)
+    | _ => pure ()
+  if u == "SESSION_WINDOW" then
+    match args with
+    | [ts, gE] =>
+      if let some g := exprAsInterval? gE then
+        return .sparkSessionWindow ts g
     | _ => pure ()
   pure (.fn name distinct args filter? ordBy over?)
 
@@ -1590,6 +1614,12 @@ private partial def parsePrimaryRelation : P Relation := do
         if tk.kind == .sym && tk.text == "(" then depth := depth + 1
         else if tk.kind == .sym && tk.text == ")" then depth := depth - 1
       let _ ← parseOptionalAlias
+    else if (← eatKw "WATERMARK") then
+      -- Spark 3.5+ Structured Streaming SQL: `FROM tbl WATERMARK ts DELAY OF INTERVAL 5 SECONDS`
+      let _ ← parseIdent
+      expectKw "DELAY"
+      expectKw "OF"
+      let _ ← parseExpr
     else
       break
   pure rel
@@ -1900,11 +1930,18 @@ private def parseCreateTable (temporary orReplace : Bool) : P Stmt := do
     if !(← isSym ")") then
       repeat
         if ← eatKw "WATERMARK" then
-          expectKw "FOR"
-          let col ← parseIdent
-          expectKw "AS"
-          let expr ← parseExpr
-          watermark? := some { column := col, expr }
+          if ← eatKw "FOR" then
+            let col ← parseIdent
+            expectKw "AS"
+            let expr ← parseExpr
+            watermark? := some { column := col, expr }
+          else
+            -- Spark 3.5+ Structured Streaming SQL: `WATERMARK ts DELAY OF INTERVAL 5 SECONDS`
+            let col ← parseIdent
+            expectKw "DELAY"
+            expectKw "OF"
+            let delay ← parseExpr
+            watermark? := some { column := col, expr := .binOp "-" (.col none col) delay }
         else if ← eatKw "PRIMARY" then
           expectKw "KEY"
           expectSym "("
@@ -2017,6 +2054,12 @@ private def parseCreateTable (temporary orReplace : Bool) : P Stmt := do
     else if ← eatKw "AS" then
       asQuery? := some (← parseQuery)
       break
+    else if (← eatKw "WATERMARK") then
+      -- Spark 3.5+ Structured Streaming SQL: `FROM tbl WATERMARK ts DELAY OF INTERVAL 5 SECONDS`
+      let _ ← parseIdent
+      expectKw "DELAY"
+      expectKw "OF"
+      let _ ← parseExpr
     else
       break
   pure (.createTable {

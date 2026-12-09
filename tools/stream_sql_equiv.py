@@ -501,10 +501,18 @@ def main():
         spark_rev_queries.append((name, spark_sql))
         flink_rev_queries.append((name, convert("spark", "flink", spark_sql)))
 
+    # Also verify stream-preserving `flink -> spark-streaming` on live Spark 3.5.8
+    # (native `window()` and `session_window()`, NO batch `explode(sequence)` or `LAG`/`SUM`)
+    sss_names = {"tumble_tvf", "hop_tvf", "session_tvf"}
+    sss_queries = []
+    for name, flink_sql, _ in CASES:
+        if name in sss_names:
+            sss_queries.append((f"sss_{name}", convert("flink", "spark-streaming", flink_sql)))
+
     print("Running de-event-streamed queries on live PostgreSQL 16...")
     pg_res = run_pg(pg_queries)
-    print("Running de-event-streamed + reverse queries on live Apache Spark 3.5.8...")
-    spark_res = run_spark(spark_queries + spark_rev_queries)
+    print("Running de-event-streamed + spark-streaming + reverse queries on live Apache Spark 3.5.8...")
+    spark_res = run_spark(spark_queries + sss_queries + spark_rev_queries)
     print("Running original + converted Flink SQL on live Apache Flink...")
     flink_res = run_flink(flink_direct_queries + flink_rev_queries)
 
@@ -529,6 +537,15 @@ def main():
                 failures += 1
                 print(f"FAIL [{name}]:\n  expected: {expected}\n  postgres: {pg_rows}\n  spark:    {sp_rows}")
 
+    for name, _, expected in CASES:
+        if name in sss_names:
+            sss_rows = spark_res.get(f"sss_{name}", [])
+            if sss_rows == expected:
+                print(f"PASS [sss_{name}] (SPARK STREAMING NATIVE: window()/session_window() == Flink: {len(expected)} rows)")
+            else:
+                failures += 1
+                print(f"FAIL [sss_{name}]:\n  expected:        {expected}\n  spark-streaming: {sss_rows}")
+
     for name, _ in REVERSE_CASES:
         sp_rows = spark_res.get(name, [])
         fl_rows = flink_res.get(name, [])
@@ -538,10 +555,10 @@ def main():
             failures += 1
             print(f"FAIL [{name}]:\n  spark: {sp_rows}\n  flink: {fl_rows}")
 
-    total = len(CASES) + len(REVERSE_CASES)
+    total = len(CASES) + len(sss_names) + len(REVERSE_CASES)
     if failures:
         sys.exit(f"{failures}/{total} live execution conformance failures")
-    print(f"\nAll {total}/{total} live differential execution tests PASSED (3-way Flink + Spark 3.5.8 + PG 16 + reverse Spark->Flink)!")
+    print(f"\nAll {total}/{total} live differential execution tests PASSED (3-way Flink + Spark Batch + Spark Streaming + PG 16 + reverse Spark->Flink)!")
 
 
 if __name__ == "__main__":

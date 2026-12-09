@@ -378,4 +378,58 @@ def main : IO Unit := do
       | .error e => throw (IO.userError s!"FAIL [roundtrip-3]: {e}\n{flinkOut}")
       | .ok _ => check "roundtrip-flink-spark-flink" true
 
+  -- 18. Flink -> Spark Structured Streaming (stream-preserving, NOT de-event-streamed!)
+  let sssPipelineSql := "
+    CREATE TABLE orders (
+      order_id BIGINT,
+      user_id BIGINT,
+      amount BIGINT,
+      order_time TIMESTAMP(3),
+      WATERMARK FOR order_time AS order_time - INTERVAL '5' SECOND
+    ) WITH (
+      'connector' = 'kafka',
+      'topic' = 'orders',
+      'properties.bootstrap.servers' = 'kafka:9092'
+    );
+
+    SELECT window_start, window_end, user_id, SUM(amount) AS total_amt
+    FROM TABLE(TUMBLE(TABLE orders, DESCRIPTOR(order_time), INTERVAL '5' MINUTE))
+    GROUP BY window_start, window_end, user_id;
+
+    SELECT window_start, window_end, COUNT(*) AS cnt
+    FROM TABLE(HOP(TABLE orders, DESCRIPTOR(order_time), INTERVAL '5' MINUTE, INTERVAL '15' MINUTE))
+    GROUP BY window_start, window_end;
+
+    SELECT user_id, window_start, window_end, COUNT(*) AS events
+    FROM TABLE(SESSION(TABLE orders PARTITION BY (user_id), DESCRIPTOR(order_time), INTERVAL '30' MINUTE))
+    GROUP BY user_id, window_start, window_end;
+  "
+  checkConvert "flink-to-spark-streaming-preserving" .flink .sparkStreaming sssPipelineSql
+    ["WATERMARK order_time DELAY OF INTERVAL 5 SECONDS",
+     "USING kafka",
+     "'subscribe' = 'orders'",
+     "'kafka.bootstrap.servers' = 'kafka:9092'",
+     "GROUP BY window(order_time, '5 minutes'), user_id",
+     "GROUP BY window(order_time, '15 minutes', '5 minutes')",
+     "GROUP BY session_window(order_time, '30 minutes'), user_id"]
+    ["explode(sequence", "LAG(", "USING parquet"]
+
+  -- 19. Spark Structured Streaming -> Flink SQL (WATERMARK DELAY OF + session_window)
+  let sssToFlinkSql := "
+    CREATE TABLE clicks (
+      user_id BIGINT,
+      click_ts TIMESTAMP,
+      WATERMARK click_ts DELAY OF INTERVAL 10 SECONDS
+    ) USING kafka;
+
+    SELECT user_id, session_window(click_ts, '30 minutes').start AS ws, session_window(click_ts, '30 minutes').end AS we, COUNT(*) AS cnt
+    FROM clicks
+    GROUP BY user_id, session_window(click_ts, '30 minutes');
+  "
+  checkConvert "spark-streaming-to-flink" .sparkStreaming .flink sssToFlinkSql
+    ["WATERMARK FOR click_ts AS click_ts - INTERVAL '10' SECOND",
+     "TABLE(SESSION(TABLE clicks, DESCRIPTOR(click_ts), INTERVAL '30' MINUTE))",
+     "GROUP BY user_id, window_start, window_end"]
+    ["session_window(", "DELAY OF"]
+
   IO.println "\nAll StreamSql tests passed!"

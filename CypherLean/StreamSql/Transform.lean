@@ -435,9 +435,15 @@ private partial def deStreamExpr (cfg : DeStreamConfig) (cat : StreamCatalog) : 
   | .sparkWindow ts size slide? =>
     let ts' := deStreamExpr cfg cat ts
     match cfg.target with
-    | .spark => .sparkWindow ts' size slide?
+    | .spark | .sparkStreaming => .sparkWindow ts' size slide?
     | .postgres => tumbleStartExpr .postgres ts' size
     | .flink => .groupWindow (match slide? with | some sl => .hop sl size | none => .tumble size) ts'
+  | .sparkSessionWindow ts gap =>
+    let ts' := deStreamExpr cfg cat ts
+    match cfg.target with
+    | .spark | .sparkStreaming => .sparkSessionWindow ts' gap
+    | .postgres => ts'
+    | .flink => .groupWindow (.session gap) ts'
   | .cast e ty isTry =>
     .cast (deStreamExpr cfg cat e) ty (if cfg.target == .postgres then false else isTry)
   | .binOp op a b => .binOp op (deStreamExpr cfg cat a) (deStreamExpr cfg cat b)
@@ -479,10 +485,10 @@ private partial def deStreamExpr (cfg : DeStreamConfig) (cat : StreamCatalog) : 
       let val := args'[0]?.getD (.lit .null)
       let sep := args'[1]?.getD (.lit (.string ","))
       match cfg.target with
-      | .spark => .fn "concat_ws" false [sep, .fn "collect_list" dist [val] filt' ord' over'] none [] none
+      | .spark | .sparkStreaming => .fn "concat_ws" false [sep, .fn "collect_list" dist [val] filt' ord' over'] none [] none
       | .postgres => .fn "STRING_AGG" dist [val, sep] filt' ord' over'
       | .flink => .fn "LISTAGG" dist args' filt' ord' over'
-    else if u == "TO_TIMESTAMP" && cfg.target == .spark && args'.length == 1 then
+    else if u == "TO_TIMESTAMP" && cfg.target.isSpark && args'.length == 1 then
       .fn "to_timestamp" false args' filt' ord' over'
     else if u == "UNIX_TIMESTAMP" && cfg.target == .postgres && args'.length == 1 then
       .fn "EXTRACT" false [.lit (.string "EPOCH"), args'[0]!] none [] none
@@ -490,25 +496,25 @@ private partial def deStreamExpr (cfg : DeStreamConfig) (cat : StreamCatalog) : 
       .fn "to_timestamp" false [args'[0]!] none [] none
     else if u == "DATE_FORMAT" && cfg.target == .postgres && args'.length == 2 then
       .fn "TO_CHAR" false args' filt' ord' over'
-    else if u == "TO_CHAR" && cfg.target == .spark && args'.length == 2 then
+    else if u == "TO_CHAR" && cfg.target.isSpark && args'.length == 2 then
       .fn "date_format" false args' filt' ord' over'
-    else if u == "CARDINALITY" && cfg.target == .spark && args'.length == 1 then
+    else if u == "CARDINALITY" && cfg.target.isSpark && args'.length == 1 then
       .fn "size" false args' filt' ord' over'
     else if u == "SIZE" && cfg.target == .postgres && args'.length == 1 then
       .fn "cardinality" false args' filt' ord' over'
-    else if u == "ARRAY_CONCAT" && cfg.target == .spark then
+    else if u == "ARRAY_CONCAT" && cfg.target.isSpark then
       .fn "concat" false args' filt' ord' over'
     else if u == "ARRAY_CONCAT" && cfg.target == .postgres then
       .fn "array_cat" false args' filt' ord' over'
-    else if u == "ARRAY_REVERSE" && cfg.target == .spark && args'.length == 1 then
+    else if u == "ARRAY_REVERSE" && cfg.target.isSpark && args'.length == 1 then
       .fn "reverse" false args' filt' ord' over'
     else if u == "ARRAY_CONTAINS" && cfg.target == .postgres && args'.length == 2 then
       .binOp "=" args'[1]! (.fn "ANY" false [args'[0]!] none [] none)
-    else if u == "CHAR_LENGTH" && cfg.target == .spark && args'.length == 1 then
+    else if u == "CHAR_LENGTH" && cfg.target.isSpark && args'.length == 1 then
       .fn "length" false args' filt' ord' over'
-    else if u == "SPLIT_INDEX" && cfg.target == .spark && args'.length == 3 then
+    else if u == "SPLIT_INDEX" && cfg.target.isSpark && args'.length == 3 then
       .subscript (.fn "split" false [args'[0]!, args'[1]!] none [] none) args'[2]!
-    else if u == "CONVERT_TZ" && cfg.target == .spark && args'.length == 3 then
+    else if u == "CONVERT_TZ" && cfg.target.isSpark && args'.length == 3 then
       .fn "from_utc_timestamp" false [.fn "to_utc_timestamp" false [args'[0]!, args'[1]!] none [] none, args'[2]!] none [] none
     else
       .fn name dist args' filt' ord' over'
@@ -708,7 +714,7 @@ private partial def deStreamRel (cfg : DeStreamConfig) (cat : StreamCatalog) : R
   | .tableFunc lateral outer name args withOrd alias? colAliases =>
     let args' := args.map (deStreamExpr cfg cat)
     let u := name.toUpper
-    if u == "UNNEST" && cfg.target == .spark then
+    if u == "UNNEST" && cfg.target.isSpark then
       .tableFunc true outer "explode" args' false alias? colAliases
     else if u == "UNNEST" && cfg.target == .postgres then
       .tableFunc true outer "unnest" args' withOrd alias? colAliases
@@ -768,7 +774,7 @@ def deStreamStmt (cfg : DeStreamConfig) (cat : StreamCatalog) : Stmt → Option 
       | .spark => ct.usingFormat? <|> some cfg.batchTableFormat
       | _ => none
     let (pk', pkNotEnf) := match cfg.target with
-      | .spark => ([], false) -- Parquet tables in Spark do not enforce PKs
+      | .spark | .sparkStreaming => ([], false) -- Parquet/Kafka tables in Spark do not enforce PKs
       | .postgres => (ct.primaryKey, false)
       | .flink => (ct.primaryKey, ct.pkNotEnforced)
     some (.createTable {
@@ -788,6 +794,110 @@ def deStreamStmt (cfg : DeStreamConfig) (cat : StreamCatalog) : Stmt → Option 
   | .query q =>
     some (.query (deStreamQuery cfg cat q))
   | .comment t => some (.comment t)
+
+/-- Rewrite `window_start` / `window_end` / `window_time` references in a query into
+native Spark Structured Streaming `window(ts, size [, slide])` or `session_window(ts, gap)`
+expressions (preserving streaming semantics without batch `explode(sequence)` or `LAG`/`SUM`). -/
+private partial def rewriteWinCols (winExpr : Expr) : Expr → Expr
+  | .col _ "window_start" => .fieldAccess winExpr "start"
+  | .col _ "window_end" => .fieldAccess winExpr "end"
+  | .col _ "window_time" => .binOp "-" (.fieldAccess winExpr "end") (.interval oneMsInterval)
+  | .cast e ty isTry => .cast (rewriteWinCols winExpr e) ty isTry
+  | .binOp op a b => .binOp op (rewriteWinCols winExpr a) (rewriteWinCols winExpr b)
+  | .unOp op a => .unOp op (rewriteWinCols winExpr a)
+  | .isNull a neg => .isNull (rewriteWinCols winExpr a) neg
+  | .between a lo hi neg => .between (rewriteWinCols winExpr a) (rewriteWinCols winExpr lo) (rewriteWinCols winExpr hi) neg
+  | .caseWhen s arms els =>
+    .caseWhen (s.map (rewriteWinCols winExpr))
+      (arms.map fun (c, r) => (rewriteWinCols winExpr c, rewriteWinCols winExpr r))
+      (els.map (rewriteWinCols winExpr))
+  | .fn n d args f o ov =>
+    .fn n d (args.map (rewriteWinCols winExpr)) (f.map (rewriteWinCols winExpr))
+      (o.map fun oi => { oi with expr := rewriteWinCols winExpr oi.expr }) ov
+  | e => e
+
+/-- Stream-preserving Flink SQL → Spark Structured Streaming SQL rewrite for a `Query`:
+translates `FROM TABLE(TUMBLE/HOP/SESSION(...)) GROUP BY window_start, window_end, ...`
+directly into native Spark Structured Streaming `window(ts, size [, slide])` / `session_window(ts, gap)`. -/
+private def liftFlinkTvfToSparkStreaming (q : Query) : Query :=
+  match q with
+  | .select ctes rec hints dist distOn items [.windowTvf kind inp timeCol _ alias?] where? groupBy having? qualify? windows ord lim off =>
+    let winExpr? : Option Expr := match kind with
+      | .tumble sz => some (.sparkWindow (.col none timeCol) sz none)
+      | .hop sl sz => some (.sparkWindow (.col none timeCol) sz (some sl))
+      | .session gap => some (.sparkSessionWindow (.col none timeCol) gap)
+      | .cumulate _ _ => none
+    match winExpr? with
+    | some winExpr =>
+      if groupBy.isEmpty then q
+      else
+        let srcRel := match inp, alias? with
+          | .table n none h, some a => Relation.table n (some a) h
+          | other, _ => other
+        let items' := items.map fun (e, a?) =>
+          match e, a? with
+          | .col _ "window_start", none => (.fieldAccess winExpr "start", some "window_start")
+          | .col _ "window_end", none => (.fieldAccess winExpr "end", some "window_end")
+          | .col _ "window_time", none => (.binOp "-" (.fieldAccess winExpr "end") (.interval oneMsInterval), some "window_time")
+          | other, a => (rewriteWinCols winExpr other, a)
+        let hasWinGb := groupBy.any fun
+          | .col _ "window_start" | .col _ "window_end" | .col _ "window_time" => true
+          | _ => false
+        let nonWinGb := groupBy.filter fun
+          | .col _ "window_start" | .col _ "window_end" | .col _ "window_time" => false
+          | _ => true
+        let groupBy' := if hasWinGb then winExpr :: nonWinGb else groupBy
+        let having' := having?.map (rewriteWinCols winExpr)
+        Query.select ctes rec hints dist distOn items' [srcRel] where? groupBy' having' qualify? windows ord lim off
+    | none => q
+  | other => other
+
+/-- Convert a Flink SQL `Stmt` into Spark Structured Streaming SQL (preserving watermarks & streaming connectors). -/
+def flinkToSparkStreamingStmt (cfg : DeStreamConfig) (cat : StreamCatalog) : Stmt → Option Stmt
+  | .createTable ct =>
+    let cols' := ct.columns.filterMap fun
+      | .physical n ty nn => some (.physical n ty nn)
+      | .computed _ .proctime => none
+      | .computed n e => some (.computed n (deStreamExpr { cfg with target := .sparkStreaming } cat e))
+      | .metadata _ _ _ _ => none
+    let conn := (ct.withOptions.find? (fun p => p.1.toLower == "connector")).map (·.2.toLower)
+    let usingFmt := match conn with
+      | some "kafka" | some "upsert-kafka" => some "kafka"
+      | some "kinesis" => some "kinesis"
+      | some "delta" => some "delta"
+      | some other => some other
+      | none => ct.usingFormat? <|> some "delta"
+    let sparkOpts := ct.withOptions.filterMap fun (k, v) =>
+      match k.toLower with
+      | "connector" => none
+      | "topic" => some ("subscribe", v)
+      | "properties.bootstrap.servers" => some ("kafka.bootstrap.servers", v)
+      | _ => some (k, v)
+    some (.createTable {
+      ct with
+      columns := cols'
+      watermark? := ct.watermark? -- preserved as `WATERMARK col DELAY OF ...`!
+      primaryKey := []
+      pkNotEnforced := false
+      usingFormat? := usingFmt
+      withOptions := sparkOpts
+      asQuery? := ct.asQuery?.map fun q =>
+        deStreamQuery { cfg with target := .sparkStreaming } cat (liftFlinkTvfToSparkStreaming q)
+    })
+  | .createView cv =>
+    some (.createView { cv with
+      query := deStreamQuery { cfg with target := .sparkStreaming } cat (liftFlinkTvfToSparkStreaming cv.query) })
+  | .insertInto ins =>
+    some (.insertInto { ins with
+      query := deStreamQuery { cfg with target := .sparkStreaming } cat (liftFlinkTvfToSparkStreaming ins.query) })
+  | .query q =>
+    some (.query (deStreamQuery { cfg with target := .sparkStreaming } cat (liftFlinkTvfToSparkStreaming q)))
+  | other => deStreamStmt { cfg with target := .sparkStreaming } cat other
+
+/-- Stream-preserving Flink SQL → Spark Structured Streaming SQL conversion. -/
+def flinkToSparkStreamingScript (cfg : DeStreamConfig := { target := .sparkStreaming }) (script : Script) : Script :=
+  let cat := extractCatalog script
+  script.filterMap (flinkToSparkStreamingStmt cfg cat)
 
 /-- De-event-stream a full Flink SQL script into batch Spark SQL or PostgreSQL IR. -/
 def deStreamScript (cfg : DeStreamConfig) (script : Script) : Script :=
@@ -831,10 +941,12 @@ def deStreamScriptChecked (cfg : DeStreamConfig) (script : Script) : Except Stri
 
 /-! ## Spark SQL → Flink SQL Streamification ("or vice versa") -/
 
-/-- Find a Spark `window(ts, size [, slide])` call inside a list of `GROUP BY` expressions. -/
-private def findSparkWindowInGroupBy (groupBy : List Expr) : Option (Expr × IntervalLit × Option IntervalLit) :=
+/-- Find a Spark `window(ts, size [, slide])` or `session_window(ts, gap)` call inside `GROUP BY`. -/
+private def findSparkWindowInGroupBy (groupBy : List Expr) : Option (Expr × WindowTvfKind) :=
   groupBy.findSome? fun
-    | .sparkWindow ts sz sl? => some (ts, sz, sl?)
+    | .sparkWindow ts sz none => some (ts, .tumble sz)
+    | .sparkWindow ts sz (some sl) => some (ts, .hop sl sz)
+    | .sparkSessionWindow ts gap => some (ts, .session gap)
     | _ => none
 
 /-- Lower Spark `QUALIFY <pred>` into a Flink-compatible subquery:
@@ -864,24 +976,24 @@ private def lowerQualifyForFlink (q : Query) : Query :=
       (some outerWhere) [] none none [] ord lim off
   | other => other
 
-/-- Rewrite Spark `GROUP BY window(ts, size [, slide])` into Flink Windowing TVF
-`FROM TABLE(TUMBLE/HOP(TABLE src, DESCRIPTOR(ts), ...)) GROUP BY window_start, window_end, ...`. -/
+/-- Rewrite Spark `GROUP BY window(ts, size [, slide])` or `session_window(ts, gap)` into Flink Windowing TVF
+`FROM TABLE(TUMBLE/HOP/SESSION(TABLE src, DESCRIPTOR(ts), ...)) GROUP BY window_start, window_end, ...`. -/
 private def liftSparkWindowToFlinkTvf (q : Query) : Query :=
   match q with
   | .select ctes rec hints dist distOn items [singleFrom] where? groupBy having? qualify? windows ord lim off =>
     match findSparkWindowInGroupBy groupBy with
-    | some (.col _ tsCol, sz, sl?) =>
-      let tvfKind := match sl? with
-        | some sl => WindowTvfKind.hop sl sz
-        | none => WindowTvfKind.tumble sz
+    | some (.col _ tsCol, tvfKind) =>
       let tvfRel := Relation.windowTvf tvfKind singleFrom tsCol [] none
       let newGroupBy := groupBy.flatMap fun
-        | .sparkWindow _ _ _ => [Expr.col none "window_start", Expr.col none "window_end"]
+        | .sparkWindow _ _ _ | .sparkSessionWindow _ _ => [Expr.col none "window_start", Expr.col none "window_end"]
         | other => [other]
       let rwItem : Expr × Option String → Expr × Option String
         | (.fieldAccess (.sparkWindow _ _ _) "start", a) => (.col none "window_start", a)
         | (.fieldAccess (.sparkWindow _ _ _) "end", a) => (.col none "window_end", a)
         | (.sparkWindow _ _ _, a) => (.col none "window_start", a)
+        | (.fieldAccess (.sparkSessionWindow _ _) "start", a) => (.col none "window_start", a)
+        | (.fieldAccess (.sparkSessionWindow _ _) "end", a) => (.col none "window_end", a)
+        | (.sparkSessionWindow _ _, a) => (.col none "window_start", a)
         | (e, a) => (e, a)
       Query.select ctes rec hints dist distOn (items.map rwItem) [tvfRel] where? newGroupBy having? qualify? windows ord lim off
     | _ => q
@@ -892,8 +1004,11 @@ mutual
 private partial def sparkToFlinkExpr : Expr → Expr
   | .fieldAccess (.sparkWindow _ _ _) "start" => .col none "window_start"
   | .fieldAccess (.sparkWindow _ _ _) "end" => .col none "window_end"
+  | .fieldAccess (.sparkSessionWindow _ _) "start" => .col none "window_start"
+  | .fieldAccess (.sparkSessionWindow _ _) "end" => .col none "window_end"
   | .sparkWindow ts sz none => .groupWindow (.tumble sz) (sparkToFlinkExpr ts)
   | .sparkWindow ts sz (some sl) => .groupWindow (.hop sl sz) (sparkToFlinkExpr ts)
+  | .sparkSessionWindow ts gap => .groupWindow (.session gap) (sparkToFlinkExpr ts)
   | .cast e ty isTry => .cast (sparkToFlinkExpr e) ty isTry
   | .binOp op a b => .binOp op (sparkToFlinkExpr a) (sparkToFlinkExpr b)
   | .unOp op a => .unOp op (sparkToFlinkExpr a)
@@ -1043,8 +1158,12 @@ def convertScript (srcDialect dstDialect : Dialect) (script : Script)
     (stCfg : StreamifyConfig := {}) : Script :=
   match srcDialect, dstDialect with
   | .flink, .spark => deStreamScript { deCfg with target := .spark } script
+  | .flink, .sparkStreaming => flinkToSparkStreamingScript { deCfg with target := .sparkStreaming } script
   | .flink, .postgres => deStreamScript { deCfg with target := .postgres } script
   | .spark, .flink => sparkToFlinkScript stCfg script
+  | .sparkStreaming, .flink => sparkToFlinkScript stCfg script
+  | .sparkStreaming, .spark => deStreamScript { deCfg with target := .spark } script
+  | .sparkStreaming, .postgres => deStreamScript { deCfg with target := .postgres } script
   | .postgres, .flink => sparkToFlinkScript stCfg script
   | .spark, .postgres => deStreamScript { deCfg with target := .postgres } script
   | .postgres, .spark => deStreamScript { deCfg with target := .spark } script

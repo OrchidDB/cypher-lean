@@ -11,8 +11,10 @@ Generated automatically by `tools/stream_sql_inventory.py` against pinned upstre
 | Track / Direction | Corpus | Passed | Total | Pass Rate |
 |---|---|---:|---:|---:|
 | `flink -> spark` | Flink 1.20.6 -> Spark | 1207 | 1207 | 100.0% |
+| `flink -> spark-streaming` | Flink 1.20.6 -> Spark Streaming | 1207 | 1207 | 100.0% |
 | `flink -> postgres` | Flink 1.20.6 -> Postgres | 1207 | 1207 | 100.0% |
 | `flink -> spark` | Flink 2.3.1 -> Spark | 1422 | 1422 | 100.0% |
+| `flink -> spark-streaming` | Flink 2.3.1 -> Spark Streaming | 1422 | 1422 | 100.0% |
 | `flink -> postgres` | Flink 2.3.1 -> Postgres | 1422 | 1422 | 100.0% |
 | `spark -> flink` | Spark 3.5.8 (valid golden) -> Flink | 12179 | 12179 | 100.0% |
 

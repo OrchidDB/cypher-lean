@@ -27,20 +27,26 @@ namespace CypherLean.StreamSql
 inductive Dialect where
   | flink
   | spark
+  | sparkStreaming
   | postgres
   deriving BEq, Repr, DecidableEq, Inhabited
 
 def Dialect.ofString? (s : String) : Option Dialect :=
   match s.toLower with
   | "flink" | "flinksql" | "flink_sql" => some .flink
-  | "spark" | "sparksql" | "spark_sql" => some .spark
+  | "spark" | "sparksql" | "spark_sql" | "spark-batch" | "spark_batch" => some .spark
+  | "spark-streaming" | "spark_streaming" | "sparkstreaming" | "sss" => some .sparkStreaming
   | "postgres" | "postgresql" | "pg" | "ansi" => some .postgres
   | _ => none
 
 def Dialect.toString : Dialect → String
   | .flink => "flink"
   | .spark => "spark"
+  | .sparkStreaming => "spark-streaming"
   | .postgres => "postgres"
+
+def Dialect.isSpark (d : Dialect) : Bool :=
+  d == .spark || d == .sparkStreaming
 
 /-- Structured SQL interval literal (e.g. `INTERVAL '5' MINUTE` or `INTERVAL 5 MINUTES`). -/
 inductive IntervalUnit where
@@ -244,6 +250,7 @@ inductive Expr where
   | currentWatermark (col : Expr)
   | legacyWin (kind : LegacyWinFn) (timeExpr : Expr) (params : List Expr)
   | sparkWindow (timeExpr : Expr) (size : IntervalLit) (slide? : Option IntervalLit)
+  | sparkSessionWindow (timeExpr : Expr) (gap : IntervalLit)
   | groupWindow (kind : WindowTvfKind) (timeExpr : Expr)
   | raw (sql : String)
   deriving Inhabited

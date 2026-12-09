@@ -22,10 +22,21 @@ def convertSql (srcDialect dstDialect : Dialect) (sql : String)
   let transformed := Transform.convertScript srcDialect dstDialect script deCfg stCfg
   pure (Render.renderScript dstDialect transformed)
 
-/-- Consume Flink SQL, de-event-stream it via SQL transformations, and render as Spark SQL. -/
+/-- Consume Flink SQL, de-event-stream it via SQL transformations, and render as Batch Spark SQL. -/
 def deStreamFlinkToSpark (flinkSql : String)
     (cfg : Transform.DeStreamConfig := { target := .spark }) : Except String String :=
   convertSql .flink .spark flinkSql { cfg with target := .spark }
+
+/-- Consume Flink SQL and translate it stream-preservingly to Spark Structured Streaming SQL
+(preserving `WATERMARK ... DELAY OF`, Kafka/streaming connectors, `window(...)`, and `session_window(...)`). -/
+def convertFlinkToSparkStreaming (flinkSql : String)
+    (cfg : Transform.DeStreamConfig := { target := .sparkStreaming }) : Except String String :=
+  convertSql .flink .sparkStreaming flinkSql { cfg with target := .sparkStreaming }
+
+/-- Consume Spark Structured Streaming SQL and convert it to Flink SQL. -/
+def convertSparkStreamingToFlink (sparkStreamingSql : String)
+    (cfg : Transform.StreamifyConfig := {}) : Except String String :=
+  convertSql .sparkStreaming .flink sparkStreamingSql {} cfg
 
 /-- Consume Flink SQL, de-event-stream it via SQL transformations, and render as PostgreSQL. -/
 def deStreamFlinkToPostgres (flinkSql : String)
