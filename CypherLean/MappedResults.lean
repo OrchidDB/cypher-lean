@@ -667,7 +667,10 @@ private theorem mappedRows_declaredNames (m : Mapping) :
   | .graphSlice .., _, _, h | .graphAggregate .., _, _, h | .graphCollect .., _, _, h
   | .graphUnwind .., _, _, h | .graphQuantifier .., _, _, h
   | .graphUnion _ .byVariableName _ _, _, _, h | .graphReturn _ .boolean _, _, _, h
-  | .graphReturn _ .rdfGraph _, _, _, h | .graphReturn _ .traverserStream _, _, _, h => by
+  | .graphReturn _ .rdfGraph _, _, _, h | .graphReturn _ .traverserStream _, _, _, h
+  | .tableScan .., _, _, h | .streamDedup .., _, _, h | .streamTemporalJoin .., _, _, h
+  | .streamIntervalJoin .., _, _, h | .streamJoin .., _, _, h | .streamWindowAgg .., _, _, h
+  | .streamTopN .., _, _, h | .streamMatchRecognize .., _, _, h => by
     simp [mappedRows] at h
 
 /-- Every successful mapped compilation exposes exactly the declared result columns. -/

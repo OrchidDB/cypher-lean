@@ -331,6 +331,31 @@ structure ExpandSpec where
 
 wire_struct ExpandSpec [graph, source, target, targetMode, targetLabels, relBinding, relTypes, dir, length, history, path, pathMode, matchMode, pathMaterialization, pathUpdate]
 
+/-- Unified streaming window specification (shared across Flink SQL, Spark SQL, and Spark Structured Streaming). -/
+inductive StreamWindowSpec where
+  | tumble (sizeMs : Nat)
+  | hop (slideMs sizeMs : Nat)
+  | cumulate (stepMs sizeMs : Nat)
+  | session (gapMs : Nat)
+  deriving Repr, DecidableEq
+
+instance : ToWire StreamWindowSpec where
+  toWire
+    | .tumble sz => WireValue.tag "tumble" [("sizeMs", toWire sz)]
+    | .hop sl sz => WireValue.tag "hop" [("slideMs", toWire sl), ("sizeMs", toWire sz)]
+    | .cumulate st sz => WireValue.tag "cumulate" [("stepMs", toWire st), ("sizeMs", toWire sz)]
+    | .session gap => WireValue.tag "session" [("gapMs", toWire gap)]
+
+instance : FromWire StreamWindowSpec where
+  fromWire? value := do
+    let (tag, fields) ← value.tagged?
+    match tag with
+    | "tumble" => pure (.tumble (← fields.getObjValAs? _ "sizeMs"))
+    | "hop" => pure (.hop (← fields.getObjValAs? _ "slideMs") (← fields.getObjValAs? _ "sizeMs"))
+    | "cumulate" => pure (.cumulate (← fields.getObjValAs? _ "stepMs") (← fields.getObjValAs? _ "sizeMs"))
+    | "session" => pure (.session (← fields.getObjValAs? _ "gapMs"))
+    | other => throw s!"unknown StreamWindowSpec constructor {other}"
+
 inductive Node where
   | graphReturn (fields : List String) (resultForm : ResultForm) (input : Node)
   | graphNodeScan (graph : String) (binding : String) (labels : LabelExpr)
@@ -351,6 +376,30 @@ inductive Node where
   | graphQuantifier (kind : QuantifierKind) (itemBinding : String) (inputExpr : Expr) (predicate : Expr)
       (output : String) (input : Node)
   | graphUnion (all : Bool) (align : UnionAlign) (left right : Node)
+  /-- Relational / streaming table scan (`FROM table [AS alias]`). -/
+  | tableScan (table : String) (alias : String)
+  /-- Streaming deduplication / versioned view (`ROW_NUMBER() OVER (PARTITION BY pk ORDER BY timeCol) = 1`). -/
+  | streamDedup (input : Node) (partitionKeys : List String) (timeCol : String) (keepLast : Bool)
+  /-- Event-time temporal join (`probe [LEFT] JOIN build FOR SYSTEM_TIME AS OF probe.probeTimeCol ON ...`). -/
+  | streamTemporalJoin (isLeft : Bool) (probe build : Node) (probeTimeCol : String)
+      (probeKeys : List Expr) (buildKeys : List String) (extraOn : List Expr)
+      (probeOut buildOut : List (String × String))
+  /-- Bounded event-time interval join (`r.rightTimeCol BETWEEN l.leftTimeCol + lowerMs AND l.leftTimeCol + upperMs`). -/
+  | streamIntervalJoin (isLeft : Bool) (left right : Node) (leftTimeCol rightTimeCol : String)
+      (lowerMs upperMs : Int) (leftKeys rightKeys : List Expr) (extraOn : List Expr)
+      (leftOut rightOut : List (String × String))
+  /-- Regular stream-to-stream or relational join (`INNER` or `LEFT`). -/
+  | streamJoin (isLeft : Bool) (left right : Node) (onPreds : List Expr)
+      (leftOut rightOut : List (String × String))
+  /-- Windowed streaming aggregation (`TUMBLE`, `HOP`, `CUMULATE`, `SESSION`). -/
+  | streamWindowAgg (input : Node) (timeCol : String) (spec : StreamWindowSpec)
+      (groupKeys : List ProjectionItem) (aggs : List AggCall)
+  /-- Continuous partitioned Top-N (`ROW_NUMBER() OVER (PARTITION BY ... ORDER BY ...) <= limit`). -/
+  | streamTopN (input : Node) (partitionKeys : List String) (orderBy : List SortKey) (limit : Nat)
+  /-- CEP pattern matching (`MATCH_RECOGNIZE`). -/
+  | streamMatchRecognize (input : Node) (partitionBy : List Expr) (orderBy : List SortKey)
+      (measures : List ProjectionItem) (pattern : String) (withinMs : Option Nat)
+      (defines : List (String × Expr))
   deriving Repr
 
 private partial def encodeNode : Node → WireValue
@@ -419,6 +468,46 @@ private partial def encodeNode : Node → WireValue
         ("align", toWire field1),
         ("left", encodeNode field2),
         ("right", encodeNode field3)]
+  | .tableScan table alias =>
+      WireValue.tag "tableScan" [("table", toWire table), ("alias", toWire alias)]
+  | .streamDedup input pk timeCol keepLast =>
+      WireValue.tag "streamDedup" [("input", encodeNode input), ("partitionKeys", toWire pk),
+        ("timeCol", toWire timeCol), ("keepLast", toWire keepLast)]
+  | .streamTemporalJoin isLeft probe build probeTimeCol probeKeys buildKeys extraOn probeOut buildOut =>
+      WireValue.tag "streamTemporalJoin" [("isLeft", toWire isLeft), ("probe", encodeNode probe),
+        ("build", encodeNode build), ("probeTimeCol", toWire probeTimeCol),
+        ("probeKeys", (WireValue.encodeList encodeExpr) probeKeys),
+        ("buildKeys", toWire buildKeys),
+        ("extraOn", (WireValue.encodeList encodeExpr) extraOn),
+        ("probeOut", (WireValue.encodeList (WireValue.encodePair toWire toWire)) probeOut),
+        ("buildOut", (WireValue.encodeList (WireValue.encodePair toWire toWire)) buildOut)]
+  | .streamIntervalJoin isLeft left right lt rt lo hi lk rk extraOn lOut rOut =>
+      WireValue.tag "streamIntervalJoin" [("isLeft", toWire isLeft), ("left", encodeNode left),
+        ("right", encodeNode right), ("leftTimeCol", toWire lt), ("rightTimeCol", toWire rt),
+        ("lowerMs", toWire lo), ("upperMs", toWire hi),
+        ("leftKeys", (WireValue.encodeList encodeExpr) lk),
+        ("rightKeys", (WireValue.encodeList encodeExpr) rk),
+        ("extraOn", (WireValue.encodeList encodeExpr) extraOn),
+        ("leftOut", (WireValue.encodeList (WireValue.encodePair toWire toWire)) lOut),
+        ("rightOut", (WireValue.encodeList (WireValue.encodePair toWire toWire)) rOut)]
+  | .streamJoin isLeft left right onPreds lOut rOut =>
+      WireValue.tag "streamJoin" [("isLeft", toWire isLeft), ("left", encodeNode left),
+        ("right", encodeNode right),
+        ("onPreds", (WireValue.encodeList encodeExpr) onPreds),
+        ("leftOut", (WireValue.encodeList (WireValue.encodePair toWire toWire)) lOut),
+        ("rightOut", (WireValue.encodeList (WireValue.encodePair toWire toWire)) rOut)]
+  | .streamWindowAgg input timeCol spec groupKeys aggs =>
+      WireValue.tag "streamWindowAgg" [("input", encodeNode input), ("timeCol", toWire timeCol),
+        ("spec", toWire spec), ("groupKeys", toWire groupKeys), ("aggs", toWire aggs)]
+  | .streamTopN input pk ob lim =>
+      WireValue.tag "streamTopN" [("input", encodeNode input), ("partitionKeys", toWire pk),
+        ("orderBy", toWire ob), ("limit", toWire lim)]
+  | .streamMatchRecognize input partBy ob measures pat withinMs defs =>
+      WireValue.tag "streamMatchRecognize" [("input", encodeNode input),
+        ("partitionBy", (WireValue.encodeList encodeExpr) partBy),
+        ("orderBy", toWire ob), ("measures", toWire measures),
+        ("pattern", toWire pat), ("withinMs", toWire withinMs),
+        ("defines", (WireValue.encodeList (WireValue.encodePair toWire encodeExpr)) defs)]
 
 instance : ToWire Node := ⟨encodeNode⟩
 
@@ -490,15 +579,88 @@ private partial def decodeNode (value : WireValue) : Except String Node := do
       (← fields.getObjValAs? _ "align")
       (← decodeNode (← fields.getObjVal? "left"))
       (← decodeNode (← fields.getObjVal? "right")))
+  | "tableScan" => pure (.tableScan
+      (← fields.getObjValAs? _ "table")
+      (← fields.getObjValAs? _ "alias"))
+  | "streamDedup" => pure (.streamDedup
+      (← decodeNode (← fields.getObjVal? "input"))
+      (← fields.getObjValAs? _ "partitionKeys")
+      (← fields.getObjValAs? _ "timeCol")
+      (← fields.getObjValAs? _ "keepLast"))
+  | "streamTemporalJoin" => pure (.streamTemporalJoin
+      (← fields.getObjValAs? _ "isLeft")
+      (← decodeNode (← fields.getObjVal? "probe"))
+      (← decodeNode (← fields.getObjVal? "build"))
+      (← fields.getObjValAs? _ "probeTimeCol")
+      (← (WireValue.decodeList decodeExpr) (← fields.getObjVal? "probeKeys"))
+      (← fields.getObjValAs? _ "buildKeys")
+      (← (WireValue.decodeList decodeExpr) (← fields.getObjVal? "extraOn"))
+      (← (WireValue.decodeList (WireValue.decodePair fromWire? fromWire?)) (← fields.getObjVal? "probeOut"))
+      (← (WireValue.decodeList (WireValue.decodePair fromWire? fromWire?)) (← fields.getObjVal? "buildOut")))
+  | "streamIntervalJoin" => pure (.streamIntervalJoin
+      (← fields.getObjValAs? _ "isLeft")
+      (← decodeNode (← fields.getObjVal? "left"))
+      (← decodeNode (← fields.getObjVal? "right"))
+      (← fields.getObjValAs? _ "leftTimeCol")
+      (← fields.getObjValAs? _ "rightTimeCol")
+      (← fields.getObjValAs? _ "lowerMs")
+      (← fields.getObjValAs? _ "upperMs")
+      (← (WireValue.decodeList decodeExpr) (← fields.getObjVal? "leftKeys"))
+      (← (WireValue.decodeList decodeExpr) (← fields.getObjVal? "rightKeys"))
+      (← (WireValue.decodeList decodeExpr) (← fields.getObjVal? "extraOn"))
+      (← (WireValue.decodeList (WireValue.decodePair fromWire? fromWire?)) (← fields.getObjVal? "leftOut"))
+      (← (WireValue.decodeList (WireValue.decodePair fromWire? fromWire?)) (← fields.getObjVal? "rightOut")))
+  | "streamJoin" => pure (.streamJoin
+      (← fields.getObjValAs? _ "isLeft")
+      (← decodeNode (← fields.getObjVal? "left"))
+      (← decodeNode (← fields.getObjVal? "right"))
+      (← (WireValue.decodeList decodeExpr) (← fields.getObjVal? "onPreds"))
+      (← (WireValue.decodeList (WireValue.decodePair fromWire? fromWire?)) (← fields.getObjVal? "leftOut"))
+      (← (WireValue.decodeList (WireValue.decodePair fromWire? fromWire?)) (← fields.getObjVal? "rightOut")))
+  | "streamWindowAgg" => pure (.streamWindowAgg
+      (← decodeNode (← fields.getObjVal? "input"))
+      (← fields.getObjValAs? _ "timeCol")
+      (← fields.getObjValAs? _ "spec")
+      (← fields.getObjValAs? _ "groupKeys")
+      (← fields.getObjValAs? _ "aggs"))
+  | "streamTopN" => pure (.streamTopN
+      (← decodeNode (← fields.getObjVal? "input"))
+      (← fields.getObjValAs? _ "partitionKeys")
+      (← fields.getObjValAs? _ "orderBy")
+      (← fields.getObjValAs? _ "limit"))
+  | "streamMatchRecognize" => pure (.streamMatchRecognize
+      (← decodeNode (← fields.getObjVal? "input"))
+      (← (WireValue.decodeList decodeExpr) (← fields.getObjVal? "partitionBy"))
+      (← fields.getObjValAs? _ "orderBy")
+      (← fields.getObjValAs? _ "measures")
+      (← fields.getObjValAs? _ "pattern")
+      (← fields.getObjValAs? _ "withinMs")
+      (← (WireValue.decodeList (WireValue.decodePair fromWire? decodeExpr)) (← fields.getObjVal? "defines")))
   | other => throw s!"unknown Node constructor {other}"
 
 instance : FromWire Node := ⟨decodeNode⟩
 
 inductive Language where
-  | cypher | gql | sparql | gremlin
+  | cypher | gql | sparql | gremlin | flink | spark | sparkStreaming | postgres
   deriving Repr, DecidableEq
 
-wire_enum Language [cypher, gql, sparql, gremlin]
+wire_enum Language [cypher, gql, sparql, gremlin, flink, spark, sparkStreaming, postgres]
+
+/-- True when a `Node` uses only the classic graph-IR operators (no `tableScan` or `stream*` ops). -/
+def Node.isGraphOnly : Node → Bool
+  | .graphReturn _ _ input | .graphExpand _ input | .graphFilter _ input
+  | .graphProject _ _ _ input | .graphDistinct _ _ _ input | .graphSort _ input
+  | .graphSlice _ _ _ input | .graphAggregate _ _ _ input | .graphCollect _ _ _ _ input
+  | .graphUnwind _ _ _ input | .graphQuantifier _ _ _ _ _ input =>
+    input.isGraphOnly
+  | .graphApply _ _ _ _ l r | .graphUnion _ _ l r =>
+    l.isGraphOnly && r.isGraphOnly
+  | .graphNodeScan .. | .graphOneRow | .graphCorrelate .. => true
+  | .tableScan .. | .streamDedup .. | .streamTemporalJoin .. | .streamIntervalJoin ..
+  | .streamJoin .. | .streamWindowAgg .. | .streamTopN .. | .streamMatchRecognize .. => false
+
+/-- True when a `Node` contains any streaming or relational-table operator. -/
+def Node.hasStreamOps (n : Node) : Bool := !n.isGraphOnly
 
 inductive Multiplicity where
   | bag | bulkAwareBag | set
@@ -516,6 +678,14 @@ structure Policy where
   deriving Repr
 
 wire_struct Policy [language, resultForm, multiplicity, propertyMissing, optionalMissing]
+
+/-- Default streaming `Policy` for a given SQL/streaming `Language`. -/
+def Policy.streaming (lang : Language := .flink) : Policy :=
+  { language := lang
+    resultForm := .rowSet
+    multiplicity := .bag
+    propertyMissing := .nullOnMissing
+    optionalMissing := .null }
 
 structure Plan where
   policy : Policy

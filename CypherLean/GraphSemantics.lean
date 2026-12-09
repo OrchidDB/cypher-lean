@@ -612,6 +612,9 @@ def eval (G : PGraph α) : Node → BRow α → Option (List (BRow α))
       setB x output (ofCell (boolCell res)))
   | .graphReturn _ _ _, _ => none
   | .graphUnion _ _ _ _, _ => none
+  | .tableScan .., _ | .streamDedup .., _ | .streamTemporalJoin .., _
+  | .streamIntervalJoin .., _ | .streamJoin .., _ | .streamWindowAgg .., _
+  | .streamTopN .., _ | .streamMatchRecognize .., _ => none
 
 def policySupported (p : Policy) : Bool :=
   p.language == .cypher && p.resultForm == .rowSet && p.multiplicity == .bag &&

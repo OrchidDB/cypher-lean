@@ -37,3 +37,7 @@ root = "FlinkWorkload"
 [[lean_exe]]
 name = "stream-sql-tests"
 root = "StreamSqlTests"
+
+[[lean_exe]]
+name = "unified-ir-tests"
+root = "UnifiedIRTests"

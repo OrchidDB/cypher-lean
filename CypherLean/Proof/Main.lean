@@ -131,7 +131,10 @@ theorem lower_sim {m : Mapping} {db : Tables α} (hv : ValidDb m db) :
         simp only [lower, hn, bind_ok, ensure_ok, pure_ok] at h
         obtain ⟨F0, hi, _, hsc, v, hx, rfl⟩ := h
         exact sim_unwindArray hv hn (lower_sim hv input lvl base octx F0 hi) hsc hx
-  | .graphCollect .., _, _, _, _, h | .graphReturn .., _, _, _, _, h | .graphUnion .., _, _, _, _, h => by
+  | .graphCollect .., _, _, _, _, h | .graphReturn .., _, _, _, _, h | .graphUnion .., _, _, _, _, h
+  | .tableScan .., _, _, _, _, h | .streamDedup .., _, _, _, _, h | .streamTemporalJoin .., _, _, _, _, h
+  | .streamIntervalJoin .., _, _, _, _, h | .streamJoin .., _, _, _, _, h | .streamWindowAgg .., _, _, _, _, h
+  | .streamTopN .., _, _, _, _, h | .streamMatchRecognize .., _, _, _, _, h => by
     simp [lower] at h
 
 end CypherLean

@@ -1,0 +1,405 @@
+import CypherLean.GraphIR
+import CypherLean.Mapping
+import CypherLean.Sql
+import CypherLean.Materialize.Split
+import CypherLean.Materialize.FlinkDag
+import CypherLean.Unified.Bridge
+
+/-!
+# Relational IR (`Sql.Select`) → Unified `GraphIR.Plan` Lifters
+
+Lifts relational `Sql.Select` queries (whether freshly parsed from Postgres/Spark SQL,
+lowered from Flink/Spark, or after running `Optimize/Pipeline.lean`) **back** into
+the unified `GraphIR.Plan`:
+
+1. **`liftSqlToStream`**:
+   Uses `Mapping`'s `StreamMeta` and `Materialize.splitQuery` + `flinkPlanToPlan`
+   to lift `Sql.Select` into streaming operators (`streamTemporalJoin`,
+   `streamIntervalJoin`, `streamJoin`, `streamWindowAgg`, `streamDedup`,
+   `streamTopN`, `graphAggregate`), returning both the streaming `GraphIR.Plan`
+   and any residual relational `Sql.Select` (for hybrid execution).
+
+2. **`liftSqlToGraph`**:
+   Uses `Mapping`'s `nodes` and `edges` to lift `Sql.Select` into graph operators:
+   - node table scans → `graphNodeScan`
+   - `src ⋈ edge ⋈ target` join chains → 1-hop `graphExpand` (`.out` / `.inbound`)
+   - `recTrail` / `magicRecTrail` / `reach` / `minDepthReach` → variable-length `graphExpand`
+   - remaining `WHERE` predicates → `graphFilter` (mapping table columns back to graph properties)
+   - `GROUP BY`, `SELECT`, `DISTINCT`, `ORDER BY`, `OFFSET`/`LIMIT`, `UNION ALL` →
+     `graphAggregate`, `graphProject`, `graphDistinct`, `graphSort`, `graphSlice`, `graphUnion`, `graphReturn`.
+-/
+
+namespace CypherLean.Unified
+
+open CypherLean GraphIR Sql Materialize
+
+/-! ## 1. Relational IR (`Sql.Select`) → Streaming Unified `GraphIR.Plan` -/
+
+/-- Result of lifting a relational `Sql.Select` into a streaming `GraphIR.Plan`. -/
+structure StreamLiftResult where
+  /-- Streaming portion represented as a unified `GraphIR.Plan`. -/
+  streamPlan : Option GraphIR.Plan
+  /-- Optional sink specification (when materialized via `Materialize.splitQuery`). -/
+  sinkSpec : Option SinkSpec
+  /-- Residual relational query (if partial materialization split the query). -/
+  residualSql : Sql.Select
+
+/-- Lift a relational `Sql.Select` into a streaming `GraphIR.Plan` using `Mapping`'s
+`StreamMeta` and `Materialize.splitQuery`. -/
+def liftSqlToStream (m : Mapping) (q : Sql.Select)
+    (cfg : SplitConfig := { allowUpsertAgg := true, allowStreamToStreamJoin := true,
+                            allowMutableDrive := true, pushTopN := true })
+    (lang : GraphIR.Language := .flink) : StreamLiftResult :=
+  let sp := splitSelect cfg m q
+  match sp.flink with
+  | some (fp, sink) =>
+    let outFields := sink.columns.map (·.name)
+    { streamPlan := some (flinkPlanToPlan fp outFields lang)
+      sinkSpec := some sink
+      residualSql := sp.postgres }
+  | none =>
+    { streamPlan := none
+      sinkSpec := none
+      residualSql := sp.postgres }
+
+/-- Fallback pure lifter from `Sql.Select` into a table-based unified `GraphIR.Plan`
+when `splitQuery` doesn't materialize a sink (e.g. static tables or direct SQL→IR lift). -/
+partial def liftSqlToUnifiedTablePlan (m : Mapping) (q : Sql.Select)
+    (lang : GraphIR.Language := .flink) : Except String GraphIR.Plan := do
+  match q with
+  | .unionAll _ a b =>
+    let pa ← liftSqlToUnifiedTablePlan m a lang
+    let pb ← liftSqlToUnifiedTablePlan m b lang
+    pure { policy := Policy.streaming lang, root := .graphUnion true .byPosition pa.root pb.root }
+  | .mk dist items froms filter groupBy orderBy offset limit =>
+    let mut posAliases : List (Nat × String) := []
+    let mut curNode : Option GraphIR.Node := none
+    let mut curPos : Nat := 0
+    for f in froms do
+      match f with
+      | .item (.table tbl) =>
+        let alias := s!"t{curPos}"
+        posAliases := posAliases ++ [(curPos, alias)]
+        let scan := GraphIR.Node.tableScan tbl alias
+        curNode := match curNode with
+          | none => some scan
+          | some acc => some (.streamJoin false acc scan [] [] [])
+        curPos := curPos + 1
+      | .item (.derived sub) =>
+        let subPlan ← liftSqlToUnifiedTablePlan m sub lang
+        let alias := s!"d{curPos}"
+        posAliases := posAliases ++ [(curPos, alias)]
+        curNode := match curNode with
+          | none => some subPlan.root
+          | some acc => some (.streamJoin false acc subPlan.root [] [] [])
+        curPos := curPos + 1
+      | .leftJoin ljItems onExpr =>
+        let mut rNode : Option GraphIR.Node := none
+        for it in ljItems do
+          match it with
+          | .table tbl =>
+            let alias := s!"t{curPos}"
+            posAliases := posAliases ++ [(curPos, alias)]
+            let scan := GraphIR.Node.tableScan tbl alias
+            rNode := match rNode with | none => some scan | some a => some (.streamJoin false a scan [] [] [])
+            curPos := curPos + 1
+          | _ => curPos := curPos + 1
+        match curNode, rNode with
+        | some acc, some r =>
+          let colFn := fun p c =>
+            match posAliases.find? (·.1 == p) with
+            | some (_, a) => GraphIR.Expr.property a c .nullOnMissing
+            | none => .binding c
+          curNode := some (.streamJoin true acc r [sqlExprToGraphExpr colFn onExpr] [] [])
+        | none, some r => curNode := some r
+        | _, none => pure ()
+      | _ => curPos := curPos + 1
+    let colFn := fun p c =>
+      match posAliases.find? (·.1 == p) with
+      | some (_, a) => GraphIR.Expr.property a c .nullOnMissing
+      | none => .binding c
+    let base := curNode.getD .graphOneRow
+    let filtered := filter.foldl (fun acc p => .graphFilter (sqlExprToGraphExpr colFn p) acc) base
+    let outFields := items.map Prod.snd
+    let afterProj := match groupBy with
+      | some gbExprs =>
+        let gk := gbExprs.zipIdx.map fun (e, i) =>
+          { alias := s!"g{i}", expr := sqlExprToGraphExpr colFn e : ProjectionItem }
+        let aggs := items.filterMap fun (e, a) =>
+          match e with
+          | .countStar => some { kind := .countRows, alias := a, arg := none, distinct := false : AggCall }
+          | .agg .count x => some { kind := .countRows, alias := a, arg := some (sqlExprToGraphExpr colFn x), distinct := false }
+          | .agg .sum x => some { kind := .sum, alias := a, arg := some (sqlExprToGraphExpr colFn x), distinct := false }
+          | .agg .avg x => some { kind := .avg, alias := a, arg := some (sqlExprToGraphExpr colFn x), distinct := false }
+          | .agg .min x => some { kind := .min, alias := a, arg := some (sqlExprToGraphExpr colFn x), distinct := false }
+          | .agg .max x => some { kind := .max, alias := a, arg := some (sqlExprToGraphExpr colFn x), distinct := false }
+          | _ => none
+        .graphAggregate gk aggs outFields filtered
+      | none =>
+        let proj := items.map fun (e, a) => { alias := a, expr := sqlExprToGraphExpr colFn e : ProjectionItem }
+        .graphProject .replaceScope proj .propagateError filtered
+    let afterDist := if dist then .graphDistinct outFields .row .notApplicable afterProj else afterProj
+    let afterSort := if orderBy.isEmpty then afterDist else
+      let sks := orderBy.filterMap fun (ord, dir, nulls) =>
+        (outFields[ord]?).map fun f => { expr := .binding f, dir, nulls : SortKey }
+      .graphSort sks afterDist
+    let afterSlice := if offset == 0 && limit.isNone then afterSort else .graphSlice offset limit none afterSort
+    pure { policy := Policy.streaming lang, root := .graphReturn outFields .rowSet afterSlice }
+
+/-! ## 2. Relational IR (`Sql.Select`) → Graph Unified `GraphIR.Plan` -/
+
+private def findNodeMappingByTable (m : Mapping) (tbl : String) : Option NodeMapping :=
+  m.nodes.find? (·.table == tbl)
+
+private def findEdgeMappingByTable (m : Mapping) (tbl : String) : Option EdgeMapping :=
+  m.edges.find? (·.table == tbl)
+
+private def colToGraphProp (nm : NodeMapping) (col : String) : String :=
+  match nm.properties.find? (·.2 == col) with
+  | some (propName, _) => propName
+  | none => col
+
+private def edgeColToGraphProp (em : EdgeMapping) (col : String) : String :=
+  match em.properties.find? (·.2 == col) with
+  | some (propName, _) => propName
+  | none => col
+
+/-- Check whether `conds` contains `col 0 p1 c1 = col 0 p2 c2` (in either operand order)
+for all `(c1, c2) ∈ cols1.zip cols2`. -/
+private def hasKeyJoin (conds : List Sql.Expr) (p1 : Nat) (cols1 : List String)
+    (p2 : Nat) (cols2 : List String) : Bool :=
+  !cols1.isEmpty && cols1.length == cols2.length &&
+  (cols1.zip cols2).all fun (c1, c2) =>
+    conds.any fun
+      | .cmp .eq (.col 0 pa ca) (.col 0 pb cb) =>
+        (pa == p1 && ca == c1 && pb == p2 && cb == c2) ||
+        (pa == p2 && ca == c2 && pb == p1 && cb == c1)
+      | _ => false
+
+/-- Remove the equality conjuncts matching `hasKeyJoin`. -/
+private def stripKeyJoin (conds : List Sql.Expr) (p1 : Nat) (cols1 : List String)
+    (p2 : Nat) (cols2 : List String) : List Sql.Expr :=
+  conds.filter fun
+    | .cmp .eq (.col 0 pa ca) (.col 0 pb cb) =>
+      !((cols1.zip cols2).any fun (c1, c2) =>
+        (pa == p1 && ca == c1 && pb == p2 && cb == c2) ||
+        (pa == p2 && ca == c2 && pb == p1 && cb == c1))
+    | _ => true
+
+private structure LiftedBinding where
+  pos : Nat
+  varName : String
+  nodeMap? : Option NodeMapping
+  edgeMap? : Option EdgeMapping
+
+private def mkExpandSpec (srcVar dstVar : String) (relVar? : Option String)
+    (em : EdgeMapping) (dstNm : NodeMapping) (dir : Direction)
+    (minLen : Nat) (maxLen : Option Nat) (pathMode : PathMode := .trail) : ExpandSpec :=
+  { graph := "default"
+    source := srcVar
+    target := dstVar
+    targetMode := .bindNew
+    targetLabels := .anyOf [dstNm.label]
+    relBinding := relVar?
+    relTypes := .anyOf [em.relationship]
+    dir := dir
+    length := { min := minLen, max := maxLen }
+    history := none
+    path := none
+    pathMode := pathMode
+    matchMode := .differentRelationships
+    pathMaterialization := .none
+    pathUpdate := .none }
+
+/-- Lift a relational `Sql.Select` (using `Mapping`'s node/edge tables) back into a native
+Graph `GraphIR.Plan` (`graphNodeScan`, `graphExpand`, `graphFilter`, `graphProject`,
+`graphAggregate`, `graphDistinct`, `graphSort`, `graphSlice`, `graphUnion`, `graphReturn`). -/
+partial def liftSqlToGraph (m : Mapping) (q : Sql.Select) : Except String GraphIR.Plan := do
+  let cypherPolicy : Policy :=
+    { language := .cypher, resultForm := .rowSet, multiplicity := .bag,
+      propertyMissing := .nullOnMissing, optionalMissing := .null }
+  match q with
+  | .unionAll _ a b =>
+    let pa ← liftSqlToGraph m a
+    let pb ← liftSqlToGraph m b
+    pure { policy := cypherPolicy, root := .graphUnion true .byPosition pa.root pb.root }
+  | .mk dist items froms filter groupBy orderBy offset limit =>
+    -- Collect flat base items with their FROM positions
+    let mut posItems : List (Nat × Sql.Item) := []
+    let mut curPos : Nat := 0
+    for f in froms do
+      match f with
+      | .item it =>
+        posItems := posItems ++ [(curPos, it)]
+        curPos := curPos + 1
+      | .leftJoin its _ =>
+        for it in its do
+          posItems := posItems ++ [(curPos, it)]
+          curPos := curPos + 1
+    -- Identify node scans, edge tables, and recursive graph items
+    let mut bindings : List LiftedBinding := []
+    let mut consumedPos : List Nat := []
+    let mut remainingConds : List Sql.Expr := filter
+    let mut curNode : Option GraphIR.Node := none
+    let mut nodeIdx : Nat := 0
+    let mut relIdx : Nat := 0
+    -- Seed with the first node table scan (or fallback to tableScan)
+    for (p, it) in posItems do
+      if curNode.isNone then
+        match it with
+        | .table tbl =>
+          match findNodeMappingByTable m tbl with
+          | some nm =>
+            let v := s!"n{nodeIdx}"
+            nodeIdx := nodeIdx + 1
+            curNode := some (.graphNodeScan "default" v (.anyOf [nm.label]))
+            bindings := bindings ++ [{ pos := p, varName := v, nodeMap? := some nm, edgeMap? := none }]
+            consumedPos := consumedPos ++ [p]
+          | none => pure ()
+        | _ => pure ()
+    -- Iteratively absorb 1-hop edge patterns `(boundSrc)-[edge]->(freshTarget)` or `<-`
+    -- and recursive `recTrail` / `reach` / `minDepthReach` items
+    let mut progress := true
+    while progress do
+      progress := false
+      for (p, it) in posItems do
+        if !consumedPos.contains p then
+          match it with
+          | .table edgeTbl =>
+            match findEdgeMappingByTable m edgeTbl with
+            | some em =>
+              -- Look for a bound source node and an unconsumed target node (outgoing)
+              let outMatch? := bindings.findSome? fun sb =>
+                match sb.nodeMap? with
+                | some snm =>
+                  if snm.label == em.sourceLabel && hasKeyJoin remainingConds sb.pos snm.key p em.sourceKey then
+                    posItems.findSome? fun (tp, tit) =>
+                      if !consumedPos.contains tp && tp != p then
+                        match tit with
+                        | .table dstTbl =>
+                          match findNodeMappingByTable m dstTbl with
+                          | some dnm =>
+                            if dnm.label == em.targetLabel && hasKeyJoin remainingConds p em.targetKey tp dnm.key then
+                              some (sb, snm, tp, dnm, Direction.out)
+                            else none
+                          | none => none
+                        | _ => none
+                      else none
+                  else if snm.label == em.targetLabel && hasKeyJoin remainingConds sb.pos snm.key p em.targetKey then
+                    posItems.findSome? fun (tp, tit) =>
+                      if !consumedPos.contains tp && tp != p then
+                        match tit with
+                        | .table dstTbl =>
+                          match findNodeMappingByTable m dstTbl with
+                          | some dnm =>
+                            if dnm.label == em.sourceLabel && hasKeyJoin remainingConds p em.sourceKey tp dnm.key then
+                              some (sb, snm, tp, dnm, Direction.inbound)
+                            else none
+                          | none => none
+                        | _ => none
+                      else none
+                  else none
+                | none => none
+              match outMatch?, curNode with
+              | some (sb, snm, tp, dnm, dir), some acc =>
+                let rv := s!"r{relIdx}"
+                relIdx := relIdx + 1
+                let dv := s!"n{nodeIdx}"
+                nodeIdx := nodeIdx + 1
+                let spec := mkExpandSpec sb.varName dv (some rv) em dnm dir 1 (some 1)
+                curNode := some (.graphExpand spec acc)
+                bindings := bindings ++
+                  [{ pos := p, varName := rv, nodeMap? := none, edgeMap? := some em },
+                   { pos := tp, varName := dv, nodeMap? := some dnm, edgeMap? := none }]
+                consumedPos := consumedPos ++ [p, tp]
+                if dir == .out then
+                  remainingConds := stripKeyJoin remainingConds sb.pos snm.key p em.sourceKey
+                  remainingConds := stripKeyJoin remainingConds p em.targetKey tp dnm.key
+                else
+                  remainingConds := stripKeyJoin remainingConds sb.pos snm.key p em.targetKey
+                  remainingConds := stripKeyJoin remainingConds p em.sourceKey tp dnm.key
+                progress := true
+              | _, _ => pure ()
+            | none => pure ()
+          | .recTrail edgeTbl _ _ _ targetTbl _ _ _ _ _ _ _
+          | .reach edgeTbl _ _ targetTbl _ _
+          | .minDepthReach edgeTbl _ _ targetTbl _ _ =>
+            let minD := match it with | .recTrail _ _ _ _ _ _ _ md _ _ _ _ => md | _ => 1
+            let pMode := match it with | .recTrail .. => PathMode.trail | _ => PathMode.walk
+            match findEdgeMappingByTable m edgeTbl, findNodeMappingByTable m targetTbl, bindings.head?, curNode with
+            | some em, some dnm, some sb, some acc =>
+              let dv := s!"n{nodeIdx}"
+              nodeIdx := nodeIdx + 1
+              let spec := mkExpandSpec sb.varName dv none em dnm .out minD none pMode
+              curNode := some (.graphExpand spec acc)
+              bindings := bindings ++ [{ pos := p, varName := dv, nodeMap? := some dnm, edgeMap? := none }]
+              consumedPos := consumedPos ++ [p]
+              progress := true
+            | _, _, _, _ => pure ()
+          | _ => pure ()
+    -- Any unconsumed node tables become independent `graphNodeScan`s joined via `graphApply .inner`
+    for (p, it) in posItems do
+      if !consumedPos.contains p then
+        match it with
+        | .table tbl =>
+          match findNodeMappingByTable m tbl with
+          | some nm =>
+            let v := s!"n{nodeIdx}"
+            nodeIdx := nodeIdx + 1
+            let scan := GraphIR.Node.graphNodeScan "default" v (.anyOf [nm.label])
+            curNode := match curNode with
+              | none => some scan
+              | some acc => some (.graphApply .inner [] [v] .null acc scan)
+            bindings := bindings ++ [{ pos := p, varName := v, nodeMap? := some nm, edgeMap? := none }]
+            consumedPos := consumedPos ++ [p]
+          | none =>
+            let v := s!"t{p}"
+            let scan := GraphIR.Node.tableScan tbl v
+            curNode := match curNode with
+              | none => some scan
+              | some acc => some (.streamJoin false acc scan [] [] [])
+            bindings := bindings ++ [{ pos := p, varName := v, nodeMap? := none, edgeMap? := none }]
+            consumedPos := consumedPos ++ [p]
+        | _ => pure ()
+    -- Map positional Sql.Expr back to GraphIR.Expr using lifted bindings
+    let colToGraph := fun (pos : Nat) (col : String) =>
+      let cleanCol := if col.startsWith "t." then col.drop 2 else col
+      match bindings.find? (·.pos == pos) with
+      | some b =>
+        match b.nodeMap?, b.edgeMap? with
+        | some nm, _ => GraphIR.Expr.property b.varName (colToGraphProp nm cleanCol) .nullOnMissing
+        | _, some em => GraphIR.Expr.property b.varName (edgeColToGraphProp em cleanCol) .nullOnMissing
+        | none, none => GraphIR.Expr.property b.varName cleanCol .nullOnMissing
+      | none => GraphIR.Expr.binding cleanCol
+    let base := curNode.getD .graphOneRow
+    let filtered := remainingConds.foldl (fun acc c => .graphFilter (sqlExprToGraphExpr colToGraph c) acc) base
+    let outFields := items.map Prod.snd
+    let afterProj := match groupBy with
+      | some gbExprs =>
+        let gk := gbExprs.zipIdx.map fun (e, i) =>
+          let alias := match items.find? (fun (ie, _) => sqlExprBeq ie e) with
+            | some (_, a) => a
+            | none => s!"g{i}"
+          { alias, expr := sqlExprToGraphExpr colToGraph e : ProjectionItem }
+        let aggs := items.filterMap fun (e, a) =>
+          match e with
+          | .countStar => some { kind := .countRows, alias := a, arg := none, distinct := false : AggCall }
+          | .agg .count x => some { kind := .countRows, alias := a, arg := some (sqlExprToGraphExpr colToGraph x), distinct := false }
+          | .agg .sum x => some { kind := .sum, alias := a, arg := some (sqlExprToGraphExpr colToGraph x), distinct := false }
+          | .agg .avg x => some { kind := .avg, alias := a, arg := some (sqlExprToGraphExpr colToGraph x), distinct := false }
+          | .agg .min x => some { kind := .min, alias := a, arg := some (sqlExprToGraphExpr colToGraph x), distinct := false }
+          | .agg .max x => some { kind := .max, alias := a, arg := some (sqlExprToGraphExpr colToGraph x), distinct := false }
+          | _ => none
+        .graphAggregate gk aggs outFields filtered
+      | none =>
+        let proj := items.map fun (e, a) => { alias := a, expr := sqlExprToGraphExpr colToGraph e : ProjectionItem }
+        .graphProject .replaceScope proj .propagateError filtered
+    let afterDist := if dist then .graphDistinct outFields .row .notApplicable afterProj else afterProj
+    let afterSort := if orderBy.isEmpty then afterDist else
+      let sks := orderBy.filterMap fun (ord, dir, nulls) =>
+        (outFields[ord]?).map fun f => { expr := .binding f, dir, nulls : SortKey }
+      .graphSort sks afterDist
+    let afterSlice := if offset == 0 && limit.isNone then afterSort else .graphSlice offset limit none afterSort
+    pure { policy := cypherPolicy, root := .graphReturn outFields .rowSet afterSlice }
+
+end CypherLean.Unified

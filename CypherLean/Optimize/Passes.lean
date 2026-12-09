@@ -378,6 +378,8 @@ def collectHistories : GraphIR.Node → List String
     collectHistories input
   | .graphApply _ _ _ _ l r | .graphUnion _ _ l r =>
     collectHistories l ++ collectHistories r
+  | .tableScan .. | .streamDedup .. | .streamTemporalJoin .. | .streamIntervalJoin ..
+  | .streamJoin .. | .streamWindowAgg .. | .streamTopN .. | .streamMatchRecognize .. => []
 
 /-- Strip `history := some h` → `history := none` on eligible single-hop expansions. -/
 def stripHistoryNode (h : String) : GraphIR.Node → GraphIR.Node
@@ -443,7 +445,9 @@ def analyzeElideHistory (h : String) : GraphIR.Node → Option (List LabelExpr)
   | .graphUnwind e b _ input => do
     let seen ← analyzeElideHistory h input
     if exprNoRef h e && b != h then some seen else none
-  | .graphAggregate .. | .graphQuantifier .. | .graphReturn .. | .graphUnion .. => none
+  | .graphAggregate .. | .graphQuantifier .. | .graphReturn .. | .graphUnion ..
+  | .tableScan .. | .streamDedup .. | .streamTemporalJoin .. | .streamIntervalJoin ..
+  | .streamJoin .. | .streamWindowAgg .. | .streamTopN .. | .streamMatchRecognize .. => none
 
 /-- Attempt to elide a single history variable `h` from a `RETURN` input subtree. -/
 def elideOneHistory (fields : List String) (h : String) (input : GraphIR.Node) : GraphIR.Node :=
@@ -476,7 +480,9 @@ theorem elideDisjointHistoryQuery_resultNames :
   | .graphNodeScan .. | .graphOneRow | .graphCorrelate .. | .graphExpand ..
   | .graphFilter .. | .graphProject .. | .graphApply .. | .graphDistinct ..
   | .graphSort .. | .graphSlice .. | .graphAggregate .. | .graphCollect ..
-  | .graphUnwind .. | .graphQuantifier .. => rfl
+  | .graphUnwind .. | .graphQuantifier ..
+  | .tableScan .. | .streamDedup .. | .streamTemporalJoin .. | .streamIntervalJoin ..
+  | .streamJoin .. | .streamWindowAgg .. | .streamTopN .. | .streamMatchRecognize .. => rfl
 
 /-- `elideDisjointHistory` preserves the declared `RETURN` column names. -/
 theorem elideDisjointHistory_resultNames (plan : GraphIR.Plan) :
@@ -1392,7 +1398,11 @@ private theorem eval_stripHistoryNode (G : PGraph α) (h : String) :
     · cases hbody
   | .graphAggregate .., _, ha, _, _, _, _ | .graphQuantifier .., _, ha, _, _, _, _ => by
     cases ha
-  | .graphReturn _ _ _, _, ha, _, _, _, _ | .graphUnion _ _ _ _, _, ha, _, _, _, _ => by
+  | .graphReturn _ _ _, _, ha, _, _, _, _ | .graphUnion _ _ _ _, _, ha, _, _, _, _
+  | .tableScan .., _, ha, _, _, _, _ | .streamDedup .., _, ha, _, _, _, _
+  | .streamTemporalJoin .., _, ha, _, _, _, _ | .streamIntervalJoin .., _, ha, _, _, _, _
+  | .streamJoin .., _, ha, _, _, _, _ | .streamWindowAgg .., _, ha, _, _, _, _
+  | .streamTopN .., _, ha, _, _, _, _ | .streamMatchRecognize .., _, ha, _, _, _, _ => by
     simp [analyzeElideHistory] at ha
 
 private theorem runReturn_elideOneHistory (G : PGraph α) (fields : List String) (h : String)
@@ -1443,7 +1453,9 @@ private theorem runQuery_elideDisjointHistoryQuery (G : PGraph α) :
   | .graphNodeScan .. | .graphOneRow | .graphCorrelate .. | .graphExpand ..
   | .graphFilter .. | .graphProject .. | .graphApply .. | .graphDistinct ..
   | .graphSort .. | .graphSlice .. | .graphAggregate .. | .graphCollect ..
-  | .graphUnwind .. | .graphQuantifier .. => rfl
+  | .graphUnwind .. | .graphQuantifier ..
+  | .tableScan .. | .streamDedup .. | .streamTemporalJoin .. | .streamIntervalJoin ..
+  | .streamJoin .. | .streamWindowAgg .. | .streamTopN .. | .streamMatchRecognize .. => rfl
 
 /-- **`elideDisjointHistory_sound`**: eliding disjoint-type match histories preserves
 exact `CypherLean.run` semantics (rows, multiplicities, and order) on every property graph. -/

@@ -1,4 +1,5 @@
 import CypherLean.GraphIR
+import CypherLean.UnifiedIR
 import CypherLean.Basic
 import CypherLean.Mapping
 import CypherLean.Statistics

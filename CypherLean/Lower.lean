@@ -1140,6 +1140,9 @@ def lower (m : Mapping) (lvl base : Nat) (octx : Ctx) : Node → Except String F
   | .graphCollect .. => .error "collect() is only supported in pattern comprehensions"
   | .graphReturn .. => .error "nested RETURN"
   | .graphUnion .. => .error "UNION is only supported at the top level"
+  | .tableScan .. | .streamDedup .. | .streamTemporalJoin .. | .streamIntervalJoin ..
+  | .streamJoin .. | .streamWindowAgg .. | .streamTopN .. | .streamMatchRecognize .. =>
+      .error "streaming/table operator requires lowerUnified"
 
 termination_by n => sizeOf n
 decreasing_by all_goals simp_all +arith <;> omega
