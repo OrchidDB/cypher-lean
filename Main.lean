@@ -18,6 +18,7 @@ import CypherLean.Optimize.QueryEquiv
 import CypherLean.Sql.PgLower
 import CypherLean.Materialize.RenderPlainPg
 import CypherLean.StreamSql
+import CypherLean.UnifiedIR
 
 open CypherLean
 open CypherLean.Cypher
@@ -554,7 +555,51 @@ private def flinkSkewPlanRequest (input : String) : Except String String := do
     ("sql", .str sql)
   ]))
 
-private def usage := "usage: cypher-lean MAPPING.sexp [--lang cypher|gremlin|sparql] [--emit ast|explain|graph|ir|sql] [--dialect postgres|duckdb|trino|mysql|sqlite|spark|clickhouse] [--no-fold] [--params SEXP] [--statistics STATS.sexp] [--skew-rewrite] < query\n       cypher-lean --compile-request < request.sexp\n       cypher-lean --pg-opt < workload.sexp\n       cypher-lean --pg-equiv < pairs.sexp\n       cypher-lean --flink-skew-plan < plan.sexp\n       cypher-lean --stream-sql <flink|spark|spark-streaming|postgres> <spark|spark-streaming|postgres|flink> < query.sql"
+private def runUnifiedCli (srcName dstName : String) (mappingText? : Option String) (source : String) :
+    Except String String := do
+  let baseMapping : Mapping ← match mappingText? with
+    | some txt => SExpr.decode txt >>= fromWire?
+    | none => pure { tables := [], nodes := [], edges := [], computed := [] }
+  let (m, plan) ← match srcName.toLower with
+    | "cypher" => do
+      let ast ← Cypher.parseWire source
+      let p ← elaborateCypher baseMapping ast
+      pure (baseMapping, p)
+    | other =>
+      match StreamSql.Dialect.ofString? other with
+      | some d => Unified.parseAndElaborateStreamSql d source baseMapping
+      | none => throw s!"unknown unified source '{srcName}' (expected cypher|flink|spark|spark-streaming|postgres)"
+  match dstName.toLower with
+  | "plan" | "ir" => pure (Unified.renderUnifiedPlan plan)
+  | "cypher" =>
+    if plan.root.isGraphOnly then Unified.renderUnifiedCypher plan
+    else do
+      let sql ← Unified.lowerAndOptimizeUnified m plan
+      let gp ← Unified.liftSqlToGraph m sql
+      Unified.renderUnifiedCypher gp
+  | "flink" =>
+    if plan.root.isGraphOnly then do
+      let sql ← Unified.lowerAndOptimizeUnified m plan
+      let lifted := Unified.liftSqlToStream m sql
+      match lifted.streamPlan with
+      | some sp => Unified.renderUnifiedFlink m sp
+      | none => throw "could not lift query to a Flink streaming plan (check StreamMeta in mapping)"
+    else Unified.renderUnifiedFlink m plan
+  | "spark-streaming" | "sss" =>
+    if plan.root.isGraphOnly then do
+      let sql ← Unified.lowerAndOptimizeUnified m plan
+      let lifted := Unified.liftSqlToStream m sql
+      match lifted.streamPlan with
+      | some sp => Unified.renderUnifiedSparkStreaming sp.root
+      | none => throw "could not lift query to a Spark Structured Streaming plan"
+    else Unified.renderUnifiedSparkStreaming plan.root
+  | "postgres" | "pg" => Unified.renderUnifiedBatchSql .postgres m plan
+  | "spark" => Unified.renderUnifiedBatchSql .spark m plan
+  | "duckdb" => Unified.renderUnifiedBatchSql .duckdb m plan
+  | "trino" => Unified.renderUnifiedBatchSql .trino m plan
+  | other => throw s!"unknown unified target '{other}' (expected plan|cypher|flink|spark-streaming|postgres|spark|duckdb|trino)"
+
+private def usage := "usage: cypher-lean MAPPING.sexp [--lang cypher|gremlin|sparql] [--emit ast|explain|graph|ir|sql] [--dialect postgres|duckdb|trino|mysql|sqlite|spark|clickhouse] [--no-fold] [--params SEXP] [--statistics STATS.sexp] [--skew-rewrite] < query\n       cypher-lean --compile-request < request.sexp\n       cypher-lean --pg-opt < workload.sexp\n       cypher-lean --pg-equiv < pairs.sexp\n       cypher-lean --flink-skew-plan < plan.sexp\n       cypher-lean --stream-sql <flink|spark|spark-streaming|postgres> <spark|spark-streaming|postgres|flink> < query.sql\n       cypher-lean --unified <cypher|flink|spark|spark-streaming|postgres> <plan|cypher|flink|spark-streaming|postgres|spark|duckdb|trino> [MAPPING.sexp] < query"
 
 private def report (r : Except String String) : IO UInt32 := do
   match r with
@@ -576,6 +621,11 @@ def main (args : List String) : IO UInt32 := do
       | some src, some dst => report (StreamSql.convertSql src dst (← readInput))
       | none, _ => report (.error s!"unknown source dialect '{srcName}' (expected flink|spark|postgres)")
       | _, none => report (.error s!"unknown target dialect '{dstName}' (expected flink|spark|postgres)")
+    | ["--unified", srcName, dstName] =>
+      report (runUnifiedCli srcName dstName none (← readInput))
+    | ["--unified", srcName, dstName, mappingPath] =>
+      let mappingText ← IO.FS.readFile mappingPath
+      report (runUnifiedCli srcName dstName (some mappingText) (← readInput))
     | ["--fixture-request"] => report (fixtureRequest (← readInput))
     | ["--execute-snapshot"] =>
       report ((SExpr.decode (← readInput) >>= executeSnapshotRequest).map SExpr.encode)

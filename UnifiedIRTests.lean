@@ -178,7 +178,7 @@ def main : IO Unit := do
     WHERE p1.country = 'US' AND 2 = 2
   "
   let p4Sql ← assertOk "P4 parse+lower PG" (Sql.PgLower.parseAndLowerPg unifiedMapping pgSql)
-  let p4Opt := Sql.optimizeFor unifiedMapping p4Sql
+  let p4Opt := optimizeGeneralSql unifiedMapping {} p4Sql
   let p4OptSql ← assertOk "P4 render opt PG" (Sql.renderPostgres unifiedMapping p4Opt)
   IO.println s!"[Optimized Sql.Select (notice 2=2 eliminated!)]\n{p4OptSql}"
   let p4Graph ← assertOk "P4 lift -> Graph IR" (liftSqlToGraph unifiedMapping p4Opt)
@@ -239,4 +239,31 @@ def main : IO Unit := do
   let pg6 ← assertOk "P6 Flink -> Postgres SQL" (renderUnifiedBatchSql .postgres m6b ir6b)
   IO.println s!"\n[Step 5: Compiled Postgres SQL (from Flink SQL)]\n{pg6}"
 
-  IO.println "\nALL 6 UNIFIED IR PERMUTATIONS PASSED!"
+  -- =========================================================================
+  -- PERMUTATION 7: HOP Window + Multi-Statement Script + Triangle/OPTIONAL Lift
+  -- =========================================================================
+  sectionHeader "PERMUTATION 7: HOP Window Lowering + Multi-Statement Script + OPTIONAL MATCH Lift"
+  let hopScript := "
+    CREATE VIEW high_tx AS SELECT person_id, amount, event_time FROM tx_events WHERE amount > 200;
+    SELECT person_id, SUM(amount) AS total_amt
+    FROM TABLE(HOP(TABLE tx_events, DESCRIPTOR(event_time), INTERVAL '5' MINUTE, INTERVAL '15' MINUTE))
+    GROUP BY window_start, window_end, person_id;
+  "
+  let (m7, stmts7) ← assertOk "P7 script elaborate" (parseAndElaborateStreamScript .flink hopScript unifiedMapping)
+  IO.println s!"[Multi-Statement Script: elaborated {stmts7.length} statements]"
+  if let some hopStmt := stmts7[1]? then
+    let hopPg ← assertOk "P7 HOP -> Postgres" (renderUnifiedBatchSql .postgres m7 hopStmt.plan)
+    IO.println s!"\n[HOP(5m, 15m) -> Lowered+Optimized Postgres SQL (with unnest multi-bucket!)]\n{hopPg}"
+  -- Test Postgres LEFT JOIN -> OPTIONAL MATCH lift!
+  let pgOptJoin := "
+    SELECT p1.name AS src_name, p2.name AS friend_name
+    FROM persons p1
+    LEFT JOIN knows k ON p1.id = k.src_id
+    LEFT JOIN persons p2 ON k.dst_id = p2.id
+  "
+  let p7Sql ← assertOk "P7 parse PG LEFT JOIN" (Sql.PgLower.parseAndLowerPg unifiedMapping pgOptJoin)
+  let p7Graph ← assertOk "P7 lift -> Graph" (liftSqlToGraph unifiedMapping p7Sql)
+  let p7Cypher ← assertOk "P7 render Cypher" (renderUnifiedCypher p7Graph)
+  IO.println s!"\n[Postgres LEFT JOIN -> Lifted Graph IR -> Cypher]\n{p7Cypher}"
+
+  IO.println "\nALL 7 UNIFIED IR PERMUTATIONS PASSED!"

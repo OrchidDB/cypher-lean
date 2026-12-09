@@ -200,6 +200,8 @@ def renderUnifiedPlan (p : GraphIR.Plan) : String :=
 
 private structure CypherParts where
   matchPatterns : List String := []
+  optionalMatches : List String := []
+  unwinds : List String := []
   wheres : List String := []
   returnItems : List String := []
   distinct : Bool := false
@@ -209,6 +211,8 @@ private structure CypherParts where
 
 private partial def collectCypherParts (n : GraphIR.Node) : Except String CypherParts := do
   match n with
+  | .graphCorrelate _ => pure {}
+  | .graphOneRow => pure {}
   | .graphNodeScan _ b labels =>
     let lbl := renderLabelExpr labels
     pure { matchPatterns := [s!"({b}{if lbl.isEmpty then "" else ":" ++ lbl})"] }
@@ -222,20 +226,42 @@ private partial def collectCypherParts (n : GraphIR.Node) : Except String Cypher
       | lo, none => s!"*{lo}.."
       | lo, some hi => s!"*{lo}..{hi}"
     let relSpec := s!"[{rv}{if relLbl.isEmpty then "" else ":" ++ relLbl}{lenStr}]"
-    let tgtSpec := s!"({s.target}{if tgtLbl.isEmpty then "" else ":" ++ tgtLbl})"
+    let tgtSpec :=
+      if s.targetMode == .existing then s!"({s.target})"
+      else s!"({s.target}{if tgtLbl.isEmpty then "" else ":" ++ tgtLbl})"
     let step := match s.dir with
       | .out => s!"-{relSpec}->{tgtSpec}"
       | .inbound => s!"<-{relSpec}-{tgtSpec}"
       | .both => s!"-{relSpec}-{tgtSpec}"
-    -- Chain onto the last MATCH pattern if it ends with `({s.source}...)`
-    let matchPatterns' := match prev.matchPatterns.reverse with
-      | last :: rest => (rest.reverse) ++ [last ++ step]
-      | [] => [s!"({s.source})" ++ step]
+    let matchPatterns' :=
+      if s.targetMode == .existing then
+        prev.matchPatterns ++ [s!"({s.source})" ++ step]
+      else
+        match prev.matchPatterns.reverse with
+        | last :: rest => (rest.reverse) ++ [last ++ step]
+        | [] => [s!"({s.source})" ++ step]
     pure { prev with matchPatterns := matchPatterns' }
   | .graphApply .inner _ _ _ l r =>
     let pl ← collectCypherParts l
     let pr ← collectCypherParts r
     pure { pl with matchPatterns := pl.matchPatterns ++ pr.matchPatterns, wheres := pl.wheres ++ pr.wheres }
+  | .graphApply .optional _ _ _ l r =>
+    let pl ← collectCypherParts l
+    let pr ← collectCypherParts r
+    pure { pl with optionalMatches := pl.optionalMatches ++ pr.matchPatterns }
+  | .graphApply .semi _ _ _ l r =>
+    let pl ← collectCypherParts l
+    let pr ← collectCypherParts r
+    let exPat := String.intercalate ", " pr.matchPatterns
+    pure { pl with wheres := pl.wheres ++ [s!"EXISTS \{ MATCH {exPat} }"] }
+  | .graphApply .anti _ _ _ l r =>
+    let pl ← collectCypherParts l
+    let pr ← collectCypherParts r
+    let exPat := String.intercalate ", " pr.matchPatterns
+    pure { pl with wheres := pl.wheres ++ [s!"NOT EXISTS \{ MATCH {exPat} }"] }
+  | .graphUnwind expr bind _ inp =>
+    let prev ← collectCypherParts inp
+    pure { prev with unwinds := prev.unwinds ++ [s!"UNWIND {renderGraphExpr false expr} AS {bind}"] }
   | .graphFilter cond inp =>
     let prev ← collectCypherParts inp
     pure { prev with wheres := prev.wheres ++ [renderGraphExpr false cond] }
@@ -269,13 +295,15 @@ private partial def collectCypherParts (n : GraphIR.Node) : Except String Cypher
 def renderUnifiedCypher (p : GraphIR.Plan) : Except String String := do
   let parts ← collectCypherParts p.root
   let matchClause := if parts.matchPatterns.isEmpty then "" else "MATCH " ++ String.intercalate ", " parts.matchPatterns
+  let optClause := String.join (parts.optionalMatches.map fun om => s!"\nOPTIONAL MATCH {om}")
+  let unwindClause := String.join (parts.unwinds.map fun u => s!"\n{u}")
   let whereClause := if parts.wheres.isEmpty then "" else "\nWHERE " ++ String.intercalate " AND " parts.wheres
   let distStr := if parts.distinct then "DISTINCT " else ""
   let retClause := "\nRETURN " ++ distStr ++ String.intercalate ", " parts.returnItems
   let orderClause := if parts.orderBy.isEmpty then "" else "\nORDER BY " ++ String.intercalate ", " parts.orderBy
   let skipClause := if parts.offset == 0 then "" else s!"\nSKIP {parts.offset}"
   let limClause := match parts.limit with | some n => s!"\nLIMIT {n}" | none => ""
-  pure (matchClause ++ whereClause ++ retClause ++ orderClause ++ skipClause ++ limClause)
+  pure (matchClause ++ optClause ++ unwindClause ++ whereClause ++ retClause ++ orderClause ++ skipClause ++ limClause)
 
 /-! ## 3. Render Unified `GraphIR.Plan` → Native Flink SQL & Spark Structured Streaming -/
 

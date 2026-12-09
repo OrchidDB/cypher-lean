@@ -292,7 +292,7 @@ partial def elabRelation (rel : StreamSql.Relation) : Except String GraphIR.Node
   | .table name alias? _ =>
     pure (.tableScan name (alias?.getD name))
   | .derived _ q _ _ =>
-    elabQueryNode q
+    elabQueryNode false q
   | .temporalJoin kind probe buildTable buildAlias? asOfExpr on? =>
     let pNode ← elabRelation probe
     let bAlias := buildAlias?.getD buildTable
@@ -337,11 +337,11 @@ partial def elabRelation (rel : StreamSql.Relation) : Except String GraphIR.Node
     let bind := colAliases.head?.getD (alias?.getD "elem")
     pure (.graphUnwind argExpr bind outer .graphOneRow)
 
-partial def elabQueryNode (q : StreamSql.Query) : Except String GraphIR.Node := do
+partial def elabQueryNode (isTop : Bool) (q : StreamSql.Query) : Except String GraphIR.Node := do
   match q with
   | .setOp op left right _ _ _ =>
-    let l ← elabQueryNode left
-    let r ← elabQueryNode right
+    let l ← elabQueryNode isTop left
+    let r ← elabQueryNode isTop right
     let all := op == .unionAll || op == .intersectAll || op == .exceptAll
     pure (.graphUnion all .byPosition l r)
   | .values _ =>
@@ -427,16 +427,46 @@ partial def elabQueryNode (q : StreamSql.Query) : Except String GraphIR.Node := 
     let afterSlice :=
       if offNat == 0 && limNat?.isNone then afterSort
       else .graphSlice offNat limNat? none afterSort
-    -- 10. Top-level RETURN (skip redundant wrapper for `SELECT *`)
-    if isSelectStar then pure afterSlice
+    -- 10. Top-level RETURN (only at top level, and skip redundant wrapper for `SELECT *`)
+    if !isTop || isSelectStar then pure afterSlice
     else pure (.graphReturn outFields .rowSet afterSlice)
 end
 
 /-- Elaborate a single `StreamSql.Query` into a unified `GraphIR.Plan`. -/
 def elaborateStreamQuery (dialect : StreamSql.Dialect) (q : StreamSql.Query) :
     Except String GraphIR.Plan := do
-  let root ← elabQueryNode q
+  let root ← elabQueryNode true q
   pure { policy := Policy.streaming (streamDialectToLanguage dialect), root }
+
+/-- A compiled target in a multi-statement streaming script (`CREATE VIEW`, `INSERT INTO`, or `SELECT`). -/
+structure ElaboratedStatement where
+  sinkName? : Option String
+  isView : Bool
+  plan : GraphIR.Plan
+
+/-- Parse a multi-statement Flink / Spark / Spark Streaming / Postgres script and elaborate
+ALL `CREATE VIEW`, `INSERT INTO`, and `SELECT` statements alongside the extracted `Mapping`. -/
+def parseAndElaborateStreamScript (dialect : StreamSql.Dialect) (sql : String)
+    (baseMapping : Mapping := { tables := [], nodes := [], edges := [], computed := [] }) :
+    Except String (Mapping × List ElaboratedStatement) := do
+  let script ← StreamSql.Parser.parseStreamSql dialect sql
+  let mapping := extractMappingFromScript script baseMapping
+  let mut out : List ElaboratedStatement := []
+  for stmt in script do
+    match stmt with
+    | .query q =>
+      let plan ← elaborateStreamQuery dialect q
+      out := out ++ [{ sinkName? := none, isView := false, plan }]
+    | .insertInto ins =>
+      let plan ← elaborateStreamQuery dialect ins.query
+      out := out ++ [{ sinkName? := some ins.target, isView := false, plan }]
+    | .createView cv =>
+      let plan ← elaborateStreamQuery dialect cv.query
+      out := out ++ [{ sinkName? := some cv.name, isView := true, plan }]
+    | _ => pure ()
+  if out.isEmpty then
+    throw "no query/view/insert statement found in StreamSql script"
+  pure (mapping, out)
 
 /-- Parse raw Flink SQL / Spark SQL / Spark Streaming SQL / Postgres SQL and elaborate
 both its DDL (`Mapping`) and its primary query into a unified `GraphIR.Plan`. -/

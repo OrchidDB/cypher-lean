@@ -254,19 +254,44 @@ private partial def lowerStreamNode (m : Mapping) : GraphIR.Node → Except Stri
     let st0 ← lowerStreamNode m input
     let st := if st0.groupBy.isSome || st0.items.isSome then wrapAsDerived st0 "_w" else st0
     let tsExpr := resolveInScopes st.scopes none timeCol
-    let sizeMs := match spec with
-      | .tumble sz => sz
-      | .hop _ sz => sz
-      | .cumulate _ sz => sz
-      | .session gap => gap
-    let sec : Int := Int.ofNat (max 1 (sizeMs / 1000))
-    let wsExpr := windowStartExpr tsExpr sizeMs
-    let weExpr := .arith .add wsExpr (.lit (.int sec))
     let gkSql := groupKeys.map fun it => (lowerUnifiedExpr st.scopes it.expr, it.alias)
     let aggSql := aggs.map fun ac => (lowerAggCall st.scopes ac, ac.alias)
-    let items := [(wsExpr, "window_start"), (weExpr, "window_end")] ++ gkSql ++ aggSql
-    let gbExprs := [wsExpr, weExpr] ++ gkSql.map Prod.fst
-    pure { st with items := some items, groupBy := some gbExprs }
+    match spec with
+    | .tumble sz | .session sz =>
+      let sec : Int := Int.ofNat (max 1 (sz / 1000))
+      let wsExpr := windowStartExpr tsExpr sz
+      let weExpr := .arith .add wsExpr (.lit (.int sec))
+      let items := [(wsExpr, "window_start"), (weExpr, "window_end")] ++ gkSql ++ aggSql
+      let gbExprs := [wsExpr, weExpr] ++ gkSql.map Prod.fst
+      pure { st with items := some items, groupBy := some gbExprs }
+    | .hop slideMs sizeMs =>
+      let slideSec : Int := Int.ofNat (max 1 (slideMs / 1000))
+      let sizeSec : Int := Int.ofNat (max 1 (sizeMs / 1000))
+      let k := max 1 (sizeMs / max 1 slideMs)
+      let offs : List Sql.Expr := (List.range k).map fun i => .lit (.int (Int.ofNat i))
+      let idxPos := Sql.width st.froms
+      let baseStart := windowStartExpr tsExpr slideMs
+      let wsExpr := .arith .sub baseStart (.arith .mul (.col 0 idxPos "value") (.lit (.int slideSec)))
+      let weExpr := .arith .add wsExpr (.lit (.int sizeSec))
+      let items := [(wsExpr, "window_start"), (weExpr, "window_end")] ++ gkSql ++ aggSql
+      let gbExprs := [wsExpr, weExpr] ++ gkSql.map Prod.fst
+      pure { st with
+             froms := st.froms ++ [.item (.unnest (.array offs))]
+             items := some items
+             groupBy := some gbExprs }
+    | .cumulate stepMs maxSizeMs =>
+      let stepSec : Int := Int.ofNat (max 1 (stepMs / 1000))
+      let k := max 1 (maxSizeMs / max 1 stepMs)
+      let offs : List Sql.Expr := (List.range k).map fun i => .lit (.int (Int.ofNat (i + 1)))
+      let idxPos := Sql.width st.froms
+      let wsExpr := windowStartExpr tsExpr maxSizeMs
+      let weExpr := .arith .add wsExpr (.arith .mul (.col 0 idxPos "value") (.lit (.int stepSec)))
+      let items := [(wsExpr, "window_start"), (weExpr, "window_end")] ++ gkSql ++ aggSql
+      let gbExprs := [wsExpr, weExpr] ++ gkSql.map Prod.fst
+      pure { st with
+             froms := st.froms ++ [.item (.unnest (.array offs))]
+             items := some items
+             groupBy := some gbExprs }
   | .graphAggregate groupKeys aggs _ input => do
     let st0 ← lowerStreamNode m input
     let st := if st0.groupBy.isSome || st0.items.isSome then wrapAsDerived st0 "_g" else st0
@@ -339,12 +364,20 @@ def lowerUnified (m : Mapping) (p : GraphIR.Plan) : Except String Sql.Select := 
     let st ← lowerStreamNode m p.root
     pure (finalizeState st)
 
+/-- Certified SQL-to-SQL optimizer for unified Graph + Streaming + Relational queries:
+runs `Sql.batch67Passes` followed by `Sql.optimizeUnchecked` (all ~40+ verified passes
+including `constFold`, `constProp`, `derivedFlatten`, `joinElim`, `outerToInner`,
+`decorrelateAll`, `semiJoinReduce`, and `optimizeSql`, without the Cypher-only
+`checkOutput` gate). -/
+def optimizeGeneralSql (m : Mapping) (choice : Sql.PlanChoice := {}) (q : Sql.Select) : Sql.Select :=
+  Sql.optimizeUnchecked m choice (Sql.batch67Passes q)
+
 /-- Lower ANY unified `GraphIR.Plan` into `Sql.Select` AND run the full certified relational
-optimization pipeline (`Sql.optimizeFor`) — reusing all ~70 relational optimizations across
+optimization pipeline (`optimizeGeneralSql`) — reusing all relational optimizations across
 Cypher, Gremlin, SPARQL, Flink SQL, Spark SQL, and Spark Structured Streaming! -/
 def lowerAndOptimizeUnified (m : Mapping) (p : GraphIR.Plan)
-    (_choice : Sql.PlanChoice := {}) : Except String Sql.Select := do
+    (choice : Sql.PlanChoice := {}) : Except String Sql.Select := do
   let q ← lowerUnified m p
-  pure (Sql.optimizeFor m q)
+  pure (optimizeGeneralSql m choice q)
 
 end CypherLean.Unified

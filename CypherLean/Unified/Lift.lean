@@ -44,8 +44,21 @@ structure StreamLiftResult where
   /-- Residual relational query (if partial materialization split the query). -/
   residualSql : Sql.Select
 
+/-- Strip a redundant post-join as-of filter (`buildVerCol <= probeTimeCol`) directly above
+a `streamTemporalJoin` whose `FOR SYSTEM_TIME AS OF probeTimeCol` already enforces it. -/
+private def stripRedundantAsOfFilter : GraphIR.Node → GraphIR.Node
+  | .graphReturn fs form inp => .graphReturn fs form (stripRedundantAsOfFilter inp)
+  | .graphProject mode items ep inp => .graphProject mode items ep (stripRedundantAsOfFilter inp)
+  | .graphFilter cond inp =>
+    let inp' := stripRedundantAsOfFilter inp
+    match inp', cond with
+    | .streamTemporalJoin _ _ _ pt _ _ _ _ _, .binary .lte (.binding _) (.binding rt) =>
+      if rt == pt then inp' else .graphFilter cond inp'
+    | _, _ => .graphFilter cond inp'
+  | n => n
+
 /-- Lift a relational `Sql.Select` into a streaming `GraphIR.Plan` using `Mapping`'s
-`StreamMeta` and `Materialize.splitQuery`. -/
+`StreamMeta` and `Materialize.splitSelect`. -/
 def liftSqlToStream (m : Mapping) (q : Sql.Select)
     (cfg : SplitConfig := { allowUpsertAgg := true, allowStreamToStreamJoin := true,
                             allowMutableDrive := true, pushTopN := true })
@@ -54,7 +67,9 @@ def liftSqlToStream (m : Mapping) (q : Sql.Select)
   match sp.flink with
   | some (fp, sink) =>
     let outFields := sink.columns.map (·.name)
-    { streamPlan := some (flinkPlanToPlan fp outFields lang)
+    let rawPlan := flinkPlanToPlan fp outFields lang
+    let cleanPlan := { rawPlan with root := stripRedundantAsOfFilter rawPlan.root }
+    { streamPlan := some cleanPlan
       sinkSpec := some sink
       residualSql := sp.postgres }
   | none =>
@@ -194,11 +209,12 @@ private structure LiftedBinding where
 
 private def mkExpandSpec (srcVar dstVar : String) (relVar? : Option String)
     (em : EdgeMapping) (dstNm : NodeMapping) (dir : Direction)
-    (minLen : Nat) (maxLen : Option Nat) (pathMode : PathMode := .trail) : ExpandSpec :=
+    (minLen : Nat) (maxLen : Option Nat) (pathMode : PathMode := .trail)
+    (targetMode : TargetMode := .bindNew) : ExpandSpec :=
   { graph := "default"
     source := srcVar
     target := dstVar
-    targetMode := .bindNew
+    targetMode := targetMode
     targetLabels := .anyOf [dstNm.label]
     relBinding := relVar?
     relTypes := .anyOf [em.relationship]
@@ -224,18 +240,18 @@ partial def liftSqlToGraph (m : Mapping) (q : Sql.Select) : Except String GraphI
     let pb ← liftSqlToGraph m b
     pure { policy := cypherPolicy, root := .graphUnion true .byPosition pa.root pb.root }
   | .mk dist items froms filter groupBy orderBy offset limit =>
-    -- Collect flat base items with their FROM positions
+    -- Collect flat base items (separating inner FROM items from LEFT JOIN groups)
     let mut posItems : List (Nat × Sql.Item) := []
+    let mut leftJoinGroups : List (Nat × List Sql.Item × Sql.Expr) := []
     let mut curPos : Nat := 0
     for f in froms do
       match f with
       | .item it =>
         posItems := posItems ++ [(curPos, it)]
         curPos := curPos + 1
-      | .leftJoin its _ =>
-        for it in its do
-          posItems := posItems ++ [(curPos, it)]
-          curPos := curPos + 1
+      | .leftJoin its onExpr =>
+        leftJoinGroups := leftJoinGroups ++ [(curPos, its, onExpr)]
+        curPos := curPos + its.length
     -- Identify node scans, edge tables, and recursive graph items
     let mut bindings : List LiftedBinding := []
     let mut consumedPos : List Nat := []
@@ -319,7 +335,33 @@ partial def liftSqlToGraph (m : Mapping) (q : Sql.Select) : Except String GraphI
                   remainingConds := stripKeyJoin remainingConds sb.pos snm.key p em.targetKey
                   remainingConds := stripKeyJoin remainingConds p em.sourceKey tp dnm.key
                 progress := true
-              | _, _ => pure ()
+              | _, _ =>
+                -- Check for a closing edge between TWO already-bound nodes (triangles / cycles -> TargetMode.existing!)
+                let closeMatch? := bindings.findSome? fun sb =>
+                  match sb.nodeMap? with
+                  | some snm =>
+                    if snm.label == em.sourceLabel && hasKeyJoin remainingConds sb.pos snm.key p em.sourceKey then
+                      bindings.findSome? fun db =>
+                        match db.nodeMap? with
+                        | some dnm =>
+                          if dnm.label == em.targetLabel && hasKeyJoin remainingConds p em.targetKey db.pos dnm.key then
+                            some (sb, snm, db, dnm)
+                          else none
+                        | none => none
+                    else none
+                  | none => none
+                match closeMatch?, curNode with
+                | some (sb, snm, db, dnm), some acc =>
+                  let rv := s!"r{relIdx}"
+                  relIdx := relIdx + 1
+                  let spec := mkExpandSpec sb.varName db.varName (some rv) em dnm .out 1 (some 1) .trail .existing
+                  curNode := some (.graphExpand spec acc)
+                  bindings := bindings ++ [{ pos := p, varName := rv, nodeMap? := none, edgeMap? := some em }]
+                  consumedPos := consumedPos ++ [p]
+                  remainingConds := stripKeyJoin remainingConds sb.pos snm.key p em.sourceKey
+                  remainingConds := stripKeyJoin remainingConds p em.targetKey db.pos dnm.key
+                  progress := true
+                | _, _ => pure ()
             | none => pure ()
           | .recTrail edgeTbl _ _ _ targetTbl _ _ _ _ _ _ _
           | .reach edgeTbl _ _ targetTbl _ _
@@ -360,7 +402,62 @@ partial def liftSqlToGraph (m : Mapping) (q : Sql.Select) : Except String GraphI
               | some acc => some (.streamJoin false acc scan [] [] [])
             bindings := bindings ++ [{ pos := p, varName := v, nodeMap? := none, edgeMap? := none }]
             consumedPos := consumedPos ++ [p]
+        | .unnest arrExpr =>
+          let v := s!"u{p}"
+          let colToGraphTmp := fun (pos : Nat) (col : String) =>
+            match bindings.find? (·.pos == pos) with
+            | some b => GraphIR.Expr.property b.varName col .nullOnMissing
+            | none => GraphIR.Expr.binding col
+          let acc := curNode.getD .graphOneRow
+          curNode := some (.graphUnwind (sqlExprToGraphExpr colToGraphTmp arrExpr) v false acc)
+          bindings := bindings ++ [{ pos := p, varName := v, nodeMap? := none, edgeMap? := none }]
+          consumedPos := consumedPos ++ [p]
         | _ => pure ()
+    -- Lift LEFT JOIN groups (either grouped `[edge, dst]` or consecutive `[edge]` + `[dst]`)
+    -- over mapped edge+node pairs into `graphApply .optional` (OPTIONAL MATCH)!
+    let mut ljConsumed : List Nat := []
+    for (startPos, ljItems, onExpr) in leftJoinGroups do
+      if !ljConsumed.contains startPos then
+        let onConds := splitConjuncts onExpr
+        let pair? : Option (Nat × String × Nat × String × List Sql.Expr) :=
+          match ljItems with
+          | [.table edgeTbl, .table dstTbl] =>
+            some (startPos, edgeTbl, startPos + 1, dstTbl, onConds)
+          | [.table edgeTbl] =>
+            match leftJoinGroups.find? (fun (sp2, its2, _) => sp2 == startPos + 1 && its2.length == 1) with
+            | some (sp2, [.table dstTbl], on2) =>
+              some (startPos, edgeTbl, sp2, dstTbl, onConds ++ splitConjuncts on2)
+            | _ => none
+          | _ => none
+        match pair? with
+        | some (ep, edgeTbl, tp, dstTbl, allOnConds) =>
+          match findEdgeMappingByTable m edgeTbl, findNodeMappingByTable m dstTbl, curNode with
+          | some em, some dnm, some acc =>
+            let optSrc? := bindings.findSome? fun sb =>
+              match sb.nodeMap? with
+              | some snm =>
+                if snm.label == em.sourceLabel && hasKeyJoin allOnConds sb.pos snm.key ep em.sourceKey &&
+                   hasKeyJoin allOnConds ep em.targetKey tp dnm.key then some (sb, Direction.out)
+                else if snm.label == em.targetLabel && hasKeyJoin allOnConds sb.pos snm.key ep em.targetKey &&
+                   hasKeyJoin allOnConds ep em.sourceKey tp dnm.key then some (sb, Direction.inbound)
+                else none
+              | none => none
+            match optSrc? with
+            | some (sb, dir) =>
+              let rv := s!"r{relIdx}"
+              relIdx := relIdx + 1
+              let dv := s!"n{nodeIdx}"
+              nodeIdx := nodeIdx + 1
+              let spec := mkExpandSpec sb.varName dv (some rv) em dnm dir 1 (some 1)
+              let rhs := GraphIR.Node.graphExpand spec (.graphCorrelate [sb.varName])
+              curNode := some (.graphApply .optional [sb.varName] [rv, dv] .null acc rhs)
+              bindings := bindings ++
+                [{ pos := ep, varName := rv, nodeMap? := none, edgeMap? := some em },
+                 { pos := tp, varName := dv, nodeMap? := some dnm, edgeMap? := none }]
+              ljConsumed := ljConsumed ++ [ep, tp]
+            | none => pure ()
+          | _, _, _ => pure ()
+        | none => pure ()
     -- Map positional Sql.Expr back to GraphIR.Expr using lifted bindings
     let colToGraph := fun (pos : Nat) (col : String) =>
       let cleanCol := if col.startsWith "t." then col.drop 2 else col
@@ -369,10 +466,23 @@ partial def liftSqlToGraph (m : Mapping) (q : Sql.Select) : Except String GraphI
         match b.nodeMap?, b.edgeMap? with
         | some nm, _ => GraphIR.Expr.property b.varName (colToGraphProp nm cleanCol) .nullOnMissing
         | _, some em => GraphIR.Expr.property b.varName (edgeColToGraphProp em cleanCol) .nullOnMissing
-        | none, none => GraphIR.Expr.property b.varName cleanCol .nullOnMissing
+        | none, none =>
+          if cleanCol == "value" then GraphIR.Expr.binding b.varName
+          else GraphIR.Expr.property b.varName cleanCol .nullOnMissing
       | none => GraphIR.Expr.binding cleanCol
     let base := curNode.getD .graphOneRow
-    let filtered := remainingConds.foldl (fun acc c => .graphFilter (sqlExprToGraphExpr colToGraph c) acc) base
+    -- Lift EXISTS / NOT EXISTS predicates in WHERE into `graphApply .semi` / `.anti`!
+    let filtered := remainingConds.foldl (fun acc c =>
+      match c with
+      | .exists subQ =>
+        match liftSqlToGraph m subQ with
+        | .ok subP => .graphApply .semi (bindings.map (·.varName)) [] .null acc subP.root
+        | .error _ => .graphFilter (sqlExprToGraphExpr colToGraph c) acc
+      | .not (.exists subQ) =>
+        match liftSqlToGraph m subQ with
+        | .ok subP => .graphApply .anti (bindings.map (·.varName)) [] .null acc subP.root
+        | .error _ => .graphFilter (sqlExprToGraphExpr colToGraph c) acc
+      | _ => .graphFilter (sqlExprToGraphExpr colToGraph c) acc) base
     let outFields := items.map Prod.snd
     let afterProj := match groupBy with
       | some gbExprs =>
