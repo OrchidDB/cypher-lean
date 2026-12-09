@@ -22,9 +22,8 @@ private def isSimpleIdent (s : String) : Bool :=
 
 private def quoteIdent (d : Dialect) (s : String) : String :=
   if isSimpleIdent s then s
-  else match d with
-    | .postgres => "\"" ++ (s.replace "\"" "\"\"") ++ "\""
-    | _ => "`" ++ (s.replace "`" "``") ++ "`"
+  else if d.usesBackticks then "`" ++ (s.replace "`" "``") ++ "`"
+  else "\"" ++ (s.replace "\"" "\"\"") ++ "\""
 
 private def quoteDotted (d : Dialect) (s : String) : String :=
   String.intercalate "." ((s.splitOn ".").map (quoteIdent d))
@@ -63,7 +62,7 @@ def renderInterval (d : Dialect) (iv : IntervalLit) : String :=
   | .spark | .sparkStreaming =>
     let u := if iv.amount == 1 then unitSingular iv.unit else unitPlural iv.unit
     s!"INTERVAL {sign}{iv.amount} {u}"
-  | .postgres => s!"INTERVAL '{renderDurationString iv}'"
+  | _ => s!"INTERVAL '{renderDurationString iv}'"
 
 partial def renderSqlType (d : Dialect) : SqlType → String
   | .boolean => "BOOLEAN"
@@ -84,7 +83,7 @@ partial def renderSqlType (d : Dialect) : SqlType → String
     match d with
     | .flink => "BYTES"
     | .spark | .sparkStreaming => "BINARY"
-    | .postgres => "BYTEA"
+    | _ => "BYTEA"
   | .date => "DATE"
   | .time p? =>
     match d, p? with
@@ -96,7 +95,7 @@ partial def renderSqlType (d : Dialect) : SqlType → String
       let base := if ltz then "TIMESTAMP_LTZ" else "TIMESTAMP"
       match p? with | some p => s!"{base}({p})" | none => base
     | .spark | .sparkStreaming => "TIMESTAMP"
-    | .postgres => if ltz then "TIMESTAMPTZ" else "TIMESTAMP"
+    | _ => if ltz then "TIMESTAMPTZ" else "TIMESTAMP"
   | .array elem =>
     match d with
     | .postgres => s!"{renderSqlType d elem}[]"
@@ -113,7 +112,7 @@ partial def renderSqlType (d : Dialect) : SqlType → String
     | .spark | .sparkStreaming =>
       let fs := String.intercalate ", " (fields.map fun (n, t) => s!"{quoteIdent d n}: {renderSqlType d t}")
       s!"STRUCT<{fs}>"
-    | .postgres => "JSONB"
+    | _ => "JSONB"
   | .raw name => name
 
 private def renderHints (hints : List QueryHint) : String :=
@@ -241,7 +240,7 @@ partial def renderExpr (d : Dialect) : Expr → String
     match d with
     | .flink => s!"MAP[{body}]"
     | .spark | .sparkStreaming => s!"map({body})"
-    | .postgres => s!"jsonb_build_object({body})"
+    | _ => s!"jsonb_build_object({body})"
   | .tuple xs =>
     s!"({String.intercalate ", " (xs.map (renderExpr d))})"
   | .subscript base idx => s!"{renderExpr d base}[{renderExpr d idx}]"
@@ -250,7 +249,7 @@ partial def renderExpr (d : Dialect) : Expr → String
     match d with
     | .flink => "PROCTIME()"
     | .spark | .sparkStreaming => "current_timestamp()"
-    | .postgres => "CURRENT_TIMESTAMP"
+    | _ => "CURRENT_TIMESTAMP"
   | .currentWatermark col => s!"CURRENT_WATERMARK({renderExpr d col})"
   | .legacyWin kind ts params =>
     let args := renderExpr d ts :: params.map (renderExpr d)

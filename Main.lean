@@ -565,10 +565,20 @@ private def runUnifiedCli (srcName dstName : String) (mappingText? : Option Stri
       let ast ← Cypher.parseWire source
       let p ← elaborateCypher baseMapping ast
       pure (baseMapping, p)
+    | "gremlin" => do
+      let stmt ← compileGremlin baseMapping {} source
+      match stmt with
+      | .query q => pure (baseMapping, ← Unified.liftSqlToGraph baseMapping q)
+      | _ => throw "unified CLI currently expects a read query for gremlin"
+    | "sparql" => do
+      let stmt ← compileSparql baseMapping {} source
+      match stmt with
+      | .query q => pure (baseMapping, ← Unified.liftSqlToGraph baseMapping q)
+      | _ => throw "unified CLI currently expects a read query for sparql"
     | other =>
       match StreamSql.Dialect.ofString? other with
       | some d => Unified.parseAndElaborateStreamSql d source baseMapping
-      | none => throw s!"unknown unified source '{srcName}' (expected cypher|flink|spark|spark-streaming|postgres)"
+      | none => throw s!"unknown unified source '{srcName}' (expected cypher|gremlin|sparql|flink|spark|spark-streaming|postgres|duckdb|trino|clickhouse|mysql|sqlite)"
   match dstName.toLower with
   | "plan" | "ir" => pure (Unified.renderUnifiedPlan plan)
   | "cypher" =>
@@ -593,13 +603,12 @@ private def runUnifiedCli (srcName dstName : String) (mappingText? : Option Stri
       | some sp => Unified.renderUnifiedSparkStreaming sp.root
       | none => throw "could not lift query to a Spark Structured Streaming plan"
     else Unified.renderUnifiedSparkStreaming plan.root
-  | "postgres" | "pg" => Unified.renderUnifiedBatchSql .postgres m plan
-  | "spark" => Unified.renderUnifiedBatchSql .spark m plan
-  | "duckdb" => Unified.renderUnifiedBatchSql .duckdb m plan
-  | "trino" => Unified.renderUnifiedBatchSql .trino m plan
-  | other => throw s!"unknown unified target '{other}' (expected plan|cypher|flink|spark-streaming|postgres|spark|duckdb|trino)"
+  | other =>
+    match Sql.Dialect.ofString? other with
+    | some d => Unified.renderUnifiedBatchSql d m plan
+    | none => throw s!"unknown unified target '{other}' (expected plan|cypher|flink|spark-streaming|postgres|duckdb|trino|spark|clickhouse|mysql|sqlite)"
 
-private def usage := "usage: cypher-lean MAPPING.sexp [--lang cypher|gremlin|sparql] [--emit ast|explain|graph|ir|sql] [--dialect postgres|duckdb|trino|mysql|sqlite|spark|clickhouse] [--no-fold] [--params SEXP] [--statistics STATS.sexp] [--skew-rewrite] < query\n       cypher-lean --compile-request < request.sexp\n       cypher-lean --pg-opt < workload.sexp\n       cypher-lean --pg-equiv < pairs.sexp\n       cypher-lean --flink-skew-plan < plan.sexp\n       cypher-lean --stream-sql <flink|spark|spark-streaming|postgres> <spark|spark-streaming|postgres|flink> < query.sql\n       cypher-lean --unified <cypher|flink|spark|spark-streaming|postgres> <plan|cypher|flink|spark-streaming|postgres|spark|duckdb|trino> [MAPPING.sexp] < query"
+private def usage := "usage: cypher-lean MAPPING.sexp [--lang cypher|gremlin|sparql] [--emit ast|explain|graph|ir|sql] [--dialect postgres|duckdb|trino|mysql|sqlite|spark|clickhouse] [--no-fold] [--params SEXP] [--statistics STATS.sexp] [--skew-rewrite] < query\n       cypher-lean --compile-request < request.sexp\n       cypher-lean --pg-opt < workload.sexp\n       cypher-lean --pg-equiv < pairs.sexp\n       cypher-lean --flink-skew-plan < plan.sexp\n       cypher-lean --stream-sql <flink|spark|spark-streaming|postgres|duckdb|trino|clickhouse|mysql|sqlite> <flink|spark|spark-streaming|postgres|duckdb|trino|clickhouse|mysql|sqlite> < query.sql\n       cypher-lean --unified <cypher|gremlin|sparql|flink|spark|spark-streaming|postgres|duckdb|trino|clickhouse|mysql|sqlite> <plan|cypher|flink|spark-streaming|postgres|duckdb|trino|spark|clickhouse|mysql|sqlite> [MAPPING.sexp] < query"
 
 private def report (r : Except String String) : IO UInt32 := do
   match r with

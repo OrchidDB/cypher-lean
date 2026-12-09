@@ -37,6 +37,11 @@ def streamDialectToLanguage : StreamSql.Dialect → GraphIR.Language
   | .spark => .spark
   | .sparkStreaming => .sparkStreaming
   | .postgres => .postgres
+  | .duckdb => .duckdb
+  | .trino => .trino
+  | .clickhouse => .clickhouse
+  | .mysql => .mysql
+  | .sqlite => .sqlite
 
 def sqlTypeToTy : StreamSql.SqlType → Ty
   | .boolean => .boolean
@@ -145,7 +150,14 @@ partial def elabStreamExpr : StreamSql.Expr → GraphIR.Expr
     .caseWhen (arms.map fun (c, v) => (.binary .eq s (elabStreamExpr c), elabStreamExpr v)) (els?.map elabStreamExpr)
   | .arrayLit xs => .list (xs.map elabStreamExpr)
   | .tuple xs => .list (xs.map elabStreamExpr)
-  | .fn name _ args _ _ _ => .call name.toLower (args.map elabStreamExpr)
+  | .fn name _ args _ _ _ =>
+    let normName := match name.toLower with
+      | "ifnull" | "nvl" => "coalesce"
+      | "cardinality" => "size"
+      | "group_concat" | "list_agg" => "string_agg"
+      | "grouparray" => "array_agg"
+      | other => other
+    .call normName (args.map elabStreamExpr)
   | .countStar _ _ => .call "count_star" []
   | .proctime => .call "proctime" []
   | .currentWatermark col => .call "current_watermark" [elabStreamExpr col]
@@ -194,7 +206,8 @@ private def elabOrderItem (oi : StreamSql.OrderItem) : GraphIR.SortKey :=
 private def isAggStreamExpr : StreamSql.Expr → Bool
   | .countStar _ none => true
   | .fn name _ _ _ _ none =>
-    ["count", "sum", "avg", "min", "max", "collect_list", "array_agg"].contains name.toLower
+    ["count", "sum", "avg", "min", "max", "collect_list", "array_agg",
+     "uniq", "uniqexact", "grouparray", "group_concat", "list_agg", "string_agg"].contains name.toLower
   | _ => false
 
 private def elabAggCall? (e : StreamSql.Expr) (alias : String) : Option GraphIR.AggCall :=
@@ -206,11 +219,13 @@ private def elabAggCall? (e : StreamSql.Expr) (alias : String) : Option GraphIR.
     | "count", [arg] =>
       some { kind := if distinct then .countDistinct else .countRows, alias,
              arg := some (elabStreamExpr arg), distinct }
+    | "uniq", [arg] | "uniqexact", [arg] =>
+      some { kind := .countDistinct, alias, arg := some (elabStreamExpr arg), distinct := true }
     | "sum", [arg] => some { kind := .sum, alias, arg := some (elabStreamExpr arg), distinct }
     | "avg", [arg] => some { kind := .avg, alias, arg := some (elabStreamExpr arg), distinct }
     | "min", [arg] => some { kind := .min, alias, arg := some (elabStreamExpr arg), distinct }
     | "max", [arg] => some { kind := .max, alias, arg := some (elabStreamExpr arg), distinct }
-    | "collect_list", [arg] | "array_agg", [arg] =>
+    | "collect_list", [arg] | "array_agg", [arg] | "grouparray", [arg] =>
       some { kind := .collectNonNull, alias, arg := some (elabStreamExpr arg), distinct }
     | _, _ => none
   | _ => none

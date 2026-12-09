@@ -82,6 +82,15 @@ private partial def lowerUnifiedExpr (scopes : List TableScope) : GraphIR.Expr â
   | .call "abs" [a] => .abs (lowerUnifiedExpr scopes a)
   | .call "size" [a] => .size (lowerUnifiedExpr scopes a)
   | .call "count_star" [] => .countStar
+  | .call "coalesce" args =>
+    match args.reverse with
+    | [] => .lit .null
+    | [a] => lowerUnifiedExpr scopes a
+    | last :: rest =>
+      let arms := rest.reverse.map fun e =>
+        let se := lowerUnifiedExpr scopes e
+        (.isNotNull se, se)
+      .caseWhen arms (lowerUnifiedExpr scopes last)
   | .call name args => .fn name (args.map (lowerUnifiedExpr scopes))
   | .list xs => .array (xs.map (lowerUnifiedExpr scopes))
   | .caseWhen arms els? =>

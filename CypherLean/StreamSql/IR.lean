@@ -23,12 +23,17 @@ It models:
 
 namespace CypherLean.StreamSql
 
-/-- SQL dialect for parsing and rendering. -/
+/-- SQL dialect for parsing and rendering (symmetric with `CypherLean.Sql.Dialect` + streaming engines). -/
 inductive Dialect where
   | flink
   | spark
   | sparkStreaming
   | postgres
+  | duckdb
+  | trino
+  | clickhouse
+  | mysql
+  | sqlite
   deriving BEq, Repr, DecidableEq, Inhabited
 
 def Dialect.ofString? (s : String) : Option Dialect :=
@@ -37,6 +42,11 @@ def Dialect.ofString? (s : String) : Option Dialect :=
   | "spark" | "sparksql" | "spark_sql" | "spark-batch" | "spark_batch" => some .spark
   | "spark-streaming" | "spark_streaming" | "sparkstreaming" | "sss" => some .sparkStreaming
   | "postgres" | "postgresql" | "pg" | "ansi" => some .postgres
+  | "duckdb" => some .duckdb
+  | "trino" | "presto" => some .trino
+  | "clickhouse" | "ch" => some .clickhouse
+  | "mysql" | "mariadb" => some .mysql
+  | "sqlite" | "sqlite3" => some .sqlite
   | _ => none
 
 def Dialect.toString : Dialect → String
@@ -44,9 +54,17 @@ def Dialect.toString : Dialect → String
   | .spark => "spark"
   | .sparkStreaming => "spark-streaming"
   | .postgres => "postgres"
+  | .duckdb => "duckdb"
+  | .trino => "trino"
+  | .clickhouse => "clickhouse"
+  | .mysql => "mysql"
+  | .sqlite => "sqlite"
 
 def Dialect.isSpark (d : Dialect) : Bool :=
   d == .spark || d == .sparkStreaming
+
+def Dialect.usesBackticks (d : Dialect) : Bool :=
+  d == .flink || d == .spark || d == .sparkStreaming || d == .mysql || d == .clickhouse
 
 /-- Structured SQL interval literal (e.g. `INTERVAL '5' MINUTE` or `INTERVAL 5 MINUTES`). -/
 inductive IntervalUnit where

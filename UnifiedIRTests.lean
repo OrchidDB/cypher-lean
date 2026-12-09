@@ -266,4 +266,25 @@ def main : IO Unit := do
   let p7Cypher ← assertOk "P7 render Cypher" (renderUnifiedCypher p7Graph)
   IO.println s!"\n[Postgres LEFT JOIN -> Lifted Graph IR -> Cypher]\n{p7Cypher}"
 
-  IO.println "\nALL 7 UNIFIED IR PERMUTATIONS PASSED!"
+  -- =========================================================================
+  -- PERMUTATION 8: Symmetric All-Database Matrix (DuckDB, Trino, ClickHouse, MySQL, SQLite)
+  -- =========================================================================
+  sectionHeader "PERMUTATION 8: Symmetric All-Database Input -> Output Matrix"
+  let dbCases : List (String × StreamSql.Dialect × Sql.Dialect × String) := [
+    ("DuckDB -> ClickHouse", .duckdb, .clickhouse,
+      "SELECT src_id, COUNT(*) AS edge_cnt FROM knows WHERE since > 2020 GROUP BY src_id"),
+    ("Trino -> MySQL", .trino, .mysql,
+      "SELECT \"src_id\", \"dst_id\" FROM \"knows\" WHERE \"since\" > 2019"),
+    ("ClickHouse -> DuckDB", .clickhouse, .duckdb,
+      "SELECT `person_id`, SUM(`amount`) AS `total_amt` FROM `tx_events` WHERE `amount` > 50 GROUP BY `person_id`"),
+    ("MySQL -> PostgreSQL", .mysql, .postgres,
+      "SELECT `id`, IFNULL(`name`, 'anon') AS `display_name` FROM `persons` WHERE `country` = 'DE'"),
+    ("SQLite -> Trino", .sqlite, .trino,
+      "SELECT id, name FROM persons WHERE country = 'JP' LIMIT 10")
+  ]
+  for (label, srcD, dstD, qSql) in dbCases do
+    let (mCase, pCase) ← assertOk s!"P8 elaborate {label}" (parseAndElaborateStreamSql srcD qSql unifiedMapping)
+    let outSql ← assertOk s!"P8 render {label}" (renderUnifiedBatchSql dstD mCase pCase)
+    IO.println s!"[{label}]\n{outSql}\n"
+
+  IO.println "ALL 8 UNIFIED IR PERMUTATIONS PASSED!"

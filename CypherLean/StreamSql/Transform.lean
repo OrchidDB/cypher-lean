@@ -436,14 +436,14 @@ private partial def deStreamExpr (cfg : DeStreamConfig) (cat : StreamCatalog) : 
     let ts' := deStreamExpr cfg cat ts
     match cfg.target with
     | .spark | .sparkStreaming => .sparkWindow ts' size slide?
-    | .postgres => tumbleStartExpr .postgres ts' size
     | .flink => .groupWindow (match slide? with | some sl => .hop sl size | none => .tumble size) ts'
+    | _ => tumbleStartExpr cfg.target ts' size
   | .sparkSessionWindow ts gap =>
     let ts' := deStreamExpr cfg cat ts
     match cfg.target with
     | .spark | .sparkStreaming => .sparkSessionWindow ts' gap
-    | .postgres => ts'
     | .flink => .groupWindow (.session gap) ts'
+    | _ => ts'
   | .cast e ty isTry =>
     .cast (deStreamExpr cfg cat e) ty (if cfg.target == .postgres then false else isTry)
   | .binOp op a b => .binOp op (deStreamExpr cfg cat a) (deStreamExpr cfg cat b)
@@ -486,8 +486,8 @@ private partial def deStreamExpr (cfg : DeStreamConfig) (cat : StreamCatalog) : 
       let sep := args'[1]?.getD (.lit (.string ","))
       match cfg.target with
       | .spark | .sparkStreaming => .fn "concat_ws" false [sep, .fn "collect_list" dist [val] filt' ord' over'] none [] none
-      | .postgres => .fn "STRING_AGG" dist [val, sep] filt' ord' over'
       | .flink => .fn "LISTAGG" dist args' filt' ord' over'
+      | _ => .fn "STRING_AGG" dist [val, sep] filt' ord' over'
     else if u == "TO_TIMESTAMP" && cfg.target.isSpark && args'.length == 1 then
       .fn "to_timestamp" false args' filt' ord' over'
     else if u == "UNIX_TIMESTAMP" && cfg.target == .postgres && args'.length == 1 then
@@ -775,8 +775,8 @@ def deStreamStmt (cfg : DeStreamConfig) (cat : StreamCatalog) : Stmt → Option 
       | _ => none
     let (pk', pkNotEnf) := match cfg.target with
       | .spark | .sparkStreaming => ([], false) -- Parquet/Kafka tables in Spark do not enforce PKs
-      | .postgres => (ct.primaryKey, false)
       | .flink => (ct.primaryKey, ct.pkNotEnforced)
+      | _ => (ct.primaryKey, false)
     some (.createTable {
       ct with
       columns := cols'
@@ -1167,6 +1167,8 @@ def convertScript (srcDialect dstDialect : Dialect) (script : Script)
   | .postgres, .flink => sparkToFlinkScript stCfg script
   | .spark, .postgres => deStreamScript { deCfg with target := .postgres } script
   | .postgres, .spark => deStreamScript { deCfg with target := .spark } script
-  | _, _ => script
+  | _, .flink => sparkToFlinkScript stCfg script
+  | .flink, dst => deStreamScript { deCfg with target := dst } script
+  | _, dst => deStreamScript { deCfg with target := dst } script
 
 end CypherLean.StreamSql.Transform
