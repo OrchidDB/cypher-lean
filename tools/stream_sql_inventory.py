@@ -1,0 +1,371 @@
+#!/usr/bin/env python3
+"""Automated Flink SQL & Spark SQL conformance inventory for CypherLean.StreamSql.
+
+Audits `.lake/build/bin/cypher-lean --stream-sql` against pinned upstream corpora:
+- Apache Flink release-1.20.6 streaming SQL planner XML test suites + BuiltInFunctionDefinitions.java
+- Apache Spark v3.5.8 sql-tests/inputs/*.sql + FunctionRegistry.scala
+
+Outputs a full conformance report to STREAM_SQL_CONFORMANCE.md (or --out PATH).
+"""
+import argparse
+import collections
+import concurrent.futures
+import os
+import re
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+import fetch_conformance
+
+ROOT = Path(__file__).resolve().parent.parent
+BIN = ROOT / ".lake/build/bin/cypher-lean"
+
+
+def extract_flink_queries(flink_dir: Path):
+    """Extract (suite, testcase, sql) from Flink stream SQL planner XML files."""
+    sql_dir = flink_dir / "flink-table/flink-table-planner/src/test/resources/org/apache/flink/table/planner/plan/stream/sql"
+    cases = []
+    for xml_path in sorted(sql_dir.rglob("*.xml")):
+        rel = str(xml_path.relative_to(sql_dir))
+        try:
+            tree = ET.parse(xml_path)
+        except ET.ParseError:
+            continue
+        root = tree.getroot()
+        for tc in root.findall(".//TestCase"):
+            tc_name = tc.attrib.get("name", "")
+            for res in tc.findall("Resource"):
+                if res.attrib.get("name") == "sql" and res.text:
+                    sql = res.text.strip()
+                    if sql:
+                        cases.append((rel, tc_name, sql))
+    return cases
+
+
+def split_sql_statements(text: str):
+    """Split a .sql file into individual statements, respecting quotes and comments."""
+    stmts = []
+    buf = []
+    in_sq = False
+    in_dq = False
+    in_bt = False
+    i = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if not (in_sq or in_dq or in_bt):
+            if c == "-" and nxt == "-":
+                while i < n and text[i] != "\n":
+                    i += 1
+                continue
+            if c == "/" and nxt == "*":
+                # Keep /*+ hints */, skip regular block comments
+                if i + 2 < n and text[i + 2] == "+":
+                    buf.append(c)
+                    i += 1
+                    continue
+                i += 2
+                while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                    i += 1
+                i += 2
+                continue
+            if c == "'":
+                in_sq = True
+                buf.append(c)
+            elif c == '"':
+                in_dq = True
+                buf.append(c)
+            elif c == "`":
+                in_bt = True
+                buf.append(c)
+            elif c == ";":
+                s = "".join(buf).strip()
+                if s:
+                    stmts.append(s)
+                buf = []
+            else:
+                buf.append(c)
+        else:
+            buf.append(c)
+            if in_sq and c == "'":
+                if nxt == "'":
+                    buf.append(nxt)
+                    i += 1
+                else:
+                    in_sq = False
+            elif in_dq and c == '"':
+                in_dq = False
+            elif in_bt and c == "`":
+                in_bt = False
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        stmts.append(tail)
+    return stmts
+
+
+def extract_spark_queries(spark_dir: Path):
+    """Extract (file, idx, sql) from Spark sql-tests/inputs/*.sql."""
+    sql_dir = spark_dir / "sql/core/src/test/resources/sql-tests/inputs"
+    cases = []
+    for sql_path in sorted(sql_dir.rglob("*.sql")):
+        rel = str(sql_path.relative_to(sql_dir))
+        try:
+            text = sql_path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        stmts = split_sql_statements(text)
+        for idx, s in enumerate(stmts):
+            cases.append((rel, f"stmt_{idx}", s))
+    return cases
+
+
+def extract_flink_functions(flink_dir: Path):
+    p = flink_dir / "flink-table/flink-table-common/src/main/java/org/apache/flink/table/functions/BuiltInFunctionDefinitions.java"
+    text = p.read_text(encoding="utf-8", errors="ignore")
+    names = sorted(set(m.lower() for m in re.findall(r'\.name\("([^"]+)"\)', text)))
+    return names
+
+
+def extract_spark_functions(spark_dir: Path):
+    p = spark_dir / "sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/analysis/FunctionRegistry.scala"
+    text = p.read_text(encoding="utf-8", errors="ignore")
+    names = set()
+    for m in re.findall(r'expression\[[^\]]+\]\("([^"]+)"', text):
+        names.add(m.lower())
+    for m in re.findall(r'expressionBuilder\("([^"]+)"', text):
+        names.add(m.lower())
+    return sorted(names)
+
+
+def classify_error(err: str) -> str:
+    err = err.strip().splitlines()[0] if err.strip() else "unknown error"
+    m = re.search(r"\(near '([^']*)'\): (.+)$", err)
+    if m:
+        tok, reason = m.group(1), m.group(2)
+        if tok.upper() in {
+            "DROP", "ALTER", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "USE",
+            "CACHE", "UNCACHE", "ANALYZE", "REFRESH", "TRUNCATE", "MERGE",
+            "UPDATE", "DELETE", "VALUES", "RESET", "ADD", "LOAD", "MSCK",
+            "REPAIR", "VACUUM", "OPTIMIZE", "PIVOT", "UNPIVOT", "ROLLUP",
+            "CUBE", "GROUPING", "LATERAL", "TABLESAMPLE", "DISTRIBUTE",
+            "CLUSTER", "SORT", "TRANSFORM", "MAP", "REDUCE", "NATURAL",
+            "USING", "WITHIN", "OVER", "FILTER", "IGNORE", "RESPECT",
+            "NULLS", "FIRST", "LAST", "ROWS", "RANGE", "GROUPS", "EXCLUDE",
+            "WINDOW", "FETCH", "NEXT", "ONLY", "PERCENT", "TIES",
+        }:
+            return f"near '{tok.upper()}': {reason}"
+        return f"{reason} (near '{tok[:20]}')"
+    return err[:80]
+
+
+def run_one(src: str, dst: str, sql: str):
+    proc = subprocess.run(
+        [str(BIN), "--stream-sql", src, dst],
+        input=sql,
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+    if proc.returncode != 0:
+        return False, proc.stderr.strip() or proc.stdout.strip(), ""
+    return True, "", proc.stdout
+
+
+def audit_corpus(name: str, src: str, dst: str, cases, workers: int = 8):
+    total = len(cases)
+    passed = 0
+    failed = 0
+    by_suite = collections.defaultdict(lambda: [0, 0])  # [pass, total]
+    err_counts = collections.Counter()
+    err_samples = {}
+
+    def work(item):
+        suite, tc, sql = item
+        try:
+            ok, err, _ = run_one(src, dst, sql)
+        except subprocess.TimeoutExpired:
+            ok, err = False, "timeout"
+        return suite, tc, sql, ok, err
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        for suite, tc, sql, ok, err in ex.map(work, cases):
+            by_suite[suite][1] += 1
+            if ok:
+                passed += 1
+                by_suite[suite][0] += 1
+            else:
+                failed += 1
+                key = classify_error(err)
+                err_counts[key] += 1
+                if key not in err_samples:
+                    snippet = " ".join(sql.split())[:110]
+                    err_samples[key] = (suite, snippet)
+
+    return {
+        "name": name,
+        "src": src,
+        "dst": dst,
+        "total": total,
+        "passed": passed,
+        "failed": failed,
+        "by_suite": dict(by_suite),
+        "err_counts": err_counts,
+        "err_samples": err_samples,
+    }
+
+
+def pct(num: int, den: int) -> str:
+    return f"{(100.0 * num / den):.1f}%" if den else "0.0%"
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", default=str(ROOT / "STREAM_SQL_CONFORMANCE.md"))
+    ap.add_argument("--workers", type=int, default=max(4, os.cpu_count() or 4))
+    ap.add_argument("--spark-limit", type=int, default=0, help="0 = all Spark statements")
+    args = ap.parse_args()
+
+    if not BIN.exists():
+        sys.exit(f"missing binary: {BIN} (run `lake build cypher-lean` first)")
+
+    flink_dir = fetch_conformance.path("flink")
+    spark_dir = fetch_conformance.path("spark")
+
+    print("Extracting Flink SQL streaming planner corpus...")
+    flink_cases = extract_flink_queries(flink_dir)
+    print(f"  -> {len(flink_cases)} Flink SQL queries across {len(set(c[0] for c in flink_cases))} XML suites")
+
+    print("Extracting Spark SQL golden test corpus...")
+    spark_cases = extract_spark_queries(spark_dir)
+    if args.spark_limit > 0:
+        spark_cases = spark_cases[: args.spark_limit]
+    spark_select_cases = [
+        c for c in spark_cases
+        if re.match(r"^(WITH|SELECT|CREATE|INSERT|SET|\()\b", c[2].lstrip(), re.IGNORECASE)
+    ]
+    print(f"  -> {len(spark_cases)} total Spark SQL statements ({len(spark_select_cases)} SELECT/WITH/CREATE/INSERT/SET)")
+
+    print("Extracting built-in function catalogs...")
+    flink_fns = extract_flink_functions(flink_dir)
+    spark_fns = extract_spark_functions(spark_dir)
+    shared_fns = sorted(set(flink_fns) & set(spark_fns))
+    flink_only_fns = sorted(set(flink_fns) - set(spark_fns))
+    spark_only_fns = sorted(set(spark_fns) - set(flink_fns))
+    print(f"  -> Flink: {len(flink_fns)}, Spark: {len(spark_fns)}, Shared by name: {len(shared_fns)}")
+
+    print("Auditing Flink -> Spark ...")
+    res_f2s = audit_corpus("Flink -> Spark", "flink", "spark", flink_cases, args.workers)
+    print(f"  -> {res_f2s['passed']}/{res_f2s['total']} ({pct(res_f2s['passed'], res_f2s['total'])})")
+
+    print("Auditing Flink -> Postgres ...")
+    res_f2p = audit_corpus("Flink -> Postgres", "flink", "postgres", flink_cases, args.workers)
+    print(f"  -> {res_f2p['passed']}/{res_f2p['total']} ({pct(res_f2p['passed'], res_f2p['total'])})")
+
+    print("Auditing Spark (all statements) -> Flink ...")
+    res_s2f = audit_corpus("Spark (all) -> Flink", "spark", "flink", spark_cases, args.workers)
+    print(f"  -> {res_s2f['passed']}/{res_s2f['total']} ({pct(res_s2f['passed'], res_s2f['total'])})")
+
+    print("Auditing Spark (SELECT/DDL/DML subset) -> Flink ...")
+    res_s2f_dml = audit_corpus("Spark (SELECT/DDL/DML) -> Flink", "spark", "flink", spark_select_cases, args.workers)
+    print(f"  -> {res_s2f_dml['passed']}/{res_s2f_dml['total']} ({pct(res_s2f_dml['passed'], res_s2f_dml['total'])})")
+
+    # Build Markdown report
+    lines = []
+    lines.append("# StreamSql Conformance Inventory (Flink SQL ↔ Spark SQL ↔ PostgreSQL)\n")
+    lines.append("Generated automatically by `tools/stream_sql_inventory.py` against pinned upstream corpora:\n")
+    lines.append(f"- **Apache Flink `release-1.20.6`** (`{fetch_conformance.SOURCES['flink']['revision']}`): {len(flink_cases)} streaming planner SQL cases across {len(set(c[0] for c in flink_cases))} XML suites, {len(flink_fns)} built-in functions")
+    lines.append(f"- **Apache Spark `v3.5.8`** (`{fetch_conformance.SOURCES['spark']['revision']}`): {len(spark_cases)} golden SQL statements across {len(set(c[0] for c in spark_cases))} `.sql` files ({len(spark_select_cases)} `SELECT`/`WITH`/`CREATE`/`INSERT`/`SET`), {len(spark_fns)} built-in functions\n")
+
+    lines.append("## 1. Corpus Parse & Transform Baseline\n")
+    lines.append("| Direction | Corpus | Passed | Total | Pass Rate |")
+    lines.append("|---|---|---:|---:|---:|")
+    for r in [res_f2s, res_f2p, res_s2f_dml, res_s2f]:
+        lines.append(f"| `{r['src']} -> {r['dst']}` | {r['name']} | {r['passed']} | {r['total']} | {pct(r['passed'], r['total'])} |")
+    lines.append("")
+    lines.append("> Note: These numbers measure **parse + IR transform + target SQL render** coverage. Live row-for-row execution conformance against Flink, Spark, and PostgreSQL is tracked separately in Section 5.\n")
+
+    lines.append("## 2. Flink Streaming SQL Breakdown by Planner Suite (`flink -> spark`)\n")
+    lines.append("| Flink Planner Suite | Passed | Total | Pass Rate |")
+    lines.append("|---|---:|---:|---:|")
+    for suite, (p, t) in sorted(res_f2s["by_suite"].items(), key=lambda kv: (-kv[1][1], kv[0])):
+        lines.append(f"| `{suite}` | {p} | {t} | {pct(p, t)} |")
+    lines.append("")
+
+    lines.append("## 3. Top Parse/Transform Gaps Ranked by Frequency\n")
+    lines.append("### 3a. Apache Flink `release-1.20.6` (`flink -> spark`)\n")
+    lines.append("| Rank | Count | Error Signature | Example Suite & Snippet |")
+    lines.append("|---:|---:|---|---|")
+    for idx, (err, cnt) in enumerate(res_f2s["err_counts"].most_common(20), 1):
+        suite, snip = res_f2s["err_samples"][err]
+        safe_snip = snip.replace("|", "\\|").replace("`", "'")
+        safe_err = err.replace("|", "\\|")
+        lines.append(f"| {idx} | {cnt} | `{safe_err}` | `{suite}`: `{safe_snip}` |")
+    lines.append("")
+
+    lines.append("### 3b. Apache Spark `v3.5.8` (`SELECT`/`DDL`/`DML` → `flink`)\n")
+    lines.append("| Rank | Count | Error Signature | Example File & Snippet |")
+    lines.append("|---:|---:|---|---|")
+    for idx, (err, cnt) in enumerate(res_s2f_dml["err_counts"].most_common(20), 1):
+        suite, snip = res_s2f_dml["err_samples"][err]
+        safe_snip = snip.replace("|", "\\|").replace("`", "'")
+        safe_err = err.replace("|", "\\|")
+        lines.append(f"| {idx} | {cnt} | `{safe_err}` | `{suite}`: `{safe_snip}` |")
+    lines.append("")
+
+    lines.append("## 4. Built-in Function Inventory\n")
+    explicitly_mapped = [
+        "proctime", "current_watermark", "tumble_start", "tumble_end", "tumble_rowtime",
+        "hop_start", "hop_end", "hop_rowtime", "cumulate_start", "cumulate_end",
+        "session_start", "session_end", "listagg", "ifnull", "nvl", "if",
+        "to_timestamp", "unix_timestamp", "concat_ws", "collect_list", "explode",
+        "explode_outer", "unnest", "window", "current_timestamp", "extract",
+    ]
+    lines.append("| Metric | Count |")
+    lines.append("|---|---:|")
+    lines.append(f"| Flink `BuiltInFunctionDefinitions` (`release-1.20.6`) | {len(flink_fns)} |")
+    lines.append(f"| Spark `FunctionRegistry` (`v3.5.8`) | {len(spark_fns)} |")
+    lines.append(f"| Exact name overlap (Flink ∩ Spark) | {len(shared_fns)} |")
+    lines.append(f"| Flink-only built-ins | {len(flink_only_fns)} |")
+    lines.append(f"| Spark-only built-ins | {len(spark_only_fns)} |")
+    lines.append(f"| Explicitly rewritten in `Transform.lean` | {len(explicitly_mapped)} |")
+    lines.append("")
+    lines.append(f"**Sample Flink-only functions needing dialect mapping or passthrough review (first 40 of {len(flink_only_fns)}):**\n")
+    lines.append(", ".join(f"`{f}`" for f in flink_only_fns[:40]) + "\n")
+    lines.append(f"**Sample Spark-only functions needing dialect mapping or passthrough review (first 40 of {len(spark_only_fns)}):**\n")
+    lines.append(", ".join(f"`{f}`" for f in spark_only_fns[:40]) + "\n")
+
+    lines.append("## 5. Streaming Operator, Proof & Engine Conformance Matrix\n")
+    lines.append("| Feature / Operator | Parsed | De-streamed (Spark) | De-streamed (PG) | Spark→Flink | Lean Proof | Live Engine Verified |")
+    lines.append("|---|---|---|---|---|---|---|")
+    ops = [
+        ("`TUMBLE` Windowing TVF", "Yes", "Yes (`window(...)`)", "Yes (epoch floor)", "Yes (from `window()`)", "Proved (`deStream_tumble_*`)", "No"),
+        ("`HOP` Windowing TVF", "Yes", "Yes (`explode(sequence)`)", "Yes (`generate_series`)", "Yes (from `window()`)", "Proved (`deStream_hop_*`)", "No"),
+        ("`CUMULATE` Windowing TVF", "Yes", "Yes (`explode(sequence)`)", "Yes (`generate_series`)", "No", "Proved (`deStream_cumulate_*`)", "No"),
+        ("`SESSION` Windowing TVF", "Yes", "Yes (`LAG` + `SUM`)", "Yes (`LAG` + `SUM`)", "No", "Gap step proved", "No"),
+        ("Legacy `GROUP BY TUMBLE/HOP/...`", "Yes", "Yes", "Yes", "N/A", "Via `tumble` proof", "No"),
+        ("Event-time `FOR SYSTEM_TIME AS OF`", "Yes", "Partial (needs probe row ID & qualifier rewrite)", "Partial (same)", "No", "Model proved (`deStream_temporalJoin_equiv`)", "No"),
+        ("Processing-time Lookup Join", "Yes", "Yes (regular `JOIN`)", "Yes (regular `JOIN`)", "N/A", "Trivial", "No"),
+        ("Interval Join", "Yes", "Yes (batch `JOIN`)", "Yes (batch `JOIN`)", "Yes", "Identity", "No"),
+        ("Deduplication (`ROW_NUMBER() = 1`)", "Yes", "Yes (subquery or `QUALIFY`)", "Yes (subquery)", "Yes (`QUALIFY`→subquery)", "Proved (`qualify_subquery_equiv`)", "No"),
+        ("Top-N (`ROW_NUMBER() <= k`)", "Yes", "Yes", "Yes", "Yes", "Via `qualify_subquery_equiv`", "No"),
+        ("`MATCH_RECOGNIZE` (fixed seq)", "Yes", "Yes (`LEAD`)", "Yes (`LEAD`)", "No", "No", "No"),
+        ("`MATCH_RECOGNIZE` (quantified/NFA)", "Yes", "Heuristic only", "Heuristic only", "No", "No", "No"),
+        ("`UNNEST` ↔ `LATERAL VIEW explode`", "Yes", "Yes", "Yes (`LATERAL unnest`)", "Yes", "No", "No"),
+        ("DDL (`WATERMARK`, Kafka `WITH`, `PROCTIME`)", "Yes", "Yes (`USING parquet`)", "Yes (`PRIMARY KEY`)", "Yes (watermark inject)", "No", "No"),
+        ("Streaming Hints (`STATE_TTL`, `LOOKUP`, `BROADCAST`)", "Yes", "Yes (strips Flink-only)", "Yes (strips all)", "Preserved", "No", "No"),
+    ]
+    for row in ops:
+        lines.append("| " + " | ".join(row) + " |")
+    lines.append("")
+
+    out_path = Path(args.out)
+    out_path.write_text("\n".join(lines), encoding="utf-8")
+    print(f"\nWrote full inventory report to {out_path}")
+
+
+if __name__ == "__main__":
+    main()

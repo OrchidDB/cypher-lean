@@ -33,3 +33,7 @@ root = "GremlinTests"
 [[lean_exe]]
 name = "flink-workload"
 root = "FlinkWorkload"
+
+[[lean_exe]]
+name = "stream-sql-tests"
+root = "StreamSqlTests"

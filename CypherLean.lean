@@ -158,6 +158,7 @@ import CypherLean.Materialize.DbspDelta
 import CypherLean.Materialize.StreamTraits
 import CypherLean.Materialize.MvRewrite
 import CypherLean.Materialize.MatProofs
+import CypherLean.StreamSql
 
 /-!
 # What is proved

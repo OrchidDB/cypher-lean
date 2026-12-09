@@ -24,6 +24,24 @@ SOURCES = {
         'revision': '369a90d1a60c021b746df2e411da0ff36258a758',
         'paths': ['sparql/sparql10', 'sparql/sparql11'],
     },
+    'flink': {
+        'url': 'https://github.com/apache/flink.git',
+        'revision': 'd0c1816e2f3c2b3f9de782e093e231d04409369a',  # release-1.20.6
+        'paths': [
+            'flink-table/flink-sql-parser/src/main/codegen/includes/parserImpls.ftl',
+            'flink-table/flink-table-common/src/main/java/org/apache/flink/table/functions/BuiltInFunctionDefinitions.java',
+            'flink-table/flink-table-planner/src/test/resources/org/apache/flink/table/planner/plan/stream/sql',
+        ],
+    },
+    'spark': {
+        'url': 'https://github.com/apache/spark.git',
+        'revision': '5a48a37b2dbd7b51e3640cd1d947438459556cc6',  # v3.5.8
+        'paths': [
+            'sql/api/src/main/antlr4/org/apache/spark/sql/catalyst/parser/SqlBaseParser.g4',
+            'sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/analysis/FunctionRegistry.scala',
+            'sql/core/src/test/resources/sql-tests/inputs',
+        ],
+    },
 }
 
 

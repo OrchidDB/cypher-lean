@@ -17,6 +17,7 @@ import CypherLean.Materialize.StreamWindowAndAntiOpt
 import CypherLean.Optimize.QueryEquiv
 import CypherLean.Sql.PgLower
 import CypherLean.Materialize.RenderPlainPg
+import CypherLean.StreamSql
 
 open CypherLean
 open CypherLean.Cypher
@@ -553,7 +554,7 @@ private def flinkSkewPlanRequest (input : String) : Except String String := do
     ("sql", .str sql)
   ]))
 
-private def usage := "usage: cypher-lean MAPPING.sexp [--lang cypher|gremlin|sparql] [--emit ast|explain|graph|ir|sql] [--dialect postgres|duckdb|trino|mysql|sqlite|spark|clickhouse] [--no-fold] [--params SEXP] [--statistics STATS.sexp] [--skew-rewrite] < query\n       cypher-lean --compile-request < request.sexp\n       cypher-lean --pg-opt < workload.sexp\n       cypher-lean --pg-equiv < pairs.sexp\n       cypher-lean --flink-skew-plan < plan.sexp"
+private def usage := "usage: cypher-lean MAPPING.sexp [--lang cypher|gremlin|sparql] [--emit ast|explain|graph|ir|sql] [--dialect postgres|duckdb|trino|mysql|sqlite|spark|clickhouse] [--no-fold] [--params SEXP] [--statistics STATS.sexp] [--skew-rewrite] < query\n       cypher-lean --compile-request < request.sexp\n       cypher-lean --pg-opt < workload.sexp\n       cypher-lean --pg-equiv < pairs.sexp\n       cypher-lean --flink-skew-plan < plan.sexp\n       cypher-lean --stream-sql <flink|spark|postgres> <spark|postgres|flink> < query.sql"
 
 private def report (r : Except String String) : IO UInt32 := do
   match r with
@@ -570,6 +571,11 @@ def main (args : List String) : IO UInt32 := do
     | ["--pg-opt"] => report (pgOptRequest (← readInput))
     | ["--pg-equiv"] => report (pgEquivRequest (← readInput))
     | ["--flink-skew-plan"] => report (flinkSkewPlanRequest (← readInput))
+    | ["--stream-sql", srcName, dstName] =>
+      match StreamSql.Dialect.ofString? srcName, StreamSql.Dialect.ofString? dstName with
+      | some src, some dst => report (StreamSql.convertSql src dst (← readInput))
+      | none, _ => report (.error s!"unknown source dialect '{srcName}' (expected flink|spark|postgres)")
+      | _, none => report (.error s!"unknown target dialect '{dstName}' (expected flink|spark|postgres)")
     | ["--fixture-request"] => report (fixtureRequest (← readInput))
     | ["--execute-snapshot"] =>
       report ((SExpr.decode (← readInput) >>= executeSnapshotRequest).map SExpr.encode)
