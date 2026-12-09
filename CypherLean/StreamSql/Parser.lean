@@ -257,9 +257,27 @@ private def collectHints : P (List QueryHint) := do
 private def parseIdent : P String := do
   let t ← peek
   match t.kind with
-  | .qident | .word =>
+  | .qident =>
     let _ ← advance
     pure t.text
+  | .word =>
+    -- Spark 3.4+ dynamic `IDENTIFIER('name' || '_1')` clause
+    if t.text.toUpper == "IDENTIFIER" && (← isSym "(" 1) then
+      let _ ← advance
+      expectSym "("
+      let mut parts : List String := []
+      let mut depth : Nat := 1
+      while depth > 0 && (← peek).kind != .eof do
+        let tk ← advance
+        if tk.kind == .sym && tk.text == "(" then depth := depth + 1; parts := parts ++ ["("]
+        else if tk.kind == .sym && tk.text == ")" then
+          depth := depth - 1
+          if depth > 0 then parts := parts ++ [")"]
+        else parts := parts ++ [tk.text]
+      pure s!"IDENTIFIER({String.intercalate " " parts})"
+    else
+      let _ ← advance
+      pure t.text
   | _ => fail "expected identifier"
 
 private def parseDottedIdent : P String := do
@@ -270,11 +288,11 @@ private def parseDottedIdent : P String := do
   pure name
 
 private def isAliasStopKw (u : String) : Bool :=
-  ["FROM", "WHERE", "GROUP", "HAVING", "QUALIFY", "WINDOW", "ORDER", "LIMIT", "OFFSET",
+  ["SELECT", "FROM", "WHERE", "GROUP", "HAVING", "QUALIFY", "WINDOW", "ORDER", "LIMIT", "OFFSET",
    "UNION", "INTERSECT", "EXCEPT", "MINUS", "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS",
    "ON", "USING", "FOR", "LATERAL", "MATCH_RECOGNIZE", "SET", "VALUES", "INTO",
    "WHEN", "THEN", "ELSE", "END", "AND", "OR", "AS", "FETCH", "WITH", "NATURAL",
-   "PIVOT", "UNPIVOT", "DISTRIBUTE", "SORT", "CLUSTER", "TABLESAMPLE"].contains u
+   "PIVOT", "UNPIVOT", "DISTRIBUTE", "SORT", "CLUSTER", "TABLESAMPLE", "MAP", "REDUCE"].contains u
 
 private def parseOptionalAlias : P (Option String) := do
   if ← eatKw "AS" then
@@ -321,45 +339,60 @@ private def parseSignedNat? (s : String) : Option (Nat × Bool) :=
   else
     t.toNat?.map fun n => (n, false)
 
+private def isIntervalUnitWord (s : String) : Bool :=
+  (IntervalUnit.ofString? s).isSome ||
+  ["YEAR", "YEARS", "MONTH", "MONTHS", "WEEK", "WEEKS", "MICROSECOND", "MICROSECONDS", "NANOSECOND", "NANOSECONDS"].contains s.toUpper
+
 private def parseIntervalAfterKw : P Expr := do
   let leadNeg ← eatSym "-"
   let _ ← if !leadNeg then eatSym "+" else pure false
   let t ← peek
   match t.kind with
-  | .str =>
+  | .str | .qident =>
     let _ ← advance
     let next ← peek
-    if next.kind == .word then
+    if next.kind == .word && isIntervalUnitWord next.text then
       let nu := next.text.toUpper
-      if let some u := IntervalUnit.ofString? nu then
-        let _ ← advance
-        if ← eatKw "TO" then
-          let _ ← advance
-        match parseSignedNat? t.text with
-        | some (n, neg) => return .interval { amount := n, unit := u, negative := leadNeg != neg }
-        | none => return .rawInterval s!"{if leadNeg then "-" else ""}'{t.text}' {nu}"
-      else if ["YEAR", "YEARS", "MONTH", "MONTHS", "WEEK", "WEEKS"].contains nu then
-        let _ ← advance
-        let toStr ← if ← eatKw "TO" then
-          let u2 ← advance; pure s!" TO {u2.text.toUpper}"
-        else pure ""
-        return .rawInterval s!"{if leadNeg then "-" else ""}'{t.text}' {nu}{toStr}"
+      let _ ← advance
+      let toStr ← if ← eatKw "TO" then
+        let u2 ← advance; pure s!" TO {u2.text.toUpper}"
+      else pure ""
+      -- Consume any chained Spark multi-part string intervals (`INTERVAL '30' YEAR '25' MONTH ...`)
+      let mut extra : List String := []
+      repeat
+        if ((← peek).kind == .str || (← peek).kind == .qident) && (← peek 1).kind == .word && isIntervalUnitWord (← peek 1).text then
+          let s2 ← advance
+          let u2 ← advance
+          let t2 ← if ← eatKw "TO" then
+            let u3 ← advance; pure s!" TO {u3.text.toUpper}"
+          else pure ""
+          extra := extra ++ [s!"'{s2.text}' {u2.text.toUpper}{t2}"]
+        else break
+      if extra.isEmpty && toStr.isEmpty then
+        if let some u := IntervalUnit.ofString? nu then
+          match parseSignedNat? t.text with
+          | some (n, neg) => return .interval { amount := n, unit := u, negative := leadNeg != neg }
+          | none => pure ()
+      let head := s!"{if leadNeg then "-" else ""}'{t.text}' {nu}{toStr}"
+      return .rawInterval (String.intercalate " " (head :: extra))
     -- Spark / Postgres style: `INTERVAL '5 minutes'`
     match parseDurationString? t.text with
     | some iv => return .interval { iv with negative := leadNeg != iv.negative }
     | none => return .rawInterval s!"{if leadNeg then "-" else ""}'{t.text}'"
-  | .intLit =>
+  | .intLit | .realLit =>
     let _ ← advance
     let uTok ← advance
-    let firstRaw := s!"{if leadNeg then "-" else ""}{t.text} {uTok.text}"
-    -- Handle Spark multi-unit intervals: `INTERVAL 1 MONTH 2 DAYS -3 SECONDS`
+    let toStr ← if ← eatKw "TO" then
+      let u2 ← advance; pure s!" TO {u2.text.toUpper}"
+    else pure ""
+    let firstRaw := s!"{if leadNeg then "-" else ""}{t.text} {uTok.text}{toStr}"
+    -- Handle Spark multi-unit intervals: `INTERVAL 1 MONTH 2 DAYS -3 SECONDS 9 MICROSECOND`
     let mut extraParts : List String := []
     repeat
-      let isNeg := (← isSym "-") && (← peek 1).kind == .intLit
-      let isPos := (← isSym "+") && (← peek 1).kind == .intLit
-      let isBare := (← peek).kind == .intLit && (← peek 1).kind == .word &&
-        ((IntervalUnit.ofString? (← peek 1).text).isSome ||
-         ["YEAR", "YEARS", "MONTH", "MONTHS", "WEEK", "WEEKS"].contains (← peek 1).text.toUpper)
+      let isNeg := (← isSym "-") && ((← peek 1).kind == .intLit || (← peek 1).kind == .realLit)
+      let isPos := (← isSym "+") && ((← peek 1).kind == .intLit || (← peek 1).kind == .realLit)
+      let isBare := ((← peek).kind == .intLit || (← peek).kind == .realLit) && (← peek 1).kind == .word &&
+        isIntervalUnitWord (← peek 1).text
       if isNeg || isPos then
         let sTok ← advance
         let nTok ← advance
@@ -370,7 +403,7 @@ private def parseIntervalAfterKw : P Expr := do
         let u2Tok ← advance
         extraParts := extraParts ++ [s!"{nTok.text} {u2Tok.text}"]
       else break
-    if extraParts.isEmpty then
+    if extraParts.isEmpty && toStr.isEmpty && t.kind == .intLit then
       match t.text.toNat?, IntervalUnit.ofString? uTok.text with
       | some n, some u => return .interval { amount := n, unit := u, negative := leadNeg }
       | _, _ => return .rawInterval firstRaw
@@ -564,6 +597,8 @@ where
     if ← eatKw "IS" then
       let neg ← eatKw "NOT"
       if ← eatKw "NULL" then
+        loop (.isNull lhs neg)
+      else if ← eatKw "UNKNOWN" then
         loop (.isNull lhs neg)
       else if ← eatKw "TRUE" then
         loop (.isBool lhs true neg)
@@ -766,7 +801,17 @@ private partial def parsePrimary : P Expr := do
   match t.kind with
   | .str =>
     let _ ← advance
-    pure (.lit (.string t.text))
+    let mut s := t.text
+    -- Adjacent string literals: `'first' 'second'` or Spark `'hello' " " 'lee'`
+    repeat
+      if (← peek).kind == .str then
+        let next ← advance
+        s := s ++ next.text
+      else if (← peek).kind == .qident && (← peek 1).kind == .str then
+        let next ← advance
+        s := s ++ next.text
+      else break
+    pure (.lit (.string s))
   | .intLit =>
     let _ ← advance
     pure (.lit (.int (t.text.toInt?.getD 0)))
@@ -804,7 +849,13 @@ private partial def parsePrimary : P Expr := do
       fail s!"unexpected symbol '{t.text}' in expression"
   | .qident =>
     let _ ← advance
-    if ← isSym "(" then parseFnCall t.text
+    if t.text.toUpper == "IDENTIFIER" && (← isSym "(") then
+      expectSym "("
+      let _ ← parseExpr
+      expectSym ")"
+      if ← isSym "(" then parseFnCall t.text
+      else pure (.col none t.text)
+    else if ← isSym "(" then parseFnCall t.text
     else pure (.col none t.text)
   | .word =>
     let u := t.text.toUpper
@@ -865,11 +916,23 @@ private partial def parsePrimary : P Expr := do
     | "EXTRACT" =>
       let _ ← advance
       expectSym "("
-      let field ← parseIdent
-      expectKw "FROM"
-      let e ← parseExpr
-      expectSym ")"
-      pure (.fn "EXTRACT" false [.lit (.string field.toUpper), e] none [] none)
+      if (← peek).kind == .str then
+        -- Spark 2-arg form `extract('year', ts)`
+        let fExpr ← parseExpr
+        expectSym ","
+        let e ← parseExpr
+        expectSym ")"
+        pure (.fn "EXTRACT" false [fExpr, e] none [] none)
+      else
+        let field ← parseIdent
+        expectKw "FROM"
+        let e ← parseExpr
+        expectSym ")"
+        pure (.fn "EXTRACT" false [.lit (.string field.toUpper), e] none [] none)
+    | "IDENTIFIER" =>
+      let name ← parseIdent
+      if ← isSym "(" then parseFnCall name
+      else pure (.col none name)
     | "ARRAY" =>
       let _ ← advance
       if ← eatSym "[" then
@@ -972,6 +1035,15 @@ private partial def parseFnCall (name : String) : P Expr := do
           args := [firstArg]
           while ← eatSym "," do
             args := args ++ [← parseExpr]
+    else if u == "POSITION" then
+      let sub ← parseAdditive
+      if ← eatKw "IN" then
+        let target ← parseExpr
+        args := [sub, target]
+      else
+        args := [sub]
+        while ← eatSym "," do
+          args := args ++ [← parseExpr]
     else if u == "OVERLAY" then
       let s ← parseExpr
       if ← eatKw "PLACING" then
@@ -996,7 +1068,10 @@ private partial def parseFnCall (name : String) : P Expr := do
         let arg ← (do
           if ← eatKw "TABLE" then
             let tArg ← if ← eatSym "(" then
-              let q ← parseQuery; expectSym ")"; pure (.subquery q)
+              if (← isKw "SELECT") || (← isKw "WITH") || (← isKw "VALUES") then
+                let q ← parseQuery; expectSym ")"; pure (.subquery q)
+              else
+                let tbl ← parseDottedIdent; expectSym ")"; pure (.col none tbl)
             else
               let tbl ← parseDottedIdent; pure (.col none tbl)
             if ← eatKw "PARTITION" then
@@ -1035,14 +1110,22 @@ private partial def parseFnCall (name : String) : P Expr := do
         expectKw "BY"
         ordBy ← parseOrderList
   expectSym ")"
-  -- Spark Hive `TRANSFORM(...) [ROW FORMAT ...] USING 'cmd' [AS (...)]`
+  -- Spark Hive `TRANSFORM(...) [ROW FORMAT ...] USING 'cmd' [AS (c1 [type1], ...)] [ROW FORMAT ...]`
   if u == "TRANSFORM" && ((← isKw "USING") || (← isKw "ROW")) then
     while !(← isKw "USING") && (← peek).kind != .eof do
       let _ ← advance
     if ← eatKw "USING" then
       let _ ← advance
       if ← eatKw "AS" then
-        let _ ← parseColAliasList
+        if ← eatSym "(" then
+          let mut depth : Nat := 1
+          while depth > 0 && (← peek).kind != .eof do
+            let tk ← advance
+            if tk.kind == .sym && tk.text == "(" then depth := depth + 1
+            else if tk.kind == .sym && tk.text == ")" then depth := depth - 1
+      if ← eatKw "ROW" then
+        while !(← isKw "FROM") && !(← isKw "WHERE") && !(← isSym ")") && !(← isSym ";") && (← peek).kind != .eof do
+          let _ ← advance
   -- Ordered-set aggregate `WITHIN GROUP (ORDER BY ...)`
   if ← eatKw "WITHIN" then
     expectKw "GROUP"
@@ -1318,7 +1401,10 @@ private partial def parsePrimaryRelation : P Relation := do
             let arg ← (do
               if ← eatKw "TABLE" then
                 let tArg ← if ← eatSym "(" then
-                  let q ← parseQuery; expectSym ")"; pure (.subquery q)
+                  if (← isKw "SELECT") || (← isKw "WITH") || (← isKw "VALUES") then
+                    let q ← parseQuery; expectSym ")"; pure (.subquery q)
+                  else
+                    let tbl ← parseDottedIdent; expectSym ")"; pure (.col none tbl)
                 else
                   let tbl ← parseDottedIdent; pure (.col none tbl)
                 if ← eatKw "PARTITION" then
@@ -1375,6 +1461,7 @@ private partial def parsePrimaryRelation : P Relation := do
           if !(← isSym ")") then
             repeat
               row := row ++ [← parseExpr]
+              let _ ← if ← eatKw "AS" then do let _ ← parseIdent; pure true else pure false
               if !(← eatSym ",") then break
           expectSym ")"
           rows := rows ++ [row]
@@ -1385,18 +1472,32 @@ private partial def parsePrimaryRelation : P Relation := do
       let colAliases ← parseColAliasList
       pure (.derived lateral (.values rows) alias? colAliases)
     else if ← eatSym "(" then
-      if (← isKw "SELECT") || (← isKw "WITH") || (← isKw "VALUES") then
+      if (← isKw "SELECT") || (← isKw "WITH") || (← isKw "VALUES") || (← isKw "FROM") then
         let q ← parseQuery
         expectSym ")"
         let alias? ← parseOptionalAlias
         let colAliases ← parseColAliasList
         pure (.derived lateral q alias? colAliases)
       else
-        let inner ← parseRelation
-        expectSym ")"
-        let _ ← parseOptionalAlias
-        let _ ← parseColAliasList
-        pure inner
+        let savedSt ← get
+        let tryRel : Except String (Relation × PState) :=
+          (do
+            let inner ← parseRelation
+            expectSym ")"
+            let _ ← parseOptionalAlias
+            let _ ← parseColAliasList
+            pure inner).run savedSt
+        match tryRel with
+        | .ok (inner, st') =>
+          set st'
+          pure inner
+        | .error _ =>
+          set savedSt
+          let q ← parseQuery
+          expectSym ")"
+          let alias? ← parseOptionalAlias
+          let colAliases ← parseColAliasList
+          pure (.derived lateral q alias? colAliases)
     else
       let name ← parseDottedIdent
       if ← isSym "(" then
@@ -1409,7 +1510,10 @@ private partial def parsePrimaryRelation : P Relation := do
             let arg ← (do
               if ← eatKw "TABLE" then
                 let tArg ← if ← eatSym "(" then
-                  let q ← parseQuery; expectSym ")"; pure (.subquery q)
+                  if (← isKw "SELECT") || (← isKw "WITH") || (← isKw "VALUES") then
+                    let q ← parseQuery; expectSym ")"; pure (.subquery q)
+                  else
+                    let tbl ← parseDottedIdent; expectSym ")"; pure (.col none tbl)
                 else
                   let tbl ← parseDottedIdent; pure (.col none tbl)
                 if ← eatKw "PARTITION" then
@@ -1477,6 +1581,8 @@ private partial def parsePrimaryRelation : P Relation := do
       let tf := Relation.tableFunc true isOuter fnName args false tblAlias? colAliases
       rel := .join (if isOuter then .left else .cross) rel tf none []
     else if (← eatKw "PIVOT") || (← eatKw "UNPIVOT") || (← eatKw "TABLESAMPLE") then
+      let _ := (← eatKw "INCLUDE") || (← eatKw "EXCLUDE")
+      let _ ← eatKw "NULLS"
       expectSym "("
       let mut depth : Nat := 1
       while depth > 0 && (← peek).kind != .eof do
@@ -1553,7 +1659,9 @@ private partial def parseSelectCore (ctes : List Cte) (recursive : Bool) : P Que
         if !(← eatSym ",") then break
       expectSym ")"
   else
-    let _ ← eatKw "ALL"
+    -- Only eat `ALL` quantifier when NOT followed by `,` (so `SELECT all, city` works!)
+    if (← isKw "ALL") && !(← isSym "," 1) && !(← isKw "FROM" 1) then
+      let _ ← advance
   let mut items : List (Expr × Option String) := []
   repeat
     let e ← parseExpr
@@ -1615,6 +1723,13 @@ private partial def parseSelectCore (ctes : List Cte) (recursive : Bool) : P Que
   if ← eatKw "ORDER" then
     expectKw "BY"
     orderBy ← parseOrderList
+  -- Spark `DISTRIBUTE BY` / `CLUSTER BY` / `SORT BY`
+  repeat
+    if (← eatKw "SORT") || (← eatKw "DISTRIBUTE") || (← eatKw "CLUSTER") then
+      expectKw "BY"
+      let extra ← parseOrderList
+      if orderBy.isEmpty then orderBy := extra
+    else break
   let mut limit? : Option Expr := none
   if ← eatKw "LIMIT" then
     limit? := some (← parseExpr)
@@ -1659,15 +1774,43 @@ private partial def parseQuery : P Query := do
           if !(← isSym ")") then
             repeat
               row := row ++ [← parseExpr]
+              let _ ← if ← eatKw "AS" then do let _ ← parseIdent; pure true else pure false
               if !(← eatSym ",") then break
           expectSym ")"
           rows := rows ++ [row]
         else
           rows := rows ++ [[← parseExpr]]
         if !(← eatSym ",") then break
-      let _ ← parseOptionalAlias
-      let _ ← parseColAliasList
+      if ← eatKw "AS" then
+        let _ ← if ← isSym "(" then pure none else some <$> parseIdent
+        let _ ← parseColAliasList
+      else
+        let _ ← parseOptionalAlias
+        let _ ← parseColAliasList
       pure (.values rows)
+    else if ← eatKw "FROM" then
+      -- Spark / Hive `FROM rel SELECT ...` or `FROM rel MAP/REDUCE ...` syntax
+      let mut froms : List Relation := []
+      repeat
+        froms := froms ++ [← parseRelation]
+        if !(← eatSym ",") then break
+      if (← isKw "MAP") || (← isKw "REDUCE") then
+        let mut depth : Nat := 0
+        while (← peek).kind != .eof do
+          if depth == 0 && ((← isSym ";") || (← isSym ")")) then break
+          let tk ← advance
+          if tk.kind == .sym && tk.text == "(" then depth := depth + 1
+          else if tk.kind == .sym && tk.text == ")" && depth > 0 then depth := depth - 1
+        pure (.select ctes recursive [] false [] [(.star none, none)] froms none [] none none [] [] none none)
+      else
+        let q ← parseSelectCore ctes recursive
+        match q with
+        | .select c r h d do_ its _ w gb hv ql ws ob lm of_ =>
+          pure (.select c r h d do_ its froms w gb hv ql ws ob lm of_)
+        | other => pure other
+    else if ← eatKw "TABLE" then
+      let tbl ← parseDottedIdent
+      pure (.select ctes recursive [] false [] [(.star none, none)] [.table tbl none []] none [] none none [] [] none none)
     else if ← eatSym "(" then
       let inner ← parseQuery
       expectSym ")"
@@ -1690,12 +1833,31 @@ private partial def parseQuery : P Query := do
     match setOp? with
     | none => break
     | some op =>
-      let rhs ← if ← eatSym "(" then
-        let inner ← parseQuery
-        expectSym ")"
-        pure inner
-      else
-        parseSelectCore [] false
+      let rhs ← (do
+        if ← eatSym "(" then
+          let inner ← parseQuery
+          expectSym ")"
+          pure inner
+        else if ← eatKw "TABLE" then
+          let tbl ← parseDottedIdent
+          pure (.select [] false [] false [] [(.star none, none)] [.table tbl none []] none [] none none [] [] none none)
+        else if ← eatKw "VALUES" then
+          let mut rows : List (List Expr) := []
+          repeat
+            if ← eatSym "(" then
+              let mut row : List Expr := []
+              if !(← isSym ")") then
+                repeat
+                  row := row ++ [← parseExpr]
+                  if !(← eatSym ",") then break
+              expectSym ")"
+              rows := rows ++ [row]
+            else
+              rows := rows ++ [[← parseExpr]]
+            if !(← eatSym ",") then break
+          pure (.values rows)
+        else
+          parseSelectCore [] false)
       lhs := .setOp op lhs rhs [] none none
   -- Trailing ORDER BY / LIMIT / OFFSET on set operations
   match lhs with
@@ -1719,7 +1881,7 @@ private def parseKeyValOptions : P (List (String × String)) := do
     repeat
       let kTok ← advance
       let k := kTok.text
-      expectSym "="
+      let _ ← eatSym "="
       let vTok ← advance
       let v := vTok.text
       opts := opts ++ [(k, v)]
@@ -1812,6 +1974,27 @@ private def parseCreateTable (temporary orReplace : Bool) : P Stmt := do
         let tk ← advance
         if tk.kind == .sym && tk.text == "(" then depth := depth + 1
         else if tk.kind == .sym && tk.text == ")" then depth := depth - 1
+    else if ← eatKw "CLUSTERED" then
+      expectKw "BY"
+      expectSym "("
+      let mut depth : Nat := 1
+      while depth > 0 && (← peek).kind != .eof do
+        let tk ← advance
+        if tk.kind == .sym && tk.text == "(" then depth := depth + 1
+        else if tk.kind == .sym && tk.text == ")" then depth := depth - 1
+      if ← eatKw "SORTED" then
+        expectKw "BY"
+        expectSym "("
+        let mut d2 : Nat := 1
+        while d2 > 0 && (← peek).kind != .eof do
+          let tk ← advance
+          if tk.kind == .sym && tk.text == "(" then d2 := d2 + 1
+          else if tk.kind == .sym && tk.text == ")" then d2 := d2 - 1
+      if ← eatKw "INTO" then
+        let _ ← advance
+        let _ ← eatKw "BUCKETS"
+    else if ← eatKw "LIKE" then
+      let _ ← parseDottedIdent
     else if ← eatKw "PARTITIONED" then
       expectKw "BY"
       expectSym "("
@@ -1828,6 +2011,8 @@ private def parseCreateTable (temporary orReplace : Bool) : P Stmt := do
     else if ← eatKw "TBLPROPERTIES" then
       tblProperties ← parseKeyValOptions
     else if ← eatKw "COMMENT" then
+      let _ ← advance
+    else if ← eatKw "LOCATION" then
       let _ ← advance
     else if ← eatKw "AS" then
       asQuery? := some (← parseQuery)
@@ -1856,6 +2041,10 @@ private def parseCreateView (temporary orReplace : Bool) : P Stmt := do
         colNames := colNames ++ [c]
         if !(← eatSym ",") then break
     expectSym ")"
+  if ← eatKw "TBLPROPERTIES" then
+    let _ ← parseKeyValOptions
+  if ← eatKw "COMMENT" then
+    let _ ← advance
   if ← eatKw "USING" then
     let _ ← parseDottedIdent
     if ← eatKw "OPTIONS" then
@@ -1881,7 +2070,11 @@ private def parseStmt : P Stmt := do
         valParts := valParts ++ [vt.text]
       return .setOption "TIME ZONE" (String.intercalate " " valParts)
     let key ← if (← peek).kind == .str then do let t ← advance; pure t.text
-      else parseDottedIdent
+      else
+        let mut k ← parseDottedIdent
+        if ← eatSym ":" then
+          k := k ++ ":" ++ (← parseDottedIdent)
+        pure k
     let val ← if ← eatSym "=" then
       let mut valParts : List String := []
       while !(← isSym ";") && (← peek).kind != .eof do
@@ -1930,6 +2123,48 @@ private def parseStmt : P Stmt := do
       pure (some act.text.toUpper)
     else pure none
     pure (.insertInto { overwrite, target, partitionSpec := partSpec, targetCols, query, onConflict? })
+  else if (← isKw "DROP") || (← isKw "ALTER") || (← isKw "SHOW") || (← isKw "DESCRIBE") ||
+          (← isKw "DESC") || (← isKw "EXPLAIN") || (← isKw "USE") || (← isKw "RESET") ||
+          (← isKw "CACHE") || (← isKw "UNCACHE") || (← isKw "ANALYZE") || (← isKw "REFRESH") ||
+          (← isKw "TRUNCATE") || (← isKw "DELETE") || (← isKw "UPDATE") || (← isKw "MERGE") ||
+          (← isKw "LOAD") || (← isKw "ADD") || (← isKw "MSCK") || (← isKw "CLEAR") ||
+          (← isKw "COMMENT") || (← isKw "REPLACE") || (← isKw "REPAIR") || (← isKw "MAP") ||
+          (← isKw "REDUCE") then
+    let mut parts : List String := []
+    while !(← isSym ";") && (← peek).kind != .eof do
+      let tk ← advance
+      parts := parts ++ [tk.text]
+    pure (.comment (String.intercalate " " parts))
+  else if ← isKw "WITH" then
+    -- Handle `WITH cte AS (...) INSERT INTO ...` as well as normal `WITH cte AS (...) SELECT ...`
+    let savedIdx := (← get).idx
+    let _ ← eatKw "WITH"
+    let rec ← eatKw "RECURSIVE"
+    let mut ctes : List Cte := []
+    repeat
+      let name ← parseIdent
+      let colNames ← parseColAliasList
+      expectKw "AS"
+      expectSym "("
+      let q ← parseQuery
+      expectSym ")"
+      ctes := ctes ++ [{ name, colNames, query := q }]
+      if !(← eatSym ",") then break
+    if ← eatKw "INSERT" then
+      let overwrite ← if ← eatKw "OVERWRITE" then pure true
+        else do expectKw "INTO"; pure false
+      let _ ← eatKw "TABLE"
+      let target ← parseDottedIdent
+      let targetCols ← parseColAliasList
+      let q ← parseQuery
+      let qWithCtes := match q with
+        | .select _ _ h d do_ its fs w gb hv ql ws ob lm of_ =>
+          Query.select ctes rec h d do_ its fs w gb hv ql ws ob lm of_
+        | other => other
+      pure (.insertInto { overwrite, target, targetCols, query := qWithCtes })
+    else
+      modify fun st => { st with idx := savedIdx }
+      .query <$> parseQuery
   else
     .query <$> parseQuery
 

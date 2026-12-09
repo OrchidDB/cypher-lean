@@ -49,6 +49,7 @@ SOURCES = {
             'sql/api/src/main/antlr4/org/apache/spark/sql/catalyst/parser/SqlBaseParser.g4',
             'sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/analysis/FunctionRegistry.scala',
             'sql/core/src/test/resources/sql-tests/inputs',
+            'sql/core/src/test/resources/sql-tests/results',
         ],
     },
 }

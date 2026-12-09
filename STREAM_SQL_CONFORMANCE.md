@@ -4,7 +4,7 @@ Generated automatically by `tools/stream_sql_inventory.py` against pinned upstre
 
 - **Apache Flink `release-1.20.6`** (`d0c1816e2f3c2b3f9de782e093e231d04409369a`): 1207 streaming planner SQL cases across 47 XML suites, 206 built-in functions
 - **Apache Flink `release-2.3.1`** (`ae887b4ee203565e859a7008a23dd4b86a6bbcfc` — separate Flink 2.x track): 1422 streaming planner SQL cases across 54 XML suites, 256 built-in functions
-- **Apache Spark `v3.5.8`** (`5a48a37b2dbd7b51e3640cd1d947438459556cc6`): 10661 golden SQL statements across 234 `.sql` files (10007 `SELECT`/`WITH`/`CREATE`/`INSERT`/`SET`), 415 built-in functions
+- **Apache Spark `v3.5.8`** (`5a48a37b2dbd7b51e3640cd1d947438459556cc6`): 12179 valid golden SQL queries from `sql-tests/results/*.sql.out` (290 `ParseException` negative tests excluded), 415 built-in functions
 
 ## 1. Corpus Parse & Transform Baseline
 
@@ -14,9 +14,7 @@ Generated automatically by `tools/stream_sql_inventory.py` against pinned upstre
 | `flink -> postgres` | Flink 1.20.6 -> Postgres | 1207 | 1207 | 100.0% |
 | `flink -> spark` | Flink 2.3.1 -> Spark | 1422 | 1422 | 100.0% |
 | `flink -> postgres` | Flink 2.3.1 -> Postgres | 1422 | 1422 | 100.0% |
-| `spark -> flink` | Spark (valid SELECT/DDL/DML) -> Flink | 9843 | 9957 | 98.9% |
-| `spark -> flink` | Spark (SELECT/DDL/DML) -> Flink | 9893 | 10007 | 98.9% |
-| `spark -> flink` | Spark (all) -> Flink | 9902 | 10661 | 92.9% |
+| `spark -> flink` | Spark 3.5.8 (valid golden) -> Flink | 12179 | 12179 | 100.0% |
 
 > Note: These numbers measure **parse + IR transform + target SQL render** coverage. Live row-for-row execution conformance against Flink, Spark, and PostgreSQL is tracked separately in Section 5.
 
@@ -137,30 +135,9 @@ Generated automatically by `tools/stream_sql_inventory.py` against pinned upstre
 
 **Zero parse/transform failures** on both Flink `release-1.20.6` (1,207/1,207) and Flink `release-2.3.1` (1,422/1,422)!
 
-### 3b. Apache Spark `v3.5.8` (`SELECT`/`DDL`/`DML` → `flink`)
+### 3b. Apache Spark `v3.5.8` (Valid Golden Queries → `flink`)
 
-| Rank | Count | Error Signature | Example File & Snippet |
-|---:|---:|---|---|
-| 1 | 6 | `expected ')' (near 'string')` | `transform.sql`: `SELECT a, b, decode(c, 'UTF-8'), d, e, f, g, h, i, j, k, l FROM ( SELECT TRANSFORM(a, b, c, d, e, f, g, h, i, ` |
-| 2 | 6 | `expected keyword 'SELECT' (near 'FORMAT')` | `transform.sql`: `SELECT TRANSFORM(a, b, c, null) ROW FORMAT DELIMITED FIELDS TERMINATED BY '@' LINES TERMINATED BY '\n' NULL DE` |
-| 3 | 3 | `expected identifier (near 'v')` | `identifier-clause.sql`: `CREATE OR REPLACE VIEW IDENTIFIER('v')(c1) AS VALUES(1)` |
-| 4 | 3 | `expected keyword 'SELECT' (near '12:11:10')` | `interval.sql`: `select interval '10-9' year to month '12:11:10' hour to second` |
-| 5 | 2 | `expected keyword 'SELECT' (near 'CLUSTERED')` | `describe.sql`: `CREATE TABLE t (a STRING, b INT, c STRING, d STRING) USING parquet OPTIONS (a '1', b '2', password 'password')` |
-| 6 | 2 | `near 'ROLLUP': expected keyword 'SELECT'` | `grouping_set.sql`: `SELECT a, b, c, count(d) FROM grouping GROUP BY WITH ROLLUP` |
-| 7 | 2 | `near 'CUBE': expected keyword 'SELECT'` | `grouping_set.sql`: `SELECT a, b, c, count(d) FROM grouping GROUP BY WITH CUBE` |
-| 8 | 2 | `expected identifier (near 'ta')` | `identifier-clause.sql`: `INSERT INTO IDENTIFIER('ta' \|\| 'b') VALUES(1)` |
-| 9 | 2 | `expected keyword 'SELECT' (near 'c1')` | `identifier-clause.sql`: `SELECT IDENTIFIER('abs')(c1) FROM VALUES(-1) AS T(c1)` |
-| 10 | 2 | `expected identifier (near 'a.b.c')` | `identifier-clause.sql`: `CREATE TABLE IDENTIFIER('a.b.c')(c1 INT) USING csv` |
-| 11 | 2 | `expected identifier (near 't2')` | `identifier-clause.sql`: `create table identifier('t2') using csv as (select my_col from (values (1), (2), (1) as (my_col)) group by 1)` |
-| 12 | 2 | `expected ')' (near '(')` | `identifier-clause.sql`: `SELECT T1.c1 FROM VALUES(1) AS T1(c1) JOIN VALUES(1) AS T2(c1) USING (IDENTIFIER('c1'))` |
-| 13 | 2 | `expected keyword 'SELECT' (near '.')` | `identifier-clause.sql`: `SELECT * FROM IDENTIFIER('s').IDENTIFIER('tab')` |
-| 14 | 2 | `expected SQL type name (near 'c1')` | `identifier-clause.sql`: `CREATE OR REPLACE VIEW v(IDENTIFIER('c1')) AS VALUES(1)` |
-| 15 | 2 | `expected keyword 'SELECT' (near '3')` | `interval.sql`: `select interval 4 month 2 weeks 3 microseconds * 1.5` |
-| 16 | 2 | `expected keyword 'SELECT' (near '9')` | `interval.sql`: `select interval 1 year 2 month 3 week 4 day 5 hour 6 minute 7 seconds 8 millisecond 9 microsecond` |
-| 17 | 2 | `expected keyword 'SELECT' (near '25')` | `interval.sql`: `select interval '30' year '25' month '-100' day '40' hour '80' minute '299.889987299' second` |
-| 18 | 2 | `expected keyword 'SELECT' (near '2-1')` | `interval.sql`: `select interval '10-9' year to month '2-1' year to month` |
-| 19 | 2 | `expected keyword 'SELECT' (near '1')` | `interval.sql`: `select interval '10-9' year to month '1' year` |
-| 20 | 2 | `near 'SORT': expected keyword 'SELECT'` | `order-by-ordinal.sql`: `select * from data sort by 1 desc` |
+**Zero parse/transform failures** on Apache Spark `v3.5.8` (12179/12179 = 100.0%)!
 
 ## 4. Built-in Function Inventory
 

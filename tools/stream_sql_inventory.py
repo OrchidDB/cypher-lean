@@ -107,6 +107,35 @@ def split_sql_statements(text: str):
     return stmts
 
 
+def extract_spark_golden_queries(spark_dir: Path):
+    """Extract (file, idx, sql) from Spark golden sql-tests/results/*.sql.out,
+    excluding statements whose golden output is `org.apache.spark.sql.catalyst.parser.ParseException`."""
+    res_dir = spark_dir / "sql/core/src/test/resources/sql-tests/results"
+    valid = []
+    neg_parse = 0
+    for p in sorted(res_dir.rglob("*.sql.out")):
+        rel = str(p.relative_to(res_dir))
+        try:
+            text = p.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        blocks = text.split("-- !query\n")[1:]
+        for idx, b in enumerate(blocks):
+            parts = b.split("-- !query schema\n", 1)
+            if len(parts) < 2:
+                continue
+            sql = parts[0].strip()
+            if not sql:
+                continue
+            out_parts = parts[1].split("-- !query output\n", 1)
+            out = out_parts[1] if len(out_parts) > 1 else ""
+            if "org.apache.spark.sql.catalyst.parser.ParseException" in out:
+                neg_parse += 1
+                continue
+            valid.append((rel, f"q_{idx}", sql))
+    return valid, neg_parse
+
+
 def extract_spark_queries(spark_dir: Path):
     """Extract (file, idx, sql) from Spark sql-tests/inputs/*.sql."""
     sql_dir = spark_dir / "sql/core/src/test/resources/sql-tests/inputs"
@@ -244,19 +273,11 @@ def main():
     flink2_cases = extract_flink_queries(flink2_dir)
     print(f"  -> {len(flink2_cases)} Flink 2.3.1 SQL queries across {len(set(c[0] for c in flink2_cases))} XML suites")
 
-    print("Extracting Spark SQL golden test corpus...")
-    spark_cases = extract_spark_queries(spark_dir)
+    print("Extracting Spark SQL golden test corpus (.sql.out, excl. ParseException negative tests)...")
+    spark_valid_cases, spark_neg_parse = extract_spark_golden_queries(spark_dir)
     if args.spark_limit > 0:
-        spark_cases = spark_cases[: args.spark_limit]
-    spark_select_cases = [
-        c for c in spark_cases
-        if re.match(r"^(WITH|SELECT|CREATE|INSERT|SET|\()\b", c[2].lstrip(), re.IGNORECASE)
-    ]
-    spark_valid_cases = [
-        c for c in spark_select_cases
-        if "negative" not in c[0].lower()
-    ]
-    print(f"  -> {len(spark_cases)} total Spark SQL statements ({len(spark_select_cases)} SELECT/DDL/DML, {len(spark_valid_cases)} excluding *-negative.sql)")
+        spark_valid_cases = spark_valid_cases[: args.spark_limit]
+    print(f"  -> {len(spark_valid_cases)} valid Spark SQL golden queries ({spark_neg_parse} ParseException negative tests excluded)")
 
     print("Extracting built-in function catalogs...")
     flink_fns = extract_flink_functions(flink_dir)
@@ -284,16 +305,8 @@ def main():
     res_f2_2p = audit_corpus("Flink 2.3.1 -> Postgres", "flink", "postgres", flink2_cases, args.workers)
     print(f"  -> {res_f2_2p['passed']}/{res_f2_2p['total']} ({pct(res_f2_2p['passed'], res_f2_2p['total'])})")
 
-    print("Auditing Spark (all statements) -> Flink ...")
-    res_s2f = audit_corpus("Spark (all) -> Flink", "spark", "flink", spark_cases, args.workers)
-    print(f"  -> {res_s2f['passed']}/{res_s2f['total']} ({pct(res_s2f['passed'], res_s2f['total'])})")
-
-    print("Auditing Spark (SELECT/DDL/DML subset) -> Flink ...")
-    res_s2f_dml = audit_corpus("Spark (SELECT/DDL/DML) -> Flink", "spark", "flink", spark_select_cases, args.workers)
-    print(f"  -> {res_s2f_dml['passed']}/{res_s2f_dml['total']} ({pct(res_s2f_dml['passed'], res_s2f_dml['total'])})")
-
-    print("Auditing Spark (valid SELECT/DDL/DML, excl. *-negative.sql) -> Flink ...")
-    res_s2f_valid = audit_corpus("Spark (valid SELECT/DDL/DML) -> Flink", "spark", "flink", spark_valid_cases, args.workers)
+    print("Auditing Spark 3.5.8 (valid golden queries) -> Flink ...")
+    res_s2f_valid = audit_corpus("Spark 3.5.8 (valid golden) -> Flink", "spark", "flink", spark_valid_cases, args.workers)
     print(f"  -> {res_s2f_valid['passed']}/{res_s2f_valid['total']} ({pct(res_s2f_valid['passed'], res_s2f_valid['total'])})")
 
     # Build Markdown report
@@ -302,12 +315,12 @@ def main():
     lines.append("Generated automatically by `tools/stream_sql_inventory.py` against pinned upstream corpora:\n")
     lines.append(f"- **Apache Flink `release-1.20.6`** (`{fetch_conformance.SOURCES['flink']['revision']}`): {len(flink_cases)} streaming planner SQL cases across {len(set(c[0] for c in flink_cases))} XML suites, {len(flink_fns)} built-in functions")
     lines.append(f"- **Apache Flink `release-2.3.1`** (`{fetch_conformance.SOURCES['flink2']['revision']}` — separate Flink 2.x track): {len(flink2_cases)} streaming planner SQL cases across {len(set(c[0] for c in flink2_cases))} XML suites, {len(flink2_fns)} built-in functions")
-    lines.append(f"- **Apache Spark `v3.5.8`** (`{fetch_conformance.SOURCES['spark']['revision']}`): {len(spark_cases)} golden SQL statements across {len(set(c[0] for c in spark_cases))} `.sql` files ({len(spark_select_cases)} `SELECT`/`WITH`/`CREATE`/`INSERT`/`SET`), {len(spark_fns)} built-in functions\n")
+    lines.append(f"- **Apache Spark `v3.5.8`** (`{fetch_conformance.SOURCES['spark']['revision']}`): {len(spark_valid_cases)} valid golden SQL queries from `sql-tests/results/*.sql.out` ({spark_neg_parse} `ParseException` negative tests excluded), {len(spark_fns)} built-in functions\n")
 
     lines.append("## 1. Corpus Parse & Transform Baseline\n")
     lines.append("| Track / Direction | Corpus | Passed | Total | Pass Rate |")
     lines.append("|---|---|---:|---:|---:|")
-    for r in [res_f2s, res_f2p, res_f2_2s, res_f2_2p, res_s2f_valid, res_s2f_dml, res_s2f]:
+    for r in [res_f2s, res_f2p, res_f2_2s, res_f2_2p, res_s2f_valid]:
         lines.append(f"| `{r['src']} -> {r['dst']}` | {r['name']} | {r['passed']} | {r['total']} | {pct(r['passed'], r['total'])} |")
     lines.append("")
     lines.append("> Note: These numbers measure **parse + IR transform + target SQL render** coverage. Live row-for-row execution conformance against Flink, Spark, and PostgreSQL is tracked separately in Section 5.\n")
@@ -342,15 +355,18 @@ def main():
                 lines.append(f"| {track} | {cnt} | `{safe_err}` | `{suite}`: `{safe_snip}` |")
         lines.append("")
 
-    lines.append("### 3b. Apache Spark `v3.5.8` (`SELECT`/`DDL`/`DML` → `flink`)\n")
-    lines.append("| Rank | Count | Error Signature | Example File & Snippet |")
-    lines.append("|---:|---:|---|---|")
-    for idx, (err, cnt) in enumerate(res_s2f_dml["err_counts"].most_common(20), 1):
-        suite, snip = res_s2f_dml["err_samples"][err]
-        safe_snip = snip.replace("|", "\\|").replace("`", "'")
-        safe_err = err.replace("|", "\\|")
-        lines.append(f"| {idx} | {cnt} | `{safe_err}` | `{suite}`: `{safe_snip}` |")
-    lines.append("")
+    lines.append("### 3b. Apache Spark `v3.5.8` (Valid Golden Queries → `flink`)\n")
+    if not res_s2f_valid["err_counts"]:
+        lines.append(f"**Zero parse/transform failures** on Apache Spark `v3.5.8` ({res_s2f_valid['passed']}/{res_s2f_valid['total']} = 100.0%)!\n")
+    else:
+        lines.append("| Rank | Count | Error Signature | Example File & Snippet |")
+        lines.append("|---:|---:|---|---|")
+        for idx, (err, cnt) in enumerate(res_s2f_valid["err_counts"].most_common(20), 1):
+            suite, snip = res_s2f_valid["err_samples"][err]
+            safe_snip = snip.replace("|", "\\|").replace("`", "'")
+            safe_err = err.replace("|", "\\|")
+            lines.append(f"| {idx} | {cnt} | `{safe_err}` | `{suite}`: `{safe_snip}` |")
+        lines.append("")
 
     lines.append("## 4. Built-in Function Inventory\n")
     explicitly_mapped = [
