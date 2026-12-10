@@ -1483,22 +1483,26 @@ private partial def elementsFrom (d : Dialect) (lvl pos : Nat) (first : Bool) (a
     pure (src ++ [s!"UNNEST({indices}) AS {a}(i)"], elementAt d arr s!"{a}.i")
 
 /-- Render `q`. `want` gives the column types a `UNION ALL` branch must produce. -/
-partial def renderSelect (d : Dialect) (m : Mapping) (outer : Stack) (want : Option (List VTy)) :
+partial def renderSelect (d : Dialect) (m : Mapping) (outer : Stack) (want : Option (List VTy))
+    (trackOrd : Bool := true) :
     Select → P Out
   | .unionAll names a b => do
-    let x ← renderSelect d m outer none a
-    let y ← renderSelect d m outer none b
+    let x ← renderSelect d m outer none trackOrd a
+    let y ← renderSelect d m outer none trackOrd b
     unless x.cols.length == names.length && y.cols.length == names.length do
       throw "UNION ALL branches differ in width"
     let tys := (x.cols.zip y.cols).map fun ((_, a), (_, b)) => merge a b
     let tys := match want with
       | some ws => (tys.zip ws).map fun (t, w) => merge t w
       | none => tys
-    let x ← renderSelect d m outer (some tys) a
-    let y ← renderSelect d m outer (some tys) b
+    let x ← renderSelect d m outer (some tys) trackOrd a
+    let y ← renderSelect d m outer (some tys) trackOrd b
     let branch := fun (o : Out) (tag : Nat) (rel : String) =>
       let cols := (o.cols.zip names).map fun ((n, _), out) => s!"{rel}.{ident n} AS {ident out}"
-      s!"SELECT {comma cols}, {ordConcat d (ordSingle d (intLit d tag)) s!"{rel}.{ordCol}"} AS {ordCol} FROM ({o.sql}) AS {rel}"
+      if trackOrd then
+        s!"SELECT {comma cols}, {ordConcat d (ordSingle d (intLit d tag)) s!"{rel}.{ordCol}"} AS {ordCol} FROM ({o.sql}) AS {rel}"
+      else
+        s!"SELECT {comma cols} FROM ({o.sql}) AS {rel}"
     pure ⟨s!"{branch x 1 "_ua"}\nUNION ALL\n{branch y 2 "_ub"}", names.zip tys⟩
   | .mk distinct items froms filters group order offset limit => do
     let lvl := outer.length
@@ -1512,9 +1516,9 @@ partial def renderSelect (d : Dialect) (m : Mapping) (outer : Stack) (want : Opt
       let here := outer ++ [level]
       match i with
       | .derived q => do
-        let o ← renderSelect d m outer none q
+        let o ← renderSelect d m outer none trackOrd q
         fromSql := fromSql ++ [s!"({o.sql}) AS {a}"]
-        ords := ords ++ [s!"{a}.{ordCol}"]
+        if trackOrd then ords := ords ++ [s!"{a}.{ordCol}"]
         level := level ++ [o.cols.map fun (n, t) => (n, ⟨s!"{a}.{ident n}", t⟩)]
       | .unnest e => do
         if d == .clickhouse && !fromSql.isEmpty then
@@ -1673,15 +1677,19 @@ partial def renderSelect (d : Dialect) (m : Mapping) (outer : Stack) (want : Opt
     let ord := if d == .sqlite then s!"({ord}) COLLATE CYPHER_ORD" else ord
     let rowOrd := if aggregated then s!"min({ord})" else ord
     let names := items.map (·.2)
-    let core := s!"SELECT\n  {String.intercalate ",\n  " projection},\n  {rowOrd} AS {ordCol}" ++
+    let selCols := if trackOrd then projection ++ [s!"{rowOrd} AS {ordCol}"] else projection
+    let core := s!"SELECT\n  {String.intercalate ",\n  " selCols}" ++
       fromClause ++
       (if wheres.isEmpty then "" else "\nWHERE " ++ String.intercalate " AND " wheres) ++ groupSql
     let cols := names.zip types
     -- DISTINCT keeps the first row of each set of equal rows.
     let core := if distinct then
-        let keys := comma ((List.range names.length).map (toString <| · + 1))
-        s!"SELECT {comma (names.map fun n => s!"_d.{ident n}")}, min(_d.{ordCol}) AS {ordCol} " ++
-          s!"FROM ({core}) AS _d GROUP BY {keys}"
+        if trackOrd then
+          let keys := comma ((List.range names.length).map (toString <| · + 1))
+          s!"SELECT {comma (names.map fun n => s!"_d.{ident n}")}, min(_d.{ordCol}) AS {ordCol} " ++
+            s!"FROM ({core}) AS _d GROUP BY {keys}"
+        else
+          s!"SELECT DISTINCT {comma (names.map fun n => s!"_d.{ident n}")} FROM ({core}) AS _d"
       else core
     if order.isEmpty && offset == 0 && limit.isNone then return ⟨core, cols⟩
     let mut terms := []
@@ -1689,16 +1697,22 @@ partial def renderSelect (d : Dialect) (m : Mapping) (outer : Stack) (want : Opt
       let some (n, t) := cols[i]? | throw "ORDER BY outside the projection"
       let keys ← orderKeys d ⟨s!"_o.{ident n}", t⟩
       terms := terms ++ keys.map fun k => s!"{k}{direction dir}{nullPlacement dir nulls}"
-    terms := terms ++ [s!"_o.{ordCol}{if d == .sqlite then " COLLATE CYPHER_ORD" else ""}"]
-    let window := comma terms
     let paging := match d with
       | .sqlite => [(limit.map (s!"LIMIT {·}")).getD (if offset == 0 then "" else "LIMIT -1"), if offset == 0 then "" else s!"OFFSET {offset}"]
       | .trino => [if offset == 0 then "" else s!"OFFSET {offset}", (limit.map (s!"LIMIT {·}")).getD ""]
       | _ => [(limit.map (s!"LIMIT {·}")).getD "", if offset == 0 then "" else s!"OFFSET {offset}"]
-    let sql := s!"SELECT {comma (names.map fun n => s!"_o.{ident n}")}, " ++
-      s!"{ordSingle d s!"row_number() OVER (ORDER BY {window})"} AS {ordCol}\nFROM ({core}) AS _o\nORDER BY {window}" ++
-      String.join (paging.filter (!·.isEmpty) |>.map ("\n" ++ ·))
-    pure ⟨sql, cols⟩
+    if trackOrd then
+      terms := terms ++ [s!"_o.{ordCol}{if d == .sqlite then " COLLATE CYPHER_ORD" else ""}"]
+      let window := comma terms
+      let sql := s!"SELECT {comma (names.map fun n => s!"_o.{ident n}")}, " ++
+        s!"{ordSingle d s!"row_number() OVER (ORDER BY {window})"} AS {ordCol}\nFROM ({core}) AS _o\nORDER BY {window}" ++
+        String.join (paging.filter (!·.isEmpty) |>.map ("\n" ++ ·))
+      pure ⟨sql, cols⟩
+    else
+      let orderSql := if terms.isEmpty then "" else "\nORDER BY " ++ comma terms
+      let pagingSql := String.join (paging.filter (!·.isEmpty) |>.map ("\n" ++ ·))
+      let sql := s!"SELECT {comma (names.map fun n => s!"_o.{ident n}")}\nFROM ({core}) AS _o{orderSql}{pagingSql}"
+      pure ⟨sql, cols⟩
 end
 
 -- MySQL deliberately uses scalar relational SQL, not the array-valued ordinal
@@ -1879,14 +1893,18 @@ end Portable
 /-- Render checked SQL IR as native SQL for `d`, or explain why it is outside the profile.
 With `fold`, closed temporal expressions are evaluated by Lean and emitted as constants;
 without it, every temporal value is computed by the engine or the query is rejected. -/
-def renderPortable (d : Dialect) (m : Mapping) (q : Select) (fold : Bool := true) : Except String String := do
+def renderPortable (d : Dialect) (m : Mapping) (q : Select) (fold : Bool := true)
+    (trackOrd : Bool := true) : Except String String := do
   if d == .mysql then return ← Portable.renderMySQL m q
   let run : Portable.P String := do
-    let o ← Portable.renderSelect d m [] none q
-    let top := "\"_top\""
-    let columns ← o.cols.mapM fun (n, t) => do
-      pure s!"{← Portable.result d ⟨s!"{top}.{Portable.ident n}", t⟩} AS {Portable.ident n}"
-    pure s!"SELECT\n  {String.intercalate ",\n  " columns}\nFROM ({o.sql}) AS {top}\nORDER BY {top}.\"#ord\"{if d == .sqlite then " COLLATE CYPHER_ORD" else ""}"
+    let o ← Portable.renderSelect d m [] none trackOrd q
+    if !trackOrd then
+      pure o.sql
+    else
+      let top := "\"_top\""
+      let columns ← o.cols.mapM fun (n, t) => do
+        pure s!"{← Portable.result d ⟨s!"{top}.{Portable.ident n}", t⟩} AS {Portable.ident n}"
+      pure s!"SELECT\n  {String.intercalate ",\n  " columns}\nFROM ({o.sql}) AS {top}\nORDER BY {top}.\"#ord\"{if d == .sqlite then " COLLATE CYPHER_ORD" else ""}"
   return d.finishSql (← (run.run fold).run' 0)
 
 end CypherLean.Sql

@@ -482,6 +482,7 @@ def renderUnifiedBatchSql (dialect : Sql.Dialect) (m : Mapping) (p : GraphIR.Pla
   if dialect == .postgres then
     Sql.renderPostgres m optSql
   else
-    Sql.renderPortable dialect m optSql
+    let trackOrd := p.policy.language == .cypher
+    Sql.renderPortable dialect m optSql true trackOrd
 
 end CypherLean.Unified
