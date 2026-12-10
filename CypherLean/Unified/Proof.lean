@@ -63,6 +63,7 @@ theorem lowerUnified_graph_exact (m : Mapping) (p : GraphIR.Plan)
 
 /-- Exact relational semantics preservation of `optimizeGeneralSql` on every valid database. -/
 theorem optimizeGeneralSql_sound {α : Type} [Scalar α] [DecidableEq α]
+    (hlaws : Sql.RangeOrderLaws α)
     (m : Mapping) (db : Tables α) (hv : ValidDb m db) (href : RefIntegrity m db)
     (hnn : NotNullDb m db) (hchk : Sql.CheckDb m db) (choice : Sql.PlanChoice) (q : Sql.Select) :
     Sql.evalQuery db (optimizeGeneralSql m choice q) = Sql.evalQuery db q := by
@@ -70,12 +71,13 @@ theorem optimizeGeneralSql_sound {α : Type} [Scalar α] [DecidableEq α]
   rw [Sql.pruneUnionAndJoinCols_sound, Sql.pushFilterIntoDerived_sound,
       Sql.batch810Passes_sound m db hv hnn,
       Sql.optimizeUnchecked_correct m db hv href hnn choice (Sql.checkConstraintFold m (Sql.batch67Passes q)),
-      Sql.checkConstraintFold_sound m db hnn hchk (Sql.batch67Passes q)]
+      Sql.checkConstraintFold_sound hlaws m db hnn hchk (Sql.batch67Passes q)]
   exact Sql.batch67Passes_sound db q
 
 /-- `lowerAndOptimizeUnified` preserves exact SQL evaluation semantics of `lowerUnified`
 on every valid database. -/
 theorem lowerAndOptimizeUnified_preserves_lowerUnified {α : Type} [Scalar α] [DecidableEq α]
+    (hlaws : Sql.RangeOrderLaws α)
     (m : Mapping) (db : Tables α) (hv : ValidDb m db) (href : RefIntegrity m db)
     (hnn : NotNullDb m db) (hchk : Sql.CheckDb m db) (choice : Sql.PlanChoice) (p : GraphIR.Plan)
     (q qOpt : Sql.Select)
@@ -84,6 +86,6 @@ theorem lowerAndOptimizeUnified_preserves_lowerUnified {α : Type} [Scalar α] [
     Sql.evalQuery db qOpt = Sql.evalQuery db q := by
   simp only [lowerAndOptimizeUnified, hLow, bind_ok, pure_ok, Except.ok.injEq] at hOpt
   obtain ⟨_, rfl, rfl⟩ := hOpt
-  exact optimizeGeneralSql_sound m db hv href hnn hchk choice q
+  exact optimizeGeneralSql_sound hlaws m db hv href hnn hchk choice q
 
 end CypherLean.Unified.Proof
