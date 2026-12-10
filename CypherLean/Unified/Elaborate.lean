@@ -46,6 +46,15 @@ def streamDialectToLanguage : StreamSql.Dialect → GraphIR.Language
   | .snowflake => .snowflake
   | .bigquery => .bigquery
   | .polars => .polars
+  | .risingwave => .risingwave
+  | .materialize => .materialize
+  | .redshift => .redshift
+  | .fabric => .fabric
+  | .databricks => .databricks
+  | .starrocks => .starrocks
+  | .doris => .doris
+  | .athena => .athena
+  | .teradata => .teradata
 
 def sqlTypeToTy : StreamSql.SqlType → Ty
   | .boolean => .boolean

@@ -10,7 +10,7 @@
 
 | Capability | Summary |
 |---|---|
-| **Unified Graph + Streaming + SQL IR** | Compiles **openCypher**, **Gremlin**, **SPARQL 1.1**, and **13 SQL/streaming dialects** (**PostgreSQL**, **DuckDB**, **Trino**, **Spark SQL**, **Spark Structured Streaming**, **Flink SQL**, **ksqlDB**, **ClickHouse**, **MySQL**, **SQLite**, **Snowflake**, **BigQuery**, **Polars**) into one algebraic IR (`GraphIR.Plan`) with bidirectional lowering to `Sql.Select` and lifting back to Streaming or native Cypher. |
+| **Unified Graph + Streaming + SQL IR** | Compiles **openCypher**, **Gremlin**, **SPARQL 1.1**, and **22 SQL/streaming dialects** (**PostgreSQL**, **DuckDB**, **Trino**, **Spark SQL**, **Spark Structured Streaming**, **Flink SQL**, **ksqlDB**, **ClickHouse**, **MySQL**, **SQLite**, **Snowflake**, **BigQuery**, **Polars**, **RisingWave**, **Materialize**, **Redshift**, **Microsoft Fabric**, **Databricks**, **StarRocks**, **Apache Doris**, **AWS Athena**, **Teradata**) into one algebraic IR (`GraphIR.Plan`) with bidirectional lowering to `Sql.Select` and lifting back to Streaming or native Cypher. |
 | **Verified Relational & Columnar Optimizer** | 76 verified passes — join elimination, outer-to-inner, subquery decorrelation, magic sets, recursive CTE pushdown, window/top-N rewrites, two-phase aggregation, skew salting, derived-table filter pushdown, `NOT NULL`/`PK` folding, and union/join column pruning (`optimizeGeneralSql_sound`, 0 `sorry`). |
 | **Schema & Constraint Harvesting** | Consumes DDL from any SQL dialect (`--harvest-schema <dialect>` or auto-detected `.sql` schema in `--unified`) to harvest `PRIMARY KEY`, `UNIQUE`, `FOREIGN KEY`, `NOT NULL`, `CHECK`, `CLUSTER`/`ORDER BY`, `PARTITION BY`, and ClickHouse `ENGINE`/`Nullable`/`LowCardinality` into the unified `Mapping` to drive optimizer rewrites and graph lifting. |
 | **Cross-Platform DML Conversion** | Automatically converts `INSERT`, `UPDATE`, `UPDATE ... FROM`, `MERGE`, `DELETE`, `DELETE ... USING`, and ClickHouse `ALTER TABLE ... UPDATE/DELETE` across all 10 SQL platforms (PostgreSQL, DuckDB, Trino, Spark, ClickHouse, MySQL, SQLite, Snowflake, BigQuery, Polars). |
@@ -61,18 +61,21 @@ flowchart LR
 
 ## Conformance Summary
 
-**35,834 / 35,834 (100.00%)** upstream queries parsed across 9 engines + live differential execution:
+**38,739 / 38,739 (100.00%)** upstream queries parsed across 18+ engines + live differential execution:
 
 | Suite / Corpus | Engine(s) | Result |
 |---|---|---:|
 | Apache Flink `release-1.20.6` & `release-2.3.1` | Flink SQL | **2,629 / 2,629 (100.0%)** |
 | Confluent `confluentinc/ksql` functional + SQL | ksqlDB | **3,620 / 3,620 (100.0%)** |
-| Apache Spark `v3.5.8` golden SQL | Spark SQL | **12,179 / 12,179 (100.0%)** |
+| Apache Spark `v3.5.8` golden SQL + `sqlglot` | Spark SQL · Databricks | **12,689 / 12,689 (100.0%)** |
 | Google `zetasql` compliance + `sqlglot` + `sqlparser-rs` | BigQuery / GoogleSQL | **13,206 / 13,206 (100.0%)** |
 | `sqlglot` + `sqlparser-rs` | Snowflake | **1,737 / 1,737 (100.0%)** |
 | `pola-rs/polars` `tests/unit/sql` | Polars | **1,139 / 1,139 (100.0%)** |
+| `sqlglot` + `sqlparser-rs` | PostgreSQL · Redshift · Materialize · RisingWave | **841 / 841 (100.0%)** |
+| `sqlglot` | MySQL · StarRocks · Doris | **811 / 811 (100.0%)** |
 | `sqlglot` + `sqlparser-rs` | DuckDB | **754 / 754 (100.0%)** |
 | `sqlglot` + `sqlparser-rs` | ClickHouse | **570 / 570 (100.0%)** |
+| `sqlglot` | SQLite · Trino · Athena · Teradata · Fabric | **743 / 743 (100.0%)** |
 | Live 3-way differential execution (`stream_sql_equiv.py`) | Flink == Spark == PG 16 | **16 / 16 (100.0%)** |
 | Snowflake / BigQuery / Polars E2E (`conformance_snowflake_bq_polars.py`) | Live Polars + `sqlglot` | **42 / 42 (100.0%)** |
 | Schema harvest + DML + Columnar opt (`conformance_schema_dml_columnar.py`) | All 10 SQL targets | **39 / 39 (100.0%)** |

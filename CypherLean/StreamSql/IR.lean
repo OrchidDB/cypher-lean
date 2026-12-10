@@ -38,6 +38,15 @@ inductive Dialect where
   | snowflake
   | bigquery
   | polars
+  | risingwave
+  | materialize
+  | redshift
+  | fabric
+  | databricks
+  | starrocks
+  | doris
+  | athena
+  | teradata
   deriving BEq, Repr, DecidableEq, Inhabited
 
 def Dialect.ofString? (s : String) : Option Dialect :=
@@ -55,6 +64,15 @@ def Dialect.ofString? (s : String) : Option Dialect :=
   | "snowflake" => some .snowflake
   | "bigquery" | "bq" => some .bigquery
   | "polars" => some .polars
+  | "risingwave" | "rw" => some .risingwave
+  | "materialize" | "mz" => some .materialize
+  | "redshift" => some .redshift
+  | "fabric" | "tsql" | "mssql" | "sqlserver" => some .fabric
+  | "databricks" | "dbx" => some .databricks
+  | "starrocks" => some .starrocks
+  | "doris" => some .doris
+  | "athena" => some .athena
+  | "teradata" | "td" => some .teradata
   | _ => none
 
 def Dialect.toString : Dialect → String
@@ -71,12 +89,22 @@ def Dialect.toString : Dialect → String
   | .snowflake => "snowflake"
   | .bigquery => "bigquery"
   | .polars => "polars"
+  | .risingwave => "risingwave"
+  | .materialize => "materialize"
+  | .redshift => "redshift"
+  | .fabric => "fabric"
+  | .databricks => "databricks"
+  | .starrocks => "starrocks"
+  | .doris => "doris"
+  | .athena => "athena"
+  | .teradata => "teradata"
 
 def Dialect.isSpark (d : Dialect) : Bool :=
-  d == .spark || d == .sparkStreaming
+  d == .spark || d == .sparkStreaming || d == .databricks
 
 def Dialect.usesBackticks (d : Dialect) : Bool :=
-  d == .flink || d == .spark || d == .sparkStreaming || d == .ksql || d == .mysql || d == .clickhouse || d == .bigquery
+  d == .flink || d == .spark || d == .sparkStreaming || d == .databricks || d == .ksql ||
+  d == .mysql || d == .starrocks || d == .doris || d == .clickhouse || d == .bigquery
 
 /-- Structured SQL interval literal (e.g. `INTERVAL '5' MINUTE` or `INTERVAL 5 MINUTES`). -/
 inductive IntervalUnit where
