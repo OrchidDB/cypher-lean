@@ -293,4 +293,26 @@ def main : IO Unit := do
     let outSql ← assertOk s!"P8 render {label}" (renderUnifiedBatchSql dstD mCase pCase)
     IO.println s!"[{label}]\n{outSql}\n"
 
-  IO.println "ALL 8 UNIFIED IR PERMUTATIONS PASSED!"
+  -- =========================================================================
+  -- PERMUTATION 9: ksqlDB <-> Flink SQL <-> Spark Streaming <-> PostgreSQL
+  -- =========================================================================
+  sectionHeader "PERMUTATION 9: ksqlDB <-> Flink SQL <-> Spark Streaming <-> PostgreSQL"
+  let ksqlWin := "
+    SELECT person_id, COUNT(*) AS tx_cnt, SUM(amount) AS total_amt
+    FROM tx_events
+    WINDOW TUMBLING (SIZE 5 MINUTES)
+    WHERE amount > 100
+    GROUP BY person_id
+    EMIT CHANGES
+  "
+  let (mK, pK) ← assertOk "P9 elaborate ksqlDB" (parseAndElaborateStreamSql .ksql ksqlWin unifiedMapping)
+  let kToFlink ← assertOk "P9 ksql -> Flink" (renderUnifiedFlink mK pK)
+  let kToSparkS ← assertOk "P9 ksql -> Spark Streaming" (renderUnifiedSparkStreaming pK.root)
+  let kToKsql ← assertOk "P9 ksql -> ksqlDB" (renderUnifiedKsql pK.root)
+  let kToPg ← assertOk "P9 ksql -> Postgres" (renderUnifiedBatchSql .postgres mK pK)
+  IO.println s!"[ksqlDB -> Flink SQL]\n{kToFlink}\n"
+  IO.println s!"[ksqlDB -> Spark Structured Streaming]\n{kToSparkS}\n"
+  IO.println s!"[ksqlDB -> ksqlDB]\n{kToKsql}\n"
+  IO.println s!"[ksqlDB -> PostgreSQL Batch]\n{kToPg}\n"
+
+  IO.println "ALL 9 UNIFIED IR PERMUTATIONS PASSED!"

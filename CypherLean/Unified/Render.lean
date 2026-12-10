@@ -472,6 +472,64 @@ partial def renderUnifiedSparkStreaming (n : GraphIR.Node) : Except String Strin
     pure s!"SELECT *\nFROM {lSql} _l\n{jkw} {rSql} _r\n  ON {onStr}"
   | other => renderStreamNodeFlink other
 
+/-- Render a streaming unified `GraphIR.Plan` directly to native Confluent ksqlDB SQL
+(`WINDOW TUMBLING/HOPPING/SESSION (...)`, `EMIT CHANGES`). -/
+partial def renderUnifiedKsql (n : GraphIR.Node) : Except String String := do
+  match n with
+  | .graphReturn _ _ inp => renderUnifiedKsql inp
+  | .tableScan tbl _ => pure s!"SELECT * FROM {tbl} EMIT CHANGES"
+  | .graphFilter cond inp =>
+    match inp with
+    | .tableScan tbl _ => pure s!"SELECT * FROM {tbl} WHERE {renderGraphExpr true cond} EMIT CHANGES"
+    | _ => pure s!"SELECT * FROM ({← renderUnifiedKsql inp}) WHERE {renderGraphExpr true cond} EMIT CHANGES"
+  | .graphProject _ items _ inp =>
+    let sel := String.intercalate ", " (items.map fun it => s!"{renderGraphExpr true it.expr} AS {it.alias}")
+    match inp with
+    | .tableScan tbl _ => pure s!"SELECT {sel} FROM {tbl} EMIT CHANGES"
+    | .graphFilter cond (.tableScan tbl _) =>
+      pure s!"SELECT {sel}\nFROM {tbl}\nWHERE {renderGraphExpr true cond}\nEMIT CHANGES"
+    | _ => pure s!"SELECT {sel} FROM ({← renderUnifiedKsql inp}) EMIT CHANGES"
+  | .streamWindowAgg inp _ spec grp aggs =>
+    let (srcTbl, whereClause) ← match inp with
+      | .tableScan tbl _ => pure (tbl, "")
+      | .graphFilter cond (.tableScan tbl _) => pure (tbl, s!"\nWHERE {renderGraphExpr true cond}")
+      | _ => pure (s!"({← renderUnifiedKsql inp})", "")
+    let winClause := match spec with
+      | .tumble sz => s!"WINDOW TUMBLING (SIZE {formatDurationMs sz})"
+      | .hop sl sz => s!"WINDOW HOPPING (SIZE {formatDurationMs sz}, ADVANCE BY {formatDurationMs sl})"
+      | .cumulate st sz => s!"WINDOW HOPPING (SIZE {formatDurationMs sz}, ADVANCE BY {formatDurationMs st})"
+      | .session gap => s!"WINDOW SESSION ({formatDurationMs gap})"
+    let gkSel := grp.map fun it => s!"{renderGraphExpr true it.expr} AS {it.alias}"
+    let gkGb := grp.map fun it => renderGraphExpr true it.expr
+    let aggSel := aggs.map (renderAggCall true)
+    let sel := String.intercalate ", " (["WINDOWSTART AS window_start", "WINDOWEND AS window_end"] ++ gkSel ++ aggSel)
+    let gb := if gkGb.isEmpty then "" else s!"\nGROUP BY {String.intercalate ", " gkGb}"
+    pure s!"SELECT {sel}\nFROM {srcTbl}\n{winClause}{whereClause}{gb}\nEMIT CHANGES"
+  | .graphAggregate grp aggs _ inp =>
+    let (srcTbl, whereClause) ← match inp with
+      | .tableScan tbl _ => pure (tbl, "")
+      | .graphFilter cond (.tableScan tbl _) => pure (tbl, s!"\nWHERE {renderGraphExpr true cond}")
+      | _ => pure (s!"({← renderUnifiedKsql inp})", "")
+    let gkSel := grp.map fun it => s!"{renderGraphExpr true it.expr} AS {it.alias}"
+    let aggSel := aggs.map (renderAggCall true)
+    let sel := String.intercalate ", " (gkSel ++ aggSel)
+    let gb := String.intercalate ", " (grp.map fun it => renderGraphExpr true it.expr)
+    pure (s!"SELECT {sel}\nFROM {srcTbl}{whereClause}" ++ (if gb.isEmpty then "" else s!"\nGROUP BY {gb}") ++ "\nEMIT CHANGES")
+  | .streamTemporalJoin isLeft probe build _ pks bks extraOn _ _ =>
+    let pSql ← match probe with | .tableScan t _ => pure t | _ => pure s!"({← renderUnifiedKsql probe})"
+    let bSql ← match build with | .tableScan t _ => pure t | _ => pure s!"({← renderUnifiedKsql build})"
+    let jkw := if isLeft then "LEFT JOIN" else "JOIN"
+    let keyConds := (pks.zip bks).map fun (pe, bk) => s!"{renderGraphExpr true pe} = build.{bk}"
+    let onStr := String.intercalate " AND " (keyConds ++ extraOn.map (renderGraphExpr true))
+    pure s!"SELECT *\nFROM {pSql} probe\n{jkw} {bSql} build\n  ON {onStr}\nEMIT CHANGES"
+  | .streamJoin isLeft l r onPreds _ _ =>
+    let lSql ← match l with | .tableScan t _ => pure t | _ => pure s!"({← renderUnifiedKsql l})"
+    let rSql ← match r with | .tableScan t _ => pure t | _ => pure s!"({← renderUnifiedKsql r})"
+    let jkw := if isLeft then "LEFT JOIN" else "JOIN"
+    let onStr := if onPreds.isEmpty then "TRUE" else String.intercalate " AND " (onPreds.map (renderGraphExpr true))
+    pure s!"SELECT *\nFROM {lSql} _l\n{jkw} {rSql} _r\n  ON {onStr}\nEMIT CHANGES"
+  | other => renderStreamNodeFlink other
+
 /-! ## 4. Lower to `Sql.Select` → Optimize (`Optimize/Pipeline.lean`) → Render Batch SQL -/
 
 /-- Lower a unified `GraphIR.Plan` to `Sql.Select`, run `Sql.optimizeFor`, and render to

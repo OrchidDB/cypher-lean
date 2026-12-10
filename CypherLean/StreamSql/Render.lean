@@ -59,6 +59,9 @@ def renderInterval (d : Dialect) (iv : IntervalLit) : String :=
   let sign := if iv.negative then "-" else ""
   match d with
   | .flink => s!"INTERVAL '{sign}{iv.amount}' {unitSingular iv.unit}"
+  | .ksql =>
+    let u := if iv.amount == 1 then unitSingular iv.unit else unitPlural iv.unit
+    s!"{sign}{iv.amount} {u}"
   | .spark | .sparkStreaming =>
     let u := if iv.amount == 1 then unitSingular iv.unit else unitPlural iv.unit
     s!"INTERVAL {sign}{iv.amount} {u}"
@@ -81,7 +84,7 @@ partial def renderSqlType (d : Dialect) : SqlType → String
   | .varchar (some n) => match d with | .bigquery => "STRING" | _ => s!"VARCHAR({n})"
   | .bytes =>
     match d with
-    | .flink => "BYTES"
+    | .flink | .ksql => "BYTES"
     | .spark | .sparkStreaming => "BINARY"
     | _ => "BYTEA"
   | .date => "DATE"
@@ -111,6 +114,9 @@ partial def renderSqlType (d : Dialect) : SqlType → String
       s!"ROW<{fs}>"
     | .spark | .sparkStreaming =>
       let fs := String.intercalate ", " (fields.map fun (n, t) => s!"{quoteIdent d n}: {renderSqlType d t}")
+      s!"STRUCT<{fs}>"
+    | .ksql =>
+      let fs := String.intercalate ", " (fields.map fun (n, t) => s!"{quoteIdent d n} {renderSqlType d t}")
       s!"STRUCT<{fs}>"
     | _ => "JSONB"
   | .raw name => name
@@ -495,10 +501,14 @@ private def renderCreateTable (d : Dialect) (ct : CreateTableStmt) : String :=
     | _, _ => ""
   let partStr := if ct.partitionBy.isEmpty then ""
     else s!"\nPARTITIONED BY ({String.intercalate ", " (ct.partitionBy.map (quoteIdent d))})"
-  let withStr := if ct.withOptions.isEmpty then ""
+  let withStr := if ct.withOptions.isEmpty then
+      if d == .ksql then s!"\nWITH (KAFKA_TOPIC = '{ct.name}', VALUE_FORMAT = 'JSON')" else ""
     else if d == .sparkStreaming then
       let kvs := String.intercalate ", " (ct.withOptions.map fun (k, v) => s!"'{k}' = '{v}'")
       s!"\nOPTIONS ({kvs})"
+    else if d == .ksql then
+      let kvs := String.intercalate ", " (ct.withOptions.map fun (k, v) => s!"{k.toUpper} = '{v}'")
+      s!"\nWITH ({kvs})"
     else
       let kvs := String.intercalate ",\n  " (ct.withOptions.map fun (k, v) => s!"'{k}' = '{v}'")
       s!"\nWITH (\n  {kvs}\n)"
@@ -509,7 +519,8 @@ private def renderCreateTable (d : Dialect) (ct : CreateTableStmt) : String :=
   let asStr := match ct.asQuery? with
     | some q => s!"\nAS\n{renderQuery d q}"
     | none => ""
-  s!"CREATE {orRep}{temp}TABLE {ine}{quoteDotted d ct.name}{body}{usingStr}{partStr}{withStr}{tblPropsStr}{asStr}"
+  let objKw := if d == .ksql && ct.primaryKey.isEmpty then "STREAM" else "TABLE"
+  s!"CREATE {orRep}{temp}{objKw} {ine}{quoteDotted d ct.name}{body}{usingStr}{partStr}{withStr}{tblPropsStr}{asStr}"
 
 private def renderCreateView (d : Dialect) (cv : CreateViewStmt) : String :=
   let orRep := if cv.orReplace && d != .flink then "OR REPLACE " else ""
@@ -565,6 +576,7 @@ def renderScript (d : Dialect) (script : Script) : String :=
 
 def renderFlink (script : Script) : String := renderScript .flink script
 def renderSpark (script : Script) : String := renderScript .spark script
+def renderKsql (script : Script) : String := renderScript .ksql script
 def renderPostgres (script : Script) : String := renderScript .postgres script
 
 def renderFlinkQuery (q : Query) : String := renderQuery .flink q

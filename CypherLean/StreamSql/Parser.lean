@@ -62,19 +62,19 @@ private partial def scanHint (cs : Array Char) (i : Nat) (acc : List Char) :
   else
     scanHint cs (i + 1) (cs[i]! :: acc)
 
-private partial def scanString (cs : Array Char) (i : Nat) (acc : List Char) :
+private partial def scanString (backslashEscape : Bool) (cs : Array Char) (i : Nat) (acc : List Char) :
     Except String (String × Nat) := do
   if i >= cs.size then throw "unterminated string literal"
   let c := cs[i]!
   if c == '\'' then
     if i + 1 < cs.size && cs[i + 1]! == '\'' then
-      scanString cs (i + 2) ('\'' :: acc)
+      scanString backslashEscape cs (i + 2) ('\'' :: acc)
     else
       pure (String.mk acc.reverse, i + 1)
-  else if c == '\\' && i + 1 < cs.size && (cs[i + 1]! == '\\' || cs[i + 1]! == '\'') then
-    scanString cs (i + 2) (cs[i + 1]! :: acc)
+  else if backslashEscape && c == '\\' && i + 1 < cs.size && (cs[i + 1]! == '\\' || cs[i + 1]! == '\'') then
+    scanString backslashEscape cs (i + 2) (cs[i + 1]! :: acc)
   else
-    scanString cs (i + 1) (c :: acc)
+    scanString backslashEscape cs (i + 1) (c :: acc)
 
 private partial def scanQuotedIdent (cs : Array Char) (quote : Char) (i : Nat) (acc : List Char) :
     Except String (String × Nat) := do
@@ -111,21 +111,21 @@ private partial def scanDollarString (cs : Array Char) (tag : String) (i : Nat) 
   else
     scanDollarString cs tag (i + 1) (cs[i]! :: acc)
 
-private partial def tokenizeLoop (hashComments : Bool) (cs : Array Char) (i : Nat) (acc : Array Tok) :
+private partial def tokenizeLoop (hashComments backslashEscape : Bool) (cs : Array Char) (i : Nat) (acc : Array Tok) :
     Except String (Array Tok) := do
   if i >= cs.size then
     return acc.push { kind := .eof, text := "", pos := i }
   let c := cs[i]!
   if c.isWhitespace then
-    tokenizeLoop hashComments cs (i + 1) acc
+    tokenizeLoop hashComments backslashEscape cs (i + 1) acc
   else if c == '-' && i + 1 < cs.size && cs[i + 1]! == '-' then
     let mut j := i + 2
     while j < cs.size && cs[j]! != '\n' do j := j + 1
-    tokenizeLoop hashComments cs j acc
+    tokenizeLoop hashComments backslashEscape cs j acc
   else if c == '#' && (i + 1 >= cs.size || (cs[i + 1]! != '>' && !cs[i + 1]!.isDigit && (hashComments || i == 0 || cs[i - 1]! == '\n' || !isIdentStart cs[i + 1]!))) then
     let mut j := i + 1
     while j < cs.size && cs[j]! != '\n' do j := j + 1
-    tokenizeLoop hashComments cs j acc
+    tokenizeLoop hashComments backslashEscape cs j acc
   else if c == '@' && i + 1 < cs.size && cs[i + 1]! == '{' then
     -- GoogleSQL query hint `@{ key = val, ... }`
     let mut j := i + 2
@@ -134,28 +134,29 @@ private partial def tokenizeLoop (hashComments : Bool) (cs : Array Char) (i : Na
       if cs[j]! == '{' then depth := depth + 1
       else if cs[j]! == '}' then depth := depth - 1
       j := j + 1
-    tokenizeLoop hashComments cs j acc
+    tokenizeLoop hashComments backslashEscape cs j acc
   else if c == '/' && i + 1 < cs.size && cs[i + 1]! == '*' then
     if i + 2 < cs.size && cs[i + 2]! == '+' then
       let (body, next) ← scanHint cs (i + 3) []
-      tokenizeLoop hashComments cs next (acc.push { kind := .hint, text := body, pos := i })
+      tokenizeLoop hashComments backslashEscape cs next (acc.push { kind := .hint, text := body, pos := i })
     else
       let next ← skipBlockComment cs (i + 2)
-      tokenizeLoop hashComments cs next acc
-  else if c == '\'' && i + 2 < cs.size && cs[i + 1]! == '\'' && cs[i + 2]! == '\'' then
+      tokenizeLoop hashComments backslashEscape cs next acc
+  else if c == '\'' && i + 2 < cs.size && cs[i + 1]! == '\'' && cs[i + 2]! == '\'' &&
+          !(i + 3 < cs.size && cs[i + 3]! == '\'' && (i + 4 >= cs.size || cs[i + 4]! != '\'')) then
     let (s, next) ← scanTripleString cs '\'' (i + 3) []
-    tokenizeLoop hashComments cs next (acc.push { kind := .str, text := s, pos := i })
+    tokenizeLoop hashComments backslashEscape cs next (acc.push { kind := .str, text := s, pos := i })
   else if c == '"' && i + 2 < cs.size && cs[i + 1]! == '"' && cs[i + 2]! == '"' then
     let (s, next) ← scanTripleString cs '"' (i + 3) []
-    tokenizeLoop hashComments cs next (acc.push { kind := .str, text := s, pos := i })
+    tokenizeLoop hashComments backslashEscape cs next (acc.push { kind := .str, text := s, pos := i })
   else if c == '\'' then
-    let (s, next) ← scanString cs (i + 1) []
-    tokenizeLoop hashComments cs next (acc.push { kind := .str, text := s, pos := i })
+    let (s, next) ← scanString backslashEscape cs (i + 1) []
+    tokenizeLoop hashComments backslashEscape cs next (acc.push { kind := .str, text := s, pos := i })
   else if c == '`' || c == '"' then
     match scanQuotedIdent cs c (i + 1) [] with
-    | .ok (s, next) => tokenizeLoop hashComments cs next (acc.push { kind := .qident, text := s, pos := i })
+    | .ok (s, next) => tokenizeLoop hashComments backslashEscape cs next (acc.push { kind := .qident, text := s, pos := i })
     | .error _ =>
-      if c == '"' then tokenizeLoop hashComments cs (i + 1) (acc.push { kind := .sym, text := "\"", pos := i })
+      if c == '"' then tokenizeLoop hashComments backslashEscape cs (i + 1) (acc.push { kind := .sym, text := "\"", pos := i })
       else throw s!"unterminated {c} quoted identifier"
   else if (c == 'X' || c == 'x' || c == 'R' || c == 'r' || c == 'B' || c == 'b' || c == 'E' || c == 'e') &&
           i + 1 < cs.size && (cs[i + 1]! == '\'' || cs[i + 1]! == '"') then
@@ -164,29 +165,29 @@ private partial def tokenizeLoop (hashComments : Bool) (cs : Array Char) (i : Na
     let isFourQuotes := i + 4 < cs.size && cs[i + 2]! == q && cs[i + 3]! == q && cs[i + 4]! == q && (i + 5 >= cs.size || cs[i + 5]! != q)
     if !isFourQuotes && i + 3 < cs.size && cs[i + 2]! == q && cs[i + 3]! == q then
       let (s, next) ← scanTripleString cs q (i + 4) []
-      tokenizeLoop hashComments cs next (acc.push { kind := .str, text := s, pos := i })
+      tokenizeLoop hashComments backslashEscape cs next (acc.push { kind := .str, text := s, pos := i })
     else if q == '\'' then
-      let (s, next) ← scanString cs (i + 2) []
-      tokenizeLoop hashComments cs next (acc.push { kind := .str, text := s, pos := i })
+      let (s, next) ← scanString backslashEscape cs (i + 2) []
+      tokenizeLoop hashComments backslashEscape cs next (acc.push { kind := .str, text := s, pos := i })
     else
       let (s, next) ← scanQuotedIdent cs '"' (i + 2) []
-      tokenizeLoop hashComments cs next (acc.push { kind := .str, text := s, pos := i })
+      tokenizeLoop hashComments backslashEscape cs next (acc.push { kind := .str, text := s, pos := i })
   else if ((c == 'R' || c == 'r') && i + 2 < cs.size && (cs[i + 1]! == 'B' || cs[i + 1]! == 'b') ||
            (c == 'B' || c == 'b') && i + 2 < cs.size && (cs[i + 1]! == 'R' || cs[i + 1]! == 'r')) &&
           (cs[i + 2]! == '\'' || cs[i + 2]! == '"') then
     let q := cs[i + 2]!
     if i + 4 < cs.size && cs[i + 3]! == q && cs[i + 4]! == q then
       let (s, next) ← scanTripleString cs q (i + 5) []
-      tokenizeLoop hashComments cs next (acc.push { kind := .str, text := s, pos := i })
+      tokenizeLoop hashComments backslashEscape cs next (acc.push { kind := .str, text := s, pos := i })
     else if q == '\'' then
-      let (s, next) ← scanString cs (i + 3) []
-      tokenizeLoop hashComments cs next (acc.push { kind := .str, text := s, pos := i })
+      let (s, next) ← scanString backslashEscape cs (i + 3) []
+      tokenizeLoop hashComments backslashEscape cs next (acc.push { kind := .str, text := s, pos := i })
     else
       let (s, next) ← scanQuotedIdent cs '"' (i + 3) []
-      tokenizeLoop hashComments cs next (acc.push { kind := .str, text := s, pos := i })
+      tokenizeLoop hashComments backslashEscape cs next (acc.push { kind := .str, text := s, pos := i })
   else if c == '$' && i + 1 < cs.size && cs[i + 1]! == '$' then
     let (s, next) ← scanDollarString cs "" (i + 2) []
-    tokenizeLoop hashComments cs next (acc.push { kind := .str, text := s, pos := i })
+    tokenizeLoop hashComments backslashEscape cs next (acc.push { kind := .str, text := s, pos := i })
   else if c == '$' && i + 2 < cs.size && !cs[i + 1]!.isWhitespace && cs[i + 1]! != '$' then
     let mut j := i + 1
     while j < cs.size && !cs[j]!.isWhitespace && cs[j]! != '$' && cs[j]! != '(' && cs[j]! != ')' && cs[j]! != ',' && cs[j]! != ';' do j := j + 1
@@ -194,19 +195,19 @@ private partial def tokenizeLoop (hashComments : Bool) (cs : Array Char) (i : Na
       let tag := String.mk (cs.extract (i + 1) j).toList
       match scanDollarString cs tag (j + 1) [] with
       | .ok (s, next) =>
-        tokenizeLoop hashComments cs next (acc.push { kind := .str, text := s, pos := i })
+        tokenizeLoop hashComments backslashEscape cs next (acc.push { kind := .str, text := s, pos := i })
       | .error _ =>
         -- ClickHouse identifier like `$é$` (no closing delimiter)
         let text := String.mk (cs.extract i (j + 1)).toList
-        tokenizeLoop hashComments cs (j + 1) (acc.push { kind := .word, text, pos := i })
+        tokenizeLoop hashComments backslashEscape cs (j + 1) (acc.push { kind := .word, text, pos := i })
     else
-      tokenizeLoop hashComments cs (i + 1) (acc.push { kind := .sym, text := "$", pos := i })
+      tokenizeLoop hashComments backslashEscape cs (i + 1) (acc.push { kind := .sym, text := "$", pos := i })
   else if c == '0' && i + 1 < cs.size && (cs[i + 1]! == 'x' || cs[i + 1]! == 'X') then
     let mut j := i + 2
     while j < cs.size && (cs[j]!.isDigit || ('a' ≤ cs[j]! && cs[j]! ≤ 'f') || ('A' ≤ cs[j]! && cs[j]! ≤ 'F')) do
       j := j + 1
     let text := String.mk (cs.extract i j).toList
-    tokenizeLoop hashComments cs j (acc.push { kind := .intLit, text, pos := i })
+    tokenizeLoop hashComments backslashEscape cs j (acc.push { kind := .intLit, text, pos := i })
   else if c.isDigit || (c == '.' && i + 1 < cs.size && cs[i + 1]!.isDigit) then
     let mut j := i
     let mut isReal := false
@@ -234,32 +235,33 @@ private partial def tokenizeLoop (hashComments : Bool) (cs : Array Char) (i : Na
         j + 1
       else j
     let isReal' := isReal || (jEnd > j && ['D', 'd', 'F', 'f', 'B', 'b'].contains cs[j]!)
-    tokenizeLoop hashComments cs jEnd (acc.push { kind := if isReal' then .realLit else .intLit, text, pos := i })
+    tokenizeLoop hashComments backslashEscape cs jEnd (acc.push { kind := if isReal' then .realLit else .intLit, text, pos := i })
   else if isIdentStart c then
     let mut j := i + 1
     while j < cs.size && isIdentCont cs[j]! do j := j + 1
     let text := String.mk (cs.extract i j).toList
-    tokenizeLoop hashComments cs j (acc.push { kind := .word, text, pos := i })
+    tokenizeLoop hashComments backslashEscape cs j (acc.push { kind := .word, text, pos := i })
   else
     let two := if i + 1 < cs.size then String.mk [c, cs[i + 1]!] else ""
     let three := if i + 2 < cs.size then String.mk [c, cs[i + 1]!, cs[i + 2]!] else ""
     let four := if i + 3 < cs.size then String.mk [c, cs[i + 1]!, cs[i + 2]!, cs[i + 3]!] else ""
     if four == "!~~*" then
-      tokenizeLoop hashComments cs (i + 4) (acc.push { kind := .sym, text := four, pos := i })
+      tokenizeLoop hashComments backslashEscape cs (i + 4) (acc.push { kind := .sym, text := four, pos := i })
     else if three == "->>" || three == "<=>" || three == "#>>" || three == "!~*" || three == "!~~" then
-      tokenizeLoop hashComments cs (i + 3) (acc.push { kind := .sym, text := three, pos := i })
+      tokenizeLoop hashComments backslashEscape cs (i + 3) (acc.push { kind := .sym, text := three, pos := i })
     else if two == "<>" || two == "!=" || two == "<=" || two == ">=" || two == "==" ||
             two == "||" || two == "::" || two == "=>" || two == "->" || two == "//" ||
             two == ":=" || two == "^@" || two == "#>" || two == "@>" || two == "<@" ||
             two == "~*" || two == "!~" || two == "@@" || two == "<<" || two == ">>" ||
             two == "&&" || two == "~~" then
-      tokenizeLoop hashComments cs (i + 2) (acc.push { kind := .sym, text := two, pos := i })
+      tokenizeLoop hashComments backslashEscape cs (i + 2) (acc.push { kind := .sym, text := two, pos := i })
     else
-      tokenizeLoop hashComments cs (i + 1) (acc.push { kind := .sym, text := c.toString, pos := i })
+      tokenizeLoop hashComments backslashEscape cs (i + 1) (acc.push { kind := .sym, text := c.toString, pos := i })
 
 private def tokenize (src : String) (dialect : Dialect := .flink) : Except String (Array Tok) :=
   let hashComments := dialect == .bigquery || dialect == .clickhouse
-  tokenizeLoop hashComments src.toList.toArray 0 #[]
+  let backslashEscape := dialect != .ksql
+  tokenizeLoop hashComments backslashEscape src.toList.toArray 0 #[]
 
 /-! ## Hint Parser -/
 
@@ -397,17 +399,27 @@ private def isAliasStopKw (u : String) : Bool :=
    "PREWHERE", "SAMPLE", "FINAL", "SETTINGS", "CHANGES", "MATCH_CONDITION", "CONNECT", "START",
    "BY", "GLOBAL", "ANY", "ALL", "ASOF", "ARRAY", "REPEATABLE", "SEED",
    "AT", "BEFORE", "VERSION", "OUTER", "SEMI", "ANTI", "FORMAT", "ALIGN", "INTERPOLATE",
-   "ASSERT_ROWS_MODIFIED", "PERCENT", "ROWS", "ROW", "POSITIONAL"].contains u
+   "ASSERT_ROWS_MODIFIED", "PERCENT", "ROWS", "ROW", "POSITIONAL", "WITHIN", "EMIT", "PARTITION"].contains u
 
 private def parseOptionalAlias : P (Option String) := do
   if ← eatKw "AS" then
-    some <$> parseIdent
+    if (← peek).kind == .intLit then
+      -- ksqlDB allows digit-prefixed alias after AS, e.g. `ROUND(v, -1) AS 1R`
+      let n ← advance
+      let mut s := n.text
+      if (← peek).kind == .word && (← peek).pos == n.pos + n.text.length then
+        s := s ++ (← advance).text
+      pure (some s)
+    else
+      some <$> parseIdent
   else
     let t ← peek
     match t.kind with
     | .qident => let _ ← advance; pure (some t.text)
     | .word =>
-      if t.text.toUpper == "WINDOW" && !(← isKw "AS" 2) then
+      if t.text.toUpper == "WINDOW" && !(← isKw "AS" 2) &&
+         !((← isKw "TUMBLING" 1) || (← isKw "HOPPING" 1) || (← isKw "SESSION" 1) ||
+           (← isKw "TUMBLING" 2) || (← isKw "HOPPING" 2) || (← isKw "SESSION" 2)) then
         let _ ← advance; pure (some t.text)
       else if t.text.toUpper == "NEAREST" && !((← isKw "JOIN" 1) || (← isKw "ON" 1) || (← isKw "USING" 1) || (← isKw "WHERE" 1) || (← isSym "," 1)) then
         pure none
@@ -809,8 +821,8 @@ mutual
 
 private partial def parseExpr : P Expr := do
   let lhs ← parseOr
-  -- Spark higher-order lambda: `x -> body` or `(x, y) -> body`
-  if ← eatSym "->" then
+  -- Spark/ClickHouse `x -> body` and ksqlDB `x => body` / `(x, y) => body` lambdas
+  if (← eatSym "->") || (← eatSym "=>") then
     let body ← parseExpr
     pure (.binOp "->" lhs body)
   else
@@ -1796,6 +1808,9 @@ private partial def parseFnCall (name : String) : P Expr := do
           if (← peek).kind == .word && (← isSym "->" 1) then
             let _ ← advance; let _ ← advance
             let _ ← parseExpr
+          -- Optional ksqlDB `MAP(keyExpr := valExpr)` syntax
+          if ← eatSym ":=" then
+            let _ ← parseExpr
           -- Optional `AS alias` / `AS a.b.c` / `AS (pkg.ext).field` inside `struct(...)` / `REPLACE_FIELDS(...)` / `NEW ...(...)`
           if ← eatKw "AS" then
             if ← eatSym "(" then
@@ -2634,6 +2649,18 @@ private partial def parseRelation : P Relation := do
       break
     | some jk =>
       let rhs ← parsePrimaryRelation
+      -- Optional ksqlDB stream-stream join `WITHIN <n> <unit> | WITHIN (<n> <unit>, <m> <unit>) [GRACE PERIOD <n> <unit>]`
+      if ← eatKw "WITHIN" then
+        if ← eatSym "(" then
+          let mut depth : Nat := 1
+          while depth > 0 && (← peek).kind != .eof do
+            let tk ← advance
+            if tk.kind == .sym && tk.text == "(" then depth := depth + 1
+            else if tk.kind == .sym && tk.text == ")" then depth := depth - 1
+        else
+          let _ ← advance; let _ ← advance
+        if (← isKw "GRACE") && (← isKw "PERIOD" 1) then
+          let _ ← advance; let _ ← advance; let _ ← advance; let _ ← advance
       -- Check for Flink temporal join: `FOR SYSTEM_TIME AS OF <expr>`
       if ← eatKw "FOR" then
         expectKw "SYSTEM_TIME"
@@ -2785,6 +2812,50 @@ private partial def parseSelectCore (ctes : List Cte) (recursive : Bool) : P Que
         break
       froms := froms ++ [← parseRelation]
       if !(← eatSym ",") then break
+  -- ksqlDB `WINDOW [name] TUMBLING|HOPPING|SESSION (...)` right after FROM
+  if (← isKw "WINDOW") &&
+     ((← isKw "TUMBLING" 1) || (← isKw "HOPPING" 1) || (← isKw "SESSION" 1) ||
+      (← isKw "TUMBLING" 2) || (← isKw "HOPPING" 2) || (← isKw "SESSION" 2)) then
+    let _ ← advance
+    if !((← isKw "TUMBLING") || (← isKw "HOPPING") || (← isKw "SESSION")) then
+      let _ ← advance
+    let winKw := (← advance).text.toUpper
+    expectSym "("
+    let parseKsqlDur : P IntervalLit := do
+      let nTok ← advance
+      let uTok ← advance
+      let n := nTok.text.toNat?.getD 1
+      let u := IntervalUnit.ofString? uTok.text |>.getD .second
+      pure { amount := n, unit := u }
+    let mut sizeIv : IntervalLit := { amount := 1, unit := .minute }
+    let mut advIv : IntervalLit := { amount := 1, unit := .minute }
+    if winKw == "SESSION" then
+      sizeIv ← parseKsqlDur
+    else
+      repeat
+        if ← eatKw "SIZE" then sizeIv ← parseKsqlDur
+        else if ← eatKw "ADVANCE" then
+          let _ ← eatKw "BY"
+          advIv ← parseKsqlDur
+        else if ← eatKw "RETENTION" then
+          let _ ← parseKsqlDur
+        else if ← eatKw "GRACE" then
+          let _ ← eatKw "PERIOD"
+          let _ ← parseKsqlDur
+        else break
+        if !(← eatSym ",") then break
+    while ← eatSym "," do
+      if ← eatKw "RETENTION" then let _ ← parseKsqlDur
+      else if ← eatKw "GRACE" then do let _ ← eatKw "PERIOD"; let _ ← parseKsqlDur
+      else break
+    expectSym ")"
+    let wKind : WindowTvfKind := match winKw with
+      | "HOPPING" => .hop advIv sizeIv
+      | "SESSION" => .session sizeIv
+      | _ => .tumble sizeIv
+    match froms.reverse with
+    | lastRel :: rest => froms := rest.reverse ++ [.windowTvf wKind lastRel "ROWTIME" [] none]
+    | [] => pure ()
   -- ClickHouse `PREWHERE`
   let _ ← if ← eatKw "PREWHERE" then some <$> parseExpr else pure none
   let where? ← if ← eatKw "WHERE" then some <$> parseExpr else pure none
@@ -2930,6 +3001,14 @@ private partial def parseSelectCore (ctes : List Cte) (recursive : Bool) : P Que
       if !(← eatSym ",") then break
   if ← eatKw "FORMAT" then
     let _ ← parseIdent
+  -- ksqlDB `PARTITION BY expr1, expr2, ...` and `EMIT CHANGES|FINAL`
+  if (← isKw "PARTITION") && (← isKw "BY" 1) then
+    let _ ← advance; let _ ← advance
+    repeat
+      let _ ← parseExpr
+      if !(← eatSym ",") then break
+  if ← eatKw "EMIT" then
+    let _ := (← eatKw "CHANGES") || (← eatKw "FINAL")
   pure (.select ctes recursive hints distinct distinctOn items froms
                 where? groupBy having? qualify? windows orderBy limit? offset?)
 
@@ -3378,6 +3457,13 @@ private def parseCreateTable (temporary orReplace : Bool) : P Stmt := do
                 else if ← eatKw "UNIQUE" then
                   uniqueKeys := uniqueKeys ++ [[colName]]
                   if ← eatKw "NOT" then let _ ← eatKw "ENFORCED"
+                else if ← eatKw "KEY" then
+                  primaryKey := primaryKey ++ [colName]
+                else if ← eatKw "HEADERS" then
+                  pure ()
+                else if ← eatKw "HEADER" then
+                  if ← eatSym "(" then
+                    let _ ← advance; expectSym ")"
                 else if (← eatKw "REFERENCES") || ((← isKw "FOREIGN") && (← isKw "KEY" 1)) then
                   if ← eatKw "FOREIGN" then do expectKw "KEY"; expectKw "REFERENCES"
                   let refTable ← parseDottedIdent
@@ -3740,7 +3826,7 @@ private partial def parseStmt : P Stmt := do
               (← eatKw "UNIQUE") || (← eatKw "LIVE") then
         pure ()
       else break
-    if (← isKw "TABLE") && !(← isKw "FUNCTION" 1) then
+    if ((← isKw "TABLE") || (← isKw "STREAM")) && !(← isKw "FUNCTION" 1) then
       let _ ← advance
       parseCreateTable temporary orReplace
     else if ← eatKw "VIEW" then
@@ -4053,7 +4139,8 @@ private partial def parseStmt : P Stmt := do
           (← isKw "EXPORT") || (← isKw "IMPORT") || (← isKw "SYSTEM") || (← isKw "KILL") ||
           (← isKw "CHECK") || (← isKw "ASSERT") || (← isKw "EXEC") || (← isKw "EXECUTE") ||
           (← isKw "LIST") || (← isKw "COMMIT") || (← isKw "ROLLBACK") || (← isKw "START") || (← isKw "RM") || (← isKw "LS") ||
-          (← isKw "FOR") || (← isKw "LOOP") || (← isKw "WHILE") || (← isKw "REPEAT") || (← isKw "FORCE") || (← isKw "SUMMARIZE") || (← isKw "CHECKPOINT") || (← isKw "PIVOT_WIDER") then
+          (← isKw "FOR") || (← isKw "LOOP") || (← isKw "WHILE") || (← isKw "REPEAT") || (← isKw "FORCE") || (← isKw "SUMMARIZE") || (← isKw "CHECKPOINT") || (← isKw "PIVOT_WIDER") ||
+          (← isKw "RUN") || (← isKw "PRINT") || (← isKw "TERMINATE") || (← isKw "PAUSE") || (← isKw "RESUME") || (← isKw "DEFINE") || (← isKw "UNSET") then
     -- For `BEGIN ... END`, consume through matching `END` (may contain inner `;`)
     if ← eatKw "BEGIN" then
       let mut parts : List String := ["BEGIN"]

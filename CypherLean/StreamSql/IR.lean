@@ -28,6 +28,7 @@ inductive Dialect where
   | flink
   | spark
   | sparkStreaming
+  | ksql
   | postgres
   | duckdb
   | trino
@@ -44,6 +45,7 @@ def Dialect.ofString? (s : String) : Option Dialect :=
   | "flink" | "flinksql" | "flink_sql" => some .flink
   | "spark" | "sparksql" | "spark_sql" | "spark-batch" | "spark_batch" => some .spark
   | "spark-streaming" | "spark_streaming" | "sparkstreaming" | "sss" => some .sparkStreaming
+  | "ksql" | "ksqldb" => some .ksql
   | "postgres" | "postgresql" | "pg" | "ansi" => some .postgres
   | "duckdb" => some .duckdb
   | "trino" | "presto" => some .trino
@@ -59,6 +61,7 @@ def Dialect.toString : Dialect → String
   | .flink => "flink"
   | .spark => "spark"
   | .sparkStreaming => "spark-streaming"
+  | .ksql => "ksql"
   | .postgres => "postgres"
   | .duckdb => "duckdb"
   | .trino => "trino"
@@ -73,7 +76,7 @@ def Dialect.isSpark (d : Dialect) : Bool :=
   d == .spark || d == .sparkStreaming
 
 def Dialect.usesBackticks (d : Dialect) : Bool :=
-  d == .flink || d == .spark || d == .sparkStreaming || d == .mysql || d == .clickhouse || d == .bigquery
+  d == .flink || d == .spark || d == .sparkStreaming || d == .ksql || d == .mysql || d == .clickhouse || d == .bigquery
 
 /-- Structured SQL interval literal (e.g. `INTERVAL '5' MINUTE` or `INTERVAL 5 MINUTES`). -/
 inductive IntervalUnit where

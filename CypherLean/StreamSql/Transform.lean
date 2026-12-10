@@ -1172,6 +1172,10 @@ def convertScript (srcDialect dstDialect : Dialect) (script : Script)
   | .postgres, .flink => sparkToFlinkScript stCfg script
   | .spark, .postgres => deStreamScript { deCfg with target := .postgres } script
   | .postgres, .spark => deStreamScript { deCfg with target := .spark } script
+  | .ksql, .ksql => script
+  | .ksql, .sparkStreaming => flinkToSparkStreamingScript { deCfg with target := .sparkStreaming } script
+  | .ksql, .flink => sparkToFlinkScript stCfg script
+  | _, .ksql => sparkToFlinkScript stCfg script
   | _, .flink => sparkToFlinkScript stCfg script
   | .flink, dst => deStreamScript { deCfg with target := dst } script
   | _, dst => deStreamScript { deCfg with target := dst } script

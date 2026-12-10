@@ -592,7 +592,7 @@ private def runUnifiedCli (srcName dstName : String) (mappingText? : Option Stri
     | other =>
       match StreamSql.Dialect.ofString? other with
       | some d => Unified.parseAndElaborateStreamSql d source baseMapping
-      | none => throw s!"unknown unified source '{srcName}' (expected cypher|gremlin|sparql|flink|spark|spark-streaming|postgres|duckdb|trino|clickhouse|mysql|sqlite|snowflake|bigquery|polars)"
+      | none => throw s!"unknown unified source '{srcName}' (expected cypher|gremlin|sparql|flink|spark|spark-streaming|ksql|postgres|duckdb|trino|clickhouse|mysql|sqlite|snowflake|bigquery|polars)"
   match dstName.toLower with
   | "plan" | "ir" => pure (Unified.renderUnifiedPlan plan)
   | "cypher" =>
@@ -617,10 +617,18 @@ private def runUnifiedCli (srcName dstName : String) (mappingText? : Option Stri
       | some sp => Unified.renderUnifiedSparkStreaming sp.root
       | none => throw "could not lift query to a Spark Structured Streaming plan"
     else Unified.renderUnifiedSparkStreaming plan.root
+  | "ksql" | "ksqldb" =>
+    if plan.root.isGraphOnly then do
+      let sql ← Unified.lowerAndOptimizeUnified m plan
+      let lifted := Unified.liftSqlToStream m sql
+      match lifted.streamPlan with
+      | some sp => Unified.renderUnifiedKsql sp.root
+      | none => throw "could not lift query to a ksqlDB streaming plan"
+    else Unified.renderUnifiedKsql plan.root
   | other =>
     match Sql.Dialect.ofString? other with
     | some d => Unified.renderUnifiedBatchSql d m plan
-    | none => throw s!"unknown unified target '{other}' (expected plan|cypher|flink|spark-streaming|postgres|duckdb|trino|spark|clickhouse|mysql|sqlite|snowflake|bigquery|polars)"
+    | none => throw s!"unknown unified target '{other}' (expected plan|cypher|flink|spark-streaming|ksql|postgres|duckdb|trino|spark|clickhouse|mysql|sqlite|snowflake|bigquery|polars)"
 
 private def usage := "usage: cypher-lean MAPPING.sexp [--lang cypher|gremlin|sparql] [--emit ast|explain|graph|ir|sql] [--dialect postgres|duckdb|trino|mysql|sqlite|spark|clickhouse|snowflake|bigquery|polars] [--no-fold] [--params SEXP] [--statistics STATS.sexp] [--skew-rewrite] < query\n       cypher-lean --compile-request < request.sexp\n       cypher-lean --pg-opt < workload.sexp\n       cypher-lean --pg-equiv < pairs.sexp\n       cypher-lean --flink-skew-plan < plan.sexp\n       cypher-lean --stream-sql <flink|spark|spark-streaming|postgres|duckdb|trino|clickhouse|mysql|sqlite|snowflake|bigquery|polars> <flink|spark|spark-streaming|postgres|duckdb|trino|clickhouse|mysql|sqlite|snowflake|bigquery|polars> < query.sql\n       cypher-lean --unified <cypher|gremlin|sparql|flink|spark|spark-streaming|postgres|duckdb|trino|clickhouse|mysql|sqlite|snowflake|bigquery|polars> <plan|cypher|flink|spark-streaming|postgres|duckdb|trino|spark|clickhouse|mysql|sqlite|snowflake|bigquery|polars> [MAPPING.sexp] < query"
 

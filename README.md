@@ -10,7 +10,7 @@
 
 | Capability | Summary |
 |---|---|
-| **Unified Graph + Streaming + SQL IR** | Compiles **openCypher**, **Gremlin**, **SPARQL 1.1**, and **12 SQL/streaming dialects** (**PostgreSQL**, **DuckDB**, **Trino**, **Spark SQL**, **Spark Structured Streaming**, **Flink SQL**, **ClickHouse**, **MySQL**, **SQLite**, **Snowflake**, **BigQuery**, **Polars**) into one algebraic IR (`GraphIR.Plan`) with bidirectional lowering to `Sql.Select` and lifting back to Streaming or native Cypher. |
+| **Unified Graph + Streaming + SQL IR** | Compiles **openCypher**, **Gremlin**, **SPARQL 1.1**, and **13 SQL/streaming dialects** (**PostgreSQL**, **DuckDB**, **Trino**, **Spark SQL**, **Spark Structured Streaming**, **Flink SQL**, **ksqlDB**, **ClickHouse**, **MySQL**, **SQLite**, **Snowflake**, **BigQuery**, **Polars**) into one algebraic IR (`GraphIR.Plan`) with bidirectional lowering to `Sql.Select` and lifting back to Streaming or native Cypher. |
 | **Verified Relational & Columnar Optimizer** | 76 verified passes — join elimination, outer-to-inner, subquery decorrelation, magic sets, recursive CTE pushdown, window/top-N rewrites, two-phase aggregation, skew salting, derived-table filter pushdown, `NOT NULL`/`PK` folding, and union/join column pruning (`optimizeGeneralSql_sound`, 0 `sorry`). |
 | **Schema & Constraint Harvesting** | Consumes DDL from any SQL dialect (`--harvest-schema <dialect>` or auto-detected `.sql` schema in `--unified`) to harvest `PRIMARY KEY`, `UNIQUE`, `FOREIGN KEY`, `NOT NULL`, `CHECK`, `CLUSTER`/`ORDER BY`, `PARTITION BY`, and ClickHouse `ENGINE`/`Nullable`/`LowCardinality` into the unified `Mapping` to drive optimizer rewrites and graph lifting. |
 | **Cross-Platform DML Conversion** | Automatically converts `INSERT`, `UPDATE`, `UPDATE ... FROM`, `MERGE`, `DELETE`, `DELETE ... USING`, and ClickHouse `ALTER TABLE ... UPDATE/DELETE` across all 10 SQL platforms (PostgreSQL, DuckDB, Trino, Spark, ClickHouse, MySQL, SQLite, Snowflake, BigQuery, Polars). |
@@ -24,7 +24,7 @@
 flowchart LR
   subgraph Frontends["Symmetric Frontends (Pure Lean 4)"]
     GRP["Graph Languages:\nopenCypher · Gremlin · SPARQL 1.1"]
-    SSQ["Streaming Engines:\nFlink 1.20 / 2.3 · Spark Streaming"]
+    SSQ["Streaming Engines:\nFlink 1.20 / 2.3 · Spark Streaming · ksqlDB"]
     SQLIN["SQL & Warehouse Engines:\nPostgreSQL · DuckDB · Trino · Spark ·\nClickHouse · MySQL · SQLite ·\nSnowflake · BigQuery · Polars"]
   end
 
@@ -37,7 +37,7 @@ flowchart LR
   subgraph Backends["Symmetric Native Renderers"]
     CYPOUT["openCypher"]
     FLK["Apache Flink SQL\n(1.20.x & 2.x)"]
-    SPS["Spark Structured\nStreaming SQL"]
+    SPS["Spark Structured\nStreaming SQL · ksqlDB"]
     PG["PostgreSQL 16"]
     PORT["Portable SQL & DML:\nDuckDB · Trino · Spark · ClickHouse ·\nMySQL · SQLite · Snowflake ·\nBigQuery · Polars"]
   end
@@ -61,11 +61,12 @@ flowchart LR
 
 ## Conformance Summary
 
-**32,214 / 32,214 (100.00%)** upstream queries parsed across 8 engines + live differential execution:
+**35,834 / 35,834 (100.00%)** upstream queries parsed across 9 engines + live differential execution:
 
 | Suite / Corpus | Engine(s) | Result |
 |---|---|---:|
 | Apache Flink `release-1.20.6` & `release-2.3.1` | Flink SQL | **2,629 / 2,629 (100.0%)** |
+| Confluent `confluentinc/ksql` functional + SQL | ksqlDB | **3,620 / 3,620 (100.0%)** |
 | Apache Spark `v3.5.8` golden SQL | Spark SQL | **12,179 / 12,179 (100.0%)** |
 | Google `zetasql` compliance + `sqlglot` + `sqlparser-rs` | BigQuery / GoogleSQL | **13,206 / 13,206 (100.0%)** |
 | `sqlglot` + `sqlparser-rs` | Snowflake | **1,737 / 1,737 (100.0%)** |
@@ -100,10 +101,11 @@ make proofs
 
 ```bash
 # 1. Unified cross-database & cross-paradigm compilation (--unified <src> <dst> [schema.sql|mapping.sexp])
-#    Inputs:  cypher | gremlin | sparql | flink | spark | spark-streaming | postgres | duckdb | trino | clickhouse | mysql | sqlite | snowflake | bigquery | polars
-#    Outputs: plan | cypher | flink | spark-streaming | postgres | duckdb | trino | spark | clickhouse | mysql | sqlite | snowflake | bigquery | polars
+#    Inputs:  cypher | gremlin | sparql | flink | spark | spark-streaming | ksql | postgres | duckdb | trino | clickhouse | mysql | sqlite | snowflake | bigquery | polars
+#    Outputs: plan | cypher | flink | spark-streaming | ksql | postgres | duckdb | trino | spark | clickhouse | mysql | sqlite | snowflake | bigquery | polars
 .lake/build/bin/cypher-lean --unified cypher flink mapping.sexp < query.cypher
 .lake/build/bin/cypher-lean --unified flink spark-streaming < pipeline.sql
+.lake/build/bin/cypher-lean --unified ksql flink < ksql_pipeline.sql
 .lake/build/bin/cypher-lean --unified snowflake bigquery schema.sql < query_or_dml.sql
 .lake/build/bin/cypher-lean --unified clickhouse polars schema.sql < analytics.sql
 .lake/build/bin/cypher-lean --unified postgres cypher mapping.sexp < query.sql
