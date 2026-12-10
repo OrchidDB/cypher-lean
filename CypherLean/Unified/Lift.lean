@@ -201,6 +201,11 @@ private def stripKeyJoin (conds : List Sql.Expr) (p1 : Nat) (cols1 : List String
         (pa == p2 && ca == c2 && pb == p1 && cb == c1))
     | _ => true
 
+private def mkEdgeKeyAliases (edgePos : Nat) (edgeKeyCols : List String)
+    (nodeVar : String) (nm : NodeMapping) : List (Nat × String × String × String) :=
+  (edgeKeyCols.zip nm.key).map fun (ec, nc) =>
+    (edgePos, ec, nodeVar, colToGraphProp nm nc)
+
 private structure LiftedBinding where
   pos : Nat
   varName : String
@@ -254,6 +259,7 @@ partial def liftSqlToGraph (m : Mapping) (q : Sql.Select) : Except String GraphI
         curPos := curPos + its.length
     -- Identify node scans, edge tables, and recursive graph items
     let mut bindings : List LiftedBinding := []
+    let mut edgeKeyAliases : List (Nat × String × String × String) := []
     let mut consumedPos : List Nat := []
     let mut remainingConds : List Sql.Expr := filter
     let mut curNode : Option GraphIR.Node := none
@@ -329,9 +335,15 @@ partial def liftSqlToGraph (m : Mapping) (q : Sql.Select) : Except String GraphI
                    { pos := tp, varName := dv, nodeMap? := some dnm, edgeMap? := none }]
                 consumedPos := consumedPos ++ [p, tp]
                 if dir == .out then
+                  edgeKeyAliases := edgeKeyAliases ++
+                    mkEdgeKeyAliases p em.sourceKey sb.varName snm ++
+                    mkEdgeKeyAliases p em.targetKey dv dnm
                   remainingConds := stripKeyJoin remainingConds sb.pos snm.key p em.sourceKey
                   remainingConds := stripKeyJoin remainingConds p em.targetKey tp dnm.key
                 else
+                  edgeKeyAliases := edgeKeyAliases ++
+                    mkEdgeKeyAliases p em.targetKey sb.varName snm ++
+                    mkEdgeKeyAliases p em.sourceKey dv dnm
                   remainingConds := stripKeyJoin remainingConds sb.pos snm.key p em.targetKey
                   remainingConds := stripKeyJoin remainingConds p em.sourceKey tp dnm.key
                 progress := true
@@ -357,6 +369,9 @@ partial def liftSqlToGraph (m : Mapping) (q : Sql.Select) : Except String GraphI
                   let spec := mkExpandSpec sb.varName db.varName (some rv) em dnm .out 1 (some 1) .trail .existing
                   curNode := some (.graphExpand spec acc)
                   bindings := bindings ++ [{ pos := p, varName := rv, nodeMap? := none, edgeMap? := some em }]
+                  edgeKeyAliases := edgeKeyAliases ++
+                    mkEdgeKeyAliases p em.sourceKey sb.varName snm ++
+                    mkEdgeKeyAliases p em.targetKey db.varName dnm
                   consumedPos := consumedPos ++ [p]
                   remainingConds := stripKeyJoin remainingConds sb.pos snm.key p em.sourceKey
                   remainingConds := stripKeyJoin remainingConds p em.targetKey db.pos dnm.key
@@ -454,6 +469,14 @@ partial def liftSqlToGraph (m : Mapping) (q : Sql.Select) : Except String GraphI
               bindings := bindings ++
                 [{ pos := ep, varName := rv, nodeMap? := none, edgeMap? := some em },
                  { pos := tp, varName := dv, nodeMap? := some dnm, edgeMap? := none }]
+              if dir == .out then
+                edgeKeyAliases := edgeKeyAliases ++
+                  mkEdgeKeyAliases ep em.sourceKey sb.varName (sb.nodeMap?.getD dnm) ++
+                  mkEdgeKeyAliases ep em.targetKey dv dnm
+              else
+                edgeKeyAliases := edgeKeyAliases ++
+                  mkEdgeKeyAliases ep em.targetKey sb.varName (sb.nodeMap?.getD dnm) ++
+                  mkEdgeKeyAliases ep em.sourceKey dv dnm
               ljConsumed := ljConsumed ++ [ep, tp]
             | none => pure ()
           | _, _, _ => pure ()
@@ -465,24 +488,41 @@ partial def liftSqlToGraph (m : Mapping) (q : Sql.Select) : Except String GraphI
       | some b =>
         match b.nodeMap?, b.edgeMap? with
         | some nm, _ => GraphIR.Expr.property b.varName (colToGraphProp nm cleanCol) .nullOnMissing
-        | _, some em => GraphIR.Expr.property b.varName (edgeColToGraphProp em cleanCol) .nullOnMissing
+        | _, some em =>
+          match em.properties.find? (·.2 == cleanCol) with
+          | some (propName, _) => GraphIR.Expr.property b.varName propName .nullOnMissing
+          | none =>
+            match edgeKeyAliases.find? (fun (ep, ec, _, _) => ep == pos && ec == cleanCol) with
+            | some (_, _, nodeVar, nodeProp) => GraphIR.Expr.property nodeVar nodeProp .nullOnMissing
+            | none => GraphIR.Expr.property b.varName cleanCol .nullOnMissing
         | none, none =>
           if cleanCol == "value" then GraphIR.Expr.binding b.varName
           else GraphIR.Expr.property b.varName cleanCol .nullOnMissing
       | none => GraphIR.Expr.binding cleanCol
     let base := curNode.getD .graphOneRow
     -- Lift EXISTS / NOT EXISTS predicates in WHERE into `graphApply .semi` / `.anti`!
-    let filtered := remainingConds.foldl (fun acc c =>
+    -- Deduplicate identical lifted filter predicates (e.g. when equivalence-class propagation
+    -- copied a node key predicate onto an edge key column that maps back to the same node).
+    let (filtered, _) := remainingConds.foldl (fun (acc, seen) c =>
       match c with
       | .exists subQ =>
         match liftSqlToGraph m subQ with
-        | .ok subP => .graphApply .semi (bindings.map (·.varName)) [] .null acc subP.root
-        | .error _ => .graphFilter (sqlExprToGraphExpr colToGraph c) acc
+        | .ok subP => (.graphApply .semi (bindings.map (·.varName)) [] .null acc subP.root, seen)
+        | .error _ =>
+          let ge := sqlExprToGraphExpr colToGraph c
+          let k := reprStr ge
+          if seen.contains k then (acc, seen) else (.graphFilter ge acc, seen ++ [k])
       | .not (.exists subQ) =>
         match liftSqlToGraph m subQ with
-        | .ok subP => .graphApply .anti (bindings.map (·.varName)) [] .null acc subP.root
-        | .error _ => .graphFilter (sqlExprToGraphExpr colToGraph c) acc
-      | _ => .graphFilter (sqlExprToGraphExpr colToGraph c) acc) base
+        | .ok subP => (.graphApply .anti (bindings.map (·.varName)) [] .null acc subP.root, seen)
+        | .error _ =>
+          let ge := sqlExprToGraphExpr colToGraph c
+          let k := reprStr ge
+          if seen.contains k then (acc, seen) else (.graphFilter ge acc, seen ++ [k])
+      | _ =>
+        let ge := sqlExprToGraphExpr colToGraph c
+        let k := reprStr ge
+        if seen.contains k then (acc, seen) else (.graphFilter ge acc, seen ++ [k])) (base, ([] : List String))
     let outFields := items.map Prod.snd
     let afterProj := match groupBy with
       | some gbExprs =>
