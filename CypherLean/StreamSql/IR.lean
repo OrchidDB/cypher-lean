@@ -29,6 +29,8 @@ inductive Dialect where
   | spark
   | sparkStreaming
   | ksql
+  | arroyo
+  | feldera
   | postgres
   | duckdb
   | trino
@@ -55,6 +57,8 @@ def Dialect.ofString? (s : String) : Option Dialect :=
   | "spark" | "sparksql" | "spark_sql" | "spark-batch" | "spark_batch" => some .spark
   | "spark-streaming" | "spark_streaming" | "sparkstreaming" | "sss" => some .sparkStreaming
   | "ksql" | "ksqldb" => some .ksql
+  | "arroyo" => some .arroyo
+  | "feldera" | "dbsp" => some .feldera
   | "postgres" | "postgresql" | "pg" | "ansi" => some .postgres
   | "duckdb" => some .duckdb
   | "trino" | "presto" => some .trino
@@ -80,6 +84,8 @@ def Dialect.toString : Dialect → String
   | .spark => "spark"
   | .sparkStreaming => "spark-streaming"
   | .ksql => "ksql"
+  | .arroyo => "arroyo"
+  | .feldera => "feldera"
   | .postgres => "postgres"
   | .duckdb => "duckdb"
   | .trino => "trino"

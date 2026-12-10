@@ -67,7 +67,8 @@ def ofString? : String → Option Dialect
   | "snowflake" => some .snowflake
   | "bigquery" | "bq" => some .bigquery
   | "polars" => some .polars
-  | "risingwave" | "rw" | "materialize" | "mz" | "redshift" | "teradata" | "td" | "fabric" => some .postgres
+  | "risingwave" | "rw" | "materialize" | "mz" | "redshift" | "teradata" | "td" | "fabric"
+  | "arroyo" | "feldera" | "dbsp" => some .postgres
   | "databricks" | "dbx" => some .spark
   | "starrocks" | "doris" => some .mysql
   | "athena" => some .trino

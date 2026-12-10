@@ -37,6 +37,8 @@ def streamDialectToLanguage : StreamSql.Dialect → GraphIR.Language
   | .spark => .spark
   | .sparkStreaming => .sparkStreaming
   | .ksql => .ksql
+  | .arroyo => .arroyo
+  | .feldera => .feldera
   | .postgres => .postgres
   | .duckdb => .duckdb
   | .trino => .trino

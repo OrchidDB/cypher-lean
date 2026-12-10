@@ -530,6 +530,116 @@ partial def renderUnifiedKsql (n : GraphIR.Node) : Except String String := do
     pure s!"SELECT *\nFROM {lSql} _l\n{jkw} {rSql} _r\n  ON {onStr}\nEMIT CHANGES"
   | other => renderStreamNodeFlink other
 
+/-- Render a streaming unified `GraphIR.Plan` directly to native Arroyo SQL
+(`tumble(INTERVAL ...)`, `hop(INTERVAL ..., INTERVAL ...)`, `session(INTERVAL ...)`). -/
+partial def renderUnifiedArroyo (n : GraphIR.Node) : Except String String := do
+  match n with
+  | .graphReturn _ _ inp => renderUnifiedArroyo inp
+  | .tableScan tbl _ => pure s!"SELECT * FROM {tbl}"
+  | .graphFilter cond inp =>
+    match inp with
+    | .tableScan tbl _ => pure s!"SELECT * FROM {tbl} WHERE {renderGraphExpr false cond}"
+    | _ => pure s!"SELECT * FROM ({← renderUnifiedArroyo inp}) AS _sub WHERE {renderGraphExpr false cond}"
+  | .graphProject _ items _ inp =>
+    let sel := String.intercalate ", " (items.map fun it => s!"{renderGraphExpr false it.expr} AS {it.alias}")
+    match inp with
+    | .tableScan tbl _ => pure s!"SELECT {sel} FROM {tbl}"
+    | .graphFilter cond (.tableScan tbl _) =>
+      pure s!"SELECT {sel}\nFROM {tbl}\nWHERE {renderGraphExpr false cond}"
+    | _ => pure s!"SELECT {sel} FROM ({← renderUnifiedArroyo inp}) AS _sub"
+  | .streamWindowAgg inp _ spec grp aggs =>
+    let (srcTbl, whereClause) ← match inp with
+      | .tableScan tbl _ => pure (tbl, "")
+      | .graphFilter cond (.tableScan tbl _) => pure (tbl, s!"\nWHERE {renderGraphExpr false cond}")
+      | _ => pure (s!"({← renderUnifiedArroyo inp}) AS _sub", "")
+    let winFn := match spec with
+      | .tumble sz => s!"tumble(INTERVAL '{formatDurationMs sz}')"
+      | .hop sl sz => s!"hop(INTERVAL '{formatDurationMs sl}', INTERVAL '{formatDurationMs sz}')"
+      | .cumulate st sz => s!"hop(INTERVAL '{formatDurationMs st}', INTERVAL '{formatDurationMs sz}')"
+      | .session gap => s!"session(INTERVAL '{formatDurationMs gap}')"
+    let gkSel := grp.map fun it => s!"{renderGraphExpr false it.expr} AS {it.alias}"
+    let gkGb := grp.map fun it => renderGraphExpr false it.expr
+    let aggSel := aggs.map (renderAggCall false)
+    let sel := String.intercalate ", " ([s!"{winFn} AS window"] ++ gkSel ++ aggSel)
+    let gb := String.intercalate ", " (["window"] ++ gkGb)
+    pure s!"SELECT {sel}\nFROM {srcTbl}{whereClause}\nGROUP BY {gb}"
+  | .graphAggregate grp aggs _ inp =>
+    let (srcTbl, whereClause) ← match inp with
+      | .tableScan tbl _ => pure (tbl, "")
+      | .graphFilter cond (.tableScan tbl _) => pure (tbl, s!"\nWHERE {renderGraphExpr false cond}")
+      | _ => pure (s!"({← renderUnifiedArroyo inp}) AS _sub", "")
+    let gkSel := grp.map fun it => s!"{renderGraphExpr false it.expr} AS {it.alias}"
+    let aggSel := aggs.map (renderAggCall false)
+    let sel := String.intercalate ", " (gkSel ++ aggSel)
+    let gb := String.intercalate ", " (grp.map fun it => renderGraphExpr false it.expr)
+    pure (s!"SELECT {sel}\nFROM {srcTbl}{whereClause}" ++ (if gb.isEmpty then "" else s!"\nGROUP BY {gb}"))
+  | .streamJoin isLeft l r onPreds _ _ =>
+    let lSql ← match l with | .tableScan t _ => pure t | _ => pure s!"({← renderUnifiedArroyo l})"
+    let rSql ← match r with | .tableScan t _ => pure t | _ => pure s!"({← renderUnifiedArroyo r})"
+    let jkw := if isLeft then "LEFT JOIN" else "JOIN"
+    let onStr := if onPreds.isEmpty then "TRUE" else String.intercalate " AND " (onPreds.map (renderGraphExpr false))
+    pure s!"SELECT *\nFROM {lSql} AS _l\n{jkw} {rSql} AS _r\n  ON {onStr}"
+  | other => renderStreamNodeFlink other
+
+/-- Render a streaming unified `GraphIR.Plan` directly to native Feldera (DBSP) SQL
+(`TABLE(TUMBLE/HOP/SESSION(TABLE ..., DESCRIPTOR(...), INTERVAL ...))`, `ASOF JOIN`,
+and `CREATE MATERIALIZED VIEW`). -/
+partial def renderUnifiedFeldera (n : GraphIR.Node) : Except String String := do
+  match n with
+  | .graphReturn _ _ inp => renderUnifiedFeldera inp
+  | .tableScan tbl _ => pure s!"SELECT * FROM {tbl}"
+  | .graphFilter cond inp =>
+    match inp with
+    | .tableScan tbl _ => pure s!"SELECT * FROM {tbl} WHERE {renderGraphExpr false cond}"
+    | _ => pure s!"SELECT * FROM ({← renderUnifiedFeldera inp}) AS _sub WHERE {renderGraphExpr false cond}"
+  | .graphProject _ items _ inp =>
+    let sel := String.intercalate ", " (items.map fun it => s!"{renderGraphExpr false it.expr} AS {it.alias}")
+    match inp with
+    | .tableScan tbl _ => pure s!"SELECT {sel} FROM {tbl}"
+    | .graphFilter cond (.tableScan tbl _) =>
+      pure s!"SELECT {sel}\nFROM {tbl}\nWHERE {renderGraphExpr false cond}"
+    | _ => pure s!"SELECT {sel} FROM ({← renderUnifiedFeldera inp}) AS _sub"
+  | .streamWindowAgg inp tc spec grp aggs =>
+    let (srcTbl, whereClause) ← match inp with
+      | .tableScan tbl _ => pure (s!"TABLE {tbl}", "")
+      | .graphFilter cond (.tableScan tbl _) => pure (s!"TABLE {tbl}", s!"\nWHERE {renderGraphExpr false cond}")
+      | _ => pure (s!"TABLE({← renderUnifiedFeldera inp})", "")
+    let tvf := match spec with
+      | .tumble sz => s!"TABLE(TUMBLE({srcTbl}, DESCRIPTOR({tc}), INTERVAL '{formatDurationMs sz}'))"
+      | .hop sl sz => s!"TABLE(HOP({srcTbl}, DESCRIPTOR({tc}), INTERVAL '{formatDurationMs sl}', INTERVAL '{formatDurationMs sz}'))"
+      | .cumulate st sz => s!"TABLE(HOP({srcTbl}, DESCRIPTOR({tc}), INTERVAL '{formatDurationMs st}', INTERVAL '{formatDurationMs sz}'))"
+      | .session gap => s!"TABLE(SESSION({srcTbl}, DESCRIPTOR({tc}), INTERVAL '{formatDurationMs gap}'))"
+    let gkSel := grp.map fun it => s!"{renderGraphExpr false it.expr} AS {it.alias}"
+    let gkGb := grp.map fun it => renderGraphExpr false it.expr
+    let aggSel := aggs.map (renderAggCall false)
+    let sel := String.intercalate ", " (["window_start", "window_end"] ++ gkSel ++ aggSel)
+    let gb := String.intercalate ", " (["window_start", "window_end"] ++ gkGb)
+    pure s!"SELECT {sel}\nFROM {tvf}{whereClause}\nGROUP BY {gb}"
+  | .streamTemporalJoin isLeft probe build timeCol pks bks extraOn _ _ =>
+    let pSql ← match probe with | .tableScan t _ => pure t | _ => pure s!"({← renderUnifiedFeldera probe})"
+    let bSql ← match build with | .tableScan t _ => pure t | _ => pure s!"({← renderUnifiedFeldera build})"
+    let jkw := if isLeft then "LEFT ASOF JOIN" else "ASOF JOIN"
+    let keyConds := (pks.zip bks).map fun (pe, bk) => s!"{renderGraphExpr false pe} = build.{bk}"
+    let onStr := String.intercalate " AND " (keyConds ++ extraOn.map (renderGraphExpr false))
+    pure s!"SELECT *\nFROM {pSql} AS probe\n{jkw} {bSql} AS build\n  MATCH_CONDITION (probe.{timeCol} >= build.{timeCol})\n  ON {onStr}"
+  | .graphAggregate grp aggs _ inp =>
+    let (srcTbl, whereClause) ← match inp with
+      | .tableScan tbl _ => pure (tbl, "")
+      | .graphFilter cond (.tableScan tbl _) => pure (tbl, s!"\nWHERE {renderGraphExpr false cond}")
+      | _ => pure (s!"({← renderUnifiedFeldera inp}) AS _sub", "")
+    let gkSel := grp.map fun it => s!"{renderGraphExpr false it.expr} AS {it.alias}"
+    let aggSel := aggs.map (renderAggCall false)
+    let sel := String.intercalate ", " (gkSel ++ aggSel)
+    let gb := String.intercalate ", " (grp.map fun it => renderGraphExpr false it.expr)
+    pure (s!"SELECT {sel}\nFROM {srcTbl}{whereClause}" ++ (if gb.isEmpty then "" else s!"\nGROUP BY {gb}"))
+  | .streamJoin isLeft l r onPreds _ _ =>
+    let lSql ← match l with | .tableScan t _ => pure t | _ => pure s!"({← renderUnifiedFeldera l})"
+    let rSql ← match r with | .tableScan t _ => pure t | _ => pure s!"({← renderUnifiedFeldera r})"
+    let jkw := if isLeft then "LEFT JOIN" else "JOIN"
+    let onStr := if onPreds.isEmpty then "TRUE" else String.intercalate " AND " (onPreds.map (renderGraphExpr false))
+    pure s!"SELECT *\nFROM {lSql} AS _l\n{jkw} {rSql} AS _r\n  ON {onStr}"
+  | other => renderStreamNodeFlink other
+
 /-! ## 4. Lower to `Sql.Select` → Optimize (`Optimize/Pipeline.lean`) → Render Batch SQL -/
 
 /-- Lower a unified `GraphIR.Plan` to `Sql.Select`, run `Sql.optimizeFor`, and render to

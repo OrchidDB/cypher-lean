@@ -10,8 +10,8 @@
 
 | Capability | Summary |
 |---|---|
-| **Unified Graph + Streaming + SQL IR** | Compiles **openCypher**, **Gremlin**, **SPARQL 1.1**, and **22 SQL/streaming dialects** (**PostgreSQL**, **DuckDB**, **Trino**, **Spark SQL**, **Spark Structured Streaming**, **Flink SQL**, **ksqlDB**, **ClickHouse**, **MySQL**, **SQLite**, **Snowflake**, **BigQuery**, **Polars**, **RisingWave**, **Materialize**, **Redshift**, **Microsoft Fabric**, **Databricks**, **StarRocks**, **Apache Doris**, **AWS Athena**, **Teradata**) into one algebraic IR (`GraphIR.Plan`) with bidirectional lowering to `Sql.Select` and lifting back to Streaming or native Cypher. |
-| **Verified Relational & Columnar Optimizer** | 76 verified passes — join elimination, outer-to-inner, subquery decorrelation, magic sets, recursive CTE pushdown, window/top-N rewrites, two-phase aggregation, skew salting, derived-table filter pushdown, `NOT NULL`/`PK` folding, and union/join column pruning (`optimizeGeneralSql_sound`, 0 `sorry`). |
+| **Unified Graph + Streaming + SQL IR** | Compiles **openCypher**, **Gremlin**, **SPARQL 1.1**, and **24 SQL/streaming dialects** (**PostgreSQL**, **DuckDB**, **Trino**, **Spark SQL**, **Spark Structured Streaming**, **Flink SQL**, **ksqlDB**, **Arroyo**, **Feldera**, **ClickHouse**, **MySQL**, **SQLite**, **Snowflake**, **BigQuery**, **Polars**, **RisingWave**, **Materialize**, **Redshift**, **Microsoft Fabric**, **Databricks**, **StarRocks**, **Apache Doris**, **AWS Athena**, **Teradata**) into one algebraic IR (`GraphIR.Plan`) with bidirectional lowering to `Sql.Select` and lifting back to Streaming or native Cypher. |
+| **Verified Relational, Columnar & DBSP Optimizer** | 76 verified relational/columnar passes (`optimizeGeneralSql_sound`, 0 `sorry`) **plus** a generalized **Feldera / DBSP formal verification kernel** ([DbspGeneralized.lean](CypherLean/Materialize/DbspGeneralized.lean), 0 `sorry`) lifting DBSP to arbitrary abelian groups `AbGroup G` and `K`-relations over any `CommRing R` — proving the Chain Rule, stateless linear incrementalization, ring-generalized bilinear joins, non-linear `DISTINCT` + `append_only`, `LATENESS` trace GC, O(1) rolling windows, `DECLARE RECURSIVE VIEW` fixed-points, and `ASOF JOIN` compaction. See the full **[Optimization Catalog](OPTIMIZATIONS.md)**. |
 | **Schema & Constraint Harvesting** | Consumes DDL from any SQL dialect (`--harvest-schema <dialect>` or auto-detected `.sql` schema in `--unified`) to harvest `PRIMARY KEY`, `UNIQUE`, `FOREIGN KEY`, `NOT NULL`, `CHECK`, `CLUSTER`/`ORDER BY`, `PARTITION BY`, and ClickHouse `ENGINE`/`Nullable`/`LowCardinality` into the unified `Mapping` to drive optimizer rewrites and graph lifting. |
 | **Cross-Platform DML Conversion** | Automatically converts `INSERT`, `UPDATE`, `UPDATE ... FROM`, `MERGE`, `DELETE`, `DELETE ... USING`, and ClickHouse `ALTER TABLE ... UPDATE/DELETE` across all 10 SQL platforms (PostgreSQL, DuckDB, Trino, Spark, ClickHouse, MySQL, SQLite, Snowflake, BigQuery, Polars). |
 | **Streaming & Partial Materialization** | De-event-streams Flink SQL (`TUMBLE`/`HOP`/`CUMULATE`/`SESSION`, `FOR SYSTEM_TIME AS OF`, `MATCH_RECOGNIZE`, `WATERMARK`, `PROCTIME()`) to Batch Spark/PostgreSQL, translates stream-preserving Flink ↔ Spark Structured Streaming, and splits relational queries into Flink DAG + residual PostgreSQL plans. |
@@ -24,20 +24,20 @@
 flowchart LR
   subgraph Frontends["Symmetric Frontends (Pure Lean 4)"]
     GRP["Graph Languages:\nopenCypher · Gremlin · SPARQL 1.1"]
-    SSQ["Streaming Engines:\nFlink 1.20 / 2.3 · Spark Streaming · ksqlDB"]
+    SSQ["Streaming Engines:\nFlink 1.20 / 2.3 · Spark Streaming ·\nksqlDB · Arroyo · Feldera (DBSP)"]
     SQLIN["SQL & Warehouse Engines:\nPostgreSQL · DuckDB · Trino · Spark ·\nClickHouse · MySQL · SQLite ·\nSnowflake · BigQuery · Polars"]
   end
 
   subgraph CoreIR["Unified IR & Proof Kernel (5,221+ theorems, 0 sorry)"]
     UIR["Unified Logical IR (GraphIR + StreamOp)\nShared Core + GraphExpand + StreamOps\nUnified Mapping (Graph + Constraints + StreamMeta)"]
     SQLIR["Relational IR (Sql.Select / DML)\n+ 76 Verified Optimize & Columnar Passes\n+ Cost & Skew Statistics"]
-    MAT["Materialize / FlinkDag\n(Watermark, ROWTIME, Changelog,\nDBSP Delta, Multi-Way CSE)"]
+    MAT["Materialize / Generalized DBSP\n(AbGroup / CommRing K-Relations, Distinct H,\nLateness GC, Recursive Fixpoint, ASOF Join)"]
   end
 
   subgraph Backends["Symmetric Native Renderers"]
     CYPOUT["openCypher"]
     FLK["Apache Flink SQL\n(1.20.x & 2.x)"]
-    SPS["Spark Structured\nStreaming SQL · ksqlDB"]
+    SPS["Spark Structured Streaming ·\nksqlDB · Arroyo · Feldera (DBSP)"]
     PG["PostgreSQL 16"]
     PORT["Portable SQL & DML:\nDuckDB · Trino · Spark · ClickHouse ·\nMySQL · SQLite · Snowflake ·\nBigQuery · Polars"]
   end
@@ -61,12 +61,14 @@ flowchart LR
 
 ## Conformance Summary
 
-**38,739 / 38,739 (100.00%)** upstream queries parsed across 18+ engines + live differential execution:
+**44,646 / 44,646 (100.00%)** upstream queries parsed across 20+ engines + live differential execution:
 
 | Suite / Corpus | Engine(s) | Result |
 |---|---|---:|
 | Apache Flink `release-1.20.6` & `release-2.3.1` | Flink SQL | **2,629 / 2,629 (100.0%)** |
 | Confluent `confluentinc/ksql` functional + SQL | ksqlDB | **3,620 / 3,620 (100.0%)** |
+| Feldera `feldera/feldera` SQL compiler tests + TPC-H/TPC-DS | Feldera (DBSP) | **5,613 / 5,613 (100.0%)** |
+| Arroyo `ArroyoSystems/arroyo` SQL testing + planner queries | Arroyo | **294 / 294 (100.0%)** |
 | Apache Spark `v3.5.8` golden SQL + `sqlglot` | Spark SQL · Databricks | **12,689 / 12,689 (100.0%)** |
 | Google `zetasql` compliance + `sqlglot` + `sqlparser-rs` | BigQuery / GoogleSQL | **13,206 / 13,206 (100.0%)** |
 | `sqlglot` + `sqlparser-rs` | Snowflake | **1,737 / 1,737 (100.0%)** |
@@ -104,9 +106,11 @@ make proofs
 
 ```bash
 # 1. Unified cross-database & cross-paradigm compilation (--unified <src> <dst> [schema.sql|mapping.sexp])
-#    Inputs:  cypher | gremlin | sparql | flink | spark | spark-streaming | ksql | postgres | duckdb | trino | clickhouse | mysql | sqlite | snowflake | bigquery | polars
-#    Outputs: plan | cypher | flink | spark-streaming | ksql | postgres | duckdb | trino | spark | clickhouse | mysql | sqlite | snowflake | bigquery | polars
-.lake/build/bin/cypher-lean --unified cypher flink mapping.sexp < query.cypher
+#    Inputs:  cypher | gremlin | sparql | flink | spark | spark-streaming | ksql | arroyo | feldera | postgres | duckdb | trino | clickhouse | mysql | sqlite | snowflake | bigquery | polars | risingwave | materialize | redshift | fabric | databricks | starrocks | doris | athena | teradata
+#    Outputs: plan | cypher | flink | spark-streaming | ksql | arroyo | feldera | postgres | duckdb | trino | spark | clickhouse | mysql | sqlite | snowflake | bigquery | polars
+.lake/build/bin/cypher-lean --unified cypher feldera mapping.sexp < query.cypher
+.lake/build/bin/cypher-lean --unified feldera arroyo < feldera_pipeline.sql
+.lake/build/bin/cypher-lean --unified arroyo flink < arroyo_pipeline.sql
 .lake/build/bin/cypher-lean --unified flink spark-streaming < pipeline.sql
 .lake/build/bin/cypher-lean --unified ksql flink < ksql_pipeline.sql
 .lake/build/bin/cypher-lean --unified snowflake bigquery schema.sql < query_or_dml.sql

@@ -481,3 +481,34 @@ LIMIT 10
 
 **Proof:** `DISTINCT` elimination follows from `ValidDb` (`UniqueNodeKeys`); Top-K pushdown uses `Scalar.OrderLaws` (exact with a unique tie-breaker, or under `Observes`).
 
+---
+
+### 11. Incremental View Maintenance (Feldera / Generalized DBSP) & Streaming Engine Transformations (Arroyo / Flink / ksqlDB)
+
+Beyond batch relational and columnar optimizations, `cypher-lean` formalizes and generalizes the **DBSP** (Database Stream Processor — Budiu et al., VLDB 2023) algorithmic foundation underlying **Feldera**, alongside the streaming planner transformations of **Arroyo**, **Apache Flink**, and **Confluent ksqlDB**.
+
+#### A. Generalized DBSP Kernel (`CypherLean/Materialize/DbspDelta.lean` & `DbspGeneralized.lean`, zero `sorry`)
+
+Rather than restricting incremental view maintenance to integer $\mathbb{Z}$-sets ($\alpha \to \mathbb{Z}$), `DbspGeneralized.lean` lifts the entire DBSP calculus to **arbitrary abelian groups `AbGroup G`** and **`K`-relations `KRel R α := α → R` over any commutative ring `CommRing R`** — unifying integer $\mathbb{Z}$-sets, provenance rings, weighted graph adjacency matrices, multi-tenant delta streams, and product groups `G × H` for mutually recursive circuits.
+
+| Transformation / Algebraic Law | Lean 4 Theorem (0 `sorry`) | Algorithmic Payoff |
+|---|---|---|
+| **Fundamental Theorem of DBSP** ($I \circ D = \mathrm{id}$, $D \circ I = \mathrm{id}$) | `gIntegrate_diff`, `gDiff_integrate` | Exact lossless conversion between snapshot streams and delta streams over any `AbGroup G`. |
+| **Arbitrary-Operator Chain Rule** ($(Q_2 \circ Q_1)^\Delta = Q_2^\Delta \circ Q_1^\Delta$) | `gIncr_comp` | Compositional incrementalization of arbitrary (including non-linear and stateful) query pipelines. |
+| **Stateless Linear Incrementalization** ($(\uparrow f)^\Delta = \uparrow f$) | `gIncr_linear`, `zIncrementalize_zFilter`, `zIncrementalize_zProject`, `zIncrementalize_zGroupCount`, `zIncrementalize_zGroupSum` | Filters, projections, unions, `COUNT`, `SUM`, and `CREATE LINEAR AGGREGATE` maintain **zero state**. |
+| **Bilinear & Ring-Generalized Join Delta** ($\Delta(A \bowtie_R B) = z^{-1}A \bowtie \Delta B + \Delta A \bowtie z^{-1}B + \Delta A \bowtie \Delta B$) | `gIncr_bilinear`, `kJoinStream_delta`, `zEquiJoin_delta` | Exact 3-term incremental join over any `CommRing R` (standard $\mathbb{Z}$-sets, provenance-annotated joins, weighted graph joins). |
+| **Non-Linear `DISTINCT` Incrementalization** ($\mathrm{distinct}^\Delta(ds)[t] = H(z^{-1}(I(ds))[t], ds[t])$) | `zDistinct_delta`, `zDistinct_incr`, `zDistinct_idempotent` | Exact incremental `SELECT DISTINCT` via Feldera's threshold operator `H(prev, Δ)` without full-table re-scans. |
+| **`append_only` Zero-Retraction Specialization** | `zDistinct_appendOnly`, `zStreamIntegrate_nonneg_of_appendOnly` | On `append_only` tables (`∀ t x, 0 ≤ ds t x`), `distinct^Δ` never emits `-1` retractions and simplifies to a one-sided membership check. |
+| **`LATENESS` / Watermark Trace GC Soundness** | `zBoundedTimeJoin_gc_sound` | Evicting join trace rows with `ts₁ < watermark - lateness - windowBound` yields **bit-identical** outputs (`IntegrateTraceRetainKeys/Values`). |
+| **Bounded Rolling Window O(1) Maintenance** | `zRollingWindow_diff` | `RANGE BETWEEN L PRECEDING AND CURRENT ROW` updates in O(1) via `D(W_L(ds))[t] = ds[t] - ds[t - (L + 1)]`. |
+| **Recursive View Fixed-Point DBSP (`DECLARE RECURSIVE VIEW`)** | `zFixN_idempotent_at_fixpoint`, `zFixN_monotone`, `zFixN_delta_zero_noop` | Proves fixed-point stabilization, monotone convergence (unifying Feldera recursive views with Cypher graph reachability), and zero-delta skipping. |
+| **Temporal `ASOF JOIN` Trace Compaction** | `asofJoin_gc_sound` | Proves evicting right-side entries older than the latest match at watermark `w` preserves exact `ASOF JOIN` results for all future probes `t₁ ≥ w`. |
+
+#### B. Arroyo & Streaming Engine Transformations
+
+`cypher-lean` symmetrically parses, elaborates into the unified `GraphIR.Plan`, optimizes, and renders across **Arroyo**, **Feldera**, **Flink SQL**, **Spark Structured Streaming**, and **ksqlDB**:
+
+- **Arroyo (`ArroyoSystems/arroyo`)**: `CREATE TABLE ... WITH (connector = ..., event_time_field = ..., watermark_field = ...)`, `WATERMARK FOR col [AS expr]`, `METADATA FROM '...' [PRIMARY KEY]`, scalar `tumble(...)` / `hop(...)` / `session(...)` windowing, Debezium updating tables/aggregates, and lookup-table enrichment joins — lowered to `GraphIR.Node.streamWindowAgg` / `streamTemporalJoin` and rendered natively via `renderUnifiedArroyo`.
+- **Feldera (`feldera/feldera`)**: `CREATE TABLE ... (col TYPE LATENESS expr, ...) WITH ('materialized' = 'true', 'append_only' = 'true', 'expected_size' = '...')`, `CREATE [LOCAL | MATERIALIZED] VIEW`, `DECLARE RECURSIVE VIEW`, `LATENESS view.col expr`, `TABLE(TUMBLE/HOP/SESSION(...))`, `ASOF JOIN ... MATCH_CONDITION ...`, and `renderDbspDeltaSql` — rendered natively via `renderUnifiedFeldera`.
+
+

@@ -157,6 +157,7 @@ import CypherLean.Materialize.MultiWay
 import CypherLean.Materialize.StreamOpt
 import CypherLean.Materialize.NduStateLayout
 import CypherLean.Materialize.DbspDelta
+import CypherLean.Materialize.DbspGeneralized
 import CypherLean.Materialize.StreamTraits
 import CypherLean.Materialize.MvRewrite
 import CypherLean.Materialize.MatProofs

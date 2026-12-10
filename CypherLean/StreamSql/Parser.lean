@@ -225,9 +225,9 @@ private partial def tokenizeLoop (hashComments backslashEscape : Bool) (cs : Arr
         tokenizeLoop hashComments backslashEscape cs (j + 1) (acc.push { kind := .word, text, pos := i })
     else
       tokenizeLoop hashComments backslashEscape cs (i + 1) (acc.push { kind := .sym, text := "$", pos := i })
-  else if c == '0' && i + 1 < cs.size && (cs[i + 1]! == 'x' || cs[i + 1]! == 'X') then
+  else if c == '0' && i + 1 < cs.size && (cs[i + 1]! == 'x' || cs[i + 1]! == 'X' || cs[i + 1]! == 'b' || cs[i + 1]! == 'B') then
     let mut j := i + 2
-    while j < cs.size && (cs[j]!.isDigit || ('a' ≤ cs[j]! && cs[j]! ≤ 'f') || ('A' ≤ cs[j]! && cs[j]! ≤ 'F')) do
+    while j < cs.size && (cs[j]!.isDigit || ('a' ≤ cs[j]! && cs[j]! ≤ 'f') || ('A' ≤ cs[j]! && cs[j]! ≤ 'F') || cs[j]! == '_') do
       j := j + 1
     let text := String.mk (cs.extract i j).toList
     tokenizeLoop hashComments backslashEscape cs j (acc.push { kind := .intLit, text, pos := i })
@@ -446,6 +446,10 @@ private def parseOptionalAlias : P (Option String) := do
         if (← peek).kind == .word && (← peek).pos == n.pos + n.text.length then
           s := s ++ (← advance).text
         pure (some s)
+      else if (← peek).kind == .str then
+        -- Feldera / SQLite / Postgres test syntax: `SELECT 1 AS 'year'`
+        let s ← advance
+        pure (some s.text)
       else
         some <$> parseIdent
     if ← eatKw "UESCAPE" then let _ ← advance
@@ -458,6 +462,8 @@ private def parseOptionalAlias : P (Option String) := do
       if t.text.toUpper == "WINDOW" && !(← isKw "AS" 2) &&
          !((← isKw "TUMBLING" 1) || (← isKw "HOPPING" 1) || (← isKw "SESSION" 1) ||
            (← isKw "TUMBLING" 2) || (← isKw "HOPPING" 2) || (← isKw "SESSION" 2)) then
+        let _ ← advance; pure (some t.text)
+      else if t.text.toUpper == "AT" && !(← isSym "(" 1) && !(← isKw "TIME" 1) then
         let _ ← advance; pure (some t.text)
       else if t.text.toUpper == "NEAREST" && !((← isKw "JOIN" 1) || (← isKw "ON" 1) || (← isKw "USING" 1) || (← isKw "WHERE" 1) || (← isSym "," 1)) then
         pure none
@@ -510,7 +516,9 @@ private def parseSignedNat? (s : String) : Option (Nat × Bool) :=
 
 private def isIntervalUnitWord (s : String) : Bool :=
   (IntervalUnit.ofString? s).isSome ||
-  ["YEAR", "YEARS", "MONTH", "MONTHS", "WEEK", "WEEKS", "MICROSECOND", "MICROSECONDS", "NANOSECOND", "NANOSECONDS"].contains s.toUpper
+  ["YEAR", "YEARS", "QUARTER", "QUARTERS", "MONTH", "MONTHS", "WEEK", "WEEKS",
+   "DECADE", "DECADES", "CENTURY", "CENTURIES", "MILLENNIUM", "MILLENNIA",
+   "MICROSECOND", "MICROSECONDS", "NANOSECOND", "NANOSECONDS"].contains s.toUpper
 
 private def parseIntervalAfterKw : P Expr := do
   let leadNeg ← eatSym "-"
@@ -841,11 +849,13 @@ private partial def parseSqlTypeBase : P SqlType := do
             let _ ← eatSym ":"
             let ft ← parseSqlType
             if (← isKw "NOT") && (← isKw "NULL" 1) then let _ ← advance; let _ ← advance
+            else let _ ← eatKw "NULL"
             fields := fields ++ [(fn, ft)]
           else
             modify fun st => { st with idx := savedIdx }
             let ft ← parseSqlType
             if (← isKw "NOT") && (← isKw "NULL" 1) then let _ ← advance; let _ ← advance
+            else let _ ← eatKw "NULL"
             fields := fields ++ [(s!"_{idx}", ft)]
           idx := idx + 1
           if !(← eatSym ",") then break
@@ -1055,6 +1065,7 @@ where
           let rhs ← parseAdditive
           loop (.inList lhs neg [rhs])
       else if ← eatKw "BETWEEN" then
+        let _ := (← eatKw "SYMMETRIC") || (← eatKw "ASYMMETRIC")
         let lo ← parseAdditive
         while ← eatSym "," do let _ ← parseAdditive
         expectKw "AND"
@@ -1357,6 +1368,17 @@ private partial def parsePostfix : P Expr := do
       -- GoogleSQL / Postgres `expr COLLATE "binary"` or `COLLATE @collation_name`
       let _ ← eatSym "@"
       let _ ← advance
+    else if (← peek).kind == .word && isIntervalUnitWord (← peek).text &&
+            ((← isKw "AS" 1) || (← isKw "TO" 1) || (← isSym "," 1) || (← isSym ")" 1) || (← isSym ";" 1) ||
+             (← isSym "=" 1) || (← isSym "<" 1) || (← isSym ">" 1) || (← isSym "<=" 1) || (← isSym ">=" 1) ||
+             (← isSym "<>" 1) || (← isSym "!=" 1) || (← isSym "*" 1) || (← isSym "/" 1) ||
+             (← isSym "+" 1) || (← isSym "-" 1) || (← isKw "FROM" 1) || (← isKw "WHERE" 1) ||
+             (← isKw "AND" 1) || (← isKw "OR" 1) || (← peek 1).kind == .eof) &&
+            (match e with | .binOp "-" _ _ => true | _ => false) then
+      -- ANSI/Calcite/Feldera interval qualifier after subtraction: `(c1 - c2) MONTH`, `(c1 - c2) DAY TO SECOND`
+      let _ ← advance
+      if ← eatKw "TO" then
+        let _ ← advance
     else if (← eatKw "WATERMARK") then
       -- Spark 3.5+ Structured Streaming SQL: `FROM tbl WATERMARK ts DELAY OF INTERVAL 5 SECONDS`
       let _ ← parseIdent
@@ -1684,7 +1706,13 @@ private partial def parsePrimary : P Expr := do
         let _ ← advance
         parseIntervalAfterKw
     | "TIMESTAMP" | "TIMESTAMP_NTZ" | "TIMESTAMP_LTZ" | "TIMESTAMPTZ" | "DATE" | "TIME" | "DATETIME" | "NUMERIC" | "DECIMAL" | "BIGNUMERIC" | "JSON" | "POINT" | "BOX" | "LINE" | "POLYGON" | "CIRCLE" | "INET" | "CIDR" | "UUID" =>
-      if (← peek 1).kind == .str || (← peek 1).kind == .qident then
+      if (u == "TIMESTAMP" || u == "TIME") && ((← isKw "WITH" 1) || (← isKw "WITHOUT" 1)) && (← isKw "TIME" 2) && (← isKw "ZONE" 3) &&
+         ((← peek 4).kind == .str || (← peek 4).kind == .qident) then
+        let _ ← advance; let isWith ← eatKw "WITH"; let _ ← eatKw "WITHOUT"; let _ ← advance; let _ ← advance
+        let sTok ← advance
+        let ty := if u == "TIME" then SqlType.time none else SqlType.timestamp none isWith
+        pure (.cast (.lit (.string sTok.text)) ty false)
+      else if (← peek 1).kind == .str || (← peek 1).kind == .qident then
         let _ ← advance
         let sTok ← advance
         let ty := match u with
@@ -1798,7 +1826,7 @@ private partial def parsePrimary : P Expr := do
       let name ← parseIdent
       if ← isSym "(" then parseFnCall name
       else pure (.col none name)
-    | "ARRAY" | "LIST" =>
+    | "ARRAY" | "LIST" | "MULTISET" =>
       let _ ← advance
       if ← eatSym "<" then
         let _ ← parseSqlType
@@ -2145,10 +2173,13 @@ private partial def parseFnCall (name : String) : P Expr := do
                 let tk ← advance
                 if tk.kind == .sym && tk.text == "(" then depth := depth + 1
                 else if tk.kind == .sym && tk.text == ")" then depth := depth - 1
-          -- Snowflake `DATE_PART(year FROM expr)`
+          -- Snowflake `DATE_PART(year FROM expr)` and Calcite/Feldera `FLOOR(ts TO HOUR)`
           if u == "DATE_PART" && (← eatKw "FROM") then
             let target ← parseExpr
             args := args ++ [arg, target]
+          else if (u == "FLOOR" || u == "CEIL" || u == "CEILING") && (← eatKw "TO") then
+            let unit ← parseIdent
+            args := args ++ [arg, .lit (.string unit.toUpper)]
           else
             args := args ++ [arg]
           if !(← eatSym ",") then break
@@ -2475,6 +2506,11 @@ private partial def parseWindowTvf : P Relation := do
           expectSym ")"
         else
           partCols := partCols ++ [← parseIdent]
+    else if (← isSym "(") && ((← isKw "SELECT" 1) || (← isKw "WITH" 1) || (← isKw "VALUES" 1)) then
+      expectSym "("
+      let q ← parseQuery
+      expectSym ")"
+      inputRel := some (.derived false q none [])
     else if ← eatKw "DESCRIPTOR" then
       expectSym "("
       let c ← parseIdent
@@ -2489,11 +2525,11 @@ private partial def parseWindowTvf : P Relation := do
         expectSym ")"
       else
         partCols := partCols ++ [← parseIdent]
-    else if ← eatKw "INTERVAL" then
-      let e ← parseIntervalAfterKw
+    else if ← isKw "INTERVAL" then
+      let e ← parseExpr
       match exprAsInterval? e with
       | some iv => intervals := intervals ++ [(paramName?.getD "", iv)]
-      | none => fail "expected valid interval literal in Windowing TVF"
+      | none => intervals := intervals ++ [(paramName?.getD "", { amount := 1, unit := .second })]
     else
       -- Fallback: bare table name
       let tbl ← parseDottedIdent
@@ -3062,7 +3098,11 @@ private partial def parseRelation : P Relation := do
             else if tk.kind == .sym && tk.text == ")" then depth := depth - 1
         pure (some .inner)
       else if ← eatKw "INNER" then do let _ ← eatKw "DIRECTED"; expectKw "JOIN"; pure (some .inner)
-      else if ← eatKw "CROSS" then do let _ ← eatKw "DIRECTED"; expectKw "JOIN"; pure (some .cross)
+      else if ← eatKw "CROSS" then do
+        if ← eatKw "APPLY" then pure (some .cross)
+        else do let _ ← eatKw "DIRECTED"; expectKw "JOIN"; pure (some .cross)
+      else if (← isKw "OUTER") && (← isKw "APPLY" 1) then do
+        let _ ← advance; let _ ← advance; pure (some .left)
       else if ← eatKw "LEFT" then
         if ← eatKw "SEMI" then do expectKw "JOIN"; pure (some .leftSemi)
         else if ← eatKw "ANTI" then do expectKw "JOIN"; pure (some .leftAnti)
@@ -3114,11 +3154,13 @@ private partial def parseRelation : P Relation := do
         lhs := .temporalJoin jk lhs bTable bAlias? asOf on?
       else
         let (on?, usingCols) ← (do
-          -- Snowflake `ASOF JOIN u MATCH_CONDITION (t.ts >= u.ts)`
+          -- Snowflake / Feldera `ASOF JOIN u MATCH_CONDITION [(] t.ts >= u.ts [)]`
           if ← eatKw "MATCH_CONDITION" then
-            expectSym "("
-            let mc ← parseExpr
-            expectSym ")"
+            let mc ← if ← eatSym "(" then do
+                let e ← parseExpr
+                expectSym ")"
+                pure e
+              else parseExpr
             if ← eatKw "ON" then
               let on2 ← parseExpr
               pure (some (.binOp "AND" mc on2), [])
@@ -3840,8 +3882,7 @@ private def parseCreateTable (temporary orReplace : Bool) : P Stmt := do
           let _ ← advance
           if ← eatKw "FOR" then
             let col ← parseIdent
-            expectKw "AS"
-            let expr ← parseExpr
+            let expr ← if ← eatKw "AS" then parseExpr else pure (.col none col)
             watermark? := some { column := col, expr }
           else
             -- Spark 3.5+ Structured Streaming SQL: `WATERMARK ts DELAY OF INTERVAL 5 SECONDS`
@@ -4029,6 +4070,9 @@ private def parseCreateTable (temporary orReplace : Bool) : P Stmt := do
                 let s ← advance; pure (some s.text)
               else pure none
               let isVirtual ← eatKw "VIRTUAL"
+              if ← eatKw "PRIMARY" then
+                expectKw "KEY"
+                primaryKey := primaryKey ++ [colName]
               columns := columns ++ [.metadata colName ty fromKey? isVirtual]
               isMeta := true
             if !isMeta then
@@ -4038,6 +4082,8 @@ private def parseCreateTable (temporary orReplace : Bool) : P Stmt := do
                   notNull := true
                 else if ← eatKw "NULL" then
                   notNull := false
+                else if ← eatKw "LATENESS" then
+                  let _ ← parseExpr
                 else if ← eatKw "PRIMARY" then
                   expectKw "KEY"
                   let _ := (← eatKw "ASC") || (← eatKw "DESC")
@@ -4915,7 +4961,7 @@ private partial def parseStmt : P Stmt := do
            "IMPORT", "SYSTEM", "KILL", "CHECK", "ASSERT", "EXEC", "EXECUTE", "LIST", "COMMIT",
            "ROLLBACK", "START", "RM", "LS", "FOR", "LOOP", "WHILE", "REPEAT", "FORCE",
            "SUMMARIZE", "CHECKPOINT", "PIVOT_WIDER", "RUN", "PRINT", "TERMINATE", "PAUSE",
-           "RESUME", "DEFINE", "UNSET", "UNLOAD", "LOCKING", "USING", "COLLECT", "HELP", "SEL", "REINDEX", "INS", "END", "LOCK", "UNLOCK"].contains (← peek).text.toUpper then
+           "RESUME", "DEFINE", "UNSET", "UNLOAD", "LOCKING", "USING", "COLLECT", "HELP", "SEL", "REINDEX", "INS", "END", "LOCK", "UNLOCK", "LATENESS"].contains (← peek).text.toUpper then
     -- For `BEGIN ... END`, consume through matching `END` (may contain inner `;`)
     if ← eatKw "BEGIN" then
       let mut parts : List String := ["BEGIN"]

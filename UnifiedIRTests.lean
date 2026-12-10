@@ -315,4 +315,38 @@ def main : IO Unit := do
   IO.println s!"[ksqlDB -> ksqlDB]\n{kToKsql}\n"
   IO.println s!"[ksqlDB -> PostgreSQL Batch]\n{kToPg}\n"
 
-  IO.println "ALL 9 UNIFIED IR PERMUTATIONS PASSED!"
+  -- =========================================================================
+  -- PERMUTATION 10: Arroyo <-> Feldera (DBSP) <-> Flink SQL <-> PostgreSQL
+  -- =========================================================================
+  sectionHeader "PERMUTATION 10: Arroyo <-> Feldera (DBSP) <-> Flink SQL <-> PostgreSQL"
+  let felderaWin := "
+    SELECT person_id, COUNT(*) AS tx_cnt, SUM(amount) AS total_amt
+    FROM TABLE(
+      TUMBLE(TABLE tx_events, DESCRIPTOR(event_time), INTERVAL '5' MINUTE)
+    )
+    WHERE amount > 100
+    GROUP BY window_start, window_end, person_id
+  "
+  let (mF, pF) ← assertOk "P10 elaborate Feldera" (parseAndElaborateStreamSql .feldera felderaWin unifiedMapping)
+  let fToArroyo ← assertOk "P10 Feldera -> Arroyo" (renderUnifiedArroyo pF.root)
+  let fToFeldera ← assertOk "P10 Feldera -> Feldera" (renderUnifiedFeldera pF.root)
+  let fToFlink ← assertOk "P10 Feldera -> Flink" (renderUnifiedFlink mF pF)
+  let fToPg ← assertOk "P10 Feldera -> Postgres" (renderUnifiedBatchSql .postgres mF pF)
+  IO.println s!"[Feldera -> Arroyo SQL]\n{fToArroyo}\n"
+  IO.println s!"[Feldera -> Feldera SQL]\n{fToFeldera}\n"
+  IO.println s!"[Feldera -> Flink SQL]\n{fToFlink}\n"
+  IO.println s!"[Feldera -> PostgreSQL Batch]\n{fToPg}\n"
+
+  let arroyoQuery := "
+    SELECT person_id, COUNT(*) AS tx_cnt, SUM(amount) AS total_amt
+    FROM tx_events
+    WHERE amount > 100
+    GROUP BY person_id
+  "
+  let (mA, pA) ← assertOk "P10 elaborate Arroyo" (parseAndElaborateStreamSql .arroyo arroyoQuery unifiedMapping)
+  let aToFeldera ← assertOk "P10 Arroyo -> Feldera" (renderUnifiedFeldera pA.root)
+  let aToArroyo ← assertOk "P10 Arroyo -> Arroyo" (renderUnifiedArroyo pA.root)
+  IO.println s!"[Arroyo -> Feldera SQL]\n{aToFeldera}\n"
+  IO.println s!"[Arroyo -> Arroyo SQL]\n{aToArroyo}\n"
+
+  IO.println "ALL 10 UNIFIED IR PERMUTATIONS PASSED!"

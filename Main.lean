@@ -625,6 +625,22 @@ private def runUnifiedCli (srcName dstName : String) (mappingText? : Option Stri
       | some sp => Unified.renderUnifiedKsql sp.root
       | none => throw "could not lift query to a ksqlDB streaming plan"
     else Unified.renderUnifiedKsql plan.root
+  | "arroyo" =>
+    if plan.root.isGraphOnly then do
+      let sql ← Unified.lowerAndOptimizeUnified m plan
+      let lifted := Unified.liftSqlToStream m sql
+      match lifted.streamPlan with
+      | some sp => Unified.renderUnifiedArroyo sp.root
+      | none => throw "could not lift query to an Arroyo streaming plan"
+    else Unified.renderUnifiedArroyo plan.root
+  | "feldera" | "dbsp" =>
+    if plan.root.isGraphOnly then do
+      let sql ← Unified.lowerAndOptimizeUnified m plan
+      let lifted := Unified.liftSqlToStream m sql
+      match lifted.streamPlan with
+      | some sp => Unified.renderUnifiedFeldera sp.root
+      | none => throw "could not lift query to a Feldera (DBSP) streaming plan"
+    else Unified.renderUnifiedFeldera plan.root
   | other =>
     match Sql.Dialect.ofString? other with
     | some d => Unified.renderUnifiedBatchSql d m plan
