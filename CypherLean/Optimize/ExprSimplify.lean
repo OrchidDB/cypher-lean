@@ -1278,7 +1278,7 @@ private theorem contradictsDirected_sound (db : Tables α) (S : Stack α) {c₁ 
         · simp [not3, Scalar.truth_ofBool] at h₂
     · cases hpat
 
-private theorem contradicts_sound (db : Tables α) (S : Stack α) {c₁ c₂ : Expr}
+theorem contradicts_sound (db : Tables α) (S : Stack α) {c₁ c₂ : Expr}
     (hc : contradicts c₁ c₂ = true)
     (h₁ : isTrue (evalExpr db S [] c₁) = true)
     (h₂ : isTrue (evalExpr db S [] c₂) = true) : False := by
@@ -1502,7 +1502,7 @@ private theorem subsumesOrRight_sound (db : Tables α) (S : Stack α) (s : Expr)
   | .sub _, h, hs | .array _, h, hs =>
     subsumesAtom_sound db S h hs
 
-private theorem subsumes_sound (db : Tables α) (S : Stack α) :
+theorem subsumes_sound (db : Tables α) (S : Stack α) :
     ∀ {s w : Expr}, subsumes s w = true → isTrue (evalExpr db S [] s) = true →
       isTrue (evalExpr db S [] w) = true
   | .or s₁ s₂, w, h, hs => by

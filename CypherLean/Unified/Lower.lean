@@ -1,6 +1,7 @@
 import CypherLean.Lower
 import CypherLean.Unified.Bridge
 import CypherLean.Optimize.Pipeline
+import CypherLean.Optimize.CheckConstraintFold
 
 /-!
 # Unified IR → Relational `Sql.Select` Lowering
@@ -384,7 +385,8 @@ def optimizeGeneralSql (m : Mapping) (choice : Sql.PlanChoice := {}) (q : Sql.Se
     (Sql.pushFilterIntoDerived
       (Sql.batch810Passes m
         (Sql.optimizeUnchecked m choice
-          (Sql.batch67Passes q))))
+          (Sql.checkConstraintFold m
+            (Sql.batch67Passes q)))))
 
 /-- Lower ANY unified `GraphIR.Plan` into `Sql.Select` AND run the full certified relational
 optimization pipeline (`optimizeGeneralSql`) — reusing all relational optimizations across

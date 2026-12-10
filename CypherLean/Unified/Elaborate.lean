@@ -64,8 +64,66 @@ private def extractWatermarkMs : StreamSql.Expr → Nat
   | .binOp "+" _ (.interval iv) => iv.toMs
   | _ => 0
 
+private def extractIntLit : StreamSql.Expr → Option Int
+  | .lit (.int n) => some n
+  | .unOp "-" (.lit (.int n)) => some (-n)
+  | _ => none
+
+private def extractStrLit : StreamSql.Expr → Option String
+  | .lit (.string s) => some s
+  | _ => none
+
+private def parseCheckOp : String → Option CheckOp
+  | "=" => some .eq
+  | "<>" | "!=" => some .ne
+  | "<" => some .lt
+  | "<=" => some .le
+  | ">" => some .gt
+  | ">=" => some .ge
+  | _ => none
+
+private def flipCheckOp : CheckOp → CheckOp
+  | .eq => .eq
+  | .ne => .ne
+  | .lt => .gt
+  | .le => .ge
+  | .gt => .lt
+  | .ge => .le
+
+private partial def extractCheckConstraintsFromExpr : StreamSql.Expr → List CheckConstraint
+  | .binOp op a b =>
+    let opU := op.toUpper
+    if opU == "AND" then
+      extractCheckConstraintsFromExpr a ++ extractCheckConstraintsFromExpr b
+    else
+      match parseCheckOp op with
+      | some cop =>
+        match a, extractIntLit b with
+        | .col _ c, some n => [.intCmp c cop n]
+        | _, _ =>
+          match extractIntLit a, b with
+          | some n, .col _ c => [.intCmp c (flipCheckOp cop) n]
+          | _, _ =>
+            if cop == .ne then
+              match a, extractStrLit b with
+              | .col _ c, some s => [.strNeq c s]
+              | _, _ =>
+                match extractStrLit a, b with
+                | some s, .col _ c => [.strNeq c s]
+                | _, _ => []
+            else []
+      | none => []
+  | .between (.col _ c) lo hi false =>
+    match extractIntLit lo, extractIntLit hi with
+    | some n1, some n2 => [.intCmp c .ge n1, .intCmp c .le n2]
+    | _, _ => []
+  | .inList (.col _ c) false xs =>
+    let strs := xs.filterMap extractStrLit
+    if strs.length == xs.length && !strs.isEmpty then [.strIn c strs] else []
+  | _ => []
+
 /-- Extract a `Mapping` (tables, `StreamMeta`, `NodeMapping`s from PKs, `EdgeMapping`s from FKs,
-and columnar `indexes` from `PRIMARY KEY`/`UNIQUE`/`CLUSTER BY`/`ORDER BY`/`PARTITION BY`)
+`CheckConstraint`s from `CHECK (...)`, and columnar `indexes` from `PRIMARY KEY`/`UNIQUE`/`CLUSTER BY`/`ORDER BY`/`PARTITION BY`)
 from `CREATE TABLE` DDLs in a `StreamSql.Script` (Postgres, Snowflake, BigQuery, ClickHouse, Polars, etc.). -/
 def extractMappingFromScript (script : StreamSql.Script)
     (base : Mapping := { tables := [], nodes := [], edges := [], computed := [] }) : Mapping :=
@@ -89,7 +147,8 @@ def extractMappingFromScript (script : StreamSql.Script)
       ([ct.primaryKey] ++ ct.uniqueKeys ++ [ct.clusterBy, ct.partitionBy]).filter (!·.isEmpty)
     let sm : StreamMeta :=
       { kind := kind, primaryKey := ct.primaryKey, watermark := wmSpec, indexes := idxCandidates }
-    { name := ct.name, columns := cols, stream := some sm }
+    let checks : List CheckConstraint := ct.checkExprs.flatMap extractCheckConstraintsFromExpr
+    { name := ct.name, columns := cols, stream := some sm, checkConstraints := checks }
   let existingTableNames := base.tables.map (·.name)
   let mergedTables := base.tables ++ ddlTables.filter fun t => !existingTableNames.contains t.name
   -- Harvest NodeMappings from PRIMARY KEY / UNIQUE constraints so CandidateKeys,

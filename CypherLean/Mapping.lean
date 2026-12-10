@@ -143,10 +143,28 @@ instance : FromWire StreamMeta where
     pure { kind, primaryKey, watermark, mutableColumns, hardDeletes, estimatedRows, distinctValues, indexes,
            retentionMs }
 
+/-- Comparison operator for single-column `CHECK` constraints. -/
+inductive CheckOp where
+  | eq | ne | lt | le | gt | ge
+  deriving Repr, DecidableEq
+
+/-- Declarative single-column `CHECK` constraint harvested from SQL `CREATE TABLE` DDL. -/
+inductive CheckConstraint where
+  | intCmp (col : String) (op : CheckOp) (val : Int)
+  | strNeq (col : String) (val : String)
+  | strIn (col : String) (vals : List String)
+  deriving Repr, DecidableEq
+
+def CheckConstraint.col : CheckConstraint → String
+  | .intCmp c _ _ => c
+  | .strNeq c _ => c
+  | .strIn c _ => c
+
 structure Table where
   name : String
   columns : List Column
   stream : Option StreamMeta := none
+  checkConstraints : List CheckConstraint := []
   deriving Repr
 
 instance : ToWire Table where

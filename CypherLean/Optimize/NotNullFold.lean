@@ -122,7 +122,7 @@ theorem notNullFold_outputNames (m : Mapping) (q : Query) :
 section Soundness
 variable {α : Type} [Scalar α] [DecidableEq α]
 
-private theorem evalFroms_innerTablePositions (db : Tables α) (S : Stack α) :
+theorem evalFroms_innerTablePositions (db : Tables α) (S : Stack α) :
     ∀ (froms : List From) (pos : Nat) (known : List (Nat × String)) (acc : List (Level α)),
       (∀ lv ∈ acc, lv.length = pos ∧ ∀ p t, (p, t) ∈ known → ∃ r ∈ db t, lv[p]? = some r) →
       ∀ lv ∈ evalFroms db S froms acc,

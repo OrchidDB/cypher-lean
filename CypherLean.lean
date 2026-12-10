@@ -92,6 +92,7 @@ import CypherLean.Optimize.EmptyUnionElim
 import CypherLean.Optimize.SemiJoinReduce
 import CypherLean.Optimize.ExprSimplify
 import CypherLean.Optimize.NotNullFold
+import CypherLean.Optimize.CheckConstraintFold
 import CypherLean.Optimize.LeftJoinPushdown
 import CypherLean.Optimize.ShortestPath
 import CypherLean.Optimize.CaseSimplify
