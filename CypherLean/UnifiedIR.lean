@@ -3,6 +3,7 @@ import CypherLean.Unified.Elaborate
 import CypherLean.Unified.Lower
 import CypherLean.Unified.Lift
 import CypherLean.Unified.Render
+import CypherLean.Unified.Dml
 import CypherLean.Unified.Proof
 
 /-!

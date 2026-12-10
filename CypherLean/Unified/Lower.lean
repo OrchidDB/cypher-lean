@@ -102,13 +102,13 @@ private def lowerAggCall (scopes : List TableScope) (ac : GraphIR.AggCall) : Sql
   match ac.kind, ac.arg with
   | .countRows, none => .countStar
   | .countRows, some e => .agg .count (lowerUnifiedExpr scopes e)
-  | .countDistinct, some e => .fn "count_distinct" [lowerUnifiedExpr scopes e]
+  | .countDistinct, some e => .agg .countDistinct (lowerUnifiedExpr scopes e)
   | .sum, some e | .sumOrZero, some e => .agg .sum (lowerUnifiedExpr scopes e)
   | .avg, some e | .avgOrZero, some e | .avgOrNull, some e => .agg .avg (lowerUnifiedExpr scopes e)
   | .min, some e | .minOrNull, some e => .agg .min (lowerUnifiedExpr scopes e)
   | .max, some e | .maxOrNull, some e => .agg .max (lowerUnifiedExpr scopes e)
   | .collectNonNull, some e | .collectList, some e | .collectRows, some e =>
-    .fn "array_agg" [lowerUnifiedExpr scopes e]
+    .agg .collect (lowerUnifiedExpr scopes e)
   | _, some e => .agg .count (lowerUnifiedExpr scopes e)
   | _, none => .countStar
 
@@ -373,13 +373,18 @@ def lowerUnified (m : Mapping) (p : GraphIR.Plan) : Except String Sql.Select := 
     let st ← lowerStreamNode m p.root
     pure (finalizeState st)
 
-/-- Certified SQL-to-SQL optimizer for unified Graph + Streaming + Relational queries:
-runs `Sql.batch67Passes` followed by `Sql.optimizeUnchecked` (all ~40+ verified passes
-including `constFold`, `constProp`, `derivedFlatten`, `joinElim`, `outerToInner`,
-`decorrelateAll`, `semiJoinReduce`, and `optimizeSql`, without the Cypher-only
-`checkOutput` gate). -/
+/-- Certified SQL-to-SQL optimizer for unified Graph + Streaming + Relational + Columnar queries:
+runs `Sql.batch67Passes` (column pruning, filter pushdown, boolean simplification, aggregate reuse),
+`Sql.optimizeUnchecked` (all schema-aware passes: `notNullFold`, `joinElim`, `leftJoinElim`,
+`distinctElim`, `groupByElim`, `minimizePkGroupBy`, `derivedFlatten`, `sortElim`, `constProp`,
+`decorrelateAll`), `Sql.batch810Passes` (`dropSubqueryOrderBy`, `winTopNOptimize`, `propsSimplify`,
+`markJoinDecorrelate`), and a final columnar `pushFilterIntoDerived` + `pruneUnionAndJoinCols` sweep. -/
 def optimizeGeneralSql (m : Mapping) (choice : Sql.PlanChoice := {}) (q : Sql.Select) : Sql.Select :=
-  Sql.optimizeUnchecked m choice (Sql.batch67Passes q)
+  Sql.pruneUnionAndJoinCols
+    (Sql.pushFilterIntoDerived
+      (Sql.batch810Passes m
+        (Sql.optimizeUnchecked m choice
+          (Sql.batch67Passes q))))
 
 /-- Lower ANY unified `GraphIR.Plan` into `Sql.Select` AND run the full certified relational
 optimization pipeline (`optimizeGeneralSql`) — reusing all relational optimizations across

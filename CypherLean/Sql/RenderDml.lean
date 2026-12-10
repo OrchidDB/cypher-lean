@@ -22,8 +22,8 @@ open GraphIR
 namespace RenderDml
 
 private def usesBackticks : Dialect → Bool
-  | .mysql | .spark | .clickhouse => true
-  | .postgres | .duckdb | .trino | .sqlite => false
+  | .mysql | .spark | .clickhouse | .bigquery => true
+  | .postgres | .duckdb | .trino | .sqlite | .snowflake | .polars => false
 
 private def qIdent (d : Dialect) (s : String) : String :=
   if usesBackticks d then
@@ -123,6 +123,8 @@ def renderDmlWith (d : Dialect) (renderQuery : Query → Except String String) (
     if d == .clickhouse then
       let chWhere := if whereSql.isEmpty then "\nWHERE 1 = 1" else whereSql
       pure s!"ALTER TABLE {tblSql}\nUPDATE {String.intercalate ", " setSqls}{chWhere}"
+    else if d == .bigquery && whereSql.isEmpty then
+      pure s!"UPDATE {tblSql}\nSET {String.intercalate ", " setSqls}\nWHERE TRUE"
     else
       pure s!"UPDATE {tblSql}\nSET {String.intercalate ", " setSqls}{whereSql}"
   | .updateFrom tbl assigns source joinCols =>
@@ -131,7 +133,7 @@ def renderDmlWith (d : Dialect) (renderQuery : Query → Except String String) (
     let srcAlias := qIdent d "_src"
     let srcSql ← renderQuery source
     match d with
-    | .postgres | .duckdb | .sqlite =>
+    | .postgres | .duckdb | .sqlite | .snowflake | .bigquery | .polars =>
       let setSqls ← assigns.mapM fun (c, e) => do
         pure s!"{qIdent d c} = {← renderExpr d tblSql (some srcAlias) e}"
       let onSql ← renderJoinCond d tblSql srcAlias joinCols
@@ -160,6 +162,8 @@ def renderDmlWith (d : Dialect) (renderQuery : Query → Except String String) (
     if d == .clickhouse then
       let chWhere := if whereSql.isEmpty then "\nWHERE 1 = 1" else whereSql
       pure s!"ALTER TABLE {tblSql}\nDELETE{chWhere}"
+    else if d == .bigquery && whereSql.isEmpty then
+      pure s!"DELETE FROM {tblSql}\nWHERE TRUE"
     else
       pure s!"DELETE FROM {tblSql}{whereSql}"
   | .deleteUsing tbl source joinCols =>
@@ -168,11 +172,11 @@ def renderDmlWith (d : Dialect) (renderQuery : Query → Except String String) (
     let srcSql ← renderQuery source
     let onSql ← renderJoinCond d tblSql srcAlias joinCols
     match d with
-    | .postgres | .duckdb =>
+    | .postgres | .duckdb | .snowflake =>
       pure s!"DELETE FROM {tblSql}\nUSING ({srcSql}) AS {srcAlias}\nWHERE {onSql}"
     | .mysql =>
       pure s!"DELETE {tblSql} FROM {tblSql}\nINNER JOIN ({srcSql}) AS {srcAlias} ON {onSql}"
-    | .sqlite | .trino | .spark =>
+    | .sqlite | .trino | .spark | .bigquery | .polars =>
       pure s!"DELETE FROM {tblSql}\nWHERE EXISTS (SELECT 1 FROM ({srcSql}) AS {srcAlias} WHERE {onSql})"
     | .clickhouse =>
       pure s!"ALTER TABLE {tblSql}\nDELETE WHERE EXISTS (SELECT 1 FROM ({srcSql}) AS {srcAlias} WHERE {onSql})"

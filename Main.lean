@@ -555,11 +555,25 @@ private def flinkSkewPlanRequest (input : String) : Except String String := do
     ("sql", .str sql)
   ]))
 
+private def decodeMappingOrDdl (srcDialect : StreamSql.Dialect) (txt : String) : Except String Mapping :=
+  let trimmed := txt.trimLeft
+  if trimmed.startsWith "(" then
+    SExpr.decode txt >>= fromWire?
+  else do
+    let script ← StreamSql.Parser.parseStreamSql srcDialect txt
+    pure (Unified.extractMappingFromScript script)
+
 private def runUnifiedCli (srcName dstName : String) (mappingText? : Option String) (source : String) :
     Except String String := do
+  let schemaDialect : StreamSql.Dialect := (StreamSql.Dialect.ofString? srcName).getD .postgres
   let baseMapping : Mapping ← match mappingText? with
-    | some txt => SExpr.decode txt >>= fromWire?
+    | some txt => decodeMappingOrDdl schemaDialect txt
     | none => pure { tables := [], nodes := [], edges := [], computed := [] }
+  -- Automatically detect DML scripts (INSERT / UPDATE / DELETE / MERGE / ClickHouse ALTER TABLE)
+  if let (some srcD, some dstD) := (StreamSql.Dialect.ofString? srcName, Sql.Dialect.ofString? dstName) then
+    if let .ok script := StreamSql.Parser.parseStreamSql srcD source then
+      if Unified.scriptHasDml script then
+        return ← Unified.convertDmlScript srcD dstD source baseMapping
   let (m, plan) ← match srcName.toLower with
     | "cypher" => do
       let ast ← Cypher.parseWire source
@@ -578,7 +592,7 @@ private def runUnifiedCli (srcName dstName : String) (mappingText? : Option Stri
     | other =>
       match StreamSql.Dialect.ofString? other with
       | some d => Unified.parseAndElaborateStreamSql d source baseMapping
-      | none => throw s!"unknown unified source '{srcName}' (expected cypher|gremlin|sparql|flink|spark|spark-streaming|postgres|duckdb|trino|clickhouse|mysql|sqlite)"
+      | none => throw s!"unknown unified source '{srcName}' (expected cypher|gremlin|sparql|flink|spark|spark-streaming|postgres|duckdb|trino|clickhouse|mysql|sqlite|snowflake|bigquery|polars)"
   match dstName.toLower with
   | "plan" | "ir" => pure (Unified.renderUnifiedPlan plan)
   | "cypher" =>
@@ -606,9 +620,9 @@ private def runUnifiedCli (srcName dstName : String) (mappingText? : Option Stri
   | other =>
     match Sql.Dialect.ofString? other with
     | some d => Unified.renderUnifiedBatchSql d m plan
-    | none => throw s!"unknown unified target '{other}' (expected plan|cypher|flink|spark-streaming|postgres|duckdb|trino|spark|clickhouse|mysql|sqlite)"
+    | none => throw s!"unknown unified target '{other}' (expected plan|cypher|flink|spark-streaming|postgres|duckdb|trino|spark|clickhouse|mysql|sqlite|snowflake|bigquery|polars)"
 
-private def usage := "usage: cypher-lean MAPPING.sexp [--lang cypher|gremlin|sparql] [--emit ast|explain|graph|ir|sql] [--dialect postgres|duckdb|trino|mysql|sqlite|spark|clickhouse] [--no-fold] [--params SEXP] [--statistics STATS.sexp] [--skew-rewrite] < query\n       cypher-lean --compile-request < request.sexp\n       cypher-lean --pg-opt < workload.sexp\n       cypher-lean --pg-equiv < pairs.sexp\n       cypher-lean --flink-skew-plan < plan.sexp\n       cypher-lean --stream-sql <flink|spark|spark-streaming|postgres|duckdb|trino|clickhouse|mysql|sqlite> <flink|spark|spark-streaming|postgres|duckdb|trino|clickhouse|mysql|sqlite> < query.sql\n       cypher-lean --unified <cypher|gremlin|sparql|flink|spark|spark-streaming|postgres|duckdb|trino|clickhouse|mysql|sqlite> <plan|cypher|flink|spark-streaming|postgres|duckdb|trino|spark|clickhouse|mysql|sqlite> [MAPPING.sexp] < query"
+private def usage := "usage: cypher-lean MAPPING.sexp [--lang cypher|gremlin|sparql] [--emit ast|explain|graph|ir|sql] [--dialect postgres|duckdb|trino|mysql|sqlite|spark|clickhouse|snowflake|bigquery|polars] [--no-fold] [--params SEXP] [--statistics STATS.sexp] [--skew-rewrite] < query\n       cypher-lean --compile-request < request.sexp\n       cypher-lean --pg-opt < workload.sexp\n       cypher-lean --pg-equiv < pairs.sexp\n       cypher-lean --flink-skew-plan < plan.sexp\n       cypher-lean --stream-sql <flink|spark|spark-streaming|postgres|duckdb|trino|clickhouse|mysql|sqlite|snowflake|bigquery|polars> <flink|spark|spark-streaming|postgres|duckdb|trino|clickhouse|mysql|sqlite|snowflake|bigquery|polars> < query.sql\n       cypher-lean --unified <cypher|gremlin|sparql|flink|spark|spark-streaming|postgres|duckdb|trino|clickhouse|mysql|sqlite|snowflake|bigquery|polars> <plan|cypher|flink|spark-streaming|postgres|duckdb|trino|spark|clickhouse|mysql|sqlite|snowflake|bigquery|polars> [MAPPING.sexp] < query"
 
 private def report (r : Except String String) : IO UInt32 := do
   match r with
@@ -625,11 +639,39 @@ def main (args : List String) : IO UInt32 := do
     | ["--pg-opt"] => report (pgOptRequest (← readInput))
     | ["--pg-equiv"] => report (pgEquivRequest (← readInput))
     | ["--flink-skew-plan"] => report (flinkSkewPlanRequest (← readInput))
+    | ["--stream-sql-batch", dialectName] =>
+      match StreamSql.Dialect.ofString? dialectName with
+      | none => report (.error s!"unknown dialect '{dialectName}'")
+      | some d =>
+        let raw ← readInput
+        let queries := raw.splitOn "\x00"
+        let mut okCount : Nat := 0
+        let mut failLines : List String := []
+        for (q, idx) in queries.zipIdx do
+          let qTrim := q.trim
+          if qTrim.isEmpty then continue
+          match StreamSql.convertSql d d qTrim with
+          | .ok _ => okCount := okCount + 1
+          | .error e =>
+            let first := ((e.splitOn "\n").headD e).replace "\t" " "
+            failLines := failLines ++ [s!"FAIL\t{idx}\t{first}"]
+        IO.println s!"SUMMARY\t{okCount}\t{failLines.length}"
+        for l in failLines do
+          IO.println l
+        pure 0
     | ["--stream-sql", srcName, dstName] =>
       match StreamSql.Dialect.ofString? srcName, StreamSql.Dialect.ofString? dstName with
       | some src, some dst => report (StreamSql.convertSql src dst (← readInput))
       | none, _ => report (.error s!"unknown source dialect '{srcName}' (expected flink|spark|postgres)")
       | _, none => report (.error s!"unknown target dialect '{dstName}' (expected flink|spark|postgres)")
+    | ["--harvest-schema", dialectName] =>
+      match StreamSql.Dialect.ofString? dialectName with
+      | some d =>
+        let txt ← readInput
+        report do
+          let script ← StreamSql.Parser.parseStreamSql d txt
+          pure (Unified.formatHarvestedConstraints script)
+      | none => report (.error s!"unknown dialect '{dialectName}'")
     | ["--unified", srcName, dstName] =>
       report (runUnifiedCli srcName dstName none (← readInput))
     | ["--unified", srcName, dstName, mappingPath] =>

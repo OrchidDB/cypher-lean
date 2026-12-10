@@ -280,7 +280,13 @@ def main : IO Unit := do
     ("MySQL -> PostgreSQL", .mysql, .postgres,
       "SELECT `id`, IFNULL(`name`, 'anon') AS `display_name` FROM `persons` WHERE `country` = 'DE'"),
     ("SQLite -> Trino", .sqlite, .trino,
-      "SELECT id, name FROM persons WHERE country = 'JP' LIMIT 10")
+      "SELECT id, name FROM persons WHERE country = 'JP' LIMIT 10"),
+    ("Snowflake -> BigQuery", .snowflake, .bigquery,
+      "SELECT id, IFF(country = 'US', 'domestic', 'intl') AS region, NVL(name, 'anon') AS display_name FROM persons"),
+    ("BigQuery -> Polars", .bigquery, .polars,
+      "SELECT `src_id`, COUNT(*) AS `edge_cnt` FROM `knows` WHERE `since` >= 2020 GROUP BY `src_id` ORDER BY `edge_cnt` DESC"),
+    ("Polars -> Snowflake", .polars, .snowflake,
+      "SELECT \"id\", \"name\" FROM \"persons\" WHERE STARTS_WITH(\"name\", 'A') ORDER BY \"id\" ASC LIMIT 5")
   ]
   for (label, srcD, dstD, qSql) in dbCases do
     let (mCase, pCase) ← assertOk s!"P8 elaborate {label}" (parseAndElaborateStreamSql srcD qSql unifiedMapping)

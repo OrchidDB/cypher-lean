@@ -34,6 +34,9 @@ inductive Dialect where
   | clickhouse
   | mysql
   | sqlite
+  | snowflake
+  | bigquery
+  | polars
   deriving BEq, Repr, DecidableEq, Inhabited
 
 def Dialect.ofString? (s : String) : Option Dialect :=
@@ -47,6 +50,9 @@ def Dialect.ofString? (s : String) : Option Dialect :=
   | "clickhouse" | "ch" => some .clickhouse
   | "mysql" | "mariadb" => some .mysql
   | "sqlite" | "sqlite3" => some .sqlite
+  | "snowflake" => some .snowflake
+  | "bigquery" | "bq" => some .bigquery
+  | "polars" => some .polars
   | _ => none
 
 def Dialect.toString : Dialect → String
@@ -59,12 +65,15 @@ def Dialect.toString : Dialect → String
   | .clickhouse => "clickhouse"
   | .mysql => "mysql"
   | .sqlite => "sqlite"
+  | .snowflake => "snowflake"
+  | .bigquery => "bigquery"
+  | .polars => "polars"
 
 def Dialect.isSpark (d : Dialect) : Bool :=
   d == .spark || d == .sparkStreaming
 
 def Dialect.usesBackticks (d : Dialect) : Bool :=
-  d == .flink || d == .spark || d == .sparkStreaming || d == .mysql || d == .clickhouse
+  d == .flink || d == .spark || d == .sparkStreaming || d == .mysql || d == .clickhouse || d == .bigquery
 
 /-- Structured SQL interval literal (e.g. `INTERVAL '5' MINUTE` or `INTERVAL 5 MINUTES`). -/
 inductive IntervalUnit where
@@ -374,7 +383,15 @@ structure WatermarkDef where
   expr : Expr
   deriving Inhabited
 
-/-- `CREATE TABLE` statement. -/
+/-- Foreign key declaration inside `CREATE TABLE`. -/
+structure ForeignKeyDef where
+  cols : List String
+  refTable : String
+  refCols : List String := []
+  notEnforced : Bool := false
+  deriving Inhabited, Repr
+
+/-- `CREATE TABLE` statement (Flink, Spark, Postgres, Snowflake, BigQuery, ClickHouse, Polars, etc.). -/
 structure CreateTableStmt where
   temporary : Bool := false
   orReplace : Bool := false
@@ -384,7 +401,12 @@ structure CreateTableStmt where
   watermark? : Option WatermarkDef := none
   primaryKey : List String := []
   pkNotEnforced : Bool := false
+  uniqueKeys : List (List String) := []
+  foreignKeys : List ForeignKeyDef := []
+  checkExprs : List Expr := []
   partitionBy : List String := []
+  clusterBy : List String := []
+  engine? : Option String := none
   usingFormat? : Option String := none
   withOptions : List (String × String) := []
   tblProperties : List (String × String) := []
@@ -411,11 +433,33 @@ structure InsertStmt where
   onConflict? : Option String := none
   deriving Inhabited
 
-/-- Top-level SQL statement in a Flink / Spark / PostgreSQL script. -/
+/-- `UPDATE` statement (standard `UPDATE ... SET ... [FROM ...] [WHERE ...]`,
+MySQL `UPDATE ... JOIN ... SET`, `MERGE INTO ... WHEN MATCHED THEN UPDATE`,
+or ClickHouse `ALTER TABLE ... UPDATE`). -/
+structure UpdateStmt where
+  table : String
+  alias? : Option String := none
+  assignments : List (String × Expr) := []
+  fromRel? : Option Relation := none
+  where? : Option Expr := none
+  deriving Inhabited
+
+/-- `DELETE` statement (standard `DELETE FROM ... [USING ...] [WHERE ...]`,
+MySQL `DELETE ... FROM ... JOIN ...`, or ClickHouse `ALTER TABLE ... DELETE`). -/
+structure DeleteStmt where
+  table : String
+  alias? : Option String := none
+  usingRel? : Option Relation := none
+  where? : Option Expr := none
+  deriving Inhabited
+
+/-- Top-level SQL statement in a Flink / Spark / PostgreSQL / Warehouse script. -/
 inductive Stmt where
   | createTable (s : CreateTableStmt)
   | createView (s : CreateViewStmt)
   | insertInto (s : InsertStmt)
+  | updateStmt (s : UpdateStmt)
+  | deleteStmt (s : DeleteStmt)
   | setOption (key : String) (val : String)
   | query (q : Query)
   | comment (text : String)

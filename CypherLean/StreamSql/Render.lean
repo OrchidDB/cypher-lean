@@ -65,20 +65,20 @@ def renderInterval (d : Dialect) (iv : IntervalLit) : String :=
   | _ => s!"INTERVAL '{renderDurationString iv}'"
 
 partial def renderSqlType (d : Dialect) : SqlType → String
-  | .boolean => "BOOLEAN"
-  | .tinyint => match d with | .postgres => "SMALLINT" | _ => "TINYINT"
-  | .smallint => "SMALLINT"
-  | .int => match d with | .postgres => "INTEGER" | _ => "INT"
-  | .bigint => "BIGINT"
-  | .float => match d with | .postgres => "REAL" | _ => "FLOAT"
-  | .double => match d with | .postgres => "DOUBLE PRECISION" | _ => "DOUBLE"
+  | .boolean => match d with | .bigquery => "BOOL" | _ => "BOOLEAN"
+  | .tinyint => match d with | .postgres => "SMALLINT" | .bigquery => "INT64" | _ => "TINYINT"
+  | .smallint => match d with | .bigquery => "INT64" | _ => "SMALLINT"
+  | .int => match d with | .postgres => "INTEGER" | .bigquery => "INT64" | _ => "INT"
+  | .bigint => match d with | .bigquery => "INT64" | _ => "BIGINT"
+  | .float => match d with | .postgres => "REAL" | .bigquery => "FLOAT64" | _ => "FLOAT"
+  | .double => match d with | .postgres => "DOUBLE PRECISION" | .bigquery => "FLOAT64" | _ => "DOUBLE"
   | .decimal p s =>
     match d with
-    | .postgres => s!"NUMERIC({p}, {s})"
+    | .postgres | .bigquery => s!"NUMERIC({p}, {s})"
     | _ => s!"DECIMAL({p}, {s})"
-  | .string => match d with | .postgres => "TEXT" | _ => "STRING"
-  | .varchar none => match d with | .postgres => "TEXT" | _ => "STRING"
-  | .varchar (some n) => s!"VARCHAR({n})"
+  | .string => match d with | .postgres => "TEXT" | .snowflake | .polars => "VARCHAR" | _ => "STRING"
+  | .varchar none => match d with | .postgres => "TEXT" | .snowflake | .polars => "VARCHAR" | _ => "STRING"
+  | .varchar (some n) => match d with | .bigquery => "STRING" | _ => s!"VARCHAR({n})"
   | .bytes =>
     match d with
     | .flink => "BYTES"
@@ -539,6 +539,15 @@ def renderStmt (d : Dialect) : Stmt → String
   | .createTable ct => renderCreateTable d ct
   | .createView cv => renderCreateView d cv
   | .insertInto ins => renderInsert d ins
+  | .updateStmt u =>
+    let sets := String.intercalate ", " (u.assignments.map fun (c, e) => s!"{quoteIdent d c} = {renderExpr d e}")
+    let fromSql := match u.fromRel? with | some r => s!"\nFROM {renderRelation d r}" | none => ""
+    let whereSql := match u.where? with | some w => s!"\nWHERE {renderExpr d w}" | none => ""
+    s!"UPDATE {quoteDotted d u.table}\nSET {sets}{fromSql}{whereSql}"
+  | .deleteStmt del =>
+    let usingSql := match del.usingRel? with | some r => s!"\nUSING {renderRelation d r}" | none => ""
+    let whereSql := match del.where? with | some w => s!"\nWHERE {renderExpr d w}" | none => ""
+    s!"DELETE FROM {quoteDotted d del.table}{usingSql}{whereSql}"
   | .setOption k v =>
     match d with
     | .flink => s!"SET '{k}' = '{v}'"

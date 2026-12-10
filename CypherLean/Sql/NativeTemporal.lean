@@ -27,6 +27,7 @@ namespace CypherLean.Sql
 /-- SQL engines with a native renderer. -/
 inductive Dialect where
   | postgres | duckdb | trino | spark | clickhouse | mysql | sqlite
+  | snowflake | bigquery | polars
   deriving DecidableEq, Repr
 
 /-- Array syntax is isolated from the rest of the renderer so engines can
@@ -63,11 +64,33 @@ def ofString? : String → Option Dialect
   | "clickhouse" => some .clickhouse
   | "mysql" => some .mysql
   | "sqlite" | "sqlite3" => some .sqlite
+  | "snowflake" => some .snowflake
+  | "bigquery" | "bq" => some .bigquery
+  | "polars" => some .polars
   | _ => none
 
 def name : Dialect → String
   | .postgres => "PostgreSQL" | .duckdb => "DuckDB" | .trino => "Trino"
   | .spark => "Spark SQL" | .clickhouse => "ClickHouse" | .mysql => "MySQL" | .sqlite => "SQLite"
+  | .snowflake => "Snowflake" | .bigquery => "BigQuery" | .polars => "Polars"
+
+/-- The dialect's 64-bit integer SQL type name. -/
+def intType : Dialect → String
+  | .bigquery => "INT64"
+  | .mysql => "SIGNED"
+  | _ => "BIGINT"
+
+/-- The dialect's boolean SQL type name. -/
+def boolType : Dialect → String
+  | .bigquery => "BOOL"
+  | .mysql => "UNSIGNED"
+  | _ => "BOOLEAN"
+
+/-- Whether the portable renderer encodes `#ord` as a zero-padded VARCHAR/STRING
+so `MIN("#ord")` and `ORDER BY "#ord"` work natively without array ordering. -/
+def usesStringOrd : Dialect → Bool
+  | .snowflake | .bigquery | .polars => true
+  | _ => false
 
 private def pgArray : ArrayOps := {
   length := fun a => s!"CARDINALITY({a})",
@@ -105,7 +128,7 @@ private def trinoArray : ArrayOps := {
 /-- Recursive CTE capability of the supported SQL profile. Spark, Trino, and
 this ClickHouse profile do not enable recursive CTEs. -/
 def supportsRecursiveCTE : Dialect → Bool
-  | .spark | .clickhouse | .trino => false
+  | .spark | .clickhouse | .trino | .snowflake | .bigquery | .polars => false
   | _ => true
 
 private def sparkArray : ArrayOps := {
@@ -142,6 +165,40 @@ private def sqliteArray : ArrayOps := {
   indices := some fun len a => s!"cypher_range(1, COALESCE({len a}, 0), 1)",
   isNaN := fun _ => "FALSE",
   isInf := fun x => s!"(abs({x}) = 1e999)"
+}
+
+private def snowflakeArray : ArrayOps := {
+  length := fun a => s!"ARRAY_SIZE({a})",
+  elementAt := fun a i => s!"GET({a}, ({i}) - 1)",
+  concat := fun a b => s!"ARRAY_CAT({a}, {b})",
+  join := some fun a sep => s!"ARRAY_TO_STRING({a}, {sep})",
+  slice := some fun a start count => s!"ARRAY_SLICE({a}, ({start}) - 1, ({start}) - 1 + ({count}))",
+  indices := some fun len a => s!"ARRAY_GENERATE_RANGE(1, COALESCE({len a}, 0) + 1)",
+  isNaN := fun x => s!"({x} = CAST('NaN' AS DOUBLE))",
+  isInf := fun x => s!"({x} IN (CAST('inf' AS DOUBLE), CAST('-inf' AS DOUBLE)))"
+}
+
+private def bigqueryArray : ArrayOps := {
+  length := fun a => s!"ARRAY_LENGTH({a})",
+  elementAt := fun a i => s!"({a})[SAFE_ORDINAL({i})]",
+  concat := fun a b => s!"ARRAY_CONCAT({a}, {b})",
+  join := some fun a sep => s!"ARRAY_TO_STRING({a}, {sep})",
+  slice := some fun a start count =>
+    s!"ARRAY(SELECT _e FROM UNNEST({a}) AS _e WITH OFFSET AS _o WHERE _o >= ({start}) - 1 AND _o < ({start}) - 1 + ({count}) ORDER BY _o)",
+  indices := some fun len a => s!"GENERATE_ARRAY(1, COALESCE({len a}, 0))",
+  isNaN := fun x => s!"IS_NAN({x})",
+  isInf := fun x => s!"IS_INF({x})"
+}
+
+private def polarsArray : ArrayOps := {
+  length := fun a => s!"ARRAY_LENGTH({a})",
+  elementAt := fun a i => s!"ARRAY_GET({a}, {i})",
+  concat := fun a b => s!"ARRAY_CONCAT({a}, {b})",
+  join := some fun a sep => s!"ARRAY_TO_STRING({a}, {sep})",
+  slice := none,
+  indices := none,
+  isNaN := fun x => s!"({x} = CAST('NaN' AS DOUBLE))",
+  isInf := fun x => s!"(ABS({x}) = CAST('Infinity' AS DOUBLE))"
 }
 
 def ops : Dialect → DialectOps
@@ -196,6 +253,33 @@ def ops : Dialect → DialectOps
       arrayType := fun elem => s!"ARRAY({elem})",
       structType := fun fields => s!"ROW({String.intercalate ", " (fields.map fun (n, t) => s!"{n} {t}")})",
       field := fun s name => s!"({s}).{name}", array := trinoArray }
+  | .snowflake => {
+      integerDivision := fun a b => s!"CAST(TRUNC(({a}) / ({b})) AS BIGINT)", textType := "VARCHAR", doubleType := "DOUBLE",
+      bindAll := fun bindings body =>
+        let columns := String.intercalate ", " (bindings.map fun (n, v) => s!"{v} AS {n}")
+        let rel := (bindings.head?.map (·.1)).getD "_b"
+        s!"(SELECT {body} FROM (SELECT {columns}) AS {rel}_)",
+      arrayType := fun _ => "ARRAY",
+      structType := fun _ => "OBJECT",
+      field := fun s name => s!"GET({s}, '{name}')", array := snowflakeArray }
+  | .bigquery => {
+      integerDivision := fun a b => s!"DIV({a}, {b})", textType := "STRING", doubleType := "FLOAT64",
+      bindAll := fun bindings body =>
+        let columns := String.intercalate ", " (bindings.map fun (n, v) => s!"{v} AS {n}")
+        let rel := (bindings.head?.map (·.1)).getD "_b"
+        s!"(SELECT {body} FROM (SELECT {columns}) AS {rel}_)",
+      arrayType := fun elem => s!"ARRAY<{elem}>",
+      structType := fun fields => s!"STRUCT<{String.intercalate ", " (fields.map fun (n, t) => s!"{n} {t}")}>",
+      field := fun s name => s!"({s}).{name}", array := bigqueryArray }
+  | .polars => {
+      integerDivision := fun a b => s!"DIV({a}, {b})", textType := "VARCHAR", doubleType := "DOUBLE",
+      bindAll := fun bindings body =>
+        let columns := String.intercalate ", " (bindings.map fun (n, v) => s!"{v} AS {n}")
+        let rel := (bindings.head?.map (·.1)).getD "_b"
+        s!"(SELECT {body} FROM (SELECT {columns}) AS {rel}_)",
+      arrayType := fun elem => elem ++ "[]",
+      structType := fun fields => s!"STRUCT({String.intercalate ", " (fields.map fun (n, t) => s!"{n} {t}")})",
+      field := fun s name => s!"({s}).{name}", array := polarsArray }
 
 /-- Translate SQL-standard quoted tokens to Spark's default parser syntax.
 Only quoted tokens are touched: quotes/backslashes inside values are not identifiers. -/
@@ -217,7 +301,7 @@ private def sparkTokens : List Char → Nat → List Char
     else c :: sparkTokens cs 0
 
 def finishSql (d : Dialect) (sql : String) : String :=
-  if d == .spark then String.mk (sparkTokens sql.toList 0) else sql
+  if d == .spark || d == .bigquery then String.mk (sparkTokens sql.toList 0) else sql
 
 end Dialect
 
@@ -235,17 +319,17 @@ def bigint (n : Int) : String := cast (toString n) "BIGINT"
 /-- SQL type of one physical part of a value of type `t`. Local times and both
 parts of a local datetime are BIGINT. -/
 def typeName (d : Dialect) : OutputType → M String
-  | .int64 | .time | .timestamp => pure (if d == .mysql then "SIGNED" else "BIGINT")
+  | .int64 | .time | .timestamp => pure d.intType
   | .double => pure d.ops.doubleType
-  | .boolean => pure (if d == .mysql then "UNSIGNED" else "BOOLEAN")
+  | .boolean => pure d.boolType
   | .text | .nullLit => pure d.ops.textType
   | .date => pure (if d == .clickhouse then "Date32" else if d == .sqlite then "TEXT" else "DATE")
   | .array elem => do
     if d == .mysql then unsupported d "SQL array"
     match elem with
     | .time | .timestamp => unsupported d "list of local times"
-    -- PostgreSQL arrays are multidimensional: a list of lists would flatten.
-    | .array _ => if d == .postgres then unsupported d "nested list" else do
+    -- PostgreSQL and BigQuery arrays cannot directly nest ARRAY<ARRAY<T>>.
+    | .array _ => if d == .postgres || d == .bigquery then unsupported d "nested list" else do
       let e ← typeName d elem
       pure (d.ops.arrayType e)
     | _ =>
@@ -264,6 +348,9 @@ def fail (d : Dialect) (code : String) (ty : OutputType) : M String := do
   | .sqlite => pure s!"cypher_fail({message})"
   | .duckdb => pure (cast s!"error({message})" t)
   | .trino => pure (cast s!"fail({message})" t)
+  | .bigquery => pure (cast s!"ERROR({message})" t)
+  | .snowflake => pure s!"(CASE WHEN CAST({message} AS BIGINT) IS NULL THEN CAST(NULL AS {t}) END)"
+  | .polars => unsupported d "runtime Cypher error"
   | .postgres =>
     pure s!"(CASE WHEN CAST({message} || SUBSTR(CAST(CLOCK_TIMESTAMP() AS TEXT), 1, 0) AS BIGINT) IS NULL THEN CAST(NULL AS {t}) END)"
 
@@ -307,7 +394,8 @@ def civilDays (d : Dialect) (y m day : String) : String :=
 def epochPlus (d : Dialect) (n : String) : String :=
   match d with
   | .clickhouse => s!"addDays(toDate32('1970-01-01'), {n})"
-  | .mysql => s!"DATE_ADD(DATE '1970-01-01', INTERVAL ({n}) DAY)"
+  | .mysql | .bigquery => s!"DATE_ADD(DATE '1970-01-01', INTERVAL ({n}) DAY)"
+  | .snowflake => s!"DATEADD('day', {n}, DATE '1970-01-01')"
   | .sqlite => s!"cypher_epoch_date({n})"
   | .trino => s!"date_add('day', {n}, DATE '1970-01-01')"
   | _ => s!"(DATE '1970-01-01' + CAST({n} AS INTEGER))"
@@ -319,6 +407,9 @@ def epochDays (d : Dialect) (date : String) : String :=
   else if d == .spark then s!"CAST(datediff({date}, DATE '1970-01-01') AS BIGINT)"
   else if d == .clickhouse then s!"dateDiff('day', toDate32('1970-01-01'), {date})"
   else if d == .mysql then s!"DATEDIFF({date}, DATE '1970-01-01')"
+  else if d == .snowflake then s!"DATEDIFF('day', DATE '1970-01-01', {date})"
+  else if d == .bigquery then s!"DATE_DIFF({date}, DATE '1970-01-01', DAY)"
+  else if d == .polars then s!"CAST(DATEDIFF('day', DATE '1970-01-01', {date}) AS BIGINT)"
   else s!"date_diff('day', DATE '1970-01-01', {date})"
 
 inductive Part where
@@ -326,9 +417,16 @@ inductive Part where
 
 private def partName (d : Dialect) : Part → String
   | .year => "YEAR" | .month => "MONTH" | .day => "DAY" | .quarter => "QUARTER"
-  | .ordinalDay => "DOY" | .week => "WEEK"
-  | .weekYear => if d == .trino then "YEAR_OF_WEEK" else "ISOYEAR"
-  | .dayOfWeek => if d == .trino then "DAY_OF_WEEK" else "ISODOW"
+  | .ordinalDay => if d == .snowflake || d == .bigquery then "DAYOFYEAR" else "DOY"
+  | .week => if d == .snowflake then "WEEKISO" else if d == .bigquery then "ISOWEEK" else "WEEK"
+  | .weekYear =>
+    if d == .trino then "YEAR_OF_WEEK"
+    else if d == .snowflake then "YEAROFWEEKISO"
+    else "ISOYEAR"
+  | .dayOfWeek =>
+    if d == .trino then "DAY_OF_WEEK"
+    else if d == .snowflake then "DAYOFWEEKISO"
+    else "ISODOW"
 
 /-- An ISO calendar field of a `DATE` as BIGINT, with astronomical year numbering.
 PostgreSQL numbers the year before 1 as -1, so its negative years shift by one. -/
@@ -348,7 +446,11 @@ def extract (d : Dialect) (p : Part) (date : String) : String :=
         | .quarter => "toQuarter" | .ordinalDay => "toDayOfYear" | .week => "toISOWeek"
         | .weekYear => "toISOYear" | .dayOfWeek => "toDayOfWeek"
       s!"toInt64({fn}({date}))"
-    else s!"CAST(EXTRACT({partName d p} FROM {date}) AS BIGINT)"
+    else if d == .bigquery then
+      match p with
+      | .dayOfWeek => s!"(CASE WHEN EXTRACT(DAYOFWEEK FROM {date}) = 1 THEN 7 ELSE EXTRACT(DAYOFWEEK FROM {date}) - 1 END)"
+      | _ => s!"CAST(EXTRACT({partName d p} FROM {date}) AS INT64)"
+    else s!"CAST(EXTRACT({partName d p} FROM {date}) AS {d.intType})"
   match d, p with
   | .postgres, .year | .postgres, .weekYear => bind d "_e" field "CASE WHEN _e < 0 THEN _e + 1 ELSE _e END"
   | .mysql, .ordinalDay => s!"DAYOFYEAR({date})"
@@ -549,7 +651,9 @@ def truncateTime (d : Dialect) (unit t : String) : Option String :=
 def isTimeUnit (unit : String) : Bool := Cypher.Temporal.isTimeUnit unit
 
 def partAt (d : Dialect) (a : String) (i : Nat) : String :=
-  if d == .spark then d.ops.array.elementAt a (toString i) else s!"({a})[{i}]"
+  if d == .spark || d == .snowflake || d == .bigquery || d == .polars then
+    d.ops.array.elementAt a (toString i)
+  else s!"({a})[{i}]"
 
 private def trimZeros (d : Dialect) (x : String) : String :=
   if d == .spark || d == .clickhouse then s!"trim(TRAILING '0' FROM {x})" else s!"rtrim({x}, '0')"
@@ -641,6 +745,12 @@ def ofTimestamp (d : Dialect) (ts : String) : String × String :=
     | .spark => s!"(timestampdiff(MICROSECOND, CAST({day} AS TIMESTAMP_NTZ), CAST({ts} AS TIMESTAMP_NTZ)) * 1000)"
     | .clickhouse => s!"(toUnixTimestamp64Nano(toDateTime64({utc}, 9, 'UTC')) - toUnixTimestamp64Nano(toDateTime64({day}, 9, 'UTC')))"
     | .duckdb => s!"((epoch_us({ts}) - epoch_us(CAST({day} AS TIMESTAMP))) * 1000)"
+    | .snowflake =>
+      s!"((EXTRACT(HOUR FROM {ts}) * 3600 + EXTRACT(MINUTE FROM {ts}) * 60 + EXTRACT(SECOND FROM {ts})) * {nsSecond} + EXTRACT(NANOSECOND FROM {ts}))"
+    | .bigquery =>
+      s!"((EXTRACT(HOUR FROM {ts}) * 3600 + EXTRACT(MINUTE FROM {ts}) * 60 + EXTRACT(SECOND FROM {ts})) * {nsSecond} + EXTRACT(MICROSECOND FROM {ts}) * 1000)"
+    | .polars =>
+      s!"((EXTRACT(HOUR FROM {ts}) * 3600 + EXTRACT(MINUTE FROM {ts}) * 60 + EXTRACT(SECOND FROM {ts})) * {nsSecond})"
     | .trino =>
       s!"((hour({ts}) * 3600 + minute({ts}) * 60 + second({ts})) * {nsSecond} + " ++
       s!"CAST(rpad(COALESCE(regexp_extract(CAST({ts} AS VARCHAR), '\\.([0-9]+)$', 1), '0'), 9, '0') AS BIGINT))"
@@ -656,7 +766,9 @@ def wireJson (d : Dialect) (tag text : String) : String :=
   | .postgres => cast s "JSONB"
   | .duckdb => cast s "JSON"
   | .trino => s!"json_parse({s})"
-  | .spark | .clickhouse => s
+  | .spark | .clickhouse | .polars => s
+  | .snowflake => s!"PARSE_JSON({s})"
+  | .bigquery => s!"PARSE_JSON({s})"
   | .sqlite => s!"json({s})"
 
 end NativeTemporal

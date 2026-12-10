@@ -67,7 +67,9 @@ theorem optimizeGeneralSql_sound {α : Type} [Scalar α] [DecidableEq α]
     (hnn : NotNullDb m db) (choice : Sql.PlanChoice) (q : Sql.Select) :
     Sql.evalQuery db (optimizeGeneralSql m choice q) = Sql.evalQuery db q := by
   unfold optimizeGeneralSql
-  rw [Sql.optimizeUnchecked_correct m db hv href hnn choice (Sql.batch67Passes q)]
+  rw [Sql.pruneUnionAndJoinCols_sound, Sql.pushFilterIntoDerived_sound,
+      Sql.batch810Passes_sound m db hv hnn,
+      Sql.optimizeUnchecked_correct m db hv href hnn choice (Sql.batch67Passes q)]
   exact Sql.batch67Passes_sound db q
 
 /-- `lowerAndOptimizeUnified` preserves exact SQL evaluation semantics of `lowerUnified`

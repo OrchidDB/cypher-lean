@@ -42,12 +42,16 @@ def streamDialectToLanguage : StreamSql.Dialect → GraphIR.Language
   | .clickhouse => .clickhouse
   | .mysql => .mysql
   | .sqlite => .sqlite
+  | .snowflake => .snowflake
+  | .bigquery => .bigquery
+  | .polars => .polars
 
 def sqlTypeToTy : StreamSql.SqlType → Ty
   | .boolean => .boolean
   | .tinyint | .smallint | .int | .bigint => .int64
   | .float | .double => .double
-  | .decimal _ _ => .decimal12_2
+  | .decimal _ 0 => .int64
+  | .decimal _ _ => .double
   | .string | .varchar _ | .bytes | .raw _ => .text
   | .date => .date
   | .time _ | .timestamp _ _ => .timestamp
@@ -59,26 +63,106 @@ private def extractWatermarkMs : StreamSql.Expr → Nat
   | .binOp "+" _ (.interval iv) => iv.toMs
   | _ => 0
 
-/-- Extract a `Mapping` (tables + `StreamMeta`) from `CREATE TABLE` DDLs in a `StreamSql.Script`. -/
+/-- Extract a `Mapping` (tables, `StreamMeta`, `NodeMapping`s from PKs, `EdgeMapping`s from FKs,
+and columnar `indexes` from `PRIMARY KEY`/`UNIQUE`/`CLUSTER BY`/`ORDER BY`/`PARTITION BY`)
+from `CREATE TABLE` DDLs in a `StreamSql.Script` (Postgres, Snowflake, BigQuery, ClickHouse, Polars, etc.). -/
 def extractMappingFromScript (script : StreamSql.Script)
     (base : Mapping := { tables := [], nodes := [], edges := [], computed := [] }) : Mapping :=
-  let ddlTables : List Table := script.filterMap fun
-    | .createTable ct =>
-      let cols : List Column := ct.columns.filterMap fun
-        | .physical n ty notNull => some { name := n, type := sqlTypeToTy ty, nullable := !notNull }
-        | .metadata n ty _ _ => some { name := n, type := sqlTypeToTy ty, nullable := true }
-        | .computed _ _ => none
-      let wmSpec : Option WatermarkSpec := ct.watermark?.map fun w =>
-        { column := w.column, outOfOrdernessMs := extractWatermarkMs w.expr }
-      let kind : TableKind :=
-        if !ct.primaryKey.isEmpty then .versionedTable
-        else if wmSpec.isSome then .appendStream
-        else .static
-      let sm : StreamMeta :=
-        { kind := kind, primaryKey := ct.primaryKey, watermark := wmSpec }
-      some { name := ct.name, columns := cols, stream := some sm }
+  let createStmts : List CreateTableStmt := script.filterMap fun
+    | .createTable ct => some ct
     | _ => none
-  { base with tables := base.tables ++ ddlTables }
+  let ddlTables : List Table := createStmts.map fun ct =>
+    let cols : List Column := ct.columns.filterMap fun
+      | .physical n ty notNull =>
+        let isPk := ct.primaryKey.contains n
+        some { name := n, type := sqlTypeToTy ty, nullable := !(notNull || isPk) }
+      | .metadata n ty _ _ => some { name := n, type := sqlTypeToTy ty, nullable := true }
+      | .computed _ _ => none
+    let wmSpec : Option WatermarkSpec := ct.watermark?.map fun w =>
+      { column := w.column, outOfOrdernessMs := extractWatermarkMs w.expr }
+    let kind : TableKind :=
+      if !ct.primaryKey.isEmpty then .versionedTable
+      else if wmSpec.isSome then .appendStream
+      else .static
+    let idxCandidates : List (List String) :=
+      ([ct.primaryKey] ++ ct.uniqueKeys ++ [ct.clusterBy, ct.partitionBy]).filter (!·.isEmpty)
+    let sm : StreamMeta :=
+      { kind := kind, primaryKey := ct.primaryKey, watermark := wmSpec, indexes := idxCandidates }
+    { name := ct.name, columns := cols, stream := some sm }
+  let existingTableNames := base.tables.map (·.name)
+  let mergedTables := base.tables ++ ddlTables.filter fun t => !existingTableNames.contains t.name
+  -- Harvest NodeMappings from PRIMARY KEY / UNIQUE constraints so CandidateKeys,
+  -- JoinElim, LeftJoinElim, GroupByElim, and DistinctTopK fire automatically.
+  let existingNodeTables := base.nodes.map (·.table)
+  let harvestedNodes : List NodeMapping := createStmts.filterMap fun ct =>
+    if existingNodeTables.contains ct.name then none
+    else
+      let keyCols := if !ct.primaryKey.isEmpty then ct.primaryKey
+        else match ct.uniqueKeys with | k :: _ => k | [] => []
+      if keyCols.isEmpty then none
+      else
+        let props := ct.columns.filterMap fun
+          | .physical n _ _ => some (n, n)
+          | _ => none
+        some { label := ct.name, table := ct.name, key := keyCols, properties := props }
+  let allNodes := base.nodes ++ harvestedNodes
+  let nodeByTable (tbl : String) : Option NodeMapping := allNodes.find? (·.table == tbl)
+  -- Harvest EdgeMappings from FOREIGN KEY constraints (2-FK join tables or 1-FK child->parent).
+  let existingEdgeTables := base.edges.map (·.table)
+  let harvestedEdges : List EdgeMapping := createStmts.flatMap fun ct =>
+    if existingEdgeTables.contains ct.name then []
+    else match ct.foreignKeys with
+      | [fk1, fk2] =>
+        match nodeByTable fk1.refTable, nodeByTable fk2.refTable with
+        | some n1, some n2 =>
+          let idCols := if !ct.primaryKey.isEmpty then ct.primaryKey else fk1.cols ++ fk2.cols
+          let props := ct.columns.filterMap fun
+            | .physical n _ _ =>
+              if fk1.cols.contains n || fk2.cols.contains n then none else some (n, n)
+            | _ => none
+          [{ relationship := ct.name.toUpper, table := ct.name,
+             sourceLabel := n1.label, targetLabel := n2.label,
+             sourceKey := fk1.cols, targetKey := fk2.cols,
+             id := idCols, properties := props }]
+        | _, _ => []
+      | fks =>
+        fks.filterMap fun fk =>
+          match nodeByTable ct.name, nodeByTable fk.refTable with
+          | some srcN, some dstN =>
+            let idCols := if !ct.primaryKey.isEmpty then ct.primaryKey else fk.cols
+            some { relationship := s!"{ct.name}__{fk.refTable}".toUpper, table := ct.name,
+                   sourceLabel := srcN.label, targetLabel := dstN.label,
+                   sourceKey := srcN.key, targetKey := fk.cols,
+                   id := idCols, properties := [] }
+          | _, _ => none
+  { base with tables := mergedTables, nodes := allNodes, edges := base.edges ++ harvestedEdges }
+
+/-- Render a structured summary of all harvested constraints and columnar storage metadata
+from a parsed `StreamSql.Script`. -/
+def formatHarvestedConstraints (script : StreamSql.Script) : String :=
+  let lines := script.flatMap fun
+    | .createTable ct =>
+      let hdr := s!"TABLE {ct.name}" ++ (match ct.engine? with | some e => s!" [ENGINE={e}]" | none => "")
+      let nnCols := ct.columns.filterMap fun
+        | .physical n _ true => some n
+        | .physical n _ false => if ct.primaryKey.contains n then some n else none
+        | _ => none
+      let pkLine := if ct.primaryKey.isEmpty then []
+        else [s!"  PRIMARY KEY ({String.intercalate ", " ct.primaryKey})"]
+      let nnLine := if nnCols.isEmpty then []
+        else [s!"  NOT NULL ({String.intercalate ", " nnCols})"]
+      let ukLines := ct.uniqueKeys.map fun ks =>
+        s!"  UNIQUE ({String.intercalate ", " ks})"
+      let fkLines := ct.foreignKeys.map fun fk =>
+        let rcs := if fk.refCols.isEmpty then "" else s!"({String.intercalate ", " fk.refCols})"
+        s!"  FOREIGN KEY ({String.intercalate ", " fk.cols}) REFERENCES {fk.refTable}{rcs}"
+      let clLine := if ct.clusterBy.isEmpty then []
+        else [s!"  CLUSTER/ORDER BY ({String.intercalate ", " ct.clusterBy})"]
+      let ptLine := if ct.partitionBy.isEmpty then []
+        else [s!"  PARTITION BY ({String.intercalate ", " ct.partitionBy})"]
+      [hdr] ++ pkLine ++ nnLine ++ ukLines ++ fkLines ++ clLine ++ ptLine
+    | _ => []
+  String.intercalate "\n" lines
 
 /-! ## Expression Elaboration (`StreamSql.Expr` → `GraphIR.Expr`) -/
 
@@ -151,13 +235,34 @@ partial def elabStreamExpr : StreamSql.Expr → GraphIR.Expr
   | .arrayLit xs => .list (xs.map elabStreamExpr)
   | .tuple xs => .list (xs.map elabStreamExpr)
   | .fn name _ args _ _ _ =>
-    let normName := match name.toLower with
-      | "ifnull" | "nvl" => "coalesce"
-      | "cardinality" => "size"
-      | "group_concat" | "list_agg" => "string_agg"
-      | "grouparray" => "array_agg"
-      | other => other
-    .call normName (args.map elabStreamExpr)
+    match name.toLower, args with
+    | "iff", [c, t, f] | "if", [c, t, f] =>
+      .caseWhen [(elabStreamExpr c, elabStreamExpr t)] (some (elabStreamExpr f))
+    | "zeroifnull", [x] =>
+      .call "coalesce" [elabStreamExpr x, .lit (.int 0)]
+    | "safe_divide", [a, b] =>
+      let ea := elabStreamExpr a
+      let eb := elabStreamExpr b
+      .caseWhen [(.binary .eq eb (.lit (.int 0)), .lit .null)] (some (.binary .div ea eb))
+    | "startswith", [a, b] | "starts_with", [a, b] =>
+      .stringPredicate .startsWith (elabStreamExpr a) (elabStreamExpr b)
+    | "endswith", [a, b] | "ends_with", [a, b] =>
+      .stringPredicate .endsWith (elabStreamExpr a) (elabStreamExpr b)
+    | "contains", [a, b] =>
+      .stringPredicate .contains (elabStreamExpr a) (elabStreamExpr b)
+    | "div", [a, b] =>
+      .binary .div (elabStreamExpr a) (elabStreamExpr b)
+    | _, _ =>
+      let normName := match name.toLower with
+        | "ifnull" | "nvl" => "coalesce"
+        | "cardinality" | "array_size" | "array_length" | "char_length" | "character_length" | "length" => "size"
+        | "group_concat" | "list_agg" | "listagg" => "string_agg"
+        | "grouparray" => "array_agg"
+        | "lower" => "toLower"
+        | "upper" => "toUpper"
+        | "substr" => "substring"
+        | other => other
+      .call normName (args.map elabStreamExpr)
   | .countStar _ _ => .call "count_star" []
   | .proctime => .call "proctime" []
   | .currentWatermark col => .call "current_watermark" [elabStreamExpr col]

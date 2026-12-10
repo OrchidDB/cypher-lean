@@ -791,6 +791,8 @@ def deStreamStmt (cfg : DeStreamConfig) (cat : StreamCatalog) : Stmt → Option 
     some (.createView { cv with query := deStreamQuery cfg cat cv.query })
   | .insertInto ins =>
     some (.insertInto { ins with query := deStreamQuery cfg cat ins.query })
+  | .updateStmt u => some (.updateStmt u)
+  | .deleteStmt del => some (.deleteStmt del)
   | .query q =>
     some (.query (deStreamQuery cfg cat q))
   | .comment t => some (.comment t)
@@ -934,6 +936,7 @@ def deStreamScriptChecked (cfg : DeStreamConfig) (script : Script) : Except Stri
     | .query q => checkStrictRel.checkStrictQuery q
     | .createView cv => checkStrictRel.checkStrictQuery cv.query
     | .insertInto ins => checkStrictRel.checkStrictQuery ins.query
+    | .updateStmt _ | .deleteStmt _ => pure ()
     | .createTable ct =>
       if let some q := ct.asQuery? then checkStrictRel.checkStrictQuery q
     | _ => pure ()
@@ -1142,6 +1145,8 @@ def sparkToFlinkStmt (cfg : StreamifyConfig) : Stmt → Stmt
     }
   | .createView cv => .createView { cv with orReplace := false, query := sparkToFlinkQuery cv.query }
   | .insertInto ins => .insertInto { ins with query := sparkToFlinkQuery ins.query }
+  | .updateStmt u => .updateStmt u
+  | .deleteStmt del => .deleteStmt del
   | .setOption k v => .setOption k v
   | .query q => .query (sparkToFlinkQuery q)
   | .comment t => .comment t

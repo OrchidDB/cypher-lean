@@ -642,10 +642,10 @@ instance : FromWire Node := ⟨decodeNode⟩
 
 inductive Language where
   | cypher | gql | sparql | gremlin | flink | spark | sparkStreaming | postgres
-  | duckdb | trino | clickhouse | mysql | sqlite
+  | duckdb | trino | clickhouse | mysql | sqlite | snowflake | bigquery | polars
   deriving Repr, DecidableEq
 
-wire_enum Language [cypher, gql, sparql, gremlin, flink, spark, sparkStreaming, postgres, duckdb, trino, clickhouse, mysql, sqlite]
+wire_enum Language [cypher, gql, sparql, gremlin, flink, spark, sparkStreaming, postgres, duckdb, trino, clickhouse, mysql, sqlite, snowflake, bigquery, polars]
 
 /-- True when a `Node` uses only the classic graph-IR operators (no `tableScan` or `stream*` ops). -/
 def Node.isGraphOnly : Node → Bool
