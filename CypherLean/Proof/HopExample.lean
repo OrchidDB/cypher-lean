@@ -112,6 +112,17 @@ instance : Scalar Val where
   ofLit_int_inj _ _ _ h₁ h₂ := by cases h₁; cases h₂; rfl
   ofLit_string_inj _ _ _ h₁ h₂ := by cases h₁; cases h₂; rfl
   nullableList_inj _ _ h := by cases h; rfl
+  compare_ofNat_zero n := by
+    cases n with
+    | zero => rfl
+    | succ k =>
+      change some (compare ((k + 1 : Nat) : Int) (0 : Int)) = some .gt
+      simp [compare, compareOfLessAndEq]
+      split
+      · omega
+      · split
+        · omega
+        · rfl
 
 def person : NodeMapping := ⟨"Person", "person", ["id"], [("name", "name")], none⟩
 def knows : EdgeMapping := ⟨"KNOWS", "knows", "Person", "Person", ["src"], ["dst"], ["kid"], [], false, false⟩

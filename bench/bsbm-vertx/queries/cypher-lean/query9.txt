@@ -1,0 +1,6 @@
+SELECT
+  jsonb_build_object(('$node')::TEXT, jsonb_build_object(('labels')::TEXT, (SELECT CASE WHEN _a IS NULL OR _b IS NULL THEN NULL ELSE _a || _b END FROM (SELECT (ARRAY[])::TEXT[] AS _a, (ARRAY['Person'])::TEXT[] AS _b OFFSET 0) AS _la), ('properties')::TEXT, jsonb_strip_nulls(jsonb_build_object(('nr')::TEXT, "t0_1"."nr", ('name')::TEXT, ("t0_1"."name")::TEXT, ('mbox_sha1sum')::TEXT, ("t0_1"."mbox_sha1sum")::TEXT, ('country')::TEXT, ("t0_1"."country")::TEXT, ('publisher')::TEXT, "t0_1"."publisher", ('publishDate')::TEXT, ("t0_1"."publishdate")::TEXT)))) AS "x"
+FROM
+  "review" AS "t0_0"
+  INNER JOIN "person" AS "t0_1" ON ("t0_0"."person" = "t0_1"."nr")
+WHERE ("t0_0"."nr" = $$@ReviewXYZ@$$)

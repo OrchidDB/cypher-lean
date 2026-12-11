@@ -1752,5 +1752,617 @@ theorem selfJoinElim_sound {m : Mapping} {db : Tables α} (hv : ValidDb m db) (q
 
 end SelfJoinSoundness
 
+/-! ## Part 3: PK self-join elimination inside `LEFT OUTER JOIN` blocks -/
+
+/-- Find an eliminable PK self-join `(i, pairs, preItems, postItems)` inside a single
+`LEFT JOIN` item list, where both `i` and `j = basePos + preIts.length` scan the same
+node table `nodeTbl` and `on` equates all primary key columns. -/
+def findLeftJoinSelfItemSplit (m : Mapping) (lvl basePos : Nat) (on : Expr)
+    (preIts : List Item) : List Item → Option (Nat × List (String × String) × List Item × List Item)
+  | [] => none
+  | .table nodeTbl :: postIts =>
+    let j := basePos + preIts.length
+    let onFs := flattenAndExpr on
+    let hit := (itemTablePositions basePos preIts).findSome? fun (i, tbl) =>
+      if tbl == nodeTbl then
+        (findNodeKeys m nodeTbl).findSome? fun ks =>
+          let pairs := ks.map fun k => (k, k)
+          if hasAllKeyEqs lvl i j onFs pairs then some (i, pairs, preIts, postIts)
+          else none
+      else none
+    match hit with
+    | some res => some res
+    | none => findLeftJoinSelfItemSplit m lvl basePos on (preIts ++ [.table nodeTbl]) postIts
+  | it :: postIts =>
+    findLeftJoinSelfItemSplit m lvl basePos on (preIts ++ [it]) postIts
+
+/-- Find a `LEFT JOIN` entry in `froms` containing an eliminable PK self-join. -/
+def findLeftJoinSelfSplit (m : Mapping) (lvl : Nat)
+    (preFroms : List From) : List From →
+    Option (Nat × List (String × String) × List From × List Item × List Item × Expr × List From)
+  | [] => none
+  | .leftJoin is on :: postFroms =>
+    let basePos := fromsWidth preFroms
+    match findLeftJoinSelfItemSplit m lvl basePos on [] is with
+    | some (i, pairs, preIts, postIts) => some (i, pairs, preFroms, preIts, postIts, on, postFroms)
+    | none => findLeftJoinSelfSplit m lvl (preFroms ++ [.leftJoin is on]) postFroms
+  | f :: postFroms =>
+    findLeftJoinSelfSplit m lvl (preFroms ++ [f]) postFroms
+
+/-- One step of PK self-join elimination inside a `LEFT JOIN`. -/
+def leftJoinSelfJoinElimStep (m : Mapping) (lvl : Nat) : Select → Option Select
+  | .mk dis items froms filter gb ob off lim =>
+    match findLeftJoinSelfSplit m lvl [] froms with
+    | some (i, pairs, preFroms, preIts, postIts, on, postFroms) =>
+      let j := fromsWidth preFroms + preIts.length
+      let is' := preIts ++ selfRemapItems lvl j i lvl postIts
+      let on' := selfRemapExpr lvl j i (lvl + 1) (stripOnKeyEqs lvl i j pairs on)
+      some (.mk dis
+        (selfRemapOutItems lvl j i (lvl + 1) items)
+        (preFroms ++ [.leftJoin is' on'] ++ selfRemapFroms lvl j i lvl postFroms)
+        (selfRemapExprs lvl j i (lvl + 1) filter)
+        (selfRemapOptExprs lvl j i (lvl + 1) gb)
+        ob off lim)
+    | none => none
+  | .unionAll .. => none
+
+def leftJoinSelfJoinElimLoop (m : Mapping) (lvl : Nat) : Nat → Select → Select
+  | 0, q => q
+  | n + 1, q =>
+    match leftJoinSelfJoinElimStep m lvl q with
+    | some q' => leftJoinSelfJoinElimLoop m lvl n q'
+    | none => q
+
+def leftJoinSelfJoinElimOnSelect (m : Mapping) (lvl : Nat) : Select → Select
+  | q@(.mk _ _ froms _ _ _ _ _) => leftJoinSelfJoinElimLoop m lvl (fromsWidth froms) q
+  | q => q
+
+/-- Certified PK self-join elimination inside `LEFT OUTER JOIN` blocks across a full SQL query. -/
+def leftJoinSelfJoinElim (m : Mapping) (q : Query) : Query :=
+  q.transformBottomUp (fun _ it => it) (leftJoinSelfJoinElimOnSelect m) 0
+
+private theorem leftJoinSelfJoinElimStep_outputNames (m : Mapping) (lvl : Nat) :
+    ∀ {q q' : Select}, leftJoinSelfJoinElimStep m lvl q = some q' → q'.outputNames = q.outputNames
+  | .mk .., _, h => by
+    simp only [leftJoinSelfJoinElimStep] at h
+    split at h
+    · cases h; simp [Select.outputNames, itemsMapCols_names]
+    · cases h
+  | .unionAll .., _, h => by simp [leftJoinSelfJoinElimStep] at h
+
+private theorem leftJoinSelfJoinElimLoop_outputNames (m : Mapping) (lvl : Nat) :
+    ∀ (n : Nat) (q : Select), (leftJoinSelfJoinElimLoop m lvl n q).outputNames = q.outputNames
+  | 0, _ => rfl
+  | n + 1, q => by
+    unfold leftJoinSelfJoinElimLoop
+    cases h : leftJoinSelfJoinElimStep m lvl q with
+    | none => rfl
+    | some q' =>
+      rw [leftJoinSelfJoinElimLoop_outputNames m lvl n q', leftJoinSelfJoinElimStep_outputNames m lvl h]
+
+theorem leftJoinSelfJoinElim_outputNames (m : Mapping) (q : Query) :
+    (leftJoinSelfJoinElim m q).outputNames = q.outputNames :=
+  Select.transformBottomUp_outputNames _ _ (fun lvl q => by
+    cases q with
+    | mk _ _ froms _ _ _ _ _ => exact leftJoinSelfJoinElimLoop_outputNames m lvl (fromsWidth froms) _
+    | unionAll _ _ _ => rfl) 0 q
+
+section LeftJoinSelfJoinSoundness
+
+variable {α : Type} [Scalar α] [DecidableEq α]
+
+private theorem ljSelfRemapItems_eval (db : Tables α) (lvl j i : Nat) :
+    ∀ (its : List Item) (S : Stack α) (lv1 lv2 : Level α),
+      S.length = lvl → lv1.length = lv2.length + 1 →
+      StackSelfRemap lvl j i (S ++ [lv1]) (S ++ [lv2]) →
+      (crossItems db S its [lv1]).map (fun r => r.drop lv1.length) =
+      (crossItems db S (selfRemapItems lvl j i lvl its) [lv2]).map (fun r => r.drop lv2.length)
+  | [], _, _, _, _, _, _ => by simp [crossItems, selfRemapItems, itemListMapCols]
+  | it :: rest, S, lv1, lv2, hS, hlen, hsr => by
+    simp only [crossItems, selfRemapItems, itemListMapCols]
+    have hS_eq : SelfRemapRel lvl j i lvl S S :=
+      ⟨hS, Nat.le_refl _, fun _ => rfl, fun h => absurd h (Nat.lt_irrefl _)⟩
+    have hR' : SelfRemapRel lvl j i (nextDepth (some lvl) lvl) (S ++ [lv1]) (S ++ [lv2]) := by
+      simp only [nextDepth, beq_self_eq_true, ↓reduceIte]
+      exact ⟨by simp [hS], by omega, fun h => by omega, fun _ => hsr⟩
+    have hit : evalItem db S lv2 (it.mapCols (some lvl) (selfRemapCol lvl j i) lvl) =
+               evalItem db S lv1 it :=
+      evalItem_mapCols (selfRemap_spec db lvl j i) hS_eq hR' it (item_allCols_true _ _ it)
+    have hflat1 : crossItems db S rest ((evalItem db S lv1 it).map fun r => lv1 ++ [r]) =
+        (evalItem db S lv1 it).flatMap fun r => crossItems db S rest [lv1 ++ [r]] := by
+      rw [crossItems_flatMap, List.flatMap_map]
+    have hflat2 : crossItems db S (itemListMapCols (some lvl) (selfRemapCol lvl j i) lvl rest)
+        ((evalItem db S lv2 (it.mapCols (some lvl) (selfRemapCol lvl j i) lvl)).map fun r => lv2 ++ [r]) =
+        (evalItem db S lv1 it).flatMap fun r =>
+          crossItems db S (itemListMapCols (some lvl) (selfRemapCol lvl j i) lvl rest) [lv2 ++ [r]] := by
+      rw [hit, crossItems_flatMap, List.flatMap_map]
+    simp only [List.flatMap_cons, List.flatMap_nil, List.append_nil]
+    rw [hflat1, hflat2, List.map_flatMap, List.map_flatMap]
+    congr 1; funext r
+    have h1 : (crossItems db S rest [lv1 ++ [r]]).map (fun x => x.drop lv1.length) =
+        ((crossItems db S rest [lv1 ++ [r]]).map (fun x => x.drop (lv1 ++ [r]).length)).map (fun ext => r :: ext) := by
+      rw [List.map_map]; apply List.map_congr_left
+      intro x hx; obtain ⟨ext, rfl, _⟩ := crossItems_prefix db S rest _ x hx
+      simp [List.append_assoc]
+    have h2 : (crossItems db S (itemListMapCols (some lvl) (selfRemapCol lvl j i) lvl rest) [lv2 ++ [r]]).map (fun x => x.drop lv2.length) =
+        ((crossItems db S (itemListMapCols (some lvl) (selfRemapCol lvl j i) lvl rest) [lv2 ++ [r]]).map (fun x => x.drop (lv2 ++ [r]).length)).map (fun ext => r :: ext) := by
+      rw [List.map_map]; apply List.map_congr_left
+      intro x hx; obtain ⟨ext, rfl, _⟩ := crossItems_prefix db S _ _ x hx
+      simp [List.append_assoc]
+    rw [h1, h2]
+    have hsr' : StackSelfRemap lvl j i (S ++ [lv1 ++ [r]]) (S ++ [lv2 ++ [r]]) := by
+      refine ⟨by simp [hsr.1], fun l hl => by
+        by_cases hlt : l < S.length
+        · rw [List.getElem?_append_left hlt, List.getElem?_append_left hlt]
+        · rw [List.getElem?_append_right (by omega), List.getElem?_append_right (by omega)]
+          have hge : 1 ≤ l - S.length := by omega
+          rw [List.getElem?_eq_none (by simpa using hge), List.getElem?_eq_none (by simpa using hge)],
+        fun lv1' hget1 => ?_⟩
+      rw [List.getElem?_append_right (by omega), show lvl - S.length = 0 by omega] at hget1
+      simp only [List.getElem?_cons_zero, Option.some.injEq] at hget1; subst hget1
+      have h1 : (S ++ [lv1])[lvl]? = some lv1 := by
+        rw [List.getElem?_append_right (by omega), show lvl - S.length = 0 by omega]; simp
+      obtain ⟨lv2', h2, hcase⟩ := hsr.2.2 lv1 h1
+      rw [List.getElem?_append_right (by omega), show lvl - S.length = 0 by omega] at h2
+      simp only [List.getElem?_cons_zero, Option.some.injEq] at h2; subst h2
+      refine ⟨lv2 ++ [r], by rw [List.getElem?_append_right (by omega), show lvl - S.length = 0 by omega]; simp, ?_⟩
+      rcases hcase with ⟨rfl, rfl⟩ | ⟨pre, post, er, rfl, rfl, hpre_len, hij, her⟩
+      · simp at hlen
+      · exact Or.inr ⟨pre, post ++ [r], er, by simp [List.append_assoc], by simp [List.append_assoc], hpre_len, hij, her⟩
+    exact congrArg (List.map (r :: ·))
+      (ljSelfRemapItems_eval db lvl j i rest S (lv1 ++ [r]) (lv2 ++ [r]) hS (by simp [hlen]) hsr')
+
+private theorem findLeftJoinSelfItemSplit_spec {m : Mapping} {lvl basePos : Nat} {on : Expr}
+    {preIts rest : List Item} {i : Nat} {pairs : List (String × String)} {pre post : List Item}
+    (h : findLeftJoinSelfItemSplit m lvl basePos on preIts rest = some (i, pairs, pre, post)) :
+    ∃ nodeTbl nm, preIts ++ rest = pre ++ [.table nodeTbl] ++ post ∧
+      (i, nodeTbl) ∈ itemTablePositions basePos pre ∧
+      nm ∈ m.nodes ∧ nm.table = nodeTbl ∧ nm.key ≠ [] ∧
+      pairs = nm.key.map (fun k => (k, k)) ∧
+      hasAllKeyEqs lvl i (basePos + pre.length) (flattenAndExpr on) pairs = true := by
+  induction rest generalizing preIts with
+  | nil => simp [findLeftJoinSelfItemSplit] at h
+  | cons it rest ih =>
+    cases it with
+    | table nodeTbl =>
+      simp only [findLeftJoinSelfItemSplit] at h
+      split at h
+      · rename_i res hhit
+        simp only [Option.some.injEq] at h; subst h
+        rw [List.findSome?_eq_some_iff] at hhit
+        obtain ⟨_, ⟨i', tbl⟩, _, hpos_eq, hfound, _⟩ := hhit
+        have hpos : (i', tbl) ∈ itemTablePositions basePos preIts := by rw [hpos_eq]; simp
+        dsimp only at hfound
+        split at hfound
+        · rename_i htbl
+          simp only [beq_iff_eq] at htbl; subst htbl
+          rw [List.findSome?_eq_some_iff] at hfound
+          obtain ⟨_, ks, _, hks_eq, hks_hit, _⟩ := hfound
+          have hks_mem : ks ∈ findNodeKeys m tbl := by rw [hks_eq]; simp
+          simp only [findNodeKeys, List.mem_filterMap] at hks_mem
+          obtain ⟨nm, hnm_mem, hnm_eq⟩ := hks_mem
+          split at hnm_eq
+          · rename_i hnm_cond
+            simp only [Option.some.injEq] at hnm_eq; subst hnm_eq
+            simp only [Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true', List.isEmpty_eq_false_iff] at hnm_cond
+            split at hks_hit
+            · rename_i hall
+              simp only [Option.some.injEq, Prod.mk.injEq] at hks_hit
+              obtain ⟨rfl, rfl, rfl, rfl⟩ := hks_hit
+              exact ⟨tbl, nm, by simp, hpos, hnm_mem, hnm_cond.1, hnm_cond.2, rfl, hall⟩
+            · simp at hks_hit
+          · simp at hnm_eq
+        · simp at hfound
+      · obtain ⟨nodeTbl', nm, heq, hpos, hnm, hnt, hne, hp, hall⟩ := ih h
+        exact ⟨nodeTbl', nm, by simpa [List.append_assoc] using heq, hpos, hnm, hnt, hne, hp, hall⟩
+    | _ =>
+      simp only [findLeftJoinSelfItemSplit] at h
+      obtain ⟨nodeTbl', nm, heq, hpos, hnm, hnt, hne, hp, hall⟩ := ih h
+      exact ⟨nodeTbl', nm, by simpa [List.append_assoc] using heq, hpos, hnm, hnt, hne, hp, hall⟩
+
+private theorem findLeftJoinSelfSplit_spec {m : Mapping} {lvl : Nat}
+    {preFroms rest : List From} {i : Nat} {pairs : List (String × String)}
+    {preF postF : List From} {preIts postIts : List Item} {on : Expr}
+    (h : findLeftJoinSelfSplit m lvl preFroms rest = some (i, pairs, preF, preIts, postIts, on, postF)) :
+    ∃ nodeTbl nm, preFroms ++ rest = preF ++ [.leftJoin (preIts ++ [.table nodeTbl] ++ postIts) on] ++ postF ∧
+      (i, nodeTbl) ∈ itemTablePositions (fromsWidth preF) preIts ∧
+      nm ∈ m.nodes ∧ nm.table = nodeTbl ∧ nm.key ≠ [] ∧
+      pairs = nm.key.map (fun k => (k, k)) ∧
+      hasAllKeyEqs lvl i (fromsWidth preF + preIts.length) (flattenAndExpr on) pairs = true := by
+  induction rest generalizing preFroms with
+  | nil => simp [findLeftJoinSelfSplit] at h
+  | cons f rest ih =>
+    cases f with
+    | leftJoin is on0 =>
+      simp only [findLeftJoinSelfSplit] at h
+      cases hhit : findLeftJoinSelfItemSplit m lvl (fromsWidth preFroms) on0 [] is with
+      | some res =>
+        rcases res with ⟨i0, pairs0, preI0, postI0⟩
+        simp only [hhit, Option.some.injEq, Prod.mk.injEq] at h
+        obtain ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩ := h
+        obtain ⟨nodeTbl, nm, his_eq, hpos, hnm, hnt, hne, hp, hall⟩ :=
+          findLeftJoinSelfItemSplit_spec hhit
+        simp only [List.nil_append] at his_eq
+        exact ⟨nodeTbl, nm, by simp [his_eq], hpos, hnm, hnt, hne, hp, hall⟩
+      | none =>
+        simp only [hhit] at h
+        obtain ⟨nodeTbl, nm, heq, hpos, hnm, hnt, hne, hp, hall⟩ := ih h
+        exact ⟨nodeTbl, nm, by simpa [List.append_assoc] using heq, hpos, hnm, hnt, hne, hp, hall⟩
+    | item _ =>
+      simp only [findLeftJoinSelfSplit] at h
+      obtain ⟨nodeTbl, nm, heq, hpos, hnm, hnt, hne, hp, hall⟩ := ih h
+      exact ⟨nodeTbl, nm, by simpa [List.append_assoc] using heq, hpos, hnm, hnt, hne, hp, hall⟩
+
+theorem leftJoinSelfJoinElimStep_sound {m : Mapping} {db : Tables α} (hv : ValidDb m db) :
+    ∀ {S : Stack α} {q q' : Select},
+      leftJoinSelfJoinElimStep m S.length q = some q' →
+      evalSelect db S q' = evalSelect db S q
+  | S, .unionAll .., _, h => by simp [leftJoinSelfJoinElimStep] at h
+  | S, .mk dis items froms filter gb ob off lim, q', h => by
+    simp only [leftJoinSelfJoinElimStep] at h
+    cases hsplit : findLeftJoinSelfSplit m S.length [] froms with
+    | none => simp [hsplit] at h
+    | some res =>
+      rcases res with ⟨i, pairs, preFroms, preIts, postIts, on, postFroms⟩
+      simp only [hsplit, Option.some.injEq] at h
+      subst h
+      let lvl := S.length
+      obtain ⟨nodeTbl, nm, hfroms_eq, hpos_mem, hnm, hntbl, _, hpairs_eq, hkeys⟩ :=
+        findLeftJoinSelfSplit_spec hsplit
+      simp only [List.nil_append] at hfroms_eq
+      let basePos := fromsWidth preFroms
+      let j := basePos + preIts.length
+      let postIts' := selfRemapItems lvl j i lvl postIts
+      let is1 := preIts ++ [.table nodeTbl] ++ postIts
+      let is2 := preIts ++ postIts'
+      let onStripped := stripOnKeyEqs lvl i j pairs on
+      let on' := selfRemapExpr lvl j i (lvl + 1) onStripped
+      let RowRel : Level α → Level α → Prop := fun lv1 lv2 =>
+        ∃ pre er post0, lv1 = pre ++ [er] ++ post0 ∧ lv2 = pre ++ post0 ∧
+          pre.length = j ∧ i < j ∧ pre[i]? = some er
+      have hlj_one : ∀ lv0 : Level α, lv0.length = basePos →
+          Forall2 RowRel
+            (let ms := (crossItems db S is1 [lv0]).filter fun lv' => isTrue (evalExpr db (S ++ [lv']) [] on)
+             if ms.isEmpty then [lv0 ++ is1.map fun _ => nullRow] else ms)
+            (let ms := (crossItems db S is2 [lv0]).filter fun lv' => isTrue (evalExpr db (S ++ [lv']) [] on')
+             if ms.isEmpty then [lv0 ++ is2.map fun _ => nullRow] else ms) := by
+        intro lv0 hlv0
+        have hpreIts_all : ∀ a ∈ crossItems db S preIts [lv0],
+            a.length = j ∧ i < j ∧ ∃ er ∈ db nodeTbl, a[i]? = some er := by
+          intro a ha
+          have hlen : a.length = j := by
+            obtain ⟨ext, rfl, hext⟩ := crossItems_prefix db S preIts lv0 a ha
+            simp [j, hlv0, hext]
+          have ⟨hlt, hget⟩ := crossItems_tablePositions db S preIts basePos [lv0]
+            (fun x hx => by simp at hx; subst hx; exact hlv0) i nodeTbl hpos_mem
+          exact ⟨hlen, by simpa [j] using hlt, hget a ha⟩
+        have hms_rel : Forall2 RowRel
+            ((crossItems db S is1 [lv0]).filter fun lv' => isTrue (evalExpr db (S ++ [lv']) [] on))
+            ((crossItems db S is2 [lv0]).filter fun lv' => isTrue (evalExpr db (S ++ [lv']) [] on')) := by
+          simp only [is1, is2]
+          rw [crossItems_append, crossItems_append, crossItems_append]
+          have hmid : crossItems db S [.table nodeTbl] (crossItems db S preIts [lv0]) =
+              (crossItems db S preIts [lv0]).flatMap fun lv_pre => (db nodeTbl).map fun nr => lv_pre ++ [nr] := by
+            simp [crossItems, evalItem]
+          rw [hmid, crossItems_flatMap db S postIts, crossItems_flatMap db S postIts',
+              List.flatMap_assoc, crossItems_filter_flatMap, crossItems_filter_flatMap]
+          have hgo : ∀ xs : List (Level α),
+              (∀ a ∈ xs, a.length = j ∧ i < j ∧ ∃ er ∈ db nodeTbl, a[i]? = some er) →
+              Forall2 RowRel
+                (xs.flatMap fun lv_pre =>
+                  ((db nodeTbl).map fun nr => lv_pre ++ [nr]).flatMap fun x =>
+                    (crossItems db S postIts [x]).filter fun lv' => isTrue (evalExpr db (S ++ [lv']) [] on))
+                (xs.flatMap fun lv_pre =>
+                  (crossItems db S postIts' [lv_pre]).filter fun lv' => isTrue (evalExpr db (S ++ [lv']) [] on')) := by
+            intro xs hxs
+            induction xs with
+            | nil => exact .nil
+            | cons lv_pre rest ih =>
+              simp only [List.flatMap_cons]
+              apply Forall2.append _ (ih (fun x hx => hxs x (List.mem_cons_of_mem _ hx)))
+              obtain ⟨hlv_len, hij, er, her_mem, her_get⟩ := hxs lv_pre (List.mem_cons_self ..)
+              have her_nm : er ∈ db nm.table := hntbl ▸ her_mem
+              have hpw_nm := (hv.1 nm hnm).2
+              have hsome_er := (hv.1 nm hnm).1 er her_nm
+              have hkv_some : ∀ pk fk, (pk, fk) ∈ pairs → ∃ v, er pk = some v ∧ er fk = some v := by
+                intro pk fk hmem
+                rw [hpairs_eq, List.mem_map] at hmem
+                obtain ⟨k, hk, hpair⟩ := hmem
+                simp only [Prod.mk.injEq] at hpair
+                obtain ⟨rfl, rfl⟩ := hpair
+                have hks : (er k).isSome = true := hsome_er k hk
+                cases hv0 : er k with
+                | none => simp [hv0] at hks
+                | some v => exact ⟨v, rfl, rfl⟩
+              rw [← hntbl, List.flatMap_map]
+              have hcollapse :
+                  (db nm.table).flatMap (fun nr =>
+                    (crossItems db S postIts [lv_pre ++ [nr]]).filter fun lv' =>
+                      isTrue (evalExpr db (S ++ [lv']) [] on)) =
+                  (crossItems db S postIts [lv_pre ++ [er]]).filter fun lv' =>
+                    isTrue (evalExpr db (S ++ [lv']) [] on) := by
+                apply flatMap_collapse_unique _ hpw_nm her_nm _ (fun r h => h rfl)
+                intro nr hnr hne
+                obtain ⟨lv, hlv⟩ := List.exists_mem_of_ne_nil _ hne
+                simp only [List.mem_filter] at hlv
+                obtain ⟨ext, rfl, _⟩ := crossItems_prefix db S postIts _ lv hlv.1
+                have hi_ext : (lv_pre ++ [nr] ++ ext)[i]? = some er := by
+                  rw [List.append_assoc, List.getElem?_append_left (by omega)]; exact her_get
+                have hj_ext : (lv_pre ++ [nr] ++ ext)[j]? = some nr := by
+                  rw [List.append_assoc, List.getElem?_append_right (by omega), show j - lv_pre.length = 0 by omega]
+                  simp
+                have hholds : holdsAll db (S ++ [lv_pre ++ [nr] ++ ext]) (flattenAndExpr on) = true := by
+                  rw [← isTrue_eq_holdsAll_flattenAnd]; exact hlv.2
+                have hkeys' : hasAllKeyEqs lvl i j (flattenAndExpr on) (nm.key.zip nm.key) = true := by
+                  rw [zip_self_eq_map, ← hpairs_eq]; exact hkeys
+                have hkeq := hasAllKeyEqs_implies_keyEq hi_ext hj_ext hholds rfl hkeys'
+                have h1 := ((keyEq_eq_iff _ _).mp hkeq).1
+                exact pairwise_unique hpw_nm hnr her_nm (fun h => h h1) (fun h => h h1.symm)
+              rw [hcollapse]
+              have hexts := ljSelfRemapItems_eval db lvl j i postIts S (lv_pre ++ [er]) lv_pre rfl (by simp)
+                (by simpa using StackSelfRemap.append_at (post := []) rfl hlv_len hij her_get)
+              have hpair_raw : Forall2 (fun lv1 lv2 =>
+                  ∃ ext, lv1 = lv_pre ++ [er] ++ ext ∧ lv2 = lv_pre ++ ext)
+                  (crossItems db S postIts [lv_pre ++ [er]])
+                  (crossItems db S postIts' [lv_pre]) := by
+                have hmap1 : crossItems db S postIts [lv_pre ++ [er]] =
+                    ((crossItems db S postIts [lv_pre ++ [er]]).map fun r => r.drop (lv_pre ++ [er]).length).map
+                      fun ext => lv_pre ++ [er] ++ ext := by
+                  rw [List.map_map]
+                  have hid : ∀ r ∈ crossItems db S postIts [lv_pre ++ [er]],
+                      lv_pre ++ [er] ++ r.drop (lv_pre ++ [er]).length = r := by
+                    intro r hr; obtain ⟨ext, rfl, _⟩ := crossItems_prefix db S postIts _ r hr; simp
+                  exact ((List.map_congr_left hid).trans (List.map_id _)).symm
+                have hmap2 : crossItems db S postIts' [lv_pre] =
+                    ((crossItems db S postIts' [lv_pre]).map fun r => r.drop lv_pre.length).map
+                      fun ext => lv_pre ++ ext := by
+                  rw [List.map_map]
+                  have hid : ∀ r ∈ crossItems db S postIts' [lv_pre],
+                      lv_pre ++ r.drop lv_pre.length = r := by
+                    intro r hr; obtain ⟨ext, rfl, _⟩ := crossItems_prefix db S postIts' _ r hr; simp
+                  exact ((List.map_congr_left hid).trans (List.map_id _)).symm
+                rw [hmap1, hmap2, hexts]
+                exact Forall2.of_map (R := fun lv1 lv2 => ∃ ext, lv1 = lv_pre ++ [er] ++ ext ∧ lv2 = lv_pre ++ ext)
+                  fun ext _ => ⟨ext, rfl, rfl⟩
+              have hfilt := hpair_raw.filter (p := fun lv' => isTrue (evalExpr db (S ++ [lv']) [] on))
+                (q := fun lv' => isTrue (evalExpr db (S ++ [lv']) [] on')) (by
+                  intro lv1 lv2 hrel
+                  obtain ⟨ext, rfl, rfl⟩ := hrel
+                  have hi_ext : (lv_pre ++ [er] ++ ext)[i]? = some er := by
+                    rw [List.append_assoc, List.getElem?_append_left (by omega)]; exact her_get
+                  have hj_ext : (lv_pre ++ [er] ++ ext)[j]? = some er := by
+                    rw [List.append_assoc, List.getElem?_append_right (by omega), show j - lv_pre.length = 0 by omega]
+                    simp
+                  have hsr : StackSelfRemap lvl j i (S ++ [lv_pre ++ [er] ++ ext]) (S ++ [lv_pre ++ ext]) :=
+                    StackSelfRemap.append_at rfl hlv_len hij her_get
+                  have hR : SelfRemapRel lvl j i (lvl + 1) (S ++ [lv_pre ++ [er] ++ ext]) (S ++ [lv_pre ++ ext]) :=
+                    ⟨by simp [lvl], by omega, fun h => by omega, fun _ => hsr⟩
+                  have hmap := evalExpr_mapCols (selfRemap_spec db lvl j i) hR .nil onStripped (expr_allCols_true _ _ onStripped)
+                  dsimp only
+                  rw [← isTrue_stripOnKeyEqs db S (lv_pre ++ [er] ++ ext) hi_ext hj_ext hkv_some on]
+                  exact congrArg isTrue hmap.symm)
+              have hweaken : ∀ {xs ys},
+                  Forall2 (fun lv1 lv2 => ∃ ext, lv1 = lv_pre ++ [er] ++ ext ∧ lv2 = lv_pre ++ ext) xs ys →
+                  Forall2 RowRel xs ys := by
+                intro xs ys hrel
+                induction hrel with
+                | nil => exact .nil
+                | cons h1 _ ih =>
+                  obtain ⟨ext, rfl, rfl⟩ := h1
+                  exact .cons ⟨lv_pre, er, ext, rfl, rfl, hlv_len, hij, her_get⟩ ih
+              exact hweaken hfilt
+          have h1 := hgo (crossItems db S preIts [lv0]) hpreIts_all
+          simpa only [crossItems_filter_flatMap] using h1
+        have hempty : ((crossItems db S is1 [lv0]).filter fun lv' => isTrue (evalExpr db (S ++ [lv']) [] on)).isEmpty =
+            ((crossItems db S is2 [lv0]).filter fun lv' => isTrue (evalExpr db (S ++ [lv']) [] on')).isEmpty := by
+          have hlen := Forall2.length hms_rel
+          rw [Bool.eq_iff_iff, List.isEmpty_iff_length_eq_zero, List.isEmpty_iff_length_eq_zero, hlen]
+        dsimp only
+        rw [hempty]
+        split
+        · refine .cons ?_ .nil
+          have hmap1 : is1.map (fun _ => (nullRow : Row α)) =
+              (preIts.map fun _ => nullRow) ++ [nullRow] ++ (postIts.map fun _ => nullRow) := by
+            simp [is1]
+          have hmap2 : is2.map (fun _ => (nullRow : Row α)) =
+              (preIts.map fun _ => nullRow) ++ (postIts.map fun _ => nullRow) := by
+            have hnr : postIts'.map (fun _ => (nullRow : Row α)) = postIts.map (fun _ => (nullRow : Row α)) :=
+              itemListMapCols_map_nullRow _ _ _ postIts
+            simp [is2, hnr]
+          rw [hmap1, hmap2]
+          have hpre_len : (lv0 ++ preIts.map fun _ => (nullRow : Row α)).length = j := by
+            simp [j, hlv0]
+          have ⟨hlt, _⟩ := crossItems_tablePositions db S preIts basePos [lv0]
+            (fun x hx => by simp at hx; subst hx; exact hlv0) i nodeTbl hpos_mem
+          have hget_i : (lv0 ++ preIts.map fun _ => (nullRow : Row α))[i]? = some (nullRow : Row α) := by
+            have hge : basePos ≤ i := by
+              have haux : ∀ (pos : Nat) (its : List Item), (i, nodeTbl) ∈ itemTablePositions pos its → pos ≤ i := by
+                intro pos its; induction its generalizing pos with
+                | nil => intro h; simp [itemTablePositions] at h
+                | cons it rest ih =>
+                  cases it with
+                  | table t =>
+                    intro h; simp only [itemTablePositions, List.mem_cons] at h
+                    rcases h with ⟨rfl, _⟩ | h'
+                    · exact Nat.le_refl _
+                    · have := ih (pos + 1) h'; omega
+                  | _ =>
+                    intro h; simp only [itemTablePositions] at h
+                    have := ih (pos + 1) h; omega
+              exact haux basePos preIts hpos_mem
+            rw [List.getElem?_append_right (by omega)]
+            simp [hlv0, show i - basePos < preIts.length by omega]
+          exact ⟨lv0 ++ preIts.map fun _ => nullRow, nullRow, postIts.map fun _ => nullRow,
+            by simp [List.append_assoc], by simp [List.append_assoc], hpre_len, hlt, hget_i⟩
+        · exact hms_rel
+      -- Chain `preFroms`, the `LEFT JOIN`, `postFroms`, `filter`, `gb`, and `items`.
+      rw [hfroms_eq]
+      have hfroms_rel : Forall2 (fun lv1 lv2 => StackSelfRemap lvl j i (S ++ [lv1]) (S ++ [lv2]))
+          (evalFroms db S (preFroms ++ [.leftJoin is1 on] ++ postFroms) [[]])
+          (evalFroms db S (preFroms ++ [.leftJoin is2 on'] ++ selfRemapFroms lvl j i lvl postFroms) [[]]) := by
+        rw [evalFroms_append, evalFroms_append, evalFroms_append, evalFroms_append]
+        have hlj_all : Forall2 RowRel
+            (evalFroms db S [.leftJoin is1 on] (evalFroms db S preFroms [[]]))
+            (evalFroms db S [.leftJoin is2 on'] (evalFroms db S preFroms [[]])) := by
+          simp only [evalFroms]
+          apply Forall2.flatMap_same
+          intro lv0 hlv0
+          have hlen0 : lv0.length = basePos := by
+            obtain ⟨a, ha, ext, rfl, hext⟩ := evalFroms_prefix_acc db S preFroms [[]] lv0 hlv0
+            simp only [List.mem_singleton] at ha; subst ha; simp [basePos, hext]
+          exact hlj_one lv0 hlen0
+        have hpost_step : ∀ {xs ys : List (Level α)},
+            Forall2 RowRel xs ys →
+            Forall2 (fun lv1 lv2 => StackSelfRemap lvl j i (S ++ [lv1]) (S ++ [lv2]))
+              (evalFroms db S postFroms xs)
+              (evalFroms db S (selfRemapFroms lvl j i lvl postFroms) ys) := by
+          intro xs ys hrel
+          rw [evalFroms_flatMap, evalFroms_flatMap]
+          induction hrel with
+          | nil => exact .nil
+          | cons h1 _ ih =>
+            simp only [List.flatMap_cons]
+            apply Forall2.append _ ih
+            obtain ⟨pre, er, post0, rfl, rfl, hpre_len, hij, her⟩ := h1
+            have hexts := selfRemapPost_eval_aux db lvl j i S pre er rfl hpre_len hij her postFroms post0
+            have hmap1 : evalFroms db S postFroms [pre ++ [er] ++ post0] =
+                ((evalFroms db S postFroms [pre ++ [er] ++ post0]).map fun r => r.drop (pre ++ [er] ++ post0).length).map
+                  fun ext => pre ++ [er] ++ (post0 ++ ext) := by
+              rw [List.map_map]
+              have hid : ∀ r ∈ evalFroms db S postFroms [pre ++ [er] ++ post0],
+                  pre ++ [er] ++ (post0 ++ r.drop (pre ++ [er] ++ post0).length) = r := by
+                intro r hr
+                obtain ⟨a, ha, ext, rfl, _⟩ := evalFroms_prefix_acc db S postFroms _ r hr
+                simp only [List.mem_singleton] at ha; subst ha; simp [List.append_assoc]
+              exact ((List.map_congr_left hid).trans (List.map_id _)).symm
+            have hmap2 : evalFroms db S (selfRemapFroms lvl j i lvl postFroms) [pre ++ post0] =
+                ((evalFroms db S (selfRemapFroms lvl j i lvl postFroms) [pre ++ post0]).map fun r => r.drop (pre ++ post0).length).map
+                  fun ext => pre ++ (post0 ++ ext) := by
+              rw [List.map_map]
+              have hid : ∀ r ∈ evalFroms db S (selfRemapFroms lvl j i lvl postFroms) [pre ++ post0],
+                  pre ++ (post0 ++ r.drop (pre ++ post0).length) = r := by
+                intro r hr
+                obtain ⟨a, ha, ext, rfl, _⟩ := evalFroms_prefix_acc db S (selfRemapFroms lvl j i lvl postFroms) _ r hr
+                simp only [List.mem_singleton] at ha; subst ha; simp [List.append_assoc]
+              exact ((List.map_congr_left hid).trans (List.map_id _)).symm
+            rw [hmap1, hmap2, hexts]
+            exact Forall2.of_map fun ext _ => StackSelfRemap.append_at rfl hpre_len hij her
+        exact hpost_step hlj_all
+      have hkept_rel : Forall2 (fun lv1 lv2 => StackSelfRemap lvl j i (S ++ [lv1]) (S ++ [lv2]))
+          ((evalFroms db S (preFroms ++ [.leftJoin is1 on] ++ postFroms) [[]]).filter fun lv => holdsAll db (S ++ [lv]) filter)
+          ((evalFroms db S (preFroms ++ [.leftJoin is2 on'] ++ selfRemapFroms lvl j i lvl postFroms) [[]]).filter fun lv =>
+            holdsAll db (S ++ [lv]) (selfRemapExprs lvl j i (lvl + 1) filter)) :=
+        hfroms_rel.filter (by
+          intro lv1 lv2 hsr
+          have hR : SelfRemapRel lvl j i (lvl + 1) (S ++ [lv1]) (S ++ [lv2]) :=
+            ⟨by simp [lvl], by omega, fun h => by omega, fun _ => hsr⟩
+          rw [holdsAll_eq_evalValues, holdsAll_eq_evalValues,
+            evalValues_mapCols (selfRemap_spec db lvl j i) hR .nil filter (exprs_allCols_true _ _ filter)])
+      have hout_eq : ∀ {g1 g2 : List (Level α × List (Level α))},
+          Forall2 (fun p1 p2 =>
+            StackSelfRemap lvl j i (S ++ [p1.1]) (S ++ [p2.1]) ∧
+            Forall2 (fun lv1 lv2 => StackSelfRemap lvl j i (S ++ [lv1]) (S ++ [lv2])) p1.2 p2.2) g1 g2 →
+          g2.map (fun g => evalItems db (S ++ [g.1]) g.2 (selfRemapOutItems lvl j i (lvl + 1) items)) =
+          g1.map (fun g => evalItems db (S ++ [g.1]) g.2 items) := by
+        intro g1 g2 hrel
+        induction hrel with
+        | nil => rfl
+        | @cons p1 p2 _ _ h1 _ ih =>
+          simp only [List.map_cons, ih]; congr 1
+          have hRp : SelfRemapRel lvl j i (lvl + 1) (S ++ [p1.1]) (S ++ [p2.1]) :=
+            ⟨by simp [lvl], by omega, fun h => by omega, fun _ => h1.1⟩
+          have hfor : Forall2 (fun lv1 lv2 =>
+              SelfRemapRel lvl j i (lvl + 1) ((S ++ [p1.1]).dropLast ++ [lv1]) ((S ++ [p2.1]).dropLast ++ [lv2])) p1.2 p2.2 := by
+            have hconv : ∀ {xs ys : List (Level α)},
+                Forall2 (fun lv1 lv2 => StackSelfRemap lvl j i (S ++ [lv1]) (S ++ [lv2])) xs ys →
+                Forall2 (fun lv1 lv2 => SelfRemapRel lvl j i (lvl + 1) ((S ++ [p1.1]).dropLast ++ [lv1]) ((S ++ [p2.1]).dropLast ++ [lv2])) xs ys := by
+              intro xs ys h; induction h with
+              | nil => exact .nil
+              | cons ha _ iha =>
+                refine .cons ?_ iha; simp only [List.dropLast_concat]
+                exact ⟨by simp [lvl], by omega, fun h => by omega, fun _ => ha⟩
+            exact hconv h1.2
+          exact evalItems_mapCols (selfRemap_spec db lvl j i) hRp hfor items (items_allCols_true _ _ items)
+      have hheadD_for : ∀ {l1 l2 : List (Level α)},
+          Forall2 (fun lv1 lv2 => StackSelfRemap lvl j i (S ++ [lv1]) (S ++ [lv2])) l1 l2 →
+          StackSelfRemap lvl j i (S ++ [l1.headD []]) (S ++ [l2.headD []]) := by
+        intro l1 l2 hrel; cases hrel with
+        | nil => exact StackSelfRemap.append_nil rfl
+        | cons h1 _ => exact h1
+      cases gb with
+      | none =>
+        have hmk_none : ∀ {l1 l2 : List (Level α)},
+            Forall2 (fun lv1 lv2 => StackSelfRemap lvl j i (S ++ [lv1]) (S ++ [lv2])) l1 l2 →
+            Forall2 (fun p1 p2 =>
+              StackSelfRemap lvl j i (S ++ [p1.1]) (S ++ [p2.1]) ∧
+              Forall2 (fun lv1 lv2 => StackSelfRemap lvl j i (S ++ [lv1]) (S ++ [lv2])) p1.2 p2.2)
+              (l1.map fun lv => (lv, [lv])) (l2.map fun lv => (lv, [lv])) := by
+          intro l1 l2 h; induction h with
+          | nil => exact .nil
+          | cons h1 _ ih => exact .cons ⟨h1, .cons h1 .nil⟩ ih
+        have hpre := hout_eq (hmk_none hkept_rel)
+        unfold evalSelect; simp only [optExprsMapCols]; rw [hpre]
+      | some ks =>
+        cases ks with
+        | nil =>
+          have hgs : Forall2 (fun p1 p2 =>
+              StackSelfRemap lvl j i (S ++ [p1.1]) (S ++ [p2.1]) ∧
+              Forall2 (fun lv1 lv2 => StackSelfRemap lvl j i (S ++ [lv1]) (S ++ [lv2])) p1.2 p2.2)
+              [(((evalFroms db S (preFroms ++ [.leftJoin is1 on] ++ postFroms) [[]]).filter fun lv => holdsAll db (S ++ [lv]) filter).headD [],
+                (evalFroms db S (preFroms ++ [.leftJoin is1 on] ++ postFroms) [[]]).filter fun lv => holdsAll db (S ++ [lv]) filter)]
+              [(((evalFroms db S (preFroms ++ [.leftJoin is2 on'] ++ selfRemapFroms lvl j i lvl postFroms) [[]]).filter fun lv =>
+                holdsAll db (S ++ [lv]) (selfRemapExprs lvl j i (lvl + 1) filter)).headD [],
+                (evalFroms db S (preFroms ++ [.leftJoin is2 on'] ++ selfRemapFroms lvl j i lvl postFroms) [[]]).filter fun lv =>
+                holdsAll db (S ++ [lv]) (selfRemapExprs lvl j i (lvl + 1) filter))] :=
+            .cons ⟨hheadD_for hkept_rel, hkept_rel⟩ .nil
+          have hpre := hout_eq hgs
+          unfold evalSelect; simp only [optExprsMapCols, exprsMapCols]; rw [hpre]
+        | cons k rest =>
+          have hkey_eq : ∀ lv1 lv2,
+              StackSelfRemap lvl j i (S ++ [lv1]) (S ++ [lv2]) →
+              evalKeys db (S ++ [lv2]) (selfRemapExpr lvl j i (lvl + 1) k :: selfRemapExprs lvl j i (lvl + 1) rest) =
+              evalKeys db (S ++ [lv1]) (k :: rest) := by
+            intro lv1 lv2 hsr
+            have hRk : SelfRemapRel lvl j i (lvl + 1) (S ++ [lv1]) (S ++ [lv2]) :=
+              ⟨by simp [lvl], by omega, fun h => by omega, fun _ => hsr⟩
+            change evalKeys db (S ++ [lv2]) (selfRemapExprs lvl j i (lvl + 1) (k :: rest)) =
+              evalKeys db (S ++ [lv1]) (k :: rest)
+            rw [evalKeys_eq_evalValues, evalKeys_eq_evalValues,
+              evalValues_mapCols (selfRemap_spec db lvl j i) hRk .nil (k :: rest) (exprs_allCols_true _ _ (k :: rest))]
+          have hgb_for := hkept_rel.groupBy_eq (fun a b hab => (hkey_eq a b hab).symm)
+          have hmk_some : ∀ {g1 g2 : List (List (Level α))},
+              Forall2 (Forall2 (fun lv1 lv2 => StackSelfRemap lvl j i (S ++ [lv1]) (S ++ [lv2]))) g1 g2 →
+              Forall2 (fun p1 p2 =>
+                StackSelfRemap lvl j i (S ++ [p1.1]) (S ++ [p2.1]) ∧
+                Forall2 (fun lv1 lv2 => StackSelfRemap lvl j i (S ++ [lv1]) (S ++ [lv2])) p1.2 p2.2)
+                (g1.map fun g => (g.headD [], g)) (g2.map fun g => (g.headD [], g)) := by
+            intro g1 g2 h; induction h with
+            | nil => exact .nil
+            | cons h1 _ ih => exact .cons ⟨hheadD_for h1, h1⟩ ih
+          have hpre := hout_eq (hmk_some hgb_for)
+          unfold evalSelect; simp only [optExprsMapCols, exprsMapCols]; rw [hpre]
+
+theorem leftJoinSelfJoinElimLoop_sound {m : Mapping} {db : Tables α} (hv : ValidDb m db) :
+    ∀ (n : Nat) (S : Stack α) (q : Select),
+      evalSelect db S (leftJoinSelfJoinElimLoop m S.length n q) = evalSelect db S q
+  | 0, _, _ => rfl
+  | n + 1, S, q => by
+    unfold leftJoinSelfJoinElimLoop
+    cases h : leftJoinSelfJoinElimStep m S.length q with
+    | none => rfl
+    | some q' =>
+      rw [leftJoinSelfJoinElimLoop_sound hv n S q', leftJoinSelfJoinElimStep_sound hv h]
+
+/-- **`leftJoinSelfJoinElim_sound`**: PK self-join elimination inside `LEFT OUTER JOIN`
+blocks preserves `evalQuery db` row-for-row on every valid database. -/
+theorem leftJoinSelfJoinElim_sound {m : Mapping} {db : Tables α} (hv : ValidDb m db) (q : Query) :
+    evalQuery db (leftJoinSelfJoinElim m q) = evalQuery db q :=
+  evalSelect_transformBottomUp (fun _ _ _ => rfl) (fun S q => by
+    cases q with
+    | mk _ _ froms _ _ _ _ _ => exact leftJoinSelfJoinElimLoop_sound hv (fromsWidth froms) S _
+    | unionAll _ _ _ => rfl) [] q
+
+end LeftJoinSelfJoinSoundness
+
 end CypherLean.Sql
 

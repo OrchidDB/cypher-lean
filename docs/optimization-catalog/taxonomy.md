@@ -60,6 +60,7 @@ will fold it into this list.
 - `subq.magic-decorrelate` — magic-set style decorrelation (push distinct outer keys into subquery)
 - `subq.any-all` — ANY/ALL/quantified comparison → MIN/MAX or semi-join rewrites
 - `subq.exists-limit` — strip ORDER BY/DISTINCT/LIMIT inside EXISTS, stop at first match
+- `subq.count-gt-zero-to-exists` — COUNT(*) > 0 subquery → EXISTS semi-join
 
 ## merge — View / derived-table / CTE merging
 - `merge.view` — view / derived-table merging (subquery flattening)

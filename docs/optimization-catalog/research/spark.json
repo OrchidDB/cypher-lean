@@ -706,6 +706,18 @@
       "verified": true
     },
     {
+      "id": "subq.count-gt-zero-to-exists",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Spark SQL RewriteCorrelatedScalarSubquery decorrelates correlated COUNT(*) subqueries into grouped LEFT OUTER JOINs rather than rewriting COUNT(*) > 0 into EXISTS / LeftSemi join.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
       "id": "subq.mark-join",
       "support": "full",
       "name": "RewritePredicateSubquery (ExistenceJoin)",
@@ -3960,7 +3972,7 @@
         "sql/core/src/main/scala/org/apache/spark/sql/execution/RemoveRedundantSorts.scala:RemoveRedundantSorts",
         "sql/core/src/main/scala/org/apache/spark/sql/execution/ReplaceHashWithSortAgg.scala:ReplaceHashWithSortAgg"
       ],
-      "summary": "Propagates derived plan properties\u2014filter/join `constraints`, `distinctKeys`, `maxRows`, `stats`, and physical `outputOrdering`/`outputPartitioning`\u2014to drive constraint inference, redundant aggregate/sort removal, one-row collapse, and sort-agg substitution.",
+      "summary": "Propagates derived plan properties—filter/join `constraints`, `distinctKeys`, `maxRows`, `stats`, and physical `outputOrdering`/`outputPartitioning`—to drive constraint inference, redundant aggregate/sort removal, one-row collapse, and sort-agg substitution.",
       "conditions": "Computed lazily on `LogicalPlan` and `SparkPlan` nodes.",
       "default": "always",
       "example": "",

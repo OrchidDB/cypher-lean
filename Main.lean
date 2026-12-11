@@ -171,6 +171,18 @@ private partial def bindParams (params : WireValue) (j : WireValue) : Except Str
       pure (obj.setObjVal! k (← bindParams params v))) (pure (WireValue.mkObj []))
   | _ => pure j
 
+private partial def hasTimestampTableAux (tsTables : List String) : Sql.Select → Bool
+  | .unionAll _ a b => hasTimestampTableAux tsTables a || hasTimestampTableAux tsTables b
+  | .mk _ _ froms _ _ _ _ _ =>
+    froms.any fun
+      | .item (.table n) => tsTables.contains n
+      | .item (.derived s) | .item (.lateral s) => hasTimestampTableAux tsTables s
+      | .leftJoin its _ => its.any fun
+          | .table n => tsTables.contains n
+          | .derived s | .lateral s => hasTimestampTableAux tsTables s
+          | _ => false
+      | _ => false
+
 private def compileAst (opts : CliOptions) (m : Mapping) (ast : WireValue) : Except String String := do
   let context (stage message : String) := if opts.reportStage then s!"{stage}: {message}" else message
   let bound ← (bindParams opts.params ast).mapError (context "parameters")
@@ -184,9 +196,16 @@ private def compileAst (opts : CliOptions) (m : Mapping) (ast : WireValue) : Exc
   let choice := opts.statistics.planChoice m
   let applySkew (q : Sql.Query) : Sql.Query :=
     if opts.skewRewrite then Sql.skewRewriteQuery opts.statistics {} q else q
+  let hasTimestampTable : Sql.Select → Bool := fun q =>
+    let tsTables := m.tables.filter (fun t => t.columns.any (·.type == .timestamp)) |>.map (·.name)
+    if tsTables.isEmpty then false else hasTimestampTableAux tsTables q
   -- Native SQL: the first lowering whose IR the portable renderer accepts.
   let portable (d : Sql.Dialect) : Except String String := do
-    let render := fun sql => (Sql.renderPortable d m (applySkew sql) opts.fold).mapError (context "render")
+    let render := fun sql =>
+      if d == .postgres && hasTimestampTable sql then
+        .error "native PostgreSQL timestamp preferred"
+      else
+        (Sql.renderPortable d m (applySkew sql) opts.fold).mapError (context "render")
     let lowerings := [compileChosenUnchecked request choice, compileMappedResults request choice]
     -- Report the first render refusal, else the last lowering error (as `<|>` did).
     let mut refused := none

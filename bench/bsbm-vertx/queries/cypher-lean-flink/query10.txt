@@ -1,0 +1,8 @@
+SELECT
+  "t0_0"."nr" AS "offer",
+  "t0_0"."price" AS "price"
+FROM
+  "bsbm_mat_offer_vendor" AS "t0_0"
+WHERE ("t0_0"."product" = $$@ProductXYZ@$$) AND (("t0_0"."country")::TEXT COLLATE "C" = ('US')::TEXT COLLATE "C") AND ("t0_0"."deliverydays" <= 3) AND ("t0_0"."validto" > $$@currentDate@$$)
+ORDER BY 2 ASC NULLS LAST
+LIMIT 10

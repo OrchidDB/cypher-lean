@@ -222,6 +222,17 @@ instance : Scalar CypherScalar where
   ofLit_int_inj _ _ _ h₁ h₂ := by cases h₁; cases h₂; rfl
   ofLit_string_inj _ _ _ h₁ h₂ := by cases h₁; cases h₂; rfl
   nullableList_inj _ _ h := by cases h; rfl
+  compare_ofNat_zero n := by
+    cases n with
+    | zero => rfl
+    | succ k =>
+      change Cypher.Value.cmp3 (.int ((k + 1 : Nat) : Int)) (.int 0) = some .gt
+      simp [Cypher.Value.cmp3, Cypher.Value.cmpNum, compare, compareOfLessAndEq]
+      split
+      · omega
+      · split
+        · omega
+        · rfl
 
 /-! ## Graph Embedding: `PGraph CypherScalar → Cypher.Graph` -/
 

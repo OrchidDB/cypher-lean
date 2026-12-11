@@ -1,0 +1,14 @@
+SELECT
+  "t0_1"."nr" AS "product",
+  "t0_1"."label" AS "label"
+FROM
+  "producttypeproduct" AS "t0_0"
+  INNER JOIN "product" AS "t0_1" ON ("t0_0"."product" = "t0_1"."nr")
+  INNER JOIN "productfeatureproduct" AS "t0_2" ON ("t0_1"."nr" = "t0_2"."product") AND ("t0_0"."product" = "t0_2"."product")
+WHERE ("t0_0"."producttype" = $$@ProductType@$$) AND ("t0_2"."productfeature" = $$@ProductFeature1@$$) AND ("t0_0"."producttype" = $$@ProductType@$$) AND ("t0_1"."propertynum1" > $$@x@$$) AND ("t0_1"."propertynum3" < $$@y@$$) AND (NOT EXISTS (SELECT
+  1 AS "one"
+FROM
+  "productfeatureproduct" AS "t1_0"
+WHERE ("t1_0"."productfeature" = $$@ProductFeature2@$$) AND ("t0_1"."nr" = "t1_0"."product")))
+ORDER BY 2 ASC NULLS LAST
+LIMIT 10

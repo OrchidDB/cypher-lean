@@ -2,6 +2,7 @@ import CypherLean.GraphIR
 import CypherLean.Mapping
 import CypherLean.StreamSql.IR
 import CypherLean.StreamSql.Parser
+import CypherLean.StreamSql.Render
 import CypherLean.Unified.Bridge
 
 /-!
@@ -272,7 +273,7 @@ partial def elabStreamExpr : StreamSql.Expr → GraphIR.Expr
   | .lit v => .lit (streamLitToGraphLit v)
   | .interval iv => .call "interval_ms" [.lit (.int (Int.ofNat iv.toMs))]
   | .rawInterval txt => .call "interval_raw" [.lit (.string txt)]
-  | .cast e ty _ => .call "cast" [elabStreamExpr e, .lit (.string (reprStr ty))]
+  | .cast e ty _ => .call "cast" [elabStreamExpr e, .lit (.string (StreamSql.Render.renderSqlType .flink ty))]
   | .binOp op a b =>
     match binOpToGraph? op with
     | some bop => .binary bop (elabStreamExpr a) (elabStreamExpr b)

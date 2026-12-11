@@ -6,7 +6,7 @@
   ],
   "checkout": "~/orchiddb/db-sources/falkordb",
   "revision": "v6.2.1 @ 617955cf66",
-  "architecture": "FalkorDB v6 is a Rust rewrite (Cargo workspace; Valkey/Redis module in `src/`, engine in `graph/`). A query is parsed (`graph/src/parser`), bound (`graph/src/planner/binder.rs`: scopes, variable ids), planned by a hand-written heuristic planner (`graph/src/planner/mod.rs` `Planner::plan`: each MATCH is split into connected components, hops ordered in tiers, components joined by Cartesian Product, pattern predicates extracted into Semi Apply / Anti Semi Apply / Or Apply Multiplexer, clauses stitched linearly), and then rewritten by a fixed sequence of 16 pass invocations in `graph/src/planner/optimizer/mod.rs:optimize`: reduce_count \u2192 reduce_expand_into \u2192 reduce_var_len_path \u2192 eliminate_true_filters \u2192 select_scan_node \u2192 push_filters_down \u2192 fuse_anonymous_traverse \u2192 replace_cartesian_with_index_seek \u2192 replace_cartesian_with_hash_join \u2192 absorb_edge_filters_into_vlt \u2192 reduce_var_len_path \u2192 utilize_index \u2192 utilize_node_by_id \u2192 reorder_labels \u2192 fuse_optional_traverse \u2192 reduce_bound_edge. Each pass is a collect-then-iterate BFS loop over an `orx_tree` IR that restarts after each structural change. There is no memo, no join enumeration and no cost model beyond exact live counts (nodes per label, edges per type) used as tie-breakers and two measured seek-cost constants. The plan cache (LRU per graph, CACHE_SIZE default 25) stores un-optimized plans and re-runs the optimizer on every execution with the current parameter values. There is no optimizer/EXPLAIN documentation in `docs/` (only profiling.md, query_visualizer.md, valkey-migration.md, write-authorization.md); EXPLAIN/PROFILE operator names come from the `Display` impl in planner/mod.rs (Conditional Traverse, Optional Conditional Traverse, Expand Into, Conditional Variable Length Traverse, Node By Label Scan, Node By Index Scan, NodeByIdSeek, Node By Label and ID Scan, Value Hash Join, Cartesian Product, Apply, Semi Apply, Anti Semi Apply, Or Apply Multiplexer, Optional, Filter, \u2026).\n\nC-era optimizations and their v6.2.1 equivalents: utilize_indices \u2192 `utilize_index` (+ edge indexes, distance(), IN, OR); seek_by_id \u2192 `utilize_node_by_id`; reduce_count \u2192 `reduce_count`; compact_filters \u2192 `eliminate_true_filters` + filter merging inside `push_filters_down`; filter placement \u2192 planner lowering + `push_filters_down`; reduce_cartesian_product \u2192 CP splitting in `push_filters_down` (`rebuild_with_cp_split`); apply_join \u2192 `replace_cartesian_with_hash_join`; reduce_traversal (Expand Into) \u2192 done in the planner (`plan_match`, `hop_order.rs`), not as a pass; reduce_scans (drop scans of already-bound vars) \u2192 planner `visited` set plus `select_scan_node`'s scan pruning/rebuild; traverse-order / algebraic-expression construction \u2192 `select_scan_node` (transposed hops) + `fuse_anonymous_traverse` (mirrors C `_should_divide_expression`); optional-traverse fusion \u2192 `fuse_optional_traverse` (mirrors C 'Optional Conditional Traverse'); limit propagation \u2192 runtime `effective_limit`/`record_cap` (Sort top-k, scan caps). NOT present in v6.2.1: reduce_distinct (no Distinct elimination), cost-based label-scan selection by smallest label beyond the tie-break (`reorder_labels` is cosmetic, sorting by schema id), and C's general AlgebraicExpression optimizer (transpose push-down, label-diagonal matrices).\n\nTraversal is still GraphBLAS/sparse-matrix based (deps/GraphBLAS v10.5.3 SuiteSparse, deps/LAGraph for algorithm procedures, deps/RediSearch for indexes; built via native-deps/). Storage keeps per-label, per-type and adjacency matrices with MVCC delta layers (m/dp/dm, `graphblas/versioned_matrix.rs`) and incrementally maintained transposes. Conditional Traverse's batched path multiplies a frontier matrix F (one row per source in the batch) by the relationship matrix in a single delta-aware mxm (ANY_PAIR semiring), distributes multi-type patterns, and fused anonymous chains compute F\u00b7A1\u00b7\u2026\u00b7An; named/filtered edges fall back to per-row matrix iterators. Variable-length patterns are a DFS over trails with per-node adjacency caching; shortestPath() is a bidirectional BFS in the expression evaluator.\n\nDistinctive: the repository ships machine-checked Lean 4 (v4.36.0, no Mathlib) proofs of the optimizer \u2014 `proofs/optimizer_rewrites` (FalkorOptimizer: filter pushdown, filter merge, constant-true elimination, references oracle, id seek, hash join, chain/optional fusion, reduce_count, reorder_labels, VLT edge-filter absorption, pass sequencing) and `proofs/optimizer_scan` (OptimizerScan: select_scan_node hop ordering/orientation/filter placement, utilize_index on a modelled RediSearch, utilize_node_by_id, reorder_labels). The semantics are list-of-association-list rows with eval.rs-faithful 3-valued logic and error propagation; equivalence is multiset-of-rows preservation (plus order under ORDER BY, plus no new failures; optionally graph node-count effects). The proofs are as notable for their decide'd counterexamples as for their theorems: they pin open bugs such as filters pushed below LIMIT/SKIP (shared with C), anonymous-chain fusion changing multiplicity, int/float hash-join keys near 2^53, ancestor-only read checks missing CALL{} sibling readers, and select_scan_node placing filters before binding (#2556) or dropping a scan's Unwind child (#2972). Coverage: optimizer_scan 75/75 functions PROVEN; optimizer_rewrites 40 PROVEN, with replace_cartesian_with_index_seek's rewrite (try_seek_rewrite) NOT COVERED; a CI gate forbids sorry/admit/native_decide/unjustified axioms.",
+  "architecture": "FalkorDB v6 is a Rust rewrite (Cargo workspace; Valkey/Redis module in `src/`, engine in `graph/`). A query is parsed (`graph/src/parser`), bound (`graph/src/planner/binder.rs`: scopes, variable ids), planned by a hand-written heuristic planner (`graph/src/planner/mod.rs` `Planner::plan`: each MATCH is split into connected components, hops ordered in tiers, components joined by Cartesian Product, pattern predicates extracted into Semi Apply / Anti Semi Apply / Or Apply Multiplexer, clauses stitched linearly), and then rewritten by a fixed sequence of 16 pass invocations in `graph/src/planner/optimizer/mod.rs:optimize`: reduce_count → reduce_expand_into → reduce_var_len_path → eliminate_true_filters → select_scan_node → push_filters_down → fuse_anonymous_traverse → replace_cartesian_with_index_seek → replace_cartesian_with_hash_join → absorb_edge_filters_into_vlt → reduce_var_len_path → utilize_index → utilize_node_by_id → reorder_labels → fuse_optional_traverse → reduce_bound_edge. Each pass is a collect-then-iterate BFS loop over an `orx_tree` IR that restarts after each structural change. There is no memo, no join enumeration and no cost model beyond exact live counts (nodes per label, edges per type) used as tie-breakers and two measured seek-cost constants. The plan cache (LRU per graph, CACHE_SIZE default 25) stores un-optimized plans and re-runs the optimizer on every execution with the current parameter values. There is no optimizer/EXPLAIN documentation in `docs/` (only profiling.md, query_visualizer.md, valkey-migration.md, write-authorization.md); EXPLAIN/PROFILE operator names come from the `Display` impl in planner/mod.rs (Conditional Traverse, Optional Conditional Traverse, Expand Into, Conditional Variable Length Traverse, Node By Label Scan, Node By Index Scan, NodeByIdSeek, Node By Label and ID Scan, Value Hash Join, Cartesian Product, Apply, Semi Apply, Anti Semi Apply, Or Apply Multiplexer, Optional, Filter, …).\n\nC-era optimizations and their v6.2.1 equivalents: utilize_indices → `utilize_index` (+ edge indexes, distance(), IN, OR); seek_by_id → `utilize_node_by_id`; reduce_count → `reduce_count`; compact_filters → `eliminate_true_filters` + filter merging inside `push_filters_down`; filter placement → planner lowering + `push_filters_down`; reduce_cartesian_product → CP splitting in `push_filters_down` (`rebuild_with_cp_split`); apply_join → `replace_cartesian_with_hash_join`; reduce_traversal (Expand Into) → done in the planner (`plan_match`, `hop_order.rs`), not as a pass; reduce_scans (drop scans of already-bound vars) → planner `visited` set plus `select_scan_node`'s scan pruning/rebuild; traverse-order / algebraic-expression construction → `select_scan_node` (transposed hops) + `fuse_anonymous_traverse` (mirrors C `_should_divide_expression`); optional-traverse fusion → `fuse_optional_traverse` (mirrors C 'Optional Conditional Traverse'); limit propagation → runtime `effective_limit`/`record_cap` (Sort top-k, scan caps). NOT present in v6.2.1: reduce_distinct (no Distinct elimination), cost-based label-scan selection by smallest label beyond the tie-break (`reorder_labels` is cosmetic, sorting by schema id), and C's general AlgebraicExpression optimizer (transpose push-down, label-diagonal matrices).\n\nTraversal is still GraphBLAS/sparse-matrix based (deps/GraphBLAS v10.5.3 SuiteSparse, deps/LAGraph for algorithm procedures, deps/RediSearch for indexes; built via native-deps/). Storage keeps per-label, per-type and adjacency matrices with MVCC delta layers (m/dp/dm, `graphblas/versioned_matrix.rs`) and incrementally maintained transposes. Conditional Traverse's batched path multiplies a frontier matrix F (one row per source in the batch) by the relationship matrix in a single delta-aware mxm (ANY_PAIR semiring), distributes multi-type patterns, and fused anonymous chains compute F·A1·…·An; named/filtered edges fall back to per-row matrix iterators. Variable-length patterns are a DFS over trails with per-node adjacency caching; shortestPath() is a bidirectional BFS in the expression evaluator.\n\nDistinctive: the repository ships machine-checked Lean 4 (v4.36.0, no Mathlib) proofs of the optimizer — `proofs/optimizer_rewrites` (FalkorOptimizer: filter pushdown, filter merge, constant-true elimination, references oracle, id seek, hash join, chain/optional fusion, reduce_count, reorder_labels, VLT edge-filter absorption, pass sequencing) and `proofs/optimizer_scan` (OptimizerScan: select_scan_node hop ordering/orientation/filter placement, utilize_index on a modelled RediSearch, utilize_node_by_id, reorder_labels). The semantics are list-of-association-list rows with eval.rs-faithful 3-valued logic and error propagation; equivalence is multiset-of-rows preservation (plus order under ORDER BY, plus no new failures; optionally graph node-count effects). The proofs are as notable for their decide'd counterexamples as for their theorems: they pin open bugs such as filters pushed below LIMIT/SKIP (shared with C), anonymous-chain fusion changing multiplicity, int/float hash-join keys near 2^53, ancestor-only read checks missing CALL{} sibling readers, and select_scan_node placing filters before binding (#2556) or dropping a scan's Unwind child (#2972). Coverage: optimizer_scan 75/75 functions PROVEN; optimizer_rewrites 40 PROVEN, with replace_cartesian_with_index_seek's rewrite (try_seek_rewrite) NOT COVERED; a CI gate forbids sorry/admit/native_decide/unjustified axioms.",
   "entries": [
     {
       "id": "expr.const-fold",
@@ -89,7 +89,7 @@
     {
       "id": "expr.in-list",
       "support": "partial",
-      "name": "IN \u2192 index InList / ArrayContains",
+      "name": "IN → index InList / ArrayContains",
       "where": [
         "graph/src/planner/optimizer/utilize_index.rs:try_in_filter_scan"
       ],
@@ -119,7 +119,7 @@
       "where": [
         "graph/src/planner/optimizer/utilize_index.rs:merge_range_queries"
       ],
-      "summary": "Two indexable bounds on the same attribute in an AND are merged into one index Range query (`year >= 1980 AND year < 1990` \u2192 Range{min,max}). If both are the same side (two mins) it falls back to an index And (intersection).",
+      "summary": "Two indexable bounds on the same attribute in an AND are merged into one index Range query (`year >= 1980 AND year < 1990` → Range{min,max}). If both are the same side (two mins) it falls back to an index And (intersection).",
       "conditions": "Only inside index pushdown; not a general expression rewrite.",
       "default": "always (index present)",
       "example": "MATCH (m:Movie) WHERE m.year >= 1980 AND m.year < 1990 RETURN m\n-- after: Node By Index Scan | (m:Movie) Range{1980 <= year < 1990}",
@@ -229,7 +229,7 @@
       "conditions": "Never pushed below Project/Aggregate (env reset), writes (Create/Merge/Set/Delete/Commit/ForEach), SemiApply/AntiSemiApply/OrApplyMultiplexer, IncludePending, or into a branch whose sibling writes. Routing keyed by (variable id, scope id).",
       "default": "always",
       "example": "MATCH (a:A), (b:B) WHERE a.x = 1 AND b.y = 2 RETURN a, b\n-- before: Filter(a.x=1 AND b.y=2) -> Cartesian Product(Scan a, Scan b)\n-- after:  Cartesian Product(Filter(a.x=1) -> Node By Label Scan a,\n                             Filter(b.y=2) -> Node By Label Scan b)",
-      "notes": "Proved (optimizer_rewrites Basic.lean): push_cp_left / push_cp_right (below CP when the conjunct is covered by one side; requires NoErr), push_extend (below Unwind/CondTraverse/Apply/ProcedureCall), push_sort_perm/push_sort_sorted (below Sort), Passes.lean routesScoped_sound, PushPlan.lean EffectSound (rows + node-count graph state kept with bare-node CREATE). Counterexamples: limit_not_transparent / skip_not_transparent and limit_skip_not_excluded \u2014 the exclusion list does NOT exclude Limit/Skip, so a filter can be pushed below LIMIT (open bug, shared with C FalkorDB).",
+      "notes": "Proved (optimizer_rewrites Basic.lean): push_cp_left / push_cp_right (below CP when the conjunct is covered by one side; requires NoErr), push_extend (below Unwind/CondTraverse/Apply/ProcedureCall), push_sort_perm/push_sort_sorted (below Sort), Passes.lean routesScoped_sound, PushPlan.lean EffectSound (rows + node-count graph state kept with bare-node CREATE). Counterexamples: limit_not_transparent / skip_not_transparent and limit_skip_not_excluded — the exclusion list does NOT exclude Limit/Skip, so a filter can be pushed below LIMIT (open bug, shared with C FalkorDB).",
       "verified": true
     },
     {
@@ -337,7 +337,7 @@
     {
       "id": "pred.or-expansion",
       "support": "partial",
-      "name": "OR \u2192 index Or query / Or Apply Multiplexer",
+      "name": "OR → index Or query / Or Apply Multiplexer",
       "where": [
         "graph/src/planner/optimizer/utilize_index.rs:try_filter_pushdown",
         "graph/src/planner/mod.rs:Planner::or_expr_to_plan"
@@ -417,7 +417,7 @@
     {
       "id": "subq.exists-semijoin",
       "support": "full",
-      "name": "Pattern predicate \u2192 Semi Apply",
+      "name": "Pattern predicate → Semi Apply",
       "where": [
         "graph/src/planner/mod.rs:Planner::collect_patterns_and_rebuild",
         "graph/src/runtime/ops/semi_apply.rs"
@@ -432,7 +432,7 @@
     {
       "id": "subq.notexists-antijoin",
       "support": "full",
-      "name": "NOT pattern \u2192 Anti Semi Apply",
+      "name": "NOT pattern → Anti Semi Apply",
       "where": [
         "graph/src/planner/mod.rs:Planner::collect_patterns_and_rebuild",
         "graph/src/runtime/ops/semi_apply.rs"
@@ -530,6 +530,18 @@
       "summary": "Semi Apply evaluates the whole sub-plan for the batch and collects matched origin rows; no per-row early stop / LIMIT 1.",
       "conditions": "",
       "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.count-gt-zero-to-exists",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No COUNT(*) > 0 subquery-to-EXISTS semi-join rewrite identified in FalkorDB.",
+      "conditions": "",
+      "default": "",
       "example": "",
       "notes": "",
       "verified": true
@@ -718,7 +730,7 @@
         "graph/src/planner/mod.rs:Planner::plan_match",
         "graph/src/planner/hop_order.rs:self_loops_after_binders"
       ],
-      "summary": "Within a connected component the planner orders hops in tiers (fixed-length before var-length/allShortestPaths, hops touching bound variables first, constrained endpoints first); select_scan_node then picks the best endpoint and greedily re-orders the chain: each round takes a hop with a bound endpoint (prefer both bound \u2192 ExpandInto, then the best-scoring newly bound endpoint) and orients it (transposed flag).",
+      "summary": "Within a connected component the planner orders hops in tiers (fixed-length before var-length/allShortestPaths, hops touching bound variables first, constrained endpoints first); select_scan_node then picks the best endpoint and greedily re-orders the chain: each round takes a hop with a bound endpoint (prefer both bound → ExpandInto, then the best-scoring newly bound endpoint) and orients it (transposed flag).",
       "conditions": "Purely heuristic; components themselves are combined by Cartesian Product in pattern order.",
       "default": "always",
       "example": "MATCH (a)-[:R]->(b)-[:R]->(c)-[:R]->(d:D) RETURN a\n-- before: CT (c)->(d) / CT (b)->(c) / CT (a)->(b) / All Node Scan a\n-- after:  CT (c)<-(d) / CT (b)<-(c) / CT (a)<-(b) [transposed] / Node By Label Scan (d:D)",
@@ -770,7 +782,7 @@
         "graph/src/planner/optimizer/select_scan_node.rs:score_endpoint",
         "graph/src/planner/optimizer/replace_cartesian_with_index_seek.rs:estimate_rows"
       ],
-      "summary": "The only statistics are live node counts per label and edge counts per type. They break ties between equally scored endpoints, and replace_cartesian_with_index_seek estimates branch rows (UNWIND list length \u00d7 label counts) against measured seek-cost constants.",
+      "summary": "The only statistics are live node counts per label and edge counts per type. They break ties between equally scored endpoints, and replace_cartesian_with_index_seek estimates branch rows (UNWIND list length × label counts) against measured seek-cost constants.",
       "conditions": "No histograms / NDV / selectivity estimation.",
       "default": "always",
       "example": "",
@@ -801,7 +813,7 @@
         "graph/src/runtime/ops/value_hash_join.rs"
       ],
       "summary": "Equi-predicates over disconnected components choose between Value Hash Join (build right side once) and feeding the other branches into an index/id seek (nested index join), decided by a tiny cost model: SEEK_COST_IN_SCANNED_NODES = 256 (index), ID_SEEK_COST_IN_SCANNED_NODES = 4 (id) versus estimated outer rows.",
-      "conditions": "Seek feed only when label is indexed on the joined property (or id()), predicate deterministic, cannot error, and estimated rows \u00d7 seek cost < label size.",
+      "conditions": "Seek feed only when label is indexed on the joined property (or id()), predicate deterministic, cannot error, and estimated rows × seek cost < label size.",
       "default": "cost-based (constants measured)",
       "example": "",
       "notes": "",
@@ -848,7 +860,7 @@
     {
       "id": "phys.bka-mrr",
       "support": "partial",
-      "name": "Batched argument execution / batched F\u00b7A traversal",
+      "name": "Batched argument execution / batched F·A traversal",
       "where": [
         "graph/src/runtime/ops/apply.rs",
         "graph/src/runtime/ops/semi_apply.rs",
@@ -1275,7 +1287,7 @@
         "graph/src/planner/optimizer/utilize_index.rs:try_distance_index_scan",
         "graph/src/planner/optimizer/utilize_node_by_id.rs:utilize_node_by_id"
       ],
-      "summary": "Filter \u2192 Node By Label Scan becomes Node By Index Scan (RediSearch range index) for =, <, <=, >, >=, IN, array-contains and distance() on point indexes; also edge index scans (Edge By Index Scan) for relationship-type indexes. Multi-label scans pick the indexed label as primary and re-check the others with hasLabels. Runs to a fixed point (rewrite_until_stable). id() comparisons become Node By Id Seek / Node By Label and ID Scan.",
+      "summary": "Filter → Node By Label Scan becomes Node By Index Scan (RediSearch range index) for =, <, <=, >, >=, IN, array-contains and distance() on point indexes; also edge index scans (Edge By Index Scan) for relationship-type indexes. Multi-label scans pick the indexed label as primary and re-check the others with hasLabels. Runs to a fixed point (rewrite_until_stable). id() comparisons become Node By Id Seek / Node By Label and ID Scan.",
       "conditions": "Range indexes only (fulltext/vector are procedure calls). Expression side may reference already-bound variables (runtime index lookup).",
       "default": "always (index present)",
       "example": "MATCH (n:Person) WHERE n.age = 30 RETURN n\n-- before: Filter(n.age = 30) / Node By Label Scan | (n:Person)\n-- after:  Node By Index Scan | (n:Person)",
@@ -1689,7 +1701,7 @@
         "graph/src/planner/mod.rs:Planner::is_redundant_optional_match",
         "graph/src/planner/optimizer/fuse_optional_traverse.rs:fuse_optional_traverse"
       ],
-      "summary": "An OPTIONAL MATCH consisting only of already-bound nodes (no relationships/paths) is dropped. An Optional (or Apply\u2192Optional) whose sub-plan is a single-hop Conditional Traverse over Argument is fused into one Optional Conditional Traverse that null-pads unmatched rows (see graph.optional-traverse-fuse).",
+      "summary": "An OPTIONAL MATCH consisting only of already-bound nodes (no relationships/paths) is dropped. An Optional (or Apply→Optional) whose sub-plan is a single-hop Conditional Traverse over Argument is fused into one Optional Conditional Traverse that null-pads unmatched rows (see graph.optional-traverse-fuse).",
       "conditions": "",
       "default": "always",
       "example": "",
@@ -1736,13 +1748,13 @@
       "conditions": "",
       "default": "always",
       "example": "MATCH (a)-[r*1..5]->(b) WHERE r.weight > 0.5 AND b.age > 18 RETURN b\n-- before: Filter(r.weight>0.5 AND b.age>18) / CondVarLenTraverse\n-- after:  Filter(b.age > 18) / CondVarLenTraverse(edge_filter: r.weight > 0.5)",
-      "notes": "Proved: Sequence.lean absorb_correct under the per-edge reading of r.w (C semantics; openCypher would reject r.w on a list \u2014 absorption turns an error into rows).",
+      "notes": "Proved: Sequence.lean absorb_correct under the per-edge reading of r.w (C semantics; openCypher would reject r.w on a list — absorption turns an error into rows).",
       "verified": true
     },
     {
       "id": "graph.matrix-traverse",
       "support": "partial",
-      "name": "GraphBLAS F\u00b7A traversal (batched mxm, fused chains, delta-aware)",
+      "name": "GraphBLAS F·A traversal (batched mxm, fused chains, delta-aware)",
       "where": [
         "graph/src/runtime/ops/cond_traverse.rs:expand_batch",
         "graph/src/runtime/ops/cond_traverse.rs:TraversalMatrix",
@@ -1752,17 +1764,17 @@
         "deps/GraphBLAS/",
         "deps/LAGraph/"
       ],
-      "summary": "Storage is still SuiteSparse:GraphBLAS sparse matrices (per-label, per-type, adjacency; MVCC m/dp/dm delta layers; incrementally maintained transposes). Conditional Traverse's batched path builds a frontier matrix F from a batch of sources and computes F\u00b7A with one mxm (ANY_PAIR semiring); multiple types use distribution F\u00b7(A1+A2) = F\u00b7A1 + F\u00b7A2; fused anonymous chains compute F\u00b7A1\u00b7\u2026\u00b7An; Delta_mxm avoids materializing m+dp\u2212dm. Direction choice = transposed flag set by select_scan_node.",
+      "summary": "Storage is still SuiteSparse:GraphBLAS sparse matrices (per-label, per-type, adjacency; MVCC m/dp/dm delta layers; incrementally maintained transposes). Conditional Traverse's batched path builds a frontier matrix F from a batch of sources and computes F·A with one mxm (ANY_PAIR semiring); multiple types use distribution F·(A1+A2) = F·A1 + F·A2; fused anonymous chains compute F·A1·…·An; Delta_mxm avoids materializing m+dp−dm. Direction choice = transposed flag set by select_scan_node.",
       "conditions": "Batched path only for anonymous edges without sibling uniqueness or inline attrs; otherwise a per-row iterator fallback. No general algebraic-expression optimizer (C's AlgebraicExpression transpose push-down / operand reordering / label-diagonal multiplication are not present as such: labels are post-multiply filters).",
       "default": "always",
-      "example": "MATCH (a:A)-->()-->(c) RETURN c\n-- Conditional Traverse | (a)->()->(c)   -- one F\u00b7A1\u00b7A2 product\n--   Node By Label Scan | (a:A)",
+      "example": "MATCH (a:A)-->()-->(c) RETURN c\n-- Conditional Traverse | (a)->()->(c)   -- one F·A1·A2 product\n--   Node By Label Scan | (a:A)",
       "notes": "",
       "verified": true
     },
     {
       "id": "graph.or-leaf",
       "support": "partial",
-      "name": "OR of indexable predicates \u2192 one index Or query",
+      "name": "OR of indexable predicates → one index Or query",
       "where": [
         "graph/src/planner/optimizer/utilize_index.rs:try_filter_pushdown"
       ],
@@ -2084,11 +2096,11 @@
         "proofs/lean_ci.sh",
         "proofs/FINDINGS.md"
       ],
-      "summary": "Two Lake projects (Lean 4 v4.36.0, no Mathlib/Lake deps) model the Rust passes and prove result preservation. Semantics model (optimizer_rewrites): rows are association lists, expressions follow eval.rs (3-valued logic, errors short-circuit, Rust n-ary AND loop), Filter keeps only TRUE, operators are list functions (CP = flatMap, extend, take/drop, sort); correctness = same multiset of rows (order where ORDER BY applies) and no newly failing query; PushPlan.lean strengthens to EffectSound (rows + graph node count with bare-node CREATE/MERGE). optimizer_scan models a plan as a membership test on nodes (each scan yields a node at most once, a hop chain is a conjunction) and proves the rewritten scan selects exactly the nodes Filter\u2192NodeByLabelScan/AllNodeScan selects; RediSearch semantics are definitions (axiomatised by definition, not verified).",
-      "conditions": "Scope: optimizer_scan COVERAGE 75/75 functions PROVEN (select_scan_node, utilize_index, utilize_node_by_id, reorder_labels, node_by_index_scan, evaluate_id_filter, build_query_node). optimizer_rewrites 40 PROVEN, 51 NOT COVERED (replace_cartesian_with_index_seek's try_seek_rewrite and helpers \u2014 only unwound_len proven \u2014 plus test/bench harnesses). Proofs are per-pass on abstract models (tree mutations modelled as their algebraic identity; floats/lists/maps abstract; laziness not modelled); applyAll_sound composes per-pass preservation into optimize(). The cost/score choices are not proven optimal, only safe. CI (lean_ci.sh, 'Lean proofs' GitHub check) forbids sorry/admit/native_decide/unjustified axioms; headline theorems depend only on propext, Quot.sound, Classical.choice.",
+      "summary": "Two Lake projects (Lean 4 v4.36.0, no Mathlib/Lake deps) model the Rust passes and prove result preservation. Semantics model (optimizer_rewrites): rows are association lists, expressions follow eval.rs (3-valued logic, errors short-circuit, Rust n-ary AND loop), Filter keeps only TRUE, operators are list functions (CP = flatMap, extend, take/drop, sort); correctness = same multiset of rows (order where ORDER BY applies) and no newly failing query; PushPlan.lean strengthens to EffectSound (rows + graph node count with bare-node CREATE/MERGE). optimizer_scan models a plan as a membership test on nodes (each scan yields a node at most once, a hop chain is a conjunction) and proves the rewritten scan selects exactly the nodes Filter→NodeByLabelScan/AllNodeScan selects; RediSearch semantics are definitions (axiomatised by definition, not verified).",
+      "conditions": "Scope: optimizer_scan COVERAGE 75/75 functions PROVEN (select_scan_node, utilize_index, utilize_node_by_id, reorder_labels, node_by_index_scan, evaluate_id_filter, build_query_node). optimizer_rewrites 40 PROVEN, 51 NOT COVERED (replace_cartesian_with_index_seek's try_seek_rewrite and helpers — only unwound_len proven — plus test/bench harnesses). Proofs are per-pass on abstract models (tree mutations modelled as their algebraic identity; floats/lists/maps abstract; laziness not modelled); applyAll_sound composes per-pass preservation into optimize(). The cost/score choices are not proven optimal, only safe. CI (lean_ci.sh, 'Lean proofs' GitHub check) forbids sorry/admit/native_decide/unjustified axioms; headline theorems depend only on propext, Quot.sound, Classical.choice.",
       "default": "always (CI gate)",
       "example": "",
-      "notes": "Headline theorems \u2014 optimizer_rewrites: push_cp_left/push_cp_right/push_extend/push_sort_perm (filter pushdown), merge_child_first_row (filter merge), constEval_sound/constTrue_filter (eliminate_true_filters), flat_passes (and_of), refsNew_complete/refsNew_sound/fuse_unread_sound (references oracle), idFilter_correct/step_no_wrap (id seek), vhj_correct (hash join), fuse_same_support (anonymous-chain fusion keeps the row *set*; fuse_changes_multiplicity shows it changes multiplicity, as C does), fuse_optional_correct, reorder_preserves, reduce_count_correct, routesScoped_sound, absorb_correct, applyAll_sound, rangeEst_exact/rangeEst_upper. optimizer_scan: utilize_sound (+ sel_eq/sel_range/sel_inList/sel_and2/sel_merge, pushAnd_spec/pushOr_spec), utilizeIndex_sound, overPending_sound, prune_sound, edge_utilize_sound, distance_sound, seek_sound, firstIdWhere_spec, empty_graph_seek_none, order_sound/run_perm/swap_holds, place_wellScoped/salvage_wellScoped, reorderLabels_sound/withPrimary_sound, score_bound_dominant, vl_reverse_sound. The proofs also *refute*: decide'd counterexamples document open bugs (filter pushed below LIMIT/SKIP \u2014 shared with C; hash join int/float near 2^53; reduce_* passes miss sibling readers; #2556 filter below binding; #2972 scan-child pruning; W2-scan-3/-7 index bugs). Repo-wide (FINDINGS.md): 35 Lake projects, 2995/3009 non-FFI functions PROVEN. Related projects: planner_build (plan_match, hop order, var-len anchor), ops_traverse (traversal operators vs openCypher), graphblas_wrappers (Rust glue around GraphBLAS calls, C library by contract).",
+      "notes": "Headline theorems — optimizer_rewrites: push_cp_left/push_cp_right/push_extend/push_sort_perm (filter pushdown), merge_child_first_row (filter merge), constEval_sound/constTrue_filter (eliminate_true_filters), flat_passes (and_of), refsNew_complete/refsNew_sound/fuse_unread_sound (references oracle), idFilter_correct/step_no_wrap (id seek), vhj_correct (hash join), fuse_same_support (anonymous-chain fusion keeps the row *set*; fuse_changes_multiplicity shows it changes multiplicity, as C does), fuse_optional_correct, reorder_preserves, reduce_count_correct, routesScoped_sound, absorb_correct, applyAll_sound, rangeEst_exact/rangeEst_upper. optimizer_scan: utilize_sound (+ sel_eq/sel_range/sel_inList/sel_and2/sel_merge, pushAnd_spec/pushOr_spec), utilizeIndex_sound, overPending_sound, prune_sound, edge_utilize_sound, distance_sound, seek_sound, firstIdWhere_spec, empty_graph_seek_none, order_sound/run_perm/swap_holds, place_wellScoped/salvage_wellScoped, reorderLabels_sound/withPrimary_sound, score_bound_dominant, vl_reverse_sound. The proofs also *refute*: decide'd counterexamples document open bugs (filter pushed below LIMIT/SKIP — shared with C; hash join int/float near 2^53; reduce_* passes miss sibling readers; #2556 filter below binding; #2972 scan-child pruning; W2-scan-3/-7 index bugs). Repo-wide (FINDINGS.md): 35 Lake projects, 2995/3009 non-FFI functions PROVEN. Related projects: planner_build (plan_match, hop order, var-len anchor), ops_traverse (traversal operators vs openCypher), graphblas_wrappers (Rust glue around GraphBLAS calls, C library by contract).",
       "verified": true
     },
     {
@@ -2146,7 +2158,7 @@
       "conditions": "Intermediate node anonymous, unlabeled, no inline attrs, unreferenced anywhere in the plan; both edges anonymous, non-bidirectional, fixed-length, no attrs, emit_relationship off, no sibling_edges, not transposed, not optional.",
       "default": "always",
       "example": "MATCH (a)-->()-->(c) RETURN c\n-- before: CT ()->(c) / CT (a)->()\n-- after:  CT (a)->()->(c)  [chain]",
-      "notes": "Proved: Passes.lean fuse_same_support (same set of rows); fuse_changes_multiplicity shows the multiset changes on a diamond (2 \u2192 1 rows) \u2014 openCypher says 2, C FalkorDB also gives 1.",
+      "notes": "Proved: Passes.lean fuse_same_support (same set of rows); fuse_changes_multiplicity shows the multiset changes on a diamond (2 → 1 rows) — openCypher says 2, C FalkorDB also gives 1.",
       "verified": true
     },
     {
@@ -2156,7 +2168,7 @@
       "where": [
         "graph/src/planner/optimizer/fuse_optional_traverse.rs:fuse_optional_traverse"
       ],
-      "summary": "Optional(vars)/Apply\u2192Optional over CondTraverse\u2192Argument becomes a single Conditional Traverse with optional = true (EXPLAIN: Optional Conditional Traverse), skipping per-batch sub-plan instantiation and NULL-fallback machinery.",
+      "summary": "Optional(vars)/Apply→Optional over CondTraverse→Argument becomes a single Conditional Traverse with optional = true (EXPLAIN: Optional Conditional Traverse), skipping per-batch sub-plan instantiation and NULL-fallback machinery.",
       "conditions": "Every optional var introduced by the traverse itself (edge alias or unbound endpoint); no self-loop, named path, extra parts or WHERE between.",
       "default": "always",
       "example": "MATCH (a:A) OPTIONAL MATCH (a)-[e]->(b) RETURN a, b\n-- before: Apply / Optional / Conditional Traverse / Argument\n-- after:  Optional Conditional Traverse | (a)-[e]->(b) / Node By Label Scan",
@@ -2172,8 +2184,8 @@
         "graph/src/planner/optimizer/replace_cartesian_with_index_seek.rs:estimate_rows",
         "graph/src/planner/optimizer/replace_cartesian_with_index_seek.rs:is_point_lookup"
       ],
-      "summary": "For `MATCH (e ...) MATCH (p:L {k: e.x})` (no shared variable \u2192 CP), the other branches become the input of p's scan so utilize_index / utilize_node_by_id turn it into a per-row Node By Index Scan / Node By Id Seek, instead of a Value Hash Join that scans the whole label.",
-      "conditions": "Label indexed on k (or predicate id(p) = expr); key must not read p bare, be non-deterministic, or possibly error; estimated outer rows \u00d7 SEEK_COST (256 index / 4 id) must be below label size.",
+      "summary": "For `MATCH (e ...) MATCH (p:L {k: e.x})` (no shared variable → CP), the other branches become the input of p's scan so utilize_index / utilize_node_by_id turn it into a per-row Node By Index Scan / Node By Id Seek, instead of a Value Hash Join that scans the whole label.",
+      "conditions": "Label indexed on k (or predicate id(p) = expr); key must not read p bare, be non-deterministic, or possibly error; estimated outer rows × SEEK_COST (256 index / 4 id) must be below label size.",
       "default": "cost-based",
       "example": "UNWIND $rows AS e MATCH (p:L {k: e.x}) RETURN p\n-- Node By Index Scan | (p:L) k = e.x\n--   Unwind",
       "notes": "Only unwound_len is proven (IndexSeek.lean rangeEst_exact/rangeEst_upper); try_seek_rewrite is NOT COVERED by the Lean proofs.",
@@ -2247,7 +2259,7 @@
         "graph/src/graph/graphblas/matrix.rs:delta_lmxm",
         "graph/src/runtime/ops/cond_traverse.rs:TraversalMatrix"
       ],
-      "summary": "Traversal multiplies the frontier against base/delta-plus/delta-minus layers directly ((F\u00b7(m+dp))<!(F\u00b7dm)>); read-only case is a single GrB_mxm. Multi-type traversal distributes F over the per-type matrices instead of materializing the union.",
+      "summary": "Traversal multiplies the frontier against base/delta-plus/delta-minus layers directly ((F·(m+dp))<!(F·dm)>); read-only case is a single GrB_mxm. Multi-type traversal distributes F over the per-type matrices instead of materializing the union.",
       "conditions": "",
       "default": "always",
       "example": "",
@@ -3912,7 +3924,7 @@
       "id": "graph.anonymous-chain-fuse",
       "category": "graph",
       "name": "Fuse anonymous traversal chains into one matrix product",
-      "description": "Consecutive anonymous-edge hops through anonymous, unreferenced, unlabeled intermediate nodes are executed as a single F\u00b7A1\u00b7\u2026\u00b7An product."
+      "description": "Consecutive anonymous-edge hops through anonymous, unreferenced, unlabeled intermediate nodes are executed as a single F·A1·…·An product."
     },
     {
       "id": "graph.optional-traverse-fuse",
@@ -3954,7 +3966,7 @@
       "id": "graph.delta-mxm",
       "category": "graph",
       "name": "Delta-aware matrix multiply over MVCC layers",
-      "description": "Compute F\u00b7(m + dp \u2212 dm) without materializing the merged matrix."
+      "description": "Compute F·(m + dp − dm) without materializing the merged matrix."
     },
     {
       "id": "subq.batched-apply",

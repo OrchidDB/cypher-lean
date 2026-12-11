@@ -369,6 +369,18 @@
       "verified": true
     },
     {
+      "id": "subq.count-gt-zero-to-exists",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No COUNT(*) > 0 subquery-to-EXISTS semi-join rewrite identified in LadybugDB.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
       "id": "subq.mark-join",
       "support": "full",
       "name": "EXISTS mark join",
@@ -1544,7 +1556,7 @@
     {
       "id": "graph.label-infer",
       "support": "full",
-      "summary": "Intersects candidate node and relationship tables with the endpoint types declared by the pattern\u2019s relationship tables.",
+      "summary": "Intersects candidate node and relationship tables with the endpoint types declared by the pattern’s relationship tables.",
       "verified": true,
       "name": "Prune labels using relationship endpoints",
       "where": [

@@ -530,6 +530,18 @@
       "verified": true
     },
     {
+      "id": "subq.count-gt-zero-to-exists",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Apache Flink SQL (built on Calcite) decorrelates correlated COUNT(*) subqueries into grouped joins rather than rewriting COUNT(*) > 0 into an EXISTS semi-join.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
       "id": "merge.view",
       "support": "full",
       "name": "View expansion + Calcite merge rules",

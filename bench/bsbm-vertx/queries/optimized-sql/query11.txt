@@ -1,0 +1,3 @@
+SELECT nr, product, producer, vendor, price, validfrom, validto, deliverydays, offerwebpage, publisher, publishdate
+FROM offer
+WHERE nr = $$@OfferXYZ@$$

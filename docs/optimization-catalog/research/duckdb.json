@@ -278,7 +278,7 @@
         "src/optimizer/pushdown/pushdown_window.cpp",
         "src/optimizer/runtime_filter_cast.cpp"
       ],
-      "summary": "Rewrites `f(col) OP const` into a range predicate on col when f is a monotone unary function (declared via ArgProperties), finding the preimage boundary by bisection over the column domain (closed form for floor/ceil/trunc on floats); statistics for monotone functions are derived by evaluating at range corners; window pushdown derives auxiliary filters e(b) \u03b8' e(c) through order-preserving partition expressions.",
+      "summary": "Rewrites `f(col) OP const` into a range predicate on col when f is a monotone unary function (declared via ArgProperties), finding the preimage boundary by bisection over the column domain (closed form for floor/ceil/trunc on floats); statistics for monotone functions are derived by evaluating at range corners; window pushdown derives auxiliary filters e(b) θ' e(c) through order-preserving partition expressions.",
       "conditions": "Exact-or-bail: no rewrite unless an exact boundary is established.",
       "default": "always",
       "example": "-- before\nWHERE floor(x / 10) = 7\n-- after\nWHERE x >= 70 AND x < 80",
@@ -388,7 +388,7 @@
       "where": [
         "src/optimizer/pushdown/pushdown_window.cpp"
       ],
-      "summary": "Filters on columns that every window expression partitions by are pushed below the window; additionally derives auxiliary filters through order-preserving partition expressions (filter b \u03b8 c with PARTITION BY e(b) => e(b) \u03b8' e(c)); with argument-less ranking functions only, filters may change partitions.",
+      "summary": "Filters on columns that every window expression partitions by are pushed below the window; additionally derives auxiliary filters through order-preserving partition expressions (filter b θ c with PARTITION BY e(b) => e(b) θ' e(c)); with argument-less ranking functions only, filters may change partitions.",
       "conditions": "Every window must partition on the filtered expression.",
       "default": "always",
       "example": "-- before\nSELECT * FROM (SELECT *, row_number() OVER (PARTITION BY g ORDER BY t) rn FROM x) WHERE g = 1\n-- after\nwindow over (SELECT * FROM x WHERE g = 1)",
@@ -648,7 +648,7 @@
         "1.5": "full",
         "2.0": "full"
       },
-      "name": "FlattenDependentJoins (Unnesting Arbitrary Queries) \u2014 SINGLE join",
+      "name": "FlattenDependentJoins (Unnesting Arbitrary Queries) — SINGLE join",
       "where": [
         "src/planner/subquery/flatten_dependent_join.cpp:FlattenDependentJoins",
         "src/planner/subquery/rewrite_correlated_expressions.cpp",
@@ -727,7 +727,7 @@
         "src/execution/operator/join/physical_delim_join.cpp",
         "src/planner/subquery/delim_join_cte_rewriter.cpp"
       ],
-      "summary": "The DELIM join computes the DISTINCT set of outer correlated values once and feeds it (DelimGet) into the subquery plan \u2014 a magic-set style domain; optionally lowered to a materialized CTE (delim_join_as_cte).",
+      "summary": "The DELIM join computes the DISTINCT set of outer correlated values once and feeds it (DelimGet) into the subquery plan — a magic-set style domain; optionally lowered to a materialized CTE (delim_join_as_cte).",
       "conditions": "",
       "default": "always; config: delim_join_as_cte",
       "example": "",
@@ -764,6 +764,21 @@
       "summary": "Uncorrelated EXISTS pushes LIMIT 1; semi/mark hash joins stop at first match. ORDER BY stripping inside EXISTS (RemoveRedundantOrder) is not in 1.5 or 2.0.",
       "conditions": "",
       "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.count-gt-zero-to-exists",
+      "support": {
+        "1.5": "none",
+        "2.0": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "DuckDB 1.5 / 2.0 flatten correlated COUNT(*) subqueries via general dependent-join (DELIM_JOIN) + grouped LEFT JOIN, but do not collapse COUNT(*) > 0 into an EXISTS semi-join.",
+      "conditions": "",
+      "default": "",
       "example": "",
       "notes": "",
       "verified": true

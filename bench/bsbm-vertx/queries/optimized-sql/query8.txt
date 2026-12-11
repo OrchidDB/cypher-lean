@@ -1,0 +1,7 @@
+SELECT r.title, r.text, r.reviewdate, pn.nr AS reviewer, pn.name AS reviewername,
+       r.rating1, r.rating2, r.rating3, r.rating4
+FROM review r
+JOIN person pn ON pn.nr = r.person
+WHERE r.product = $$@ProductXYZ@$$ AND r.language = 'en'
+ORDER BY r.reviewdate DESC
+LIMIT 20

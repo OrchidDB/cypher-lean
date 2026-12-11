@@ -592,6 +592,7 @@ instance : Scalar CoreScalar where
     have hval : CypherScalar.arr (xs.map unliftOpt) = CypherScalar.arr (ys.map unliftOpt) :=
       congrArg Subtype.val h
     exact unliftOpt_list_inj (CypherScalar.arr.inj hval)
+  compare_ofNat_zero n := Scalar.compare_ofNat_zero (α := CypherScalar) n
 
 /-! ### Discharged `*Laws CoreScalar` Instances (via `ValueLaws.lean`) -/
 

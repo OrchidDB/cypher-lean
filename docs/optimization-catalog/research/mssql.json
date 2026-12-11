@@ -6,7 +6,7 @@
   ],
   "checkout": "Microsoft SQL Server 2022 / 2025 (closed-source; documented Cascades rules & IQP)",
   "revision": "SQL Server 2022 / 2025 (compat 160 / 170)",
-  "architecture": "Microsoft SQL Server's Query Optimizer is a top-down, cost-based **Cascades** optimizer (designed by Goetz Graefe) operating over a Memo data structure of equivalence groups of logical and physical operators. After parsing and algebrization (binding, view expansion, inline TVF expansion, and Froid scalar UDF inlining), compilation runs a heuristic **Simplification** pass (predicate pushdown, outer-join reduction, contradiction detection, domain simplification, and subquery-to-`Apply` normalization) followed by **Trivial Plan** detection (`GetToTrivialScan`). Non-trivial queries enter staged cost-based **Search phases** \u2014 Search 0 (Transaction Processing: fast nested-loops and index seeks for 3+ table OLTP queries), Search 1 (Quick Plan: broader exploration, hash/merge joins, parallelism if cost exceeds `cost threshold for parallelism`), and Search 2 (Full Optimization: full exploration rules including `GbAggBeforeJoin`, `StarJoin`, indexed view matching, and bushy/outer-join reorders). Hundreds of transformation, exploration, and implementation rules are exposed via `sys.dm_exec_query_transformation_stats`.\n\nCardinality estimation (CE) uses the SQL Server 2014+ CE model (compat >= 120, refined through compat 160/170) backed by auto-created and auto-updated single-column histograms (up to 200 steps), multi-column density vectors, and filtered statistics. Costing models CPU and sequential/random I/O with support for interesting orders (required sort properties), row-goal adjustments (`TOP`, `FAST N`, `EXISTS`), and both Row Mode and vectorized 900-row **Batch Mode** (including **Batch Mode on Rowstore** without columnstore indexes). Plan caching reuses compiled plans across executions via parameter sniffing, with `OPTION (RECOMPILE)` enabling Parameter Embedding Optimization (PEO).\n\nSQL Server 2022 (compat 160) substantially expands **Intelligent Query Processing (IQP)** and Query Store integration: **Parameter Sensitive Plan (PSP)** optimization caches up to three cardinality-bucketed query variants under a dispatcher plan for skewed predicates; **Cardinality Estimation (CE) Feedback** adjusts correlation, join-containment, and row-goal model assumptions from runtime actuals; **Degree of Parallelism (DOP) Feedback** tunes DOP downward for parallel-inefficient repeating queries; **Memory Grant Feedback** adds percentile-based sizing and Query Store persistence; and **Optimized Plan Forcing** stores compilation replay scripts in Query Store to skip Cascades search on recompile. Earlier IQP pillars\u2014Adaptive Joins, Interleaved Execution for MSTVFs, Table Variable Deferred Compilation, Scalar UDF Inlining, and Approximate Query Processing (`APPROX_COUNT_DISTINCT`, `APPROX_PERCENTILE_*`)\u2014remain active alongside star-join bitmap filtering and columnstore segment/aggregate pushdown.\n\nSQL Server 2025 (compat 170) extends the IQP multi-plan and feedback architecture with **Optional Parameter Plan Optimization (OPPO)** (`OPTIONAL_PARAMETER_OPTIMIZATION`), which generates specialized plan variants for catch-all optional-parameter patterns (`@p IS NULL OR col = @p`, `ISNULL`/`COALESCE`), and **CE Feedback for Expressions** (`CE_FEEDBACK_FOR_EXPRESSIONS`), which learns CE corrections for repeating filter subexpressions across queries. SQL Server 2025 also introduces native `VECTOR` columns with DiskANN vector indexes (`CREATE VECTOR INDEX` / `VECTOR_SEARCH`), a binary `JSON` type with `CREATE JSON INDEX`, native T-SQL regular expressions (`REGEXP_LIKE`), Query Store on readable secondary replicas with persisted replica statistics, Optimized Locking (TID locking + Lock After Qualification), and log-based Change Event Streaming (CES).",
+  "architecture": "Microsoft SQL Server's Query Optimizer is a top-down, cost-based **Cascades** optimizer (designed by Goetz Graefe) operating over a Memo data structure of equivalence groups of logical and physical operators. After parsing and algebrization (binding, view expansion, inline TVF expansion, and Froid scalar UDF inlining), compilation runs a heuristic **Simplification** pass (predicate pushdown, outer-join reduction, contradiction detection, domain simplification, and subquery-to-`Apply` normalization) followed by **Trivial Plan** detection (`GetToTrivialScan`). Non-trivial queries enter staged cost-based **Search phases** — Search 0 (Transaction Processing: fast nested-loops and index seeks for 3+ table OLTP queries), Search 1 (Quick Plan: broader exploration, hash/merge joins, parallelism if cost exceeds `cost threshold for parallelism`), and Search 2 (Full Optimization: full exploration rules including `GbAggBeforeJoin`, `StarJoin`, indexed view matching, and bushy/outer-join reorders). Hundreds of transformation, exploration, and implementation rules are exposed via `sys.dm_exec_query_transformation_stats`.\n\nCardinality estimation (CE) uses the SQL Server 2014+ CE model (compat >= 120, refined through compat 160/170) backed by auto-created and auto-updated single-column histograms (up to 200 steps), multi-column density vectors, and filtered statistics. Costing models CPU and sequential/random I/O with support for interesting orders (required sort properties), row-goal adjustments (`TOP`, `FAST N`, `EXISTS`), and both Row Mode and vectorized 900-row **Batch Mode** (including **Batch Mode on Rowstore** without columnstore indexes). Plan caching reuses compiled plans across executions via parameter sniffing, with `OPTION (RECOMPILE)` enabling Parameter Embedding Optimization (PEO).\n\nSQL Server 2022 (compat 160) substantially expands **Intelligent Query Processing (IQP)** and Query Store integration: **Parameter Sensitive Plan (PSP)** optimization caches up to three cardinality-bucketed query variants under a dispatcher plan for skewed predicates; **Cardinality Estimation (CE) Feedback** adjusts correlation, join-containment, and row-goal model assumptions from runtime actuals; **Degree of Parallelism (DOP) Feedback** tunes DOP downward for parallel-inefficient repeating queries; **Memory Grant Feedback** adds percentile-based sizing and Query Store persistence; and **Optimized Plan Forcing** stores compilation replay scripts in Query Store to skip Cascades search on recompile. Earlier IQP pillars—Adaptive Joins, Interleaved Execution for MSTVFs, Table Variable Deferred Compilation, Scalar UDF Inlining, and Approximate Query Processing (`APPROX_COUNT_DISTINCT`, `APPROX_PERCENTILE_*`)—remain active alongside star-join bitmap filtering and columnstore segment/aggregate pushdown.\n\nSQL Server 2025 (compat 170) extends the IQP multi-plan and feedback architecture with **Optional Parameter Plan Optimization (OPPO)** (`OPTIONAL_PARAMETER_OPTIMIZATION`), which generates specialized plan variants for catch-all optional-parameter patterns (`@p IS NULL OR col = @p`, `ISNULL`/`COALESCE`), and **CE Feedback for Expressions** (`CE_FEEDBACK_FOR_EXPRESSIONS`), which learns CE corrections for repeating filter subexpressions across queries. SQL Server 2025 also introduces native `VECTOR` columns with DiskANN vector indexes (`CREATE VECTOR INDEX` / `VECTOR_SEARCH`), a binary `JSON` type with `CREATE JSON INDEX`, native T-SQL regular expressions (`REGEXP_LIKE`), Query Store on readable secondary replicas with persisted replica statistics, Optimized Locking (TID locking + Lock After Qualification), and log-based Change Event Streaming (CES).",
   "entries": [
     {
       "id": "expr.const-fold",
@@ -1015,6 +1015,21 @@
       "summary": "Strips redundant `DISTINCT`, `GROUP BY` (without `HAVING`), and `TOP`/`ORDER BY` inside `EXISTS`, and executes `Nested Loops (Left Semi Join)` with first-match early termination (row goal = 1).",
       "conditions": "Always active for `EXISTS` / `NOT EXISTS`.",
       "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.count-gt-zero-to-exists",
+      "support": {
+        "2022": "none",
+        "2025": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "SQL Server 2022 / 2025 do not generally rewrite correlated (SELECT COUNT(*) ...) > 0 subqueries in WHERE clauses into EXISTS / Left Semi Joins; decorrelation converts them into grouped outer joins instead of stripping the aggregate.",
+      "conditions": "",
+      "default": "",
       "example": "",
       "notes": "",
       "verified": true
@@ -2856,7 +2871,7 @@
         "Cascades Row Goal optimization",
         "Execution operator: Top + Stream Aggregate / Hash Match (Flow Distinct)"
       ],
-      "summary": "Propagates `TOP (N)` row goals into `SELECT DISTINCT` and selects **Hash Match (Flow Distinct)** \u2014 a streaming hash distinct operator that emits each unique key immediately without blocking and stops as soon as `N` distinct rows are produced.",
+      "summary": "Propagates `TOP (N)` row goals into `SELECT DISTINCT` and selects **Hash Match (Flow Distinct)** — a streaming hash distinct operator that emits each unique key immediately without blocking and stops as soon as `N` distinct rows are produced.",
       "conditions": "Cost-based whenever `TOP (N)` sits above `DISTINCT` without an incompatible `ORDER BY`.",
       "default": "cost-based",
       "example": "SELECT DISTINCT TOP (10) CustomerId FROM dbo.Orders;\n-- Plan: Index Scan -> Hash Match (Flow Distinct) -> Top(10) (stops early!)",
@@ -4467,7 +4482,7 @@
       },
       "name": "",
       "where": [],
-      "summary": "Native property-graph optimization (OR of label/predicates \u2192 union of seeks); SQL Server's SQL Graph lowers MATCH patterns to relational joins rather than using a dedicated graph planner.",
+      "summary": "Native property-graph optimization (OR of label/predicates → union of seeks); SQL Server's SQL Graph lowers MATCH patterns to relational joins rather than using a dedicated graph planner.",
       "conditions": "",
       "default": "",
       "example": "",
@@ -4482,7 +4497,7 @@
       },
       "name": "",
       "where": [],
-      "summary": "Native property-graph optimization (cartesian products \u2192 value hash join / nested index join); SQL Server's SQL Graph lowers MATCH patterns to relational joins rather than using a dedicated graph planner.",
+      "summary": "Native property-graph optimization (cartesian products → value hash join / nested index join); SQL Server's SQL Graph lowers MATCH patterns to relational joins rather than using a dedicated graph planner.",
       "conditions": "",
       "default": "",
       "example": "",
@@ -5025,7 +5040,7 @@
       },
       "name": "",
       "where": [],
-      "summary": "Continuous streaming SQL optimization (deduplication / ROW_NUMBER \u2192 keep-first/keep-last operator); SQL Server is a batch/OLTP relational engine (SQL Server 2025 Change Event Streaming pushes raw log CDC events rather than optimizing streaming SQL queries).",
+      "summary": "Continuous streaming SQL optimization (deduplication / ROW_NUMBER → keep-first/keep-last operator); SQL Server is a batch/OLTP relational engine (SQL Server 2025 Change Event Streaming pushes raw log CDC events rather than optimizing streaming SQL queries).",
       "conditions": "",
       "default": "",
       "example": "",

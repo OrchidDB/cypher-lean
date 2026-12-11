@@ -1888,6 +1888,18 @@ private partial def mysqlSelect (m : Mapping) (outer : Stack) (finalOutput : Boo
 def renderMySQL (m : Mapping) (q : Select) : Except String String :=
   (((do return (← mysqlSelect m [] true q).sql : P String).run false).run' 0)
 
+/-- Whether a top-level `Select` actually needs `"#ord"` ordinal tracking.
+A flat single-block `Select` over plain base tables has no intrinsic input order
+(its `"#ord"` column would be constant `ARRAY[]`), so eliding `"#ord"` avoids
+no-op `ORDER BY "_top"."#ord"`, `GROUP BY min("#ord")`, and `row_number() OVER (...)`
+wrappers while preserving exact Cypher semantics and enabling native top-N / LIMIT plans. -/
+private def needsOrdTracking : Select → Bool
+  | .unionAll .. => true
+  | .mk _ _ froms _ _ _ _ _ =>
+    froms.any fun
+      | .item (.table _) => false
+      | _ => true
+
 end Portable
 
 /-- Render checked SQL IR as native SQL for `d`, or explain why it is outside the profile.
@@ -1896,10 +1908,20 @@ without it, every temporal value is computed by the engine or the query is rejec
 def renderPortable (d : Dialect) (m : Mapping) (q : Select) (fold : Bool := true)
     (trackOrd : Bool := true) : Except String String := do
   if d == .mysql then return ← Portable.renderMySQL m q
+  let effectiveTrackOrd := trackOrd && Portable.needsOrdTracking q
   let run : Portable.P String := do
-    let o ← Portable.renderSelect d m [] none trackOrd q
-    if !trackOrd then
-      pure o.sql
+    let o ← Portable.renderSelect d m [] none effectiveTrackOrd q
+    if !effectiveTrackOrd then
+      let needsFormat := o.cols.any fun (_, t) => match t with
+        | .date | .time | .localtime | .datetime | .localdatetime | .duration | .list _ => true
+        | _ => false
+      if !needsFormat then
+        pure o.sql
+      else
+        let top := "\"_top\""
+        let columns ← o.cols.mapM fun (n, t) => do
+          pure s!"{← Portable.result d ⟨s!"{top}.{Portable.ident n}", t⟩} AS {Portable.ident n}"
+        pure s!"SELECT\n  {String.intercalate ",\n  " columns}\nFROM ({o.sql}) AS {top}"
     else
       let top := "\"_top\""
       let columns ← o.cols.mapM fun (n, t) => do

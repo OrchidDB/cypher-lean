@@ -320,6 +320,18 @@
       "verified": true
     },
     {
+      "id": "subq.count-gt-zero-to-exists",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Apache AGE lowers Cypher to PostgreSQL SQL and does not rewrite COUNT(*) > 0 subqueries into EXISTS semi-joins.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
       "id": "subq.mark-join",
       "support": "none",
       "summary": "No matching AGE-specific mechanism identified in the extension. PostgreSQL planner behavior is outside this column.",

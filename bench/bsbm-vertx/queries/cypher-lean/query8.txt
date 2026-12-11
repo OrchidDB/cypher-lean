@@ -1,0 +1,16 @@
+SELECT
+  "t0_0"."title" AS "title",
+  "t0_0"."text" AS "text",
+  "t0_0"."reviewdate" AS "reviewDate",
+  "t0_1"."nr" AS "reviewer",
+  "t0_1"."name" AS "reviewerName",
+  "t0_0"."rating1" AS "rating1",
+  "t0_0"."rating2" AS "rating2",
+  "t0_0"."rating3" AS "rating3",
+  "t0_0"."rating4" AS "rating4"
+FROM
+  "review" AS "t0_0"
+  INNER JOIN "person" AS "t0_1" ON ("t0_0"."person" = "t0_1"."nr")
+WHERE ("t0_0"."product" = $$@ProductXYZ@$$) AND (("t0_0"."language")::TEXT COLLATE "C" = ('en')::TEXT COLLATE "C")
+ORDER BY 3 DESC NULLS FIRST
+LIMIT 20

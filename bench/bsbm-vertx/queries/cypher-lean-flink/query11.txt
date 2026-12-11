@@ -1,0 +1,7 @@
+SELECT
+  jsonb_build_object(('$node')::TEXT, jsonb_build_object(('labels')::TEXT, (SELECT CASE WHEN _a IS NULL OR _b IS NULL THEN NULL ELSE _a || _b END FROM (SELECT (ARRAY[])::TEXT[] AS _a, (ARRAY['Offer'])::TEXT[] AS _b OFFSET 0) AS _la), ('properties')::TEXT, jsonb_strip_nulls(jsonb_build_object(('nr')::TEXT, "t0_0"."nr", ('product')::TEXT, "t0_0"."product", ('producer')::TEXT, "t0_0"."producer", ('vendor')::TEXT, "t0_0"."vendor", ('price')::TEXT, "t0_0"."price", ('validFrom')::TEXT, "t0_0"."validfrom", ('validTo')::TEXT, "t0_0"."validto", ('deliveryDays')::TEXT, "t0_0"."deliverydays", ('offerWebpage')::TEXT, ("t0_0"."offerwebpage")::TEXT, ('publisher')::TEXT, "t0_0"."publisher", ('publishDate')::TEXT, ("t0_0"."publishdate")::TEXT)))) AS "o",
+  "t0_0"."product" AS "product",
+  "t0_0"."vendor" AS "vendor"
+FROM
+  "offer" AS "t0_0"
+WHERE ("t0_0"."nr" = $$@OfferXYZ@$$)

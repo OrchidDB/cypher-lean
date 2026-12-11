@@ -64,6 +64,7 @@ partial def renderGraphExpr (sqlStyle : Bool := false) : GraphIR.Expr → String
   | .isNull a => s!"{renderGraphExpr sqlStyle a} IS NULL"
   | .isNotNull a => s!"{renderGraphExpr sqlStyle a} IS NOT NULL"
   | .call "count_star" [] => "COUNT(*)"
+  | .call "cast" [e, .lit (.string ty)] => s!"CAST({renderGraphExpr sqlStyle e} AS {ty})"
   | .call name args =>
     let argStr := String.intercalate ", " (args.map (renderGraphExpr sqlStyle))
     s!"{name}({argStr})"
@@ -103,7 +104,11 @@ private def formatFlinkInterval (ms : Nat) : String :=
   else if ms % 3600000 == 0 && ms > 0 then s!"INTERVAL '{ms / 3600000}' HOUR"
   else if ms % 60000 == 0 && ms > 0 then s!"INTERVAL '{ms / 60000}' MINUTE"
   else if ms % 1000 == 0 && ms > 0 then s!"INTERVAL '{ms / 1000}' SECOND"
-  else s!"INTERVAL '{ms}' MILLISECOND"
+  else
+    let secs := ms / 1000
+    let rem := ms % 1000
+    let pad := if rem < 10 then s!"00{rem}" else if rem < 100 then s!"0{rem}" else s!"{rem}"
+    s!"INTERVAL '0 00:00:{secs}.{pad}' DAY TO SECOND(3)"
 
 private def renderWindowSpec : StreamWindowSpec → String
   | .tumble sz => s!"TUMBLE({formatDurationMs sz})"

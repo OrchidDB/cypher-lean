@@ -360,6 +360,32 @@ private def graphProperties (value : String) : String :=
 private def pathItems (segments key : String) : String :=
   s!"(SELECT COALESCE(jsonb_agg(v -> {literal key} ORDER BY n), '[]'::JSONB) FROM jsonb_array_elements({segments}) WITH ORDINALITY AS _items(v,n))"
 
+/-- True when every value inside a `map(...)` or `jsonb_strip_nulls(map(...))` expression is a
+plain scalar (no nested `jsonb` / `$identity` / `$temporal` / `$components` objects). -/
+private partial def isPlainScalarJson (ty : Expr → OutputType) : Expr → Bool
+  | .fn "jsonb_strip_nulls" [inner] => isPlainScalarJson ty inner
+  | .fn "map" args =>
+    let rec checkPairs : List Expr → Bool
+      | [] => true
+      | _ :: v :: rest => isPlainScalarJson ty v && checkPairs rest
+      | _ => false
+    checkPairs args
+  | e =>
+    match ty e with
+    | .jsonb | .array .jsonb => false
+    | _ => true
+
+/-- When `__graph_public` wraps a direct `$node` or `$relationship` literal whose properties are
+all plain scalars, drop `"$identity"` statically instead of emitting a recursive JSONB cleaner. -/
+private def stripDirectGraphIdentity (ty : Expr → OutputType) : Expr → Option Expr
+  | .fn "map" [.lit (.string tag), body, .lit (.string "$identity"), _] =>
+    if (tag == "$node" || tag == "$relationship") && isPlainScalarJson ty body then
+      some (.fn "map" [.lit (.string tag), body])
+    else none
+  | .caseWhen [(cond, inner)] (.lit .null) =>
+    (stripDirectGraphIdentity ty inner).map fun clean => .caseWhen [(cond, clean)] (.lit .null)
+  | _ => none
+
 private def graphPublic (value : String) : String :=
   s!"(WITH RECURSIVE _parts(v,p) AS (SELECT {value}, ARRAY[]::TEXT[] UNION ALL " ++
   "SELECT child.v, a.p || child.k FROM _parts a CROSS JOIN LATERAL (" ++
@@ -994,9 +1020,12 @@ private partial def renderExpr (m : Mapping) (s : TypeStack) (ordinality : Bool)
     pure s!"NULLIF({jsonBox (← render value) (ty value)} -> {cast (← render key) "TEXT"}, 'null'::JSONB)"
   | .fn "__graph_box" [value] => pure (jsonBox (← render value) (ty value))
   | .fn "__graph_public" [value] =>
-    let sql ← render value
-    pure (if ty value == .jsonb || ty value == .array .jsonb then
-      graphPublic (jsonBox sql (ty value)) else sql)
+    if let some clean := stripDirectGraphIdentity ty value then
+      render clean
+    else
+      let sql ← render value
+      pure (if ty value == .jsonb || ty value == .array .jsonb then
+        graphPublic (jsonBox sql (ty value)) else sql)
   | .fn "__graph_id_equal" [a, b] => pure (binary "=" (← render a) (← render b))
   | .fn "__graph_trail_relationships" [segments] =>
     pure (pathItems (← render segments) "relationship")

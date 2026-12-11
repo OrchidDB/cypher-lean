@@ -761,6 +761,22 @@
       "verified": true
     },
     {
+      "id": "subq.count-gt-zero-to-exists",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "MySQL 8.0 / 8.4 / 9.7 do not rewrite (SELECT COUNT(*) ...) > 0 or LATERAL COUNT(*) > 0 subqueries into EXISTS / semi-joins; subquery_to_derived decorrelates scalar aggregates into grouped derived tables rather than semi-joins.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
       "id": "merge.view",
       "support": {
         "8.0": "full",

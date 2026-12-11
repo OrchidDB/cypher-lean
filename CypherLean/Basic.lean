@@ -86,6 +86,8 @@ class Scalar (α : Type) where
   ofLit_string_inj : ∀ s₁ s₂ x, ofLit (.string s₁) = some x → ofLit (.string s₂) = some x → s₁ = s₂
   /-- Constructing a SQL array preserves its elements. -/
   nullableList_inj : ∀ xs ys, nullableList xs = nullableList ys → xs = ys
+  /-- Natural-number counts compare against zero as `eq` for `0` and `gt` for `n + 1`. -/
+  compare_ofNat_zero : ∀ n : Nat, compare (ofNat n) (ofNat 0) = some (if n = 0 then .eq else .gt)
 
 def uniqueBy [DecidableEq β] (f : γ → β) : List γ → List γ
   | [] => []

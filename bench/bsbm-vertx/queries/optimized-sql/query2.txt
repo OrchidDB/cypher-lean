@@ -1,0 +1,9 @@
+SELECT p.label, p.comment, pr.label AS producer, pf.label AS productfeature,
+       p.propertytex1, p.propertytex2, p.propertytex3,
+       p.propertynum1, p.propertynum2,
+       p.propertytex4, p.propertytex5, p.propertynum4
+FROM product p
+JOIN producer pr ON pr.nr = p.producer
+JOIN productfeatureproduct pfp ON pfp.product = p.nr
+JOIN productfeature pf ON pf.nr = pfp.productfeature
+WHERE p.nr = $$@ProductXYZ@$$

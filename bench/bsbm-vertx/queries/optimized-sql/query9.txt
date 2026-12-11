@@ -1,0 +1,4 @@
+SELECT p.nr, p.name, p.mbox_sha1sum, p.country, p.publisher, p.publishdate
+FROM review r
+JOIN person p ON p.nr = r.person
+WHERE r.nr = $$@ReviewXYZ@$$

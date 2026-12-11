@@ -1,0 +1,16 @@
+SELECT p.label AS productlabel,
+       ov.onr AS offer, ov.price, ov.vnr AS vendor, ov.vlabel AS vendortitle,
+       rpn.rnr AS review, rpn.title AS revtitle, rpn.pnnr AS reviewer, rpn.name AS revname, rpn.rating1, rpn.rating2
+FROM (SELECT nr, label FROM product WHERE nr = $$@ProductXYZ@$$) p
+LEFT JOIN LATERAL (
+  SELECT o.nr AS onr, o.price, v.nr AS vnr, v.label AS vlabel
+  FROM offer o
+  JOIN vendor v ON v.nr = o.vendor
+  WHERE o.product = p.nr AND v.country = 'DE' AND o.validto > $$@currentDate@$$
+) ov ON TRUE
+LEFT JOIN LATERAL (
+  SELECT r.nr AS rnr, r.title, pn.nr AS pnnr, pn.name, r.rating1, r.rating2
+  FROM review r
+  JOIN person pn ON pn.nr = r.person
+  WHERE r.product = p.nr
+) rpn ON TRUE

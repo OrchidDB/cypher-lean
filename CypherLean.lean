@@ -73,6 +73,7 @@ import CypherLean.Optimize.ColumnPrune
 import CypherLean.Optimize.RecTrailReduce
 import CypherLean.Optimize.Decorrelate
 import CypherLean.Optimize.CountDecorrelate
+import CypherLean.Optimize.ExistsLateralRewrite
 import CypherLean.Optimize.SubqueryDecorrelate
 import CypherLean.Optimize.PullupDecorrelate
 import CypherLean.Optimize.UnionPullup

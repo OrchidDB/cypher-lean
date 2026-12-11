@@ -1,0 +1,7 @@
+SELECT o.nr AS offer, p.nr AS producturi, p.label AS productlabel,
+       v.label AS vendorname, v.homepage AS vendorhomepage,
+       o.offerwebpage AS offerurl, o.price, o.deliverydays, o.validto AS validuntil
+FROM offer o
+JOIN product p ON p.nr = o.product
+JOIN vendor v ON v.nr = o.vendor
+WHERE o.nr = $$@OfferXYZ@$$

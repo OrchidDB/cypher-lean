@@ -1,0 +1,9 @@
+SELECT o.nr AS offer, o.price
+FROM offer o
+JOIN vendor v ON v.nr = o.vendor
+WHERE o.product = $$@ProductXYZ@$$
+  AND v.country = 'US'
+  AND o.deliverydays <= 3
+  AND o.validto > $$@currentDate@$$
+ORDER BY o.price
+LIMIT 10

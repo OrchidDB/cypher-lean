@@ -1,0 +1,50 @@
+# Self-contained BSBM Explore Flink 2.2.1 -> PostgreSQL streaming MV stack.
+# Uses the pre-built `flink-plan-bench:2.2.1` image (Flink 2.2.1 + postgres-cdc 3.7.0 + jdbc 4.1.0).
+name: bsbm-flink-test
+services:
+  postgres:
+    image: postgres:16-bookworm
+    command:
+      [
+        "postgres",
+        "-c", "wal_level=logical",
+        "-c", "max_replication_slots=32",
+        "-c", "max_wal_senders=32",
+        "-c", "shared_buffers=256MB",
+        "-c", "max_connections=100",
+      ]
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: bsbm_flink
+    ports: ["127.0.0.1:15441:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d bsbm_flink"]
+      interval: 2s
+      retries: 30
+
+  jobmanager:
+    image: flink-plan-bench:2.2.1
+    command: jobmanager
+    ports: ["127.0.0.1:18082:8081"]
+    environment: &flinkenv
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: jobmanager
+        taskmanager.numberOfTaskSlots: 8
+        parallelism.default: 1
+        state.backend.type: rocksdb
+        execution.checkpointing.interval: 5s
+        execution.checkpointing.dir: file:///tmp/flink-checkpoints
+        taskmanager.memory.process.size: 2048m
+        jobmanager.memory.process.size: 1024m
+    volumes: ["./generated:/work"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  taskmanager:
+    image: flink-plan-bench:2.2.1
+    command: taskmanager
+    environment: *flinkenv
+    volumes: ["./generated:/work"]
+    depends_on: [jobmanager]

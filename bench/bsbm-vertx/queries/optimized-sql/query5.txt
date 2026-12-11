@@ -1,0 +1,18 @@
+WITH cand AS MATERIALIZED (
+  SELECT p.nr, p.label
+  FROM product po
+  JOIN product p ON p.propertynum1 > po.propertynum1 - 120 AND p.propertynum1 < po.propertynum1 + 120
+    AND p.propertynum2 > po.propertynum2 - 170 AND p.propertynum2 < po.propertynum2 + 170
+    AND p.nr <> po.nr
+  WHERE po.nr = $$@ProductXYZ@$$
+)
+SELECT c.nr, c.label
+FROM cand c
+WHERE EXISTS (
+  SELECT 1
+  FROM productfeatureproduct pfp2
+  JOIN productfeatureproduct pfp1 ON pfp1.productfeature = pfp2.productfeature
+  WHERE pfp2.product = $$@ProductXYZ@$$ AND pfp1.product = c.nr
+)
+ORDER BY c.label
+LIMIT 5

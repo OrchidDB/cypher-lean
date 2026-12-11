@@ -343,7 +343,7 @@
       "where": [
         "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/UnnestApply.scala:UnnestApply"
       ],
-      "summary": "Selections on the RHS of an Apply are pulled above it (L Ax (\u03c3 R) => \u03c3(L Ax R)) and selections not depending on the inner LHS are pulled to the outer side, enabling further unnesting.",
+      "summary": "Selections on the RHS of an Apply are pulled above it (L Ax (σ R) => σ(L Ax R)) and selections not depending on the inner LHS are pulled to the outer side, enabling further unnesting.",
       "conditions": "Read-only RHS only.",
       "default": "always",
       "example": "Apply(L, Selection(p, Expand(Argument)))\n=> Selection(p, Expand(L))",
@@ -479,7 +479,7 @@
         "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/ExistsSubqueryPlanner.scala",
         "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/getDegreeRewriter.scala"
       ],
-      "summary": "EXISTS {\u2026} / pattern predicates in WHERE are planned as SemiApply (stop on first RHS row); when ORed with other predicates, SelectOrSemiApply / LetSelectOrSemiApply; simple one-hop existence checks become HasDegreeGreaterThan(n, T, dir, 0) evaluated from the node's degree without expanding.",
+      "summary": "EXISTS {…} / pattern predicates in WHERE are planned as SemiApply (stop on first RHS row); when ORed with other predicates, SelectOrSemiApply / LetSelectOrSemiApply; simple one-hop existence checks become HasDegreeGreaterThan(n, T, dir, 0) evaluated from the node's degree without expanding.",
       "conditions": "",
       "default": "cost-based",
       "example": "MATCH (a:Person) WHERE EXISTS { (a)-[:KNOWS]->(:Person) }\n-- SemiApply\n--   Filter(b:Person) <- Expand(a)-[:KNOWS]->(b) <- Argument(a)\n--   NodeByLabelScan(a:Person)",
@@ -494,7 +494,7 @@
         "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/SelectPatternPredicates.scala",
         "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/triadicSelectionFinder.scala"
       ],
-      "summary": "NOT EXISTS {\u2026} is planned as AntiSemiApply (or LetAntiSemiApply / SelectOrAntiSemiApply under OR); friends-of-friends-not-friends patterns become TriadicSelection(negated).",
+      "summary": "NOT EXISTS {…} is planned as AntiSemiApply (or LetAntiSemiApply / SelectOrAntiSemiApply under OR); friends-of-friends-not-friends patterns become TriadicSelection(negated).",
       "conditions": "",
       "default": "cost-based",
       "example": "MATCH (a) WHERE NOT (a)-[:R]->() RETURN a\n-- Filter(NOT HasDegreeGreaterThan(a, R, OUT, 0))  -- via getDegreeRewriter",
@@ -526,7 +526,7 @@
         "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/unnestCartesianProduct.scala",
         "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/plans/rewriter/unnestOptional.scala"
       ],
-      "summary": "Apply (correlated nested loop) trees are unnested using equivalences from 'Parameterized Queries and Nesting Equivalences': Arg Ax R => R; L Ax Arg => L; L Ax (\u03c3 R) => \u03c3(L Ax R); L Ax (\u03c0 R) => \u03c0(L Ax R); L Ax (Expand R) => Expand(L Ax R); L Ax OptionalExpand(Arg) => OptionalExpand(L); nested Apply re-association.",
+      "summary": "Apply (correlated nested loop) trees are unnested using equivalences from 'Parameterized Queries and Nesting Equivalences': Arg Ax R => R; L Ax Arg => L; L Ax (σ R) => σ(L Ax R); L Ax (π R) => π(L Ax R); L Ax (Expand R) => Expand(L Ax R); L Ax OptionalExpand(Arg) => OptionalExpand(L); nested Apply re-association.",
       "conditions": "RHS must be read-only; unary plans only.",
       "default": "always",
       "example": "Apply(NodeByLabelScan(a), Expand(Argument(a))-[:R]->(b))\n=> Expand(NodeByLabelScan(a))-[:R]->(b)",
@@ -598,6 +598,21 @@
       "default": "config: planning_exists_with_implicit_limit_enabled",
       "example": "",
       "notes": "Default value of the internal setting not visible in this checkout (GraphDatabaseInternalSettings not included).",
+      "verified": true
+    },
+    {
+      "id": "subq.count-gt-zero-to-exists",
+      "support": "partial",
+      "name": "LimitBeforeCountRewriter & getDegreeRewriter (early-terminating COUNT{} > 0)",
+      "where": [
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/LimitBeforeCountRewriter.scala",
+        "community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/planner/logical/steps/getDegreeRewriter.scala"
+      ],
+      "summary": "Does not rewrite general COUNT{} > 0 subqueries into EXISTS semi-joins, but LimitBeforeCountRewriter injects LIMIT 1 below COUNT{} > 0 to short-circuit on the first match, and getDegreeRewriter turns single-hop COUNT { (n)-[:T]->() } > 0 into HasDegreeGreaterThan(n, :T, dir, 0).",
+      "conditions": "LimitBeforeCountRewriter is gated on config planning_limit_before_count_rewriter_enabled; getDegreeRewriter requires an unconstrained single-hop pattern.",
+      "default": "config",
+      "example": "MATCH (n) WHERE COUNT { (n)-->(m) } > 0 RETURN n\n=> COUNT { MATCH (n)-->(m) LIMIT 1 } > 0",
+      "notes": "",
       "verified": true
     },
     {

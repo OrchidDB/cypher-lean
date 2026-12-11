@@ -687,6 +687,18 @@
       "verified": true
     },
     {
+      "id": "subq.count-gt-zero-to-exists",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Apache DataFusion ScalarSubqueryToJoin and DecorrelateLateralJoin decorrelate correlated COUNT(*) subqueries into grouped LEFT JOINs rather than rewriting COUNT(*) > 0 into EXISTS / LeftSemi join.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
       "id": "subq.mark-join",
       "support": "full",
       "name": "DecorrelatePredicateSubquery::mark_join",
@@ -1011,7 +1023,7 @@
         "datafusion/optimizer/src/eliminate_join.rs:EliminateJoin",
         "datafusion/optimizer/src/eliminate_join.rs:rewritten_join_type"
       ],
-      "summary": "Rewrites an `INNER` join `L \u22c8 R` into `LeftSemi` (or `RightSemi`) when none of R's columns are referenced above the join and either R is provably unique on the join keys via functional dependencies or all ancestors are duplicate-insensitive.",
+      "summary": "Rewrites an `INNER` join `L ⋈ R` into `LeftSemi` (or `RightSemi`) when none of R's columns are referenced above the join and either R is provably unique on the join keys via functional dependencies or all ancestors are duplicate-insensitive.",
       "conditions": "Requires repeatable join predicates and no live columns from the eliminated output side.",
       "default": "always",
       "notes": "",

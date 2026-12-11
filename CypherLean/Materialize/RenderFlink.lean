@@ -365,13 +365,14 @@ def renderFlinkSourceDDLFor (src : SourceConnector) (tbl : Table) : String :=
          ("username", username), ("password", password), ("database-name", dbName),
          ("schema-name", schemaName), ("table-name", tbl.name),
          ("decoding.plugin.name", "pgoutput"), ("slot.name", s!"{slotPrefix}{tbl.name}"),
+         ("debezium.database.server.name", s!"{slotPrefix}{tbl.name}"),
          ("changelog-mode", cmMode)] ++
         (if publication.isEmpty then []
          else [("debezium.publication.name", publication),
                ("debezium.publication.autocreate.mode", "disabled")]) ++ skipOps ++ props
       s!"CREATE TABLE {backtick tbl.name} (\n{body}\n) WITH (\n{renderWithOpts opts}\n);"
     else
-    s!"CREATE TABLE {backtick tbl.name} (\n{body}\n) WITH (\n  'connector' = 'postgres-cdc',\n  'hostname' = '{hostname}',\n  'port' = '{port}',\n  'username' = '{username}',\n  'password' = '{password}',\n  'database-name' = '{dbName}',\n  'schema-name' = '{schemaName}',\n  'table-name' = '{tbl.name}',\n  'decoding.plugin.name' = 'pgoutput',\n  'slot.name' = '{slotPrefix}{tbl.name}',\n  'changelog-mode' = '{cmMode}'\n);"
+    s!"CREATE TABLE {backtick tbl.name} (\n{body}\n) WITH (\n  'connector' = 'postgres-cdc',\n  'hostname' = '{hostname}',\n  'port' = '{port}',\n  'username' = '{username}',\n  'password' = '{password}',\n  'database-name' = '{dbName}',\n  'schema-name' = '{schemaName}',\n  'table-name' = '{tbl.name}',\n  'decoding.plugin.name' = 'pgoutput',\n  'slot.name' = '{slotPrefix}{tbl.name}',\n  'debezium.database.server.name' = '{slotPrefix}{tbl.name}',\n  'changelog-mode' = '{cmMode}'\n);"
 
 /-- Render a Flink source `CREATE TABLE` DDL from a `Mapping.Table` (Kafka shorthand). -/
 def renderFlinkSourceDDL (tbl : Table) (connector : String := "kafka") : String :=

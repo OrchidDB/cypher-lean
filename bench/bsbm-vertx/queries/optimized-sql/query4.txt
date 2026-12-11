@@ -1,0 +1,12 @@
+SELECT p.nr, p.label, p.propertytex1
+FROM producttypeproduct ptp
+JOIN product p ON p.nr = ptp.product
+WHERE ptp.producttype = $$@ProductType@$$
+  AND EXISTS (SELECT 1 FROM productfeatureproduct pfp1 WHERE pfp1.product = p.nr AND pfp1.productfeature = $$@ProductFeature1@$$)
+  AND (
+    (p.propertynum1 > $$@x@$$ AND EXISTS (SELECT 1 FROM productfeatureproduct pfp2 WHERE pfp2.product = p.nr AND pfp2.productfeature = $$@ProductFeature2@$$))
+    OR
+    (p.propertynum2 > $$@y@$$ AND EXISTS (SELECT 1 FROM productfeatureproduct pfp3 WHERE pfp3.product = p.nr AND pfp3.productfeature = $$@ProductFeature3@$$))
+  )
+ORDER BY p.label
+LIMIT 10 OFFSET 5
