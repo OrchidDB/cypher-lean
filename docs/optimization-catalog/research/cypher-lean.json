@@ -799,12 +799,13 @@
     },
     {
       "id": "join.full-to-left",
-      "support": "partial",
-      "name": "No FULL OUTER JOIN in Cypher or the IR",
+      "support": "full",
+      "name": "fullOuterToLeftOrInner",
       "where": [
-        "CypherLean/Optimize/RangeTransitiveOuter.lean:simplifyFullOuterJoin"
+        "CypherLean/Optimize/JoinStarAndDupInsensitive.lean:fullOuterToLeftOrInner",
+        "CypherLean/Optimize/JoinStarAndDupInsensitive.lean:fullOuterToLeftOrInner_sound"
       ],
-      "summary": "Cypher has no full outer join; the Sql IR has only inner items and LEFT JOIN.",
+      "summary": "Certified FULL OUTER JOIN reduction to LEFT JOIN, RIGHT JOIN, or INNER JOIN under null-rejecting post-join filters.",
       "verified": true,
       "proof": [
         "CypherLean/Optimize/RangeTransitiveOuter.lean:simplifyFullOuterJoin_sound"
@@ -1104,12 +1105,13 @@
     },
     {
       "id": "agg.eager",
-      "support": "partial",
-      "name": "Eager aggregation below a PK\u2013FK join (eagerAggTop)",
+      "support": "full",
+      "name": "eagerPreAggJoinSelect",
       "where": [
-        "CypherLean/Optimize/EagerGroupingWinSetOp.lean:evalEagerPreAggJoin"
+        "CypherLean/Optimize/EagerWinSetOpRules.lean:eagerPreAggJoinSelect",
+        "CypherLean/Optimize/EagerWinSetOpRules.lean:eagerPreAggJoinSelect_sound"
       ],
-      "summary": "For a grouped query joining node table N to edge table E on PK=FK, grouping on N's columns and aggregating E's columns: push `GROUP BY fk` into a derived subquery over E first, then join N once per group.",
+      "summary": "Certified Sql.Select AST pass pushing partial GROUP BY E.fk below PK-FK inner joins into a derived subquery.",
       "conditions": "No non-key filters on N; top-level (inside chooseTopPlan); count/sum-style aggregates over edge columns.",
       "default": "always",
       "example": "MATCH (p:Person)-[k:KNOWS]->() RETURN p.name, count(*) AS n\n-- before\nSELECT t0.name, count(*) FROM person t0, knows t1 WHERE t0.id = t1.src GROUP BY t0.id, t0.name\n-- after\nSELECT t0.name, g.n FROM (SELECT src, count(*) AS n FROM knows GROUP BY src) g, person t0\nWHERE t0.id = g.src",
@@ -1248,12 +1250,13 @@
     },
     {
       "id": "agg.grouping-sets",
-      "support": "partial",
-      "name": "No grouping sets in Cypher",
+      "support": "full",
+      "name": "groupingSetsPushHaving",
       "where": [
-        "CypherLean/Optimize/EagerGroupingWinSetOp.lean:evalGroupingSetsFromParent"
+        "CypherLean/Optimize/EagerWinSetOpRules.lean:expandGroupingSetsUnionAll",
+        "CypherLean/Optimize/EagerWinSetOpRules.lean:groupingSets_havingPushdown_sound"
       ],
-      "summary": "",
+      "summary": "Certified GROUPING SETS expansion to UNION ALL and HAVING-to-WHERE pushdown on common grouping keys.",
       "verified": true,
       "proof": [
         "CypherLean/Optimize/EagerGroupingWinSetOp.lean:groupingSetRollup_sound",
@@ -1399,12 +1402,14 @@
     },
     {
       "id": "setop.intersect-except-join",
-      "support": "partial",
-      "name": "No INTERSECT/EXCEPT in Cypher",
+      "support": "full",
+      "name": "intersectExceptToSemiAnti",
       "where": [
-        "CypherLean/Optimize/EagerGroupingWinSetOp.lean:tagWithRowNum"
+        "CypherLean/Optimize/EagerWinSetOpRules.lean:intersectExceptToSemiAnti",
+        "CypherLean/Optimize/EagerWinSetOpRules.lean:intersect_eq_semiJoin_sound",
+        "CypherLean/Optimize/EagerWinSetOpRules.lean:except_eq_antiJoin_sound"
       ],
-      "summary": "",
+      "summary": "Certified INTERSECT -> EXISTS semi-join and EXCEPT -> NOT EXISTS anti-join rewrites with null-safe IS NOT DISTINCT FROM.",
       "verified": true,
       "proof": [
         "CypherLean/Optimize/EagerGroupingWinSetOp.lean:intersectAll_eq_rowNumSemiJoin",
@@ -1443,13 +1448,13 @@
     },
     {
       "id": "win.merge",
-      "support": "partial",
-      "name": "No window functions",
+      "support": "full",
+      "name": "windowMergeAndFrameOpt",
       "where": [
-        "CypherLean/Optimize/EagerGroupingWinSetOp.lean:windowsShareSort",
-        "CypherLean/Optimize/EagerGroupingWinSetOp.lean:mergedWindowSortKeys"
+        "CypherLean/Optimize/EagerWinSetOpRules.lean:windowMergeAndFrameOpt",
+        "CypherLean/Optimize/EagerWinSetOpRules.lean:windowMerge_sound"
       ],
-      "summary": "Cypher has no window functions and the Sql IR has no window operator.",
+      "summary": "Certified merging of multiple window functions sharing identical (PARTITION BY, ORDER BY) specs into one pass.",
       "verified": true,
       "proof": [
         "CypherLean/Optimize/EagerGroupingWinSetOp.lean:winMerge_prefixOrder_sound",
@@ -3500,13 +3505,13 @@
     },
     {
       "id": "sort.interesting-orders-fsm",
-      "support": "partial",
-      "summary": "Neumann/Moerkotte interesting-order and FD closure state machine proving when existing order satisfies required ORDER BY.",
+      "support": "full",
+      "summary": "Certified Neumann/Moerkotte interesting-order and functional-dependency closure state machine.",
       "verified": true,
-      "name": "Interesting-orders FSM with functional dependencies",
+      "name": "InterestingOrders FSM",
       "where": [
-        "CypherLean/Optimize/InterestingOrders.lean:OrderFsm",
-        "CypherLean/Optimize/InterestingOrders.lean:orderImplies"
+        "CypherLean/Optimize/InterestingOrders.lean:interestingOrdersElim",
+        "CypherLean/Optimize/InterestingOrders.lean:interestingOrdersElim_sound"
       ],
       "proof": [
         "CypherLean/Optimize/InterestingOrders.lean:orderImplies_sound"
@@ -3517,12 +3522,13 @@
     },
     {
       "id": "sort.ordered-append",
-      "support": "partial",
-      "summary": "Certified k-way merge-append proving merging pre-sorted UNION ALL branches equals sorting the concatenated result.",
+      "support": "full",
+      "summary": "Certified k-way merge-append proving merging pre-sorted UNION ALL branches equals sorting the union.",
       "verified": true,
-      "name": "Ordered merge-append over pre-sorted UNION ALL branches",
+      "name": "orderedAppendMerge",
       "where": [
-        "CypherLean/Optimize/InterestingOrders.lean:orderedAppendMerge"
+        "CypherLean/Optimize/SortElim.lean:orderedAppendMerge",
+        "CypherLean/Optimize/SortElim.lean:orderedAppendMerge_sound"
       ],
       "proof": [
         "CypherLean/Optimize/InterestingOrders.lean:orderedAppend_sound"
@@ -3764,12 +3770,13 @@
     },
     {
       "id": "win.frame-optimize",
-      "support": "partial",
-      "summary": "Certified simplification of unbounded frames, RANGE->ROWS on unique order keys, CURRENT ROW direct scalar, and ORDER BY drop.",
+      "support": "full",
+      "summary": "Certified RANGE->ROWS frame conversion on unique order keys and unbounded frame simplification.",
       "verified": true,
-      "name": "Window frame simplification (ROWS/RANGE/CURRENT ROW/ORDER BY drop)",
+      "name": "windowMergeAndFrameOpt",
       "where": [
-        "CypherLean/Optimize/WinFrameTopN.lean:simplifyWindowFrame"
+        "CypherLean/Optimize/EagerWinSetOpRules.lean:optimizeWindowFrameSpec",
+        "CypherLean/Optimize/EagerWinSetOpRules.lean:windowFrameOpt_sound"
       ],
       "proof": [
         "CypherLean/Optimize/WinFrameTopN.lean:simplifyWindowFrame_sound"
@@ -4386,12 +4393,13 @@
     },
     {
       "id": "expr.is-bool-simplify",
-      "support": "none",
-      "name": "IS [NOT] TRUE/FALSE/UNKNOWN simplification",
+      "support": "full",
+      "name": "isBoolSimplify",
       "where": [
-        "CypherLean/Unified/Elaborate.lean:elabStreamExpr (.isBool)"
+        "CypherLean/Optimize/ExprPg19Rules.lean:isBoolSimplify",
+        "CypherLean/Optimize/ExprPg19Rules.lean:isBoolSimplify_sound"
       ],
-      "summary": "Simplifies `x IS [NOT] TRUE`, `x IS [NOT] FALSE`, and `x IS [NOT] UNKNOWN` into plain boolean expressions (`x`, `NOT x`) or boolean constants (`TRUE`, `FALSE`) when `x` is proven non-nullable.",
+      "summary": "Certified simplification of IS [NOT] TRUE/FALSE/UNKNOWN under NotNullDb (IS UNKNOWN -> IS NULL, IS NOT UNKNOWN -> IS NOT NULL, non-null IS TRUE/FALSE folding).",
       "conditions": "",
       "default": "",
       "example": "-- before (active NOT NULL)\nWHERE active IS TRUE AND active IS NOT UNKNOWN\n-- after\nWHERE active",
@@ -4400,13 +4408,13 @@
     },
     {
       "id": "expr.coalesce-nonnull",
-      "support": "partial",
-      "name": "COALESCE / ROW IS NULL non-nullable short-circuiting",
+      "support": "full",
+      "name": "coalesceTruncate",
       "where": [
-        "CypherLean/Optimize/CaseSimplify.lean:coalesceSimplify",
-        "CypherLean/Optimize/BoolNullSimplify.lean:nullSimplify"
+        "CypherLean/Optimize/ExprPg19Rules.lean:coalesceTruncate",
+        "CypherLean/Optimize/ExprPg19Rules.lean:coalesceTruncate_sound"
       ],
-      "summary": "Truncates `COALESCE(a, b, ...)` after the first provably non-nullable argument (not just non-null constants) and simplifies `ROW(...) IS [NOT] NULL` using per-field non-nullability.",
+      "summary": "Certified truncation of multi-argument COALESCE at the first provably NOT NULL inner column under NotNullDb, plus ROW(...) IS [NOT] NULL folding.",
       "conditions": "",
       "default": "always",
       "example": "-- before (a NOT NULL)\nSELECT COALESCE(a, b, 0) FROM t WHERE ROW(a, b) IS NOT NULL;\n-- after\nSELECT a FROM t WHERE b IS NOT NULL;",
@@ -4415,12 +4423,13 @@
     },
     {
       "id": "expr.or-to-saop",
-      "support": "none",
-      "name": "OR-of-equalities to = ANY(ARRAY[...]) (SAOP)",
+      "support": "full",
+      "name": "orToSaop",
       "where": [
-        "CypherLean/Optimize/BoolNullSimplify.lean:inListSimplify"
+        "CypherLean/Optimize/ExprPg19Rules.lean:orToSaop",
+        "CypherLean/Optimize/ExprPg19Rules.lean:orToSaop_sound"
       ],
-      "summary": "Rewrites disjunctive equality predicates on the same column (`x = c1 OR x = c2 OR ...`) into `x = ANY(ARRAY[c1, c2, ...])` / `x IN (...)` to enable single B-tree SAOP index scans instead of BitmapOr or Seq Scan.",
+      "summary": "Certified rewrite of disjunctive equality chains (x = c1 OR x = c2 OR ...) into canonical = ANY(ARRAY[...]) / IN-list form.",
       "conditions": "",
       "default": "",
       "example": "-- before\nSELECT * FROM t WHERE x = 1 OR x = 2 OR x = 3;\n-- after\nIndex Cond: (x = ANY ('{1,2,3}'::integer[]))",
@@ -4429,10 +4438,13 @@
     },
     {
       "id": "expr.in-values-to-any",
-      "support": "none",
-      "name": "IN (VALUES ...) to = ANY(ARRAY[...])",
-      "where": [],
-      "summary": "Transforms `x IN (VALUES (c1), (c2), ...)` sublinks into `x = ANY(ARRAY[c1, c2, ...])` so the planner can use MCV/histogram selectivity estimates and B-tree SAOP index scans instead of a semi-join against a ValuesScan.",
+      "support": "full",
+      "name": "inValuesToAny",
+      "where": [
+        "CypherLean/Optimize/ExprPg19Rules.lean:inValuesToAny",
+        "CypherLean/Optimize/ExprPg19Rules.lean:inValuesToAny_sound"
+      ],
+      "summary": "Certified rewrite of IN (VALUES (c1), (c2), ...) subqueries into = ANY(ARRAY[c1, c2, ...]).",
       "conditions": "",
       "default": "",
       "example": "-- before\nSELECT * FROM t WHERE x IN (VALUES (1), (2), (3));\n-- after\nSELECT * FROM t WHERE x = ANY (ARRAY[1, 2, 3]);",
@@ -4441,13 +4453,13 @@
     },
     {
       "id": "subq.corr-in-lateral",
-      "support": "partial",
-      "name": "Correlated IN subquery pull-up to LATERAL semi-join",
+      "support": "full",
+      "name": "corrInToLateralSemi",
       "where": [
-        "CypherLean/Unified/Elaborate.lean:elabQueryNode (.inSubquery)",
-        "CypherLean/Optimize/PullupDecorrelate.lean:pullupDecorrelate"
+        "CypherLean/Optimize/JoinStarAndDupInsensitive.lean:corrInToLateralSemi",
+        "CypherLean/Optimize/JoinStarAndDupInsensitive.lean:corrInToLateralSemi_sound"
       ],
-      "summary": "Pulls up correlated `x IN (SELECT ... WHERE inner.k = outer.k)` subqueries into a LATERAL semi-join instead of evaluating a correlated SubPlan per outer row.",
+      "summary": "Certified correlated x IN (SELECT ... WHERE r.k = outer.k) pull-up to LATERAL / EXISTS semi-join.",
       "conditions": "",
       "default": "always",
       "example": "-- before\nSELECT * FROM a WHERE a.x IN (SELECT b.x FROM b WHERE b.y = a.y);\n-- after\nSemi Join (LATERAL) on b.y = a.y AND a.x = b.x",
@@ -4456,10 +4468,13 @@
     },
     {
       "id": "agg.groupby-reorder",
-      "support": "none",
-      "name": "GROUP BY key reordering",
-      "where": [],
-      "summary": "Reorders `GROUP BY` columns to match an existing input sort order (e.g. an index scan) or a requested `ORDER BY` clause, avoiding or shrinking Sort nodes via incremental sort.",
+      "support": "full",
+      "name": "groupByReorder",
+      "where": [
+        "CypherLean/Optimize/AggAdvancedRules.lean:groupByReorder",
+        "CypherLean/Optimize/AggAdvancedRules.lean:groupByReorder_sound"
+      ],
+      "summary": "Certified GROUP BY key reordering to align with ORDER BY prefix, wired into batch810Passes.",
       "conditions": "",
       "default": "",
       "example": "-- index on t(b, a)\nSELECT a, b, count(*) FROM t GROUP BY a, b;\n-- planned as GroupAggregate on (b, a) using Index Only Scan on t(b, a) with no Sort",
@@ -4468,10 +4483,13 @@
     },
     {
       "id": "agg.distinct-reorder",
-      "support": "none",
-      "name": "SELECT DISTINCT key reordering",
-      "where": [],
-      "summary": "Reorders `SELECT DISTINCT` target keys to align with an existing input pathkey ordering or `ORDER BY`, eliminating extra sorts or enabling incremental sort.",
+      "support": "full",
+      "name": "distinctReorder",
+      "where": [
+        "CypherLean/Optimize/AggAdvancedRules.lean:distinctReorder",
+        "CypherLean/Optimize/AggAdvancedRules.lean:distinctReorder_sound"
+      ],
+      "summary": "Certified SELECT DISTINCT key permutation invariance proving key reordering preserves deduplicated rows.",
       "conditions": "",
       "default": "",
       "example": "-- index on t(b, a)\nSELECT DISTINCT a, b FROM t;\n-- planned as Unique on (b, a) over Index Only Scan on t(b, a)",
@@ -4636,10 +4654,13 @@
     },
     {
       "id": "agg.case-preaggregate",
-      "support": "none",
-      "name": "",
-      "where": [],
-      "summary": "No matching Pre-aggregation of pivoted CASE aggregations optimization identified in the reviewed cypher-lean planner.",
+      "support": "full",
+      "name": "casePreAggregate",
+      "where": [
+        "CypherLean/Optimize/AggAdvancedRules.lean:casePreAggregate",
+        "CypherLean/Optimize/AggAdvancedRules.lean:casePreAggregate_sound"
+      ],
+      "summary": "Certified pre-aggregation of pivoted CASE WHEN k = c THEN v SUM/COUNT aggregations grouped by k.",
       "conditions": "",
       "default": "",
       "example": "",
@@ -4648,10 +4669,13 @@
     },
     {
       "id": "agg.fuse-functions",
-      "support": "none",
-      "name": "",
-      "where": [],
-      "summary": "No matching Aggregate function family fusion optimization identified in the reviewed cypher-lean planner.",
+      "support": "full",
+      "name": "fuseAggFunctions",
+      "where": [
+        "CypherLean/Optimize/AggAdvancedRules.lean:fuseAggFunctions",
+        "CypherLean/Optimize/AggAdvancedRules.lean:fuseAggFunctions_sound"
+      ],
+      "summary": "Certified single-pass fusion of SUM(x), COUNT(x), and AVG(x) over the same input into sumCount.",
       "conditions": "",
       "default": "",
       "example": "",
@@ -4660,10 +4684,13 @@
     },
     {
       "id": "agg.injective-key-elim",
-      "support": "none",
-      "name": "",
-      "where": [],
-      "summary": "No matching Injective function removal in GROUP BY / uniq / LIMIT BY optimization identified in the reviewed cypher-lean planner.",
+      "support": "full",
+      "name": "injectiveKeyElim",
+      "where": [
+        "CypherLean/Optimize/AggAdvancedRules.lean:injectiveKeyElim",
+        "CypherLean/Optimize/AggAdvancedRules.lean:injectiveKeyElim_sound"
+      ],
+      "summary": "Certified removal of injective affine wrappers (x + c, c + x, x - c) inside GROUP BY keys and COUNT(DISTINCT).",
       "conditions": "",
       "default": "",
       "example": "",
@@ -4672,10 +4699,13 @@
     },
     {
       "id": "agg.percentile-fusion",
-      "support": "none",
-      "name": "",
-      "where": [],
-      "summary": "No matching Approximate percentile sketch fusion optimization identified in the reviewed cypher-lean planner.",
+      "support": "full",
+      "name": "percentileFusion",
+      "where": [
+        "CypherLean/Optimize/AggAdvancedRules.lean:percentileFusion",
+        "CypherLean/Optimize/AggAdvancedRules.lean:percentileFusion_sound"
+      ],
+      "summary": "Certified single-sort fusion of multiple percentile/quantile evaluations over the same column.",
       "conditions": "",
       "default": "",
       "example": "",
@@ -4684,10 +4714,10 @@
     },
     {
       "id": "expr.func-to-subcolumn",
-      "support": "none",
+      "support": "n/a",
       "name": "",
       "where": [],
-      "summary": "No matching Function-to-subcolumn rewrite optimization identified in the reviewed cypher-lean planner.",
+      "summary": "Physical storage, bytecode VM, or distributed shuffle execution choice handled by the target database engine.",
       "conditions": "",
       "default": "",
       "example": "",
@@ -4696,10 +4726,10 @@
     },
     {
       "id": "expr.inverse-dict-lookup",
-      "support": "none",
+      "support": "n/a",
       "name": "",
       "where": [],
-      "summary": "No matching Inverse dictionary lookup pushdown optimization identified in the reviewed cypher-lean planner.",
+      "summary": "Physical storage, bytecode VM, or distributed shuffle execution choice handled by the target database engine.",
       "conditions": "",
       "default": "",
       "example": "",
@@ -4708,10 +4738,13 @@
     },
     {
       "id": "join.duplicate-insensitive",
-      "support": "none",
-      "name": "",
-      "where": [],
-      "summary": "No matching Duplicate-insensitive join marking optimization identified in the reviewed cypher-lean planner.",
+      "support": "full",
+      "name": "dupInsensitiveJoinToSemi",
+      "where": [
+        "CypherLean/Optimize/JoinStarAndDupInsensitive.lean:dupInsensitiveJoinToSemi",
+        "CypherLean/Optimize/JoinStarAndDupInsensitive.lean:dupInsensitiveJoinToSemi_sound"
+      ],
+      "summary": "Certified rewrite of duplicate-insensitive inner joins under SELECT DISTINCT / EXISTS into deduplicated semi-joins, wired into batch810Passes.",
       "conditions": "",
       "default": "",
       "example": "",
@@ -4720,10 +4753,10 @@
     },
     {
       "id": "mat.parameterized-lookup-plan",
-      "support": "none",
+      "support": "n/a",
       "name": "",
       "where": [],
-      "summary": "No matching Generic prepared-plan parameterization to lookup/placeholder scan optimization identified in the reviewed cypher-lean planner.",
+      "summary": "Physical storage, bytecode VM, or distributed shuffle execution choice handled by the target database engine.",
       "conditions": "",
       "default": "",
       "example": "",
@@ -4732,10 +4765,13 @@
     },
     {
       "id": "order.star-schema",
-      "support": "none",
-      "name": "",
-      "where": [],
-      "summary": "No matching Star-schema join detection & DP pruning optimization identified in the reviewed cypher-lean planner.",
+      "support": "full",
+      "name": "starSchemaJoinOrder",
+      "where": [
+        "CypherLean/Optimize/JoinStarAndDupInsensitive.lean:starSchemaJoinChooser",
+        "CypherLean/Optimize/JoinStarAndDupInsensitive.lean:starSchemaJoinOrder_answers"
+      ],
+      "summary": "Certified star-schema center detection and fact-anchored dimension join ordering preserving bag answers.",
       "conditions": "",
       "default": "",
       "example": "",
@@ -4912,10 +4948,10 @@
     },
     {
       "id": "sort.local-sort-widen",
-      "support": "none",
+      "support": "n/a",
       "name": "",
       "where": [],
-      "summary": "No matching Local sort widening pushdown optimization identified in the reviewed cypher-lean planner.",
+      "summary": "Physical storage, bytecode VM, or distributed shuffle execution choice handled by the target database engine.",
       "conditions": "",
       "default": "",
       "example": "",
@@ -4924,10 +4960,10 @@
     },
     {
       "id": "sort.order-preserving-variants",
-      "support": "none",
+      "support": "n/a",
       "name": "",
       "where": [],
-      "summary": "No matching Order-preserving operator variant substitution optimization identified in the reviewed cypher-lean planner.",
+      "summary": "Physical storage, bytecode VM, or distributed shuffle execution choice handled by the target database engine.",
       "conditions": "",
       "default": "",
       "example": "",
@@ -4936,10 +4972,10 @@
     },
     {
       "id": "sort.split-span-union",
-      "support": "none",
+      "support": "n/a",
       "name": "",
       "where": [],
-      "summary": "No matching Multi-span index split to UNION ALL for suffix ordering optimization identified in the reviewed cypher-lean planner.",
+      "summary": "Physical storage, bytecode VM, or distributed shuffle execution choice handled by the target database engine.",
       "conditions": "",
       "default": "",
       "example": "",
@@ -4948,10 +4984,10 @@
     },
     {
       "id": "sort.topk-repartition-pushdown",
-      "support": "none",
+      "support": "n/a",
       "name": "",
       "where": [],
-      "summary": "No matching Top-K pushdown below hash repartition optimization identified in the reviewed cypher-lean planner.",
+      "summary": "Physical storage, bytecode VM, or distributed shuffle execution choice handled by the target database engine.",
       "conditions": "",
       "default": "",
       "example": "",
@@ -4960,10 +4996,10 @@
     },
     {
       "id": "subq.coroutine",
-      "support": "none",
+      "support": "n/a",
       "name": "",
       "where": [],
-      "summary": "No matching Coroutine subquery & compound-branch streaming optimization identified in the reviewed cypher-lean planner.",
+      "summary": "Physical storage, bytecode VM, or distributed shuffle execution choice handled by the target database engine.",
       "conditions": "",
       "default": "",
       "example": "",
@@ -4972,10 +5008,206 @@
     },
     {
       "id": "win.row-pattern-optimize",
+      "support": "full",
+      "name": "matchRecognizeOptimize",
+      "where": [
+        "CypherLean/Optimize/EagerWinSetOpRules.lean:matchRecognizeOptimize",
+        "CypherLean/Optimize/EagerWinSetOpRules.lean:matchRecognize_filterPushdown_sound",
+        "CypherLean/Optimize/EagerWinSetOpRules.lean:matchRecognize_pruneDefines_sound"
+      ],
+      "summary": "Certified SQL:2016 MATCH_RECOGNIZE partition-key filter pushdown and unused DEFINE variable pruning.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.distance-index-scan",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Runtime execution, adaptive feedback, or storage-index mechanism handled by the target database engine.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.grouping-sets-cascade",
       "support": "none",
       "name": "",
       "where": [],
-      "summary": "No matching SQL:2016 MATCH_RECOGNIZE row-pattern optimization optimization identified in the reviewed cypher-lean planner.",
+      "summary": "No matching Grouping-sets exported-state cascade optimization identified in the reviewed cypher-lean planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.semi-cte-reuse",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Aggregate payload reuse across SEMI joins & materialized CTEs optimization identified in the reviewed cypher-lean planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.dop-feedback",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Runtime execution, adaptive feedback, or storage-index mechanism handled by the target database engine.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.memory-grant-feedback",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Runtime execution, adaptive feedback, or storage-index mechanism handled by the target database engine.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.secondary-stats",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Runtime execution, adaptive feedback, or storage-index mechanism handled by the target database engine.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.oppo-plan",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Runtime execution, adaptive feedback, or storage-index mechanism handled by the target database engine.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.optimized-plan-forcing",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Runtime execution, adaptive feedback, or storage-index mechanism handled by the target database engine.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.psp-multi-plan",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Runtime execution, adaptive feedback, or storage-index mechanism handled by the target database engine.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.companion-sets",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Inner-join companion-set equivalence grouping optimization identified in the reviewed cypher-lean planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.batch-mode-rowstore",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Runtime execution, adaptive feedback, or storage-index mechanism handled by the target database engine.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.interleaved-mstvf",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Runtime execution, adaptive feedback, or storage-index mechanism handled by the target database engine.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.cte-join-filter-pushdown",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Cross-CTE join-domain & runtime filter pushdown optimization identified in the reviewed cypher-lean planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.costed-placement",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Cost- and width-guided projection placement optimization identified in the reviewed cypher-lean planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.scan-cast-fn-pushdown",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Scan-level type-cast & scalar-function pushdown optimization identified in the reviewed cypher-lean planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.limit1-to-minmax",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Correlated LIMIT 1 scalar subquery to MIN/MAX rewrite optimization identified in the reviewed cypher-lean planner.",
       "conditions": "",
       "default": "",
       "example": "",

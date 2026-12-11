@@ -61,6 +61,10 @@ import CypherLean.Optimize.GraphExpandOpt
 import CypherLean.Optimize.GraphPathOpt
 import CypherLean.Optimize.RangeTransitiveOuter
 import CypherLean.Optimize.EagerGroupingWinSetOp
+import CypherLean.Optimize.ExprPg19Rules
+import CypherLean.Optimize.AggAdvancedRules
+import CypherLean.Optimize.JoinStarAndDupInsensitive
+import CypherLean.Optimize.EagerWinSetOpRules
 
 /-!
 # The certified SQL optimization pipeline
@@ -135,23 +139,26 @@ theorem batch67Passes_outputNames (q : Query) :
 
 /-- Combined unconditional & schema-sound Batch 8–10 SQL optimization passes. -/
 def batch810Passes (m : Mapping) (q : Query) : Query :=
-  qppBoundaryPredCopy
-    (shortestFixedLengthToJoin
-      (pathMatElide
-        (varlenAnchorPromoteExists
-          (optionalTraverseFuse
-            (varLenExpandInto
-              (collectDistinctSimplify m
-                (propsSimplify m
-                  (dropSubqueryOrderBy
-                    (winTopNOptimize
-                      (unnestCorrelateDecorrelate
-                        (markJoinDecorrelate q)))))))))))
+  groupByReorder
+    (dupInsensitiveJoinToSemi
+      (qppBoundaryPredCopy
+        (shortestFixedLengthToJoin
+          (pathMatElide
+            (varlenAnchorPromoteExists
+              (optionalTraverseFuse
+                (varLenExpandInto
+                  (collectDistinctSimplify m
+                    (propsSimplify m
+                      (dropSubqueryOrderBy
+                        (winTopNOptimize
+                          (unnestCorrelateDecorrelate
+                            (markJoinDecorrelate q)))))))))))))
 
 theorem batch810Passes_sound {α : Type} [Scalar α] [DecidableEq α]
     (m : Mapping) (db : Tables α) (hv : ValidDb m db) (hnn : NotNullDb m db) (q : Query) :
     evalQuery db (batch810Passes m q) = evalQuery db q := by
   rw [batch810Passes,
+    groupByReorder_sound, dupInsensitiveJoinToSemi_sound,
     qppBoundaryPredCopy_sound, shortestFixedLengthToJoin_sound, pathMatElide_sound,
     varlenAnchorPromoteExists_sound, optionalTraverseFuse_sound,
     varLenExpandInto_sound, collectDistinctSimplify_sound hv,
@@ -161,6 +168,7 @@ theorem batch810Passes_sound {α : Type} [Scalar α] [DecidableEq α]
 theorem batch810Passes_outputNames (m : Mapping) (q : Query) :
     (batch810Passes m q).outputNames = q.outputNames := by
   rw [batch810Passes,
+    groupByReorder_outputNames, dupInsensitiveJoinToSemi_outputNames,
     qppBoundaryPredCopy_outputNames, shortestFixedLengthToJoin_outputNames,
     pathMatElide_outputNames, varlenAnchorPromoteExists_outputNames,
     optionalTraverseFuse_outputNames,

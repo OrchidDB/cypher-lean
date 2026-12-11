@@ -126,6 +126,10 @@ import CypherLean.Optimize.GraphExpandOpt
 import CypherLean.Optimize.GraphPathOpt
 import CypherLean.Optimize.RangeTransitiveOuter
 import CypherLean.Optimize.EagerGroupingWinSetOp
+import CypherLean.Optimize.ExprPg19Rules
+import CypherLean.Optimize.AggAdvancedRules
+import CypherLean.Optimize.JoinStarAndDupInsensitive
+import CypherLean.Optimize.EagerWinSetOpRules
 import CypherLean.Optimize.CandidateKeys
 import CypherLean.Optimize.SkewRewrite
 import CypherLean.Optimize.StreamSkewSalting

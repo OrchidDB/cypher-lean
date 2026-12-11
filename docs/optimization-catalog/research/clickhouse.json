@@ -6,7 +6,7 @@
   ],
   "checkout": "~/orchiddb/db-sources/clickhouse",
   "revision": "master @ 1a529d902d",
-  "architecture": "ClickHouse optimizes queries across two primary layers built around its modern **Analyzer** (`src/Analyzer/`) and **QueryPlan** (`src/Processors/QueryPlan/`) frameworks. In the first layer, `QueryTreePassManager` (`src/Analyzer/QueryTreePassManager.cpp:addQueryTreePasses`) runs a fixed sequence of ~40 AST/QueryTree passes (`src/Analyzer/Passes/`) after name and type resolution (`QueryAnalysisPass`). These passes perform logical and algebraic rewrites on the resolved QueryTree: CNF conversion (`ConvertLogicalExpressionToCNFPass`), boolean/disjunction-to-IN simplification (`LogicalExpressionOptimizerPass`), date/datetime preimage range expansion (`OptimizeDateOrDateTimeConverterWithPreimagePass`), function-to-subcolumn rewrites (`FunctionToSubcolumnsPass`), inverse dictionary lookups (`InverseDictionaryLookupPass`), injective function removal in `GROUP BY`/`uniq`/`LIMIT BY`, aggregate rewrites (`SumIfToCountIfPass`, `FuseFunctionsPass`, `AggregateFunctionsArithmeticOperationsPass`), and `CROSS`→`INNER` join conversion.\n\nOnce the Planner lowers the QueryTree into a `QueryPlan` DAG of physical/logical steps (`JoinStepLogical`, `AggregatingStep`, `SortingStep`, `FilterStep`, `ReadFromMergeTree`, etc.), `optimizeTreeFirstPass` and `optimizeTreeSecondPass` (`src/Processors/QueryPlan/Optimizations/optimizeTree.cpp`) drive a multi-phase plan optimization stack. The first pass runs a bottom-up fixpoint of local idempotent rules (`Optimizations.h:getOptimizations()`): filter splitting and pushdown (`filterPushDown.cpp`), expression merging, limit pushdown, outer-to-inner and unused-join elimination, constant-false join short-circuiting, Top-K and vector-search extraction, volume-reducing function pushdown, array-join filter fusion, and global/local unused column and subcolumn pruning (`removeUnusedColumns.cpp`, `removeUnusedSubcolumns.cpp`).\n\nThe second pass handles storage-aware, cost-based, and physical optimizations. It performs transitive outer-to-inner conversion, equi-join predicate propagation, MergeTree primary-key and skip-index granule pruning (`optimizePrimaryKeyConditionAndLimit.cpp`, `ReadFromMergeTree::selectRangesToRead`), and query condition caching. Join ordering (`optimizeJoin.cpp`, `joinOrder.cpp`) builds a query graph and selects join order using `DPSize`, `DPHyp`, `DPSub` (with interesting orders), or `Greedy` backed by `RelationStatisticsEstimator` and column statistics, followed by runtime Bloom-filter injection (`joinRuntimeFilter.cpp`) and seal-gated probe reading (`markSealGatedReading.cpp`). For distributed plans, ClickHouse also includes an optional top-down **Cascades** optimizer (`src/Processors/QueryPlan/Optimizations/Cascades/Optimizer.cpp`) that searches distributed join/aggregation/exchange strategies (shuffle, broadcast, two-stage aggregation, aggregation pushdown, parallel/replicated reads) under a cost model.\n\nFinally, ClickHouse applies its signature columnar MergeTree physical optimizations: automatic **PREWHERE** column-first staged filtering (`optimizePrewhere.cpp`), transparent **Projection** routing for both normal (re-sorted) and pre-aggregated projections (`optimizeUseNormalProjections`, `optimizeUseAggregateProjections`), **read/aggregation/distinct/limit-by-in-order** (`optimizeReadInOrder.cpp`) that exploits MergeTree sorting keys to replace full sorts with `FinishSorting` or streaming aggregation, **partition-independent execution** (`useDataParallelAggregation.cpp`), **lazy materialization** for Top-K, joins, and `FINAL` (`optimizeLazyMaterialization.cpp`, `optimizeLazyMaterialization3.cpp`, `optimizeLazyFinal.cpp`), and direct text-index / quantized vector-search execution.",
+  "architecture": "ClickHouse optimizes queries across two primary layers built around its modern **Analyzer** (`src/Analyzer/`) and **QueryPlan** (`src/Processors/QueryPlan/`) frameworks. In the first layer, `QueryTreePassManager` (`src/Analyzer/QueryTreePassManager.cpp:addQueryTreePasses`) runs a fixed sequence of ~40 AST/QueryTree passes (`src/Analyzer/Passes/`) after name and type resolution (`QueryAnalysisPass`). These passes perform logical and algebraic rewrites on the resolved QueryTree: CNF conversion (`ConvertLogicalExpressionToCNFPass`), boolean/disjunction-to-IN simplification (`LogicalExpressionOptimizerPass`), date/datetime preimage range expansion (`OptimizeDateOrDateTimeConverterWithPreimagePass`), function-to-subcolumn rewrites (`FunctionToSubcolumnsPass`), inverse dictionary lookups (`InverseDictionaryLookupPass`), injective function removal in `GROUP BY`/`uniq`/`LIMIT BY`, aggregate rewrites (`SumIfToCountIfPass`, `FuseFunctionsPass`, `AggregateFunctionsArithmeticOperationsPass`), and `CROSS`\u2192`INNER` join conversion.\n\nOnce the Planner lowers the QueryTree into a `QueryPlan` DAG of physical/logical steps (`JoinStepLogical`, `AggregatingStep`, `SortingStep`, `FilterStep`, `ReadFromMergeTree`, etc.), `optimizeTreeFirstPass` and `optimizeTreeSecondPass` (`src/Processors/QueryPlan/Optimizations/optimizeTree.cpp`) drive a multi-phase plan optimization stack. The first pass runs a bottom-up fixpoint of local idempotent rules (`Optimizations.h:getOptimizations()`): filter splitting and pushdown (`filterPushDown.cpp`), expression merging, limit pushdown, outer-to-inner and unused-join elimination, constant-false join short-circuiting, Top-K and vector-search extraction, volume-reducing function pushdown, array-join filter fusion, and global/local unused column and subcolumn pruning (`removeUnusedColumns.cpp`, `removeUnusedSubcolumns.cpp`).\n\nThe second pass handles storage-aware, cost-based, and physical optimizations. It performs transitive outer-to-inner conversion, equi-join predicate propagation, MergeTree primary-key and skip-index granule pruning (`optimizePrimaryKeyConditionAndLimit.cpp`, `ReadFromMergeTree::selectRangesToRead`), and query condition caching. Join ordering (`optimizeJoin.cpp`, `joinOrder.cpp`) builds a query graph and selects join order using `DPSize`, `DPHyp`, `DPSub` (with interesting orders), or `Greedy` backed by `RelationStatisticsEstimator` and column statistics, followed by runtime Bloom-filter injection (`joinRuntimeFilter.cpp`) and seal-gated probe reading (`markSealGatedReading.cpp`). For distributed plans, ClickHouse also includes an optional top-down **Cascades** optimizer (`src/Processors/QueryPlan/Optimizations/Cascades/Optimizer.cpp`) that searches distributed join/aggregation/exchange strategies (shuffle, broadcast, two-stage aggregation, aggregation pushdown, parallel/replicated reads) under a cost model.\n\nFinally, ClickHouse applies its signature columnar MergeTree physical optimizations: automatic **PREWHERE** column-first staged filtering (`optimizePrewhere.cpp`), transparent **Projection** routing for both normal (re-sorted) and pre-aggregated projections (`optimizeUseNormalProjections`, `optimizeUseAggregateProjections`), **read/aggregation/distinct/limit-by-in-order** (`optimizeReadInOrder.cpp`) that exploits MergeTree sorting keys to replace full sorts with `FinishSorting` or streaming aggregation, **partition-independent execution** (`useDataParallelAggregation.cpp`), **lazy materialization** for Top-K, joins, and `FINAL` (`optimizeLazyMaterialization.cpp`, `optimizeLazyMaterialization3.cpp`, `optimizeLazyFinal.cpp`), and direct text-index / quantized vector-search execution.",
   "entries": [
     {
       "id": "expr.const-fold",
@@ -177,7 +177,7 @@
         "src/Analyzer/Passes/ConvertEmptyStringComparisonToFunctionPass.h:ConvertEmptyStringComparisonToFunctionPass",
         "src/Processors/QueryPlan/Optimizations/joinOrderDPSub.cpp:castsKeepOrder"
       ],
-      "summary": "Unwraps redundant tuple comparisons (`(a, b) = (1, 2)` → `a = 1 AND b = 2`), rewrites `s = ''` to `empty(s)`, and tracks order-preserving casts in `KeyCondition` and join ordering, though general unwrap-cast-in-comparison is partial.",
+      "summary": "Unwraps redundant tuple comparisons (`(a, b) = (1, 2)` \u2192 `a = 1 AND b = 2`), rewrites `s = ''` to `empty(s)`, and tracks order-preserving casts in `KeyCondition` and join ordering, though general unwrap-cast-in-comparison is partial.",
       "conditions": "Applies to tuple comparisons, empty-string comparisons, and monotonic/order-preserving casts.",
       "default": "always",
       "example": "",
@@ -208,7 +208,7 @@
         "src/Analyzer/Passes/AggregateFunctionsArithmeticOperationsPass.h:AggregateFunctionsArithmeticOperationsPass",
         "src/Analyzer/Passes/ComparisonTupleEliminationPass.h:ComparisonTupleEliminationPass"
       ],
-      "summary": "Factors constant arithmetic out of aggregate functions (`sum(x * 2)` → `sum(x) * 2`, `min(x + 5)` → `min(x) + 5`) and decomposes tuple comparisons; general scalar comparison rearrangement (`x + 1 > 5` → `x > 4`) is handled via monotonic-function index analysis rather than algebraic rewrite.",
+      "summary": "Factors constant arithmetic out of aggregate functions (`sum(x * 2)` \u2192 `sum(x) * 2`, `min(x + 5)` \u2192 `min(x) + 5`) and decomposes tuple comparisons; general scalar comparison rearrangement (`x + 1 > 5` \u2192 `x > 4`) is handled via monotonic-function index analysis rather than algebraic rewrite.",
       "conditions": "Gated by `optimize_arithmetic_operations_in_aggregate_functions`.",
       "default": "config: optimize_arithmetic_operations_in_aggregate_functions (on)",
       "example": "-- before\nSELECT sum(price * 100) FROM orders;\n-- after\nSELECT sum(price) * 100 FROM orders;",
@@ -330,7 +330,7 @@
     {
       "id": "pred.pushdown-agg",
       "support": "full",
-      "name": "Filter pushdown below AggregatingStep & DistinctStep (HAVING → WHERE)",
+      "name": "Filter pushdown below AggregatingStep & DistinctStep (HAVING \u2192 WHERE)",
       "where": [
         "src/Processors/QueryPlan/Optimizations/filterPushDown.cpp:tryPushDownFilter",
         "src/Processors/QueryPlan/Optimizations/aggregationHavingPrefilter.cpp:tryPushHavingPrefilterIntoAggregation"
@@ -499,7 +499,7 @@
       "where": [
         "src/Processors/QueryPlan/Optimizations/mergeExpressions.cpp:tryMergeExpressions"
       ],
-      "summary": "Merges adjacent `ExpressionStep → ExpressionStep` and `FilterStep → ExpressionStep` pairs into a single `ActionsDAG` step and removes identity expressions.",
+      "summary": "Merges adjacent `ExpressionStep \u2192 ExpressionStep` and `FilterStep \u2192 ExpressionStep` pairs into a single `ActionsDAG` step and removes identity expressions.",
       "conditions": "Gated by `query_plan_merge_expressions = 1`.",
       "default": "config: query_plan_merge_expressions (on)",
       "example": "",
@@ -1056,7 +1056,7 @@
     {
       "id": "join.full-to-left",
       "support": "full",
-      "name": "FULL OUTER → LEFT / RIGHT / INNER simplification",
+      "name": "FULL OUTER \u2192 LEFT / RIGHT / INNER simplification",
       "where": [
         "src/Processors/QueryPlan/Optimizations/convertOuterJoinToInnerJoin.cpp:tryConvertOuterJoinToInnerJoin",
         "src/Processors/QueryPlan/Optimizations/convertOuterJoinToInnerJoinTransitively.cpp:convertOuterJoinToInnerJoinTransitively"
@@ -1741,7 +1741,7 @@
         "src/Analyzer/Passes/FuseFunctionsPass.h:FuseFunctionsPass",
         "src/Analyzer/AggregationUtils.cpp"
       ],
-      "summary": "Deduplicates identical aggregate calls within an `AggregatingStep` by canonical name and fuses sibling aggregate functions of the same family (`sum(x), count(x), avg(x)` → `sumCount(x)`; `quantile(0.5)(x), quantile(0.9)(x)` → `quantiles(0.5, 0.9)(x)`) in `FuseFunctionsPass`.",
+      "summary": "Deduplicates identical aggregate calls within an `AggregatingStep` by canonical name and fuses sibling aggregate functions of the same family (`sum(x), count(x), avg(x)` \u2192 `sumCount(x)`; `quantile(0.5)(x), quantile(0.9)(x)` \u2192 `quantiles(0.5, 0.9)(x)`) in `FuseFunctionsPass`.",
       "conditions": "Duplicate dedup is always on; family fusion gated by `optimize_syntax_fuse_functions`.",
       "default": "always (dedup); config: optimize_syntax_fuse_functions (off)",
       "example": "",
@@ -1887,7 +1887,7 @@
         "src/Analyzer/Passes/AggregateFunctionsArithmeticOperationsPass.h:AggregateFunctionsArithmeticOperationsPass",
         "src/Analyzer/Passes/RewriteSumFunctionWithSumAndCountPass.h:RewriteSumFunctionWithSumAndCountPass"
       ],
-      "summary": "Applies a rich suite of algebraic aggregate rewrites: `count(non_null)`/`sum(1)` → `count()` (`NormalizeCountVariantsPass`), `sumIf(1, c)` → `countIf(c)` (`SumIfToCountIfPass`), `uniq(x)` over unique input → `count()` (`UniqToCountPass`), `sum(x * c)` → `sum(x) * c`, and `sum(x + c)` → `sum(x) + c * count(x)`.",
+      "summary": "Applies a rich suite of algebraic aggregate rewrites: `count(non_null)`/`sum(1)` \u2192 `count()` (`NormalizeCountVariantsPass`), `sumIf(1, c)` \u2192 `countIf(c)` (`SumIfToCountIfPass`), `uniq(x)` over unique input \u2192 `count()` (`UniqToCountPass`), `sum(x * c)` \u2192 `sum(x) * c`, and `sum(x + c)` \u2192 `sum(x) + c * count(x)`.",
       "conditions": "Enabled via individual `optimize_*` settings (mostly on by default).",
       "default": "always (most passes on by default)",
       "example": "-- before\nSELECT count(1), sum(x * 2), sumIf(1, flag) FROM t;\n-- after\nSELECT count(), sum(x) * 2, countIf(flag) FROM t;",
@@ -3018,7 +3018,7 @@
       "support": "n/a",
       "name": "",
       "where": [],
-      "summary": "Not applicable to ClickHouse (graph optimization: OR of label/predicates → union of seeks).",
+      "summary": "Not applicable to ClickHouse (graph optimization: OR of label/predicates \u2192 union of seeks).",
       "conditions": "",
       "default": "",
       "example": "",
@@ -3030,7 +3030,7 @@
       "support": "n/a",
       "name": "",
       "where": [],
-      "summary": "Not applicable to ClickHouse (graph optimization: cartesian products → value hash join / nested index join).",
+      "summary": "Not applicable to ClickHouse (graph optimization: cartesian products \u2192 value hash join / nested index join).",
       "conditions": "",
       "default": "",
       "example": "",
@@ -3054,7 +3054,7 @@
       "support": "n/a",
       "name": "",
       "where": [],
-      "summary": "Not applicable to ClickHouse (graph optimization: graph pattern → relational join lowering choices).",
+      "summary": "Not applicable to ClickHouse (graph optimization: graph pattern \u2192 relational join lowering choices).",
       "conditions": "",
       "default": "",
       "example": "",
@@ -3462,7 +3462,7 @@
       "support": "n/a",
       "name": "",
       "where": [],
-      "summary": "Not applicable to ClickHouse (streaming optimization: deduplication / ROW_NUMBER → keep-first/keep-last operator).",
+      "summary": "Not applicable to ClickHouse (streaming optimization: deduplication / ROW_NUMBER \u2192 keep-first/keep-last operator).",
       "conditions": "",
       "default": "",
       "example": "",
@@ -4142,7 +4142,7 @@
         "src/Analyzer/Passes/UniqInjectiveFunctionsEliminationPass.h:UniqInjectiveFunctionsEliminationPass",
         "src/Analyzer/Passes/OptimizeLimitByInjectiveFunctionsPass.h:OptimizeLimitByInjectiveFunctionsPass"
       ],
-      "summary": "Eliminates injective function wrappers from `GROUP BY` keys (`GROUP BY toString(id)` → `GROUP BY id`), `uniq*` arguments (`uniq(hex(id))` → `uniq(id)`), and `LIMIT BY` keys so grouping and distinct-counting run on compact native types instead of computed strings/tuples.",
+      "summary": "Eliminates injective function wrappers from `GROUP BY` keys (`GROUP BY toString(id)` \u2192 `GROUP BY id`), `uniq*` arguments (`uniq(hex(id))` \u2192 `uniq(id)`), and `LIMIT BY` keys so grouping and distinct-counting run on compact native types instead of computed strings/tuples.",
       "conditions": "Function must report `isInjective(sample_columns) == true`; gated by `optimize_injective_functions_in_group_by` and `optimize_injective_functions_inside_uniq`.",
       "default": "config: both on by default",
       "example": "-- before\nSELECT uniq(toString(user_id)), count() FROM events GROUP BY hex(tenant_id);\n-- after\nSELECT uniq(user_id), count() FROM events GROUP BY tenant_id;",
@@ -4172,7 +4172,7 @@
       "where": [
         "src/Analyzer/Passes/FunctionToSubcolumnsPass.h:FunctionToSubcolumnsPass"
       ],
-      "summary": "Transforms `length(array_col)` → `array_col.size0`, `nullable_col IS NULL` → `nullable_col.null != 0`, `tupleElement(t, 'k')` → `t.k`, and `mapKeys(m)` → `m.keys`, so MergeTree reads only the tiny metadata subcolumn stream instead of the full column.",
+      "summary": "Transforms `length(array_col)` \u2192 `array_col.size0`, `nullable_col IS NULL` \u2192 `nullable_col.null != 0`, `tupleElement(t, 'k')` \u2192 `t.k`, and `mapKeys(m)` \u2192 `m.keys`, so MergeTree reads only the tiny metadata subcolumn stream instead of the full column.",
       "conditions": "Gated by `optimize_functions_to_subcolumns = 1`.",
       "default": "config: optimize_functions_to_subcolumns (on)",
       "example": "-- before\nSELECT count() FROM t WHERE length(tags) > 0 AND user_id IS NOT NULL;\n-- after\nSELECT count() FROM t WHERE tags.size0 > 0 AND user_id.null = 0;",
@@ -4217,7 +4217,7 @@
       "where": [
         "src/Analyzer/Passes/FuseFunctionsPass.h:FuseFunctionsPass"
       ],
-      "summary": "Replaces multiple calls of related aggregate functions over the same argument — such as `sum(x), count(x), avg(x)` → `sumCount(x).1, sumCount(x).2, sumCount(x).1 / toFloat64(sumCount(x).2)` or `quantile(0.5)(x), quantile(0.9)(x)` → `quantiles(0.5, 0.9)(x)[1..2]` — so the aggregate state is computed in a single pass.",
+      "summary": "Replaces multiple calls of related aggregate functions over the same argument \u2014 such as `sum(x), count(x), avg(x)` \u2192 `sumCount(x).1, sumCount(x).2, sumCount(x).1 / toFloat64(sumCount(x).2)` or `quantile(0.5)(x), quantile(0.9)(x)` \u2192 `quantiles(0.5, 0.9)(x)[1..2]` \u2014 so the aggregate state is computed in a single pass.",
       "conditions": "Gated by `optimize_syntax_fuse_functions = 1`.",
       "default": "config: optimize_syntax_fuse_functions (off)",
       "example": "-- before\nSELECT quantile(0.5)(x), quantile(0.99)(x) FROM t;\n-- after\nSELECT quantiles(0.5, 0.99)(x)[1], quantiles(0.5, 0.99)(x)[2] FROM t;",
@@ -4770,6 +4770,198 @@
       "name": "",
       "where": [],
       "summary": "No matching SQL:2016 MATCH_RECOGNIZE row-pattern optimization optimization identified in the reviewed ClickHouse planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.distance-index-scan",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Spatial distance-ordered (KNN) index scan optimization identified in the reviewed ClickHouse planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.grouping-sets-cascade",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Grouping-sets exported-state cascade optimization identified in the reviewed ClickHouse planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.semi-cte-reuse",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Aggregate payload reuse across SEMI joins & materialized CTEs optimization identified in the reviewed ClickHouse planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.dop-feedback",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Degree of Parallelism (DOP) Feedback optimization identified in the reviewed ClickHouse planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.memory-grant-feedback",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Memory Grant Feedback (Percentile & Query Store Persisted) optimization identified in the reviewed ClickHouse planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.secondary-stats",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Secondary-engine NDV and operator cardinality hooks optimization identified in the reviewed ClickHouse planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.oppo-plan",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Optional Parameter Plan Optimization (OPPO) optimization identified in the reviewed ClickHouse planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.optimized-plan-forcing",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Optimized Plan Forcing (Compilation Replay Script) optimization identified in the reviewed ClickHouse planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.psp-multi-plan",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Parameter Sensitive Plan (PSP) Multi-Plan Caching optimization identified in the reviewed ClickHouse planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.companion-sets",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Inner-join companion-set equivalence grouping optimization identified in the reviewed ClickHouse planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.batch-mode-rowstore",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Batch Mode on Rowstore (BMOR) optimization identified in the reviewed ClickHouse planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.interleaved-mstvf",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Interleaved Execution for Multi-Statement TVFs optimization identified in the reviewed ClickHouse planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.cte-join-filter-pushdown",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Cross-CTE join-domain & runtime filter pushdown optimization identified in the reviewed ClickHouse planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.costed-placement",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Cost- and width-guided projection placement optimization identified in the reviewed ClickHouse planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.scan-cast-fn-pushdown",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Scan-level type-cast & scalar-function pushdown optimization identified in the reviewed ClickHouse planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.limit1-to-minmax",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Correlated LIMIT 1 scalar subquery to MIN/MAX rewrite optimization identified in the reviewed ClickHouse planner.",
       "conditions": "",
       "default": "",
       "example": "",

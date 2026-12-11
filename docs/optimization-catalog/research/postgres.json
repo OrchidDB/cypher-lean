@@ -5813,6 +5813,294 @@
       "example": "",
       "notes": "",
       "verified": true
+    },
+    {
+      "id": "access.distance-index-scan",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Spatial distance-ordered (KNN) index scan mechanism identified in PostgreSQL 15 \u2013 19.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.grouping-sets-cascade",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Grouping-sets exported-state cascade mechanism identified in PostgreSQL 15 \u2013 19.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.semi-cte-reuse",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Aggregate payload reuse across SEMI joins & materialized CTEs mechanism identified in PostgreSQL 15 \u2013 19.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.dop-feedback",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Degree of Parallelism (DOP) Feedback mechanism identified in PostgreSQL 15 \u2013 19.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.memory-grant-feedback",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Memory Grant Feedback (Percentile & Query Store Persisted) mechanism identified in PostgreSQL 15 \u2013 19.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.secondary-stats",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Secondary-engine NDV and operator cardinality hooks mechanism identified in PostgreSQL 15 \u2013 19.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.oppo-plan",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Optional Parameter Plan Optimization (OPPO) mechanism identified in PostgreSQL 15 \u2013 19.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.optimized-plan-forcing",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Optimized Plan Forcing (Compilation Replay Script) mechanism identified in PostgreSQL 15 \u2013 19.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.psp-multi-plan",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Parameter Sensitive Plan (PSP) Multi-Plan Caching mechanism identified in PostgreSQL 15 \u2013 19.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.companion-sets",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Inner-join companion-set equivalence grouping mechanism identified in PostgreSQL 15 \u2013 19.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.batch-mode-rowstore",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Batch Mode on Rowstore (BMOR) mechanism identified in PostgreSQL 15 \u2013 19.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.interleaved-mstvf",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Interleaved Execution for Multi-Statement TVFs mechanism identified in PostgreSQL 15 \u2013 19.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.cte-join-filter-pushdown",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Cross-CTE join-domain & runtime filter pushdown mechanism identified in PostgreSQL 15 \u2013 19.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.costed-placement",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Cost- and width-guided projection placement mechanism identified in PostgreSQL 15 \u2013 19.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.scan-cast-fn-pushdown",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Scan-level type-cast & scalar-function pushdown mechanism identified in PostgreSQL 15 \u2013 19.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.limit1-to-minmax",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Correlated LIMIT 1 scalar subquery to MIN/MAX rewrite mechanism identified in PostgreSQL 15 \u2013 19.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
     }
   ],
   "new_ids": [

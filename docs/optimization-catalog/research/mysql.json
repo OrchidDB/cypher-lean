@@ -1,16 +1,20 @@
 {
   "system": "mysql",
-  "display": "MySQL",
+  "display": "MySQL 8.0 / 8.4 / 9.7",
   "kind": [
     "relational"
   ],
-  "checkout": "~/orchiddb/db-sources/mysql",
-  "revision": "trunk @ 4573da3722 (tag mysql-26.10.0.1)",
-  "architecture": "MySQL has **two optimizers sharing one front end**. The resolver (`sql/sql_resolver.cc`, `Query_block::prepare`) applies permanent, heuristic, mostly rule-based rewrites once per statement, before any costing. It flattens IN/EXISTS subqueries into semijoin or antijoin nests (`flatten_subqueries`, `convert_subquery_to_semijoin`), merges derived tables, views and CTE references (`merge_derived`), simplifies outer joins (`simplify_joins`), removes redundant subquery clauses, optionally turns scalar and table subqueries into joins with derived tables (`subquery_to_derived`, off by default), prunes partitions on constants, and pushes conditions into materialized derived tables (`sql_derived.cc:Condition_pushdown`, through window PARTITION BY and GROUP BY). `JOIN::optimize` (`sql_optimizer.cc`) then normalizes conditions (multiple-equality classes, constant propagation, `sql_const_folding.cc` type-range folding), substitutes generated columns, and dispatches to one of the two planners.\n\nThe **classic optimizer** (`sql_planner.cc` `Optimize_table_order`) is a left-deep, greedy, depth-limited branch-and-bound search (`greedy_search` / `best_extension_by_limited_search`, controlled by `optimizer_search_depth` and `optimizer_prune_level`). Const tables (unique-key = constant) are read and substituted at plan time. Each table gets an access method from `best_access_path` (ref/eq_ref/range/index merge/skip scan/loose index scan), and semijoin nests get one of five strategies (table pullout, FirstMatch, LooseScan, DuplicateWeedout, Materialization). The QEP_TAB plan is then turned into an iterator AccessPath tree (`sql_executor.cc`). Former BNL slots become hash joins, and BKA/MRR, ICP and filesort (with a priority queue for top-N) are added. MIN/MAX/COUNT(*) on implicitly grouped queries can be answered from indexes or engine metadata (`opt_sum.cc`).\n\nThe **hypergraph optimizer** (`sql/join_optimizer`) builds a join hypergraph (`make_join_hypergraph.cc`). It pushes predicates down as far as outer/semi/antijoin semantics allow, finds the hyperedges and conflict rules for reordering non-inner joins (CD-C style), and runs DPhyp (`subgraph_enumeration.h`), keeping a Pareto frontier of AccessPaths per subgraph over cost, interesting order and parameterization. Large queries are first cut down by Neumann-style graph simplification (`graph_simplification.cc`, `optimizer_max_subgraph_pairs`). Orders, groupings and functional dependencies are compiled into an NFSM/DFSM (`interesting_orders.cc`), so sorts are dropped throughout the plan. It has its own cost model (`cost_model.cc`) and selectivity estimator (`estimate_selectivity.cc`: histograms, index-prefix NDV, unique-key caps). It also does OR-factoring CSE, semijoin-to-inner rewrites with dedup, and planning subqueries both with and without IN-to-EXISTS. It does not use const tables, opt_sum, ICP or BKA. It is selected with the `hypergraph_optimizer` switch: on by default only in ENABLE_HYPERGRAPH_OPTIMIZER builds, and always used for secondary-engine (HeatWave) offload.\n\n**Statistics** are engine-provided row counts and per-index-prefix `rec_per_key`, index dives (`records_in_range`, limited by `eq_range_index_dive_limit`) and optional column histograms (`ANALYZE TABLE ... UPDATE HISTOGRAM`). Classic also applies a `condition_fanout_filter` to non-index predicates. Prepared statements are re-optimized at every execution with the actual parameter values; there is no plan cache and no query cache. There is no join elimination, no aggregate pushdown, no runtime filters, no merge join and no parallel query.\n\n**optimizer_switch** (sql_const.h / sys_vars.cc `OPTIMIZER_SWITCH_DEFAULT`). ON by default: index_merge, index_merge_union, index_merge_sort_union, index_merge_intersection (access.bitmap); engine_condition_pushdown (pred.pushdown-scan); index_condition_pushdown (access.icp); mrr, mrr_cost_based, block_nested_loop (phys.bka-mrr; in classic, BNL controls hash join); materialization, semijoin, loosescan, firstmatch, duplicateweedout (subq.*); subquery_materialization_cost_based (subq.mat-vs-exists); use_index_extensions (access.index-extensions); condition_fanout_filter (order.cardinality); derived_merge (merge.view); skip_scan (access.skip-scan); hash_join (accepted but read nowhere, so a no-op); prefer_ordering_index (sort.elim); derived_condition_pushdown (pred.pushdown-project); hash_set_operations (setop.intersect-except-join). OFF by default: batched_key_access (phys.bka-mrr), use_invisible_indexes (invisible indexes become visible to the planner), subquery_to_derived (subq.scalar-decorrelate, subq.table-to-derived). Build-dependent: hypergraph_optimizer (order.dp), on only with ENABLE_HYPERGRAPH_OPTIMIZER and deliberately undocumented.",
+  "checkout": "~/orchiddb/db-sources/mysql-9.7 (and mysql-8.0, mysql-8.4)",
+  "revision": "mysql-8.0.30 @ fbdaa4def3; mysql-8.4.9 @ f9c88132a8; mysql-9.7.4.1 @ 1da8b0f677",
+  "architecture": "MySQL has **two optimizers sharing one front end**. The resolver (`sql/sql_resolver.cc`, `Query_block::prepare`) applies permanent, heuristic, mostly rule-based rewrites once per statement, before any costing. It flattens IN/EXISTS subqueries into semijoin or antijoin nests (`flatten_subqueries`, `convert_subquery_to_semijoin`), merges derived tables, views and CTE references (`merge_derived`), simplifies outer joins (`simplify_joins`), removes redundant subquery clauses, optionally turns scalar and table subqueries into joins with derived tables (`subquery_to_derived`, off by default), prunes partitions on constants, and pushes conditions into materialized derived tables (`sql_derived.cc:Condition_pushdown`, through window PARTITION BY and GROUP BY). `JOIN::optimize` (`sql_optimizer.cc`) then normalizes conditions (multiple-equality classes, constant propagation, `sql_const_folding.cc` type-range folding), substitutes generated columns, and dispatches to one of the two planners.\n\nThe **classic optimizer** (`sql_planner.cc` `Optimize_table_order`) is a left-deep, greedy, depth-limited branch-and-bound search (`greedy_search` / `best_extension_by_limited_search`, controlled by `optimizer_search_depth` and `optimizer_prune_level`). Const tables (unique-key = constant) are read and substituted at plan time. Each table gets an access method from `best_access_path` (ref/eq_ref/range/index merge/skip scan/loose index scan), and semijoin nests get one of five strategies (table pullout, FirstMatch, LooseScan, DuplicateWeedout, Materialization). The QEP_TAB plan is then turned into an iterator AccessPath tree (`sql_executor.cc`). Former BNL slots become hash joins, and BKA/MRR, ICP and filesort (with a priority queue for top-N) are added. MIN/MAX/COUNT(*) on implicitly grouped queries can be answered from indexes or engine metadata (`opt_sum.cc`).\n\nThe **hypergraph optimizer** (`sql/join_optimizer`) builds a join hypergraph (`make_join_hypergraph.cc`). It pushes predicates down as far as outer/semi/antijoin semantics allow, finds the hyperedges and conflict rules for reordering non-inner joins (CD-C style), and runs DPhyp (`subgraph_enumeration.h`), keeping a Pareto frontier of AccessPaths per subgraph over cost, interesting order and parameterization. Large queries are first cut down by Neumann-style graph simplification (`graph_simplification.cc`, `optimizer_max_subgraph_pairs`). Orders, groupings and functional dependencies are compiled into an NFSM/DFSM (`interesting_orders.cc`), so sorts are dropped throughout the plan. It has its own cost model (`cost_model.cc`) and selectivity estimator (`estimate_selectivity.cc`: histograms, index-prefix NDV, unique-key caps). It also does OR-factoring CSE, semijoin-to-inner rewrites with dedup, and planning subqueries both with and without IN-to-EXISTS. It does not use const tables, opt_sum, ICP or BKA. It is selected with the `hypergraph_optimizer` switch: on by default only in ENABLE_HYPERGRAPH_OPTIMIZER builds, and always used for secondary-engine (HeatWave) offload.\n\n**Statistics** are engine-provided row counts and per-index-prefix `rec_per_key`, index dives (`records_in_range`, limited by `eq_range_index_dive_limit`) and optional column histograms (`ANALYZE TABLE ... UPDATE HISTOGRAM`). Classic also applies a `condition_fanout_filter` to non-index predicates. Prepared statements are re-optimized at every execution with the actual parameter values; there is no plan cache and no query cache. There is no join elimination, no aggregate pushdown, no runtime filters, no merge join and no parallel query.\n\n**optimizer_switch** (sql_const.h / sys_vars.cc `OPTIMIZER_SWITCH_DEFAULT`). ON by default: index_merge, index_merge_union, index_merge_sort_union, index_merge_intersection (access.bitmap); engine_condition_pushdown (pred.pushdown-scan); index_condition_pushdown (access.icp); mrr, mrr_cost_based, block_nested_loop (phys.bka-mrr; in classic, BNL controls hash join); materialization, semijoin, loosescan, firstmatch, duplicateweedout (subq.*); subquery_materialization_cost_based (subq.mat-vs-exists); use_index_extensions (access.index-extensions); condition_fanout_filter (order.cardinality); derived_merge (merge.view); skip_scan (access.skip-scan); hash_join (accepted but read nowhere, so a no-op); prefer_ordering_index (sort.elim); derived_condition_pushdown (pred.pushdown-project); hash_set_operations (setop.intersect-except-join). OFF by default: batched_key_access (phys.bka-mrr), use_invisible_indexes (invisible indexes become visible to the planner), subquery_to_derived (subq.scalar-decorrelate, subq.table-to-derived). Build-dependent: hypergraph_optimizer (order.dp), on only with ENABLE_HYPERGRAPH_OPTIMIZER and deliberately undocumented.\n\n**8.0 -> 8.4 LTS evolution** (`mysql-8.0.30` -> `mysql-8.4.9`): MySQL 8.4 LTS ships the n-ary set-operation `Query_term` tree (`sql/query_term.cc`, `sql/sql_union.cc`) with `INTERSECT`/`EXCEPT` executed via hash-counted temporary tables (`OPTIMIZER_SWITCH_HASH_SET_OPERATIONS`, added post-8.0.30), `GROUP BY ... WITH CUBE` / `GROUPING SETS` (`Query_block::allocate_grouping_sets`), `QUALIFY`, and `TABLESAMPLE` (`AccessPath::SAMPLE_SCAN`, `sql/tablesample.h`, secondary-engine offload). The hypergraph optimizer matured substantially in 8.4: it gained `CompanionSet` inner-join equivalence grouping (`sql/join_optimizer/relational_expression.cc`), histogram and composite-index-prefix NDV selectivity (`HistogramSelectivity`, `EstimateSelectivityFromIndexStatistics`, `FindSelectivityCap`), aggregate/distinct/rollup/semijoin/window/limit cost estimators (`EstimateAggregateRows`, `EstimateRollupRowsAdvanced`, `EstimateSemijoinFanOut`), rowid-ordered index merge (`ProposeRowIdOrderedIntersect`, `ProposeRowIdOrderedUnion`), index skip scan (`ProposeIndexSkipScan`), spatial distance-ordered KNN index scan (`AccessPath::INDEX_DISTANCE_SCAN`, `ProposeDistanceIndexScan`), LATERAL dependency tracking (`FindLateralDependencies`), ROLLUP interesting orders (`AddGroupingFromRollup`), `IsEmptyJoin` zero-row pruning, and snapshot-cached `Table_histograms_collection` (`sql/histograms/table_histograms.cc`).\n\n**8.4 LTS -> 9.7 evolution** (`mysql-8.4.9` -> `mysql-9.7.4.1`): MySQL 9.7 adds a regression-calibrated hypergraph cost model (`sql/join_optimizer/cost_constants.h`, `CoveringIndexAccessIOCost`, `TableAccessIOCost`, `EstimateTemptableAggregateCost`, `HashJoinCost`), auto-generated derived-table indexes in hypergraph (`sql/join_optimizer/derived_keys.cc`: `MakeDerivedKeys`, `FinalizeDerivedKeys`), unified hypergraph range/ref/skip-scan/index-merge builders (`RefAccessBuilder`, `ProposeRangeScans`, `ProposeAllIndexMergeScans`, `ProposeAllSkipScans`, `FindAbsorbedPredicatesForRangeScan`), and secondary-engine NDV & operator cardinality hooks (`sql/join_optimizer/secondary_statistics.cc`: `NumDistinctValues`, `SecondaryEngineCardinalityHook`, `ApplySecondaryEngineNrowsHook`). In the front end, 9.7 adds correlated `ORDER BY ... LIMIT 1` scalar subquery -> `MIN`/`MAX` rewriting for `subquery_to_derived` decorrelation (`sql/sql_resolver.cc:replace_first_item_with_min_max`), stored function inlining for secondary-engine offload (`sql/sp_instr_inline.cc`), refined antijoin transform gating (`sql/item_subselect.cc:use_anti_join_transform`), and `Item_bool_func::bool_simplify` truth-test folding.",
   "entries": [
     {
       "id": "expr.const-fold",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Constant item evaluation / remove_eq_conds",
       "where": [
         "sql/sql_optimizer.cc:optimize_cond",
@@ -28,7 +32,11 @@
     },
     {
       "id": "expr.bool-simplify",
-      "support": "partial",
+      "support": {
+        "8.0": "partial",
+        "8.4": "partial",
+        "9.7": "partial"
+      },
       "name": "AND/OR flattening, NOT push-down via truth_transformer",
       "where": [
         "sql/item_cmpfunc.cc:Item_func_not::truth_transformer",
@@ -44,7 +52,11 @@
     },
     {
       "id": "expr.null-simplify",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "IS NULL folding on non-nullable expressions",
       "where": [
         "sql/item_cmpfunc.cc:Item_func_isnull::update_used_tables",
@@ -59,7 +71,11 @@
     },
     {
       "id": "expr.contradiction",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Impossible WHERE / Impossible HAVING / impossible range",
       "where": [
         "sql/sql_optimizer.cc:JOIN::optimize",
@@ -73,29 +89,38 @@
       "conditions": "",
       "default": "always",
       "example": "EXPLAIN SELECT * FROM t WHERE a=1 AND a=2;\n-- -> Zero rows (Impossible WHERE)",
-      "notes": "both; the hypergraph optimizer also turns impossible join conditions into zero-row joins",
+      "notes": "both; the hypergraph optimizer also turns impossible join conditions into zero-row joins; 8.4+: hypergraph adds CreateZeroRowsForEmptyJoin in join_optimizer.cc.",
       "verified": true
     },
     {
       "id": "expr.redundant-pred",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Ref-subsumed condition removal (test_if_ref) / sargable dedup",
       "where": [
         "sql/sql_optimizer.cc:test_if_ref",
         "sql/sql_optimizer.cc:reduce_cond_for_table",
         "sql/sql_optimizer.cc:eliminate_item_equal",
         "sql/join_optimizer/join_optimizer.cc:CostingReceiver::RedundantThroughSargable",
-        "sql/join_optimizer/join_optimizer.cc:FindAbsorbedPredicatesForRangeScan"
+        "sql/join_optimizer/join_optimizer.cc:FindAbsorbedPredicatesForRangeScan",
+        "sql/join_optimizer/join_optimizer.cc:FindAbsorbedFieldsForRangeScan"
       ],
       "summary": "Conjuncts that a ref/eq_ref lookup already guarantees are dropped from the table filter (test_if_ref). Multiple equalities are turned back into a minimal set of equalities (eliminate_item_equal). The hypergraph optimizer skips join predicates already applied as sargable index lookups, and skips filters that a range scan fully absorbs.",
       "conditions": "test_if_ref only removes a predicate when the lookup gives exact equality, with no truncation or implicit cast (ref_lookup_subsumes_comparison).",
       "default": "always",
-      "notes": "both",
+      "notes": "both; 9.7: hypergraph adds FindAbsorbedPredicatesForRangeScan / FindAbsorbedFieldsForRangeScan.",
       "verified": true
     },
     {
       "id": "expr.transitive-pred",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Multiple equalities (Item_multi_eq) and constant propagation",
       "where": [
         "sql/sql_optimizer.cc:build_equal_items",
@@ -109,12 +134,16 @@
       "conditions": "Equalities inside outer-join ON clauses form their own classes. Equalities with collation or type differences are not merged.",
       "default": "always",
       "example": "-- before\nWHERE t1.a=t2.b AND t2.b=t3.c AND t3.c=5\n-- after (multi-equality)\nmulti_eq(5, t1.a, t2.b, t3.c) -> t1.a=5, t2.b=5, t3.c=5",
-      "notes": "both",
+      "notes": "both; 8.4+: hypergraph adds PropagateEqualities / PropagateConstants in make_join_hypergraph.cc.",
       "verified": true
     },
     {
       "id": "expr.in-list",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "IN-list sorted vector + range points",
       "where": [
         "sql/item_cmpfunc.cc:Item_func_in",
@@ -131,7 +160,11 @@
     },
     {
       "id": "expr.like-range",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "LIKE prefix to range",
       "where": [
         "sql/range_optimizer/range_analysis.cc:get_mm_leaf (LIKE_FUNC, my_like_range)"
@@ -145,7 +178,11 @@
     },
     {
       "id": "expr.range-merge",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "SEL_TREE / SEL_ARG range analysis",
       "where": [
         "sql/range_optimizer/tree.cc:key_and",
@@ -161,14 +198,22 @@
     },
     {
       "id": "expr.case-simplify",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No dedicated CASE/COALESCE/NULLIF simplification beyond generic constant folding.",
       "verified": true,
       "notes": "The classic and hypergraph inventories cover dedicated planning rules. Evaluation of a CASE item and generic constant folding are outside this specific row."
     },
     {
       "id": "expr.cast-simplify",
-      "support": "partial",
+      "support": {
+        "8.0": "partial",
+        "8.4": "partial",
+        "9.7": "partial"
+      },
       "name": "Field-vs-constant comparison folding (sql_const_folding)",
       "where": [
         "sql/sql_const_folding.cc:fold_condition",
@@ -180,12 +225,16 @@
       "conditions": "Integer, decimal, real, year, temporal fields. Not a general unwrap-cast rule.",
       "default": "always",
       "example": "-- tinyint col\nWHERE ti < 300   =>  WHERE ti IS NOT NULL (always true)\nWHERE ti <= -128 =>  WHERE ti = -128",
-      "notes": "both. The hypergraph optimizer also adds explicit CAST nodes (InjectCastNodes) so secondary engines see the types; that is the opposite direction.",
+      "notes": "both. The hypergraph optimizer also adds explicit CAST nodes (InjectCastNodes) so secondary engines see the types; that is the opposite direction.; 8.4+: hypergraph adds InjectCastNodes in join_optimizer.cc.",
       "verified": true
     },
     {
       "id": "expr.cse",
-      "support": "partial",
+      "support": {
+        "8.0": "partial",
+        "8.4": "partial",
+        "9.7": "partial"
+      },
       "name": "Constant-expression caching",
       "where": [
         "sql/sql_optimizer.cc:JOIN::... (cache_const_expr_analyzer)",
@@ -199,14 +248,22 @@
     },
     {
       "id": "expr.arith-simplify",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No rewriting of arithmetic comparisons (x+1>5 is not changed to x>4); only constant folding.",
       "verified": true,
       "notes": "The audited classic and hypergraph planning rules did not implement the general comparison rearrangement in this entry."
     },
     {
       "id": "expr.monotonic",
-      "support": "partial",
+      "support": {
+        "8.0": "partial",
+        "8.4": "partial",
+        "9.7": "partial"
+      },
       "name": "Monotonic partitioning-function pruning",
       "where": [
         "sql/sql_partition.cc:get_part_iter_for_interval_via_mapping",
@@ -221,7 +278,11 @@
     },
     {
       "id": "expr.param-fold",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Per-execution re-optimization with actual values",
       "where": [
         "sql/item.h:Item::const_for_execution",
@@ -237,7 +298,11 @@
     },
     {
       "id": "pred.pushdown-project",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Derived condition pushdown",
       "where": [
         "sql/sql_resolver.cc:Query_block::push_conditions_to_derived_tables",
@@ -254,7 +319,11 @@
     },
     {
       "id": "pred.pushdown-join",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Condition attachment / PushDownCondition",
       "where": [
         "sql/sql_optimizer.cc:make_join_query_block",
@@ -273,7 +342,11 @@
     },
     {
       "id": "pred.pushdown-agg",
-      "support": "partial",
+      "support": {
+        "8.0": "partial",
+        "8.4": "partial",
+        "9.7": "partial"
+      },
       "name": "Push past GROUP BY (derived tables)",
       "where": [
         "sql/sql_derived.cc:Condition_pushdown::push_past_group_by"
@@ -287,7 +360,11 @@
     },
     {
       "id": "pred.pushdown-window",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Push past window functions (derived tables)",
       "where": [
         "sql/sql_derived.cc:Condition_pushdown::push_past_window_functions"
@@ -301,7 +378,11 @@
     },
     {
       "id": "pred.pushdown-setop",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Condition pushdown into set-operation derived tables",
       "where": [
         "sql/sql_derived.cc:Condition_pushdown::make_cond_for_derived"
@@ -315,7 +396,11 @@
     },
     {
       "id": "pred.pushdown-scan",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Index condition pushdown / engine condition pushdown",
       "where": [
         "sql/sql_select.cc:QEP_TAB::push_index_cond",
@@ -331,7 +416,11 @@
     },
     {
       "id": "pred.pushdown-cte",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Derived pushdown into single-reference CTEs/views",
       "where": [
         "sql/sql_derived.cc:Table_ref::can_push_condition_to_derived"
@@ -344,7 +433,11 @@
     },
     {
       "id": "pred.pullup",
-      "support": "partial",
+      "support": {
+        "8.0": "partial",
+        "8.4": "partial",
+        "9.7": "partial"
+      },
       "name": "Semijoin condition pull-up / correlated predicate lifting",
       "where": [
         "sql/sql_resolver.cc:Query_block::convert_subquery_to_semijoin",
@@ -360,7 +453,11 @@
     },
     {
       "id": "pred.join-derive",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Multi-equality join predicates + IS NOT NULL on ref keys",
       "where": [
         "sql/sql_optimizer.cc:add_not_null_conds",
@@ -377,7 +474,11 @@
     },
     {
       "id": "pred.reorder",
-      "support": "partial",
+      "support": {
+        "8.0": "partial",
+        "8.4": "partial",
+        "9.7": "partial"
+      },
       "name": "SortPredicates",
       "where": [
         "sql/join_optimizer/make_join_hypergraph.cc:SortPredicates"
@@ -390,7 +491,11 @@
     },
     {
       "id": "pred.or-expansion",
-      "support": "partial",
+      "support": {
+        "8.0": "partial",
+        "8.4": "partial",
+        "9.7": "partial"
+      },
       "name": "OR factoring (CommonSubexpressionElimination)",
       "where": [
         "sql/join_optimizer/common_subexpression_elimination.cc:CommonSubexpressionElimination",
@@ -405,7 +510,11 @@
     },
     {
       "id": "proj.prune",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "read_set column bitmaps / unused merged columns",
       "where": [
         "sql/sql_resolver.cc:Query_block::delete_unused_merged_columns",
@@ -415,12 +524,16 @@
       "summary": "Only referenced columns are marked in TABLE::read_set, and engines (InnoDB) copy only those. When derived tables or views are merged, select-list columns nobody references are removed. Column width estimates follow read_set.",
       "conditions": "",
       "default": "always",
-      "notes": "both",
+      "notes": "both; 9.7: hypergraph adds CalculateReadSetWidth in cost_model.cc to cost pruned row width.",
       "verified": true
     },
     {
       "id": "proj.merge",
-      "support": "partial",
+      "support": {
+        "8.0": "partial",
+        "8.4": "partial",
+        "9.7": "partial"
+      },
       "name": "Derived/view merge flattens projections",
       "where": [
         "sql/sql_resolver.cc:Query_block::merge_derived"
@@ -433,7 +546,11 @@
     },
     {
       "id": "proj.late-mat",
-      "support": "partial",
+      "support": {
+        "8.0": "partial",
+        "8.4": "partial",
+        "9.7": "partial"
+      },
       "name": "Sort by row ID vs addon fields; ROR retrieval",
       "where": [
         "sql/filesort.cc:Sort_param::decide_addon_fields",
@@ -443,12 +560,16 @@
       "summary": "filesort chooses between sorting whole rows (addon fields) and sorting (key, row ID) pairs and fetching rows afterwards, based on row width (max_length_for_sort_data heuristics, BLOBs). Index-merge and DS-MRR read rows in row-ID order after the index work is done.",
       "conditions": "",
       "default": "cost/heuristic",
-      "notes": "both",
+      "notes": "both; 8.4+: hypergraph adds ForceMaterializationBeforeSort in join_optimizer.cc.",
       "verified": true
     },
     {
       "id": "proj.unused-cte",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Unreferenced CTEs are never resolved",
       "where": [
         "sql/parse_tree_nodes.cc:PT_common_table_expr::do_contextualize"
@@ -462,7 +583,11 @@
     },
     {
       "id": "proj.expr-pushdown",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "The inventory found generated-column substitution, a separate expression rewrite, and did not find general computed-expression pushdown below joins.",
@@ -473,7 +598,11 @@
     },
     {
       "id": "subq.exists-semijoin",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Semijoin flattening (convert_subquery_to_semijoin)",
       "where": [
         "sql/sql_resolver.cc:Query_block::flatten_subqueries",
@@ -490,7 +619,11 @@
     },
     {
       "id": "subq.notexists-antijoin",
-      "support": "partial",
+      "support": {
+        "8.0": "partial",
+        "8.4": "partial",
+        "9.7": "partial"
+      },
       "name": "Antijoin transformation",
       "where": [
         "sql/item_subselect.cc:Item_exists_subselect::use_anti_join_transform",
@@ -502,36 +635,50 @@
       "conditions": "NOT IN becomes an antijoin only if both the left expression and the subquery's select list are non-nullable. Otherwise NOT IN goes through IN-to-EXISTS with trigger conditions. There is no null-aware antijoin operator.",
       "default": "config: semijoin=on",
       "example": "-- a, b NOT NULL\nSELECT * FROM t1 WHERE a NOT IN (SELECT b FROM t2);\n-- -> Nested loop antijoin / Hash antijoin (t1.a = t2.b)",
-      "notes": "both",
+      "notes": "both; 9.7: refactors antijoin eligibility via Item_exists_subselect::use_anti_join_transform and allow_table_subquery_transform.",
       "verified": true
     },
     {
       "id": "subq.scalar-decorrelate",
-      "support": "partial",
+      "support": {
+        "8.0": "partial",
+        "8.4": "partial",
+        "9.7": "partial"
+      },
       "name": "Scalar subquery to derived table (subquery_to_derived)",
       "where": [
         "sql/sql_resolver.cc:Query_block::transform_scalar_subqueries_to_join_with_derived",
         "sql/sql_resolver.cc:Query_block::supported_correlated_scalar_subquery",
         "sql/sql_resolver.cc:Query_block::decorrelate_derived_scalar_subquery_pre",
         "sql/sql_resolver.cc:Query_block::decorrelate_derived_scalar_subquery_post",
-        "sql/sql_resolver.cc:Query_block::transform_grouped_to_derived"
+        "sql/sql_resolver.cc:Query_block::transform_grouped_to_derived",
+        "sql/sql_resolver.cc:Query_block::replace_first_item_with_min_max",
+        "sql/sql_resolver.cc:Query_block::limit_offset_preserves_first_row"
       ],
       "summary": "Scalar subqueries in SELECT, WHERE or HAVING become LEFT JOINs with a derived table. Correlated equality predicates are lifted into the join condition, and the subquery gets a GROUP BY on the correlated inner expressions. A COUNT or COUNT(*) OVER (...) column is added to check cardinality at run time (more than one row raises an error). Implicitly grouped outer queries are first moved into a derived table (transform_grouped_to_derived).",
       "conditions": "Only equality correlation on simple column/function operands (is_correlated_predicate_eligible); no correlation in SELECT list of the subquery etc.",
       "default": "off by default: optimizer_switch subquery_to_derived=off; always used when planning for a secondary engine",
       "example": "-- before\nSELECT a, (SELECT MAX(b) FROM t2 WHERE t2.k=t1.k) FROM t1;\n-- after\nSELECT a, d.mx FROM t1 LEFT JOIN\n  (SELECT k, MAX(b) mx FROM t2 GROUP BY k) d ON d.k=t1.k;",
-      "notes": "both (resolver)",
+      "notes": "both (resolver); 9.7: adds replace_first_item_with_min_max to rewrite correlated ORDER BY ... LIMIT 1 scalar subqueries to MIN/MAX before derived-table decorrelation.",
       "verified": true
     },
     {
       "id": "subq.lateral-decorrelate",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "LATERAL derived tables are not decorrelated. They are re-materialized per outer row (and only when the outer dependency changes; see subq.cache).",
       "verified": true
     },
     {
       "id": "subq.uncorrelated-once",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Uncacheable flags / execute-once subqueries",
       "where": [
         "sql/item_subselect.cc:Item_subselect::exec",
@@ -547,7 +694,11 @@
     },
     {
       "id": "subq.cache",
-      "support": "partial",
+      "support": {
+        "8.0": "partial",
+        "8.4": "partial",
+        "9.7": "partial"
+      },
       "name": "Lateral/derived rematerialization via CacheInvalidator",
       "where": [
         "sql/sql_executor.cc:NewInvalidatorAccessPathForTable",
@@ -557,18 +708,26 @@
       "summary": "Lateral derived tables and correlated table functions are re-materialized only when a table they depend on has produced a new row (CacheInvalidatorIterator), so they keep the result for the last parameter values. There is no hash cache over all parameter values for correlated scalar subqueries; MariaDB has one, MySQL does not.",
       "conditions": "Single-entry (last-value) reuse only.",
       "default": "always",
-      "notes": "both",
+      "notes": "both; 8.4+: hypergraph tracks LATERAL dependencies (FindLateralDependencies / LateralDependenciesAreSatisfied). 9.7: CostingReceiver::MakeMaterializePath.",
       "verified": true
     },
     {
       "id": "subq.magic-decorrelate",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No magic-set / distinct-outer-key pushdown into subqueries.",
       "verified": true
     },
     {
       "id": "subq.any-all",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "ANY/ALL to MIN/MAX (Item_maxmin_subselect)",
       "where": [
         "sql/item_subselect.cc:Item_in_subselect::single_value_transformer",
@@ -584,7 +743,11 @@
     },
     {
       "id": "subq.exists-limit",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "remove_redundant_subquery_clauses",
       "where": [
         "sql/sql_resolver.cc:Query_block::remove_redundant_subquery_clauses",
@@ -599,7 +762,11 @@
     },
     {
       "id": "merge.view",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Derived table / view merge",
       "where": [
         "sql/sql_resolver.cc:Query_block::merge_derived",
@@ -616,7 +783,11 @@
     },
     {
       "id": "merge.cte-inline",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Per-reference CTE merge vs shared materialization",
       "where": [
         "sql/sql_resolver.cc:Query_block::merge_derived",
@@ -631,22 +802,31 @@
     },
     {
       "id": "merge.setop-flatten",
-      "support": "full",
+      "support": {
+        "8.0": "partial",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Set-operation tree flattening",
       "where": [
         "sql/parse_tree_nodes.cc:PT_set_operation::merge_children",
-        "sql/parse_tree_nodes.cc:merge_descendants"
+        "sql/parse_tree_nodes.cc:merge_descendants",
+        "sql/query_term.cc"
       ],
       "summary": "Nested UNION/INTERSECT/EXCEPT of the same kind with no LIMIT are merged into one n-ary Query_term_set_op. Mixed UNION ALL/DISTINCT is kept apart where that allows a streaming UNION ALL.",
       "conditions": "Same operator kind only; no LIMIT/ORDER BY on the nested term.",
       "default": "always",
       "example": "-- (SELECT a FROM t1 UNION SELECT a FROM t2) UNION SELECT a FROM t3\n-- => UNION(t1, t2, t3) single level",
-      "notes": "both",
+      "notes": "both; 8.0.30: flat UNION chains only (no n-ary Query_term tree or INTERSECT/EXCEPT). 8.4/9.7: n-ary Query_term_set_op with merge_children/merge_descendants.",
       "verified": true
     },
     {
       "id": "merge.cte-reuse",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Shared CTE materialization",
       "where": [
         "sql/sql_derived.cc:Common_table_expr::clone_tmp_table",
@@ -662,25 +842,41 @@
     },
     {
       "id": "join.elim-fk",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "MySQL has no join elimination (MariaDB's table elimination is not present).",
       "verified": true
     },
     {
       "id": "join.elim-outer-unique",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No LEFT JOIN elimination. Nearest relative: classic const-table detection, see join.const-table.",
       "verified": true
     },
     {
       "id": "join.elim-self",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No self-join elimination.",
       "verified": true
     },
     {
       "id": "join.outer-to-inner",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "simplify_joins",
       "where": [
         "sql/sql_resolver.cc:Query_block::simplify_joins",
@@ -695,13 +891,21 @@
     },
     {
       "id": "join.full-to-left",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "The parser does not support FULL OUTER JOIN. RelationalExpression::FULL_OUTER_JOIN exists only for the conflict detector and its unit tests.",
       "verified": true
     },
     {
       "id": "join.semi-reduce",
-      "support": "partial",
+      "support": {
+        "8.0": "partial",
+        "8.4": "partial",
+        "9.7": "partial"
+      },
       "name": "DISTINCT early-out ('Distinct' / not_used_in_distinct)",
       "where": [
         "sql/sql_executor.cc:JOIN::optimize_distinct",
@@ -716,7 +920,11 @@
     },
     {
       "id": "join.empty-prune",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Zero-rows propagation",
       "where": [
         "sql/sql_optimizer.cc:JOIN::create_access_paths_for_zero_rows",
@@ -729,12 +937,16 @@
       "conditions": "",
       "default": "always",
       "example": "SELECT * FROM t1 JOIN (SELECT * FROM t2 WHERE 1=0) d ON ...;\n-- -> Zero rows (no matching row in const table / impossible filter)",
-      "notes": "both",
+      "notes": "both; 8.4: hypergraph adds IsEmptyJoin / CreateZeroRowsForEmptyJoin. 9.7: adds NewZeroRowsFromPrunedPath / ProposeZeroRowsAccessPath.",
       "verified": true
     },
     {
       "id": "join.cross-to-inner",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "WHERE equalities as join edges",
       "where": [
         "sql/join_optimizer/make_join_hypergraph.cc:MakeJoinGraphFromRelationalExpression",
@@ -749,7 +961,11 @@
     },
     {
       "id": "join.redundant-distinct",
-      "support": "partial",
+      "support": {
+        "8.0": "partial",
+        "8.4": "partial",
+        "9.7": "partial"
+      },
       "name": "DISTINCT/GROUP BY removal on unique keys",
       "where": [
         "sql/sql_optimizer.cc:JOIN::optimize_distinct_group_order",
@@ -764,7 +980,11 @@
     },
     {
       "id": "order.dp",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "DPhyp over a join hypergraph",
       "where": [
         "sql/join_optimizer/subgraph_enumeration.h:EnumerateAllConnectedPartitions",
@@ -780,7 +1000,11 @@
     },
     {
       "id": "order.greedy",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "greedy_search / best_extension_by_limited_search",
       "where": [
         "sql/sql_planner.cc:Optimize_table_order::choose_table_order",
@@ -797,13 +1021,21 @@
     },
     {
       "id": "order.genetic",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No randomized or genetic search. Large joins use greedy search (classic) or graph simplification (hypergraph).",
       "verified": true
     },
     {
       "id": "order.outer-reorder",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Conflict-detector reordering (hypergraph); nested-join interleaving rules (classic)",
       "where": [
         "sql/join_optimizer/make_join_hypergraph.cc:OperatorsAreAssociative",
@@ -821,7 +1053,11 @@
     },
     {
       "id": "order.bushy",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Bushy plans (hypergraph)",
       "where": [
         "sql/join_optimizer/subgraph_enumeration.h",
@@ -835,7 +1071,11 @@
     },
     {
       "id": "order.cardinality",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Index statistics, index dives, histograms, condition fan-out filter",
       "where": [
         "sql/sql_planner.cc:calculate_condition_filter",
@@ -846,17 +1086,22 @@
         "sql/join_optimizer/estimate_selectivity.cc:EstimateSelectivityFromIndexStatistics",
         "sql/join_optimizer/estimate_selectivity.cc:FindSelectivityCap",
         "sql/join_optimizer/cost_model.cc:EstimateAggregateRows",
-        "sql/join_optimizer/cost_model.cc:EstimateSemijoinFanOut"
+        "sql/join_optimizer/cost_model.cc:EstimateSemijoinFanOut",
+        "sql/join_optimizer/cost_model.cc:EstimateRollupRowsAdvanced"
       ],
       "summary": "Row estimates come from engine statistics (rows, rec_per_key per index prefix), index dives (records_in_range), and histograms. Classic condition_fanout_filter applies the selectivity of non-access-path predicates (Item::get_filtering_effect) to prefix fan-out. Hypergraph estimates per-predicate selectivity and caps it using unique indexes; it also estimates aggregate and distinct output rows from index or histogram NDV and semijoin fan-out.",
       "conditions": "",
       "default": "config: condition_fanout_filter=on (classic)",
-      "notes": "both",
+      "notes": "both; 8.0: classic fanout + basic hypergraph estimates. 8.4: hypergraph adds HistogramSelectivity, EstimateSelectivityFromIndexStatistics, FindSelectivityCap, EstimateAggregateRows, EstimateRollupRowsAdvanced, EstimateSemijoinFanOut. 9.7: adds SecondaryEngineCardinalityHook and secondary_statistics::NumDistinctValues.",
       "verified": true
     },
     {
       "id": "order.hints",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Optimizer hints, index hints, STRAIGHT_JOIN",
       "where": [
         "sql/opt_hints.cc:opt_hint_info",
@@ -873,7 +1118,11 @@
     },
     {
       "id": "phys.join-algo",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "NLJ / index NLJ (ref, eq_ref) / hash join / BKA",
       "where": [
         "sql/sql_planner.cc:Optimize_table_order::best_access_path",
@@ -882,18 +1131,23 @@
         "sql/sql_executor.cc:CreateBKAAccessPath",
         "sql/join_optimizer/join_optimizer.cc:CostingReceiver::ProposeHashJoin",
         "sql/join_optimizer/join_optimizer.cc:CostingReceiver::ProposeNestedLoopJoin",
-        "sql/join_optimizer/cost_model.h:HashJoinCost"
+        "sql/join_optimizer/cost_model.h:HashJoinCost",
+        "sql/join_optimizer/cost_constants.h"
       ],
       "summary": "Classic: each table gets ref, eq_ref, range or scan, plus optional join buffering. Since 8.0.20 every block-nested-loop slot becomes an in-memory or spilling hash join (UseHashJoin: op_type==OT_BNL), and BKA slots become BKA joins. Hypergraph: proposes nested-loop (incl. parameterized index lookups) and hash joins for every subgraph pair and picks by cost. No sort-merge join in either optimizer.",
       "conditions": "Hash join requires an equi-join condition? No: non-equi conditions become extra filters; hash join is also used for cartesian products.",
       "default": "config: block_nested_loop=on (governs hash join in classic), batched_key_access=off; the hash_join switch is a no-op (not read anywhere); hints HASH_JOIN/NO_HASH_JOIN, BNL/NO_BNL, BKA/NO_BKA",
       "example": "EXPLAIN FORMAT=TREE SELECT * FROM t1 JOIN t2 ON t1.c=t2.c;\n-> Inner hash join (t2.c = t1.c)\n   -> Table scan on t2\n   -> Hash\n       -> Table scan on t1",
-      "notes": "both",
+      "notes": "both; 9.7: hypergraph adds regression-calibrated cost_constants.h, HashJoinCost, AllowHashJoin, AllowNestedLoopJoin.",
       "verified": true
     },
     {
       "id": "phys.build-side",
-      "support": "partial",
+      "support": {
+        "8.0": "partial",
+        "8.4": "partial",
+        "9.7": "partial"
+      },
       "name": "Hash join input order",
       "where": [
         "sql/join_optimizer/join_optimizer.cc:CostingReceiver::ProposeHashJoin",
@@ -903,24 +1157,36 @@
       "summary": "Hypergraph: commutative joins are costed in both directions with an asymmetric build/probe cost, so the build side is chosen by cost. Classic: the build side is always the earlier prefix of the left-deep greedy order (the inner, buffered table is the probe side), so it is only influenced indirectly through join order.",
       "conditions": "",
       "default": "cost-based (hypergraph)",
-      "notes": "full for hypergraph, implicit for classic",
+      "notes": "full for hypergraph, implicit for classic; 9.7: hypergraph build-side choice refined with calibrated HashJoinCost in cost_model.h.",
       "verified": true
     },
     {
       "id": "phys.runtime-filter",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No bloom, min/max or dynamic runtime filters in the server optimizer.",
       "verified": true
     },
     {
       "id": "phys.partitionwise",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No partition-wise join or aggregate.",
       "verified": true
     },
     {
       "id": "phys.bka-mrr",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Batched Key Access, Multi-Range Read, (former) Block Nested Loop",
       "where": [
         "sql/sql_optimizer.cc:setup_join_buffering",
@@ -939,20 +1205,32 @@
     },
     {
       "id": "phys.memoize",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No parameterized inner-side result cache, apart from the last-value rematerialization skip for lateral derived tables (subq.cache).",
       "verified": true
     },
     {
       "id": "phys.parallel",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "The server optimizer has no parallel plans. InnoDB's parallel clustered-index read for unfiltered COUNT(*) is in storage code outside this checkout.",
       "verified": true,
       "notes": "A storage-engine parallel read does not establish query-level parallel join or aggregate planning."
     },
     {
       "id": "phys.adaptive",
-      "support": "partial",
+      "support": {
+        "8.0": "partial",
+        "8.4": "partial",
+        "9.7": "partial"
+      },
       "name": "Dynamic range ('Range checked for each record'); dual in2exists plan",
       "where": [
         "sql/sql_optimizer.cc:make_join_query_block (QS_DYNAMIC_RANGE)",
@@ -968,49 +1246,81 @@
     },
     {
       "id": "phys.vectorize",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "The server uses row-at-a-time iterators with no JIT. Vectorized execution exists only in secondary engines (e.g. HeatWave), which are not in this checkout.",
       "verified": true
     },
     {
       "id": "phys.factorized-rows",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "The reviewed classic and hypergraph planners use row-producing join algorithms. No factorized row-group rewrite was found.",
       "verified": true
     },
     {
       "id": "phys.distribution",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Single-node optimizer; no exchange or distribution properties.",
       "verified": true
     },
     {
       "id": "agg.eager",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No aggregate pushdown below joins.",
       "verified": true
     },
     {
       "id": "agg.pullup",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No aggregate pull-up above joins.",
       "verified": true
     },
     {
       "id": "agg.two-phase",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No local/global aggregation in the server optimizer.",
       "verified": true
     },
     {
       "id": "agg.distinct-split",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No DISTINCT-aggregate splitting. COUNT(DISTINCT) uses a per-aggregate Unique tree (Aggregator_distinct) or loose index scan (is_indexed_agg_distinct).",
       "verified": true
     },
     {
       "id": "agg.groupby-reduce",
-      "support": "partial",
+      "support": {
+        "8.0": "partial",
+        "8.4": "partial",
+        "9.7": "partial"
+      },
       "name": "FD-based grouping/order reduction in interesting orders",
       "where": [
         "sql/join_optimizer/interesting_orders.cc:LogicalOrderings::RecanonicalizeGroupings",
@@ -1025,7 +1335,11 @@
     },
     {
       "id": "agg.groupby-elim",
-      "support": "partial",
+      "support": {
+        "8.0": "partial",
+        "8.4": "partial",
+        "9.7": "partial"
+      },
       "name": "GROUP BY on unique key; single grouping set",
       "where": [
         "sql/sql_optimizer.cc:JOIN::optimize_distinct_group_order",
@@ -1041,7 +1355,11 @@
     },
     {
       "id": "agg.minmax-index",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "opt_sum: MIN/MAX/COUNT(*) to constants; group skip scan",
       "where": [
         "sql/opt_sum.cc:optimize_aggregated_query",
@@ -1058,14 +1376,22 @@
     },
     {
       "id": "agg.reuse",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No merging of duplicate aggregate calls was found in the optimizer.",
       "verified": true,
       "notes": "No dedicated rewrite for identical aggregate calls was found in the reviewed classic and hypergraph paths."
     },
     {
       "id": "agg.distinct-to-groupby",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "DISTINCT to GROUP BY",
       "where": [
         "sql/sql_optimizer.cc:JOIN::optimize_distinct_group_order",
@@ -1081,30 +1407,44 @@
     },
     {
       "id": "agg.grouping-sets",
-      "support": "partial",
+      "support": {
+        "8.0": "partial",
+        "8.4": "partial",
+        "9.7": "partial"
+      },
       "name": "ROLLUP native; CUBE/GROUPING SETS secondary-engine only",
       "where": [
         "sql/sql_resolver.cc:Query_block::resolve_rollup",
         "sql/sql_optimizer.cc:JOIN::optimize_rollup",
         "sql/sql_lex.h:execute_only_in_secondary_reasons (CUBE)",
-        "sql/join_optimizer/interesting_orders.cc:LogicalOrderings::AddGroupingFromRollup"
+        "sql/join_optimizer/interesting_orders.cc:LogicalOrderings::AddGroupingFromRollup",
+        "sql/sql_resolver.cc:Query_block::allocate_grouping_sets",
+        "sql/sql_resolver.cc:Query_block::populate_grouping_sets"
       ],
       "summary": "WITH ROLLUP / GROUP BY ROLLUP(...) is computed in one sorted streaming pass that emits super-aggregate rows. CUBE and GROUPING SETS are parsed and resolved but marked execute-only-in-secondary-engine. A GROUPING SETS with one set becomes plain GROUP BY.",
       "conditions": "ROLLUP requires sort-based (streaming) aggregation.",
       "default": "always",
       "example": "SELECT a, b, SUM(c) FROM t GROUP BY ROLLUP(a, b);\n-- one streaming aggregate over ORDER BY a,b",
-      "notes": "both",
+      "notes": "both; 8.0: ROLLUP only. 8.4/9.7: adds CUBE / GROUPING SETS resolution (allocate_grouping_sets, secondary-engine execution) and hypergraph AddGroupingFromRollup.",
       "verified": true
     },
     {
       "id": "agg.filter-extract",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "MySQL has no aggregate FILTER (WHERE ...) clause.",
       "verified": true
     },
     {
       "id": "agg.streaming",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Streaming (ordered) aggregation vs temp-table aggregation",
       "where": [
         "sql/sql_optimizer.cc:test_if_skip_sort_order",
@@ -1115,12 +1455,16 @@
       "summary": "If an index or earlier operation already gives the GROUP BY order, grouping streams with no sort. Otherwise the planner chooses sort plus streaming, or hash-style aggregation in a temp table. Hypergraph costs both and tracks order with the interesting-orders FSM.",
       "conditions": "",
       "default": "cost-based",
-      "notes": "both",
+      "notes": "both; 9.7: hypergraph adds CreateTemptableAggregationPath and EstimateTemptableAggregateCost for costed streaming vs hash/temp-table aggregation.",
       "verified": true
     },
     {
       "id": "agg.const-keys",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "remove_const on GROUP BY / FD from constants",
       "where": [
         "sql/sql_optimizer.cc:JOIN::remove_const",
@@ -1135,7 +1479,11 @@
     },
     {
       "id": "sort.elim",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "test_if_skip_sort_order / interesting orders",
       "where": [
         "sql/sql_optimizer.cc:test_if_skip_sort_order",
@@ -1153,7 +1501,11 @@
     },
     {
       "id": "sort.limit-pushdown",
-      "support": "partial",
+      "support": {
+        "8.0": "partial",
+        "8.4": "partial",
+        "9.7": "partial"
+      },
       "name": "LIMIT absorption into child query terms / filesort / FTS",
       "where": [
         "sql/query_term.cc:Query_term::pushdown_limit_order_by",
@@ -1165,12 +1517,16 @@
       "conditions": "LIMIT is not pushed into UNION branches or through joins.",
       "default": "always",
       "example": "-- before\n(SELECT a, c FROM t1 ORDER BY a LIMIT 4) LIMIT 2\n-- after\nSELECT a, c FROM t1 ORDER BY a LIMIT 2",
-      "notes": "both",
+      "notes": "both; 8.4: n-ary set-op limit pushdown in sql/query_term.cc. 9.7: hypergraph adds EffectiveDedupLimit.",
       "verified": true
     },
     {
       "id": "sort.topn",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Filesort priority queue",
       "where": [
         "sql/filesort.cc:check_if_pq_applicable",
@@ -1185,13 +1541,21 @@
     },
     {
       "id": "sort.incremental",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No incremental or partial sort on a presorted prefix.",
       "verified": true
     },
     {
       "id": "sort.subquery-drop",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "ORDER BY removal in merged derived tables, subqueries, set-op operands",
       "where": [
         "sql/sql_resolver.cc:Query_block::merge_derived (empty_order_list)",
@@ -1208,7 +1572,11 @@
     },
     {
       "id": "sort.key-reduce",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "remove_const / RemoveRedundantOrderElements",
       "where": [
         "sql/sql_optimizer.cc:JOIN::remove_const",
@@ -1219,33 +1587,46 @@
       "conditions": "",
       "default": "always",
       "example": "SELECT * FROM t WHERE a=1 ORDER BY a, b;  -- sort on b only",
-      "notes": "both",
+      "notes": "both; 8.4+: hypergraph adds ReduceFinalOrdering / RemoveRedundantOrderElements in build_interesting_orders.cc.",
       "verified": true
     },
     {
       "id": "setop.union-distinct",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No UNION to UNION ALL conversion from disjointness or uniqueness. A mixed UNION ALL/DISTINCT only follows the SQL last-DISTINCT semantics.",
       "verified": true
     },
     {
       "id": "setop.intersect-except-join",
-      "support": "partial",
+      "support": {
+        "8.0": "none",
+        "8.4": "partial",
+        "9.7": "partial"
+      },
       "name": "INTERSECT/EXCEPT via counting temp table (hash_set_operations)",
       "where": [
         "sql/sql_union.cc:Query_result_union::prepare (use_setop_hashing)",
         "sql/sql_tmp_table.cc:create_tmp_table",
-        "sql/query_term.cc:Query_term_set_op::make_set_op_access_path"
+        "sql/query_term.cc:Query_term_set_op::make_set_op_access_path",
+        "sql/sql_const.h:OPTIMIZER_SWITCH_HASH_SET_OPERATIONS"
       ],
       "summary": "INTERSECT and EXCEPT [ALL] are not rewritten to semi- or antijoins. They run as a materialization into a hashed temporary table with per-row counters. hash_set_operations controls whether the in-memory hash table is used.",
       "conditions": "",
       "default": "config: hash_set_operations=on",
-      "notes": "both",
+      "notes": "both; 8.0.30: INTERSECT/EXCEPT and hash_set_operations not yet present (added in 8.0.31). 8.4+: n-ary Query_term_set_op + hash_set_operations. 9.7: Query_term_set_op::make_set_op_access_path.",
       "verified": true
     },
     {
       "id": "setop.merge",
-      "support": "partial",
+      "support": {
+        "8.0": "partial",
+        "8.4": "partial",
+        "9.7": "partial"
+      },
       "name": "Same-kind set-op flattening; predicate pushdown into branches",
       "where": [
         "sql/parse_tree_nodes.cc:PT_set_operation::merge_children",
@@ -1254,12 +1635,16 @@
       "summary": "Adjacent set operations of the same kind are merged into one n-ary node (see merge.setop-flatten), and outer filters are copied into every branch (pred.pushdown-setop). Common filters or projections are not pulled out of branches.",
       "conditions": "",
       "default": "always",
-      "notes": "both",
+      "notes": "both; 8.4/9.7: n-ary Query_term_set_op merging via parse_tree_nodes.cc:merge_children.",
       "verified": true
     },
     {
       "id": "setop.agg-pushdown",
-      "support": "partial",
+      "support": {
+        "8.0": "partial",
+        "8.4": "partial",
+        "9.7": "partial"
+      },
       "name": "LIMIT absorption only",
       "where": [
         "sql/query_term.cc:Query_term::pushdown_limit_order_by"
@@ -1267,12 +1652,16 @@
       "summary": "Only LIMIT/ORDER BY from unary wrappers is pushed into a child block. No aggregate or LIMIT is pushed into UNION branches.",
       "conditions": "",
       "default": "always",
-      "notes": "both",
+      "notes": "both; 8.4/9.7: unary wrapper LIMIT/ORDER BY pushdown via sql/query_term.cc.",
       "verified": true
     },
     {
       "id": "win.merge",
-      "support": "partial",
+      "support": {
+        "8.0": "partial",
+        "8.4": "partial",
+        "9.7": "partial"
+      },
       "name": "Window reordering and sort sharing",
       "where": [
         "sql/window.cc:Window::reorder_and_eliminate_sorts",
@@ -1284,24 +1673,36 @@
       "conditions": "Windows with equal ordering are not merged into one pass; each window step still buffers.",
       "default": "always",
       "example": "SELECT SUM(x) OVER w1, AVG(x) OVER w2, MAX(x) OVER w1 FROM t\n  WINDOW w1 AS (ORDER BY a), w2 AS (ORDER BY b);\n-- w1 windows evaluated adjacently: 2 sorts, not 3",
-      "notes": "both",
+      "notes": "both; 8.4+: hypergraph adds MakeSortPathAndApplyWindows in join_optimizer.cc.",
       "verified": true
     },
     {
       "id": "win.topn",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No ROW_NUMBER/RANK filter to Top-N rewrite. Filters on window outputs in a derived table stay above the window.",
       "verified": true
     },
     {
       "id": "win.to-agg",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No window/aggregate interconversion. Window COUNT(*) is added only as a cardinality check by scalar-to-derived.",
       "verified": true
     },
     {
       "id": "win.prune",
-      "support": "partial",
+      "support": {
+        "8.0": "partial",
+        "8.4": "partial",
+        "9.7": "partial"
+      },
       "name": "eliminate_unused_objects",
       "where": [
         "sql/window.cc:Window::eliminate_unused_objects"
@@ -1314,7 +1715,11 @@
     },
     {
       "id": "access.index-scan",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Access methods: const/eq_ref/ref/ref_or_null/range/index/fulltext",
       "where": [
         "sql/sql_planner.cc:Optimize_table_order::best_access_path",
@@ -1323,17 +1728,22 @@
         "sql/range_optimizer/range_optimizer.cc:test_quick_select",
         "sql/join_optimizer/join_optimizer.cc:CostingReceiver::ProposeAccessPathForBaseTable",
         "sql/join_optimizer/join_optimizer.cc:RefAccessBuilder::ProposePath",
-        "sql/range_optimizer/reverse_index_range_scan.cc"
+        "sql/range_optimizer/reverse_index_range_scan.cc",
+        "sql/join_optimizer/join_optimizer.cc:CostingReceiver::ProposeRangeScans"
       ],
       "summary": "Cost-based choice among table scan, full index scan, index range scan (forward or reverse), ref and eq_ref lookups (incl. parameterized on outer tables), ref_or_null (key=val OR key IS NULL in one lookup), unique-key constant lookups, full-text index scans and spatial distance scans.",
       "conditions": "",
       "default": "cost-based; hints INDEX/NO_INDEX, JOIN_INDEX, NO_RANGE_OPTIMIZATION; USE/FORCE/IGNORE INDEX",
-      "notes": "both",
+      "notes": "both; 9.7: hypergraph introduces unified RefAccessBuilder and ProposeRangeScans / FindRangeScans.",
       "verified": true
     },
     {
       "id": "access.index-only",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Covering index ('Using index')",
       "where": [
         "sql/sql_planner.cc:Optimize_table_order::best_access_path (covering_keys)",
@@ -1344,12 +1754,16 @@
       "conditions": "",
       "default": "cost-based",
       "example": "SELECT k, pk FROM t WHERE k > 5;  -- Using index",
-      "notes": "both",
+      "notes": "both; 9.7: hypergraph adds CoveringIndexAccessIOCost in cost_model.cc.",
       "verified": true
     },
     {
       "id": "access.bitmap",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Index merge: intersection, union, sort-union",
       "where": [
         "sql/range_optimizer/index_merge_plan.cc",
@@ -1363,12 +1777,16 @@
       "conditions": "Union needs every OR branch to be sargable on some index.",
       "default": "config: index_merge=on, index_merge_union=on, index_merge_sort_union=on, index_merge_intersection=on; hint INDEX_MERGE/NO_INDEX_MERGE",
       "example": "SELECT * FROM t WHERE a=1 OR b=2;\n-> Index merge union (idx_a, idx_b)",
-      "notes": "both",
+      "notes": "both; 8.0: classic optimizer only. 8.4: hypergraph adds ProposeRowIdOrderedIntersect / ProposeRowIdOrderedUnion. 9.7: hypergraph generalizes via ProposeAllIndexMergeScans / EstimateRowsFromIndexMerge.",
       "verified": true
     },
     {
       "id": "access.skip-scan",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Index skip scan; group-min-max loose index scan",
       "where": [
         "sql/range_optimizer/index_skip_scan_plan.cc:get_best_skip_scan",
@@ -1382,12 +1800,16 @@
       "conditions": "Single-table query; conditions only on key parts; no other aggregates.",
       "default": "config: skip_scan=on (hint SKIP_SCAN/NO_SKIP_SCAN, GROUP_INDEX)",
       "example": "-- idx(f1,f2)\nSELECT f1, f2 FROM t WHERE f2 > 40;\n-> Index range scan on t using idx over ... (skip scan)",
-      "notes": "both",
+      "notes": "both; 8.0: classic optimizer only. 8.4: hypergraph adds ProposeIndexSkipScan and range_optimizer adds get_best_group_skip_scan. 9.7: hypergraph generalizes via ProposeAllSkipScans and calibrated EstimateSkipScanCost / EstimateGroupSkipScanCost.",
       "verified": true
     },
     {
       "id": "access.icp",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Index Condition Pushdown",
       "where": [
         "sql/sql_select.cc:QEP_TAB::push_index_cond",
@@ -1403,7 +1825,11 @@
     },
     {
       "id": "access.partition-prune",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Partition pruning (prepare-time lock pruning + optimize-time pruning)",
       "where": [
         "sql/range_optimizer/partition_pruning.cc:prune_partitions",
@@ -1420,34 +1846,52 @@
     },
     {
       "id": "access.zonemap",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No zone maps or min/max block pruning in the server (InnoDB has none).",
       "verified": true
     },
     {
       "id": "access.sample",
-      "support": "partial",
+      "support": {
+        "8.0": "none",
+        "8.4": "partial",
+        "9.7": "partial"
+      },
       "name": "TABLESAMPLE (secondary engine only)",
       "where": [
         "sql/sql_yacc.yy:opt_tablesample_clause",
         "sql/sql_resolver.cc:Query_block::setup_tables (validate_tablesample_clause)",
-        "sql/sql_lex.h:execute_only_in_secondary_reasons (TABLESAMPLE)"
+        "sql/sql_lex.h:execute_only_in_secondary_reasons (TABLESAMPLE)",
+        "sql/tablesample.h:tablesample_type",
+        "sql/join_optimizer/join_optimizer.cc:CostingReceiver::ProposeTableScan (SAMPLE_SCAN)"
       ],
-      "summary": "TABLESAMPLE SYSTEM/BERNOULLI (pct) is parsed and resolved, but queries using it are marked execute-only-in-secondary-engine. Histograms are built from a sample bounded by histogram_generation_max_mem_size (sql/histograms is not in this checkout).",
+      "summary": "TABLESAMPLE SYSTEM/BERNOULLI (pct) is parsed and resolved, but queries using it are marked execute-only-in-secondary-engine. Histograms are built from a sample bounded by histogram_generation_max_mem_size.",
       "conditions": "",
       "default": "n/a",
-      "notes": "Primary engine: not executable.",
+      "notes": "Primary engine: not executable.; 8.0.30: TABLESAMPLE/SAMPLE_SCAN absent. 8.4/9.7: parsed, resolved, and planned as AccessPath::SAMPLE_SCAN for secondary-engine offload only.",
       "verified": true
     },
     {
       "id": "mat.mv-rewrite",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No materialized views and no MV query rewrite.",
       "verified": true
     },
     {
       "id": "mat.subplan-reuse",
-      "support": "partial",
+      "support": {
+        "8.0": "partial",
+        "8.4": "partial",
+        "9.7": "partial"
+      },
       "name": "Shared CTE materialization only",
       "where": [
         "sql/sql_derived.cc:Common_table_expr::clone_tmp_table"
@@ -1460,13 +1904,21 @@
     },
     {
       "id": "mat.result-cache",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "The query cache was removed in 8.0 (have_query_cache is always NO in mysqld.cc).",
       "verified": true
     },
     {
       "id": "mat.plan-cache",
-      "support": "partial",
+      "support": {
+        "8.0": "partial",
+        "8.4": "partial",
+        "9.7": "partial"
+      },
       "name": "Prepared statements keep the transformed tree, not the plan",
       "where": [
         "sql/sql_prepare.cc",
@@ -1480,13 +1932,21 @@
     },
     {
       "id": "mat.partial",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "No continuous engine.",
       "verified": true
     },
     {
       "id": "rec.semi-naive",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Iterative recursive CTE with FollowTail",
       "where": [
         "sql/sql_executor.cc:NewFollowTailAccessPath",
@@ -1503,55 +1963,91 @@
     },
     {
       "id": "rec.pred-pushdown",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "can_push_condition_to_derived refuses recursive CTEs, so outer predicates are not pushed into the anchor or recursive step.",
       "verified": true
     },
     {
       "id": "rec.magic-sets",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No magic-set rewriting.",
       "verified": true
     },
     {
       "id": "rec.reach",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No reachability-specific rewrite.",
       "verified": true
     },
     {
       "id": "rec.direction",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "Recursion always runs as written (forward).",
       "verified": true
     },
     {
       "id": "rec.unroll",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No unrolling of bounded recursion.",
       "verified": true
     },
     {
       "id": "rec.cycle-elide",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No CYCLE clause or cycle-detection machinery to elide. UNION DISTINCT dedup serves as cycle termination.",
       "verified": true
     },
     {
       "id": "rec.using-key",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No USING KEY or keyed recursion.",
       "verified": true
     },
     {
       "id": "rec.late-mat",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No key-only recursion with late materialization.",
       "verified": true
     },
     {
       "id": "rec.distinct",
-      "support": "partial",
+      "support": {
+        "8.0": "partial",
+        "8.4": "partial",
+        "9.7": "partial"
+      },
       "name": "UNION DISTINCT recursive CTE dedup",
       "where": [
         "sql/sql_union.cc:Query_result_union::create_result_table",
@@ -1565,221 +2061,362 @@
     },
     {
       "id": "graph.anchor",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Relational engine; no graph pattern language.",
       "verified": true
     },
     {
       "id": "graph.expand-order",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Relational engine; no graph pattern language.",
       "verified": true
     },
     {
       "id": "graph.expand-into",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Relational engine; no graph pattern language.",
       "verified": true
     },
     {
       "id": "graph.varlength-prune",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Relational engine; no graph pattern language.",
       "verified": true
     },
     {
       "id": "graph.shortest-path",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Relational engine; no graph pattern language.",
       "verified": true
     },
     {
       "id": "graph.label-infer",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Relational engine; no graph pattern language.",
       "verified": true
     },
     {
       "id": "graph.rel-uniqueness",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Relational engine; no graph pattern language.",
       "verified": true
     },
     {
       "id": "graph.count-store",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Relational engine; no graph pattern language.",
       "verified": true
     },
     {
       "id": "graph.optional-elim",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Relational engine; no graph pattern language.",
       "verified": true
     },
     {
       "id": "graph.eager",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Relational engine; no graph pattern language.",
       "verified": true
     },
     {
       "id": "graph.triadic",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Relational engine; no graph pattern language.",
       "verified": true
     },
     {
       "id": "graph.filter-into-expand",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Relational engine; no graph pattern language.",
       "verified": true
     },
     {
       "id": "graph.matrix-traverse",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Relational engine; no graph pattern language.",
       "verified": true
     },
     {
       "id": "graph.or-leaf",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Relational engine; no graph pattern language.",
       "verified": true
     },
     {
       "id": "graph.cartesian-to-join",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Relational engine; no graph pattern language.",
       "verified": true
     },
     {
       "id": "graph.ordered",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Relational engine; no graph pattern language.",
       "verified": true
     },
     {
       "id": "graph.cypher-to-sql",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Relational engine; no graph pattern language.",
       "verified": true
     },
     {
       "id": "stream.changelog-infer",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Batch relational engine; no streaming queries.",
       "verified": true
     },
     {
       "id": "stream.upsert-key",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Batch relational engine; no streaming queries.",
       "verified": true
     },
     {
       "id": "stream.minibatch",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Batch relational engine; no streaming queries.",
       "verified": true
     },
     {
       "id": "stream.local-global",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Batch relational engine; no streaming queries.",
       "verified": true
     },
     {
       "id": "stream.split-distinct",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Batch relational engine; no streaming queries.",
       "verified": true
     },
     {
       "id": "stream.window-agg",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Batch relational engine; no streaming queries.",
       "verified": true
     },
     {
       "id": "stream.window-join",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Batch relational engine; no streaming queries.",
       "verified": true
     },
     {
       "id": "stream.temporal-join",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Batch relational engine; no streaming queries.",
       "verified": true
     },
     {
       "id": "stream.dedup",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Batch relational engine; no streaming queries.",
       "verified": true
     },
     {
       "id": "stream.topn",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Batch relational engine; no streaming queries.",
       "verified": true
     },
     {
       "id": "stream.watermark-pushdown",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Batch relational engine; no streaming queries.",
       "verified": true
     },
     {
       "id": "stream.state-ttl",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Batch relational engine; no streaming queries.",
       "verified": true
     },
     {
       "id": "stream.multi-join",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Batch relational engine; no streaming queries.",
       "verified": true
     },
     {
       "id": "stream.subplan-reuse",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Batch relational engine; no streaming queries.",
       "verified": true
     },
     {
       "id": "stream.async-lookup",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Batch relational engine; no streaming queries.",
       "verified": true
     },
     {
       "id": "stream.incremental",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Batch relational engine; no streaming queries.",
       "verified": true
     },
     {
       "id": "cost.histograms",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Column histograms (singleton / equi-height)",
       "where": [
         "sql/join_optimizer/estimate_selectivity.cc:HistogramSelectivity",
         "sql/item_cmpfunc.cc:get_filtering_effect via Table::find_histogram",
-        "sql/histograms/:not in sparse checkout"
+        "sql/histograms/:not in sparse checkout",
+        "sql/histograms/table_histograms.cc:Table_histograms_collection"
       ],
       "summary": "ANALYZE TABLE ... UPDATE HISTOGRAM ON col builds singleton or equi-height histograms, from a sample bounded by memory. They are stored in the data dictionary and used for predicate selectivity on non-indexed columns and for NDV estimates. Index statistics (rec_per_key, records_in_range dives) cover indexed columns.",
       "conditions": "Histograms are not maintained automatically (only on ANALYZE ... UPDATE HISTOGRAM, or AUTO UPDATE).",
       "default": "config: explicit ANALYZE TABLE ... UPDATE HISTOGRAM",
       "example": "ANALYZE TABLE t UPDATE HISTOGRAM ON c WITH 64 BUCKETS;",
-      "notes": "both. The histogram implementation (sql/histograms) is outside this sparse checkout; its use is verified in estimate_selectivity.cc and item_cmpfunc.cc.",
+      "notes": "both; 8.0: classic histograms via data dictionary. 8.4+: adds reference-counted in-memory Table_histograms_collection cache (sql/histograms/table_histograms.cc) and hypergraph HistogramSelectivity.",
       "verified": true
     },
     {
       "id": "cost.extended-stats",
-      "support": "partial",
+      "support": {
+        "8.0": "none",
+        "8.4": "partial",
+        "9.7": "partial"
+      },
       "name": "Index-prefix NDV as multi-column statistics",
       "where": [
         "sql/join_optimizer/estimate_selectivity.cc:EstimateSelectivityFromIndexStatistics",
@@ -1789,18 +2426,26 @@
       "summary": "There are no CREATE STATISTICS objects. Composite-index rec_per_key for each key prefix gives multi-column NDV. The hypergraph optimizer uses it to estimate a conjunction of equalities on index prefix columns as a group instead of assuming independence.",
       "conditions": "",
       "default": "always",
-      "notes": "mostly hypergraph",
+      "notes": "mostly hypergraph; 8.0.30: hypergraph EstimateSelectivityFromIndexStatistics / HasEarlierPermutedPrefix absent. 8.4/9.7: composite-index prefix NDV used for multi-column equality conjunction selectivity in hypergraph.",
       "verified": true
     },
     {
       "id": "cost.feedback",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No cardinality feedback or runtime statistics reuse.",
       "verified": true
     },
     {
       "id": "cost.framework",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Classic greedy planner + hypergraph DPhyp planner on a shared rewrite pipeline",
       "where": [
         "sql/sql_resolver.cc:Query_block::prepare",
@@ -1820,7 +2465,11 @@
     },
     {
       "id": "cost.metadata",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Functional dependencies, companion sets, const tables, null-rejection",
       "where": [
         "sql/join_optimizer/build_interesting_orders.cc:CollectFunctionalDependenciesFromJoins",
@@ -1833,18 +2482,26 @@
       "summary": "The hypergraph optimizer derives functional dependencies (equalities, constants, unique keys, aggregates) that interesting orders use. Companion sets group tables whose equi-join conditions may be combined for selectivity. It also tracks null-guaranteed tables, row widths and parameterization. Classic tracks const tables, key uses, not_null_tables, dependency maps and FDs for ONLY_FULL_GROUP_BY.",
       "conditions": "",
       "default": "always",
-      "notes": "both",
+      "notes": "both; 8.4+: hypergraph adds CompanionSet / CompanionSetCollection in sql/join_optimizer/relational_expression.cc.",
       "verified": true
     },
     {
       "id": "cost.proof",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No machine-checked rewrite correctness.",
       "verified": true
     },
     {
       "id": "subq.sj-table-pullout",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Semijoin table pullout",
       "where": [
         "sql/sql_optimizer.cc:pull_out_semijoin_tables",
@@ -1859,7 +2516,11 @@
     },
     {
       "id": "subq.sj-firstmatch",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "FirstMatch semijoin strategy",
       "where": [
         "sql/sql_planner.cc:Optimize_table_order::semijoin_firstmatch_loosescan_access_paths",
@@ -1875,7 +2536,11 @@
     },
     {
       "id": "subq.sj-loosescan",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "LooseScan semijoin strategy",
       "where": [
         "sql/sql_planner.cc:Optimize_table_order::semijoin_loosescan_fill_driving_table_position",
@@ -1891,7 +2556,11 @@
     },
     {
       "id": "subq.sj-dupsweedout",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Duplicate Weedout semijoin strategy",
       "where": [
         "sql/sql_planner.cc:Optimize_table_order::semijoin_dupsweedout_access_paths",
@@ -1908,7 +2577,11 @@
     },
     {
       "id": "subq.sj-materialization",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Semijoin materialization (MaterializeScan / MaterializeLookup)",
       "where": [
         "sql/sql_optimizer.cc:optimize_semijoin_nests_for_materialization",
@@ -1926,7 +2599,11 @@
     },
     {
       "id": "subq.in-to-exists",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "IN-to-EXISTS with pushed-down predicates and trigger conditions",
       "where": [
         "sql/item_subselect.cc:Item_in_subselect::single_value_in_to_exists_transformer",
@@ -1944,7 +2621,11 @@
     },
     {
       "id": "subq.mat-vs-exists",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Cost-based subquery materialization vs IN-to-EXISTS",
       "where": [
         "sql/sql_optimizer.cc:JOIN::decide_subquery_strategy",
@@ -1963,7 +2644,11 @@
     },
     {
       "id": "subq.table-to-derived",
-      "support": "partial",
+      "support": {
+        "8.0": "partial",
+        "8.4": "partial",
+        "9.7": "partial"
+      },
       "name": "IN/EXISTS table subquery to join with derived table",
       "where": [
         "sql/sql_resolver.cc:Query_block::transform_table_subquery_to_join_with_derived",
@@ -1978,7 +2663,11 @@
     },
     {
       "id": "join.const-table",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Const / system table detection",
       "where": [
         "sql/sql_optimizer.cc:JOIN::extract_const_tables",
@@ -1995,7 +2684,11 @@
     },
     {
       "id": "access.derived-keys",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Auto-generated indexes on materialized derived tables/CTEs",
       "where": [
         "sql/sql_optimizer.cc:JOIN::generate_derived_keys",
@@ -2007,12 +2700,16 @@
       "conditions": "Max 64 keys; unused keys removed (RemoveUnusedKeys).",
       "default": "always",
       "example": "SELECT * FROM t1 JOIN (SELECT k, SUM(v) s FROM t2 GROUP BY k) d ON d.k=t1.k;\n-> Index lookup on d using <auto_key0> (k=t1.k)",
-      "notes": "both",
+      "notes": "both; 8.0/8.4: classic optimizer only (JOIN::generate_derived_keys). 9.7: hypergraph adds sql/join_optimizer/derived_keys.cc (MakeDerivedKeys, FinalizeDerivedKeys).",
       "verified": true
     },
     {
       "id": "access.index-extensions",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Use index extensions (secondary index + PK suffix)",
       "where": [
         "sql/sql_select.cc:actual_key_parts",
@@ -2028,7 +2725,11 @@
     },
     {
       "id": "expr.gc-substitute",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Generated-column / functional-index substitution",
       "where": [
         "sql/sql_optimizer.cc:substitute_gc",
@@ -2043,7 +2744,11 @@
     },
     {
       "id": "order.graph-simplify",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Hypergraph graph simplification (Neumann 2009)",
       "where": [
         "sql/join_optimizer/graph_simplification.cc:SimplifyQueryGraph",
@@ -2058,7 +2763,11 @@
     },
     {
       "id": "sort.interesting-orders-fsm",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Interesting orders as NFSM/DFSM with functional dependencies",
       "where": [
         "sql/join_optimizer/interesting_orders.cc:LogicalOrderings::Build",
@@ -2075,7 +2784,11 @@
     },
     {
       "id": "cost.index-dives",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Index dives vs index statistics for range estimates",
       "where": [
         "sql/range_optimizer/index_range_scan_plan.cc:check_quick_select",
@@ -2089,7 +2802,11 @@
     },
     {
       "id": "setop.union-streaming",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Streaming UNION ALL (no temp table)",
       "where": [
         "sql/sql_union.cc:Query_expression::can_materialize_directly_into_result",
@@ -2100,29 +2817,39 @@
       "conditions": "",
       "default": "always",
       "example": "SELECT * FROM t1 UNION DISTINCT SELECT * FROM t2 UNION ALL SELECT * FROM t3;\n-> Append\n   -> Stream results -> Union materialize with deduplication (t1,t2)\n   -> Stream results -> Table scan on t3",
-      "notes": "both",
+      "notes": "both; 8.4/9.7: n-ary Query_term tree preserves top-level streaming UNION ALL across mixed set operations.",
       "verified": true
     },
     {
       "id": "phys.secondary-engine",
-      "support": "partial",
+      "support": {
+        "8.0": "partial",
+        "8.4": "partial",
+        "9.7": "partial"
+      },
       "name": "Secondary engine (HeatWave) offload and re-optimization",
       "where": [
         "sql/sql_select.cc:optimize_secondary_engine",
         "sql/sql_select.cc:retry_with_secondary_engine",
         "sql/join_optimizer/join_optimizer.cc:SecondaryEngineCostHook",
         "sql/join_optimizer/make_join_hypergraph.cc:SecondaryEngineCardinalityHook",
-        "sql/join_optimizer/join_optimizer.cc:CostingReceiver::evaluate_secondary_engine_optimizer_state_request"
+        "sql/join_optimizer/join_optimizer.cc:CostingReceiver::evaluate_secondary_engine_optimizer_state_request",
+        "sql/join_optimizer/secondary_statistics.cc:secondary_statistics::NumDistinctValues",
+        "sql/join_optimizer/access_path.cc:ApplySecondaryEngineNrowsHook"
       ],
       "summary": "If a query's estimated cost passes secondary_engine_cost_threshold and its tables are loaded in a secondary engine, it is prepared and optimized again with the hypergraph optimizer for that engine. Cost, cardinality and state-check hooks let the engine steer DPhyp; subquery_to_derived and other transforms are forced on; CUBE and TABLESAMPLE run only there.",
       "conditions": "Secondary engine plugin required (not in this checkout).",
       "default": "config: use_secondary_engine, secondary_engine_cost_threshold",
-      "notes": "hypergraph",
+      "notes": "hypergraph; 8.4: adds evaluate_secondary_engine_optimizer_state_request and secondary_engine_costing_flags.h. 9.7: adds SecondaryEngineCardinalityHook, secondary_statistics::NumDistinctValues, and ApplySecondaryEngineNrowsHook.",
       "verified": true
     },
     {
       "id": "access.fulltext",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Full-text index access with LIMIT/ordering pushdown",
       "where": [
         "sql/sql_optimizer.cc:JOIN::optimize_fts_query",
@@ -2139,7 +2866,11 @@
     },
     {
       "id": "join.inner-unique",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "where": [
         "sql/sql_optimizer.cc:find_eq_ref_candidate",
         "sql/join_optimizer/join_optimizer.cc"
@@ -2149,7 +2880,11 @@
     },
     {
       "id": "subq.hashed-subplan",
-      "support": "partial",
+      "support": {
+        "8.0": "partial",
+        "8.4": "partial",
+        "9.7": "partial"
+      },
       "where": [
         "sql/item_subselect.cc:subselect_hash_sj_engine"
       ],
@@ -2158,14 +2893,22 @@
     },
     {
       "id": "access.partial-index",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "where": [],
       "summary": "The audited access paths include matching functional/generated-column indexes. No general index predicate with implication matching was found.",
       "verified": true
     },
     {
       "id": "phys.materialize-inner",
-      "support": "partial",
+      "support": {
+        "8.0": "partial",
+        "8.4": "partial",
+        "9.7": "partial"
+      },
       "where": [
         "sql/join_optimizer/join_optimizer.cc:ProposeNestedLoopJoin",
         "sql/item_subselect.cc"
@@ -2175,7 +2918,11 @@
     },
     {
       "id": "agg.limited-distinct",
-      "support": "partial",
+      "support": {
+        "8.0": "partial",
+        "8.4": "partial",
+        "9.7": "partial"
+      },
       "where": [
         "sql/sql_select.cc",
         "sql/sql_executor.cc"
@@ -2185,727 +2932,1219 @@
     },
     {
       "id": "access.agg-pushdown",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "access.constraint-exclusion",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "access.remote-pushdown",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "access.row-group-reorder",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "access.search-index",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "access.tid-scan",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "agg.distinct-shared-state",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "agg.domain-restriction",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "agg.function-rewrite",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "agg.groupby-top-key",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "agg.measures",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "agg.merge-stacked",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "agg.reduce-functions",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "agg.scalar-aggregate-merge",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "cost.plan-choice",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "cost.support-functions",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "expr.date-extract-range",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "expr.decimal-reduce",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "expr.spatial-index",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "graph.anonymous-chain-fuse",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
     },
     {
       "id": "graph.bfs-depth-reuse",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
     },
     {
       "id": "graph.cartesian-index-seek",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
     },
     {
       "id": "graph.collect-distinct",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
     },
     {
       "id": "graph.degree-lookup",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
     },
     {
       "id": "graph.delta-mxm",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
     },
     {
       "id": "graph.edge-bind-elide",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
     },
     {
       "id": "graph.edge-multiplicity-collapse",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
     },
     {
       "id": "graph.id-seek",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
     },
     {
       "id": "graph.into-vs-all-heuristic",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
     },
     {
       "id": "graph.label-scan-join",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
     },
     {
       "id": "graph.limit-before-count",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
     },
     {
       "id": "graph.merge-specialize",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
     },
     {
       "id": "graph.multi-label-scan",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
     },
     {
       "id": "graph.optional-traverse-fuse",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
     },
     {
       "id": "graph.path-mat-elide",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
     },
     {
       "id": "graph.qpp-boundary-predicates",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
     },
     {
       "id": "graph.qpp-to-varexpand",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
     },
     {
       "id": "graph.redundant-label-check",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
     },
     {
       "id": "graph.selective-path-nfa",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
     },
     {
       "id": "graph.shortest-fixed-length",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
     },
     {
       "id": "graph.split-trail",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
     },
     {
       "id": "graph.tx-batching",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
     },
     {
       "id": "graph.undirected-union",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
     },
     {
       "id": "graph.varlen-anchor-promotion",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
     },
     {
       "id": "join.self-join-to-aggregate",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "join.single-row-values",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "mat.batch-rollup",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "The row concerns continuous workload materialization with a separate residual query.",
       "verified": true
     },
     {
       "id": "mat.lattice-tiles",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "mat.param-sink",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "The row concerns continuous workload materialization with a separate residual query.",
       "verified": true
     },
     {
       "id": "mat.residual-agg-factor",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "The row concerns continuous workload materialization with a separate residual query.",
       "verified": true
     },
     {
       "id": "mat.scan-reuse-union",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "mat.sink-coalesce",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "The row concerns continuous workload materialization with a separate residual query.",
       "verified": true
     },
     {
       "id": "mat.stream-semijoin",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "The row concerns continuous workload materialization with a separate residual query.",
       "verified": true
     },
     {
       "id": "merge.sql-function-inline",
-      "support": "none",
-      "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
-      "verified": true
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "partial"
+      },
+      "summary": "MySQL 9.7 adds stored-function instruction inlining (sp_inl) to expand eligible SQL stored functions into expressions for secondary-engine (HeatWave) offload; primary InnoDB execution does not inline stored functions.",
+      "verified": true,
+      "name": "Stored function inlining (secondary engine only)",
+      "conditions": "Secondary-engine offload only in 9.7; absent in 8.0 and 8.4.",
+      "default": "config: secondary_engine offload (9.7+)",
+      "where": [
+        "sql/sp_instr_inline.h:sp_inl",
+        "sql/sp_instr_inline.cc"
+      ],
+      "notes": "8.0/8.4: none. 9.7: sql/sp_instr_inline.h / .cc (secondary engine only)."
     },
     {
       "id": "phys.asof-join",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "phys.async-udf",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "phys.compressed-materialization",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "phys.deadlock-breakup",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "phys.hash-skew",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "phys.inequality-join",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "phys.multiple-input",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "phys.perfect-hash-agg",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "phys.perfect-hash-join",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "phys.stats-range-partitioning",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "pred.security-barrier",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "proj.cached-properties",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "proj.nested-field-prune",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "rec.invariant-build-side",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "rec.key-state-join",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "rec.schema-shape-reduce",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "setop.join-distribute",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "setop.to-filter",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "sort.ordered-append",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "stream.append-only-promotion",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
     },
     {
       "id": "stream.changelog-normalize-pushdown",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
     },
     {
       "id": "stream.duplicate-changes",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
     },
     {
       "id": "stream.early-late-fire",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
     },
     {
       "id": "stream.join-state-layout",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
     },
     {
       "id": "stream.ndu-resolve",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
     },
     {
       "id": "stream.temporal-sort",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
     },
     {
       "id": "stream.window-tvf-fusion",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
     },
     {
       "id": "subq.batched-apply",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "subq.checked-output",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "subq.correlate-topn-to-rank",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "subq.delim-elim",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "subq.mark-join",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "subq.or-apply-multiplexer",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "subq.unnest-uncollect",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "win.frame-optimize",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "win.join-pushdown",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "win.row-number-virtual-column",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "win.sum-to-sum0",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
     },
     {
       "id": "stream.skew-join-split",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
     },
     {
       "id": "stream.skew-agg-split",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
     },
     {
       "id": "stream.skew-salted-agg",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
     },
     {
       "id": "stream.skew-salted-join",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
     },
     {
       "id": "stream.skew-salted-distinct",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
     },
     {
       "id": "stream.skew-salted-minibatch",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
     },
     {
       "id": "stream.noop-update-filter",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
     },
     {
       "id": "stream.join-state-prune",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
     },
     {
       "id": "stream.interval-join-convert",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
     },
     {
       "id": "stream.dedup-append-fast",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
     },
     {
       "id": "stream.stat-join-order",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
     },
     {
       "id": "stream.stat-window-topn",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
     },
     {
       "id": "stream.stat-preagg-lookup",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
     },
     {
       "id": "stream.stat-join-ttl",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
     },
     {
       "id": "stream.stat-distinct-strategy",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
     },
     {
       "id": "stream.stat-mat-cut",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
     },
     {
       "id": "stream.multi-query-dag-fusion",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
     },
     {
       "id": "stream.nondet-time-rewrite",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
     },
     {
       "id": "stream.fk-join-and-upsert-align",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
     },
     {
       "id": "stream.monotonic-agg-collapse",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
     },
     {
       "id": "stream.stat-hybrid-rollup",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
     },
     {
       "id": "stream.param-sink-lift",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
     },
     {
       "id": "stream.subq-stream-lower",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
     },
     {
       "id": "stream.window-tvf-pane-share",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
     },
     {
       "id": "stream.anti-join-zero-count",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
     },
     {
       "id": "stream.union-distinct-dedup",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
     },
     {
       "id": "stream.or-join-to-union",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
     },
     {
       "id": "stream.temporal-versioned-join",
-      "support": "n/a",
+      "support": {
+        "8.0": "n/a",
+        "8.4": "n/a",
+        "9.7": "n/a"
+      },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
     },
     {
       "id": "access.auto-transient-index",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching Automatic transient covering partial B-tree index on base tables optimization identified in the reviewed MySQL planner.",
@@ -2917,7 +4156,11 @@
     },
     {
       "id": "access.dml-pushdown",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching Connector-level DELETE / UPDATE pushdown optimization identified in the reviewed MySQL planner.",
@@ -2929,7 +4172,11 @@
     },
     {
       "id": "access.inverted-index-scan",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching Inverted index scan & inverted join (JSONB / array / trigram / spatial) optimization identified in the reviewed MySQL planner.",
@@ -2941,7 +4188,11 @@
     },
     {
       "id": "access.join-pushdown",
-      "support": "partial",
+      "support": {
+        "8.0": "partial",
+        "8.4": "partial",
+        "9.7": "partial"
+      },
       "name": "Storage-Engine Join Pushdown (NDB / Secondary Engine)",
       "where": [
         "sql/sql_optimizer.cc:JOIN::push_to_engines",
@@ -2958,7 +4209,11 @@
     },
     {
       "id": "access.prewhere-pushdown",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching PREWHERE column-first staged filtering optimization identified in the reviewed MySQL planner.",
@@ -2970,7 +4225,11 @@
     },
     {
       "id": "access.projection-rewrite",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching MergeTree projection routing (normal & aggregate projections) optimization identified in the reviewed MySQL planner.",
@@ -2982,7 +4241,11 @@
     },
     {
       "id": "access.seek-scan",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching SeekScan adjacent-key probe for IN-list index lookups optimization identified in the reviewed MySQL planner.",
@@ -2994,7 +4257,11 @@
     },
     {
       "id": "access.table-scan-redirection",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching Cross-catalog table scan redirection optimization identified in the reviewed MySQL planner.",
@@ -3006,7 +4273,11 @@
     },
     {
       "id": "access.topn-pushdown",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching Connector-level Top-N pushdown optimization identified in the reviewed MySQL planner.",
@@ -3018,7 +4289,11 @@
     },
     {
       "id": "access.zigzag-join",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching Zigzag join over secondary or inverted indexes optimization identified in the reviewed MySQL planner.",
@@ -3030,7 +4305,11 @@
     },
     {
       "id": "agg.case-preaggregate",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching Pre-aggregation of pivoted CASE aggregations optimization identified in the reviewed MySQL planner.",
@@ -3042,7 +4321,11 @@
     },
     {
       "id": "agg.distinct-reorder",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching SELECT DISTINCT key reordering optimization identified in the reviewed MySQL planner.",
@@ -3054,7 +4337,11 @@
     },
     {
       "id": "agg.fuse-functions",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching Aggregate function family fusion optimization identified in the reviewed MySQL planner.",
@@ -3066,7 +4353,11 @@
     },
     {
       "id": "agg.groupby-reorder",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching GROUP BY key reordering optimization identified in the reviewed MySQL planner.",
@@ -3078,7 +4369,11 @@
     },
     {
       "id": "agg.injective-key-elim",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching Injective function removal in GROUP BY / uniq / LIMIT BY optimization identified in the reviewed MySQL planner.",
@@ -3090,7 +4385,11 @@
     },
     {
       "id": "agg.percentile-fusion",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching Approximate percentile sketch fusion optimization identified in the reviewed MySQL planner.",
@@ -3102,7 +4401,11 @@
     },
     {
       "id": "expr.coalesce-nonnull",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching COALESCE / ROW IS NULL non-nullable short-circuiting optimization identified in the reviewed MySQL planner.",
@@ -3114,7 +4417,11 @@
     },
     {
       "id": "expr.distinct-from-simplify",
-      "support": "partial",
+      "support": {
+        "8.0": "partial",
+        "8.4": "partial",
+        "9.7": "partial"
+      },
       "name": "Null-Safe Equality (<=>) Folding & Propagation",
       "where": [
         "sql/sql_optimizer.cc:remove_eq_conds",
@@ -3129,7 +4436,11 @@
     },
     {
       "id": "expr.func-to-subcolumn",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching Function-to-subcolumn rewrite optimization identified in the reviewed MySQL planner.",
@@ -3141,7 +4452,11 @@
     },
     {
       "id": "expr.in-values-to-any",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching IN (VALUES ...) to = ANY(ARRAY[...]) optimization identified in the reviewed MySQL planner.",
@@ -3153,7 +4468,11 @@
     },
     {
       "id": "expr.inverse-dict-lookup",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching Inverse dictionary lookup pushdown optimization identified in the reviewed MySQL planner.",
@@ -3165,7 +4484,11 @@
     },
     {
       "id": "expr.is-bool-simplify",
-      "support": "full",
+      "support": {
+        "8.0": "partial",
+        "8.4": "partial",
+        "9.7": "full"
+      },
       "name": "Boolean Truth-Test (IS [NOT] TRUE/FALSE/UNKNOWN) Simplification",
       "where": [
         "sql/item_cmpfunc.cc:Item_bool_func::bool_transform",
@@ -3177,12 +4500,16 @@
       "conditions": "Applies during expression resolution and condition simplification.",
       "default": "Enabled by default.",
       "example": "(x IS TRUE) IS FALSE -> x IS NOT TRUE; NOT(x IS TRUE) -> x IS NOT TRUE.",
-      "notes": "",
+      "notes": "8.0/8.4: Item_bool_func::bool_transform + Item_func_truth::truth_transformer. 9.7: adds Item_bool_func::bool_simplify table for full truth-test simplification.",
       "verified": true
     },
     {
       "id": "expr.or-to-saop",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching OR-of-equalities to = ANY(ARRAY[...]) (SAOP) optimization identified in the reviewed MySQL planner.",
@@ -3194,7 +4521,11 @@
     },
     {
       "id": "join.duplicate-insensitive",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching Duplicate-insensitive join marking optimization identified in the reviewed MySQL planner.",
@@ -3206,7 +4537,11 @@
     },
     {
       "id": "mat.parameterized-lookup-plan",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching Generic prepared-plan parameterization to lookup/placeholder scan optimization identified in the reviewed MySQL planner.",
@@ -3218,7 +4553,11 @@
     },
     {
       "id": "order.star-schema",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching Star-schema join detection & DP pruning optimization identified in the reviewed MySQL planner.",
@@ -3230,7 +4569,11 @@
     },
     {
       "id": "phys.aqe-skew-split",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching AQE runtime skewed partition splitting optimization identified in the reviewed MySQL planner.",
@@ -3242,7 +4585,11 @@
     },
     {
       "id": "phys.cooperative-scheduling",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching Cooperative async scheduling injection optimization identified in the reviewed MySQL planner.",
@@ -3254,7 +4601,11 @@
     },
     {
       "id": "phys.distributed-lookup-join",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching Batched distributed lookup join & index-join folding optimization identified in the reviewed MySQL planner.",
@@ -3266,7 +4617,11 @@
     },
     {
       "id": "phys.hash-join-buffering",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching Hash join probe-side buffering optimization identified in the reviewed MySQL planner.",
@@ -3278,7 +4633,11 @@
     },
     {
       "id": "phys.join-miss-unwind",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching TreeTracker-style join loop unwinding & auto-index pruning optimization identified in the reviewed MySQL planner.",
@@ -3290,7 +4649,11 @@
     },
     {
       "id": "phys.lazy-final",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching Lazy FINAL deduplication for ReplacingMergeTree optimization identified in the reviewed MySQL planner.",
@@ -3302,7 +4665,11 @@
     },
     {
       "id": "phys.locality-optimized-search",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching Locality-optimized search (geo-partitioned local-first short-circuit) optimization identified in the reviewed MySQL planner.",
@@ -3314,7 +4681,11 @@
     },
     {
       "id": "phys.memoize-antijoin",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching Memoize caching for anti-joins optimization identified in the reviewed MySQL planner.",
@@ -3326,7 +4697,11 @@
     },
     {
       "id": "phys.onepass-dml",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching Single-pass in-place DELETE / UPDATE without rowid buffering optimization identified in the reviewed MySQL planner.",
@@ -3338,7 +4713,11 @@
     },
     {
       "id": "phys.output-requirements",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching Output requirement bracketing optimization identified in the reviewed MySQL planner.",
@@ -3350,7 +4729,11 @@
     },
     {
       "id": "phys.partition-independent-exec",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching Partition-independent execution (GROUP BY / DISTINCT / WINDOW / LIMIT BY) optimization identified in the reviewed MySQL planner.",
@@ -3362,7 +4745,11 @@
     },
     {
       "id": "phys.right-semi-join",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching Right Semi Join (hash outer, probe inner) optimization identified in the reviewed MySQL planner.",
@@ -3374,7 +4761,11 @@
     },
     {
       "id": "phys.shuffle-coalesce",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching AQE post-shuffle partition coalescing optimization identified in the reviewed MySQL planner.",
@@ -3386,7 +4777,11 @@
     },
     {
       "id": "phys.shuffle-local-read",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching AQE local shuffle reader conversion optimization identified in the reviewed MySQL planner.",
@@ -3398,7 +4793,11 @@
     },
     {
       "id": "phys.shuffle-union-pushdown",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching Shuffle exchange pushdown through Union optimization identified in the reviewed MySQL planner.",
@@ -3410,7 +4809,11 @@
     },
     {
       "id": "phys.spatial-join",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching KDB-tree partitioned spatial join optimization identified in the reviewed MySQL planner.",
@@ -3422,7 +4825,11 @@
     },
     {
       "id": "pred.having-grouping-sets",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching HAVING to WHERE pushdown on GROUPING SETS optimization identified in the reviewed MySQL planner.",
@@ -3434,7 +4841,11 @@
     },
     {
       "id": "sort.local-sort-widen",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching Local sort widening pushdown optimization identified in the reviewed MySQL planner.",
@@ -3446,7 +4857,11 @@
     },
     {
       "id": "sort.order-preserving-variants",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching Order-preserving operator variant substitution optimization identified in the reviewed MySQL planner.",
@@ -3458,7 +4873,11 @@
     },
     {
       "id": "sort.split-span-union",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching Multi-span index split to UNION ALL for suffix ordering optimization identified in the reviewed MySQL planner.",
@@ -3470,7 +4889,11 @@
     },
     {
       "id": "sort.topk-repartition-pushdown",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching Top-K pushdown below hash repartition optimization identified in the reviewed MySQL planner.",
@@ -3482,7 +4905,11 @@
     },
     {
       "id": "subq.coroutine",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching Coroutine subquery & compound-branch streaming optimization identified in the reviewed MySQL planner.",
@@ -3494,7 +4921,11 @@
     },
     {
       "id": "subq.corr-in-lateral",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "Correlated IN Subquery Pull-up to Semi-Join Nest",
       "where": [
         "sql/sql_resolver.cc:Query_block::convert_subquery_to_semijoin",
@@ -3509,7 +4940,11 @@
     },
     {
       "id": "subq.notin-antijoin",
-      "support": "full",
+      "support": {
+        "8.0": "full",
+        "8.4": "full",
+        "9.7": "full"
+      },
       "name": "NOT IN Subquery to Antijoin Conversion",
       "where": [
         "sql/sql_resolver.cc:Query_block::convert_subquery_to_semijoin",
@@ -3524,10 +4959,283 @@
     },
     {
       "id": "win.row-pattern-optimize",
-      "support": "none",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
       "name": "",
       "where": [],
       "summary": "No matching SQL:2016 MATCH_RECOGNIZE row-pattern optimization optimization identified in the reviewed MySQL planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.distance-index-scan",
+      "support": {
+        "8.0": "none",
+        "8.4": "partial",
+        "9.7": "partial"
+      },
+      "name": "Spatial distance-ordered scan (AccessPath::INDEX_DISTANCE_SCAN)",
+      "where": [
+        "sql/join_optimizer/access_path.h:AccessPath::INDEX_DISTANCE_SCAN",
+        "sql/join_optimizer/build_interesting_orders.cc:CollectOrderingsFromSpatialIndex",
+        "sql/join_optimizer/join_optimizer.cc:CostingReceiver::ProposeDistanceIndexScan"
+      ],
+      "summary": "Matches ORDER BY ST_Distance(col, const_geom) against a spatial index in the hypergraph optimizer, registering a SpatialDistanceScanInfo ordering and proposing an INDEX_DISTANCE_SCAN access path to avoid an explicit sort.",
+      "conditions": "Hypergraph optimizer only; requires a storage engine advertising HTON_SUPPORTS_DISTANCE_SCAN and a two-argument SP_DISTANCE_FUNC ordering item.",
+      "default": "config: hypergraph_optimizer=on (8.4+)",
+      "example": "SELECT id FROM places ORDER BY ST_Distance(loc, ST_PointFromText('POINT(0 0)')) LIMIT 10;",
+      "notes": "8.0.30: absent. 8.4/9.7: hypergraph CollectOrderingsFromSpatialIndex + ProposeDistanceIndexScan.",
+      "verified": true
+    },
+    {
+      "id": "subq.limit1-to-minmax",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "partial"
+      },
+      "name": "Scalar subquery ORDER BY ... LIMIT 1 -> MIN/MAX decorrelation rewrite",
+      "where": [
+        "sql/sql_resolver.cc:Query_block::replace_first_item_with_min_max",
+        "sql/sql_resolver.cc:Query_block::limit_offset_preserves_first_row"
+      ],
+      "summary": "During scalar-subquery-to-derived-table decorrelation, MySQL 9.7 rewrites an ungrouped correlated scalar subquery with LIMIT 1 (and optional ORDER BY expr ASC/DESC) by replacing the selected expression with MIN(expr) or MAX(expr) and stripping ORDER BY and LIMIT 1, enabling standard grouped derived-table join decorrelation.",
+      "conditions": "Requires subquery_to_derived=on (off by default, forced on for secondary-engine offload), ungrouped subquery, and LIMIT 1 with offset 0.",
+      "default": "config: optimizer_switch subquery_to_derived=on (9.7+)",
+      "example": "-- before\nSELECT t1.a, (SELECT t2.b FROM t2 WHERE t2.k = t1.k ORDER BY t2.b DESC LIMIT 1) FROM t1;\n-- after (resolver, 9.7+)\nSELECT t1.a, derived.max_b FROM t1 LEFT JOIN (SELECT t2.k, MAX(t2.b) AS max_b FROM t2 GROUP BY t2.k) derived ON derived.k = t1.k;",
+      "notes": "8.0/8.4: absent. 9.7: sql/sql_resolver.cc:replace_first_item_with_min_max.",
+      "verified": true
+    },
+    {
+      "id": "order.companion-sets",
+      "support": {
+        "8.0": "none",
+        "8.4": "partial",
+        "9.7": "partial"
+      },
+      "name": "CompanionSet / CompanionSetCollection in hypergraph join planning",
+      "where": [
+        "sql/join_optimizer/relational_expression.cc:CompanionSetCollection::Compute",
+        "sql/join_optimizer/relational_expression.cc:CompanionSet::AddEquijoinCondition",
+        "sql/join_optimizer/relational_expression.cc:CompanionSet::GetEqualityMap"
+      ],
+      "summary": "Computes maximal sets of tables connected solely by inner joins (CompanionSets) and tracks equi-join equality maps across them, enabling cleaner transitive equality propagation, cycle handling, and conflict-free hyperedge construction in DPhyp.",
+      "conditions": "Hypergraph optimizer only.",
+      "default": "config: hypergraph_optimizer=on (8.4+)",
+      "notes": "8.0.30: absent. 8.4/9.7: sql/join_optimizer/relational_expression.cc.",
+      "verified": true
+    },
+    {
+      "id": "cost.secondary-stats",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "partial"
+      },
+      "name": "Secondary-engine NDV & cardinality hooks (secondary_statistics)",
+      "where": [
+        "sql/join_optimizer/secondary_statistics.cc:secondary_statistics::NumDistinctValues",
+        "sql/join_optimizer/make_join_hypergraph.cc:SecondaryEngineCardinalityHook",
+        "sql/join_optimizer/access_path.cc:ApplySecondaryEngineNrowsHook"
+      ],
+      "summary": "Lets an active secondary engine (e.g. HeatWave) supply column NDV estimates via secondary_statistics::NumDistinctValues and override per-AccessPath output row counts via SecondaryEngineCardinalityHook / ApplySecondaryEngineNrowsHook during hypergraph optimization.",
+      "conditions": "Hypergraph optimizer with secondary-engine offload active.",
+      "default": "config: secondary_engine offload (9.7+)",
+      "notes": "8.0/8.4: absent. 9.7: sql/join_optimizer/secondary_statistics.cc + make_join_hypergraph.cc + access_path.cc.",
+      "verified": true
+    },
+    {
+      "id": "agg.grouping-sets-cascade",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Grouping-sets exported-state cascade mechanism identified in MySQL 8.0 / 8.4 / 9.7.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.semi-cte-reuse",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Aggregate payload reuse across SEMI joins & materialized CTEs mechanism identified in MySQL 8.0 / 8.4 / 9.7.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.dop-feedback",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Degree of Parallelism (DOP) Feedback mechanism identified in MySQL 8.0 / 8.4 / 9.7.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.memory-grant-feedback",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Memory Grant Feedback (Percentile & Query Store Persisted) mechanism identified in MySQL 8.0 / 8.4 / 9.7.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.oppo-plan",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Optional Parameter Plan Optimization (OPPO) mechanism identified in MySQL 8.0 / 8.4 / 9.7.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.optimized-plan-forcing",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Optimized Plan Forcing (Compilation Replay Script) mechanism identified in MySQL 8.0 / 8.4 / 9.7.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.psp-multi-plan",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Parameter Sensitive Plan (PSP) Multi-Plan Caching mechanism identified in MySQL 8.0 / 8.4 / 9.7.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.batch-mode-rowstore",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Batch Mode on Rowstore (BMOR) mechanism identified in MySQL 8.0 / 8.4 / 9.7.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.interleaved-mstvf",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Interleaved Execution for Multi-Statement TVFs mechanism identified in MySQL 8.0 / 8.4 / 9.7.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.cte-join-filter-pushdown",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Cross-CTE join-domain & runtime filter pushdown mechanism identified in MySQL 8.0 / 8.4 / 9.7.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.costed-placement",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Cost- and width-guided projection placement mechanism identified in MySQL 8.0 / 8.4 / 9.7.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.scan-cast-fn-pushdown",
+      "support": {
+        "8.0": "none",
+        "8.4": "none",
+        "9.7": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Scan-level type-cast & scalar-function pushdown mechanism identified in MySQL 8.0 / 8.4 / 9.7.",
       "conditions": "",
       "default": "",
       "example": "",
@@ -3643,6 +5351,30 @@
       "category": "access",
       "name": "Full-text index scan with top-k pushdown",
       "description": "Use the full-text index for MATCH predicates and push relevance ordering and LIMIT into it."
+    },
+    {
+      "id": "access.distance-index-scan",
+      "category": "access",
+      "name": "Spatial distance-ordered (KNN) index scan",
+      "description": "Satisfy ORDER BY ST_Distance(geom, point) [LIMIT k] directly in distance order via a spatial index scan instead of scanning and sorting."
+    },
+    {
+      "id": "subq.limit1-to-minmax",
+      "category": "subq",
+      "name": "Correlated LIMIT 1 scalar subquery to MIN/MAX rewrite",
+      "description": "Rewrite a correlated scalar subquery with ORDER BY expr [ASC|DESC] LIMIT 1 (or unordered LIMIT 1) into MIN(expr)/MAX(expr) so it can be decorrelated into a grouped derived-table join."
+    },
+    {
+      "id": "order.companion-sets",
+      "category": "order",
+      "name": "Inner-join companion-set equivalence grouping",
+      "description": "Partition inner-join-connected tables into companion sets so equi-join predicates within each set are treated as interchangeable equivalence classes during hypergraph join enumeration."
+    },
+    {
+      "id": "cost.secondary-stats",
+      "category": "cost",
+      "name": "Secondary-engine NDV and operator cardinality hooks",
+      "description": "Allow a secondary analytical storage engine to inject column NDV and per-operator row-count estimates directly into the primary hypergraph optimizer's selectivity and costing passes."
     }
   ]
 }
