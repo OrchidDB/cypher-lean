@@ -9,6 +9,11 @@ will fold it into this list.
 - `expr.const-fold` — constant folding / evaluation of deterministic constant expressions
 - `expr.bool-simplify` — boolean algebra (`x AND TRUE`, double negation, De Morgan, absorption, CNF/DNF normalization)
 - `expr.null-simplify` — null propagation / `IS NULL` folding using NOT NULL constraints
+- `expr.distinct-from-simplify` — `IS [NOT] DISTINCT FROM NULL` → `IS [NOT] NULL` and `IS [NOT] DISTINCT FROM` → `=`/`<>` on non-nullable inputs
+- `expr.is-bool-simplify` — `IS [NOT] TRUE/FALSE/UNKNOWN` → plain boolean expression on non-nullable inputs
+- `expr.coalesce-nonnull` — `COALESCE()` / `ROW(...) IS [NOT] NULL` short-circuiting via non-nullable inputs
+- `expr.or-to-saop` — `OR`-of-equalities on same column → `= ANY(ARRAY[...])` / `IN (...)` for index/scan efficiency
+- `expr.in-values-to-any` — `IN (VALUES ...)` → `= ANY(ARRAY[...])` for statistics and index scans
 - `expr.contradiction` — detect unsatisfiable predicates (`x=1 AND x=2`, `WHERE FALSE`) → empty relation
 - `expr.redundant-pred` — remove duplicate / implied conjuncts
 - `expr.transitive-pred` — transitive closure / equivalence classes (`a=b AND b=5 ⇒ a=5`)
@@ -26,6 +31,7 @@ will fold it into this list.
 - `pred.pushdown-project` — filter push through projection / derived table
 - `pred.pushdown-join` — filter push into join inputs / join condition (incl. outer-join–aware rules)
 - `pred.pushdown-agg` — filter on grouping keys pushed below aggregation (HAVING → WHERE)
+- `pred.having-grouping-sets` — push eligible `HAVING` clauses below `GROUPING SETS` into `WHERE`
 - `pred.pushdown-setop` — filter push into UNION / INTERSECT / EXCEPT branches
 - `pred.pushdown-window` — filter on PARTITION BY keys pushed below window functions
 - `pred.pushdown-scan` — filter pushed into table scan / storage / connector (source abilities)
@@ -44,7 +50,9 @@ will fold it into this list.
 
 ## subq — Subqueries & decorrelation
 - `subq.exists-semijoin` — EXISTS / IN → semi-join
-- `subq.notexists-antijoin` — NOT EXISTS → anti-join; NOT IN → null-aware anti-join
+- `subq.corr-in-lateral` — correlated `IN` (`ANY`) subquery pull-up to `LATERAL` semi-join
+- `subq.notexists-antijoin` — NOT EXISTS → anti-join
+- `subq.notin-antijoin` — `NOT IN (SELECT ...)` → anti-join (under non-nullability or null-aware anti-join)
 - `subq.scalar-decorrelate` — correlated scalar / aggregate subquery → join + group (count-bug aware)
 - `subq.lateral-decorrelate` — LATERAL / APPLY decorrelation (incl. generic dependent-join flattening)
 - `subq.uncorrelated-once` — evaluate uncorrelated subquery once / init-plan / constant subquery
@@ -82,10 +90,12 @@ will fold it into this list.
 ## phys — Physical join & operator selection
 - `phys.join-algo` — choose hash / merge / nested-loop / index-nested-loop join
 - `phys.build-side` — choose hash join build side / swap inputs
+- `phys.right-semi-join` — Right Semi Join (hash outer side, probe with inner side)
 - `phys.runtime-filter` — runtime filters (bloom / min-max / dynamic filter / sideways information passing)
 - `phys.partitionwise` — partition-wise join / aggregate
 - `phys.bka-mrr` — batched key access / multi-range read / block nested loop
 - `phys.memoize` — parameterized inner-side result cache (Memoize)
+- `phys.memoize-antijoin` — Memoize caching for anti-joins with unique inner sides
 - `phys.parallel` — parallel plans (gather, exchange, morsel-driven)
 - `phys.adaptive` — adaptive / runtime re-optimization (adaptive joins, re-planning, adaptive skew handling)
 - `phys.vectorize` — vectorized / compiled (JIT, code-gen) execution choices
@@ -105,6 +115,8 @@ will fold it into this list.
 - `agg.grouping-sets` — grouping sets / rollup / cube expansion & optimization
 - `agg.filter-extract` — aggregate FILTER clause rewrites / conditional aggregation
 - `agg.streaming` — sorted/streaming (ordered) aggregation exploiting input order
+- `agg.groupby-reorder` — reorder `GROUP BY` keys to match `ORDER BY` or input sort order
+- `agg.distinct-reorder` — reorder `SELECT DISTINCT` keys to avoid extra sorting
 - `agg.const-keys` — remove constant grouping keys
 
 ## sort — Sort, limit & Top-N

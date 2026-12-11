@@ -1,0 +1,4412 @@
+{
+  "system": "datafusion",
+  "display": "DataFusion",
+  "kind": [
+    "relational"
+  ],
+  "checkout": "~/orchiddb/db-sources/datafusion",
+  "revision": "main @ c387212443",
+  "architecture": "Apache DataFusion splits query optimization into two clean, extensible rule-based pipelines without a Volcano/Cascades memo: a fixed-point logical `Optimizer` (`datafusion/optimizer/src/optimizer.rs:Optimizer`) and a single-pass physical `PhysicalOptimizer` (`datafusion/physical-optimizer/src/optimizer.rs:PhysicalOptimizer`). Ahead of optimization, an `Analyzer` (`datafusion/optimizer/src/analyzer/mod.rs:Analyzer`) resolves function rewrites, `GROUPING` bitmaps, and type coercion. The logical `Optimizer` runs 27 built-in `OptimizerRule`s in a carefully ordered loop for up to `datafusion.optimizer.max_passes` iterations, stopping early when `LogicalPlanSignature` repeats; when a plan has no subqueries, it uses an in-place copy-on-write `Arc::make_mut` traversal (`rewrite_plan_in_place`) and validates schema and executable invariants after every rule.\n\nThe `PhysicalOptimizer` runs 21 rule invocations in a single pass over `ExecutionPlan` trees, bracketed by `OutputRequirements` (add mode at the start, remove mode after requirements are satisfied) so global output ordering and distribution survive intermediate rewrites, and followed by `check_plan_tree_sanity` (`datafusion/physical-optimizer/src/sanity_checker.rs`). A defining design choice in this revision is `EnsureRequirements` (`datafusion/physical-optimizer/src/ensure_requirements/mod.rs`), which unifies the older `EnforceDistribution` and `EnforceSorting` rules into a single idempotent bottom-up pass so distribution and sorting enforcement never invalidate each other, followed by parallel sort rewriting, order-preserving variant substitution (`SortPreservingMergeExec` / `SortPreservingRepartitionExec`), sort pushdown, and partial-sort conversion.\n\nProperties and metadata flow through `EquivalenceProperties` (equivalence classes, constant expressions, functional dependencies, and lexicographical orderings) and `PlanProperties` (partitioning, emission type, boundedness, cooperative scheduling) attached to every `ExecutionPlan`, alongside column/table `Statistics` (`num_rows`, `total_byte_size`, min/max/null/distinct counts) consulted by `AggregateStatistics`, `JoinSelection`, `LimitPushdown`, and `PushdownSort`. DataFusion does not perform DP/hypergraph multi-way join enumeration: join ordering is limited to binary build/probe swapping in `JoinSelection` and cross-join conversion in `EliminateCrossJoin`.\n\nExecution is natively Arrow-vectorized, pull-based, and async (Tokio), which drives several distinctive physical optimizations: two-phase `FilterPushdown` (pre-optimization static pushdown into `DataSourceExec` and post-optimization dynamic filter pushdown from Top-K `SortExec` and `HashJoinExec`), `TopKAggregation` (priority-map grouped Top-K), `LimitedDistinctAggregation` (early-stopping distinct soft limits), `WindowTopN` (`PartitionedTopKExec`), `TopKRepartition` (pushing Top-K below hash shuffles), `HashJoinBuffering` (eager probe-side `BufferExec`), `EnsureCooperative` (`CooperativeExec` yield injection), and boundedness-aware conversion to `SymmetricHashJoinExec` for infinite streaming inputs.",
+  "entries": [
+    {
+      "id": "expr.const-fold",
+      "support": "full",
+      "name": "SimplifyExpressions / ConstEvaluator",
+      "where": [
+        "datafusion/optimizer/src/simplify_expressions/simplify_exprs.rs:SimplifyExpressions",
+        "datafusion/optimizer/src/simplify_expressions/expr_simplifier.rs:ConstEvaluator",
+        "datafusion/optimizer/src/simplify_expressions/simplify_literal.rs:parse_literal"
+      ],
+      "summary": "Evaluates deterministic constant scalar expressions at plan time using Arrow physical kernels via `ConstEvaluator` inside `ExprSimplifier`, and folds static literals in SQL clauses like TABLESAMPLE.",
+      "conditions": "Expression must be non-volatile (or stable with a known execution start time) and within evaluation safety bounds (`should_evaluate_const_expr`).",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT * FROM t WHERE a = 1 + 2 * 3;\n-- after\nSELECT * FROM t WHERE a = 7;"
+    },
+    {
+      "id": "expr.bool-simplify",
+      "support": "full",
+      "name": "ExprSimplifier / Simplifier",
+      "where": [
+        "datafusion/optimizer/src/simplify_expressions/expr_simplifier.rs:Simplifier",
+        "datafusion/optimizer/src/simplify_expressions/expr_simplifier.rs:Canonicalizer",
+        "datafusion/optimizer/src/simplify_expressions/utils.rs:delete_xor_in_complex_expr"
+      ],
+      "summary": "Simplifies boolean algebra (`x AND TRUE`, `x OR FALSE`, double negation, De Morgan's laws, absorption, factoring common conjuncts out of disjunctions via `has_common_conjunction`, and canonicalizing binary operands).",
+      "conditions": "Runs inside `SimplifyExpressions` bottom-up across all plan expressions.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nWHERE NOT (a > 1 AND TRUE) OR (b = 2 AND FALSE)\n-- after\nWHERE a <= 1"
+    },
+    {
+      "id": "expr.null-simplify",
+      "support": "full",
+      "name": "ExprSimplifier / EliminateFilter",
+      "where": [
+        "datafusion/optimizer/src/simplify_expressions/expr_simplifier.rs:Simplifier",
+        "datafusion/optimizer/src/eliminate_filter.rs:EliminateFilter"
+      ],
+      "summary": "Folds `IS NULL` / `IS NOT NULL` using schema non-nullability, propagates NULL through strict operators and `AND`/`OR` three-valued logic, and eliminates filters that simplify to `NULL`.",
+      "conditions": "Uses `DFSchema` nullability metadata from `SimplifyContext`.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before (col a is NOT NULL)\nSELECT * FROM t WHERE a IS NOT NULL AND b = NULL;\n-- after\nEmptyRelation"
+    },
+    {
+      "id": "expr.contradiction",
+      "support": "full",
+      "name": "simplify_predicates / EliminateFilter",
+      "where": [
+        "datafusion/optimizer/src/simplify_expressions/simplify_predicates.rs:simplify_predicates",
+        "datafusion/optimizer/src/simplify_expressions/simplify_predicates.rs:is_empty_range",
+        "datafusion/optimizer/src/eliminate_filter.rs:EliminateFilter"
+      ],
+      "summary": "Detects unsatisfiable range conjunctions (e.g. `x > 5 AND x < 3`, `x = 1 AND x = 2`) and always-false/NULL filters, collapsing the filter subtree into `EmptyRelation`.",
+      "conditions": "Applies to column comparisons with literals and constant boolean/null filter predicates.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT * FROM t WHERE x > 5 AND x < 3;\n-- after\nEmptyRelation"
+    },
+    {
+      "id": "expr.redundant-pred",
+      "support": "full",
+      "name": "simplify_predicates",
+      "where": [
+        "datafusion/optimizer/src/simplify_expressions/simplify_predicates.rs:simplify_predicates",
+        "datafusion/optimizer/src/simplify_expressions/simplify_predicates.rs:simplify_column_predicates",
+        "datafusion/optimizer/src/simplify_expressions/simplify_predicates.rs:find_most_restrictive_predicate"
+      ],
+      "summary": "Eliminates duplicate and subsumed range/equality conjuncts and disjuncts over the same column (e.g. `x > 1 AND x > 3` -> `x > 3`, `x = 5 AND x > 1` -> `x = 5`).",
+      "conditions": "Runs inside `PushDownFilter` and `SimplifyExpressions`.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nWHERE x > 1 AND x > 3 AND x > 3\n-- after\nWHERE x > 3"
+    },
+    {
+      "id": "expr.transitive-pred",
+      "support": "partial",
+      "name": "PushDownFilter::infer_join_predicates",
+      "where": [
+        "datafusion/optimizer/src/push_down_filter.rs:infer_join_predicates",
+        "datafusion/optimizer/src/push_down_filter.rs:infer_join_predicates_impl"
+      ],
+      "summary": "Infers transitive predicates across join equi-keys (e.g. `a.k = b.k AND a.k > 10` derives `b.k > 10`), and `EquivalenceProperties` tracks equivalence classes in the physical planner; general intra-filter transitive closure outside joins is not performed.",
+      "conditions": "Fires on inner/semi/outer joins where predicates can be safely copied across equi-join keys.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT * FROM a JOIN b ON a.id = b.id WHERE a.id = 5;\n-- after\n-- Filter(b.id = 5) inferred and pushed to b"
+    },
+    {
+      "id": "expr.in-list",
+      "support": "full",
+      "name": "ShortenInListSimplifier / ExprSimplifier",
+      "where": [
+        "datafusion/optimizer/src/simplify_expressions/inlist_simplifier.rs:ShortenInListSimplifier",
+        "datafusion/optimizer/src/simplify_expressions/expr_simplifier.rs:Simplifier"
+      ],
+      "summary": "Deduplicates and simplifies `IN` lists, merges overlapping `IN` lists and `=`/`!=` predicates (`are_inlist_and_eq`, `inlists_have_set_comparable_literals`), converts `OR`-of-equalities into `IN` lists, and selectively rewrites short `IN` lists to `OR`/`AND` chains depending on data type and `THRESHOLD_INLINE_INLIST`.",
+      "conditions": "Retains short `IN` lists as membership checks for types where vectorized set lookup beats OR chains; rewrites single-element lists to `=`/`!=`.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nWHERE a = 1 OR a = 2 OR a = 3 OR a = 4\n-- after\nWHERE a IN (1, 2, 3, 4)"
+    },
+    {
+      "id": "expr.like-range",
+      "support": "full",
+      "name": "simplify_regex_expr",
+      "where": [
+        "datafusion/optimizer/src/simplify_expressions/regex.rs:simplify_regex_expr",
+        "datafusion/optimizer/src/simplify_expressions/regex.rs:anchored_literal_to_expr",
+        "datafusion/optimizer/src/simplify_expressions/regex.rs:partial_anchored_literal_to_like"
+      ],
+      "summary": "Lowers regular expression predicates (`~`, `!~`, `~*`, `!~*`) into `=`, `!=`, or `LIKE` expressions for anchored literals, prefixes, suffixes, and small alternations (up to `MAX_REGEX_ALTERNATIONS_EXPANSION = 4`).",
+      "conditions": "Pattern must be a literal regex within planning budget (`regex_is_within_planning_budget`).",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nWHERE s ~ '^foo'\n-- after\nWHERE s LIKE 'foo%'"
+    },
+    {
+      "id": "expr.range-merge",
+      "support": "full",
+      "name": "simplify_predicates / ExprSimplifier",
+      "where": [
+        "datafusion/optimizer/src/simplify_expressions/simplify_predicates.rs:simplify_column_predicates",
+        "datafusion/optimizer/src/simplify_expressions/expr_simplifier.rs:Simplifier"
+      ],
+      "summary": "Merges overlapping comparison ranges on a column into the tightest bounds, detects empty ranges, and folds `OR` chains of equalities/IN-lists on the same expression into a single `IN` list.",
+      "conditions": "Operates on conjunctive and disjunctive predicates over literals.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nWHERE x >= 10 AND x > 20\n-- after\nWHERE x > 20"
+    },
+    {
+      "id": "expr.case-simplify",
+      "support": "full",
+      "name": "ExprSimplifier (CASE simplification)",
+      "where": [
+        "datafusion/optimizer/src/simplify_expressions/expr_simplifier.rs:Simplifier",
+        "datafusion/optimizer/src/simplify_expressions/utils.rs:is_case_with_literal_outputs"
+      ],
+      "summary": "Simplifies `CASE` expressions by dropping false/null `WHEN` branches, short-circuiting on constant-true `WHEN` branches, folding identical outputs, and converting boolean-output `CASE` expressions into boolean logic.",
+      "conditions": "Runs inside `ExprSimplifier::simplify`.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nCASE WHEN true THEN a ELSE b END\n-- after\na"
+    },
+    {
+      "id": "expr.cast-simplify",
+      "support": "full",
+      "name": "cast_preimage (unwrap cast in comparison)",
+      "where": [
+        "datafusion/optimizer/src/simplify_expressions/cast_preimage.rs:rewrite_cast_predicate_for_binary",
+        "datafusion/optimizer/src/simplify_expressions/cast_preimage.rs:supports_cast_predicate_for_binary",
+        "datafusion/optimizer/src/simplify_expressions/cast_preimage.rs:supports_cast_predicate_for_inlist"
+      ],
+      "summary": "Unwraps `CAST(expr AS T) OP literal` and `CAST(expr AS T) IN (...)` into exact source-type comparisons or preimage range predicates (`expr >= lower AND expr < upper`) for many-to-one casts (such as timestamp-to-date or integer widening/narrowing).",
+      "conditions": "Requires `cast_predicate_preimage` support and non-volatile input when the rewrite duplicates the input expression.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nWHERE CAST(ts AS DATE) = DATE '2024-01-01'\n-- after\nWHERE ts >= TIMESTAMP '2024-01-01 00:00:00' AND ts < TIMESTAMP '2024-01-02 00:00:00'"
+    },
+    {
+      "id": "expr.cse",
+      "support": "full",
+      "name": "CommonSubexprEliminate",
+      "where": [
+        "datafusion/optimizer/src/common_subexpr_eliminate.rs:CommonSubexprEliminate",
+        "datafusion/optimizer/src/common_subexpr_eliminate.rs:ExprCSEController",
+        "datafusion/optimizer/src/common_subexpr_eliminate.rs:build_common_expr_project_plan"
+      ],
+      "summary": "Detects repeated non-trivial, non-volatile sub-expressions within `Projection`, `Filter`, `Aggregate`, `Window`, and `Sort` operators and factors them into a single pre-computation `Projection` below.",
+      "conditions": "Excludes volatile expressions, cheap column/literal nodes, and short-circuited branches (`ExprMask`).",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT (a + b) * 2, (a + b) + 1 FROM t;\n-- after\n-- Projection(__common_expr_1 * 2, __common_expr_1 + 1) -> Projection(a + b AS __common_expr_1)"
+    },
+    {
+      "id": "expr.arith-simplify",
+      "support": "full",
+      "name": "ExprSimplifier / Simplifier",
+      "where": [
+        "datafusion/optimizer/src/simplify_expressions/expr_simplifier.rs:Simplifier",
+        "datafusion/optimizer/src/simplify_expressions/expr_simplifier.rs:modulo_one_is_zero_type"
+      ],
+      "summary": "Applies algebraic identities (`x + 0`, `x * 1`, `x * 0`, `x - x`, `x % 1`), canonicalizes commutative operands, and rearranges simple arithmetic/date comparisons so constants combine.",
+      "conditions": "Preserves SQL NULL and integer/float overflow semantics.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT x + 0, y * 1 FROM t;\n-- after\nSELECT x, y FROM t;"
+    },
+    {
+      "id": "expr.monotonic",
+      "support": "full",
+      "name": "udf_preimage / EquivalenceProperties monotonic ordering",
+      "where": [
+        "datafusion/optimizer/src/simplify_expressions/udf_preimage.rs:rewrite_with_preimage",
+        "datafusion/optimizer/src/simplify_expressions/expr_simplifier.rs:get_preimage"
+      ],
+      "summary": "Uses `ScalarUDFImpl::preimage` to invert monotonic/many-to-one UDF comparisons (`udf(expr) OP literal`) into source-domain interval predicates (`expr >= lower AND expr < upper`), and propagates monotonicity through `EquivalenceProperties` for sort elimination.",
+      "conditions": "UDF must implement `preimage()` or report monotonicity properties.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nWHERE date_trunc('day', ts) = TIMESTAMP '2024-01-01 00:00:00'\n-- after\nWHERE ts >= TIMESTAMP '2024-01-01 00:00:00' AND ts < TIMESTAMP '2024-01-02 00:00:00'"
+    },
+    {
+      "id": "expr.param-fold",
+      "support": "partial",
+      "name": "OptimizerConfig::query_execution_start_time / ConstEvaluator",
+      "where": [
+        "datafusion/optimizer/src/optimizer.rs:OptimizerConfig",
+        "datafusion/optimizer/src/simplify_expressions/expr_simplifier.rs:ConstEvaluator"
+      ],
+      "summary": "Folds stable time-dependent functions like `now()` to a constant literal using `OptimizerConfig::query_execution_start_time` when set; does not maintain PostgreSQL-style custom vs. generic prepared plan caches.",
+      "conditions": "Active when `query_execution_start_time` is `Some(...)` (default in `OptimizerContext::new`).",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT * FROM t WHERE ts > now();\n-- after\nSELECT * FROM t WHERE ts > TIMESTAMP '2026-12-11T01:00:00Z';"
+    },
+    {
+      "id": "expr.date-extract-range",
+      "support": "partial",
+      "name": "udf_preimage / cast_preimage",
+      "where": [
+        "datafusion/optimizer/src/simplify_expressions/udf_preimage.rs:rewrite_with_preimage",
+        "datafusion/optimizer/src/simplify_expressions/cast_preimage.rs:rewrite_cast_predicate_for_binary"
+      ],
+      "summary": "Supports range inversion for date-truncating/casting expressions (`CAST(ts AS DATE) = ...`, `date_trunc(...) = ...`) via the general `cast_preimage` and `ScalarUDFImpl::preimage` mechanisms rather than a dedicated `EXTRACT(YEAR FROM ...)` rule.",
+      "conditions": "Applies to casts and UDFs implementing `preimage()`.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.spatial-index",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion has no built-in spatial index or space-filling-curve range rewrite.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.decimal-reduce",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion executes Arrow Decimal128/Decimal256 directly without an optimizer-level decimal-to-integer lowering pass.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.gc-substitute",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion has no generated-column substitution optimizer rule.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-project",
+      "support": "full",
+      "name": "PushDownFilter / Physical FilterPushdown",
+      "where": [
+        "datafusion/optimizer/src/push_down_filter.rs:PushDownFilter",
+        "datafusion/physical-optimizer/src/filter_pushdown.rs:FilterPushdown"
+      ],
+      "summary": "Rewrites filter predicates through `Projection` / `SubqueryAlias` by substituting projected expressions and pushes them below the projection (yielding only to pure leaf-extraction projections so Parquet struct-leaf pruning wins).",
+      "conditions": "Skips non-deterministic/volatile expressions and pure extraction projections (`is_pure_extraction_projection`).",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT a FROM (SELECT x + 1 AS a FROM t) WHERE a > 10;\n-- after\n-- Filter(x + 1 > 10) pushed below Projection"
+    },
+    {
+      "id": "pred.pushdown-join",
+      "support": "full",
+      "name": "PushDownFilter (push_down_join / push_down_all_join)",
+      "where": [
+        "datafusion/optimizer/src/push_down_filter.rs:push_down_join",
+        "datafusion/optimizer/src/push_down_filter.rs:push_down_all_join",
+        "datafusion/optimizer/src/push_down_filter.rs:lr_is_preserved",
+        "datafusion/optimizer/src/push_down_filter.rs:on_lr_is_preserved",
+        "datafusion/optimizer/src/push_down_filter.rs:extract_or_clauses_for_join"
+      ],
+      "summary": "Pushes `WHERE` predicates and join `ON` filters into preserved join inputs (respecting INNER, LEFT, RIGHT, FULL, SEMI, ANTI, and MARK join preservation semantics), moves multi-side predicates into join filters, and extracts single-side disjunctive filters from `OR` clauses.",
+      "conditions": "Preserves outer-join NULL-padding semantics via `lr_is_preserved` / `on_lr_is_preserved`.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT * FROM a LEFT JOIN b ON a.id = b.id WHERE a.x > 5;\n-- after\n-- Filter(a.x > 5) pushed below LeftJoin into scan of a"
+    },
+    {
+      "id": "pred.pushdown-agg",
+      "support": "full",
+      "name": "PushDownFilter (Aggregate)",
+      "where": [
+        "datafusion/optimizer/src/push_down_filter.rs:PushDownFilter"
+      ],
+      "summary": "Pushes predicates that reference only `GROUP BY` keys (and not aggregate outputs) from `HAVING` below `Aggregate` into the input plan.",
+      "conditions": "Disabled when the aggregate has grouping sets or when an empty input would change output cardinality (`aggregate_emits_on_empty_input`).",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT k, SUM(v) FROM t GROUP BY k HAVING k > 10;\n-- after\nSELECT k, SUM(v) FROM t WHERE k > 10 GROUP BY k;"
+    },
+    {
+      "id": "pred.pushdown-setop",
+      "support": "full",
+      "name": "PushDownFilter (Union)",
+      "where": [
+        "datafusion/optimizer/src/push_down_filter.rs:PushDownFilter"
+      ],
+      "summary": "Pushes filter predicates above `Union` into every input branch after remapping column references to each branch's schema.",
+      "conditions": "Applies to `LogicalPlan::Union` when predicates are pushable.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-window",
+      "support": "full",
+      "name": "PushDownFilter (Window)",
+      "where": [
+        "datafusion/optimizer/src/push_down_filter.rs:PushDownFilter"
+      ],
+      "summary": "Pushes predicates that reference only common `PARTITION BY` columns of all window expressions below the `Window` operator.",
+      "conditions": "Predicate columns must be a subset of the intersection of all window expressions' `PARTITION BY` keys.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT * FROM (SELECT k, ROW_NUMBER() OVER (PARTITION BY k ORDER BY v) rn FROM t) WHERE k = 1;\n-- after\n-- Filter(k = 1) pushed below Window"
+    },
+    {
+      "id": "pred.pushdown-scan",
+      "support": "full",
+      "name": "PushDownFilter (TableScan) / Physical FilterPushdown",
+      "where": [
+        "datafusion/optimizer/src/push_down_filter.rs:PushDownFilter",
+        "datafusion/physical-optimizer/src/filter_pushdown.rs:FilterPushdown",
+        "datafusion/physical-optimizer/src/filter_pushdown.rs:push_down_filters"
+      ],
+      "summary": "Pushes logical predicates into `TableScan::filters` based on `TableProvider::supports_filters_pushdown` (`Exact`, `Inexact`, `Unsupported`), and pushes both static (Pre) and dynamic (Post) physical predicates into `DataSourceExec` via `gather_filters_for_pushdown` / `handle_child_pushdown_result`.",
+      "conditions": "Exact predicates remove the parent `Filter`; Inexact predicates retain a residual `Filter` above the scan.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nFilterExec(id = 1) -> DataSourceExec\n-- after\nDataSourceExec(filters=[id = 1])"
+    },
+    {
+      "id": "pred.pushdown-cte",
+      "support": "partial",
+      "name": "PushDownFilter (SubqueryAlias / MaterializedCte)",
+      "where": [
+        "datafusion/optimizer/src/push_down_filter.rs:PushDownFilter"
+      ],
+      "summary": "Inlined CTEs (represented via `SubqueryAlias`) receive full predicate pushdown; `MaterializedCtePlan` nodes are not pushed into from individual consumers to avoid altering shared materialized output.",
+      "conditions": "Applies to non-materialized CTEs and views.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pullup",
+      "support": "partial",
+      "name": "PullUpCorrelatedExpr",
+      "where": [
+        "datafusion/optimizer/src/decorrelate.rs:PullUpCorrelatedExpr"
+      ],
+      "summary": "Pulls correlated filter predicates up through projections, filters, joins, windows, and aggregates during subquery decorrelation so they become join conditions; there is no standalone general-purpose FilterPullup pass.",
+      "conditions": "Used by `DecorrelatePredicateSubquery`, `ScalarSubqueryToJoin`, and `DecorrelateLateralJoin`.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.join-derive",
+      "support": "full",
+      "name": "FilterNullJoinKeys / PushDownFilter::infer_join_predicates",
+      "where": [
+        "datafusion/optimizer/src/filter_null_join_keys.rs:FilterNullJoinKeys",
+        "datafusion/optimizer/src/push_down_filter.rs:infer_join_predicates",
+        "datafusion/optimizer/src/push_down_filter.rs:extract_or_clauses_for_join"
+      ],
+      "summary": "Derives cross-side predicates from join equi-keys (`infer_join_predicates`), extracts single-side predicates from disjunctive join filters, and inserts `IS NOT NULL` filters on nullable equijoin keys (`FilterNullJoinKeys`) when `NullEquality::NullEqualsNothing`.",
+      "conditions": "`FilterNullJoinKeys` is gated by `datafusion.optimizer.filter_null_join_keys` (enabled in `OptimizerContext::new`); `infer_join_predicates` is always on.",
+      "default": "config: datafusion.optimizer.filter_null_join_keys / always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT * FROM t1 JOIN t2 ON t1.k = t2.k WHERE t1.k > 5;\n-- after\n-- Filter(t1.k IS NOT NULL AND t1.k > 5) on t1, Filter(t2.k IS NOT NULL AND t2.k > 5) on t2"
+    },
+    {
+      "id": "pred.reorder",
+      "support": "partial",
+      "name": "reorder_predicates",
+      "where": [
+        "datafusion/optimizer/src/simplify_expressions/reorder_predicates.rs:reorder_predicates",
+        "datafusion/optimizer/src/simplify_expressions/reorder_predicates.rs:is_cheap_predicate"
+      ],
+      "summary": "Stably partitions conjunctive (`AND`) predicates so cheap operations (column comparisons, casts, IS NULL, arithmetic) evaluate before expensive ones (UDFs, regex, LIKE) to leverage short-circuiting; does not use runtime adaptive selectivity reordering.",
+      "conditions": "Skipped if any conjunct is volatile (`Expr::is_volatile`).",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nWHERE regexp_match(s, 'foo.*') IS NOT NULL AND id = 42\n-- after\nWHERE id = 42 AND regexp_match(s, 'foo.*') IS NOT NULL"
+    },
+    {
+      "id": "pred.or-expansion",
+      "support": "partial",
+      "name": "ExprSimplifier (common conjunct factoring) / extract_or_clauses_for_join",
+      "where": [
+        "datafusion/optimizer/src/simplify_expressions/expr_simplifier.rs:has_common_conjunction",
+        "datafusion/optimizer/src/push_down_filter.rs:extract_or_clauses_for_join"
+      ],
+      "summary": "Factors common conjuncts out of `OR` expressions (`(a AND b) OR (a AND c) => a AND (b OR c)`) and extracts pushable single-side `OR` clauses for join inputs; does not expand `OR` filters into `UNION ALL`.",
+      "conditions": "Runs in `ExprSimplifier` and `PushDownFilter`.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nWHERE (a = 1 AND b = 2) OR (a = 1 AND c = 3)\n-- after\nWHERE a = 1 AND (b = 2 OR c = 3)"
+    },
+    {
+      "id": "pred.security-barrier",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion has no security-barrier view annotation blocking predicate pushdown.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.prune",
+      "support": "full",
+      "name": "OptimizeProjections / Physical ProjectionPushdown",
+      "where": [
+        "datafusion/optimizer/src/optimize_projections/mod.rs:OptimizeProjections",
+        "datafusion/optimizer/src/optimize_projections/required_indices.rs:RequiredIndices",
+        "datafusion/physical-optimizer/src/projection_pushdown.rs:ProjectionPushdown"
+      ],
+      "summary": "Tracks required column indices top-down across logical operators (including joins, aggregates, windows, unions, subqueries, and materialized CTEs) to prune unused columns down to `TableScan::projection`, and runs a physical `ProjectionPushdown` pass twice to embed projections into joins/filters/sources.",
+      "conditions": "Runs in both logical `Optimizer` and twice in `PhysicalOptimizer`.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT a FROM t;  -- t has (a, b, c, d)\n-- after\nTableScan: t projection=[a]"
+    },
+    {
+      "id": "proj.merge",
+      "support": "full",
+      "name": "OptimizeProjections::merge_consecutive_projections",
+      "where": [
+        "datafusion/optimizer/src/optimize_projections/mod.rs:merge_consecutive_projections",
+        "datafusion/optimizer/src/optimize_projections/mod.rs:is_projection_unnecessary",
+        "datafusion/physical-optimizer/src/projection_pushdown.rs:ProjectionPushdown"
+      ],
+      "summary": "Merges consecutive `Projection` nodes by substituting inner expressions into the outer projection, and removes identity/no-op projections in both logical and physical plans.",
+      "conditions": "Skips merging when doing so would duplicate volatile or expensive expressions.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.late-mat",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not have an optimizer-level rowid late-materialization rewrite (Parquet late materialization is handled inside the reader/filter pushdown rather than as a join rewrite).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.unused-cte",
+      "support": "partial",
+      "name": "OptimizeProjections::optimize_materialized_cte",
+      "where": [
+        "datafusion/optimizer/src/optimize_projections/mod.rs:optimize_materialized_cte"
+      ],
+      "summary": "Prunes unused output columns of `MaterializedCte` nodes based on the union of columns required across all CTE scan consumers; inlined CTEs are pruned naturally by `OptimizeProjections`.",
+      "conditions": "Applies to `LogicalPlan::MaterializedCte`.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.expr-pushdown",
+      "support": "full",
+      "name": "ExtractLeafExpressions / PushDownLeafProjections / Physical ProjectionPushdown",
+      "where": [
+        "datafusion/optimizer/src/extract_leaf_expressions.rs:ExtractLeafExpressions",
+        "datafusion/optimizer/src/extract_leaf_expressions.rs:PushDownLeafProjections",
+        "datafusion/physical-optimizer/src/projection_pushdown.rs:try_split_leaf_projection"
+      ],
+      "summary": "Two-pass logical pipeline that extracts cheap leaf expressions (such as struct field access `user['status']` or `ExpressionPlacement::MoveTowardsLeafNodes` UDFs) and pushes pure extraction projections down toward scans so sources like Parquet read only the needed leaf fields.",
+      "conditions": "Respects volatility (`would_duplicate_volatile`) and takes precedence over `PushDownFilter` at scan boundaries.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT user['status'] FROM events JOIN dim ON events.id = dim.id;\n-- after\n-- Projection(user['status'] AS __datafusion_extracted_1) pushed below Join onto events scan"
+    },
+    {
+      "id": "proj.nested-field-prune",
+      "support": "full",
+      "name": "ExtractLeafExpressions / PushDownLeafProjections",
+      "where": [
+        "datafusion/optimizer/src/extract_leaf_expressions.rs:ExtractLeafExpressions",
+        "datafusion/optimizer/src/extract_leaf_expressions.rs:PushDownLeafProjections",
+        "datafusion/physical-optimizer/src/projection_pushdown.rs:try_split_leaf_projection"
+      ],
+      "summary": "Extracts nested struct field accesses (e.g. `s['a']['b']`) into pure extraction projections and pushes them down to `TableScan`/`DataSourceExec` so Parquet scans prune unread struct subfields.",
+      "conditions": "Triggers for expressions marked leaf-extractable (`has_extractable_expr`).",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT user['name'] FROM t WHERE user['active'] = true;\n-- after\n-- Pushes user['name'] and user['active'] extraction projections to scan"
+    },
+    {
+      "id": "proj.cached-properties",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Graph property caching does not apply; DataFusion operates on columnar Arrow RecordBatches.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.exists-semijoin",
+      "support": "full",
+      "name": "DecorrelatePredicateSubquery",
+      "where": [
+        "datafusion/optimizer/src/decorrelate_predicate_subquery.rs:DecorrelatePredicateSubquery",
+        "datafusion/optimizer/src/decorrelate_predicate_subquery.rs:rewrite_filter_subqueries",
+        "datafusion/optimizer/src/decorrelate.rs:PullUpCorrelatedExpr"
+      ],
+      "summary": "Decorrelates `EXISTS` and `IN` subqueries in filters (and projections via mark joins) into `LeftSemi` joins by pulling up correlated predicates with `PullUpCorrelatedExpr`.",
+      "conditions": "Applies to correlated and uncorrelated `EXISTS` / `IN` subqueries.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT * FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.id = a.id);\n-- after\n-- LeftSemi Join: a.id = b.id"
+    },
+    {
+      "id": "subq.notexists-antijoin",
+      "support": "full",
+      "name": "DecorrelatePredicateSubquery",
+      "where": [
+        "datafusion/optimizer/src/decorrelate_predicate_subquery.rs:DecorrelatePredicateSubquery",
+        "datafusion/optimizer/src/decorrelate_predicate_subquery.rs:in_subquery_value_mark_join"
+      ],
+      "summary": "Decorrelates `NOT EXISTS` into `LeftAnti` joins and `NOT IN` into null-aware anti/mark joins preserving SQL three-valued NULL semantics (`key_may_be_null_in_scope`).",
+      "conditions": "Handles nullable keys via null-aware `LeftAnti` / `LeftMark` joins.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT * FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.id = a.id);\n-- after\n-- LeftAnti Join: a.id = b.id"
+    },
+    {
+      "id": "subq.scalar-decorrelate",
+      "support": "full",
+      "name": "ScalarSubqueryToJoin",
+      "where": [
+        "datafusion/optimizer/src/scalar_subquery_to_join.rs:ScalarSubqueryToJoin",
+        "datafusion/optimizer/src/scalar_subquery_to_join.rs:build_join",
+        "datafusion/optimizer/src/decorrelate.rs:PullUpCorrelatedExpr"
+      ],
+      "summary": "Rewrites correlated and uncorrelated scalar subqueries (including aggregate subqueries) into `Left` or `Inner` joins with grouping on correlated keys, handling the COUNT bug via `UN_MATCHED_ROW_INDICATOR` and `CASE`/`COALESCE`.",
+      "conditions": "Supports aggregate scalar subqueries with count-bug preservation; falls back to error/non-rewrite for unsupported correlated shapes.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT a.id, (SELECT COUNT(*) FROM b WHERE b.a_id = a.id) FROM a;\n-- after\n-- Left Join on a.id = b.a_id with Aggregate(group_by=[b.a_id], count(*)) and COALESCE(..., 0)"
+    },
+    {
+      "id": "subq.lateral-decorrelate",
+      "support": "full",
+      "name": "DecorrelateLateralJoin",
+      "where": [
+        "datafusion/optimizer/src/decorrelate_lateral_join.rs:DecorrelateLateralJoin",
+        "datafusion/optimizer/src/decorrelate_lateral_join.rs:rewrite_internal",
+        "datafusion/optimizer/src/decorrelate.rs:PullUpCorrelatedExpr"
+      ],
+      "summary": "Decorrelates `LATERAL` joins into standard `Inner` or `Left` joins by pulling correlated predicates out of the lateral right-hand side through projections, filters, windows, and aggregates.",
+      "conditions": "Supports `Inner` and `Left` lateral joins whose correlated references can be pulled up by `PullUpCorrelatedExpr`.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.uncorrelated-once",
+      "support": "partial",
+      "name": "ScalarSubqueryToJoin / AggregateStatistics + EliminateConstantJoin",
+      "where": [
+        "datafusion/optimizer/src/scalar_subquery_to_join.rs:ScalarSubqueryToJoin",
+        "datafusion/physical-optimizer/src/aggregate_statistics.rs:AggregateStatistics",
+        "datafusion/physical-optimizer/src/eliminate_constant_join.rs:EliminateConstantJoin"
+      ],
+      "summary": "Uncorrelated scalar subqueries are rewritten into single-row joins (evaluated once on the build side) and, when `AggregateStatistics` resolves the subquery to a literal row, `EliminateConstantJoin` folds the join into a `FilterExec`.",
+      "conditions": "Depends on `ScalarSubqueryToJoin` and optionally `AggregateStatistics`.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.cache",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not have a runtime correlated-subquery memoization cache operator.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.magic-decorrelate",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion decorrelates via `PullUpCorrelatedExpr` rather than Neumann-Kemper magic-set/delim-join pushdown.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.any-all",
+      "support": "full",
+      "name": "RewriteSetComparison",
+      "where": [
+        "datafusion/optimizer/src/rewrite_set_comparison.rs:RewriteSetComparison",
+        "datafusion/optimizer/src/rewrite_set_comparison.rs:rewrite_set_comparison",
+        "datafusion/optimizer/src/rewrite_set_comparison.rs:build_set_comparison_subquery"
+      ],
+      "summary": "Rewrites quantified subquery comparisons (`= ANY`, `> ALL`, etc.) into boolean combinations of `EXISTS` subqueries that faithfully preserve SQL three-valued NULL logic, which `DecorrelatePredicateSubquery` then converts into semi/anti/mark joins.",
+      "conditions": "Runs first in the logical `Optimizer` pipeline.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT * FROM t WHERE a > ALL (SELECT b FROM s);\n-- after\n-- Rewritten to NOT EXISTS (... WHERE NOT (a > b) OR ...) -> LeftAnti/Mark Join"
+    },
+    {
+      "id": "subq.exists-limit",
+      "support": "partial",
+      "name": "DecorrelatePredicateSubquery",
+      "where": [
+        "datafusion/optimizer/src/decorrelate_predicate_subquery.rs:DecorrelatePredicateSubquery"
+      ],
+      "summary": "Rewrites `EXISTS` into a `LeftSemi`/`LeftMark` join whose physical hash join short-circuits on the first probe match per left row; does not explicitly strip arbitrary `ORDER BY`/`LIMIT` inside `EXISTS`.",
+      "conditions": "Applies to decorrelated `EXISTS` subqueries.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.mark-join",
+      "support": "full",
+      "name": "DecorrelatePredicateSubquery::mark_join",
+      "where": [
+        "datafusion/optimizer/src/decorrelate_predicate_subquery.rs:mark_join",
+        "datafusion/optimizer/src/decorrelate_predicate_subquery.rs:in_subquery_value_mark_join"
+      ],
+      "summary": "Unnests disjunctive `EXISTS`/`IN` predicates (e.g. `WHERE EXISTS(...) OR x > 5`) and projection subqueries using `LeftMark` joins that attach a boolean match column without filtering rows.",
+      "conditions": "Used whenever a predicate subquery appears inside `OR`, `CASE`, `NOT`, or a `Projection`.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT * FROM a WHERE a.x = 1 OR EXISTS (SELECT 1 FROM b WHERE b.id = a.id);\n-- after\n-- Filter(a.x = 1 OR __mark) -> LeftMark Join(a.id = b.id)"
+    },
+    {
+      "id": "subq.unnest-uncollect",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion has a `LogicalPlan::Unnest` operator but no correlated UNNEST/Uncollect decorrelation rule.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.checked-output",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No output-contract checked subquery rewriter.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.delim-elim",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not generate DelimJoin nodes.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.batched-apply",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not have a batched-apply correlated execution operator.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.or-apply-multiplexer",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Disjunctive subqueries are lowered to `LeftMark` joins rather than an Or-Apply multiplexer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.correlate-topn-to-rank",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No correlated ORDER BY/LIMIT subquery-to-Rank rewrite.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-table-pullout",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "MySQL-specific semijoin table pullout strategy; DataFusion uses `LeftSemi` hash joins.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-firstmatch",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "MySQL-specific semijoin strategy.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-loosescan",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "MySQL-specific semijoin strategy.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-dupsweedout",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "MySQL-specific semijoin strategy.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-materialization",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "MySQL-specific semijoin strategy; DataFusion materializes the build side of `HashJoinExec(LeftSemi)`.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.in-to-exists",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion lowers `IN` subqueries directly to `LeftSemi`/`LeftMark` joins rather than correlated `EXISTS`.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.mat-vs-exists",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "MySQL-specific cost choice between subquery materialization and IN-to-EXISTS.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.table-to-derived",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "MySQL-specific table subquery rewrite.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.hashed-subplan",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "PostgreSQL-specific hashed SubPlan; DataFusion uses `LeftSemi`/`LeftAnti`/`LeftMark` hash joins.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.view",
+      "support": "full",
+      "name": "View inlining (LogicalPlanBuilder / SubqueryAlias)",
+      "where": [
+        "datafusion/optimizer/src/optimize_projections/mod.rs:OptimizeProjections",
+        "datafusion/optimizer/src/push_down_filter.rs:PushDownFilter"
+      ],
+      "summary": "Views and derived tables are expanded inline as `SubqueryAlias` subtrees in the logical plan, allowing all logical rules (`PushDownFilter`, `OptimizeProjections`, `EliminateJoin`) to optimize straight across them.",
+      "conditions": "Always inlined for logical views and derived tables.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.cte-inline",
+      "support": "partial",
+      "name": "MaterializedCtePlan / CTE inlining",
+      "where": [
+        "datafusion/optimizer/src/optimizer.rs:map_children_mut",
+        "datafusion/optimizer/src/optimize_projections/mod.rs:optimize_materialized_cte"
+      ],
+      "summary": "Non-recursive CTEs are inlined by default during SQL planning; explicit or planned `MaterializedCtePlan` nodes are preserved and column-pruned across consumers, though there is no cost-based automatic inline-vs-materialize heuristic in the optimizer crate.",
+      "conditions": "Inlining is the default; `MaterializedCtePlan` is preserved when present.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.setop-flatten",
+      "support": "full",
+      "name": "OptimizeUnions",
+      "where": [
+        "datafusion/optimizer/src/optimize_unions.rs:OptimizeUnions",
+        "datafusion/optimizer/src/optimize_unions.rs:extract_plans_from_union"
+      ],
+      "summary": "Flattens nested `Union` nodes (including `UNION DISTINCT` wrapped in `Distinct`) into a single multi-input `Union`, and removes single-input `Union` wrappers.",
+      "conditions": "Applies to `LogicalPlan::Union` and `LogicalPlan::Distinct(Union)`.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\n(SELECT a FROM t1 UNION ALL SELECT a FROM t2) UNION ALL SELECT a FROM t3;\n-- after\n-- Single Union(t1, t2, t3)"
+    },
+    {
+      "id": "merge.cte-reuse",
+      "support": "partial",
+      "name": "MaterializedCtePlan / MaterializedCteExec",
+      "where": [
+        "datafusion/optimizer/src/optimize_projections/mod.rs:optimize_materialized_cte",
+        "datafusion/physical-optimizer/src/topk_aggregation.rs:TopKAggregation"
+      ],
+      "summary": "Supports sharing a single materialized CTE across multiple scan references via `MaterializedCtePlan` / `MaterializedCteExec`, with projection pruning across all consumers.",
+      "conditions": "Active when a plan contains `MaterializedCtePlan`.",
+      "default": "config / planner-driven",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.sql-function-inline",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not have a SQL-language function inlining optimizer rule.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.elim-fk",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not track foreign-key referential integrity constraints to eliminate inner joins.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.elim-outer-unique",
+      "support": "full",
+      "name": "EliminateJoin",
+      "where": [
+        "datafusion/optimizer/src/eliminate_join.rs:EliminateJoin",
+        "datafusion/optimizer/src/eliminate_join.rs:rewritten_join_type",
+        "datafusion/optimizer/src/eliminate_join.rs:side_unique_on_join"
+      ],
+      "summary": "Eliminates `LEFT` (or `RIGHT`) outer joins completely when none of the non-preserved side's columns are live above the join and either functional dependencies prove the non-preserved side is unique on the join keys (`side_unique_on_join`) or ancestors are duplicate-insensitive (`DISTINCT`, `MIN`/`MAX`).",
+      "conditions": "Requires repeatable join predicates and unused non-preserved side columns.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before (b.id is unique)\nSELECT a.* FROM a LEFT JOIN b ON a.id = b.id;\n-- after\nSELECT a.* FROM a;"
+    },
+    {
+      "id": "join.elim-self",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not have a self-join elimination rule.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.outer-to-inner",
+      "support": "full",
+      "name": "EliminateOuterJoin",
+      "where": [
+        "datafusion/optimizer/src/eliminate_outer_join.rs:EliminateOuterJoin",
+        "datafusion/optimizer/src/eliminate_outer_join.rs:try_simplify_join",
+        "datafusion/optimizer/src/eliminate_outer_join.rs:extract_null_rejecting_sides"
+      ],
+      "summary": "Rewrites `LEFT` or `RIGHT` outer joins into `INNER` joins when a downstream `Filter` (even through intermediate projections) rejects NULL-extended rows from the nullable side.",
+      "conditions": "Checks `is_restrict_null_predicate` on predicates referencing the nullable join side.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT * FROM a LEFT JOIN b ON a.id = b.id WHERE b.x > 10;\n-- after\nSELECT * FROM a INNER JOIN b ON a.id = b.id WHERE b.x > 10;"
+    },
+    {
+      "id": "join.full-to-left",
+      "support": "full",
+      "name": "EliminateOuterJoin",
+      "where": [
+        "datafusion/optimizer/src/eliminate_outer_join.rs:EliminateOuterJoin",
+        "datafusion/optimizer/src/eliminate_outer_join.rs:eliminate_outer"
+      ],
+      "summary": "Simplifies `FULL OUTER` joins to `LEFT`, `RIGHT`, or `INNER` joins depending on which sides have null-rejecting downstream filters (`NullRejectingSides`).",
+      "conditions": "Runs in `EliminateOuterJoin`.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT * FROM a FULL OUTER JOIN b ON a.id = b.id WHERE a.x IS NOT NULL;\n-- after\nSELECT * FROM a LEFT JOIN b ON a.id = b.id WHERE a.x IS NOT NULL;"
+    },
+    {
+      "id": "join.semi-reduce",
+      "support": "full",
+      "name": "EliminateJoin",
+      "where": [
+        "datafusion/optimizer/src/eliminate_join.rs:EliminateJoin",
+        "datafusion/optimizer/src/eliminate_join.rs:rewritten_join_type"
+      ],
+      "summary": "Rewrites an `INNER` join `L ⋈ R` into `LeftSemi` (or `RightSemi`) when none of R's columns are referenced above the join and either R is provably unique on the join keys via functional dependencies or all ancestors are duplicate-insensitive.",
+      "conditions": "Requires repeatable join predicates and no live columns from the eliminated output side.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before (b.id is unique or under DISTINCT)\nSELECT DISTINCT a.id FROM a INNER JOIN b ON a.id = b.id;\n-- after\n-- LeftSemi Join: a.id = b.id"
+    },
+    {
+      "id": "join.empty-prune",
+      "support": "full",
+      "name": "PropagateEmptyRelation / EliminateJoin",
+      "where": [
+        "datafusion/optimizer/src/propagate_empty_relation.rs:PropagateEmptyRelation",
+        "datafusion/optimizer/src/propagate_empty_relation.rs:binary_plan_children_is_empty",
+        "datafusion/optimizer/src/eliminate_join.rs:EliminateJoin"
+      ],
+      "summary": "Propagates `EmptyRelation` through joins (collapsing INNER/SEMI to empty, converting LEFT/RIGHT/FULL outer joins with an empty side into null-padded projections of the non-empty side), unions, projections, filters, sorts, limits, and grouped aggregates; `EliminateJoin` also collapses always-false inner joins to `EmptyRelation`.",
+      "conditions": "Runs in fixed-point logical `Optimizer`.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT * FROM a INNER JOIN b ON false;\n-- after\nEmptyRelation"
+    },
+    {
+      "id": "join.cross-to-inner",
+      "support": "full",
+      "name": "EliminateCrossJoin / ExtractEquijoinPredicate",
+      "where": [
+        "datafusion/optimizer/src/eliminate_cross_join.rs:EliminateCrossJoin",
+        "datafusion/optimizer/src/eliminate_cross_join.rs:find_inner_join",
+        "datafusion/optimizer/src/extract_equijoin_predicate.rs:ExtractEquijoinPredicate"
+      ],
+      "summary": "Flattens trees of `CrossJoin` and `Inner` joins, extracts equality join predicates from enclosing `Filter`s, and rewrites cross joins into `Inner` equi-joins; `ExtractEquijoinPredicate` splits `Join::filter` into `Join::on` equijoin keys and residual filters.",
+      "conditions": "Applies to `CrossJoin` and `Inner` joins with join predicates in an ancestor `Filter`.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT * FROM a CROSS JOIN b WHERE a.id = b.id;\n-- after\nSELECT * FROM a INNER JOIN b ON a.id = b.id;"
+    },
+    {
+      "id": "join.redundant-distinct",
+      "support": "partial",
+      "name": "EliminateJoin (duplicate_insensitive tracking)",
+      "where": [
+        "datafusion/optimizer/src/eliminate_join.rs:EliminateJoin",
+        "datafusion/optimizer/src/eliminate_join.rs:child_duplicate_insensitivity"
+      ],
+      "summary": "Uses duplicate-insensitivity context from `DISTINCT` and `Aggregate` ancestors to simplify joins (inner->semi, outer->eliminated), but does not drop `DISTINCT` above joins using uniqueness propagation.",
+      "conditions": "Operates top-down in `EliminateJoin`.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.single-row-values",
+      "support": "full",
+      "name": "EliminateConstantJoin",
+      "where": [
+        "datafusion/physical-optimizer/src/eliminate_constant_join.rs:EliminateConstantJoin",
+        "datafusion/physical-optimizer/src/eliminate_constant_join.rs:eliminate"
+      ],
+      "summary": "Rewrites an inner `NestedLoopJoinExec` or `CrossJoinExec` whose one input provably emits a single row of literals (e.g. after `AggregateStatistics` folds a scalar subquery into `PlaceholderRowExec`) into a `FilterExec` + `ProjectionExec` over the other input, preserving its ordering and partitioning.",
+      "conditions": "Inner join without lambdas where one side is a constant single-row projection over `PlaceholderRowExec`.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nNestedLoopJoin(e.ts < l.first_ts)\n  DataSourceExec(events)\n  Projection(lit(100) AS first_ts) -> PlaceholderRowExec\n-- after\nProjection(...) -> FilterExec(e.ts < 100) -> DataSourceExec(events)"
+    },
+    {
+      "id": "join.self-join-to-aggregate",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not rewrite inequality self-joins into GROUP BY HAVING min<>max.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.const-table",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not probe unique indexes at plan time to extract const tables (see `EliminateConstantJoin` for literal-row joins).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.inner-unique",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not have a dedicated single-match unique-inner join execution mode beyond `LeftSemi` rewrite.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.dp",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion has no dynamic-programming (DPsize/DPccp/DPhyp) multi-way join enumerator.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.greedy",
+      "support": "partial",
+      "name": "EliminateCrossJoin (join input reordering)",
+      "where": [
+        "datafusion/optimizer/src/eliminate_cross_join.rs:EliminateCrossJoin",
+        "datafusion/optimizer/src/eliminate_cross_join.rs:find_inner_join"
+      ],
+      "summary": "Greedily pairs flattened `CrossJoin`/`Inner` join inputs that share equality predicates to eliminate cross products, without a general cardinality-costed greedy multi-way join orderer.",
+      "conditions": "Triggered when cross joins or reorderable inner joins sit beneath a filter with join predicates.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.genetic",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion has no randomized or genetic join-order search.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.outer-reorder",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not reorder outer/semi/anti joins across each other (only swaps left/right inputs of a single binary join in `JoinSelection`).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.bushy",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not explore bushy join trees beyond preserving the user's SQL join structure.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.cardinality",
+      "support": "partial",
+      "name": "JoinSelection::should_swap_join_order",
+      "where": [
+        "datafusion/physical-optimizer/src/join_selection.rs:should_swap_join_order",
+        "datafusion/physical-optimizer/src/join_selection.rs:get_stats"
+      ],
+      "summary": "Uses table/operator `Statistics` (`total_byte_size`, falling back to `num_rows`) via `StatisticsRegistry` to choose the smaller build side and `CollectLeft` vs. `Partitioned` mode for individual binary joins, but does not drive multi-way join ordering.",
+      "conditions": "Controlled by `datafusion.optimizer.join_reordering`.",
+      "default": "config: datafusion.optimizer.join_reordering (default: true)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.hints",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion has no SQL join-order hint syntax (users control join order via SQL structure or disabling `join_reordering`).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.graph-simplify",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not build or simplify a join hypergraph.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.join-algo",
+      "support": "partial",
+      "name": "JoinSelection (HashJoin / SymmetricHashJoin / NestedLoopJoin / CrossJoin)",
+      "where": [
+        "datafusion/physical-optimizer/src/join_selection.rs:JoinSelection",
+        "datafusion/physical-optimizer/src/join_selection.rs:hash_join_convert_symmetric_subrule",
+        "datafusion/physical-optimizer/src/join_selection.rs:statistical_join_selection_subrule"
+      ],
+      "summary": "Selects `HashJoinExec` (`CollectLeft` vs `Partitioned`) for equijoins, `NestedLoopJoinExec`/`CrossJoinExec` for non-equijoins, `SortMergeJoinExec` when configured (`prefer_hash_join = false`), and automatically converts `HashJoinExec` into `SymmetricHashJoinExec` when both inputs are unbounded streams.",
+      "conditions": "Rule- and threshold-based rather than full cost-based selection between hash and sort-merge.",
+      "default": "always (config: datafusion.optimizer.prefer_hash_join)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.build-side",
+      "support": "full",
+      "name": "JoinSelection::hash_join_swap_subrule",
+      "where": [
+        "datafusion/physical-optimizer/src/join_selection.rs:should_swap_join_order",
+        "datafusion/physical-optimizer/src/join_selection.rs:hash_join_swap_subrule",
+        "datafusion/physical-optimizer/src/join_selection.rs:swap_join_according_to_unboundedness"
+      ],
+      "summary": "Swaps left (build) and right (probe) inputs of `HashJoinExec` (and `NestedLoopJoinExec`/`CrossJoinExec`) so the smaller side by `total_byte_size` (or `num_rows`) is on the build side, and also swaps when needed to put a bounded input on the build side of an unbounded probe stream.",
+      "conditions": "Checks `can_swap_hash_join` and preserves satisfied output orderings (`keep_satisfied_requirements`).",
+      "default": "always (config: datafusion.optimizer.join_reordering)",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nHashJoinExec(left=big_table, right=small_table)\n-- after\nHashJoinExec(left=small_table, right=big_table, mode=CollectLeft)"
+    },
+    {
+      "id": "phys.runtime-filter",
+      "support": "full",
+      "name": "FilterPushdown(Post) (Dynamic Filter Pushdown)",
+      "where": [
+        "datafusion/physical-optimizer/src/filter_pushdown.rs:FilterPushdown",
+        "datafusion/physical-optimizer/src/optimizer.rs:PhysicalOptimizer"
+      ],
+      "summary": "Post-optimization `FilterPushdown(Post)` (`FilterPushdown::new_post_optimization()`) pushes dynamic runtime filters created by `SortExec` (Top-K boundary filter) and `HashJoinExec` (build-side min/max / key filters) down into `DataSourceExec` scans once plan references have stabilized.",
+      "conditions": "Runs as the final rule in `PhysicalOptimizer` so dynamic filter `Arc` references are not invalidated by later plan rewrites.",
+      "default": "always (config: datafusion.optimizer.enable_dynamic_filter_pushdown)",
+      "notes": "",
+      "verified": true,
+      "example": "-- TopK SortExec publishes a dynamic boundary filter pushed into DataSourceExec\n-- Parquet skips row groups and pages outside the current Top-K threshold"
+    },
+    {
+      "id": "phys.partitionwise",
+      "support": "full",
+      "name": "EnsureRequirements (distribution satisfaction & join-key reordering)",
+      "where": [
+        "datafusion/physical-optimizer/src/ensure_requirements/mod.rs:EnsureRequirements",
+        "datafusion/physical-optimizer/src/ensure_requirements/enforce_distribution.rs:reorder_partitioned_join_keys",
+        "datafusion/physical-optimizer/src/ensure_requirements/enforce_distribution.rs:reorder_aggregate_keys"
+      ],
+      "summary": "Avoids inserting `RepartitionExec` when inputs already satisfy `HashPartitioned` requirements for joins or aggregates, and reorders join/aggregate keys (`reorder_join_keys_to_inputs`, `reorder_aggregate_keys`) to match existing input partitioning.",
+      "conditions": "Uses `EquivalenceProperties` and `Partitioning` satisfaction checks.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.bka-mrr",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion has no B-tree index Batched Key Access or Multi-Range Read operator.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.memoize",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion has no parameterized inner-side Memoize operator.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.parallel",
+      "support": "full",
+      "name": "EnsureRequirements (RoundRobin/Hash Repartition & parallelize_sorts)",
+      "where": [
+        "datafusion/physical-optimizer/src/ensure_requirements/mod.rs:EnsureRequirements",
+        "datafusion/physical-optimizer/src/ensure_requirements/enforce_sorting/mod.rs:parallelize_sorts"
+      ],
+      "summary": "Automatically inserts `RepartitionExec(RoundRobinBatch)` to scale single- or low-partition scans up to `target_partitions` for parallel execution, and parallelizes global sorts into per-partition `SortExec(preserve_partitioning=true)` + `SortPreservingMergeExec`.",
+      "conditions": "Controlled by `datafusion.execution.target_partitions` and `repartition_*` flags.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSortExec(a DESC) -> CoalescePartitionsExec -> MultiPartitionScan\n-- after\nSortPreservingMergeExec(a DESC) -> SortExec(a DESC, preserve_partitioning=true) -> MultiPartitionScan"
+    },
+    {
+      "id": "phys.adaptive",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not perform mid-query adaptive re-optimization or runtime join-strategy switching (only dynamic runtime filters).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.vectorize",
+      "support": "full",
+      "name": "Arrow columnar vectorized execution",
+      "where": [
+        "datafusion/physical-optimizer/src/optimizer.rs:PhysicalOptimizer"
+      ],
+      "summary": "All physical operators execute natively over Apache Arrow `RecordBatch` columnar vectors; there is no row-at-a-time fallback or LLVM/JIT codegen mode to choose between.",
+      "conditions": "Inherent to the entire `ExecutionPlan` engine.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.factorized-rows",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion uses flat/nested Arrow RecordBatches rather than factorized join-output representation.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.distribution",
+      "support": "full",
+      "name": "EnsureRequirements / JoinSelection (CollectLeft vs Partitioned)",
+      "where": [
+        "datafusion/physical-optimizer/src/ensure_requirements/mod.rs:EnsureRequirements",
+        "datafusion/physical-optimizer/src/ensure_requirements/enforce_distribution.rs:adjust_input_keys_ordering",
+        "datafusion/physical-optimizer/src/join_selection.rs:try_collect_left",
+        "datafusion/physical-optimizer/src/join_selection.rs:partitioned_hash_join"
+      ],
+      "summary": "Chooses between broadcast/collect-left (`CollectLeft`, thresholded by `hash_join_single_partition_threshold`) and hash-partitioned (`Partitioned`) joins, places `RepartitionExec` / `CoalescePartitionsExec` / `SortPreservingMergeExec` in a single idempotent pass, and avoids redundant shuffles via `EquivalenceProperties`.",
+      "conditions": "Unified with sorting in `EnsureRequirements` Phase 2.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.perfect-hash-agg",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion uses `GroupsAccumulator` with Arrow row/hash tables rather than a separate perfect-hash-array aggregate operator.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.perfect-hash-join",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion uses a general vectorized hash table in `HashJoinExec` rather than a dense perfect-hash-table specialization.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.inequality-join",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Non-equijoins execute via `NestedLoopJoinExec`; there is no IEJoin or piecewise merge join operator.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.asof-join",
+      "support": "partial",
+      "name": "LogicalPlan::AsOfJoin",
+      "where": [
+        "datafusion/optimizer/src/optimizer.rs:map_children_mut"
+      ],
+      "summary": "Supports `LogicalPlan::AsOfJoin` as a first-class plan node handled by the optimizer's tree traversal, though specialized physical ASOF join optimizations live outside the optimizer crates.",
+      "conditions": "Present in `LogicalPlan::AsOfJoin`.",
+      "default": "always",
+      "notes": "Physical AsOfJoinExec implementation lives in datafusion-physical-plan outside the sparse checkout.",
+      "verified": true
+    },
+    {
+      "id": "phys.compressed-materialization",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not have a DuckDB-style compressed materialization pass for sort/hash payloads.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.stats-range-partitioning",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not insert statistics-driven range partitioning exchanges.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.multiple-input",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion executes binary/unary operator trees without Flink-style multiple-input operator fusion.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.deadlock-breakup",
+      "support": "partial",
+      "name": "SanityCheckPlan / JoinSelection (unbounded pipeline checking)",
+      "where": [
+        "datafusion/physical-optimizer/src/sanity_checker.rs:SanityCheckPlan",
+        "datafusion/physical-optimizer/src/sanity_checker.rs:check_finiteness_requirements",
+        "datafusion/physical-optimizer/src/join_selection.rs:hash_join_convert_symmetric_subrule"
+      ],
+      "summary": "Detects pipeline-breaking operators over infinite/unbounded streams via `SanityCheckPlan` and converts blocking hash joins into `SymmetricHashJoinExec` (and order-breaking operators into order-preserving variants), rather than breaking up multi-path DAG deadlocks.",
+      "conditions": "Applies when inputs have `Boundedness::Unbounded`.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.async-udf",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not have an optimizer pass isolating async UDFs into separate operators.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.secondary-engine",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not have a secondary-engine offload optimizer pass.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.hash-skew",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion has no runtime hash-join skew bucket splitting.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.materialize-inner",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not insert explicit Materialize nodes on rescanned nested-loop inner sides.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.eager",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not push partial aggregations below joins (eager aggregation).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.pullup",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not pull aggregations above joins.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.two-phase",
+      "support": "full",
+      "name": "Partial/Final AggregateExec & CombinePartialFinalAggregate",
+      "where": [
+        "datafusion/physical-optimizer/src/combine_partial_final_agg.rs:CombinePartialFinalAggregate",
+        "datafusion/physical-optimizer/src/ensure_requirements/mod.rs:EnsureRequirements"
+      ],
+      "summary": "Plans grouped and ungrouped aggregates as two-phase `Partial` + `Final` `AggregateExec` pairs separated by hash/single repartitioning in `EnsureRequirements`, and merges them back into a single `Single` aggregate via `CombinePartialFinalAggregate` when no exchange is needed between them.",
+      "conditions": "Two-phase is default; collapsed when `Partial` is already directly under `Final` after distribution enforcement.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- When input is already partitioned by group key:\nAggregateExec(Final) -> AggregateExec(Partial)  ==>  AggregateExec(Single)"
+    },
+    {
+      "id": "agg.distinct-split",
+      "support": "full",
+      "name": "SingleDistinctToGroupBy",
+      "where": [
+        "datafusion/optimizer/src/single_distinct_to_groupby.rs:SingleDistinctToGroupBy"
+      ],
+      "summary": "Rewrites single-distinct aggregates (e.g. `SELECT a, COUNT(DISTINCT b) FROM t GROUP BY a`) into a two-stage `GROUP BY` plan (`Aggregate(group_by=[a, b])` followed by `Aggregate(group_by=[a], count(b))`) so both stages execute in parallel with partial/final hash aggregation.",
+      "conditions": "Applies when all DISTINCT aggregates share the same distinct expression set and no grouping sets are present.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT a, COUNT(DISTINCT b) FROM t GROUP BY a;\n-- after\nSELECT a, COUNT(alias1) FROM (SELECT a, b AS alias1 FROM t GROUP BY a, b) GROUP BY a;"
+    },
+    {
+      "id": "agg.groupby-reduce",
+      "support": "full",
+      "name": "EliminateGroupByConstant (functional redundancy)",
+      "where": [
+        "datafusion/optimizer/src/eliminate_group_by_constant.rs:EliminateGroupByConstant",
+        "datafusion/optimizer/src/eliminate_group_by_constant.rs:is_redundant_group_expr",
+        "datafusion/optimizer/src/eliminate_group_by_constant.rs:is_deterministic_of"
+      ],
+      "summary": "Removes `GROUP BY` expressions that are deterministic functions of bare columns already present in `GROUP BY` (e.g. `GROUP BY a, a + 1` -> `GROUP BY a`), restoring them via a `Projection` above the aggregate.",
+      "conditions": "Also eliminates duplicate grouping expressions via `EliminateDuplicatedExpr`; keeps at least one grouping key.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT a, a + 1, SUM(b) FROM t GROUP BY a, a + 1;\n-- after\n-- Projection(a, a + 1, SUM(b)) -> Aggregate(group_by=[a], aggr=[SUM(b)])"
+    },
+    {
+      "id": "agg.groupby-elim",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not eliminate `GROUP BY` / `DISTINCT` entirely when input is already proven unique.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.minmax-index",
+      "support": "full",
+      "name": "AggregateStatistics",
+      "where": [
+        "datafusion/physical-optimizer/src/aggregate_statistics.rs:AggregateStatistics",
+        "datafusion/physical-optimizer/src/aggregate_statistics.rs:take_optimizable_value_from_statistics"
+      ],
+      "summary": "Answers ungrouped aggregates (`COUNT(*)`, `COUNT(col)`, `MIN(col)`, `MAX(col)`) directly from exact table/file `Statistics` without scanning data, replacing the aggregate with literal projections over `PlaceholderRowExec`.",
+      "conditions": "Requires `Precision::Exact` statistics on the scan and all aggregate expressions in the node to be resolvable from statistics.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT COUNT(*), MIN(ts) FROM parquet_table;\n-- after\nProjectionExec(lit(1000000), lit(2024-01-01)) -> PlaceholderRowExec"
+    },
+    {
+      "id": "agg.reuse",
+      "support": "full",
+      "name": "EliminateDuplicatedExpr / CommonSubexprEliminate",
+      "where": [
+        "datafusion/optimizer/src/eliminate_duplicated_expr.rs:EliminateDuplicatedExpr",
+        "datafusion/optimizer/src/common_subexpr_eliminate.rs:CommonSubexprEliminate",
+        "datafusion/optimizer/src/optimize_projections/mod.rs:OptimizeProjections"
+      ],
+      "summary": "Deduplicates identical aggregate expressions via `CommonSubexprEliminate` and `EliminateDuplicatedExpr`, and prunes unused aggregate expressions in `OptimizeProjections`.",
+      "conditions": "Runs in the logical `Optimizer`.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-to-groupby",
+      "support": "full",
+      "name": "ReplaceDistinctWithAggregate",
+      "where": [
+        "datafusion/optimizer/src/replace_distinct_aggregate.rs:ReplaceDistinctWithAggregate"
+      ],
+      "summary": "Rewrites `SELECT DISTINCT a, b` into `Aggregate(group_by=[a, b], aggr=[])` and `SELECT DISTINCT ON (a) a, b ORDER BY a, c` into `Aggregate(group_by=[a], aggr=[first_value(b ORDER BY c)])`.",
+      "conditions": "Applies to `LogicalPlan::Distinct(All | On)`.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT DISTINCT a, b FROM t;\n-- after\nSELECT a, b FROM t GROUP BY a, b;"
+    },
+    {
+      "id": "agg.grouping-sets",
+      "support": "partial",
+      "name": "ResolveGroupingFunction",
+      "where": [
+        "datafusion/optimizer/src/analyzer/resolve_grouping_function.rs:ResolveGroupingFunction",
+        "datafusion/optimizer/src/analyzer/resolve_grouping_function.rs:group_expr_to_bitmap_index"
+      ],
+      "summary": "Resolves `GROUPING(...)` bitmaps over `GROUPING SETS` / `ROLLUP` / `CUBE` during analysis and handles them in `AggregateExec`, without multi-stage rollup cascade splitting.",
+      "conditions": "Runs in `Analyzer` before optimization.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.filter-extract",
+      "support": "partial",
+      "name": "EliminateAggregateDistinct / SimplifyExpressions",
+      "where": [
+        "datafusion/optimizer/src/simplify_expressions/simplify_exprs.rs:SimplifyExpressions",
+        "datafusion/optimizer/src/eliminate_aggregate_distinct.rs:EliminateAggregateDistinct"
+      ],
+      "summary": "Simplifies expressions inside aggregate `FILTER (WHERE ...)` clauses via `SimplifyExpressions`, without extracting conditional `CASE` aggregates into `FILTER` or vice versa.",
+      "conditions": "Always runs on aggregate filter predicates.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.streaming",
+      "support": "full",
+      "name": "OptimizeAggregateOrder / EnsureRequirements (InputOrderMode)",
+      "where": [
+        "datafusion/physical-optimizer/src/update_aggr_exprs.rs:OptimizeAggregateOrder",
+        "datafusion/physical-optimizer/src/update_aggr_exprs.rs:try_convert_aggregate_if_better",
+        "datafusion/physical-optimizer/src/ensure_requirements/enforce_distribution.rs:reorder_aggregate_keys"
+      ],
+      "summary": "Exploits input ordering for `AggregateExec` (switching to `InputOrderMode::Sorted` or `PartiallySorted` for streaming group emission) and rewrites order-sensitive aggregates (`FIRST_VALUE`, `LAST_VALUE`, `ARRAY_AGG`) via `OptimizeAggregateOrder` when input order satisfies or reverses their `ORDER BY`.",
+      "conditions": "Uses `EquivalenceProperties` to check ordering satisfaction on a prefix of `GROUP BY` keys and aggregate `ORDER BY`.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.const-keys",
+      "support": "full",
+      "name": "EliminateGroupByConstant",
+      "where": [
+        "datafusion/optimizer/src/eliminate_group_by_constant.rs:EliminateGroupByConstant"
+      ],
+      "summary": "Removes constant literal expressions from `GROUP BY` and restores them in a `Projection` above the aggregate (preserving at least one key if all keys are constant so empty-input semantics do not change).",
+      "conditions": "Skipped if removing constants would leave zero grouping keys.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT a, 1, SUM(b) FROM t GROUP BY a, 1;\n-- after\n-- Projection(a, 1, SUM(b)) -> Aggregate(group_by=[a], aggr=[SUM(b)])"
+    },
+    {
+      "id": "agg.reduce-functions",
+      "support": "partial",
+      "name": "AggregateUDFImpl::simplify (via SimplifyExpressions)",
+      "where": [
+        "datafusion/optimizer/src/simplify_expressions/simplify_exprs.rs:SimplifyExpressions"
+      ],
+      "summary": "Delegates aggregate function simplification (e.g. decomposing composite aggregates) to `AggregateUDFImpl::simplify` inside `SimplifyExpressions`.",
+      "conditions": "Fires for aggregate UDFs implementing `simplify()`.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.merge-stacked",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not merge two distinct logical stacked aggregates (only physical Partial+Final pairs via `CombinePartialFinalAggregate`).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.measures",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not implement SQL:2023 MEASURES expansion.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.domain-restriction",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not implement costed duplicate-eliminated domain restriction.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.function-rewrite",
+      "support": "full",
+      "name": "rewrite_multiple_linear_aggregates / EliminateAggregateDistinct",
+      "where": [
+        "datafusion/optimizer/src/simplify_expressions/linear_aggregates.rs:rewrite_multiple_linear_aggregates",
+        "datafusion/optimizer/src/eliminate_aggregate_distinct.rs:EliminateAggregateDistinct"
+      ],
+      "summary": "Factors multiple aggregates sharing a linear argument (`SUM(x + 1), SUM(x + 2)` -> `SUM(x) + 1*COUNT(x), SUM(x) + 2*COUNT(x)`) via `AggregateUDFImpl::simplify_expr_op_literal` so CSE merges them, and strips `DISTINCT` from duplicate-insensitive aggregates (`MIN`, `MAX`) via `EliminateAggregateDistinct`.",
+      "conditions": "Linear factoring triggers when >= `DUPLICATE_THRESHOLD` (2) aggregates share the same base expression.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT SUM(x + 1), SUM(x + 2), MIN(DISTINCT y) FROM t;\n-- after\n-- Rewritten to shared SUM(x), COUNT(x) and MIN(y)"
+    },
+    {
+      "id": "agg.scalar-aggregate-merge",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not merge separate sibling scalar-aggregate subplans.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-top-key",
+      "support": "full",
+      "name": "TopKAggregation (Grouped TopK Aggregation)",
+      "where": [
+        "datafusion/physical-optimizer/src/topk_aggregation.rs:TopKAggregation"
+      ],
+      "summary": "Detects `SortExec(fetch=K)` over a grouped `AggregateExec` ordered by an aggregate (e.g. `ORDER BY MAX(ts) DESC LIMIT 10`) and pushes the limit hint `lim=[K]` into `AggregateExec` so it runs `GroupedTopKAggregateStream` with a bounded priority map of at most K groups instead of hashing all groups.",
+      "conditions": "Controlled by `datafusion.optimizer.enable_topk_aggregation` (default: true); requires single sort key on an eligible aggregate.",
+      "default": "always (config: datafusion.optimizer.enable_topk_aggregation)",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT trace_id, MAX(ts) FROM traces GROUP BY trace_id ORDER BY MAX(ts) DESC LIMIT 10;\n-- after\nSortExec(TopK fetch=10) -> AggregateExec(gby=[trace_id], aggr=[max(ts)], lim=[10])"
+    },
+    {
+      "id": "agg.limited-distinct",
+      "support": "full",
+      "name": "LimitedDistinctAggregation",
+      "where": [
+        "datafusion/physical-optimizer/src/limited_distinct_aggregation.rs:LimitedDistinctAggregation"
+      ],
+      "summary": "Pushes a soft group-count limit into both `Partial` and `Final` `AggregateExec` stages for unordered `SELECT DISTINCT ... LIMIT N` (or `GROUP BY` with no aggregate functions) so each stage stops consuming input as soon as N distinct groups are found.",
+      "conditions": "Requires unordered `Limit -> Aggregate(Final) -> Aggregate(Partial)` with no aggregate expressions; controlled by `enable_distinct_aggregation_soft_limit`.",
+      "default": "always (config: datafusion.optimizer.enable_distinct_aggregation_soft_limit)",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nLimit(10) -> Aggregate(Final, a) -> Aggregate(Partial, a)\n-- after\nLimit(10) -> Aggregate(Final, a, soft_limit=10) -> Aggregate(Partial, a, soft_limit=10)"
+    },
+    {
+      "id": "agg.distinct-shared-state",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not share a single distinct hash table across multiple `COUNT(DISTINCT ...)` calls on the same column.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.elim",
+      "support": "full",
+      "name": "EnsureRequirements (enforce_sorting) / PushdownSort",
+      "where": [
+        "datafusion/physical-optimizer/src/ensure_requirements/mod.rs:EnsureRequirements",
+        "datafusion/physical-optimizer/src/ensure_requirements/enforce_sorting/mod.rs:ensure_sorting",
+        "datafusion/physical-optimizer/src/ensure_requirements/enforce_sorting/mod.rs:analyze_immediate_sort_removal",
+        "datafusion/physical-optimizer/src/pushdown_sort.rs:PushdownSort"
+      ],
+      "summary": "Eliminates redundant `SortExec` nodes whenever `EquivalenceProperties` prove the input ordering already satisfies the required ordering, or when `PushdownSort` gets an `Exact` ordering guarantee from the underlying `DataSourceExec`.",
+      "conditions": "Uses equivalence classes, constants, and functional dependencies via `EquivalenceProperties::ordering_satisfy`.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- Input Parquet files already ordered by [a ASC]\nSortExec(a ASC) -> DataSourceExec(output_ordering=[a ASC])\n-- after\nDataSourceExec(output_ordering=[a ASC])"
+    },
+    {
+      "id": "sort.limit-pushdown",
+      "support": "full",
+      "name": "PushDownLimit / Physical LimitPushdown / LimitPushPastWindows",
+      "where": [
+        "datafusion/optimizer/src/push_down_limit.rs:PushDownLimit",
+        "datafusion/optimizer/src/push_down_limit/topk_through_join.rs:push_topk_through_join",
+        "datafusion/optimizer/src/eliminate_limit.rs:EliminateLimit",
+        "datafusion/physical-optimizer/src/limit_pushdown.rs:LimitPushdown",
+        "datafusion/physical-optimizer/src/limit_pushdown_past_window.rs:LimitPushPastWindows"
+      ],
+      "summary": "Pushes `LIMIT`/`OFFSET` through projections, unions, outer/mark joins, and scans; merges nested limits; eliminates `LIMIT 0` (`EliminateLimit`) or exact-row-count limits; pushes `Sort(fetch)` onto the preserved side of LEFT/RIGHT/MARK joins (`push_topk_through_join`); and pushes limits past bounded windows (`LimitPushPastWindows`).",
+      "conditions": "Logical pushdown runs in `PushDownLimit`; physical pushdown absorbs limits into fetch-capable operators (`SortExec`, `SortPreservingMergeExec`, `DataSourceExec`).",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT * FROM a LEFT JOIN b ON a.id = b.id ORDER BY a.ts LIMIT 10;\n-- after\n-- Sort(a.ts, fetch=10) pushed onto left input a as well as kept above join"
+    },
+    {
+      "id": "sort.topn",
+      "support": "full",
+      "name": "PushDownLimit / LimitPushdown (SortExec TopK)",
+      "where": [
+        "datafusion/optimizer/src/push_down_limit.rs:PushDownLimit",
+        "datafusion/physical-optimizer/src/limit_pushdown.rs:LimitPushdown"
+      ],
+      "summary": "Fuses `Limit` + `Sort` into a bounded `SortExec(fetch=skip+fetch)` running an in-memory Top-K heap (`TopK`), which also publishes dynamic boundary filters for `FilterPushdown(Post)`.",
+      "conditions": "Applies whenever `Limit` sits above `Sort`.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nGlobalLimitExec(fetch=10) -> SortExec(a DESC)\n-- after\nSortExec(TopK fetch=10, expr=[a DESC])"
+    },
+    {
+      "id": "sort.incremental",
+      "support": "full",
+      "name": "EnsureRequirements::replace_with_partial_sort",
+      "where": [
+        "datafusion/physical-optimizer/src/ensure_requirements/enforce_sorting/mod.rs:replace_with_partial_sort",
+        "datafusion/physical-optimizer/src/ensure_requirements/mod.rs:EnsureRequirements"
+      ],
+      "summary": "Replaces a full `SortExec` with `PartialSortExec` when the input is already ordered by a non-empty prefix of the required sort keys.",
+      "conditions": "Runs in Phase 3 of `EnsureRequirements`.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- Input ordered by [a ASC], query needs [a ASC, b DESC]\n-- SortExec([a ASC, b DESC])  ==>  PartialSortExec(common_prefix=1, expr=[a ASC, b DESC])"
+    },
+    {
+      "id": "sort.subquery-drop",
+      "support": "partial",
+      "name": "EnsureRequirements (unnecessary sort removal)",
+      "where": [
+        "datafusion/physical-optimizer/src/ensure_requirements/enforce_sorting/mod.rs:remove_corresponding_sort_from_sub_plan",
+        "datafusion/physical-optimizer/src/ensure_requirements/enforce_sorting/mod.rs:analyze_immediate_sort_removal"
+      ],
+      "summary": "Removes `SortExec` nodes whose output ordering is not required by any ancestor (such as an un-limited `ORDER BY` inside a subquery feeding a hash join or aggregate) during physical sorting enforcement.",
+      "conditions": "Preserves sorts that carry a `fetch` (LIMIT) or are needed by `OutputRequirementExec` / parent operators.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.key-reduce",
+      "support": "full",
+      "name": "EliminateDuplicatedExpr / ordering_without_constants",
+      "where": [
+        "datafusion/optimizer/src/eliminate_duplicated_expr.rs:EliminateDuplicatedExpr",
+        "datafusion/physical-optimizer/src/utils.rs:ordering_without_constants"
+      ],
+      "summary": "Removes duplicate sort keys in logical `Sort` (`EliminateDuplicatedExpr`) and strips constant / FD-implied sort keys via `EquivalenceProperties` and `ordering_without_constants` in physical sort enforcement.",
+      "conditions": "Runs in both logical and physical optimizers.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.interesting-orders-fsm",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion uses `EquivalenceProperties` + `EnsureRequirements` rather than a Cascades/FSM interesting-orders state machine.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.ordered-append",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion merges ordered streams with `SortPreservingMergeExec` rather than a range-partitioned Ordered Append.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.union-distinct",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not convert `UNION DISTINCT` to `UNION ALL` by proving branch disjointness.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.intersect-except-join",
+      "support": "partial",
+      "name": "SQL-to-LogicalPlan lowering (LeftSemi / LeftAnti)",
+      "where": [
+        "datafusion/optimizer/src/decorrelate_predicate_subquery.rs:DecorrelatePredicateSubquery"
+      ],
+      "summary": "DataFusion lowers `INTERSECT` and `EXCEPT` to `LeftSemi` and `LeftAnti` joins (with `DISTINCT` for non-ALL variants) during SQL-to-LogicalPlan planning rather than in an optimizer rule.",
+      "conditions": "Always lowered during logical plan construction.",
+      "default": "always",
+      "notes": "Lowering happens in datafusion-sql planner outside the sparse checkout.",
+      "verified": true
+    },
+    {
+      "id": "setop.merge",
+      "support": "full",
+      "name": "OptimizeUnions",
+      "where": [
+        "datafusion/optimizer/src/optimize_unions.rs:OptimizeUnions",
+        "datafusion/optimizer/src/optimize_unions.rs:extract_plans_from_union"
+      ],
+      "summary": "Flattens nested `Union` trees into a single `Union` node and removes redundant single-input `Union` nodes.",
+      "conditions": "Applies to `LogicalPlan::Union` and `Distinct(Union)`.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.agg-pushdown",
+      "support": "partial",
+      "name": "PushDownLimit / OptimizeProjections (Union)",
+      "where": [
+        "datafusion/optimizer/src/push_down_limit.rs:PushDownLimit",
+        "datafusion/optimizer/src/optimize_projections/mod.rs:OptimizeProjections"
+      ],
+      "summary": "Pushes `LIMIT` and column projections into every `Union` branch; does not push partial `Aggregate` below `Union`.",
+      "conditions": "Applies to `LogicalPlan::Union`.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.join-distribute",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not distribute joins over `UNION ALL`.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.to-filter",
+      "support": "full",
+      "name": "UnionsToFilter",
+      "where": [
+        "datafusion/optimizer/src/unions_to_filter.rs:UnionsToFilter",
+        "datafusion/optimizer/src/unions_to_filter.rs:try_rewrite_distinct_union"
+      ],
+      "summary": "Merges `UNION DISTINCT` branches over the same safe table source that differ only in their filter predicates into a single scan with a disjunctive (`OR`) filter followed by `DISTINCT`.",
+      "conditions": "Requires repeatable filters, safe source (`source_is_safe`), and compatible wrapper projections.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT a FROM t WHERE x = 1 UNION SELECT a FROM t WHERE x = 2;\n-- after\nSELECT DISTINCT a FROM t WHERE x = 1 OR x = 2;"
+    },
+    {
+      "id": "setop.union-streaming",
+      "support": "partial",
+      "name": "EnsureRequirements (InterleaveExec / UnionExec)",
+      "where": [
+        "datafusion/physical-optimizer/src/ensure_requirements/mod.rs:EnsureRequirements"
+      ],
+      "summary": "Streams `UnionExec` partitions concurrently without materialization, and converts `InterleaveExec` back to `UnionExec` when needed in `EnsureRequirements` Phase 0.",
+      "conditions": "Inherent to `UnionExec` streaming execution.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.merge",
+      "support": "partial",
+      "name": "EnsureRequirements (shared sort across consecutive windows)",
+      "where": [
+        "datafusion/physical-optimizer/src/ensure_requirements/mod.rs:EnsureRequirements",
+        "datafusion/physical-optimizer/src/ensure_requirements/enforce_sorting/mod.rs:adjust_window_sort_removal"
+      ],
+      "summary": "Shares sorting across consecutive window operators with compatible partition/order specs via `EquivalenceProperties` and `adjust_window_sort_removal`, and eliminates common subexpressions across consecutive windows (`get_consecutive_window_exprs`), though it does not fuse separate `Window` nodes with identical specs into one node in the optimizer.",
+      "conditions": "Logical planner groups identical-spec windows; `EnsureRequirements` avoids redundant sorts between remaining windows.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.topn",
+      "support": "full",
+      "name": "WindowTopN (PartitionedTopKExec)",
+      "where": [
+        "datafusion/physical-optimizer/src/window_topn.rs:WindowTopN",
+        "datafusion/physical-optimizer/src/window_topn.rs:extract_window_limit"
+      ],
+      "summary": "Replaces `FilterExec(rn <= K) -> BoundedWindowAggExec(ROW_NUMBER | RANK | DENSE_RANK)` with `PartitionedTopKExec(fetch=K)` maintaining bounded per-partition top-K heaps instead of sorting the full dataset, removing both the filter and (for single ranking functions) the window operator.",
+      "conditions": "Supports `ROW_NUMBER()`, `RANK()`, and `DENSE_RANK()` with `<= K` / `< K` / `= 1` predicates; `RANK`/`DENSE_RANK` require non-empty `ORDER BY`.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY pk ORDER BY val) rn FROM t) WHERE rn <= 5;\n-- after\nPartitionedTopKExec(fn=row_number, partition_keys=[pk], order_keys=[val], fetch=5)"
+    },
+    {
+      "id": "win.to-agg",
+      "support": "full",
+      "name": "ReplaceFilterTop1",
+      "where": [
+        "datafusion/optimizer/src/replace_filter_top1.rs:ReplaceFilterTop1",
+        "datafusion/optimizer/src/replace_filter_top1.rs:validate_window_input"
+      ],
+      "summary": "Rewrites a top-1 per partition filter `Filter(rn = 1 | rn <= 1 | rn < 2) -> Window(row_number() OVER (PARTITION BY p ORDER BY o))` into an `Aggregate(group_by=[p], aggr=[first_value(col ORDER BY o)...])`, avoiding sorting the entire table.",
+      "conditions": "Requires `row_number()` with `PARTITION BY`; gated behind `datafusion.optimizer.enable_row_number_to_aggregate` (off by default because tie-breaking order may differ from `row_number()`).",
+      "default": "config: datafusion.optimizer.enable_row_number_to_aggregate (default: false)",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY p ORDER BY o DESC) rn FROM t) WHERE rn = 1;\n-- after\n-- Aggregate(group_by=[p], aggr=[first_value(col_i ORDER BY o DESC)])"
+    },
+    {
+      "id": "win.prune",
+      "support": "full",
+      "name": "OptimizeProjections (Window)",
+      "where": [
+        "datafusion/optimizer/src/optimize_projections/mod.rs:OptimizeProjections"
+      ],
+      "summary": "Prunes unused window expressions from `LogicalPlan::Window` and drops the `Window` node entirely if none of its window outputs are referenced.",
+      "conditions": "Runs in `OptimizeProjections`.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.sum-to-sum0",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not rewrite windowed SUM to SUM0 + COUNT.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.join-pushdown",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not push joins below window operators.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.row-number-virtual-column",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not rewrite `ROW_NUMBER() OVER ()` to a scan virtual row-number column.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.frame-optimize",
+      "support": "partial",
+      "name": "TypeCoercion (coerce_window_frame) / LimitPushPastWindows",
+      "where": [
+        "datafusion/optimizer/src/analyzer/type_coercion.rs:coerce_window_frame",
+        "datafusion/physical-optimizer/src/limit_pushdown_past_window.rs:LimitPushPastWindows"
+      ],
+      "summary": "Uses window frame lookahead bounds (`WindowLookahead`) to push `LIMIT` past bounded `BoundedWindowAggExec` nodes (`LimitPushPastWindows`), without rewriting unbounded frame specs into narrower equivalents.",
+      "conditions": "Requires known finite `WindowLookahead`.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.index-scan",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion is a file/table-provider engine with no built-in B-tree index scan selector in the optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.index-only",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion has no covering B-tree index scan.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.bitmap",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion has no bitmap index AND/OR scan.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.skip-scan",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion has no B-tree skip/loose index scan.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.icp",
+      "support": "full",
+      "name": "PushDownFilter / Physical FilterPushdown (DataSourceExec)",
+      "where": [
+        "datafusion/optimizer/src/push_down_filter.rs:PushDownFilter",
+        "datafusion/physical-optimizer/src/filter_pushdown.rs:FilterPushdown"
+      ],
+      "summary": "Pushes both static and dynamic predicates directly into `TableScan` / `DataSourceExec` for storage-level evaluation (e.g. Parquet late-materialized page/row filtering and custom `TableProvider` pushdown).",
+      "conditions": "Negotiated via `TableProvider::supports_filters_pushdown` and `ExecutionPlan::gather_filters_for_pushdown`.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.partition-prune",
+      "support": "partial",
+      "name": "PushDownFilter / Physical FilterPushdown (Hive/listing partition pruning)",
+      "where": [
+        "datafusion/optimizer/src/push_down_filter.rs:PushDownFilter",
+        "datafusion/physical-optimizer/src/filter_pushdown.rs:FilterPushdown"
+      ],
+      "summary": "Pushes static and dynamic filters into `TableScan`/`DataSourceExec`, where listing/Parquet table providers prune Hive-style partition directories and files using the pushed predicates.",
+      "conditions": "Depends on `TableProvider` / `DataSourceExec` partition pruning implementation.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.zonemap",
+      "support": "full",
+      "name": "FilterPushdown (Parquet row-group / page statistics pruning)",
+      "where": [
+        "datafusion/physical-optimizer/src/filter_pushdown.rs:FilterPushdown",
+        "datafusion/physical-optimizer/src/pushdown_sort.rs:PushdownSort"
+      ],
+      "summary": "Pushes static and dynamic (Top-K / HashJoin) filters into `DataSourceExec`, enabling min/max zone-map pruning of Parquet files, row groups, and data pages; `PushdownSort` also uses file min/max statistics to order non-overlapping files.",
+      "conditions": "Enabled by default for Parquet/file data sources with statistics.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.sample",
+      "support": "partial",
+      "name": "simplify_literal (TABLESAMPLE literal folding)",
+      "where": [
+        "datafusion/optimizer/src/simplify_expressions/simplify_literal.rs:parse_literal"
+      ],
+      "summary": "Simplifies static expressions in `TABLESAMPLE` clauses to literals at plan time; DataFusion does not have an approximate-query-processing rewrite.",
+      "conditions": "Applies to `TABLESAMPLE` expressions.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.row-group-reorder",
+      "support": "full",
+      "name": "PushdownSort (statistics-based file sorting & reverse scan)",
+      "where": [
+        "datafusion/physical-optimizer/src/pushdown_sort.rs:PushdownSort",
+        "datafusion/physical-optimizer/src/pushdown_sort.rs:pushdown_sorts"
+      ],
+      "summary": "Pushes `SortExec` requirements down to `DataSourceExec` via `try_pushdown_sort()`, sorting non-overlapping files by min/max statistics, enabling reverse row-group scanning when the required order is reversed, and preserving `fetch` (LIMIT) for early termination.",
+      "conditions": "Returns `Exact` (removing `SortExec`) when source guarantees order, or `Inexact` (keeping `SortExec` with optimized scan order for faster Top-K termination).",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- Files have non-overlapping min/max ranges for ts\nSortExec(ts DESC, fetch=10) -> DataSourceExec\n-- PushdownSort reorders files DESC and enables reverse row-group scan"
+    },
+    {
+      "id": "access.remote-pushdown",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion's core optimizer does not include a remote SQL federation pushdown rule (federation is provided by external extensions).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.agg-pushdown",
+      "support": "partial",
+      "name": "AggregateStatistics",
+      "where": [
+        "datafusion/physical-optimizer/src/aggregate_statistics.rs:AggregateStatistics"
+      ],
+      "summary": "Resolves ungrouped `COUNT`/`MIN`/`MAX` directly from source `Statistics`, but does not push general grouped `Aggregate` nodes into `TableProvider` scans.",
+      "conditions": "Requires `Precision::Exact` statistics.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.derived-keys",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not build auto-indexes on materialized derived tables.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.index-extensions",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion has no InnoDB-style index extensions.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.fulltext",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion has no built-in full-text index scan.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.search-index",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion has no built-in vector/fulltext SEARCH leaf planner.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.constraint-exclusion",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not perform PostgreSQL-style CHECK-constraint partition exclusion.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.partial-index",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion has no partial-index matching.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.tid-scan",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion has no physical row-id (TID) scan.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.mv-rewrite",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion has no materialized-view query rewriting.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.subplan-reuse",
+      "support": "partial",
+      "name": "MaterializedCtePlan",
+      "where": [
+        "datafusion/optimizer/src/optimize_projections/mod.rs:optimize_materialized_cte"
+      ],
+      "summary": "Supports reusing a `MaterializedCtePlan` across multiple CTE references, but has no automatic common-subplan detection or multi-query CSE pass.",
+      "conditions": "Only for explicitly represented `MaterializedCtePlan` nodes.",
+      "default": "planner-driven",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.result-cache",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion has no built-in query result cache in the optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.plan-cache",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not have a prepared-plan cache with generic vs. custom plan selection.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.partial",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion has no continuous/residual partial materialization splitter.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.lattice-tiles",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion has no lattice/star-schema tile rewriting.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.batch-rollup",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable to DataFusion's batch relational optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.sink-coalesce",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion optimizes single queries without multi-query sink coalescing.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.residual-agg-factor",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion has no residual aggregate factoring into sinks.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.param-sink",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion has no parameterized aggregate sinks.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.stream-semijoin",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion has no streaming IVM semi-join materialization.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.scan-reuse-union",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not fuse separate scans of the same table into a single shared scan with projection union (except `UnionsToFilter` for `UNION DISTINCT`).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.semi-naive",
+      "support": "partial",
+      "name": "LogicalPlan::RecursiveQuery",
+      "where": [
+        "datafusion/optimizer/src/optimizer.rs:map_children_mut"
+      ],
+      "summary": "Supports `WITH RECURSIVE` via `LogicalPlan::RecursiveQuery` (static term + recursive term evaluated iteratively), with standard logical rules applied inside both terms.",
+      "conditions": "Recursive term is traversed by `Optimizer` rules.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.pred-pushdown",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not push predicates from above a `RecursiveQuery` into the static and recursive terms.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.magic-sets",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion has no magic-sets rewrite for recursive CTEs.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.reach",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion has no reachability closure rewrite.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.direction",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not choose forward vs. backward recursion direction.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.unroll",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not unroll bounded-depth recursion.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.cycle-elide",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion has no cycle-detection elision pass.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.using-key",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not implement `USING KEY` recursive aggregation.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.late-mat",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion has no late materialization out of recursive CTEs.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.distinct",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion has no endpoint-distinct recursion deduplication rewrite.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.schema-shape-reduce",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion has no schema-shape recursion reduction.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.key-state-join",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not implement `USING KEY` recursion state probing.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.invariant-build-side",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not hoist loop-invariant hash-join build sides out of `RecursiveQuery`.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.anchor",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: Apache DataFusion is a relational columnar engine (not a graph database).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.expand-order",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: Apache DataFusion is a relational columnar engine (not a graph database).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.expand-into",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: Apache DataFusion is a relational columnar engine (not a graph database).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.varlength-prune",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: Apache DataFusion is a relational columnar engine (not a graph database).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.shortest-path",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: Apache DataFusion is a relational columnar engine (not a graph database).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.label-infer",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: Apache DataFusion is a relational columnar engine (not a graph database).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.rel-uniqueness",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: Apache DataFusion is a relational columnar engine (not a graph database).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.count-store",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: Apache DataFusion is a relational columnar engine (not a graph database).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.optional-elim",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: Apache DataFusion is a relational columnar engine (not a graph database).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.eager",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: Apache DataFusion is a relational columnar engine (not a graph database).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.triadic",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: Apache DataFusion is a relational columnar engine (not a graph database).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.filter-into-expand",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: Apache DataFusion is a relational columnar engine (not a graph database).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.matrix-traverse",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: Apache DataFusion is a relational columnar engine (not a graph database).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.or-leaf",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: Apache DataFusion is a relational columnar engine (not a graph database).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.cartesian-to-join",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: Apache DataFusion is a relational columnar engine (not a graph database).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.ordered",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: Apache DataFusion is a relational columnar engine (not a graph database).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.cypher-to-sql",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: Apache DataFusion is a relational columnar engine (not a graph database).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.split-trail",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: Apache DataFusion is a relational columnar engine (not a graph database).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.undirected-union",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: Apache DataFusion is a relational columnar engine (not a graph database).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.edge-multiplicity-collapse",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: Apache DataFusion is a relational columnar engine (not a graph database).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.edge-bind-elide",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: Apache DataFusion is a relational columnar engine (not a graph database).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.path-mat-elide",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: Apache DataFusion is a relational columnar engine (not a graph database).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.anonymous-chain-fuse",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: Apache DataFusion is a relational columnar engine (not a graph database).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.optional-traverse-fuse",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: Apache DataFusion is a relational columnar engine (not a graph database).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.cartesian-index-seek",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: Apache DataFusion is a relational columnar engine (not a graph database).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.id-seek",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: Apache DataFusion is a relational columnar engine (not a graph database).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.redundant-label-check",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: Apache DataFusion is a relational columnar engine (not a graph database).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.varlen-anchor-promotion",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: Apache DataFusion is a relational columnar engine (not a graph database).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.delta-mxm",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: Apache DataFusion is a relational columnar engine (not a graph database).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.degree-lookup",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: Apache DataFusion is a relational columnar engine (not a graph database).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.qpp-to-varexpand",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: Apache DataFusion is a relational columnar engine (not a graph database).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.qpp-boundary-predicates",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: Apache DataFusion is a relational columnar engine (not a graph database).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.label-scan-join",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: Apache DataFusion is a relational columnar engine (not a graph database).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.multi-label-scan",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: Apache DataFusion is a relational columnar engine (not a graph database).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.bfs-depth-reuse",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: Apache DataFusion is a relational columnar engine (not a graph database).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.selective-path-nfa",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: Apache DataFusion is a relational columnar engine (not a graph database).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.shortest-fixed-length",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: Apache DataFusion is a relational columnar engine (not a graph database).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.merge-specialize",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: Apache DataFusion is a relational columnar engine (not a graph database).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.limit-before-count",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: Apache DataFusion is a relational columnar engine (not a graph database).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.collect-distinct",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: Apache DataFusion is a relational columnar engine (not a graph database).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.into-vs-all-heuristic",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: Apache DataFusion is a relational columnar engine (not a graph database).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.tx-batching",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: Apache DataFusion is a relational columnar engine (not a graph database).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.changelog-infer",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.upsert-key",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.minibatch",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.local-global",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.split-distinct",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.window-agg",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.window-join",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.temporal-join",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.dedup",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.topn",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.watermark-pushdown",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.state-ttl",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.multi-join",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.subplan-reuse",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.async-lookup",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.incremental",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.append-only-promotion",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-join-split",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-agg-split",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-salted-agg",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-salted-join",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-salted-distinct",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-salted-minibatch",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.noop-update-filter",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.join-state-prune",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.interval-join-convert",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.dedup-append-fast",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-join-order",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-window-topn",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-preagg-lookup",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-join-ttl",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-distinct-strategy",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-mat-cut",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.multi-query-dag-fusion",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.nondet-time-rewrite",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.fk-join-and-upsert-align",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.monotonic-agg-collapse",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-hybrid-rollup",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.param-sink-lift",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.subq-stream-lower",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.window-tvf-pane-share",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.anti-join-zero-count",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.union-distinct-dedup",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.or-join-to-union",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.temporal-versioned-join",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.changelog-normalize-pushdown",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.ndu-resolve",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.join-state-layout",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.duplicate-changes",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.temporal-sort",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.window-tvf-fusion",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.early-late-fire",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: continuous streaming changelog/watermark/stateful-CDC optimizations do not apply to DataFusion's batch/stateless-stream SQL optimizer.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.histograms",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion `Statistics` track row count, byte size, min/max, null count, and distinct count, without histograms or MCV lists.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.extended-stats",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not collect multi-column correlated statistics (only schema-declared functional dependencies).",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.feedback",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion has no cardinality feedback or runtime statistics reuse across executions.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.framework",
+      "support": "full",
+      "name": "Optimizer (fixed-point logical) + PhysicalOptimizer (single-pass physical)",
+      "where": [
+        "datafusion/optimizer/src/optimizer.rs:Optimizer",
+        "datafusion/optimizer/src/optimizer.rs:rewrite_plan_in_place",
+        "datafusion/optimizer/src/plan_signature.rs:LogicalPlanSignature",
+        "datafusion/physical-optimizer/src/optimizer.rs:PhysicalOptimizer"
+      ],
+      "summary": "Two-tier rule-based framework: fixed-point logical `Optimizer` (up to `max_passes` with `LogicalPlanSignature` cycle/convergence detection, in-place `Arc::make_mut` rewriting, and per-rule invariant verification) followed by a single-pass `PhysicalOptimizer` pipeline and `check_plan_tree_sanity`.",
+      "conditions": "Extensible via `OptimizerRule` and `PhysicalOptimizerRule` traits.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.metadata",
+      "support": "full",
+      "name": "EquivalenceProperties / FunctionalDependencies / PlanProperties / Statistics",
+      "where": [
+        "datafusion/optimizer/src/eliminate_join.rs:side_unique_on_join",
+        "datafusion/physical-optimizer/src/ensure_requirements/mod.rs:EnsureRequirements",
+        "datafusion/physical-optimizer/src/update_aggr_exprs.rs:OptimizeAggregateOrder",
+        "datafusion/physical-optimizer/src/join_selection.rs:get_stats"
+      ],
+      "summary": "Propagates rich plan properties: logical `FunctionalDependencies` (driving `EliminateJoin`) and physical `EquivalenceProperties` (equivalence classes, constants, orderings, FDs), `PlanProperties` (partitioning, boundedness, emission, cooperative scheduling), and `Statistics` via `StatisticsRegistry`.",
+      "conditions": "Computed bottom-up on every `LogicalPlan` schema and `ExecutionPlan`.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.proof",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion verifies optimizer rewrites via runtime invariant checks (`assert_valid_optimization`, `check_plan_tree_sanity`) and snapshot/sqllogictest suites rather than machine-checked formal proofs.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.plan-choice",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion does not perform formal correct-for-every-choice plan selection.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.index-dives",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "DataFusion has no B-tree index dives.",
+      "conditions": "",
+      "default": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.support-functions",
+      "support": "full",
+      "name": "ScalarUDFImpl::simplify / preimage & AggregateUDFImpl::simplify / simplify_expr_op_literal",
+      "where": [
+        "datafusion/optimizer/src/simplify_expressions/udf_preimage.rs:rewrite_with_preimage",
+        "datafusion/optimizer/src/simplify_expressions/linear_aggregates.rs:rewrite_multiple_linear_aggregates",
+        "datafusion/optimizer/src/extract_leaf_expressions.rs:has_extractable_expr",
+        "datafusion/optimizer/src/eliminate_aggregate_distinct.rs:EliminateAggregateDistinct"
+      ],
+      "summary": "UDFs participate directly in optimization via trait hooks: `ScalarUDFImpl::simplify`, `preimage`, `placement` (`ExpressionPlacement::MoveTowardsLeafNodes`), and `AggregateUDFImpl::simplify`, `simplify_expr_op_literal`, `distinct_handling` (`DistinctHandling::Insensitive`), avoiding hardcoded function-name matching.",
+      "conditions": "Works for both built-in functions and user-defined Rust UDFs.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.hash-join-buffering",
+      "support": "full",
+      "name": "HashJoinBuffering",
+      "where": [
+        "datafusion/physical-optimizer/src/hash_join_buffering.rs:HashJoinBuffering"
+      ],
+      "summary": "Inserts a `BufferExec` node with configurable capacity on the probe side of every `HashJoinExec`, allowing the probe pipeline to be eagerly polled concurrently while the build side is still constructing the hash table.",
+      "conditions": "Active when `datafusion.execution.hash_join_buffering_capacity > 0`; avoids stacking duplicate `BufferExec` nodes.",
+      "default": "config: datafusion.execution.hash_join_buffering_capacity",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nHashJoinExec(build, probe)\n-- after\nHashJoinExec(build, BufferExec(capacity) -> probe)"
+    },
+    {
+      "id": "phys.cooperative-scheduling",
+      "support": "full",
+      "name": "EnsureCooperative",
+      "where": [
+        "datafusion/physical-optimizer/src/ensure_coop.rs:EnsureCooperative"
+      ],
+      "summary": "Walks the physical plan across eager-evaluation boundaries and wraps non-cooperative leaf and eager-exchange operators in `CooperativeExec` so CPU-bound Arrow vectorized streams yield cooperatively to the Tokio async executor.",
+      "conditions": "Skips nodes already marked `SchedulingType::Cooperative` or already under a cooperative ancestor within the same eager-evaluation boundary.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- Non-cooperative leaf scan wrapped for Tokio fairness:\nCooperativeExec -> DataSourceExec"
+    },
+    {
+      "id": "phys.output-requirements",
+      "support": "full",
+      "name": "OutputRequirements (add / remove bracketing)",
+      "where": [
+        "datafusion/physical-optimizer/src/output_requirements.rs:OutputRequirements",
+        "datafusion/physical-optimizer/src/output_requirements.rs:OutputRequirementExec"
+      ],
+      "summary": "Brackets the physical optimization pipeline by wrapping the root plan in `OutputRequirementExec` (add mode) to record final output ordering and distribution constraints so intermediate rewrites (like parallelizing scans or removing sorts) cannot silently break global output order, then removes the wrapper (remove mode) after `EnsureRequirements`.",
+      "conditions": "Runs first (add mode) and again after `ProjectionPushdown` (remove mode) in `PhysicalOptimizer`.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- Add mode:\nOutputRequirementExec(order_by=[a ASC], dist=SinglePartition) -> SortExec(a ASC) -> Scan\n-- Remove mode (after EnsureRequirements):\nDataSourceExec(output_ordering=[a ASC])"
+    },
+    {
+      "id": "sort.topk-repartition-pushdown",
+      "support": "full",
+      "name": "TopKRepartition",
+      "where": [
+        "datafusion/physical-optimizer/src/topk_repartition.rs:TopKRepartition"
+      ],
+      "summary": "When a Top-K `SortExec(fetch=K)` sits above `RepartitionExec(Hash(keys))` and the hash partition keys are a prefix of the sort keys, inserts a duplicate `SortExec(fetch=K)` below the hash repartition to shrink shuffled data volume.",
+      "conditions": "Requires `RepartitionExec(Hash)` whose hash expressions are an exact prefix of `SortExec` expressions; controlled by `enable_topk_repartition`.",
+      "default": "always (config: datafusion.optimizer.enable_topk_repartition)",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSortExec(TopK fetch=3, [a ASC, b ASC]) -> RepartitionExec(Hash([a], 4)) -> DataSourceExec\n-- after\nSortExec(TopK fetch=3, [a ASC, b ASC]) -> RepartitionExec(Hash([a], 4)) -> SortExec(TopK fetch=3, [a ASC, b ASC]) -> DataSourceExec"
+    },
+    {
+      "id": "sort.order-preserving-variants",
+      "support": "full",
+      "name": "EnsureRequirements::replace_with_order_preserving_variants",
+      "where": [
+        "datafusion/physical-optimizer/src/ensure_requirements/enforce_sorting/replace_with_order_preserving_variants.rs:replace_with_order_preserving_variants",
+        "datafusion/physical-optimizer/src/ensure_requirements/enforce_sorting/replace_with_order_preserving_variants.rs:plan_with_order_preserving_variants"
+      ],
+      "summary": "Analyzes order-breaking operators (`RepartitionExec`, `CoalescePartitionsExec`) below a `SortExec` and replaces them with order-preserving variants (`SortPreservingRepartitionExec`, `SortPreservingMergeExec`) when doing so eliminates the downstream `SortExec` or makes an unbounded streaming pipeline runnable.",
+      "conditions": "Runs in Phase 3 of `EnsureRequirements`.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSortExec(a ASC) -> CoalescePartitionsExec -> OrderedMultiPartitionScan(a ASC)\n-- after\nSortPreservingMergeExec(a ASC) -> OrderedMultiPartitionScan(a ASC)"
+    },
+    {
+      "id": "access.auto-transient-index",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Automatic transient covering partial B-tree index on base tables optimization identified in the reviewed DataFusion planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.dml-pushdown",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Connector-level DELETE / UPDATE pushdown optimization identified in the reviewed DataFusion planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.inverted-index-scan",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Inverted index scan & inverted join (JSONB / array / trigram / spatial) optimization identified in the reviewed DataFusion planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.join-pushdown",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Connector-level join pushdown optimization identified in the reviewed DataFusion planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.prewhere-pushdown",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching PREWHERE column-first staged filtering optimization identified in the reviewed DataFusion planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.projection-rewrite",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching MergeTree projection routing (normal & aggregate projections) optimization identified in the reviewed DataFusion planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.seek-scan",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching SeekScan adjacent-key probe for IN-list index lookups optimization identified in the reviewed DataFusion planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.table-scan-redirection",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Cross-catalog table scan redirection optimization identified in the reviewed DataFusion planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.topn-pushdown",
+      "support": "partial",
+      "name": "SortPushdown + LimitPushdown (SortExec fetch pushdown)",
+      "where": [
+        "datafusion/physical-optimizer/src/pushdown_sort.rs:SortPushdown",
+        "datafusion/physical-optimizer/src/limit_pushdown.rs:LimitPushdown"
+      ],
+      "summary": "Pushes `SortExec` ordering requirements and `fetch` (`LIMIT`) bounds down into `DataSourceExec` via `try_pushdown_sort()` (enabling statistics-ordered file sorting, reverse row-group scans, and `Exact` sort elimination with preserved `fetch` for Top-K early termination); does not push general unsorted Top-K into remote connectors.",
+      "conditions": "Data source implements `try_pushdown_sort` (e.g. sorted/non-overlapping Parquet files) and `LimitPushdown` attaches `fetch`.",
+      "default": "always (PhysicalOptimizer)",
+      "example": "-- before\nSortExec(ts DESC, fetch=10) -> DataSourceExec(ordered by ts ASC)\n-- after\nDataSourceExec(reverse scan, fetch=10)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.zigzag-join",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Zigzag join over secondary or inverted indexes optimization identified in the reviewed DataFusion planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.case-preaggregate",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Pre-aggregation of pivoted CASE aggregations optimization identified in the reviewed DataFusion planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-reorder",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching SELECT DISTINCT key reordering optimization identified in the reviewed DataFusion planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.fuse-functions",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Aggregate function family fusion optimization identified in the reviewed DataFusion planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-reorder",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching GROUP BY key reordering optimization identified in the reviewed DataFusion planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.injective-key-elim",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Injective function removal in GROUP BY / uniq / LIMIT BY optimization identified in the reviewed DataFusion planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.percentile-fusion",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Approximate percentile sketch fusion optimization identified in the reviewed DataFusion planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.coalesce-nonnull",
+      "support": "partial",
+      "name": "CoalesceFunc::simplify + ExprSimplifier",
+      "where": [
+        "datafusion/functions/src/core/coalesce.rs:CoalesceFunc::simplify",
+        "datafusion/optimizer/src/simplify_expressions/expr_simplifier.rs:Simplifier"
+      ],
+      "summary": "Rewrites `coalesce(a, b, ...)` (up to the first volatile non-final argument) into `CASE WHEN a IS NOT NULL THEN a ... ELSE last END`, after which `ExprSimplifier` folds `a IS NOT NULL` to `true` for non-nullable `a` and short-circuits the `CASE`, dropping trailing arguments; does not handle `ROW(...) IS [NOT] NULL`.",
+      "conditions": "Leading arguments before the non-nullable argument must be non-volatile.",
+      "default": "always (SimplifyExpressions)",
+      "example": "-- before (a NOT NULL)\nSELECT COALESCE(a, b) FROM t;\n-- after\nSELECT a FROM t;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.distinct-from-simplify",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching IS [NOT] DISTINCT FROM simplification optimization identified in the reviewed DataFusion planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.func-to-subcolumn",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Function-to-subcolumn rewrite optimization identified in the reviewed DataFusion planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.in-values-to-any",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching IN (VALUES ...) to = ANY(ARRAY[...]) optimization identified in the reviewed DataFusion planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.inverse-dict-lookup",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Inverse dictionary lookup pushdown optimization identified in the reviewed DataFusion planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.is-bool-simplify",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching IS [NOT] TRUE/FALSE/UNKNOWN simplification optimization identified in the reviewed DataFusion planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.or-to-saop",
+      "support": "full",
+      "name": "ExprSimplifier (OR-of-equalities to InList)",
+      "where": [
+        "datafusion/optimizer/src/simplify_expressions/expr_simplifier.rs:Simplifier",
+        "datafusion/optimizer/src/simplify_expressions/expr_simplifier.rs:to_inlist"
+      ],
+      "summary": "Combines disjunctive column-literal equalities and `IN` lists on the same column (`a = 1 OR a = 2 OR a = 3`) into a deduplicated `Expr::InList` (`a IN (1, 2, 3)`) via `are_inlist_and_eq` and `to_inlist`.",
+      "conditions": "Disjuncts are column-literal equalities or `InList` expressions on the same column.",
+      "default": "always (SimplifyExpressions)",
+      "example": "-- before\nSELECT * FROM t WHERE a = 1 OR a = 2 OR a = 3;\n-- after\nSELECT * FROM t WHERE a IN (1, 2, 3);",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.duplicate-insensitive",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Duplicate-insensitive join marking optimization identified in the reviewed DataFusion planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.parameterized-lookup-plan",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Generic prepared-plan parameterization to lookup/placeholder scan optimization identified in the reviewed DataFusion planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.star-schema",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Star-schema join detection & DP pruning optimization identified in the reviewed DataFusion planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.aqe-skew-split",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching AQE runtime skewed partition splitting optimization identified in the reviewed DataFusion planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.distributed-lookup-join",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Batched distributed lookup join & index-join folding optimization identified in the reviewed DataFusion planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.join-miss-unwind",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching TreeTracker-style join loop unwinding & auto-index pruning optimization identified in the reviewed DataFusion planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.lazy-final",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Lazy FINAL deduplication for ReplacingMergeTree optimization identified in the reviewed DataFusion planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.locality-optimized-search",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Locality-optimized search (geo-partitioned local-first short-circuit) optimization identified in the reviewed DataFusion planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.memoize-antijoin",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Memoize caching for anti-joins optimization identified in the reviewed DataFusion planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.onepass-dml",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Single-pass in-place DELETE / UPDATE without rowid buffering optimization identified in the reviewed DataFusion planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.partition-independent-exec",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Partition-independent execution (GROUP BY / DISTINCT / WINDOW / LIMIT BY) optimization identified in the reviewed DataFusion planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.right-semi-join",
+      "support": "full",
+      "name": "JoinSelection (HashJoinExec LeftSemi <-> RightSemi swap)",
+      "where": [
+        "datafusion/physical-optimizer/src/join_selection.rs:try_collect_left",
+        "datafusion/physical-optimizer/src/join_selection.rs:partitioned_hash_join",
+        "datafusion/physical-optimizer/src/join_selection.rs:can_swap_hash_join"
+      ],
+      "summary": "Supports `JoinType::RightSemi` (and `RightAnti`) in `HashJoinExec` and `NestedLoopJoinExec`, and cost-based `JoinSelection` swaps `LeftSemi` <-> `RightSemi` via `hash_join.swap_inputs` when statistics or streaming unboundedness favor building the hash table on the opposite side.",
+      "conditions": "`optimizer.join_reordering` enabled and statistics/thresholds or unboundedness favor swapping.",
+      "default": "always (JoinSelection physical rule)",
+      "example": "-- before\nHashJoinExec(LeftSemi, large_outer, small_inner)\n-- after\nHashJoinExec(RightSemi, small_inner, large_outer)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.shuffle-coalesce",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching AQE post-shuffle partition coalescing optimization identified in the reviewed DataFusion planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.shuffle-local-read",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching AQE local shuffle reader conversion optimization identified in the reviewed DataFusion planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.shuffle-union-pushdown",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Shuffle exchange pushdown through Union optimization identified in the reviewed DataFusion planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.spatial-join",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching KDB-tree partitioned spatial join optimization identified in the reviewed DataFusion planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.having-grouping-sets",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching HAVING to WHERE pushdown on GROUPING SETS optimization identified in the reviewed DataFusion planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.local-sort-widen",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Local sort widening pushdown optimization identified in the reviewed DataFusion planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.split-span-union",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Multi-span index split to UNION ALL for suffix ordering optimization identified in the reviewed DataFusion planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.coroutine",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Coroutine subquery & compound-branch streaming optimization identified in the reviewed DataFusion planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.corr-in-lateral",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Correlated IN subquery pull-up to LATERAL semi-join optimization identified in the reviewed DataFusion planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.notin-antijoin",
+      "support": "full",
+      "name": "DecorrelatePredicateSubquery (null-aware LeftAnti / LeftMark)",
+      "where": [
+        "datafusion/optimizer/src/decorrelate_predicate_subquery.rs:DecorrelatePredicateSubquery",
+        "datafusion/optimizer/src/decorrelate_predicate_subquery.rs:build_join_top",
+        "datafusion/physical-optimizer/src/join_selection.rs:can_swap_hash_join"
+      ],
+      "summary": "Rewrites `NOT IN (SELECT ...)` subqueries (uncorrelated and correlated, including multi-column) into a null-aware `JoinType::LeftAnti` join (`with_null_aware_value_keys`, executed by `HashJoinExec::null_aware` and swappable to null-aware `RightAnti` in `JoinSelection`), or a null-aware `JoinType::LeftMark` join when nested under `OR` / `CASE`.",
+      "conditions": "Applies to `NOT IN` predicate subqueries; `JoinSelection` uses `PartitionMode::CollectLeft` for null-aware anti-joins to preserve global null/empty-probe semantics.",
+      "default": "always (Optimizer + PhysicalOptimizer)",
+      "example": "-- before\nSELECT * FROM t1 WHERE t1.id NOT IN (SELECT t2.id FROM t2);\n-- after\nLeftAnti Join: t1.id = t2.id null_aware",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.row-pattern-optimize",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching SQL:2016 MATCH_RECOGNIZE row-pattern optimization optimization identified in the reviewed DataFusion planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    }
+  ],
+  "new_ids": [
+    {
+      "id": "phys.hash-join-buffering",
+      "category": "phys",
+      "name": "Hash join probe-side buffering",
+      "description": "Insert a bounded buffer on the probe side of a hash join so probe pipelines are eagerly polled concurrently while the build side is still constructing its hash table."
+    },
+    {
+      "id": "phys.cooperative-scheduling",
+      "category": "phys",
+      "name": "Cooperative async scheduling injection",
+      "description": "Insert cooperative-yield wrapper operators around non-cooperative leaf and eager-exchange subplans so long-running vectorized tasks yield to the async runtime."
+    },
+    {
+      "id": "phys.output-requirements",
+      "category": "phys",
+      "name": "Output requirement bracketing",
+      "description": "Wrap the root physical plan in a temporary requirement-carrying node during physical optimization so global output ordering and distribution constraints survive intermediate rewrites."
+    },
+    {
+      "id": "sort.topk-repartition-pushdown",
+      "category": "sort",
+      "name": "Top-K pushdown below hash repartition",
+      "description": "Insert a pre-shuffle Top-K sort below a hash repartition when the hash partition keys form a prefix of the sort keys, reducing shuffled data volume."
+    },
+    {
+      "id": "sort.order-preserving-variants",
+      "category": "sort",
+      "name": "Order-preserving operator variant substitution",
+      "description": "Replace order-breaking repartition or coalesce operators with order-preserving variants (e.g. SortPreservingMerge / SortPreservingRepartition) when doing so eliminates a downstream Sort or makes an unbounded stream runnable."
+    }
+  ]
+}

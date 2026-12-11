@@ -1,0 +1,3353 @@
+{
+  "system": "sqlite",
+  "display": "SQLite",
+  "kind": [
+    "relational"
+  ],
+  "checkout": "~/orchiddb/db-sources/sqlite",
+  "revision": "master @ 453b6dfb15",
+  "architecture": "SQLite compiles SQL directly into register-based bytecode for its Virtual Database Engine (VDBE, `src/vdbe.c`) without a separate Volcano/Cascades logical-to-physical memo. Logical rewrites are applied as targeted AST passes inside `sqlite3Select()` (`src/select.c`): outer-join strength reduction (`SQLITE_SimplifyJoin`), superfluous subquery `ORDER BY` elimination (`selectOmitOrderBy`), query flattening (`flattenSubquery`), `EXISTS`-to-semi-join rewriting (`existsToJoin`), constant propagation (`propagateConstants`), count-of-view rewriting (`countOfViewOptimization`), `WHERE`-clause pushdown into derived tables, compound arms, and window subqueries (`pushDownWhereTerms`), `HAVING`-to-`WHERE` transfer (`havingToWhere`), and unused subquery column nulling (`disableUnusedSubqueryResultColumns`). Nearly every optimization can be toggled individually via 34 bit-flags in `db->dbOptFlags` (`src/sqliteInt.h:SQLITE_QueryFlattener`..`SQLITE_OmitStmtJrnl`).\n\nJoin ordering and access-path selection live in the Next-Generation Query Planner (NGQP, `src/where.c` and `src/whereexpr.c`). `sqlite3WhereExprAnalyze()` splits conjunctive predicates, rewrites `LIKE`/`GLOB` prefixes to range bounds (`isLikeOrGlob`), generates transitive equalities (`termIsEquivalence`), and analyzes `OR` disjunctions (`exprAnalyzeOrTerm`) for `IN`-list conversion or multi-index RowSet unions. `whereLoopAddAll()` enumerates candidate single-table access paths (`WhereLoop` objects for rowid seeks, B-tree index scans, covering scans, partial/expression indexes, skip-scans, `OR` unions, automatic transient indexes, and virtual table `xBestIndex` plans). Because SQLite executes all joins as nested-loop joins, `wherePathSolver()` searches left-deep join orders via a bounded beam search (keeping up to `mxChoice` = 1, 5, 12, or 18 best partial paths per level, with `whereInterstageHeuristic()` for star schemas and `whereShortCut()` for single-table fast paths) using logarithmic cost units (`LogEst` = `10*log2(N)`), jointly accounting for sort elimination (`wherePathSatisfiesOrderBy`).\n\nCardinality estimation relies on `sqlite_stat1` (table row count and average rows per index key prefix, `src/analyze.c:sqlite3AnalysisLoad`) and optionally `sqlite_stat4` (`SQLITE_ENABLE_STAT4`, up to `SQLITE_STAT4_SAMPLES = 24` equi-height key samples per index probed at plan time by `whereKeyStats()`, `whereEqualScanEst()`, and `whereRangeScanEst()` in `src/where.c`), with heuristic fallback estimates when `ANALYZE` has not been run and user selectivity hints via `likely()`, `unlikely()`, and `likelihood()`. Post-solver passes in `sqlite3WhereBegin()` and `src/wherecode.c` prune unused `LEFT JOIN` tables (`whereOmitNoopJoin`), attach runtime Bloom filters with early pulldown (`whereCheckIfBloomFilterIsUseful`, `sqlite3ConstructBloomFilter`, `filterPullDown`), emit `OP_DeferredSeek` for late table-row fetches, and compile TreeTracker-style join loop unwinding (`findNoMatchContinuation`).\n\nDistinctive SQLite mechanisms include: (1) on-the-fly automatic transient partial covering B-tree indexes guarded by `OP_Once` (`constructAutomaticIndex`) whenever an inner join loop lacks a usable schema index; (2) VDBE coroutine execution (`OP_InitCoroutine`/`OP_Yield`) for non-flattened subqueries and merge-sorted compound queries (`fromClauseTermCanBeCoroutine`, `multiSelectByMerge`), avoiding ephemeral materialization; (3) `OP_SeekScan` adjacent-key probing for `IN`-list index lookups; (4) TreeTracker-inspired join-miss loop unwinding (`SQLITE_JoinMiss`) that jumps directly to the outer loop producing a failing join key and deletes dead entries from single-parent automatic indexes; and (5) one-pass `DELETE`/`UPDATE` (`SQLITE_OnePass`) plus compile-time constant expression factoring (`sqlite3ExprCodeFactorable`) into the VDBE initialization block.",
+  "entries": [
+    {
+      "id": "expr.const-fold",
+      "support": "partial",
+      "name": "Loop-invariant constant factoring (OP_Once) & constant propagation",
+      "where": [
+        "src/expr.c:sqlite3ExprCodeFactorable",
+        "src/expr.c:sqlite3ExprCodeRunJustOnce",
+        "src/select.c:propagateConstants"
+      ],
+      "summary": "SQLite does not generally fold arithmetic AST subtrees at parse time, but `sqlite3ExprCodeFactorable` factors deterministic constant expressions into the VDBE initialization block (`OP_Once`) so they execute once per query rather than per row, and `propagateConstants` substitutes `col = const` across `WHERE` conjuncts.",
+      "conditions": "Requires `ConstFactorOk(pParse)` and deterministic expression (`sqlite3ExprIsConstantNotJoin`).",
+      "default": "always (`SQLITE_PropagateConst`)",
+      "example": "-- factored into VDBE init section via OP_Once:\nSELECT * FROM t WHERE x = 2 + 2 AND y = x + 1;\n-- x = 4 propagated to y = 4 + 1 (evaluated once at init)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.bool-simplify",
+      "support": "partial",
+      "name": "Always-true/false short-circuiting in AND/OR & branch codegen",
+      "where": [
+        "src/expr.c:sqlite3ExprAnd",
+        "src/expr.c:sqlite3ExprIfTrue",
+        "src/expr.c:sqlite3ExprIfFalse",
+        "src/expr.c:exprCodeTargetAndOr"
+      ],
+      "summary": "Eliminates `ExprAlwaysTrue`/`ExprAlwaysFalse` operands when constructing `AND` trees and emits unconditional jumps or no-ops in conditional branch codegen (`sqlite3ExprIfTrue`/`sqlite3ExprIfFalse`), without general De Morgan or CNF/DNF normalization.",
+      "conditions": "Applies to literal integer/boolean constants (`ExprAlwaysTrue`/`ExprAlwaysFalse`).",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM t WHERE a = 1 AND 1;\n-- after (sqlite3ExprAnd drops constant 1)\nSELECT * FROM t WHERE a = 1;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.null-simplify",
+      "support": "partial",
+      "name": "NOT NULL inference & nullability checks",
+      "where": [
+        "src/expr.c:sqlite3ExprCanBeNull",
+        "src/expr.c:sqlite3ExprImpliesNonNullRow",
+        "src/where.c:indexColumnNotNull"
+      ],
+      "summary": "Uses schema `NOT NULL` constraints and `WHERE` predicates to skip unnecessary `NULL` checks in `IN` subqueries (`sqlite3FindInIndex`), `MIN()` index scans (`minMaxQuery` `KEYINFO_ORDER_BIGNULL`), and outer-join strength reduction (`sqlite3ExprImpliesNonNullRow`), though it does not fold arbitrary `col IS NULL` predicates to `FALSE`.",
+      "conditions": "Column has `NOT NULL` constraint or is constrained non-null by an outer-join-safe predicate.",
+      "default": "always",
+      "example": "-- NOT NULL on t.x lets min(x) skip KEYINFO_ORDER_BIGNULL:\nSELECT min(x) FROM t;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.contradiction",
+      "support": "partial",
+      "name": "Constant-false WHERE short-circuit",
+      "where": [
+        "src/where.c:sqlite3WhereBegin",
+        "src/expr.c:sqlite3ExprIfFalse",
+        "src/wherecode.c:sqlite3WhereCodeOneLoopStart"
+      ],
+      "summary": "Short-circuits execution immediately when a `WHERE` term is provably `ExprAlwaysFalse` (e.g., `WHERE 0`) or when `OP_SeekGE`/`OP_SeekLE` fails on impossible constant bounds, but does not perform general algebraic contradiction detection like `x = 1 AND x = 2` at compile time.",
+      "conditions": "Constant false literal or `OP_Once`-evaluated constant predicate.",
+      "default": "always",
+      "example": "-- WHERE 0 emits an immediate jump to loop end without scanning t:\nSELECT * FROM t WHERE 0;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.redundant-pred",
+      "support": "partial",
+      "name": "Implied partial-index & duplicate index-term pruning",
+      "where": [
+        "src/where.c:whereTermImpliedByPartialIndex",
+        "src/wherecode.c:disableTerm",
+        "src/whereexpr.c:whereCombineDisjuncts"
+      ],
+      "summary": "Marks `WHERE` terms already satisfied by an index seek or partial-index `WHERE` clause as `TERM_CODED` (`disableTerm`) so they are not re-evaluated per row, and simplifies duplicate disjuncts in `OR` clauses, without a general redundant-conjunct eliminator.",
+      "conditions": "Term is consumed by index seek, partial index predicate, or `OR` factor extraction.",
+      "default": "always",
+      "example": "-- Partial index WHERE status = 'open' implies query predicate:\nCREATE INDEX i ON t(id) WHERE status = 'open';\nSELECT id FROM t WHERE status = 'open' AND id = 42;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.transitive-pred",
+      "support": "full",
+      "name": "Transitive constraint generation & constant propagation",
+      "where": [
+        "src/whereexpr.c:termIsEquivalence",
+        "src/whereexpr.c:exprAnalyze",
+        "src/select.c:propagateConstants"
+      ],
+      "summary": "`exprAnalyze` generates virtual transitive `WHERE` terms (`TERM_VIRTUAL`) across column equivalences (`a = b AND b > 5` implies `a > 5`) when affinities and collations match (`termIsEquivalence`), and `propagateConstants` propagates `col = const` across conjunctive `WHERE` clauses.",
+      "conditions": "Requires matching affinities/collations, non-`OuterON` equality, and `SQLITE_Transitive` / `SQLITE_PropagateConst` enabled.",
+      "default": "always (`SQLITE_Transitive`, `SQLITE_PropagateConst`)",
+      "example": "-- before\nSELECT * FROM t1 JOIN t2 ON t1.a = t2.a WHERE t1.a > 10;\n-- after (virtual term added)\n-- t2.a > 10 derived for index lookup on t2",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.in-list",
+      "support": "full",
+      "name": "IN-list to ephemeral B-tree / index loop / Bloom filter",
+      "where": [
+        "src/expr.c:sqlite3FindInIndex",
+        "src/expr.c:sqlite3ExprCodeIN",
+        "src/wherecode.c:codeINTerm",
+        "src/where.c:whereInScanEst"
+      ],
+      "summary": "Compiles `x IN (v1, v2, ...)` and `x IN (SELECT ...)` either into an index-driving loop (`WHERE_COLUMN_IN` / `IN_INDEX_LOOP` with `OP_SeekScan`) or into an ephemeral B-tree lookup (reusing an existing schema index when `isCandidateForInOpt` matches, and optionally guarding with a Bloom filter).",
+      "conditions": "Compatible affinity and collation; constant RHS is built once via `OP_Once`.",
+      "default": "always",
+      "example": "-- Drives index seek on t(a) for each distinct value in IN-list:\nSELECT * FROM t WHERE a IN (1, 5, 9);",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.like-range",
+      "support": "full",
+      "name": "LIKE / GLOB prefix-to-range optimization",
+      "where": [
+        "src/whereexpr.c:isLikeOrGlob",
+        "src/whereexpr.c:exprAnalyze",
+        "src/wherecode.c:whereLikeOptimizationStringFixup"
+      ],
+      "summary": "Converts `col LIKE 'abc%'` (or `GLOB 'abc*'`) into virtual indexable range bounds (`col >= 'abc' AND col < 'abd'`), even for bound parameters via `sqlite3VdbeReprepareOnBind` unless QPSG is enabled; omits the residual `LIKE` check when the pattern is a pure prefix (`%` only at end).",
+      "conditions": "LHS column has TEXT/BLOB affinity (not numeric) and matching collation (`NOCASE` for case-insensitive `LIKE`, `BINARY` for `GLOB` or case-sensitive `LIKE`); no `ESCAPE` clause.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM t WHERE name LIKE 'foo%';\n-- after (virtual range terms added)\nSELECT * FROM t WHERE name >= 'foo' AND name < 'fop';",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.range-merge",
+      "support": "partial",
+      "name": "OR-of-equalities to IN & multi-bound index range selection",
+      "where": [
+        "src/whereexpr.c:exprAnalyzeOrTerm",
+        "src/whereexpr.c:whereCombineDisjuncts",
+        "src/where.c:whereLoopAddBtreeIndex"
+      ],
+      "summary": "`exprAnalyzeOrTerm` rewrites `x = 1 OR x = 2 OR x = 3` into an indexable `x IN (1, 2, 3)` term and combines overlapping disjuncts (`whereCombineDisjuncts`), while `whereLoopAddBtreeIndex` selects the best lower/upper range bounds per index column, though it does not algebraically simplify redundant `x > 1 AND x > 3` into a single AST node.",
+      "conditions": "All `OR` branches constrain the same column with equality and compatible affinity/collation.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM t WHERE a = 1 OR a = 2 OR a = 3;\n-- after (converted to IN term)\nSELECT * FROM t WHERE a IN (1, 2, 3);",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.case-simplify",
+      "support": "partial",
+      "name": "Inline codegen for iif / coalesce / ifnull / nullif",
+      "where": [
+        "src/expr.c:exprCodeInlineFunction"
+      ],
+      "summary": "Compiles `iif()`, `coalesce()`, `ifnull()`, and `nullif()` directly into inline VDBE conditional jump sequences without function-call overhead, and skips the `iif` branch when the condition is constant, though it does not perform general `CASE` algebraic lifting.",
+      "conditions": "Standard built-in `iif`, `coalesce`, `ifnull`, `nullif` functions.",
+      "default": "always",
+      "example": "-- iif(cond, a, b) compiles to inline VDBE jump without OP_PureFunc:\nSELECT iif(x > 0, x, 0) FROM t;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.cast-simplify",
+      "support": "none",
+      "summary": "SQLite does not unwrap or eliminate redundant `CAST(...)` expressions in comparisons or projections.",
+      "verified": true
+    },
+    {
+      "id": "expr.cse",
+      "support": "partial",
+      "name": "Indexed-expression reuse & ORDER BY / SELECT register reuse",
+      "where": [
+        "src/expr.c:sqlite3IndexedExprLookup",
+        "src/expr.c:sqlite3ExprCodeExprList",
+        "src/expr.c:findCompatibleInRhsSubrtn"
+      ],
+      "summary": "Reuses already-evaluated expressions from an expression index (`sqlite3IndexedExprLookup`), copies `SELECT`-list registers for matching `ORDER BY` expressions (`SQLITE_ECEL_REF`), and shares identical `IN`-list ephemeral tables (`findCompatibleInRhsSubrtn`), without general DAG-level expression CSE.",
+      "conditions": "Expression matches an active expression index, an `iOrderByCol` register, or an identical `IN` RHS.",
+      "default": "always (`SQLITE_IndexedExpr`)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.arith-simplify",
+      "support": "none",
+      "summary": "SQLite does not rewrite arithmetic identities or rearrange `x + 1 > 5` into `x > 4`.",
+      "verified": true
+    },
+    {
+      "id": "expr.monotonic",
+      "support": "none",
+      "summary": "SQLite does not reason about monotonic functions to preserve sort order or derive range bounds.",
+      "verified": true
+    },
+    {
+      "id": "expr.param-fold",
+      "support": "partial",
+      "name": "Bound-parameter LIKE reprepare & STAT4 parameter peeking",
+      "where": [
+        "src/whereexpr.c:isLikeOrGlob",
+        "src/where.c:whereKeyStats",
+        "src/vdbeaux.c:sqlite3VdbeReprepareOnBind"
+      ],
+      "summary": "Unless `SQLITE_EnableQPSG` is set, SQLite peeks at bound parameter values during `sqlite3_step` to trigger statement re-preparation for `LIKE` prefix ranges (`isLikeOrGlob`) and `STAT4` histogram selectivity lookups (`whereKeyStats`).",
+      "conditions": "Disabled when `SQLITE_DBCONFIG_ENABLE_QPSG` (Query Planner Stability Guarantee) is active.",
+      "default": "always (unless QPSG enabled)",
+      "example": "-- Bound ?1 = 'abc%' triggers sqlite3VdbeReprepareOnBind to use index range:\nSELECT * FROM t WHERE name LIKE ?1;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.date-extract-range",
+      "support": "none",
+      "summary": "SQLite does not rewrite date/time function predicates into range scans.",
+      "verified": true
+    },
+    {
+      "id": "expr.spatial-index",
+      "support": "partial",
+      "name": "R-Tree virtual table xBestIndex integration",
+      "where": [
+        "src/where.c:vtabBestIndex",
+        "src/where.c:whereLoopAddVirtualOne"
+      ],
+      "summary": "Does not rewrite generic spatial predicates into space-filling curves, but passes bounding-box range constraints (`minX`/`maxX`/`minY`/`maxY`) to the R-Tree virtual table extension via `xBestIndex`.",
+      "conditions": "Requires an R-Tree virtual table (`USING rtree(...)`).",
+      "default": "always (for virtual tables)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.decimal-reduce",
+      "support": "none",
+      "summary": "SQLite has no native fixed-point DECIMAL type (uses 64-bit integers and IEEE-754 doubles).",
+      "verified": true
+    },
+    {
+      "id": "expr.gc-substitute",
+      "support": "full",
+      "name": "Indexed virtual/stored generated column & expression-index substitution",
+      "where": [
+        "src/where.c:whereAddIndexedExpr",
+        "src/expr.c:sqlite3IndexedExprLookup",
+        "src/select.c:optimizeAggregateUseOfIndexedExpr"
+      ],
+      "summary": "When a query uses an index on an expression or a `GENERATED ALWAYS AS (...) VIRTUAL` column, `whereAddIndexedExpr` registers it in `pParse->pIdxEpr` so `sqlite3IndexedExprLookup` reads the precomputed value directly from the index cursor instead of recomputing the expression.",
+      "conditions": "Index containing the expression or virtual generated column is chosen by the planner; `SQLITE_IndexedExpr` enabled.",
+      "default": "always (`SQLITE_IndexedExpr`)",
+      "example": "CREATE INDEX idx_lower ON t(lower(name));\n-- Reads lower(name) directly from idx_lower:\nSELECT lower(name) FROM t WHERE lower(name) = 'alice';",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-project",
+      "support": "full",
+      "name": "WHERE-clause pushdown into subqueries & views",
+      "where": [
+        "src/select.c:pushDownWhereTerms",
+        "src/select.c:flattenSubquery"
+      ],
+      "summary": "Flattens eligible derived tables/views (`flattenSubquery`) and copies outer `WHERE` terms into non-flattened subqueries (`pushDownWhereTerms`), verifying equality-invariance when the subquery uses `DISTINCT` or set operations (`pushDownIsEqualityInvariant`).",
+      "conditions": "Not a `MATERIALIZED` CTE, not `LIMIT`ed, not a `RIGHT JOIN` operand, and equality-invariant if subquery collapses rows; `SQLITE_PushDown` enabled.",
+      "default": "always (`SQLITE_PushDown`)",
+      "example": "-- before\nSELECT * FROM (SELECT a, sum(b) FROM t GROUP BY a) WHERE a = 5;\n-- after (a = 5 pushed into subquery WHERE)\nSELECT * FROM (SELECT a, sum(b) FROM t WHERE a = 5 GROUP BY a);",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-join",
+      "support": "full",
+      "name": "Per-loop WHERE term placement with outer-join barriers",
+      "where": [
+        "src/whereexpr.c:exprAnalyze",
+        "src/wherecode.c:sqlite3WhereCodeOneLoopStart",
+        "src/where.c:constraintCompatibleWithOuterJoin"
+      ],
+      "summary": "Evaluates every `WHERE` and `ON` conjunct at the earliest nested-loop level whose prerequisite cursors (`prereqAll`) are ready, while respecting `EP_OuterON`/`EP_InnerON` markers so outer-join semantics are preserved.",
+      "conditions": "All cursors referenced by the predicate are open; outer-join `ON` clauses stay bound to their join level.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-agg",
+      "support": "full",
+      "name": "HAVING-to-WHERE transfer",
+      "where": [
+        "src/select.c:havingToWhere",
+        "src/select.c:havingToWhereExprCb"
+      ],
+      "summary": "Moves `HAVING` conjuncts that reference only constants and `GROUP BY` expressions (with `BINARY` collation) into the `WHERE` clause before grouping so they can drive indexes and filter rows early.",
+      "conditions": "Query has `GROUP BY`, term uses only constants/GROUP BY keys with `BINARY` collation, and `SQLITE_HavingToWhere` is enabled.",
+      "default": "always (`SQLITE_HavingToWhere`)",
+      "example": "-- before\nSELECT b, count(*) FROM t GROUP BY b HAVING b = 10 AND count(*) > 1;\n-- after\nSELECT b, count(*) FROM t WHERE b = 10 GROUP BY b HAVING count(*) > 1;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-setop",
+      "support": "full",
+      "name": "WHERE-clause pushdown into compound SELECT branches",
+      "where": [
+        "src/select.c:pushDownWhereTerms",
+        "src/select.c:pushDownIsEqualityInvariant"
+      ],
+      "summary": "Recursively pushes outer `WHERE` predicates down into every branch of a `UNION ALL`, `UNION`, `INTERSECT`, or `EXCEPT` subquery when safe (checking `BINARY` collation and equality-invariance for row-collapsing set ops).",
+      "conditions": "No `LIMIT` or window functions in compound arms; `BINARY` collation and equality-invariant predicate for `UNION`/`INTERSECT`/`EXCEPT`.",
+      "default": "always (`SQLITE_PushDown`)",
+      "example": "-- before\nSELECT * FROM (SELECT a FROM t1 UNION ALL SELECT a FROM t2) WHERE a = 7;\n-- after\nSELECT * FROM (SELECT a FROM t1 WHERE a = 7 UNION ALL SELECT a FROM t2 WHERE a = 7);",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-window",
+      "support": "full",
+      "name": "PARTITION BY predicate pushdown below window functions",
+      "where": [
+        "src/select.c:pushDownWindowCheck",
+        "src/select.c:pushDownWhereTerms"
+      ],
+      "summary": "Pushes outer `WHERE` predicates down into a subquery containing window functions whenever the predicate consists solely of constants and expressions present in the `PARTITION BY` clause of every window function in the subquery.",
+      "conditions": "Every window in the subquery has a `PARTITION BY` clause containing all referenced columns; `SQLITE_PushDown` enabled.",
+      "default": "always (`SQLITE_PushDown`)",
+      "example": "-- before\nSELECT * FROM (SELECT dept, rank() OVER (PARTITION BY dept ORDER BY sal) r FROM emp) WHERE dept = 'eng';\n-- after: dept = 'eng' pushed into inner WHERE before window sort",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-scan",
+      "support": "full",
+      "name": "Virtual table xBestIndex constraint pushdown & OP_CursorHint",
+      "where": [
+        "src/where.c:vtabBestIndex",
+        "src/where.c:whereLoopAddVirtualOne",
+        "src/wherecode.c:codeCursorHint"
+      ],
+      "summary": "Pushes `WHERE` constraints (including `LIKE`, `GLOB`, `REGEXP`, `MATCH`, `IN`, `LIMIT`, `OFFSET`) into virtual tables via `xBestIndex` (`sqlite3_index_info`), and optionally emits `OP_CursorHint` for storage engines compiled with `SQLITE_ENABLE_CURSOR_HINTS`.",
+      "conditions": "Virtual table implements `xBestIndex`; `OP_CursorHint` requires `SQLITE_ENABLE_CURSOR_HINTS` and `SQLITE_CursorHints`.",
+      "default": "always (vtab); compile-time flag for `OP_CursorHint`",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-cte",
+      "support": "full",
+      "name": "Predicate pushdown into non-materialized CTEs & views",
+      "where": [
+        "src/select.c:pushDownWhereTerms",
+        "src/select.c:sqlite3Select"
+      ],
+      "summary": "Pushes outer `WHERE` predicates into single-use or `NOT MATERIALIZED` non-recursive CTEs and views via `pushDownWhereTerms` (and via `flattenSubquery` when flattened); `MATERIALIZED` or multi-reference CTEs act as optimization fences.",
+      "conditions": "Non-recursive CTE with `eM10d != M10d_Yes` and `nUse < 2` (or flattened); `SQLITE_PushDown` enabled.",
+      "default": "always (`SQLITE_PushDown`)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pullup",
+      "support": "none",
+      "summary": "SQLite does not perform a general filter pull-up pass (except indirectly when `flattenSubquery` merges a subquery's `WHERE` into the parent).",
+      "verified": true
+    },
+    {
+      "id": "pred.join-derive",
+      "support": "partial",
+      "name": "Transitive join-key constraints & non-null inference",
+      "where": [
+        "src/whereexpr.c:termIsEquivalence",
+        "src/whereexpr.c:exprAnalyze",
+        "src/select.c:propagateConstants"
+      ],
+      "summary": "Derives transitive equality and range predicates across inner-join keys (`a = b AND b = c` or `a = b AND b > 5`) in `exprAnalyze`, and infers non-nullability for outer-join strength reduction, without emitting explicit `IS NOT NULL` filter predicates on join keys.",
+      "conditions": "Matching affinities and collations on inner-join equalities.",
+      "default": "always (`SQLITE_Transitive`)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.reorder",
+      "support": "partial",
+      "name": "Index-term vs residual evaluation order (no selectivity-based residual reordering)",
+      "where": [
+        "src/wherecode.c:sqlite3WhereCodeOneLoopStart",
+        "src/where.c:whereLoopOutputAdjust"
+      ],
+      "summary": "Evaluates index-seek terms and Bloom filters before residual `WHERE` terms and places each residual term at the earliest join level where its columns are ready, using `likely()`/`unlikely()`/`likelihood()` for cardinality estimation rather than dynamically reordering residual conjuncts.",
+      "conditions": "Static placement by `prereqAll` and index usage.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.or-expansion",
+      "support": "full",
+      "name": "Multi-index OR optimization & common-factor extraction",
+      "where": [
+        "src/whereexpr.c:exprAnalyzeOrTerm",
+        "src/whereexpr.c:whereCombineDisjuncts",
+        "src/where.c:whereLoopAddOr"
+      ],
+      "summary": "`exprAnalyzeOrTerm` and `whereLoopAddOr` plan `a = 1 OR b = 2` as a union of separate index scans deduplicated via a `RowSet` (for rowid tables) or ephemeral index (for `WITHOUT ROWID` tables), and `whereCombineDisjuncts` factors common predicates out of `OR` branches (e.g., `(a=1 AND b=2) OR (a=1 AND c=3)` -> `a=1`).",
+      "conditions": "Every branch of the `OR` is indexable on the same table and cheaper than a full scan.",
+      "default": "always",
+      "example": "-- Uses separate index seeks on idx_a and idx_b merged via RowSet:\nSELECT * FROM t WHERE a = 1 OR b = 2;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.security-barrier",
+      "support": "none",
+      "summary": "SQLite does not have row-level security or `SECURITY BARRIER` views.",
+      "verified": true
+    },
+    {
+      "id": "proj.prune",
+      "support": "full",
+      "name": "Column usage bitmask & unused subquery column nulling",
+      "where": [
+        "src/select.c:disableUnusedSubqueryResultColumns",
+        "src/select.c:recomputeColumnsUsed",
+        "src/where.c:whereIsCoveringIndex"
+      ],
+      "summary": "Tracks referenced columns per table in `SrcItem.colUsed` (used to choose covering indexes, pass `colUsed` to virtual tables, and omit unused columns from automatic indexes) and replaces unreferenced subquery result columns with `NULL` (`disableUnusedSubqueryResultColumns`).",
+      "conditions": "Subquery is not `DISTINCT` or compound with set-op deduplication; `SQLITE_NullUnusedCols` enabled.",
+      "default": "always (`SQLITE_NullUnusedCols`)",
+      "example": "-- Inner expression expensive(y) is replaced with NULL because outer only reads x:\nSELECT x FROM (SELECT x, expensive(y) AS z FROM t LIMIT 10);",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.merge",
+      "support": "partial",
+      "name": "Subquery flattening projection substitution",
+      "where": [
+        "src/select.c:flattenSubquery",
+        "src/select.c:substExpr"
+      ],
+      "summary": "Merges projections whenever a derived table or view is flattened into its parent query via `substExpr`, substituting inner expressions directly into the outer `SELECT`/`WHERE`/`ORDER BY` lists.",
+      "conditions": "Only when `flattenSubquery` succeeds.",
+      "default": "always (`SQLITE_QueryFlattener`)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.late-mat",
+      "support": "full",
+      "name": "OP_DeferredSeek & sorter references",
+      "where": [
+        "src/wherecode.c:codeDeferredSeek",
+        "src/select.c:pushOntoSorter",
+        "src/select.c:selectExprDefer"
+      ],
+      "summary": "Emits `OP_DeferredSeek` so the table B-tree cursor is not actually positioned until an `OP_Column` opcode requests a non-indexed column (skipping the table fetch entirely if index-only predicates or inner joins reject the row). Optionally supports `SQLITE_ENABLE_SORTER_REFERENCES` to store rowids in the sorter and fetch wide columns after sorting.",
+      "conditions": "`OP_DeferredSeek` is always used for secondary index scans on rowid tables; sorter references require compile-time `SQLITE_ENABLE_SORTER_REFERENCES`.",
+      "default": "always (`OP_DeferredSeek`); compile-time flag for sorter references",
+      "example": "-- Table cursor seek is deferred until after idx_a filters & inner joins pass:\nSELECT t.wide_blob FROM t JOIN u ON t.id = u.t_id WHERE t.a = 5;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.unused-cte",
+      "support": "full",
+      "name": "Unreferenced CTE elision",
+      "where": [
+        "src/select.c:resolveFromTermToCte",
+        "src/select.c:selectExpander"
+      ],
+      "summary": "CTEs are resolved lazily when referenced in a `FROM` clause (`resolveFromTermToCte`); an unused CTE is never expanded or coded into VDBE bytecode.",
+      "conditions": "CTE is never referenced in the main query.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.expr-pushdown",
+      "support": "none",
+      "summary": "SQLite does not push computed expressions below joins to evaluate them once per outer row (except constant factoring into `OP_Once`).",
+      "verified": true
+    },
+    {
+      "id": "proj.nested-field-prune",
+      "support": "none",
+      "summary": "SQLite stores JSON as text/JSONB blobs and does not prune nested struct/JSON fields at the scan level.",
+      "verified": true
+    },
+    {
+      "id": "proj.cached-properties",
+      "support": "none",
+      "summary": "Not a property-graph engine; column decoding is cached per cursor row in VDBE `VdbeCursor.aOffset`.",
+      "verified": true
+    },
+    {
+      "id": "subq.exists-semijoin",
+      "support": "full",
+      "name": "EXISTS-to-JOIN & IN-to-index-loop semi-join",
+      "where": [
+        "src/select.c:existsToJoin",
+        "src/expr.c:sqlite3FindInIndex",
+        "src/wherecode.c:codeINTerm"
+      ],
+      "summary": "`existsToJoin` rewrites single-table, non-aggregate `EXISTS (SELECT ...)` predicates in `WHERE` into a join term flagged `SrcItem.fg.fromExists = 1` (exiting on first match), allowing the NGQP to reorder the join; `IN (SELECT ...)` is compiled into a deduplicated ephemeral B-tree or direct index probe driving an index loop.",
+      "conditions": "For `existsToJoin`: single-table non-aggregate non-compound subquery without `LIMIT` in top-level `WHERE` `AND`; `SQLITE_ExistsToJoin` enabled.",
+      "default": "always (`SQLITE_ExistsToJoin`)",
+      "example": "-- before\nSELECT name FROM sailors S WHERE EXISTS (SELECT 1 FROM reserves R WHERE S.sid = R.sid);\n-- after (FirstMatch semi-join reorderable by NGQP)\nSELECT name FROM sailors S, reserves R /*fromExists*/ WHERE S.sid = R.sid;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.notexists-antijoin",
+      "support": "none",
+      "summary": "SQLite evaluates `NOT EXISTS` as a correlated/uncorrelated `LIMIT 1` subselect (`sqlite3CodeSubselect`) and `NOT IN` via null-aware ephemeral B-tree probe (`sqlite3ExprCodeIN`), without rewriting either into an anti-join.",
+      "verified": true
+    },
+    {
+      "id": "subq.scalar-decorrelate",
+      "support": "none",
+      "summary": "SQLite executes correlated scalar subqueries per outer row via `sqlite3CodeSubselect` (relying on indexes inside the subquery) rather than decorrelating them into `LEFT JOIN` + `GROUP BY`.",
+      "verified": true
+    },
+    {
+      "id": "subq.lateral-decorrelate",
+      "support": "none",
+      "summary": "SQLite does not support `LATERAL` joins (table-valued functions in `FROM` take outer columns as virtual-table hidden-column constraints via `xBestIndex`).",
+      "verified": true
+    },
+    {
+      "id": "subq.uncorrelated-once",
+      "support": "full",
+      "name": "OP_Once uncorrelated subquery evaluation & subroutine reuse",
+      "where": [
+        "src/expr.c:sqlite3CodeSubselect",
+        "src/expr.c:sqlite3FindInIndex"
+      ],
+      "summary": "Wraps uncorrelated scalar, `EXISTS`, and `IN` subqueries (without `EP_VarSelect`) in `OP_Once` so they execute at most once per statement, caching the scalar result in registers or the `IN` set in an ephemeral B-tree and reusing it via `OP_Gosub`.",
+      "conditions": "Subquery is uncorrelated (`!ExprHasProperty(pExpr, EP_VarSelect)`) and outside triggers.",
+      "default": "always",
+      "example": "-- Subquery runs once via OP_Once and result register is reused for every row of t:\nSELECT * FROM t WHERE x > (SELECT avg(x) FROM t);",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.cache",
+      "support": "none",
+      "summary": "SQLite does not memoize correlated subquery results per outer parameter tuple.",
+      "verified": true
+    },
+    {
+      "id": "subq.magic-decorrelate",
+      "support": "none",
+      "summary": "SQLite does not perform magic-set decorrelation.",
+      "verified": true
+    },
+    {
+      "id": "subq.any-all",
+      "support": "none",
+      "summary": "SQLite does not support SQL `ANY`/`SOME`/`ALL` quantified comparison syntax.",
+      "verified": true
+    },
+    {
+      "id": "subq.exists-limit",
+      "support": "full",
+      "name": "EXISTS / scalar subquery LIMIT 1 & ORDER BY elision",
+      "where": [
+        "src/expr.c:sqlite3CodeSubselect",
+        "src/select.c:selectOmitOrderBy"
+      ],
+      "summary": "`sqlite3CodeSubselect` unconditionally attaches `LIMIT 1` to `EXISTS (SELECT ...)` (and scalar subqueries), discarding any preexisting `LIMIT` so execution stops on the first matching row, and `IgnorableOrderby` drops `ORDER BY` inside `EXISTS`.",
+      "conditions": "Any `EXISTS (SELECT ...)` not already converted by `existsToJoin`.",
+      "default": "always",
+      "example": "-- Internally augmented with LIMIT 1 and ORDER BY ignored:\nSELECT * FROM t1 WHERE EXISTS (SELECT * FROM t2 WHERE t2.a = t1.a ORDER BY t2.b);",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.mark-join",
+      "support": "none",
+      "summary": "SQLite does not have a Mark-join physical operator.",
+      "verified": true
+    },
+    {
+      "id": "subq.unnest-uncollect",
+      "support": "none",
+      "summary": "SQLite has no SQL array `UNNEST` operator (JSON table-valued functions like `json_each` are planned as virtual-table nested loops).",
+      "verified": true
+    },
+    {
+      "id": "subq.checked-output",
+      "support": "none",
+      "summary": "SQLite does not implement output-contract checked subquery rewriting.",
+      "verified": true
+    },
+    {
+      "id": "subq.delim-elim",
+      "support": "none",
+      "summary": "SQLite does not use Neumann-Kemper Delim joins.",
+      "verified": true
+    },
+    {
+      "id": "subq.batched-apply",
+      "support": "none",
+      "summary": "SQLite evaluates correlated subqueries row-at-a-time rather than in batches.",
+      "verified": true
+    },
+    {
+      "id": "subq.or-apply-multiplexer",
+      "support": "none",
+      "summary": "SQLite does not multiplex `OR`-connected correlated subqueries.",
+      "verified": true
+    },
+    {
+      "id": "subq.correlate-topn-to-rank",
+      "support": "none",
+      "summary": "SQLite does not rewrite correlated `ORDER BY ... LIMIT` subqueries into `RANK()`/`ROW_NUMBER()` window functions.",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-table-pullout",
+      "support": "none",
+      "summary": "SQLite does not pull unique-key tables out of `IN` subqueries into outer inner joins.",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-firstmatch",
+      "support": "full",
+      "name": "EXISTS-to-JOIN FirstMatch semi-join",
+      "where": [
+        "src/select.c:existsToJoin",
+        "src/wherecode.c:sqlite3WhereCodeOneLoopStart"
+      ],
+      "summary": "`existsToJoin` marks the pulled-up `EXISTS` table with `SrcItem.fg.fromExists = 1`; during codegen, the loop exits immediately (`addrBrk`) upon finding the first matching row, implementing FirstMatch semi-join execution.",
+      "conditions": "Single-table non-aggregate `EXISTS` subquery in `WHERE`; `SQLITE_ExistsToJoin` enabled.",
+      "default": "always (`SQLITE_ExistsToJoin`)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-loosescan",
+      "support": "none",
+      "summary": "SQLite does not have a LooseScan semi-join strategy.",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-dupsweedout",
+      "support": "none",
+      "summary": "SQLite does not use Duplicate Weedout for semi-joins.",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-materialization",
+      "support": "full",
+      "name": "IN-subquery ephemeral B-tree materialization & index driving",
+      "where": [
+        "src/expr.c:sqlite3FindInIndex",
+        "src/where.c:whereLoopAddBtreeIndex",
+        "src/wherecode.c:codeINTerm"
+      ],
+      "summary": "Materializes `x IN (SELECT ...)` into a deduplicated ephemeral B-tree (or uses an existing schema index directly via `isCandidateForInOpt`) and can either probe it per outer row or scan the materialized set to drive index lookups into the outer table (`WHERE_COLUMN_IN`).",
+      "conditions": "Uncorrelated `IN (SELECT ...)` with compatible affinity and collation.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.in-to-exists",
+      "support": "none",
+      "summary": "SQLite does not rewrite `IN (SELECT ...)` into a correlated `EXISTS` subquery (it prefers materializing the `IN` RHS or probing an existing index).",
+      "verified": true
+    },
+    {
+      "id": "subq.mat-vs-exists",
+      "support": "none",
+      "summary": "SQLite does not cost-compare `IN` materialization against `IN`-to-`EXISTS` rewriting.",
+      "verified": true
+    },
+    {
+      "id": "subq.table-to-derived",
+      "support": "none",
+      "summary": "SQLite does not rewrite table-subquery `IN` expressions into derived-table joins (it uses `sqlite3FindInIndex` ephemeral B-trees or `existsToJoin`).",
+      "verified": true
+    },
+    {
+      "id": "subq.hashed-subplan",
+      "support": "partial",
+      "name": "Ephemeral B-tree + Bloom-filter IN subplan",
+      "where": [
+        "src/expr.c:sqlite3FindInIndex",
+        "src/expr.c:sqlite3ExprCodeIN"
+      ],
+      "summary": "Uses an in-memory ephemeral B-tree (and optionally a Bloom filter when `SQLITE_BloomFilter` is enabled) rather than a hash table to evaluate uncorrelated `IN`/`NOT IN` subqueries.",
+      "conditions": "Uncorrelated `IN` subquery.",
+      "default": "always (`SQLITE_BloomFilter`)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.view",
+      "support": "full",
+      "name": "Query flattening (views, derived tables, UNION ALL)",
+      "where": [
+        "src/select.c:flattenSubquery",
+        "src/select.c:sqlite3Select"
+      ],
+      "summary": "`flattenSubquery` merges views and `FROM`-clause subqueries (including `UNION ALL` subqueries when `SQLITE_FlttnUnionAll` is enabled) directly into the parent query, subject to ~20 safety conditions (no `LIMIT`/`OFFSET`, no `DISTINCT`/aggregates in joins, no `MATERIALIZED` CTE fence, etc.).",
+      "conditions": "Must satisfy all safety rules in `flattenSubquery` (no `LIMIT`, no `GROUP BY`/aggregates, no `MATERIALIZED` CTE, etc.); `SQLITE_QueryFlattener` enabled.",
+      "default": "always (`SQLITE_QueryFlattener`, `SQLITE_FlttnUnionAll`)",
+      "example": "-- before\nSELECT a FROM (SELECT a, b FROM t WHERE b > 0) WHERE a < 10;\n-- after (flattened)\nSELECT a FROM t WHERE b > 0 AND a < 10;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.cte-inline",
+      "support": "full",
+      "name": "CTE inlining vs materialization (MATERIALIZED / NOT MATERIALIZED)",
+      "where": [
+        "src/select.c:resolveFromTermToCte",
+        "src/select.c:fromClauseTermCanBeCoroutine",
+        "src/select.c:flattenSubquery"
+      ],
+      "summary": "By default, SQLite inlines/flattens or coroutine-streams CTEs referenced once (`nUse == 1`) and materializes CTEs referenced multiple times (`nUse >= 2`); users can override with `AS MATERIALIZED` (optimization fence) or `AS NOT MATERIALIZED`.",
+      "conditions": "Non-recursive CTEs; default heuristic based on reference count `CteUse.nUse`.",
+      "default": "always (heuristic by ref-count; overridable via SQL hints)",
+      "example": "WITH cte AS NOT MATERIALIZED (SELECT * FROM t WHERE a = 1)\nSELECT * FROM cte JOIN u ON cte.id = u.id; -- flattened into join",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.setop-flatten",
+      "support": "partial",
+      "name": "UNION ALL subquery flattening",
+      "where": [
+        "src/select.c:flattenSubquery"
+      ],
+      "summary": "Flattens a `UNION ALL` subquery in `FROM` into a top-level `UNION ALL` compound when `SQLITE_FlttnUnionAll` is enabled, but does not flatten arbitrary nested `UNION`/`INTERSECT`/`EXCEPT` trees.",
+      "conditions": "Subquery is a `UNION ALL` compound and outer query has no incompatible aggregates/joins; `SQLITE_FlttnUnionAll` enabled.",
+      "default": "always (`SQLITE_FlttnUnionAll`)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.cte-reuse",
+      "support": "full",
+      "name": "Shared materialized CTE ephemeral table",
+      "where": [
+        "src/select.c:resolveFromTermToCte",
+        "src/select.c:sqlite3Select"
+      ],
+      "summary": "When a CTE is referenced more than once (and not `NOT MATERIALIZED`) or explicitly marked `MATERIALIZED`, SQLite computes it once into an ephemeral table (`Subquery.addrFillSub` guarded by `OP_Once`) and shares that table across all references.",
+      "conditions": "`eM10d == M10d_Yes` or (`nUse >= 2` and `eM10d != M10d_No`).",
+      "default": "always",
+      "example": "WITH c AS (SELECT id, sum(v) s FROM t GROUP BY id)\nSELECT * FROM c c1 JOIN c c2 ON c1.s = c2.s; -- c materialized once and reused",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.sql-function-inline",
+      "support": "none",
+      "summary": "SQLite does not support SQL-language stored functions (UDFs are opaque C/host callbacks).",
+      "verified": true
+    },
+    {
+      "id": "join.elim-fk",
+      "support": "none",
+      "summary": "SQLite does not eliminate inner joins using foreign-key constraints.",
+      "verified": true
+    },
+    {
+      "id": "join.elim-outer-unique",
+      "support": "full",
+      "name": "Omit no-op LEFT JOIN (SQLITE_OmitNoopJoin)",
+      "where": [
+        "src/where.c:whereOmitNoopJoin",
+        "src/where.c:sqlite3WhereBegin"
+      ],
+      "summary": "Drops a `LEFT JOIN` table from the join plan when none of its columns are referenced in the result set, `ORDER BY`, or `WHERE` (outside its own `ON` clause) AND either its loop matches at most one row (`WHERE_ONEROW` via `UNIQUE`/`INTEGER PRIMARY KEY`) or the query is `SELECT DISTINCT` (`WHERE_WANT_DISTINCT`).",
+      "conditions": "Table is `JT_LEFT` (not `RIGHT`/`FULL`), unreferenced outside its own `ON` clause, and either `WHERE_ONEROW` or `WHERE_WANT_DISTINCT`; `SQLITE_OmitNoopJoin` enabled.",
+      "default": "always (`SQLITE_OmitNoopJoin`)",
+      "example": "-- before (b.id is PRIMARY KEY)\nSELECT a.* FROM a LEFT JOIN b ON a.b_id = b.id;\n-- after (b omitted completely)\nSELECT a.* FROM a;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.elim-self",
+      "support": "none",
+      "summary": "SQLite does not perform self-join elimination on unique keys.",
+      "verified": true
+    },
+    {
+      "id": "join.outer-to-inner",
+      "support": "full",
+      "name": "OUTER JOIN strength reduction (SQLITE_SimplifyJoin)",
+      "where": [
+        "src/select.c:sqlite3Select",
+        "src/expr.c:sqlite3ExprImpliesNonNullRow"
+      ],
+      "summary": "Converts `LEFT JOIN` or `RIGHT JOIN` into an `INNER JOIN` whenever the `WHERE` clause rejects all-NULL rows from the nullable side (`sqlite3ExprImpliesNonNullRow`), unlocking full join reordering and index choices.",
+      "conditions": "`WHERE` implies at least one column of the nullable table is non-NULL; `SQLITE_SimplifyJoin` enabled.",
+      "default": "always (`SQLITE_SimplifyJoin`)",
+      "example": "-- before\nSELECT * FROM a LEFT JOIN b ON a.id = b.id WHERE b.x > 5;\n-- after (converted to INNER JOIN)\nSELECT * FROM a JOIN b ON a.id = b.id WHERE b.x > 5;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.full-to-left",
+      "support": "full",
+      "name": "FULL JOIN strength reduction to LEFT/RIGHT/INNER JOIN",
+      "where": [
+        "src/select.c:sqlite3Select",
+        "src/expr.c:sqlite3ExprImpliesNonNullRow"
+      ],
+      "summary": "Reduces `FULL OUTER JOIN` to `RIGHT JOIN`, `LEFT JOIN`, or `INNER JOIN` when `WHERE` predicates reject NULL rows on the left side, right side, or both (`sqlite3ExprImpliesNonNullRow`).",
+      "conditions": "`WHERE` rejects NULL rows from one or both sides of `FULL JOIN`; `SQLITE_SimplifyJoin` enabled.",
+      "default": "always (`SQLITE_SimplifyJoin`)",
+      "example": "-- before\nSELECT * FROM a FULL JOIN b ON a.id = b.id WHERE a.x = 1;\n-- after\nSELECT * FROM a LEFT JOIN b ON a.id = b.id WHERE a.x = 1;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.semi-reduce",
+      "support": "partial",
+      "name": "DISTINCT-aware LEFT JOIN elimination & EXISTS semi-join",
+      "where": [
+        "src/where.c:whereOmitNoopJoin",
+        "src/select.c:existsToJoin"
+      ],
+      "summary": "Drops unreferenced `LEFT JOIN`s under `SELECT DISTINCT` (`WHERE_WANT_DISTINCT`) and converts `EXISTS` into a FirstMatch semi-join (`existsToJoin`), but does not convert general inner joins into semi-joins when only existence is needed.",
+      "conditions": "`LEFT JOIN` under `DISTINCT` or `EXISTS` subquery.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.empty-prune",
+      "support": "none",
+      "summary": "SQLite does not propagate provably empty relations across joins or set operations at plan time (beyond `WHERE 0` loop short-circuiting).",
+      "verified": true
+    },
+    {
+      "id": "join.cross-to-inner",
+      "support": "partial",
+      "name": "Comma-join predicate absorption (CROSS JOIN preserves order)",
+      "where": [
+        "src/whereexpr.c:exprAnalyze",
+        "src/where.c:wherePathSolver"
+      ],
+      "summary": "Treats comma joins (`FROM a, b WHERE a.id = b.id`) identically to `INNER JOIN`s so `WHERE` predicates drive index nested-loop lookups and full reordering; explicit `CROSS JOIN` still uses `WHERE` predicates for index seeks while intentionally pinning join order.",
+      "conditions": "Join predicate appears in `WHERE`.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.redundant-distinct",
+      "support": "full",
+      "name": "Redundant DISTINCT elimination via unique indexes",
+      "where": [
+        "src/where.c:isDistinctRedundant",
+        "src/where.c:sqlite3WhereBegin",
+        "src/select.c:codeDistinct"
+      ],
+      "summary": "`isDistinctRedundant` proves that a `SELECT DISTINCT` (even over a multi-table join) can produce no duplicates when every table in the join is guaranteed to yield unique combinations of the `DISTINCT` expressions via `PRIMARY KEY`/`UNIQUE` indexes or `WHERE_ONEROW` equality constraints, setting `WHERE_DISTINCT_UNIQUE` to skip deduplication completely.",
+      "conditions": "All tables in the join are covered by unique constraints on the `DISTINCT` list or `WHERE_ONEROW`; `SQLITE_DistinctOpt` enabled.",
+      "default": "always (`SQLITE_DistinctOpt`)",
+      "example": "-- t1.id is PRIMARY KEY, so DISTINCT is a no-op (WHERE_DISTINCT_UNIQUE):\nSELECT DISTINCT id, name FROM t1;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.single-row-values",
+      "support": "none",
+      "summary": "SQLite does not specialize joins with single-row `VALUES` relations (they are planned as normal subqueries/coroutines).",
+      "verified": true
+    },
+    {
+      "id": "join.self-join-to-aggregate",
+      "support": "none",
+      "summary": "SQLite does not rewrite inequality self-joins into `GROUP BY HAVING min <> max`.",
+      "verified": true
+    },
+    {
+      "id": "join.const-table",
+      "support": "partial",
+      "name": "WHERE_ONEROW priority in NGQP beam search",
+      "where": [
+        "src/where.c:wherePathSolver",
+        "src/where.c:whereLoopAddBtreeIndex"
+      ],
+      "summary": "Recognizes `WHERE_ONEROW` lookups (equality on `INTEGER PRIMARY KEY` or `UNIQUE NOT NULL` index) with `nOut = 0` (`1` row), which naturally float to the outer loop in `wherePathSolver`, though SQLite does not pre-read constant tables at compile time before planning.",
+      "conditions": "Equality constraint on rowid or unique index.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.inner-unique",
+      "support": "full",
+      "name": "WHERE_ONEROW single-row inner lookup & early loop exit",
+      "where": [
+        "src/where.c:whereLoopAddBtreeIndex",
+        "src/wherecode.c:sqlite3WhereCodeOneLoopStart"
+      ],
+      "summary": "When an inner loop probes a `UNIQUE` index or `INTEGER PRIMARY KEY` by full equality (`WHERE_ONEROW`), codegen emits a single `OP_SeekRowid`/`OP_IdxGT`-free probe with no next-row iteration (`OP_Next`), exiting immediately after the single matching row.",
+      "conditions": "Full equality on `INTEGER PRIMARY KEY` or `UNIQUE` index (or `fromExists`).",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.dp",
+      "support": "none",
+      "summary": "SQLite does not use exhaustive DP (DPsize/DPccp/DPhyp); it uses a bounded beam search (`wherePathSolver`) to keep planning time low for up to 64-way joins.",
+      "verified": true
+    },
+    {
+      "id": "order.greedy",
+      "support": "full",
+      "name": "NGQP bounded beam search & star-query heuristic (wherePathSolver)",
+      "where": [
+        "src/where.c:wherePathSolver",
+        "src/where.c:computeMxChoice",
+        "src/where.c:whereInterstageHeuristic",
+        "src/where.c:whereShortCut"
+      ],
+      "summary": "Explores left-deep nested-loop join orders via a bounded beam search (`wherePathSolver`) keeping the `mxChoice` (1, 5, 12, or 18) lowest-cost partial paths at each join depth, enhanced with `whereInterstageHeuristic` (`SQLITE_StarQuery`) to detect star-schema fact tables and `whereShortCut` for 1-table fast paths.",
+      "conditions": "Up to 64 tables (`BMS = 64`); runs twice when `ORDER BY` is present (once to estimate output rows, once with sort costs).",
+      "default": "always (`SQLITE_StarQuery`)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.genetic",
+      "support": "none",
+      "summary": "SQLite does not use randomized or genetic join-order search (beam width `mxChoice` bounds planning cost directly).",
+      "verified": true
+    },
+    {
+      "id": "order.outer-reorder",
+      "support": "partial",
+      "name": "Outer-join prerequisite ordering & CROSS/RIGHT barriers",
+      "where": [
+        "src/where.c:wherePathSolver",
+        "src/where.c:whereLoopAddAll"
+      ],
+      "summary": "Enforces outer-join dependencies via `prereq` bitmasks (so the inner side of a `LEFT JOIN` follows its left side), while allowing inner tables to reorder freely around non-dependent joins; does not apply full outer-join associativity identities.",
+      "conditions": "Standard `LEFT`/`RIGHT`/`FULL` join dependency masks.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.bushy",
+      "support": "none",
+      "summary": "SQLite generates only left-deep nested-loop join trees (materialized subqueries/CTEs are the only way to form bushy shapes).",
+      "verified": true
+    },
+    {
+      "id": "order.cardinality",
+      "support": "full",
+      "name": "LogEst cost model driven by STAT1 / STAT4 statistics",
+      "where": [
+        "src/where.c:wherePathSolver",
+        "src/where.c:whereEqualScanEst",
+        "src/where.c:whereRangeScanEst",
+        "src/analyze.c:sqlite3AnalysisLoad"
+      ],
+      "summary": "Drives join ordering and index selection using `LogEst` (`10*log2(N)`) row and I/O estimates computed from `sqlite_stat1` key-prefix fanouts and `sqlite_stat4` histogram samples (or heuristic defaults + `likely`/`likelihood` hints when unanalyzed).",
+      "conditions": "`ANALYZE` populates `sqlite_stat1` (and `sqlite_stat4` when compiled with `SQLITE_ENABLE_STAT4`).",
+      "default": "always (`SQLITE_Stat4`)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.hints",
+      "support": "full",
+      "name": "CROSS JOIN, INDEXED BY, NOT INDEXED, MATERIALIZED, likelihood()",
+      "where": [
+        "src/where.c:wherePathSolver",
+        "src/select.c:sqlite3IndexedByLookup",
+        "src/expr.c:exprCodeInlineFunction",
+        "src/where.c:whereLoopOutputAdjust"
+      ],
+      "summary": "Supports `CROSS JOIN` to pin join order, `INDEXED BY idx` / `NOT INDEXED` to force or forbid index use, `MATERIALIZED` / `NOT MATERIALIZED` on CTEs, and `likely()`/`unlikely()`/`likelihood(X, P)` selectivity hints.",
+      "conditions": "Explicit SQL syntax in query.",
+      "default": "always",
+      "example": "SELECT * FROM t1 CROSS JOIN t2 INDEXED BY idx_t2_a WHERE t1.a = t2.a AND likely(t1.b = 1);",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.graph-simplify",
+      "support": "none",
+      "summary": "SQLite does not build or simplify a hypergraph join graph.",
+      "verified": true
+    },
+    {
+      "id": "phys.join-algo",
+      "support": "partial",
+      "name": "Nested-loop & index-nested-loop join (with automatic transient index)",
+      "where": [
+        "src/where.c:whereLoopAddBtree",
+        "src/where.c:constructAutomaticIndex",
+        "src/wherecode.c:sqlite3WhereCodeOneLoopStart"
+      ],
+      "summary": "SQLite executes all joins as nested-loop or index-nested-loop joins; it has no hash join or sort-merge join operator, but simulates hash-like O(N log N) equi-joins by building an automatic transient B-tree index (`constructAutomaticIndex`) plus optional Bloom filter on unindexed inner tables.",
+      "conditions": "All joins.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.build-side",
+      "support": "none",
+      "summary": "SQLite has no hash join operator (though `wherePathSolver` chooses which table is outer vs inner and where to build an automatic index).",
+      "verified": true
+    },
+    {
+      "id": "phys.runtime-filter",
+      "support": "full",
+      "name": "Join Bloom filters & Bloom-filter pulldown",
+      "where": [
+        "src/where.c:whereCheckIfBloomFilterIsUseful",
+        "src/where.c:sqlite3ConstructBloomFilter",
+        "src/wherecode.c:filterPullDown"
+      ],
+      "summary": "Constructs an in-memory Bloom filter (`OP_FilterAdd` / `OP_Filter`) on inner join tables (or `IN` lists / automatic indexes) when `ANALYZE` shows lookup count exceeds table size and misses are expected (`WHERE_SELFCULL`), and pulls the Bloom probe (`filterPullDown`) up to the earliest outer loop where the lookup key is ready.",
+      "conditions": "Table has `STAT1` stats, estimated lookups > table rows, `WHERE_SELFCULL | WHERE_COLUMN_EQ`, and `SQLITE_BloomFilter` enabled.",
+      "default": "always (`SQLITE_BloomFilter`)",
+      "example": "-- Bloom filter built on small inner table t2 and probed as soon as t1.k is read:\nSELECT * FROM big_t1 t1 JOIN small_t2 t2 ON t1.k = t2.k WHERE t2.flag = 1;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.partitionwise",
+      "support": "none",
+      "summary": "SQLite does not have declarative table partitioning.",
+      "verified": true
+    },
+    {
+      "id": "phys.bka-mrr",
+      "support": "none",
+      "summary": "SQLite does not implement Batched Key Access or Multi-Range Read.",
+      "verified": true
+    },
+    {
+      "id": "phys.memoize",
+      "support": "none",
+      "summary": "SQLite does not have a parameterized inner-side Memoize cache operator.",
+      "verified": true
+    },
+    {
+      "id": "phys.parallel",
+      "support": "partial",
+      "name": "Multi-threaded external merge sort (PRAGMA threads)",
+      "where": [
+        "src/vdbesort.c:vdbeSorterMerge"
+      ],
+      "summary": "Query execution is single-threaded except for the external sorter (`vdbesort.c`), which can offload sorting and merging of large runs to helper worker threads when compiled with `SQLITE_MAX_WORKER_THREADS > 0` and enabled via `PRAGMA threads`.",
+      "conditions": "Requires `SQLITE_MAX_WORKER_THREADS > 0` and `PRAGMA threads = N` (default 0).",
+      "default": "off by default (`PRAGMA threads`)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.adaptive",
+      "support": "partial",
+      "name": "TreeTracker-style runtime auto-index entry pruning on join miss",
+      "where": [
+        "src/wherecode.c:findNoMatchContinuation"
+      ],
+      "summary": "Does not re-optimize plans mid-query, but `findNoMatchContinuation` (`SQLITE_JoinMiss`) dynamically deletes dead keys from a single-parent automatic index at runtime when an inner join probe misses, shrinking subsequent iterations.",
+      "conditions": "Inner equality lookup depends solely on a parent automatic-index loop; `SQLITE_JoinMiss` enabled.",
+      "default": "always (`SQLITE_JoinMiss`)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.vectorize",
+      "support": "partial",
+      "name": "Register-based VDBE bytecode compilation",
+      "where": [
+        "src/vdbe.c:sqlite3VdbeExec",
+        "src/vdbeaux.c:sqlite3VdbeAddOp0"
+      ],
+      "summary": "Compiles every SQL query into a flat register-based bytecode program executed by a single switch/computed-goto VM loop (`sqlite3VdbeExec`), avoiding tree-interpreter dispatch overhead, though execution is tuple-at-a-time (not SIMD/vectorized or JIT-compiled to native machine code).",
+      "conditions": "All queries.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.factorized-rows",
+      "support": "none",
+      "summary": "SQLite does not preserve factorized join outputs.",
+      "verified": true
+    },
+    {
+      "id": "phys.distribution",
+      "support": "none",
+      "summary": "SQLite is a single-node embedded database with no distributed exchange operators.",
+      "verified": true
+    },
+    {
+      "id": "phys.perfect-hash-agg",
+      "support": "none",
+      "summary": "SQLite does not use hash aggregation (it uses sorted/streaming aggregation).",
+      "verified": true
+    },
+    {
+      "id": "phys.perfect-hash-join",
+      "support": "none",
+      "summary": "SQLite has no hash join operator.",
+      "verified": true
+    },
+    {
+      "id": "phys.inequality-join",
+      "support": "none",
+      "summary": "SQLite has no specialized IEJoin or piecewise merge join operator (range joins use B-tree index range seeks or automatic indexes).",
+      "verified": true
+    },
+    {
+      "id": "phys.asof-join",
+      "support": "none",
+      "summary": "SQLite does not support `ASOF JOIN`.",
+      "verified": true
+    },
+    {
+      "id": "phys.compressed-materialization",
+      "support": "none",
+      "summary": "SQLite does not perform statistics-driven compressed materialization.",
+      "verified": true
+    },
+    {
+      "id": "phys.stats-range-partitioning",
+      "support": "none",
+      "summary": "SQLite does not range-partition execution.",
+      "verified": true
+    },
+    {
+      "id": "phys.multiple-input",
+      "support": "none",
+      "summary": "SQLite does not fuse operators into multiple-input operators.",
+      "verified": true
+    },
+    {
+      "id": "phys.deadlock-breakup",
+      "support": "none",
+      "summary": "Not applicable to SQLite's single-threaded VDBE pull/loop model.",
+      "verified": true
+    },
+    {
+      "id": "phys.async-udf",
+      "support": "none",
+      "summary": "SQLite UDFs are synchronous C callbacks.",
+      "verified": true
+    },
+    {
+      "id": "phys.secondary-engine",
+      "support": "none",
+      "summary": "SQLite has no secondary-engine offload.",
+      "verified": true
+    },
+    {
+      "id": "phys.hash-skew",
+      "support": "none",
+      "summary": "SQLite has no hash join operator.",
+      "verified": true
+    },
+    {
+      "id": "phys.materialize-inner",
+      "support": "partial",
+      "name": "Materialize non-coroutine subqueries & automatic indexes",
+      "where": [
+        "src/select.c:fromClauseTermCanBeCoroutine",
+        "src/where.c:constructAutomaticIndex"
+      ],
+      "summary": "Materializes an inner `FROM`-clause subquery into an ephemeral table (rather than a coroutine) whenever it is rescanned on the inner side of a join (`fromClauseTermCanBeCoroutine` returns 0), and builds an automatic index over it if helpful.",
+      "conditions": "Subquery appears as an inner join table or is referenced multiple times.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.eager",
+      "support": "none",
+      "summary": "SQLite does not push partial aggregation below joins.",
+      "verified": true
+    },
+    {
+      "id": "agg.pullup",
+      "support": "none",
+      "summary": "SQLite does not pull aggregation above joins.",
+      "verified": true
+    },
+    {
+      "id": "agg.two-phase",
+      "support": "none",
+      "summary": "SQLite executes aggregation in a single sorted/streaming pass (no local/global two-phase split).",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-split",
+      "support": "none",
+      "summary": "SQLite evaluates `agg(DISTINCT x)` using a per-aggregate ephemeral B-tree rather than splitting into partial/final phases.",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-reduce",
+      "support": "none",
+      "summary": "SQLite does not prune redundant `GROUP BY` keys via functional dependencies.",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-elim",
+      "support": "partial",
+      "name": "Redundant DISTINCT elimination (no GROUP BY elimination)",
+      "where": [
+        "src/where.c:isDistinctRedundant"
+      ],
+      "summary": "Eliminates `SELECT DISTINCT` when unique indexes guarantee uniqueness (`WHERE_DISTINCT_UNIQUE`), but does not eliminate `GROUP BY` when grouping keys are unique.",
+      "conditions": "`SELECT DISTINCT` with unique index/rowid coverage.",
+      "default": "always (`SQLITE_DistinctOpt`)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.minmax-index",
+      "support": "full",
+      "name": "MIN/MAX index seek & COUNT(*) B-tree count optimization",
+      "where": [
+        "src/select.c:minMaxQuery",
+        "src/select.c:isSimpleCount",
+        "src/select.c:countOfViewOptimization"
+      ],
+      "summary": "`minMaxQuery` satisfies `SELECT min(x)` or `SELECT max(x)` with a single index seek (`WHERE_ORDERBY_MIN`/`WHERE_ORDERBY_MAX`, stopping after 1 row); `isSimpleCount` answers `SELECT count(*) FROM t` via `OP_Count` on the smallest index/table B-tree; `countOfViewOptimization` distributes `count(*)` over `UNION ALL` views.",
+      "conditions": "Single `min`/`max` without `GROUP BY` (`SQLITE_MinMaxOpt`); simple `count(*)` with no `WHERE`/`GROUP BY`.",
+      "default": "always (`SQLITE_MinMaxOpt`, `SQLITE_CountOfView`)",
+      "example": "-- Uses single index seek on idx(x) and stops after 1 row:\nSELECT max(x) FROM t WHERE a = 5;\n-- Uses OP_Count on smallest covering B-tree:\nSELECT count(*) FROM t;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.reuse",
+      "support": "partial",
+      "name": "Duplicate aggregate deduplication in AggInfo",
+      "where": [
+        "src/expr.c:analyzeAggregate"
+      ],
+      "summary": "Matches structurally identical aggregate expressions (`sqlite3ExprCompare`) into a single `AggInfo.aFunc` accumulator slot so `SELECT sum(x), sum(x) + 1` computes `sum(x)` only once.",
+      "conditions": "Identical aggregate expression, `FILTER`, and `DISTINCT` flags in the same `SELECT`.",
+      "default": "always",
+      "example": "-- sum(x) accumulator is allocated and updated once:\nSELECT sum(x), sum(x) / count(*) FROM t;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-to-groupby",
+      "support": "partial",
+      "name": "Index-ordered DISTINCT via WHERE_DISTINCTBY",
+      "where": [
+        "src/where.c:wherePathSatisfiesOrderBy",
+        "src/select.c:codeDistinct"
+      ],
+      "summary": "Plans `SELECT DISTINCT` using the same ordered-index machinery as `GROUP BY` (`WHERE_DISTINCTBY` -> `WHERE_DISTINCT_ORDERED`), streaming adjacent duplicate keys without an ephemeral B-tree when an index provides the order.",
+      "conditions": "Index covers `DISTINCT` columns in order; `SQLITE_DistinctOpt` enabled.",
+      "default": "always (`SQLITE_DistinctOpt`)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.grouping-sets",
+      "support": "none",
+      "summary": "SQLite does not support `GROUPING SETS`, `ROLLUP`, or `CUBE`.",
+      "verified": true
+    },
+    {
+      "id": "agg.filter-extract",
+      "support": "partial",
+      "name": "Inline FILTER (WHERE ...) guard in updateAccumulator",
+      "where": [
+        "src/select.c:updateAccumulator"
+      ],
+      "summary": "Evaluates `agg(x) FILTER (WHERE cond)` inline inside the single-pass accumulator loop by skipping `OP_AggStep` when `cond` is false, without rewriting `CASE` expressions into `FILTER` clauses.",
+      "conditions": "Explicit `FILTER (WHERE ...)` syntax.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.streaming",
+      "support": "full",
+      "name": "Index-ordered streaming GROUP BY & GROUPBY/ORDERBY covering",
+      "where": [
+        "src/select.c:sqlite3Select",
+        "src/where.c:wherePathSatisfiesOrderBy"
+      ],
+      "summary": "All SQLite `GROUP BY` execution is streaming over sorted input; when an index already provides `GROUP BY` order (`WHERE_GROUPBY`), SQLite skips the sorter completely, and `SQLITE_GroupByOrder` aligns `GROUP BY` key order with `ORDER BY` to avoid a second sort.",
+      "conditions": "Index satisfies `GROUP BY` (in any permutation); `SQLITE_GroupByOrder` enabled.",
+      "default": "always (`SQLITE_GroupByOrder`)",
+      "example": "-- Index on (b, a) satisfies GROUP BY a, b without sorting:\nSELECT a, b, count(*) FROM t GROUP BY a, b;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.const-keys",
+      "support": "partial",
+      "name": "Constant GROUP BY keys satisfied by index equality",
+      "where": [
+        "src/where.c:wherePathSatisfiesOrderBy"
+      ],
+      "summary": "`wherePathSatisfiesOrderBy` ignores `GROUP BY` keys that are constrained to constants in `WHERE` when checking whether an index satisfies `GROUP BY` order, though it does not rewrite the `GROUP BY` AST to remove constant keys.",
+      "conditions": "Key is constrained by `col = const` in `WHERE`.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.reduce-functions",
+      "support": "none",
+      "summary": "SQLite does not decompose composite aggregates (e.g., `AVG` into `SUM`/`COUNT`, and has no built-in `STDDEV`/`VAR`).",
+      "verified": true
+    },
+    {
+      "id": "agg.merge-stacked",
+      "support": "none",
+      "summary": "SQLite does not merge stacked aggregate subqueries.",
+      "verified": true
+    },
+    {
+      "id": "agg.measures",
+      "support": "none",
+      "summary": "SQLite does not support SQL `MEASURE` columns.",
+      "verified": true
+    },
+    {
+      "id": "agg.domain-restriction",
+      "support": "none",
+      "summary": "SQLite does not perform duplicate-eliminated domain restriction.",
+      "verified": true
+    },
+    {
+      "id": "agg.function-rewrite",
+      "support": "none",
+      "summary": "SQLite does not algebraically rewrite aggregate functions (e.g., `SUM(a + c)` -> `SUM(a) + c*COUNT(a)`).",
+      "verified": true
+    },
+    {
+      "id": "agg.scalar-aggregate-merge",
+      "support": "none",
+      "summary": "SQLite does not merge sibling scalar-aggregate subqueries into a single scan.",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-top-key",
+      "support": "none",
+      "summary": "SQLite does not push a Top-N key filter below a grouped aggregate.",
+      "verified": true
+    },
+    {
+      "id": "agg.limited-distinct",
+      "support": "full",
+      "name": "LIMIT-aware early-terminating DISTINCT",
+      "where": [
+        "src/select.c:selectInnerLoop",
+        "src/select.c:codeDistinct"
+      ],
+      "summary": "Checks `LIMIT` immediately after each new distinct row is emitted (whether using `WHERE_DISTINCT_ORDERED`, `WHERE_DISTINCT_UNIQUE`, or an ephemeral B-tree), halting the scan as soon as `LIMIT` distinct rows are produced.",
+      "conditions": "`SELECT DISTINCT ... LIMIT N` without an incompatible `ORDER BY`.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-shared-state",
+      "support": "none",
+      "summary": "Each `agg(DISTINCT ...)` maintains its own ephemeral B-tree.",
+      "verified": true
+    },
+    {
+      "id": "sort.elim",
+      "support": "full",
+      "name": "Index-order sort elimination (forward/reverse & join order)",
+      "where": [
+        "src/where.c:wherePathSatisfiesOrderBy",
+        "src/where.c:wherePathSolver",
+        "src/window.c:sqlite3WindowRewrite"
+      ],
+      "summary": "`wherePathSolver` jointly costs scan + sort and eliminates the sorter (`nOBSat == nOrderBy`) whenever an index scan (forward or reverse), multi-table join order (`SQLITE_OrderByIdxJoin`), subquery order (`SQLITE_OrderBySubq`), or window `PARTITION BY`/`ORDER BY` (`sqlite3WindowRewrite`) already produces rows in the required order.",
+      "conditions": "Collations and `ASC`/`DESC` directions match (or are uniformly reversed); `SQLITE_OrderByIdxJoin` / `SQLITE_OrderBySubq` enabled.",
+      "default": "always (`SQLITE_OrderByIdxJoin`, `SQLITE_OrderBySubq`)",
+      "example": "-- Index on (a, b) scanned in reverse eliminates ORDER BY sort:\nSELECT * FROM t WHERE a = 5 ORDER BY b DESC;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.limit-pushdown",
+      "support": "partial",
+      "name": "Compound merge LIMIT pushdown & UNION LIMIT 1 rewrite",
+      "where": [
+        "src/select.c:multiSelectByMerge",
+        "src/select.c:unionWithLimitOne",
+        "src/whereexpr.c:whereAddLimitExpr"
+      ],
+      "summary": "`multiSelectByMerge` pushes `LIMIT + OFFSET` into each arm of an `ORDER BY ... LIMIT` compound query, `unionWithLimitOne` rewrites `UNION ... LIMIT 1` into `UNION ALL ... LIMIT 1` (`SQLITE_UnionLimit`), and `whereAddLimitExpr` passes `LIMIT`/`OFFSET` to virtual tables via `xBestIndex`.",
+      "conditions": "Compound queries with `ORDER BY`/`LIMIT`, `UNION ... LIMIT 1` (no `OFFSET`), or virtual tables.",
+      "default": "always (`SQLITE_UnionLimit`)",
+      "example": "-- before\nSELECT a FROM t1 UNION SELECT a FROM t2 LIMIT 1;\n-- after (UNION -> UNION ALL; stops on first row from t1)\nSELECT a FROM t1 UNION ALL SELECT a FROM t2 LIMIT 1;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.topn",
+      "support": "full",
+      "name": "Bounded Top-N B-tree sorter (ORDER BY + LIMIT)",
+      "where": [
+        "src/select.c:pushOntoSorter",
+        "src/select.c:selectInnerLoop"
+      ],
+      "summary": "When `ORDER BY` is combined with `LIMIT` (and optional `OFFSET`), `pushOntoSorter` uses a bounded ephemeral B-tree (`OP_IdxInsert` + `OP_Last` + `OP_IdxLE` + `OP_Delete`) that retains at most `LIMIT + OFFSET` smallest rows in memory instead of sorting the entire input.",
+      "conditions": "Query has `ORDER BY` and `LIMIT` not satisfied by an index.",
+      "default": "always",
+      "example": "-- Keeps at most 10 rows in the ephemeral B-tree sorter:\nSELECT * FROM t ORDER BY score DESC LIMIT 10;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.incremental",
+      "support": "full",
+      "name": "Partial / prefix-sorted incremental sort (nOBSat > 0)",
+      "where": [
+        "src/select.c:pushOntoSorter",
+        "src/where.c:wherePathSatisfiesOrderBy",
+        "src/where.c:wherePathSolver"
+      ],
+      "summary": "When an index satisfies the first `nOBSat` terms of `ORDER BY` (`0 < nOBSat < nOrderBy`), `pushOntoSorter` buffers and sorts only each tie group of the presorted prefix, flushing (`OP_Gosub` + `OP_ResetSorter`) whenever the prefix changes and stopping early once `LIMIT` is reached.",
+      "conditions": "Index matches a non-empty prefix of `ORDER BY` terms.",
+      "default": "always",
+      "example": "-- Index on (a) presorts prefix; only ties on a are sorted by b:\nSELECT * FROM t ORDER BY a, b LIMIT 20;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.subquery-drop",
+      "support": "full",
+      "name": "Omit pointless ORDER BY in subqueries & views (SQLITE_OmitOrderBy)",
+      "where": [
+        "src/select.c:selectOmitOrderBy",
+        "src/select.c:sqlite3Select"
+      ],
+      "summary": "Drops `ORDER BY` from `FROM`-clause subqueries/views when there is no `LIMIT` and the outer query has its own `ORDER BY` or is a join (unless the subquery is a recursive CTE, window helper, or outer query has order-sensitive aggregates), enabling query flattening.",
+      "conditions": "No `LIMIT`, not recursive/window helper, no order-sensitive outer aggregate; `SQLITE_OmitOrderBy` enabled.",
+      "default": "always (`SQLITE_OmitOrderBy`)",
+      "example": "-- Inner ORDER BY b is dropped, allowing flattening:\nSELECT * FROM (SELECT a, b FROM t ORDER BY b) ORDER BY a;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.key-reduce",
+      "support": "partial",
+      "name": "Constant-constrained ORDER BY term skipping",
+      "where": [
+        "src/where.c:wherePathSatisfiesOrderBy"
+      ],
+      "summary": "`wherePathSatisfiesOrderBy` recognizes `ORDER BY` terms constrained to constants by `WHERE` equalities (or single-row loops) as trivially satisfied when matching indexes, though it does not strip them from the sorter key list if a full sort is still required.",
+      "conditions": "`ORDER BY` column has a `col = const` equality in `WHERE`.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.interesting-orders-fsm",
+      "support": "none",
+      "summary": "SQLite evaluates order satisfaction directly per candidate path (`wherePathSatisfiesOrderBy`) rather than using a finite-state machine.",
+      "verified": true
+    },
+    {
+      "id": "sort.ordered-append",
+      "support": "full",
+      "name": "Coroutine merge-sort of compound SELECTs (multiSelectByMerge)",
+      "where": [
+        "src/select.c:multiSelectByMerge"
+      ],
+      "summary": "Executes `ORDER BY` on `UNION`/`UNION ALL`/`INTERSECT`/`EXCEPT` compounds by running each branch as a sorted coroutine (`OP_Yield`) and streaming a balanced multi-way merge (`SQLITE_BalancedMerge`) directly to the output without materializing or re-sorting the combined result.",
+      "conditions": "Compound `SELECT` with `ORDER BY` (and optionally `LIMIT`); `SQLITE_BalancedMerge` enabled for 3+ arms.",
+      "default": "always (`SQLITE_BalancedMerge`)",
+      "example": "-- Streams both branches via coroutines and merge-sorts on a:\nSELECT a FROM t1 UNION ALL SELECT a FROM t2 ORDER BY a LIMIT 10;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.union-distinct",
+      "support": "partial",
+      "name": "UNION ... LIMIT 1 to UNION ALL rewrite",
+      "where": [
+        "src/select.c:unionWithLimitOne",
+        "src/select.c:multiSelect"
+      ],
+      "summary": "Converts `UNION ... LIMIT 1` (without `OFFSET`) into `UNION ALL ... LIMIT 1` since at most one row is returned and deduplication is unnecessary, but does not prove general branch disjointness to drop `UNION` deduplication.",
+      "conditions": "`UNION` with `LIMIT 1` and no `OFFSET`; `SQLITE_UnionLimit` enabled.",
+      "default": "always (`SQLITE_UnionLimit`)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.intersect-except-join",
+      "support": "none",
+      "summary": "SQLite evaluates `INTERSECT` and `EXCEPT` via ephemeral B-tree set operations or coroutine merge-sort (`multiSelect` / `multiSelectByMerge`), not semi/anti-join rewrites.",
+      "verified": true
+    },
+    {
+      "id": "setop.merge",
+      "support": "none",
+      "summary": "SQLite does not merge adjacent set operations or pull common filters/projections out of branches.",
+      "verified": true
+    },
+    {
+      "id": "setop.agg-pushdown",
+      "support": "partial",
+      "name": "Count-of-view optimization (count(*) over UNION ALL)",
+      "where": [
+        "src/select.c:countOfViewOptimization"
+      ],
+      "summary": "Rewrites `SELECT count(*) FROM (SELECT ... UNION ALL SELECT ...)` into `(SELECT count(*) ...) + (SELECT count(*) ...)` so each branch can use `OP_Count` (`isSimpleCount`); also pushes `LIMIT` into `multiSelectByMerge` branches.",
+      "conditions": "Outer query is simple `count(*)` over an unfiltered `UNION ALL` view/subquery without `DISTINCT`/`LIMIT`/windows; `SQLITE_CountOfView` enabled.",
+      "default": "always (`SQLITE_CountOfView`)",
+      "example": "-- before\nSELECT count(*) FROM (SELECT * FROM t1 UNION ALL SELECT * FROM t2);\n-- after\nSELECT (SELECT count(*) FROM t1) + (SELECT count(*) FROM t2);",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.join-distribute",
+      "support": "none",
+      "summary": "SQLite does not distribute joins over `UNION ALL`.",
+      "verified": true
+    },
+    {
+      "id": "setop.to-filter",
+      "support": "none",
+      "summary": "SQLite does not collapse set operations over the same table into a single filtered scan.",
+      "verified": true
+    },
+    {
+      "id": "setop.union-streaming",
+      "support": "full",
+      "name": "Streaming UNION ALL execution",
+      "where": [
+        "src/select.c:multiSelect",
+        "src/select.c:multiSelectByMerge"
+      ],
+      "summary": "Streams `UNION ALL` arms sequentially directly to the parent destination (`pDest`) without buffering or materializing intermediate results (and streams sorted `UNION ALL` via coroutines in `multiSelectByMerge`).",
+      "conditions": "Any `UNION ALL` compound.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.merge",
+      "support": "partial",
+      "name": "Shared sort & subquery for compatible windows",
+      "where": [
+        "src/window.c:sqlite3WindowRewrite",
+        "src/window.c:sqlite3WindowChain"
+      ],
+      "summary": "Chains window functions with identical `PARTITION BY` and `ORDER BY` specs (`sqlite3WindowChain`) to share a single sorted subquery scan, and eliminates a redundant outer `ORDER BY` if it matches the window sort prefix (`sqlite3WindowRewrite`).",
+      "conditions": "Windows share identical `PARTITION BY` and `ORDER BY` clauses.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.topn",
+      "support": "none",
+      "summary": "SQLite does not rewrite `ROW_NUMBER()`/`RANK()` filters into a dedicated Top-N ranking operator.",
+      "verified": true
+    },
+    {
+      "id": "win.to-agg",
+      "support": "none",
+      "summary": "SQLite does not rewrite window functions into aggregate + join or vice versa.",
+      "verified": true
+    },
+    {
+      "id": "win.prune",
+      "support": "none",
+      "summary": "SQLite does not prune unused window computations.",
+      "verified": true
+    },
+    {
+      "id": "win.sum-to-sum0",
+      "support": "none",
+      "summary": "SQLite evaluates windowed `SUM` directly using `xStep`/`xInverse`.",
+      "verified": true
+    },
+    {
+      "id": "win.join-pushdown",
+      "support": "none",
+      "summary": "SQLite does not push joins below window functions.",
+      "verified": true
+    },
+    {
+      "id": "win.row-number-virtual-column",
+      "support": "none",
+      "summary": "SQLite does not lower `ROW_NUMBER() OVER ()` to a scan-level virtual column.",
+      "verified": true
+    },
+    {
+      "id": "win.frame-optimize",
+      "support": "full",
+      "name": "Incremental sliding-window xInverse & unbuffered frame streaming",
+      "where": [
+        "src/window.c:windowCacheFrame",
+        "src/window.c:sqlite3WindowCodeStep",
+        "src/window.c:windowFullScan"
+      ],
+      "summary": "Uses O(1) incremental `xInverse` callbacks (`SQLITE_WindowFunc`) to slide moving window frames without rescanning the frame, and skips ephemeral frame buffering (`windowCacheFrame` returns 0) for `UNBOUNDED PRECEDING TO CURRENT ROW` / `ROW_NUMBER` / `RANK` streaming frames.",
+      "conditions": "Aggregate supports `xInverse` and `EXCLUDE` is absent (`SQLITE_WindowFunc` enabled).",
+      "default": "always (`SQLITE_WindowFunc`)",
+      "example": "-- Uses xInverse to update rolling 7-row sum in O(1) per row:\nSELECT sum(v) OVER (ORDER BY d ROWS BETWEEN 6 PRECEDING AND CURRENT ROW) FROM t;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.index-scan",
+      "support": "full",
+      "name": "B-tree index equality, range, and IN-list seeks",
+      "where": [
+        "src/where.c:whereLoopAddBtreeIndex",
+        "src/wherecode.c:sqlite3WhereCodeOneLoopStart"
+      ],
+      "summary": "Plans B-tree index seeks for equality prefixes, trailing range bounds (`<`, `<=`, `>`, `>=`, `BETWEEN`, `LIKE`/`GLOB`), `IS NULL`, row-value vector comparisons, and `IN` lists, choosing the lowest-cost index in `wherePathSolver`.",
+      "conditions": "Compatible column affinity and collation.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.index-only",
+      "support": "full",
+      "name": "Covering index scan (SQLITE_CoverIdxScan)",
+      "where": [
+        "src/where.c:whereIsCoveringIndex",
+        "src/where.c:whereLoopAddBtree"
+      ],
+      "summary": "Detects when all columns needed from a table (`SrcItem.colUsed`, including `rowid` and indexed expressions) are present in an index (`WHERE_IDX_ONLY`), eliminating table B-tree seeks and reducing estimated cost.",
+      "conditions": "Every referenced column/expression is in the index (or is `rowid`); `SQLITE_CoverIdxScan` enabled.",
+      "default": "always (`SQLITE_CoverIdxScan`)",
+      "example": "CREATE INDEX idx_ab ON t(a, b);\n-- Answered purely from idx_ab (COVERING INDEX):\nSELECT b FROM t WHERE a = 10;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.bitmap",
+      "support": "partial",
+      "name": "Multi-index OR union via RowSet (no index-AND intersection)",
+      "where": [
+        "src/where.c:whereLoopAddOr",
+        "src/rowset.c:sqlite3RowSetInsert"
+      ],
+      "summary": "Combines multiple index scans for `OR` disjunctions (`WHERE_MULTI_OR`) using an in-memory sorted `RowSet` (for rowid tables) or ephemeral index (for `WITHOUT ROWID` tables) to deduplicate rowids, analogous to bitmap-OR, but does not perform bitmap-AND index intersection.",
+      "conditions": "Disjunctive `OR` where each branch is indexable on the same table.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.skip-scan",
+      "support": "full",
+      "name": "Index skip-scan (SQLITE_SkipScan)",
+      "where": [
+        "src/where.c:whereRangeSkipScanEst",
+        "src/where.c:whereLoopAddBtreeIndex"
+      ],
+      "summary": "Iterates over distinct values of low-cardinality leading index columns (`WHERE_SKIPSCAN`) so equality/range constraints on trailing columns of a composite index can still use the index when `STAT1` shows small leading-column fanout.",
+      "conditions": "Requires `ANALYZE` (`sqlite_stat1`) showing low cardinality on skipped leading column(s); `SQLITE_SkipScan` enabled.",
+      "default": "always (`SQLITE_SkipScan`)",
+      "example": "CREATE INDEX idx_gender_age ON people(gender, age);\n-- Skips over distinct 'gender' values to seek age = 30:\nSELECT * FROM people WHERE age = 30;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.icp",
+      "support": "full",
+      "name": "Index-level residual filtering before OP_DeferredSeek",
+      "where": [
+        "src/wherecode.c:sqlite3WhereCodeOneLoopStart",
+        "src/wherecode.c:codeDeferredSeek"
+      ],
+      "summary": "Evaluates residual `WHERE` predicates that reference only indexed columns directly on the index cursor before `OP_DeferredSeek` materializes the table row, avoiding table B-tree lookups for rejected rows.",
+      "conditions": "Residual predicate references only columns present in the chosen index.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.partition-prune",
+      "support": "none",
+      "summary": "SQLite does not support declarative table partitioning.",
+      "verified": true
+    },
+    {
+      "id": "access.zonemap",
+      "support": "none",
+      "summary": "SQLite uses row-oriented B-trees without columnar row-group zone maps.",
+      "verified": true
+    },
+    {
+      "id": "access.sample",
+      "support": "none",
+      "summary": "SQLite does not support `TABLESAMPLE` or approximate query execution.",
+      "verified": true
+    },
+    {
+      "id": "access.row-group-reorder",
+      "support": "none",
+      "summary": "SQLite is a row-oriented B-tree engine without columnar row groups.",
+      "verified": true
+    },
+    {
+      "id": "access.remote-pushdown",
+      "support": "partial",
+      "name": "Virtual table xBestIndex predicate/order/limit pushdown",
+      "where": [
+        "src/where.c:vtabBestIndex",
+        "src/where.c:whereLoopAddVirtualOne"
+      ],
+      "summary": "While SQLite has no built-in remote catalog, its virtual table interface (`xBestIndex`) pushes predicates, `ORDER BY`, `LIMIT`, `OFFSET`, and `colUsed` bitmasks down to external/remote virtual-table connectors.",
+      "conditions": "Custom virtual table implements `xBestIndex`.",
+      "default": "always (for virtual tables)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.agg-pushdown",
+      "support": "none",
+      "summary": "SQLite does not push arbitrary aggregates into virtual tables or storage scans (only `OP_Count` for `SELECT count(*) FROM t`).",
+      "verified": true
+    },
+    {
+      "id": "access.derived-keys",
+      "support": "full",
+      "name": "Automatic transient index on materialized subqueries/CTEs",
+      "where": [
+        "src/where.c:constructAutomaticIndex",
+        "src/where.c:whereLoopAddBtree"
+      ],
+      "summary": "Builds an on-the-fly transient covering partial B-tree index (`constructAutomaticIndex`) over any materialized derived table, view, or CTE when it appears on the inner side of a join and lacks a schema index.",
+      "conditions": "Cost-based; `PRAGMA automatic_index = ON` (default).",
+      "default": "always (`PRAGMA automatic_index`)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.index-extensions",
+      "support": "full",
+      "name": "Implicit trailing rowid / primary-key columns in secondary indexes",
+      "where": [
+        "src/build.c:sqlite3CreateIndex",
+        "src/where.c:whereIsCoveringIndex",
+        "src/where.c:wherePathSatisfiesOrderBy"
+      ],
+      "summary": "Every secondary index on a rowid table implicitly appends `rowid` as its final key column (and `WITHOUT ROWID` indexes append any missing `PRIMARY KEY` columns), usable for index-only scans, seeks, and `ORDER BY` elimination.",
+      "conditions": "All secondary indexes.",
+      "default": "always",
+      "example": "CREATE INDEX idx_a ON t(a);\n-- Trailing rowid in idx_a satisfies ORDER BY rowid with no sort:\nSELECT rowid FROM t WHERE a = 5 ORDER BY rowid;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.fulltext",
+      "support": "partial",
+      "name": "FTS5 virtual table MATCH & rank-order pushdown via xBestIndex",
+      "where": [
+        "src/where.c:vtabBestIndex",
+        "src/where.c:whereLoopAddVirtualOne"
+      ],
+      "summary": "Delegates `MATCH` predicates, `ORDER BY rank`, and `LIMIT` to the FTS5 full-text virtual table extension via `xBestIndex`.",
+      "conditions": "Table is an FTS5 virtual table.",
+      "default": "always (for FTS5 virtual tables)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.search-index",
+      "support": "none",
+      "summary": "SQLite has no built-in vector/hybrid `SEARCH` leaf planner.",
+      "verified": true
+    },
+    {
+      "id": "access.constraint-exclusion",
+      "support": "none",
+      "summary": "SQLite does not use `CHECK` constraints to prune table scans or prove contradictions.",
+      "verified": true
+    },
+    {
+      "id": "access.partial-index",
+      "support": "full",
+      "name": "Partial index matching & implied-term elision",
+      "where": [
+        "src/where.c:whereUsablePartialIndex",
+        "src/where.c:whereTermImpliedByPartialIndex",
+        "src/wherecode.c:whereApplyPartialIndexConstraints"
+      ],
+      "summary": "Matches a partial index (`CREATE INDEX ... WHERE cond`) whenever the query's `WHERE` clause implies the index's `WHERE` predicate (including `IS NOT NULL` implied by comparisons or `OR` branches), and marks implied query terms as `TERM_CODED` so they are not rechecked.",
+      "conditions": "Query `WHERE` provably implies the partial index's `WHERE` clause.",
+      "default": "always",
+      "example": "CREATE INDEX idx_active ON orders(cust_id) WHERE status = 'active';\n-- Planner uses idx_active and skips rechecking status = 'active':\nSELECT cust_id FROM orders WHERE status = 'active' AND cust_id = 7;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.tid-scan",
+      "support": "full",
+      "name": "INTEGER PRIMARY KEY (rowid) direct B-tree seek",
+      "where": [
+        "src/where.c:whereLoopAddBtree",
+        "src/wherecode.c:sqlite3WhereCodeOneLoopStart"
+      ],
+      "summary": "Seeks directly into the table B-tree by 64-bit `rowid` / `INTEGER PRIMARY KEY` (`WHERE_IPK`) using `OP_SeekRowid` for equality or `OP_SeekGE`/`OP_SeekLE` for range scans without touching any secondary index.",
+      "conditions": "Constraint on `rowid`, `_rowid_`, `oid`, or `INTEGER PRIMARY KEY` alias.",
+      "default": "always",
+      "example": "-- Direct O(log N) B-tree lookup via OP_SeekRowid:\nSELECT * FROM t WHERE rowid = 12345;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.mv-rewrite",
+      "support": "none",
+      "summary": "SQLite does not support materialized views or automatic MV query rewriting.",
+      "verified": true
+    },
+    {
+      "id": "mat.subplan-reuse",
+      "support": "partial",
+      "name": "Shared materialized CTEs & identical IN-list subroutine reuse",
+      "where": [
+        "src/select.c:sqlite3Select",
+        "src/expr.c:findCompatibleInRhsSubrtn",
+        "src/expr.c:sqlite3CodeSubselect"
+      ],
+      "summary": "Reuses materialized CTEs referenced multiple times, shares identical `IN`-list ephemeral B-trees across predicates (`findCompatibleInRhsSubrtn`), and invokes already-coded subqueries via `OP_Gosub`, without general multi-subplan CSE.",
+      "conditions": "Multi-reference CTE or structurally identical `IN` RHS.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.result-cache",
+      "support": "none",
+      "summary": "SQLite does not have a cross-query result cache.",
+      "verified": true
+    },
+    {
+      "id": "mat.plan-cache",
+      "support": "partial",
+      "name": "Prepared statement bytecode reuse & bind-triggered reprepare",
+      "where": [
+        "src/prepare.c:sqlite3Reprepare",
+        "src/vdbeaux.c:sqlite3VdbeReprepareOnBind"
+      ],
+      "summary": "Applications reuse compiled `sqlite3_stmt` VDBE bytecode across executions; SQLite automatically reprepares (`sqlite3Reprepare`) on schema change or (when QPSG is off) when a bound parameter value enables `LIKE` range optimization or changes `STAT4` selectivity.",
+      "conditions": "Requires `sqlite3_prepare_v2()`/`v3()` prepared statement reuse.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.partial",
+      "support": "none",
+      "summary": "SQLite has no continuous/incremental partial materialization engine.",
+      "verified": true
+    },
+    {
+      "id": "mat.lattice-tiles",
+      "support": "none",
+      "summary": "SQLite has no lattice or star-schema tile rewriting.",
+      "verified": true
+    },
+    {
+      "id": "mat.batch-rollup",
+      "support": "none",
+      "summary": "SQLite has no batch-key JSONB rollup materialization.",
+      "verified": true
+    },
+    {
+      "id": "mat.sink-coalesce",
+      "support": "none",
+      "summary": "SQLite has no multi-query sink coalescing.",
+      "verified": true
+    },
+    {
+      "id": "mat.residual-agg-factor",
+      "support": "none",
+      "summary": "SQLite has no residual aggregate factoring into sinks.",
+      "verified": true
+    },
+    {
+      "id": "mat.param-sink",
+      "support": "none",
+      "summary": "SQLite has no parameterized aggregate sinks.",
+      "verified": true
+    },
+    {
+      "id": "mat.stream-semijoin",
+      "support": "none",
+      "summary": "SQLite has no streaming semi-join materialization.",
+      "verified": true
+    },
+    {
+      "id": "mat.scan-reuse-union",
+      "support": "none",
+      "summary": "SQLite does not share scans across unioned projections.",
+      "verified": true
+    },
+    {
+      "id": "rec.semi-naive",
+      "support": "full",
+      "name": "Semi-naive FIFO / priority-queue recursive CTE evaluation",
+      "where": [
+        "src/select.c:generateWithRecursiveQuery"
+      ],
+      "summary": "`generateWithRecursiveQuery` evaluates `WITH RECURSIVE` using a single-row `Current` pseudo-cursor fed from a `Queue` ephemeral table (`SRT_Fifo` for BFS, `SRT_Queue` for `ORDER BY` priority-queue traversal, and `SRT_DistFifo`/`SRT_DistQueue` with a `Distinct` B-tree for `UNION`), processing each newly discovered delta row exactly once.",
+      "conditions": "Any `WITH RECURSIVE` CTE.",
+      "default": "always",
+      "example": "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 10)\nSELECT x FROM cnt;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.pred-pushdown",
+      "support": "none",
+      "summary": "SQLite explicitly blocks `pushDownWhereTerms` into `SF_Recursive` CTEs (`src/select.c:5517`).",
+      "verified": true
+    },
+    {
+      "id": "rec.magic-sets",
+      "support": "none",
+      "summary": "SQLite does not perform magic-set rewriting on recursive CTEs.",
+      "verified": true
+    },
+    {
+      "id": "rec.reach",
+      "support": "none",
+      "summary": "SQLite does not automatically rewrite recursive path queries into reachability closure.",
+      "verified": true
+    },
+    {
+      "id": "rec.direction",
+      "support": "none",
+      "summary": "SQLite always evaluates recursive CTEs forward from the anchor term.",
+      "verified": true
+    },
+    {
+      "id": "rec.unroll",
+      "support": "none",
+      "summary": "SQLite does not unroll bounded-depth recursion into joins/unions.",
+      "verified": true
+    },
+    {
+      "id": "rec.cycle-elide",
+      "support": "none",
+      "summary": "SQLite does not support `CYCLE` clause syntax or automatic cycle-check elision.",
+      "verified": true
+    },
+    {
+      "id": "rec.using-key",
+      "support": "none",
+      "summary": "SQLite does not support `USING KEY` recursive CTE syntax.",
+      "verified": true
+    },
+    {
+      "id": "rec.late-mat",
+      "support": "none",
+      "summary": "SQLite does not perform late materialization out of recursive CTEs.",
+      "verified": true
+    },
+    {
+      "id": "rec.distinct",
+      "support": "partial",
+      "name": "UNION deduplication in recursive CTE queue",
+      "where": [
+        "src/select.c:generateWithRecursiveQuery"
+      ],
+      "summary": "When a recursive CTE uses `UNION` (instead of `UNION ALL`), `generateWithRecursiveQuery` deduplicates rows eagerly via an ephemeral `iDistinct` B-tree (`SRT_DistFifo`/`SRT_DistQueue`), preventing duplicate expansion, though it does not automatically upgrade `UNION ALL` to `UNION` when only distinct outer endpoints are observed.",
+      "conditions": "Recursive CTE uses `UNION`.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.schema-shape-reduce",
+      "support": "none",
+      "summary": "SQLite does not perform schema-shape recursion reduction.",
+      "verified": true
+    },
+    {
+      "id": "rec.key-state-join",
+      "support": "none",
+      "summary": "SQLite does not support `USING KEY` recursion state.",
+      "verified": true
+    },
+    {
+      "id": "rec.invariant-build-side",
+      "support": "none",
+      "summary": "SQLite does not hoist hash build sides out of recursive loops (automatic indexes inside recursive terms are guarded by `OP_Once` when invariant).",
+      "verified": true
+    },
+    {
+      "id": "graph.anchor",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a graph execution engine.",
+      "verified": true
+    },
+    {
+      "id": "graph.expand-order",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a graph execution engine.",
+      "verified": true
+    },
+    {
+      "id": "graph.expand-into",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a graph execution engine.",
+      "verified": true
+    },
+    {
+      "id": "graph.varlength-prune",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a graph execution engine.",
+      "verified": true
+    },
+    {
+      "id": "graph.shortest-path",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a graph execution engine.",
+      "verified": true
+    },
+    {
+      "id": "graph.label-infer",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a graph execution engine.",
+      "verified": true
+    },
+    {
+      "id": "graph.rel-uniqueness",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a graph execution engine.",
+      "verified": true
+    },
+    {
+      "id": "graph.count-store",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a graph execution engine.",
+      "verified": true
+    },
+    {
+      "id": "graph.optional-elim",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a graph execution engine.",
+      "verified": true
+    },
+    {
+      "id": "graph.eager",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a graph execution engine.",
+      "verified": true
+    },
+    {
+      "id": "graph.triadic",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a graph execution engine.",
+      "verified": true
+    },
+    {
+      "id": "graph.filter-into-expand",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a graph execution engine.",
+      "verified": true
+    },
+    {
+      "id": "graph.matrix-traverse",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a graph execution engine.",
+      "verified": true
+    },
+    {
+      "id": "graph.or-leaf",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a graph execution engine.",
+      "verified": true
+    },
+    {
+      "id": "graph.cartesian-to-join",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a graph execution engine.",
+      "verified": true
+    },
+    {
+      "id": "graph.ordered",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a graph execution engine.",
+      "verified": true
+    },
+    {
+      "id": "graph.cypher-to-sql",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a graph execution engine.",
+      "verified": true
+    },
+    {
+      "id": "graph.split-trail",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a graph execution engine.",
+      "verified": true
+    },
+    {
+      "id": "graph.undirected-union",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a graph execution engine.",
+      "verified": true
+    },
+    {
+      "id": "graph.edge-multiplicity-collapse",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a graph execution engine.",
+      "verified": true
+    },
+    {
+      "id": "graph.edge-bind-elide",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a graph execution engine.",
+      "verified": true
+    },
+    {
+      "id": "graph.path-mat-elide",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a graph execution engine.",
+      "verified": true
+    },
+    {
+      "id": "graph.anonymous-chain-fuse",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a graph execution engine.",
+      "verified": true
+    },
+    {
+      "id": "graph.optional-traverse-fuse",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a graph execution engine.",
+      "verified": true
+    },
+    {
+      "id": "graph.cartesian-index-seek",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a graph execution engine.",
+      "verified": true
+    },
+    {
+      "id": "graph.id-seek",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a graph execution engine.",
+      "verified": true
+    },
+    {
+      "id": "graph.redundant-label-check",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a graph execution engine.",
+      "verified": true
+    },
+    {
+      "id": "graph.varlen-anchor-promotion",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a graph execution engine.",
+      "verified": true
+    },
+    {
+      "id": "graph.delta-mxm",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a graph execution engine.",
+      "verified": true
+    },
+    {
+      "id": "graph.degree-lookup",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a graph execution engine.",
+      "verified": true
+    },
+    {
+      "id": "graph.qpp-to-varexpand",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a graph execution engine.",
+      "verified": true
+    },
+    {
+      "id": "graph.qpp-boundary-predicates",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a graph execution engine.",
+      "verified": true
+    },
+    {
+      "id": "graph.label-scan-join",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a graph execution engine.",
+      "verified": true
+    },
+    {
+      "id": "graph.multi-label-scan",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a graph execution engine.",
+      "verified": true
+    },
+    {
+      "id": "graph.bfs-depth-reuse",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a graph execution engine.",
+      "verified": true
+    },
+    {
+      "id": "graph.selective-path-nfa",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a graph execution engine.",
+      "verified": true
+    },
+    {
+      "id": "graph.shortest-fixed-length",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a graph execution engine.",
+      "verified": true
+    },
+    {
+      "id": "graph.merge-specialize",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a graph execution engine.",
+      "verified": true
+    },
+    {
+      "id": "graph.limit-before-count",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a graph execution engine.",
+      "verified": true
+    },
+    {
+      "id": "graph.collect-distinct",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a graph execution engine.",
+      "verified": true
+    },
+    {
+      "id": "graph.into-vs-all-heuristic",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a graph execution engine.",
+      "verified": true
+    },
+    {
+      "id": "graph.tx-batching",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a graph execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.changelog-infer",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.upsert-key",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.minibatch",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.local-global",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.split-distinct",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.window-agg",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.window-join",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.temporal-join",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.dedup",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.topn",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.watermark-pushdown",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.state-ttl",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.multi-join",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.subplan-reuse",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.async-lookup",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.incremental",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.append-only-promotion",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-join-split",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-agg-split",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-salted-agg",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-salted-join",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-salted-distinct",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-salted-minibatch",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.noop-update-filter",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.join-state-prune",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.interval-join-convert",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.dedup-append-fast",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-join-order",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-window-topn",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-preagg-lookup",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-join-ttl",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-distinct-strategy",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-mat-cut",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.multi-query-dag-fusion",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.nondet-time-rewrite",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.fk-join-and-upsert-align",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.monotonic-agg-collapse",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-hybrid-rollup",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.param-sink-lift",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.subq-stream-lower",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.window-tvf-pane-share",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.anti-join-zero-count",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.union-distinct-dedup",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.or-join-to-union",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.temporal-versioned-join",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.changelog-normalize-pushdown",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.ndu-resolve",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.join-state-layout",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.duplicate-changes",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.temporal-sort",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.window-tvf-fusion",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "stream.early-late-fire",
+      "support": "n/a",
+      "summary": "Not applicable: SQLite is a relational batch/OLTP database without a stream execution engine.",
+      "verified": true
+    },
+    {
+      "id": "cost.histograms",
+      "support": "full",
+      "name": "STAT1 prefix fanout & STAT4 equi-height index histograms",
+      "where": [
+        "src/analyze.c:sqlite3Analyze",
+        "src/analyze.c:sqlite3AnalysisLoad",
+        "src/where.c:whereKeyStats",
+        "src/where.c:whereRangeScanEst"
+      ],
+      "summary": "`ANALYZE` gathers `sqlite_stat1` (row count and average rows per index key prefix) and, when compiled with `SQLITE_ENABLE_STAT4`, `sqlite_stat4` (up to `SQLITE_STAT4_SAMPLES = 24` equi-height key samples per index storing `nEq`, `nLt`, and `nDLt` per column), enabling accurate skewed-equality and range selectivity estimation.",
+      "conditions": "Requires running `ANALYZE` (and `SQLITE_ENABLE_STAT4` compile option for histograms); `SQLITE_Stat4` enabled.",
+      "default": "always (`STAT1`); compile-time `SQLITE_ENABLE_STAT4` for histograms",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.extended-stats",
+      "support": "partial",
+      "name": "Multi-column index prefix statistics (STAT1/STAT4)",
+      "where": [
+        "src/analyze.c:sqlite3Analyze",
+        "src/where.c:whereEqualScanEst"
+      ],
+      "summary": "Captures multi-column correlation across every prefix of each composite index in `sqlite_stat1` and `sqlite_stat4`, but does not support standalone `CREATE STATISTICS` across unindexed columns or functional dependencies.",
+      "conditions": "Columns must form a prefix of an existing index and be analyzed.",
+      "default": "always (with `ANALYZE`)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.feedback",
+      "support": "none",
+      "summary": "SQLite does not feed runtime execution cardinalities back into subsequent query plans (`PRAGMA optimize` only triggers `ANALYZE` on tables marked `TF_MaybeReanalyze`).",
+      "verified": true
+    },
+    {
+      "id": "cost.framework",
+      "support": "full",
+      "name": "NGQP LogEst beam-search planner + AST rewrite passes",
+      "where": [
+        "src/where.c:sqlite3WhereBegin",
+        "src/where.c:wherePathSolver",
+        "src/select.c:sqlite3Select"
+      ],
+      "summary": "Combines targeted AST rewrites in `sqlite3Select()` with the Next-Generation Query Planner (`wherePathSolver`), a fixed-point-free, `LogEst`-costed bounded beam search over nested-loop access paths (`WhereLoop`), compiling directly to VDBE bytecode.",
+      "conditions": "All `SELECT`/`UPDATE`/`DELETE` statements.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.metadata",
+      "support": "partial",
+      "name": "Schema uniqueness, NOT NULL, collation & colUsed tracking",
+      "where": [
+        "src/where.c:isDistinctRedundant",
+        "src/where.c:whereIsCoveringIndex",
+        "src/expr.c:sqlite3ExprCanBeNull"
+      ],
+      "summary": "Tracks index uniqueness (`WHERE_ONEROW`), `NOT NULL` constraints, column collations/affinities, and per-table `colUsed` bitmasks to drive covering indexes, `DISTINCT` elimination, `LEFT JOIN` elimination, and transitive constraints, without a general functional-dependency propagation framework.",
+      "conditions": "All queries.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.proof",
+      "support": "none",
+      "summary": "SQLite relies on extensive deterministic C/TCL test suites (TH3/SLT) rather than machine-checked formal proofs.",
+      "verified": true
+    },
+    {
+      "id": "cost.plan-choice",
+      "support": "none",
+      "summary": "SQLite does not enforce a formal correct-for-every-choice plan-selection invariant.",
+      "verified": true
+    },
+    {
+      "id": "cost.index-dives",
+      "support": "none",
+      "summary": "SQLite estimates range/equality selectivity from in-memory `STAT1`/`STAT4` tables rather than diving into live B-tree index pages at plan time.",
+      "verified": true
+    },
+    {
+      "id": "cost.support-functions",
+      "support": "partial",
+      "name": "Virtual table xBestIndex & SQLITE_FUNC_SLOCHNG / likelihood hints",
+      "where": [
+        "src/where.c:vtabBestIndex",
+        "src/where.c:whereLoopOutputAdjust",
+        "src/whereexpr.c:isAuxiliaryVtabOperator"
+      ],
+      "summary": "Allows virtual tables to register custom indexable operators (`xFindFunction` + `isAuxiliaryVtabOperator`) and return custom cost/row estimates via `xBestIndex`, though scalar UDFs have no planner support-function hook.",
+      "conditions": "Virtual tables implementing `xBestIndex` / `xFindFunction`.",
+      "default": "always (for virtual tables)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.join-miss-unwind",
+      "support": "full",
+      "name": "Join-miss loop unwinding (SQLITE_JoinMiss)",
+      "where": [
+        "src/wherecode.c:findNoMatchContinuation",
+        "src/wherecode.c:sqlite3WhereCodeOneLoopStart"
+      ],
+      "summary": "Inspired by TreeTracker Join (Hu, Wang, Miranker, 2025), when an inner-join equality probe at loop `iLevel >= 2` misses, `findNoMatchContinuation` jumps directly to the innermost outer loop `iParent` that contributed to the lookup key instead of advancing unrelated intermediate loops; if `iParent` is an automatic index and the sole key source, it also deletes the dead entry from that automatic index.",
+      "conditions": "Join depth >= 2, pure equality lookup (`WHERE_COLUMN_EQ`), no `OUTER JOIN` between `iParent` and `iLevel`, no skip-scan or subqueries in key; `SQLITE_JoinMiss` enabled.",
+      "default": "always (`SQLITE_JoinMiss`)",
+      "example": "-- If t3 lookup on t1.k misses, unwind directly to t1's loop (skipping remaining t2 rows):\nSELECT * FROM t1 JOIN t2 ON t1.a = t2.a JOIN t3 ON t1.k = t3.k;",
+      "notes": "Distinctive 2025/2026 SQLite optimization in `src/wherecode.c:findNoMatchContinuation`.",
+      "verified": true
+    },
+    {
+      "id": "subq.coroutine",
+      "support": "full",
+      "name": "Co-routines for subqueries (SQLITE_Coroutines)",
+      "where": [
+        "src/select.c:fromClauseTermCanBeCoroutine",
+        "src/select.c:sqlite3Select",
+        "src/select.c:multiSelectByMerge"
+      ],
+      "summary": "Compiles non-flattened `FROM`-clause subqueries (such as aggregate or `LIMIT`ed subqueries) and compound `SELECT` arms into VDBE coroutines (`OP_InitCoroutine`/`OP_Yield`) so rows stream directly into the outer query without allocating or populating an ephemeral table.",
+      "conditions": "Subquery is not a `MATERIALIZED` or multi-use CTE, not self-joined, not left of a `RIGHT JOIN`, and can be placed as the outer loop; `SQLITE_Coroutines` enabled.",
+      "default": "always (`SQLITE_Coroutines`)",
+      "example": "-- Subquery runs as a VDBE coroutine yielding rows on demand into outer join:\nSELECT * FROM (SELECT a, sum(b) s FROM t1 GROUP BY a) sub JOIN t2 ON sub.a = t2.a;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.seek-scan",
+      "support": "full",
+      "name": "OP_SeekScan IN-list optimization (SQLITE_SeekScan)",
+      "where": [
+        "src/where.c:whereLoopAddBtreeIndex",
+        "src/wherecode.c:sqlite3WhereCodeOneLoopStart",
+        "src/vdbe.c:sqlite3VdbeExec"
+      ],
+      "summary": "When iterating over an `IN (...)` list on a leading or interior index column, emits `OP_SeekScan` ahead of `OP_SeekGE` to step forward through a small number of adjacent B-tree entries; if the next `IN` key is nearby, the full root-to-leaf B-tree descent is bypassed.",
+      "conditions": "Index scan with `WHERE_COLUMN_IN` (`nInMul < 2`); `SQLITE_SeekScan` enabled.",
+      "default": "always (`SQLITE_SeekScan`)",
+      "example": "-- Consecutive/nearby IDs in IN-list hit via O(1) OP_SeekScan instead of B-tree seek:\nSELECT * FROM t WHERE id IN (100, 101, 102, 105);",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.auto-transient-index",
+      "support": "full",
+      "name": "Automatic transient covering partial index (constructAutomaticIndex)",
+      "where": [
+        "src/where.c:constructAutomaticIndex",
+        "src/where.c:whereLoopAddBtree"
+      ],
+      "summary": "When an inner table in a join has no usable schema index on the join key, `constructAutomaticIndex` builds an on-the-fly ephemeral B-tree index (guarded by `OP_Once`), including only the table's referenced columns (making it covering), filtering out non-matching single-table rows (making it a partial index), and optionally attaching a Bloom filter.",
+      "conditions": "Cost-based (`WHERE_AUTO_INDEX`); `PRAGMA automatic_index = ON` (default).",
+      "default": "always (`PRAGMA automatic_index`)",
+      "example": "-- No index on t2(k); SQLite builds a transient partial covering index on t2(k, val) WHERE t2.active=1:\nSELECT t1.id, t2.val FROM t1 JOIN t2 ON t1.k = t2.k WHERE t2.active = 1;",
+      "notes": "More general than `access.derived-keys` because SQLite builds transient partial covering indexes on persistent base tables as well as derived tables.",
+      "verified": true
+    },
+    {
+      "id": "phys.onepass-dml",
+      "support": "full",
+      "name": "One-pass DELETE and UPDATE (SQLITE_OnePass)",
+      "where": [
+        "src/where.c:sqlite3WhereBegin",
+        "src/delete.c:sqlite3DeleteFrom",
+        "src/update.c:sqlite3Update"
+      ],
+      "summary": "Sets `WhereInfo.eOnePass` to `ONEPASS_SINGLE` (when `WHERE_ONEROW` guarantees at most one matching row) or `ONEPASS_MULTI` (when mutating during a non-virtual B-tree scan is safe), allowing `DELETE` and `UPDATE` to mutate rows in a single pass without buffering target rowids in a `RowSet` or ephemeral table.",
+      "conditions": "Single-table `DELETE`/`UPDATE` with `WHERE_ONEPASS_DESIRED`; `SQLITE_OnePass` enabled.",
+      "default": "always (`SQLITE_OnePass`)",
+      "example": "-- ONEPASS_SINGLE: seeks idx_email and deletes directly with no RowSet:\nDELETE FROM users WHERE email = 'a@example.com';",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.dml-pushdown",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Connector-level DELETE / UPDATE pushdown optimization identified in the reviewed SQLite planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.inverted-index-scan",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Inverted index scan & inverted join (JSONB / array / trigram / spatial) optimization identified in the reviewed SQLite planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.join-pushdown",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Connector-level join pushdown optimization identified in the reviewed SQLite planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.prewhere-pushdown",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching PREWHERE column-first staged filtering optimization identified in the reviewed SQLite planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.projection-rewrite",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching MergeTree projection routing (normal & aggregate projections) optimization identified in the reviewed SQLite planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.table-scan-redirection",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Cross-catalog table scan redirection optimization identified in the reviewed SQLite planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.topn-pushdown",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Connector-level Top-N pushdown optimization identified in the reviewed SQLite planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.zigzag-join",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Zigzag join over secondary or inverted indexes optimization identified in the reviewed SQLite planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.case-preaggregate",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Pre-aggregation of pivoted CASE aggregations optimization identified in the reviewed SQLite planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-reorder",
+      "support": "full",
+      "name": "Order-independent DISTINCT index matching (WHERE_DISTINCTBY)",
+      "where": [
+        "src/where.c:wherePathSatisfiesOrderBy",
+        "src/where.c:sqlite3WhereIsSorted",
+        "src/select.c:sqlite3Select"
+      ],
+      "summary": "When `WHERE_DISTINCTBY` is set, `wherePathSatisfiesOrderBy` allows `SELECT DISTINCT` columns to match an index prefix in any permutation, enabling streaming deduplication without an ephemeral B-tree or sort.",
+      "conditions": "An index (possibly with leading equality-constrained columns) covers the `DISTINCT` column set in any order.",
+      "default": "cost-based",
+      "example": "-- CREATE INDEX i1 ON t(x, y);\nSELECT DISTINCT y, x FROM t;\n-- scans i1 in (x, y) order to stream distinct rows",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.fuse-functions",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Aggregate function family fusion optimization identified in the reviewed SQLite planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-reorder",
+      "support": "full",
+      "name": "Order-independent GROUP BY index matching (WHERE_GROUPBY)",
+      "where": [
+        "src/where.c:wherePathSatisfiesOrderBy",
+        "src/where.c:sqlite3WhereIsSorted",
+        "src/select.c:sqlite3Select"
+      ],
+      "summary": "When `WHERE_GROUPBY` is passed to `sqlite3WhereBegin()`, `wherePathSatisfiesOrderBy` matches `GROUP BY` terms in any order against available index columns (since grouping only requires equal keys to be adjacent), avoiding a temporary B-tree sort.",
+      "conditions": "An index (possibly with leading equality-constrained columns) covers all `GROUP BY` keys in any permutation.",
+      "default": "cost-based",
+      "example": "-- CREATE INDEX i1 ON t(x, y);\nSELECT y, x, count(*) FROM t GROUP BY y, x;\n-- uses i1 in (x, y) order without USE TEMP B-TREE FOR GROUP BY",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.injective-key-elim",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Injective function removal in GROUP BY / uniq / LIMIT BY optimization identified in the reviewed SQLite planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.percentile-fusion",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Approximate percentile sketch fusion optimization identified in the reviewed SQLite planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.coalesce-nonnull",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching COALESCE / ROW IS NULL non-nullable short-circuiting optimization identified in the reviewed SQLite planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.distinct-from-simplify",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching IS [NOT] DISTINCT FROM simplification optimization identified in the reviewed SQLite planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.func-to-subcolumn",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Function-to-subcolumn rewrite optimization identified in the reviewed SQLite planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.in-values-to-any",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching IN (VALUES ...) to = ANY(ARRAY[...]) optimization identified in the reviewed SQLite planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.inverse-dict-lookup",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Inverse dictionary lookup pushdown optimization identified in the reviewed SQLite planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.is-bool-simplify",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching IS [NOT] TRUE/FALSE/UNKNOWN simplification optimization identified in the reviewed SQLite planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.or-to-saop",
+      "support": "full",
+      "name": "OR-of-equalities to IN conversion (exprAnalyzeOrTerm)",
+      "where": [
+        "src/whereexpr.c:exprAnalyzeOrTerm"
+      ],
+      "summary": "Detects `OR` clauses where every disjunct is an equality on the same table column (`chngToIN`) and synthesizes a virtual `col IN (e1, e2, ...)` (`TK_IN`) term so the query planner can perform indexed B-tree seeks instead of a full scan or multi-index OR.",
+      "conditions": "Every branch of the `OR` is an `=` comparison referencing the same column of a single table (with compatible affinity/collation).",
+      "default": "always on",
+      "example": "SELECT * FROM t WHERE a = 1 OR a = 2 OR a = 3;\n-- after\n-- virtual term: a IN (1, 2, 3) -> SEARCH t USING INDEX idx_a (a=?)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.duplicate-insensitive",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Duplicate-insensitive join marking optimization identified in the reviewed SQLite planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.parameterized-lookup-plan",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Generic prepared-plan parameterization to lookup/placeholder scan optimization identified in the reviewed SQLite planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.star-schema",
+      "support": "full",
+      "name": "Star-schema join detection, dimension-scan cost adjustment & interstage heuristic",
+      "where": [
+        "src/where.c:computeMxChoice",
+        "src/where.c:whereInterstageHeuristic"
+      ],
+      "summary": "Detects star-schema joins (≥4-way inner joins with a fact table joined to ≥3 non-self-join dimension tables, gated by `SQLITE_StarQuery`), increases full-SCAN costs of dimension tables (`rStarDelta`) so fact-table-outer plans survive beam pruning, and widens the DP beam `mxChoice` from 12 to 18; `whereInterstageHeuristic` further prunes bad scan-for-sort swaps between unordered and ordered solver passes.",
+      "conditions": "≥4 FROM terms, inner joins (no outer/cross joins separating fact and dimensions), fact table joined to ≥3 non-self-join dimensions; `SQLITE_StarQuery` enabled.",
+      "default": "on by default (`SQLITE_StarQuery`)",
+      "example": "SELECT * FROM fact JOIN d1 ON ... JOIN d2 ON ... JOIN d3 ON ...;\n-- raises SCAN cost of d1,d2,d3 and expands mxChoice from 12 to 18",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.aqe-skew-split",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching AQE runtime skewed partition splitting optimization identified in the reviewed SQLite planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.cooperative-scheduling",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Cooperative async scheduling injection optimization identified in the reviewed SQLite planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.distributed-lookup-join",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Batched distributed lookup join & index-join folding optimization identified in the reviewed SQLite planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.hash-join-buffering",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Hash join probe-side buffering optimization identified in the reviewed SQLite planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.lazy-final",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Lazy FINAL deduplication for ReplacingMergeTree optimization identified in the reviewed SQLite planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.locality-optimized-search",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Locality-optimized search (geo-partitioned local-first short-circuit) optimization identified in the reviewed SQLite planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.memoize-antijoin",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Memoize caching for anti-joins optimization identified in the reviewed SQLite planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.output-requirements",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Output requirement bracketing optimization identified in the reviewed SQLite planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.partition-independent-exec",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Partition-independent execution (GROUP BY / DISTINCT / WINDOW / LIMIT BY) optimization identified in the reviewed SQLite planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.right-semi-join",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Right Semi Join (hash outer, probe inner) optimization identified in the reviewed SQLite planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.shuffle-coalesce",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching AQE post-shuffle partition coalescing optimization identified in the reviewed SQLite planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.shuffle-local-read",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching AQE local shuffle reader conversion optimization identified in the reviewed SQLite planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.shuffle-union-pushdown",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Shuffle exchange pushdown through Union optimization identified in the reviewed SQLite planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.spatial-join",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching KDB-tree partitioned spatial join optimization identified in the reviewed SQLite planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.having-grouping-sets",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching HAVING to WHERE pushdown on GROUPING SETS optimization identified in the reviewed SQLite planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.local-sort-widen",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Local sort widening pushdown optimization identified in the reviewed SQLite planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.order-preserving-variants",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Order-preserving operator variant substitution optimization identified in the reviewed SQLite planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.split-span-union",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Multi-span index split to UNION ALL for suffix ordering optimization identified in the reviewed SQLite planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.topk-repartition-pushdown",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Top-K pushdown below hash repartition optimization identified in the reviewed SQLite planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.corr-in-lateral",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Correlated IN subquery pull-up to LATERAL semi-join optimization identified in the reviewed SQLite planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.notin-antijoin",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching NOT IN (SELECT ...) to anti-join optimization identified in the reviewed SQLite planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.row-pattern-optimize",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching SQL:2016 MATCH_RECOGNIZE row-pattern optimization optimization identified in the reviewed SQLite planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    }
+  ],
+  "new_ids": [
+    {
+      "id": "phys.join-miss-unwind",
+      "category": "phys",
+      "name": "TreeTracker-style join loop unwinding & auto-index pruning",
+      "description": "When an inner equality join lookup finds no match, unwind directly to the innermost outer loop that produced the failing join key (skipping intermediate loops), and delete the dead key from a single-parent automatic index."
+    },
+    {
+      "id": "subq.coroutine",
+      "category": "subq",
+      "name": "Coroutine subquery & compound-branch streaming",
+      "description": "Execute non-flattened FROM-clause subqueries and compound SELECT branches as stackless VDBE coroutines (OP_InitCoroutine / OP_Yield) to stream rows on demand without materializing ephemeral tables."
+    },
+    {
+      "id": "access.seek-scan",
+      "category": "access",
+      "name": "SeekScan adjacent-key probe for IN-list index lookups",
+      "description": "Before performing a full B-tree root-to-leaf seek for the next IN-list value, probe a few adjacent index entries forward (OP_SeekScan) to hit clustered keys in O(1)."
+    },
+    {
+      "id": "access.auto-transient-index",
+      "category": "access",
+      "name": "Automatic transient covering partial B-tree index on base tables",
+      "description": "Dynamically construct an OP_Once-guarded transient covering partial B-tree index (plus optional Bloom filter) over an unindexed base table during nested-loop join execution."
+    },
+    {
+      "id": "phys.onepass-dml",
+      "category": "phys",
+      "name": "Single-pass in-place DELETE / UPDATE without rowid buffering",
+      "description": "Modify or delete rows directly during the table/index scan when at most one row matches or the scan is safe to mutate in-place, avoiding materializing target rowids into an ephemeral table or RowSet."
+    }
+  ]
+}

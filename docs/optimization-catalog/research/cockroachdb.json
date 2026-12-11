@@ -1,0 +1,4931 @@
+{
+  "system": "cockroachdb",
+  "display": "CockroachDB",
+  "kind": [
+    "relational"
+  ],
+  "checkout": "~/orchiddb/db-sources/cockroachdb",
+  "revision": "master @ 11147ab574",
+  "architecture": "CockroachDB's SQL optimizer (`pkg/sql/opt`) is a Cascades-style cost-based optimizer whose rewrite rules are written in **Optgen**, a custom pattern-matching DSL compiled into Go code. Planning is split into two phases: a **normalization phase** (`pkg/sql/opt/norm`, driven by `norm/rules/*.opt` via `norm.Factory`) that greedily applies cost-agnostic, semantics-preserving algebraic rewrites during bottom-up expression construction, and a **cost-based exploration and search phase** (`pkg/sql/opt/xform`, driven by `xform/rules/*.opt` via `xform.Optimizer` and `xform.explorer`) that populates a compact Cascades Memo with equivalent logical and physical expressions and runs top-down branch-and-bound search with physical property enforcers (`Sort`, `Distribute`).\n\nEvery Memo group maintains rich **logical relational properties**—functional dependencies (`FuncDeps`, including equivalence classes, strict/lax keys, and constant columns), `NotNullCols`, cardinality bounds (`Min`/`Max`), outer-column sets, check constraints, and column statistics—alongside **physical properties** (`Ordering`, `Distribution`, `Presentation`, and `LimitHint`). These properties power aggressive normalization (column pruning, join elimination via FDs and foreign keys, subquery decorrelation via `Apply` pushdown, null-rejection outer-join simplification, and range/constraint folding) as well as exploration (interesting orders for streaming `GroupBy`/`DistinctOn`, `MergeJoin`, streaming set ops, incremental/partial `Sort`, and partial-order `TopK`). Join reordering uses a hypergraph `JoinOrderBuilder` (`xform/join_order_builder.go`) implementing the Moerkotte–Neumann CD-C conflict-rule algorithm with `DPSube` enumeration to explore bushy trees across inner, outer, semi, and anti joins without introducing cross joins.\n\nCosting (`xform/coster.go`) combines CPU, row-buffering, index-scan, KV-lookup, and cross-region network latency models driven by per-column and multi-column histograms, HyperLogLog distinct-count estimates, and cardinality estimation over relational properties. Prepared statements are split into `Prep` (with placeholders) and `Rewrite` (with bound values) phases, plus generic-plan rules (`xform/rules/generic.opt`, `xform/placeholder_fast_path.go`) that convert `WHERE col = $1` filters into `LookupJoin` or `PlaceholderScan` so cached generic plans still exploit indexes.\n\nBecause CockroachDB is a distributed, geo-partitioned SQL database built on a sorted transactional KV store, its most distinctive optimizations target KV access paths and multi-region latency: **batched distributed lookup joins** and index-join folding (`GenerateLookupJoins`, `PushJoinIntoIndexJoin`), **zigzag joins** intersecting two secondary indexes or two JSONB paths in an inverted index (`GenerateZigzagJoins`, `GenerateInvertedIndexZigzagJoins`), **inverted index scans and inverted joins** for JSONB/array/spatial/trigram predicates (`GenerateInvertedIndexScans`, `GenerateMinimalInvertedIndexScans`, `GenerateTrigramSimilarityInvertedIndexScans`, `GenerateInvertedJoins`), **locality-optimized search** (`GenerateLocalityOptimizedScan`, `GenerateLocalityOptimizedLookupJoin`) that probes local-region partitions first and short-circuits remote RPCs on `REGIONAL BY ROW` tables, and **multi-span UNION ALL splitting** (`SplitLimitedScanIntoUnionScans`, `SplitGroupByScanIntoUnionScans`) to recover index suffix order across `IN`/disjunctive spans.",
+  "entries": [
+    {
+      "id": "expr.const-fold",
+      "support": "full",
+      "name": "Optgen constant folding rules",
+      "where": [
+        "pkg/sql/opt/norm/rules/fold_constants.opt:FoldBinary",
+        "pkg/sql/opt/norm/rules/fold_constants.opt:FoldUnary",
+        "pkg/sql/opt/norm/rules/fold_constants.opt:FoldComparison",
+        "pkg/sql/opt/norm/rules/fold_constants.opt:FoldFunction",
+        "pkg/sql/opt/norm/rules/fold_constants.opt:FoldCast",
+        "pkg/sql/opt/norm/fold_constants_funcs.go:CanFoldOperator"
+      ],
+      "summary": "Evaluates deterministic binary, unary, comparison, cast, array, indirection, and function expressions with constant operands at normalization time.",
+      "conditions": "Only pure/deterministic expressions without volatile functions or errors that must be deferred; null-propagating operations fold directly via FoldNull* rules.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM t WHERE x > 2 + 3 * 4;\n-- after\nSELECT * FROM t WHERE x > 14;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.bool-simplify",
+      "support": "full",
+      "name": "Boolean algebra normalization & De Morgan rules",
+      "where": [
+        "pkg/sql/opt/norm/rules/bool.opt:NormalizeNestedAnds",
+        "pkg/sql/opt/norm/rules/bool.opt:SimplifyTrueAnd",
+        "pkg/sql/opt/norm/rules/bool.opt:SimplifyFalseOr",
+        "pkg/sql/opt/norm/rules/bool.opt:NegateAnd",
+        "pkg/sql/opt/norm/rules/bool.opt:NegateOr",
+        "pkg/sql/opt/norm/rules/bool.opt:NegateComparison",
+        "pkg/sql/opt/norm/rules/bool.opt:EliminateNot",
+        "pkg/sql/opt/norm/rules/bool.opt:ExtractRedundantConjunct",
+        "pkg/sql/opt/norm/rules/comp.opt:FoldEqTrue"
+      ],
+      "summary": "Flattens nested ANDs, folds TRUE/FALSE/NULL boolean identities, pushes NOT down via De Morgan and comparison negation, eliminates double negation, and factors common conjuncts out of OR.",
+      "conditions": "Applied greedily during normalization; avoids exponential full CNF/DNF blowup.",
+      "default": "always",
+      "example": "-- before\nWHERE NOT (a > 1 AND b <> 2) AND true\n-- after\nWHERE a <= 1 OR b = 2",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.null-simplify",
+      "support": "full",
+      "name": "Null propagation & NOT NULL constraint folding",
+      "where": [
+        "pkg/sql/opt/norm/rules/comp.opt:FoldNullComparisonLeft",
+        "pkg/sql/opt/norm/rules/comp.opt:FoldNonNullIsNull",
+        "pkg/sql/opt/norm/rules/comp.opt:FoldNonNullIsNotNull",
+        "pkg/sql/opt/norm/rules/select.opt:RemoveNotNullCondition",
+        "pkg/sql/opt/norm/rules/select.opt:SimplifyIsNullCondition",
+        "pkg/sql/opt/norm/rules/select.opt:SimplifyIsCondition",
+        "pkg/sql/opt/norm/rules/project.opt:FoldIsNullProject",
+        "pkg/sql/opt/norm/rules/fold_constants.opt:FoldFunctionWithNullArg"
+      ],
+      "summary": "Folds IS NULL / IS NOT NULL and null-propagating comparisons/functions using relational NotNullCols properties, and simplifies IS NOT DISTINCT FROM to = when operands are non-null.",
+      "conditions": "Relies on derived NotNullCols from table schema, filters, and outer-join nullability analysis.",
+      "default": "always",
+      "example": "-- before (a is NOT NULL)\nSELECT * FROM t WHERE a IS NOT NULL AND a IS NOT DISTINCT FROM b;\n-- after\nSELECT * FROM t WHERE a = b;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.contradiction",
+      "support": "full",
+      "name": "Filter/join contradiction detection & zero-cardinality propagation",
+      "where": [
+        "pkg/sql/opt/norm/rules/select.opt:SimplifySelectFilters",
+        "pkg/sql/opt/norm/rules/join.opt:DetectJoinContradiction",
+        "pkg/sql/opt/norm/rules/select.opt:EliminateZeroCardSelect",
+        "pkg/sql/opt/norm/rules/bool.opt:SimplifyRange",
+        "pkg/sql/opt/norm/select_funcs.go:SimplifyFilters"
+      ],
+      "summary": "Detects unsatisfiable filter or join predicates (e.g., x = 1 AND x = 2, WHERE FALSE, or contradiction with check constraints) via constraint intersection and folds the relation to empty Values.",
+      "conditions": "Constraint builder detects empty span sets on single-variable and multi-variable comparisons and check constraints.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM t WHERE a = 1 AND a = 2;\n-- after\nvalues (empty)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.redundant-pred",
+      "support": "full",
+      "name": "Filter deduplication & implication simplification",
+      "where": [
+        "pkg/sql/opt/norm/rules/select.opt:SimplifySelectFilters",
+        "pkg/sql/opt/norm/rules/select.opt:DeduplicateSelectFilters",
+        "pkg/sql/opt/norm/rules/join.opt:SimplifyJoinFilters",
+        "pkg/sql/opt/norm/rules/join.opt:RemoveJoinNotNullCondition",
+        "pkg/sql/opt/norm/select_funcs.go:SimplifyFilters"
+      ],
+      "summary": "Removes duplicate conjuncts and predicates implied by stronger filters, equivalence classes, or table check/NOT NULL constraints.",
+      "conditions": "Runs during normalization on both Select and Join filter lists.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.transitive-pred",
+      "support": "full",
+      "name": "Equivalence-class constant inlining & filter mapping",
+      "where": [
+        "pkg/sql/opt/norm/rules/inline.opt:InlineConstVar",
+        "pkg/sql/opt/norm/rules/inline.opt:InlineSelectConstants",
+        "pkg/sql/opt/norm/rules/inline.opt:InlineJoinConstantsLeft",
+        "pkg/sql/opt/norm/rules/inline.opt:InlineJoinConstantsRight",
+        "pkg/sql/opt/norm/rules/join.opt:MapFilterIntoJoinLeft",
+        "pkg/sql/opt/norm/rules/join.opt:MapFilterIntoJoinRight",
+        "pkg/sql/opt/norm/rules/join.opt:MapEqualityIntoJoinLeftAndRight"
+      ],
+      "summary": "Uses functional dependencies (equivalence classes and constant columns) to propagate equalities and constants across filters and both sides of joins (e.g., a = b AND b = 5 => a = 5).",
+      "conditions": "Requires strict equality (or equivalence FD) and type compatibility across mapped columns.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM a JOIN b ON a.x = b.x WHERE a.x = 5;\n-- after\nSELECT * FROM (SELECT * FROM a WHERE x = 5) JOIN (SELECT * FROM b WHERE x = 5) ON a.x = b.x;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.in-list",
+      "support": "full",
+      "name": "IN / = ANY normalization, sorting, and VALUES inlining",
+      "where": [
+        "pkg/sql/opt/norm/rules/scalar.opt:NormalizeInConst",
+        "pkg/sql/opt/norm/rules/scalar.opt:SimplifyInSingleElement",
+        "pkg/sql/opt/norm/rules/scalar.opt:SimplifyNotInSingleElement",
+        "pkg/sql/opt/norm/rules/scalar.opt:InlineAnyValuesSingleCol",
+        "pkg/sql/opt/norm/rules/scalar.opt:InlineAnyValuesMultiCol",
+        "pkg/sql/opt/norm/rules/scalar.opt:InlineAnyWithScanOfValues",
+        "pkg/sql/opt/norm/rules/scalar.opt:SimplifyAnyScalarArray",
+        "pkg/sql/opt/norm/list_sorter.go:listSorter"
+      ],
+      "summary": "Sorts and deduplicates constant IN tuples for binary search/span building, simplifies single-element IN/NOT IN to =/<>, and inlines IN (VALUES ...) or = ANY(ARRAY[...]) into tuple/array lookups.",
+      "conditions": "Constant tuple elements must be comparable and non-volatile.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.like-range",
+      "support": "full",
+      "name": "LIKE wildcard collapsing, prefix constraint extraction & trigram index scans",
+      "where": [
+        "pkg/sql/opt/norm/rules/comp.opt:CollapseRepeatedLikePatternWildcards",
+        "pkg/sql/opt/norm/rules/scalar.opt:ConvertLikeEscapeToLike",
+        "pkg/sql/opt/norm/rules/select.opt:NormalizeLikeAny",
+        "pkg/sql/opt/xform/rules/select.opt:GenerateConstrainedScans",
+        "pkg/sql/opt/xform/rules/select.opt:GenerateTrigramSimilarityInvertedIndexScans"
+      ],
+      "summary": "Collapses repeated LIKE wildcards, rewrites x LIKE '%' to x IS NOT NULL, extracts prefix range constraints for B-tree index scans on LIKE 'abc%', and plans trigram inverted index scans for similarity/substring filters.",
+      "conditions": "Prefix range scans require a matching collation/B-tree index; trigram scans require a trigram inverted index.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.range-merge",
+      "support": "full",
+      "name": "Constraint-based range merging & SARG consolidation",
+      "where": [
+        "pkg/sql/opt/norm/rules/select.opt:ConsolidateSelectFilters",
+        "pkg/sql/opt/norm/rules/bool.opt:SimplifyRange",
+        "pkg/sql/opt/norm/select_funcs.go:ConsolidateFilters",
+        "pkg/sql/opt/xform/rules/select.opt:GenerateConstrainedScans"
+      ],
+      "summary": "Consolidates overlapping range predicates and OR-of-equalities on a single variable into tight constraint spans (SARGs) used both for filter simplification and index scan span generation.",
+      "conditions": "Applies to statically comparable constants on indexed or filtered variables.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM t WHERE x > 1 AND x > 3 AND x <= 10;\n-- after\nSELECT * FROM t WHERE x > 3 AND x <= 10; -- span (/3 - /10]",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.case-simplify",
+      "support": "full",
+      "name": "CASE and COALESCE simplification",
+      "where": [
+        "pkg/sql/opt/norm/rules/scalar.opt:EliminateCoalesce",
+        "pkg/sql/opt/norm/rules/scalar.opt:SimplifyCoalesce",
+        "pkg/sql/opt/norm/rules/scalar.opt:SimplifyCaseWhenConstValue",
+        "pkg/sql/opt/norm/rules/select.opt:EliminateCaseTrailingFalsyBranch",
+        "pkg/sql/opt/norm/rules/select.opt:SimplifyCaseSingleFalsyBranch",
+        "pkg/sql/opt/norm/rules/select.opt:SimplifyCaseSingleTruthyBranch"
+      ],
+      "summary": "Eliminates redundant COALESCE arguments after non-null expressions, folds constant CASE WHEN branches, and simplifies CASE expressions in filters with truthy/falsy branches into boolean logic.",
+      "conditions": "Requires non-null proof for COALESCE elimination and constant/boolean conditions for CASE folding.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.cast-simplify",
+      "support": "full",
+      "name": "Redundant cast elimination & comparison type unification",
+      "where": [
+        "pkg/sql/opt/norm/rules/scalar.opt:EliminateCast",
+        "pkg/sql/opt/norm/rules/scalar.opt:UnifyComparisonTypes",
+        "pkg/sql/opt/norm/rules/fold_constants.opt:FoldCast",
+        "pkg/sql/opt/norm/rules/fold_constants.opt:FoldAssignmentCast",
+        "pkg/sql/opt/norm/rules/project.opt:PushAssignmentCastsIntoValues"
+      ],
+      "summary": "Removes no-op casts to the same type, folds constant casts, pushes assignment casts into Values rows, and unifies mixed-type comparison operands to enable index constraints.",
+      "conditions": "Preserves exact SQL cast semantics (precision, overflow, nullability).",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.cse",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No general intra-operator scalar common sub-expression elimination pass in norm/xform (duplicate projections are avoided by InlineProjectInProject checking HasDuplicateRefs).",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.arith-simplify",
+      "support": "full",
+      "name": "Arithmetic identities & comparison constant rearrangement",
+      "where": [
+        "pkg/sql/opt/norm/rules/numeric.opt:FoldPlusZero",
+        "pkg/sql/opt/norm/rules/numeric.opt:FoldMinusZero",
+        "pkg/sql/opt/norm/rules/numeric.opt:FoldMultOne",
+        "pkg/sql/opt/norm/rules/numeric.opt:FoldDivOne",
+        "pkg/sql/opt/norm/rules/numeric.opt:EliminateUnaryMinus",
+        "pkg/sql/opt/norm/rules/comp.opt:NormalizeCmpPlusConst",
+        "pkg/sql/opt/norm/rules/comp.opt:NormalizeCmpMinusConst",
+        "pkg/sql/opt/norm/rules/comp.opt:NormalizeCmpConstMinus",
+        "pkg/sql/opt/norm/rules/comp.opt:NormalizeCmpTimeZoneFunction"
+      ],
+      "summary": "Folds additive/multiplicative identities (+0, *1, /1, --x) and rearranges comparisons like x + c > k => x > k - c (and timezone-shifted timestamp comparisons) so variables can be constrained by indexes.",
+      "conditions": "Guards against integer overflow and NaN/float edge cases.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM t WHERE x + 1 > 5;\n-- after\nSELECT * FROM t WHERE x > 4;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.monotonic",
+      "support": "partial",
+      "name": "Comparison rearrangement for monotonic arithmetic & timezone functions",
+      "where": [
+        "pkg/sql/opt/norm/rules/comp.opt:NormalizeCmpPlusConst",
+        "pkg/sql/opt/norm/rules/comp.opt:NormalizeCmpMinusConst",
+        "pkg/sql/opt/norm/rules/comp.opt:NormalizeCmpTimeZoneFunction",
+        "pkg/sql/opt/norm/rules/comp.opt:NormalizeCmpTimeZoneFunctionTZ"
+      ],
+      "summary": "Handles specific monotonic rewrites (additive shifts and timezone conversions) in comparisons, but does not have a general monotonic-function order-propagation framework.",
+      "conditions": "Limited to arithmetic +/- constants and timezone functions.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.param-fold",
+      "support": "full",
+      "name": "Prep vs Rewrite phases, stable folding & generic placeholder plans",
+      "where": [
+        "pkg/sql/opt/doc.go",
+        "pkg/sql/opt/xform/rules/generic.opt:GenerateParameterizedJoin",
+        "pkg/sql/opt/xform/rules/generic.opt:ConvertParameterizedLookupJoinToPlaceholderScan",
+        "pkg/sql/opt/xform/placeholder_fast_path.go:TryPlaceholderFastPath"
+      ],
+      "summary": "Separates PREPARE (placeholders present) from EXECUTE (bound values & stable functions folded), and supports generic plans via ParameterizedJoin and PlaceholderScan.",
+      "conditions": "Generic rules controlled by GenericRulesEnabled; TryPlaceholderFastPath applies when estimated row count <= 10.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.date-extract-range",
+      "support": "partial",
+      "name": "Timezone comparison normalization",
+      "where": [
+        "pkg/sql/opt/norm/rules/comp.opt:NormalizeCmpTimeZoneFunction",
+        "pkg/sql/opt/norm/rules/comp.opt:NormalizeCmpTimeZoneFunctionTZ"
+      ],
+      "summary": "Rewrites timezone() comparisons on timestamp columns into direct timestamp range comparisons, but does not generally rewrite EXTRACT(YEAR FROM ts) = 2024 into timestamp range bounds.",
+      "conditions": "Applies to timezone(const, col) <cmp> const predicates.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.spatial-index",
+      "support": "full",
+      "name": "Spatial inverted index scans & spatial inverted joins",
+      "where": [
+        "pkg/sql/opt/xform/rules/select.opt:GenerateInvertedIndexScans",
+        "pkg/sql/opt/xform/rules/join.opt:GenerateInvertedJoins",
+        "pkg/sql/opt/xform/rules/join.opt:GenerateInvertedJoinsFromSelect",
+        "pkg/sql/opt/xform/coster.go:computeInvertedJoinCost"
+      ],
+      "summary": "Translates PostGIS spatial predicates (e.g., ST_Intersects, ST_DWithin, ST_Covers) into S2 space-filling-curve cell spans on inverted indexes and plans paired spatial inverted joins.",
+      "conditions": "Requires an inverted index on the GEOMETRY/GEOGRAPHY column.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.decimal-reduce",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No specialized DECIMAL-to-fixed-width-integer arithmetic lowering rule in pkg/sql/opt.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.gc-substitute",
+      "support": "full",
+      "name": "Virtual/computed column inlining & lookup join generation",
+      "where": [
+        "pkg/sql/opt/norm/rules/inline.opt:InlineSelectVirtualColumns",
+        "pkg/sql/opt/xform/rules/join.opt:GenerateLookupJoinsWithVirtualCols",
+        "pkg/sql/opt/xform/rules/join.opt:GenerateLookupJoinsWithVirtualColsAndFilter",
+        "pkg/sql/opt/norm/inline_funcs.go:InlinableVirtualColumnFilters"
+      ],
+      "summary": "Matches filters and join predicates referencing virtual computed columns (including expression-indexed columns) so they can be pushed into scans and lookup joins on indexes built over virtual columns.",
+      "conditions": "Requires non-volatile virtual column definitions.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-project",
+      "support": "full",
+      "name": "PushSelectIntoProject & PushSelectIntoInlinableProject",
+      "where": [
+        "pkg/sql/opt/norm/rules/select.opt:PushSelectIntoProject",
+        "pkg/sql/opt/norm/rules/inline.opt:PushSelectIntoInlinableProject",
+        "pkg/sql/opt/norm/rules/select.opt:PushSelectIntoProjectSet"
+      ],
+      "summary": "Pushes Select filter conjuncts below Project (and ProjectSet) when bound by passthrough columns, or inlines non-volatile projected expressions into the pushed predicate.",
+      "conditions": "Volatile or error-prone projections are not inlined unless safe.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-join",
+      "support": "full",
+      "name": "Outer-join-aware filter pushdown into join inputs",
+      "where": [
+        "pkg/sql/opt/norm/rules/select.opt:MergeSelectInnerJoin",
+        "pkg/sql/opt/norm/rules/select.opt:PushSelectIntoJoinLeft",
+        "pkg/sql/opt/norm/rules/select.opt:PushSelectCondLeftIntoJoinLeftAndRight",
+        "pkg/sql/opt/norm/rules/join.opt:PushFilterIntoJoinLeft",
+        "pkg/sql/opt/norm/rules/join.opt:PushFilterIntoJoinRight",
+        "pkg/sql/opt/norm/rules/join.opt:PushFilterIntoJoinLeftAndRight"
+      ],
+      "summary": "Merges Select into InnerJoin, pushes predicates into left/right inputs of Inner/Left/Semi/Anti joins where semantically valid, and replicates mapped equality predicates to both sides.",
+      "conditions": "Respects outer-join null-preservation (e.g., ON filters on LeftJoin push only to the right side; WHERE filters on left push to left).",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-agg",
+      "support": "full",
+      "name": "HAVING-to-WHERE pushdown below GroupBy / DistinctOn",
+      "where": [
+        "pkg/sql/opt/norm/rules/select.opt:PushSelectIntoGroupBy",
+        "pkg/sql/opt/norm/rules/select.opt:PushSelectIntoUnorderedDistinctOn"
+      ],
+      "summary": "Pushes filter conjuncts referencing only grouping columns or ConstAgg columns below GroupBy (and below unordered DistinctOn).",
+      "conditions": "Does not push predicates referencing aggregate outputs or into ScalarGroupBy (which must preserve empty-input single-row semantics).",
+      "default": "always",
+      "example": "-- before\nSELECT a, count(*) FROM t GROUP BY a HAVING a > 10;\n-- after\nSELECT a, count(*) FROM (SELECT * FROM t WHERE a > 10) GROUP BY a;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-setop",
+      "support": "full",
+      "name": "PushFilterIntoSetOp",
+      "where": [
+        "pkg/sql/opt/norm/rules/select.opt:PushFilterIntoSetOp"
+      ],
+      "summary": "Pushes Select filter conjuncts into both branches of UNION [ALL], INTERSECT [ALL], and EXCEPT [ALL], remapping column IDs to each branch.",
+      "conditions": "Always applied for non-volatile filters during normalization.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-window",
+      "support": "full",
+      "name": "PushSelectIntoWindow",
+      "where": [
+        "pkg/sql/opt/norm/rules/window.opt:PushSelectIntoWindow"
+      ],
+      "summary": "Pushes Select conjuncts whose referenced columns are functionally determined by the Window PARTITION BY columns below the Window operator.",
+      "conditions": "All-or-nothing per partition; uses FD closure of PARTITION BY columns.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-scan",
+      "support": "full",
+      "name": "Constrained KV scan span generation",
+      "where": [
+        "pkg/sql/opt/xform/rules/select.opt:GenerateConstrainedScans",
+        "pkg/sql/opt/xform/rules/select.opt:GeneratePartialIndexScans",
+        "pkg/sql/opt/xform/index_scan_builder.go:indexScanBuilder"
+      ],
+      "summary": "Extracts tight KV key spans from Select filters for primary and secondary indexes, pushing range/point constraints directly into distributed KV scans.",
+      "conditions": "Applies to canonical scans; residual filters remain in a Select above the Scan (or IndexJoin).",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-cte",
+      "support": "partial",
+      "name": "Predicate pushdown via CTE inlining",
+      "where": [
+        "pkg/sql/opt/norm/rules/with.opt:InlineWith"
+      ],
+      "summary": "Single-reference non-recursive CTEs are inlined via InlineWith, allowing all standard filter pushdown rules to fire; materialized multi-reference With bindings do not receive pushed outer filters.",
+      "conditions": "Only fires when CanInlineWith is true (typically <= 1 reference and non-volatile/non-materialized).",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pullup",
+      "support": "full",
+      "name": "Correlation-breaking filter pull-up",
+      "where": [
+        "pkg/sql/opt/norm/rules/decorrelate.opt:TryDecorrelateSelect",
+        "pkg/sql/opt/norm/rules/decorrelate.opt:TryDecorrelateProjectSelect",
+        "pkg/sql/opt/norm/rules/decorrelate.opt:HoistSelectAboveUnorderedDistinctOn",
+        "pkg/sql/opt/norm/rules/decorrelate.opt:HoistUnboundFilterFromExistsSubquery",
+        "pkg/sql/opt/norm/rules/decorrelate.opt:HoistUnboundJoinFilterFromExistsSubquery"
+      ],
+      "summary": "Pulls correlated filters out of Apply subqueries, DistinctOn, and EXISTS subqueries into enclosing joins/selects to eliminate correlation.",
+      "conditions": "Fires during decorrelation normalization.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.join-derive",
+      "support": "full",
+      "name": "Equality mapping, join comparison extraction & null-rejection inference",
+      "where": [
+        "pkg/sql/opt/norm/rules/join.opt:MapEqualityIntoJoinLeftAndRight",
+        "pkg/sql/opt/norm/rules/join.opt:ExtractJoinComparisons",
+        "pkg/sql/opt/norm/rules/join.opt:SimplifyJoinNotNullEquality",
+        "pkg/sql/opt/norm/rules/reject_nulls.opt:RejectNullsUnderJoinLeft",
+        "pkg/sql/opt/norm/rules/reject_nulls.opt:RejectNullsUnderJoinRight"
+      ],
+      "summary": "Infers IS NOT NULL filters on join keys from null-rejecting join predicates, extracts join comparisons from complex ON clauses, and derives transitive equalities across join inputs.",
+      "conditions": "Applies when join filters reject NULLs or contain implied comparisons.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.reorder",
+      "support": "partial",
+      "name": "Join filter sorting (SortFiltersInJoin)",
+      "where": [
+        "pkg/sql/opt/norm/rules/join.opt:SortFiltersInJoin",
+        "pkg/sql/opt/norm/select_funcs.go:SortFilters"
+      ],
+      "summary": "Orders join filter conjuncts so equijoin and cheaper/key-constraining predicates are evaluated first, but does not perform general selectivity-based or adaptive runtime conjunct reordering in Select.",
+      "conditions": "Applies to Join filter lists during normalization.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.or-expansion",
+      "support": "full",
+      "name": "Disjunction splitting to UNION ALL & OR conjunct factoring",
+      "where": [
+        "pkg/sql/opt/xform/rules/select.opt:SplitDisjunction",
+        "pkg/sql/opt/xform/rules/select.opt:SplitDisjunctionAddKey",
+        "pkg/sql/opt/xform/rules/join.opt:SplitDisjunctionOfJoinTerms",
+        "pkg/sql/opt/xform/rules/join.opt:SplitDisjunctionOfAntiJoinTerms",
+        "pkg/sql/opt/norm/rules/bool.opt:ExtractRedundantConjunct"
+      ],
+      "summary": "Factors common conjuncts out of OR in normalization, and during cost-based exploration splits OR predicates in Selects and Inner/Semi/Anti Joins into deduplicated UNION ALL (or INTERSECT ALL for anti-joins) so each branch can use a different index or hash join.",
+      "conditions": "Cost-based exploration rule; preserves duplicate semantics by injecting primary key columns when the scan lacks a strict key.",
+      "default": "cost-based",
+      "example": "-- before\nSELECT a, b FROM t WHERE a = 1 OR b = 3;\n-- after (with PK k)\nSELECT a, b FROM (SELECT k, a, b FROM t@a_idx WHERE a = 1 UNION SELECT k, a, b FROM t@b_idx WHERE b = 3);",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.security-barrier",
+      "support": "full",
+      "name": "Permeable security barrier & leakproof pushdown (RLS / security_barrier views)",
+      "where": [
+        "pkg/sql/opt/norm/rules/barrier.opt:EliminateRedundantBarrier",
+        "pkg/sql/opt/norm/rules/select.opt:PushLeakproofFiltersIntoPermeableBarrier",
+        "pkg/sql/opt/norm/rules/project.opt:PushLeakproofProjectionsIntoPermeableBarrier",
+        "pkg/sql/opt/norm/rules/join.opt:PushLeakproofJoinIntoPermeableBarrierLeft",
+        "pkg/sql/opt/norm/rules/join.opt:PushLeakproofJoinIntoPermeableBarrierRight",
+        "pkg/sql/opt/row_level_security.go"
+      ],
+      "summary": "Uses Barrier operators to prevent untrusted user predicates/projections from evaluating before row-level security or security-barrier view filters, while selectively pushing proven leakproof filters, projections, and joins through permeable barriers.",
+      "conditions": "Only expressions marked leakproof may cross a permeable Barrier.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.prune",
+      "support": "full",
+      "name": "Comprehensive top-down column pruning (prune_cols.opt)",
+      "where": [
+        "pkg/sql/opt/norm/rules/prune_cols.opt:PruneScanCols",
+        "pkg/sql/opt/norm/rules/prune_cols.opt:PruneProjectCols",
+        "pkg/sql/opt/norm/rules/prune_cols.opt:PruneJoinLeftCols",
+        "pkg/sql/opt/norm/rules/prune_cols.opt:PruneJoinRightCols",
+        "pkg/sql/opt/norm/rules/prune_cols.opt:PruneGroupByCols",
+        "pkg/sql/opt/norm/rules/prune_cols.opt:PruneWindowOutputCols",
+        "pkg/sql/opt/norm/rules/prune_cols.opt:PruneUnionAllCols",
+        "pkg/sql/opt/norm/rules/prune_cols.opt:PruneWithCols"
+      ],
+      "summary": "23 dedicated normalization rules prune unused columns through Scans, Projects, Selects, Limits, Offsets, Joins, Aggregations, Windows, Values, UnionAll, With, and Mutations.",
+      "conditions": "Runs automatically during normalization; shrinks scan column sets to enable covering index scans.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.merge",
+      "support": "full",
+      "name": "Project elimination, merging, and inlining",
+      "where": [
+        "pkg/sql/opt/norm/rules/project.opt:EliminateProject",
+        "pkg/sql/opt/norm/rules/project.opt:MergeProjects",
+        "pkg/sql/opt/norm/rules/project.opt:MergeProjectWithValues",
+        "pkg/sql/opt/norm/rules/inline.opt:InlineProjectInProject",
+        "pkg/sql/opt/norm/rules/groupby.opt:EliminateGroupByProject"
+      ],
+      "summary": "Discards identity Projects, merges stacked Projects without duplicate references, inlines inner Project expressions into outer Projects, and merges Projects into single-row Values.",
+      "conditions": "InlineProjectInProject checks HasDuplicateRefs to avoid re-evaluating expensive expressions.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.late-mat",
+      "support": "full",
+      "name": "Late primary-key back-fetch via IndexJoin limit/offset/join pushdown",
+      "where": [
+        "pkg/sql/opt/xform/rules/limit.opt:PushLimitIntoIndexJoin",
+        "pkg/sql/opt/xform/rules/limit.opt:PushOffsetIntoIndexJoin",
+        "pkg/sql/opt/xform/rules/join.opt:PushJoinIntoIndexJoin",
+        "pkg/sql/opt/xform/rules/project.opt:EliminateIndexJoinInsideProject",
+        "pkg/sql/opt/xform/rules/groupby.opt:EliminateIndexJoinOrProjectInsideGroupBy"
+      ],
+      "summary": "Defers fetching non-indexed columns (IndexJoin back-fetch to primary index) until after Limit, Offset, or cardinality-reducing InnerJoin, and eliminates IndexJoin altogether when partial indexes or pruning cover all needed columns.",
+      "conditions": "IndexJoin must preserve rows and ordering must be satisfied by the secondary index columns.",
+      "default": "cost-based",
+      "example": "-- before\nIndexJoin(Scan t@idx) -> Limit 10\n-- after\nIndexJoin(Limit 10 (Scan t@idx))",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.unused-cte",
+      "support": "full",
+      "name": "CTE column pruning and unused With elimination",
+      "where": [
+        "pkg/sql/opt/norm/rules/prune_cols.opt:PruneWithScanCols",
+        "pkg/sql/opt/norm/rules/prune_cols.opt:PruneWithCols",
+        "pkg/sql/opt/norm/rules/with.opt:InlineWith"
+      ],
+      "summary": "Prunes unused columns from With bindings and WithScans, and drops unreferenced non-side-effecting CTEs via InlineWith.",
+      "conditions": "Side-effecting/mutating CTEs are preserved.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.expr-pushdown",
+      "support": "partial",
+      "name": "Project hoisting from joins & Values expression folding",
+      "where": [
+        "pkg/sql/opt/norm/rules/join.opt:HoistJoinProjectLeft",
+        "pkg/sql/opt/norm/rules/join.opt:HoistJoinProjectRight",
+        "pkg/sql/opt/xform/rules/join.opt:HoistProjectFromInnerJoin",
+        "pkg/sql/opt/xform/rules/join.opt:HoistProjectFromLeftJoin",
+        "pkg/sql/opt/norm/rules/project.opt:FoldTupleAccessIntoValues",
+        "pkg/sql/opt/norm/rules/project.opt:FoldJSONAccessIntoValues"
+      ],
+      "summary": "Hoists Projects above Joins (to unlock lookup joins and avoid computing projections for filtered-out rows) and folds tuple/JSON accesses into Values, though it does not generally push computed scalar expressions below joins.",
+      "conditions": "Projections must be non-volatile.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.nested-field-prune",
+      "support": "partial",
+      "name": "Tuple/JSON field folding into Values",
+      "where": [
+        "pkg/sql/opt/norm/rules/project.opt:FoldTupleAccessIntoValues",
+        "pkg/sql/opt/norm/rules/project.opt:FoldJSONAccessIntoValues",
+        "pkg/sql/opt/norm/rules/scalar.opt:ConvertJSONSubscriptToFetchValue"
+      ],
+      "summary": "Folds tuple and JSON field extractions directly into Values operators and normalizes JSON subscripts, but does not prune sub-fields inside stored JSONB columns during KV table scans.",
+      "conditions": "Applies to single-column Values operators.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.cached-properties",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Graph-engine property caching concept; does not apply to relational KV storage.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.exists-semijoin",
+      "support": "full",
+      "name": "HoistSelectExists & IN/ANY-to-SemiJoin",
+      "where": [
+        "pkg/sql/opt/norm/rules/decorrelate.opt:HoistSelectExists",
+        "pkg/sql/opt/norm/rules/decorrelate.opt:NormalizeSelectAnyFilter",
+        "pkg/sql/opt/norm/rules/decorrelate.opt:NormalizeJoinAnyFilter",
+        "pkg/sql/opt/norm/rules/decorrelate.opt:DecorrelateJoin"
+      ],
+      "summary": "Hoists EXISTS and = ANY / IN subqueries out of Select and Join filters into SemiJoinApply, then decorrelates them into standard SemiJoins.",
+      "conditions": "Applies to top-level conjuncts in Select/Join filters.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.x = a.x);\n-- after\nSemiJoin(Scan a, Scan b, on: b.x = a.x)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.notexists-antijoin",
+      "support": "full",
+      "name": "HoistSelectNotExists & NOT IN / NOT ANY to AntiJoin",
+      "where": [
+        "pkg/sql/opt/norm/rules/decorrelate.opt:HoistSelectNotExists",
+        "pkg/sql/opt/norm/rules/decorrelate.opt:NormalizeSelectNotAnyFilter",
+        "pkg/sql/opt/norm/rules/decorrelate.opt:NormalizeJoinNotAnyFilter",
+        "pkg/sql/opt/norm/rules/decorrelate.opt:DecorrelateJoin"
+      ],
+      "summary": "Hoists NOT EXISTS and NOT ANY / NOT IN subqueries into AntiJoinApply (preserving SQL three-valued NULL semantics for NOT IN via null-aware predicates) and decorrelates into AntiJoin.",
+      "conditions": "Null-aware predicates are simplified when columns are proven NOT NULL.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.scalar-decorrelate",
+      "support": "full",
+      "name": "Correlated scalar & aggregate subquery decorrelation (count-bug aware)",
+      "where": [
+        "pkg/sql/opt/norm/rules/decorrelate.opt:HoistSelectSubquery",
+        "pkg/sql/opt/norm/rules/decorrelate.opt:HoistProjectSubquery",
+        "pkg/sql/opt/norm/rules/decorrelate.opt:TryDecorrelateScalarGroupBy",
+        "pkg/sql/opt/norm/rules/decorrelate.opt:TryDecorrelateGroupBy",
+        "pkg/sql/opt/norm/rules/decorrelate.opt:TryDecorrelateMax1Row"
+      ],
+      "summary": "Hoists scalar subqueries into LeftJoinApply/InnerJoinApply and pushes Apply through ScalarGroupBy, GroupBy, and Max1Row, properly handling the count bug (e.g. COUNT(*) returning 0 on unmatched outer rows).",
+      "conditions": "Uses LeftJoin + GroupBy with outer key grouping and zero-preserving aggregate translation.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.lateral-decorrelate",
+      "support": "full",
+      "name": "General Galindo-Legaria / Neumann-style Apply decorrelation",
+      "where": [
+        "pkg/sql/opt/norm/rules/decorrelate.opt:DecorrelateJoin",
+        "pkg/sql/opt/norm/rules/decorrelate.opt:DecorrelateProjectSet",
+        "pkg/sql/opt/norm/rules/decorrelate.opt:TryDecorrelateSelect",
+        "pkg/sql/opt/norm/rules/decorrelate.opt:TryDecorrelateProject",
+        "pkg/sql/opt/norm/rules/decorrelate.opt:TryDecorrelateInnerJoin",
+        "pkg/sql/opt/norm/rules/decorrelate.opt:TryDecorrelateInnerLeftJoin",
+        "pkg/sql/opt/norm/rules/decorrelate.opt:TryDecorrelateLimit",
+        "pkg/sql/opt/norm/rules/decorrelate.opt:TryDecorrelateWindow",
+        "pkg/sql/opt/norm/rules/decorrelate.opt:TryDecorrelateUnion",
+        "pkg/sql/opt/norm/rules/decorrelate.opt:TryDecorrelateProjectSet"
+      ],
+      "summary": "Comprehensive suite of 34 Optgen rules in decorrelate.opt that pushes Apply joins through Select, Project, Join, GroupBy, Union, Limit, Window, Max1Row, and ProjectSet (LATERAL/SRFs) until correlation disappears.",
+      "conditions": "Fires unconditionally during normalization; falls back to correlated execution only when an un-decorrelatable operator remains.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.uncorrelated-once",
+      "support": "full",
+      "name": "Uncorrelated subquery hoisting & constant subquery elimination",
+      "where": [
+        "pkg/sql/opt/norm/rules/scalar.opt:EliminateConstValueSubquery",
+        "pkg/sql/opt/norm/rules/scalar.opt:ConvertUncorrelatedExistsToCoalesceSubquery",
+        "pkg/sql/opt/norm/rules/decorrelate.opt:HoistSelectSubquery",
+        "pkg/sql/opt/norm/rules/decorrelate.opt:HoistProjectSubquery"
+      ],
+      "summary": "Eliminates constant scalar subqueries directly, converts uncorrelated EXISTS into a single-evaluation Coalesce subquery, and hoists uncorrelated subqueries out of per-row scalar contexts.",
+      "conditions": "Applies whenever the subquery has no outer column references.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.cache",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No per-parameter runtime memoization cache for correlated subqueries (relies on decorrelation instead).",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.magic-decorrelate",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Uses algebraic Apply pushdown (decorrelate.opt) rather than Neumann-Kemper magic-set/domain-join decorrelation.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.any-all",
+      "support": "full",
+      "name": "ANY/ALL subquery & array normalization",
+      "where": [
+        "pkg/sql/opt/norm/rules/decorrelate.opt:NormalizeSelectAnyFilter",
+        "pkg/sql/opt/norm/rules/decorrelate.opt:NormalizeJoinAnyFilter",
+        "pkg/sql/opt/norm/rules/decorrelate.opt:NormalizeSelectNotAnyFilter",
+        "pkg/sql/opt/norm/rules/decorrelate.opt:NormalizeJoinNotAnyFilter",
+        "pkg/sql/opt/norm/rules/scalar.opt:SimplifyEqualsAnyTuple",
+        "pkg/sql/opt/norm/rules/scalar.opt:SimplifyAnyScalarArray"
+      ],
+      "summary": "Rewrites quantified ANY/ALL subquery filters into SemiJoin/AntiJoin or scalar comparisons, and simplifies = ANY on constant tuples/arrays.",
+      "conditions": "Applies to top-level Select and Join filters.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.exists-limit",
+      "support": "full",
+      "name": "EXISTS simplification (strip Limit, Project, GroupBy, zero-row fold)",
+      "where": [
+        "pkg/sql/opt/norm/rules/scalar.opt:EliminateExistsLimit",
+        "pkg/sql/opt/norm/rules/scalar.opt:EliminateExistsProject",
+        "pkg/sql/opt/norm/rules/scalar.opt:EliminateExistsGroupBy",
+        "pkg/sql/opt/norm/rules/scalar.opt:EliminateExistsZeroRows",
+        "pkg/sql/opt/norm/rules/scalar.opt:InlineExistsSelectTuple"
+      ],
+      "summary": "Strips unnecessary LIMIT, Project, and GroupBy inside EXISTS subqueries and folds EXISTS over provably empty inputs to FALSE.",
+      "conditions": "EliminateExistsLimit requires positive constant limit; EliminateExistsGroupBy requires non-scalar GroupBy.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.mark-join",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Uses LeftJoinApply / SemiJoin / AntiJoin hoisting rather than DuckDB/HyPer-style MarkJoin operators.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.unnest-uncollect",
+      "support": "full",
+      "name": "ProjectSet / UNNEST decorrelation & zip-array folding",
+      "where": [
+        "pkg/sql/opt/norm/rules/decorrelate.opt:DecorrelateProjectSet",
+        "pkg/sql/opt/norm/rules/decorrelate.opt:TryDecorrelateProjectSet",
+        "pkg/sql/opt/norm/rules/project_set.opt:ConvertZipArraysToValues",
+        "pkg/sql/opt/norm/rules/scalar.opt:InlineAnyProjectSet"
+      ],
+      "summary": "Decorrelates LATERAL set-returning functions (ProjectSet / UNNEST), pulls uncorrelated inputs out of ProjectSet, and converts constant UNNEST/zip-array calls directly into Values.",
+      "conditions": "Applies when SRF arguments are constant or decorrelatable.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.checked-output",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No output-contract checked subquery rewriting (Max1Row enforces runtime single-row cardinality directly).",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.delim-elim",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No Deliminator pass (CockroachDB does not generate DelimJoin nodes).",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.batched-apply",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No batched-argument correlated Apply operator; relies on decorrelation + batched LookupJoin.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.or-apply-multiplexer",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No OR Apply Multiplexer operator.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.correlate-topn-to-rank",
+      "support": "partial",
+      "name": "TryDecorrelateLimit & TryDecorrelateLimitOne",
+      "where": [
+        "pkg/sql/opt/norm/rules/decorrelate.opt:TryDecorrelateLimitOne",
+        "pkg/sql/opt/norm/rules/decorrelate.opt:TryDecorrelateLimit"
+      ],
+      "summary": "Decorrelates correlated LIMIT 1 and LIMIT k subqueries (converting correlated ORDER BY ... LIMIT k into a partitioned Window/RowNumber or DistinctOn with ordering).",
+      "conditions": "Requires outer relation to have a strict key and decorrelatable inner ordering.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-table-pullout",
+      "support": "partial",
+      "name": "CommuteSemiJoin & ConvertSemiToInnerJoin",
+      "where": [
+        "pkg/sql/opt/xform/rules/join.opt:CommuteSemiJoin",
+        "pkg/sql/opt/xform/rules/join.opt:ConvertSemiToInnerJoin"
+      ],
+      "summary": "Converts SemiJoin into InnerJoin + DistinctOn (pulling the inner table into general join reordering and lookup-join planning) during exploration.",
+      "conditions": "Cost-based exploration rule; CommuteSemiJoin requires simple equality ON conditions.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-firstmatch",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No MySQL-style FirstMatch nested-loop semijoin strategy (uses Hash/Merge/Lookup SemiJoin).",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-loosescan",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No MySQL-style LooseScan semijoin strategy.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-dupsweedout",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No MySQL-style Duplicate Weedout semijoin strategy.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.sj-materialization",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No MySQL-style semijoin materialization (distinct subquery hash-build is explored via CommuteSemiJoin).",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.in-to-exists",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Does not rewrite IN to correlated EXISTS; instead hoists IN directly to SemiJoin.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.mat-vs-exists",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No MySQL-style materialization-vs-EXISTS choice.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.table-to-derived",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Handled uniformly by subquery hoisting and view merging.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.hashed-subplan",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No PostgreSQL-style Hashed SubPlan fallback (uses hash SemiJoin/AntiJoin).",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.view",
+      "support": "full",
+      "name": "Optbuilder view expansion & derived-table merging",
+      "where": [
+        "pkg/sql/opt/norm/rules/project.opt:MergeProjects",
+        "pkg/sql/opt/norm/rules/select.opt:MergeSelects",
+        "pkg/sql/opt/norm/rules/inline.opt:InlineProjectInProject"
+      ],
+      "summary": "Views and derived tables are expanded directly into relational expression trees during optbuilding and merged seamlessly by Project/Select/Join normalization rules (unless gated by a security Barrier).",
+      "conditions": "Security-barrier views insert a Barrier operator to control pushdown.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.cte-inline",
+      "support": "full",
+      "name": "InlineWith CTE inlining vs materialization",
+      "where": [
+        "pkg/sql/opt/norm/rules/with.opt:InlineWith",
+        "pkg/sql/opt/norm/with_funcs.go:CanInlineWith"
+      ],
+      "summary": "Inlines non-recursive CTEs referenced at most once (unless explicitly marked MATERIALIZED or volatile), and keeps multi-reference or MATERIALIZED CTEs as shared With bindings.",
+      "conditions": "Controlled by CanInlineWith (reference count, volatility, MATERIALIZED/NOT MATERIALIZED hint).",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.setop-flatten",
+      "support": "partial",
+      "name": "Set-op zero-row elimination & UNION-to-DistinctOn(UnionAll)",
+      "where": [
+        "pkg/sql/opt/norm/rules/set.opt:EliminateSetLeft",
+        "pkg/sql/opt/norm/rules/set.opt:EliminateSetRight",
+        "pkg/sql/opt/norm/rules/set.opt:ConvertUnionToDistinctUnionAll"
+      ],
+      "summary": "Simplifies empty branches and converts UNION to DistinctOn(UnionAll), but keeps binary SetOp nodes rather than flattening into N-ary UnionAll.",
+      "conditions": "Applies during normalization.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.cte-reuse",
+      "support": "full",
+      "name": "Shared With / WithScan execution",
+      "where": [
+        "pkg/sql/opt/norm/rules/with.opt:InlineWith",
+        "pkg/sql/opt/norm/rules/prune_cols.opt:PruneWithCols",
+        "pkg/sql/opt/norm/rules/prune_cols.opt:PruneWithScanCols"
+      ],
+      "summary": "Non-inlined CTEs are represented once as a With binding and referenced via multiple WithScan operators, sharing a single buffered evaluation across references.",
+      "conditions": "Default when a CTE is referenced more than once or marked MATERIALIZED.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.sql-function-inline",
+      "support": "full",
+      "name": "InlineUDF (SQL UDF inlining)",
+      "where": [
+        "pkg/sql/opt/norm/rules/inline.opt:InlineUDF",
+        "pkg/sql/opt/norm/rules/scalar.opt:EliminateUDFCallSubquery",
+        "pkg/sql/opt/norm/inline_funcs.go:IsInlinableUDF"
+      ],
+      "summary": "Inlines non-volatile single-statement SQL UDFs into subqueries during normalization so they can be decorrelated, constant-folded, and pushed into indexes.",
+      "conditions": "UDF must be non-volatile and contain a single SQL statement.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.elim-fk",
+      "support": "full",
+      "name": "Foreign-key inner join elimination under Project & GroupBy",
+      "where": [
+        "pkg/sql/opt/norm/rules/project.opt:EliminateJoinUnderProjectLeft",
+        "pkg/sql/opt/norm/rules/project.opt:EliminateJoinUnderProjectRight",
+        "pkg/sql/opt/norm/rules/groupby.opt:EliminateJoinUnderGroupByLeft",
+        "pkg/sql/opt/norm/rules/groupby.opt:EliminateJoinUnderGroupByRight",
+        "pkg/sql/opt/norm/join_funcs.go:ForeignKeyConstraintFilters"
+      ],
+      "summary": "Eliminates an InnerJoin when the discarded side's columns are unused and a validated foreign-key constraint (with NOT NULL child columns) guarantees every row on the kept side matches exactly one row on the discarded side.",
+      "conditions": "Requires validated outbound FK, unique referenced key, and no residual filters on the discarded side.",
+      "default": "always",
+      "example": "-- child.p_id REFERENCES parent(id), child.p_id NOT NULL\nSELECT child.* FROM child JOIN parent ON child.p_id = parent.id;\n-- after\nSELECT child.* FROM child;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.elim-outer-unique",
+      "support": "full",
+      "name": "LEFT JOIN elimination when right side is unique & unused",
+      "where": [
+        "pkg/sql/opt/norm/rules/project.opt:EliminateJoinUnderProjectLeft",
+        "pkg/sql/opt/norm/rules/groupby.opt:EliminateJoinUnderGroupByLeft",
+        "pkg/sql/opt/norm/rules/join.opt:SimplifyLeftJoin"
+      ],
+      "summary": "Eliminates a LeftJoin under a Project or GroupBy when no right-side columns are referenced and the join predicate guarantees at most one matching right-side row per left row (via key/FD analysis).",
+      "conditions": "Right side must have at most one match per left row (equijoin on a strict key of right).",
+      "default": "always",
+      "example": "-- before (b.id is PK)\nSELECT a.* FROM a LEFT JOIN b ON a.id = b.id;\n-- after\nSELECT a.* FROM a;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.elim-self",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No general self-join elimination rule for joining a table to itself on a unique key.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.outer-to-inner",
+      "support": "full",
+      "name": "Null-rejection outer-join simplification (reject_nulls.opt)",
+      "where": [
+        "pkg/sql/opt/norm/rules/reject_nulls.opt:RejectNullsLeftJoin",
+        "pkg/sql/opt/norm/rules/reject_nulls.opt:RejectNullsRightJoin",
+        "pkg/sql/opt/norm/rules/join.opt:CommuteRightJoin"
+      ],
+      "summary": "Converts LeftJoin (and RightJoin) to InnerJoin when an enclosing filter or join predicate rejects NULLs on any column from the nullable side.",
+      "conditions": "RightJoin is first normalized to LeftJoin via CommuteRightJoin.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM a LEFT JOIN b ON a.x = b.x WHERE b.y > 5;\n-- after\nSELECT * FROM a INNER JOIN b ON a.x = b.x WHERE b.y > 5;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.full-to-left",
+      "support": "full",
+      "name": "Null-rejection FULL OUTER join simplification",
+      "where": [
+        "pkg/sql/opt/norm/rules/reject_nulls.opt:RejectNullsLeftJoin",
+        "pkg/sql/opt/norm/rules/reject_nulls.opt:RejectNullsRightJoin",
+        "pkg/sql/opt/norm/reject_nulls_funcs.go:RejectNullCols"
+      ],
+      "summary": "Simplifies FullJoin to LeftJoin, RightJoin, or InnerJoin whenever enclosing null-rejecting predicates constrain one or both sides to be non-null.",
+      "conditions": "Driven by RejectNullCols propagation through Select, Project, GroupBy, and Join.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.semi-reduce",
+      "support": "partial",
+      "name": "Semi/Anti join elimination & zero-cardinality simplification",
+      "where": [
+        "pkg/sql/opt/norm/rules/join.opt:EliminateSemiJoin",
+        "pkg/sql/opt/norm/rules/join.opt:EliminateAntiJoin",
+        "pkg/sql/opt/norm/rules/join.opt:SimplifyZeroCardinalitySemiJoin",
+        "pkg/sql/opt/norm/rules/join.opt:SimplifyZeroCardinalityAntiJoin",
+        "pkg/sql/opt/norm/rules/groupby.opt:EliminateJoinUnderGroupByLeft"
+      ],
+      "summary": "Eliminates trivial/unconstrained SemiJoins and AntiJoins and drops redundant joins under DistinctOn/GroupBy, though it does not generally rewrite arbitrary InnerJoins into SemiJoin reducers.",
+      "conditions": "Applies during normalization.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.empty-prune",
+      "support": "full",
+      "name": "Zero-cardinality join & set-op pruning",
+      "where": [
+        "pkg/sql/opt/norm/rules/join.opt:DetectJoinContradiction",
+        "pkg/sql/opt/norm/rules/join.opt:SimplifyLeftJoinWithZeroRowsRight",
+        "pkg/sql/opt/norm/rules/join.opt:SimplifyZeroCardinalitySemiJoin",
+        "pkg/sql/opt/norm/rules/join.opt:SimplifyZeroCardinalityAntiJoin",
+        "pkg/sql/opt/norm/rules/select.opt:EliminateZeroCardSelect",
+        "pkg/sql/opt/norm/rules/project.opt:EliminateZeroCardProject"
+      ],
+      "summary": "Propagates provably zero-cardinality relations through InnerJoin, LeftJoin, SemiJoin, AntiJoin, Select, Project, and SetOps, pruning empty subtrees.",
+      "conditions": "Uses relational Cardinality.Max == 0 property.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.cross-to-inner",
+      "support": "full",
+      "name": "MergeSelectInnerJoin & filter pushdown into joins",
+      "where": [
+        "pkg/sql/opt/norm/rules/select.opt:MergeSelectInnerJoin",
+        "pkg/sql/opt/norm/rules/join.opt:ExtractJoinComparisons"
+      ],
+      "summary": "Merges Select filters above a cross join (InnerJoin on TRUE) directly into the InnerJoin ON clause, turning cross products into equi-joins.",
+      "conditions": "Always fires during normalization.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.redundant-distinct",
+      "support": "full",
+      "name": "Key/FD-based DistinctOn & GroupBy elimination around joins",
+      "where": [
+        "pkg/sql/opt/norm/rules/groupby.opt:EliminateDistinct",
+        "pkg/sql/opt/norm/rules/groupby.opt:EliminateGroupBy",
+        "pkg/sql/opt/norm/rules/groupby.opt:EliminateJoinUnderGroupByLeft",
+        "pkg/sql/opt/xform/rules/join.opt:CommuteSemiJoin"
+      ],
+      "summary": "Uses propagated strict-key functional dependencies to drop redundant DistinctOn/GroupBy above joins and to inject minimal DistinctOn when commuting SemiJoins.",
+      "conditions": "Relies on derived FuncDeps across join outputs.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.single-row-values",
+      "support": "full",
+      "name": "EliminateJoinNoColsLeft/Right & ProjectInnerJoinValues",
+      "where": [
+        "pkg/sql/opt/norm/rules/join.opt:EliminateJoinNoColsLeft",
+        "pkg/sql/opt/norm/rules/join.opt:EliminateJoinNoColsRight",
+        "pkg/sql/opt/norm/rules/join.opt:ProjectInnerJoinValues"
+      ],
+      "summary": "Eliminates InnerJoins with single-row zero-column relations and folds InnerJoin with a single-row constant Values relation into a Project + Select.",
+      "conditions": "Requires single-row constant Values with no outer columns.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.self-join-to-aggregate",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No rewrite converting inequality self-joins into GROUP BY HAVING min<>max.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.const-table",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No MySQL-style pre-execution single-row const-table probe during planning.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.inner-unique",
+      "support": "partial",
+      "name": "LookupJoin key-uniqueness & FK-aware cardinality",
+      "where": [
+        "pkg/sql/opt/xform/rules/join.opt:GenerateLookupJoins",
+        "pkg/sql/opt/xform/rules/join.opt:GenerateLocalityOptimizedLookupJoin",
+        "pkg/sql/opt/xform/join_funcs.go"
+      ],
+      "summary": "Detects when lookup join columns form a unique key on the lookup index (`lookup columns are key`), enabling single-row-per-lookup execution and locality-optimized lookup joins.",
+      "conditions": "Requires lookup key columns to form a strict key of the target index.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.dp",
+      "support": "full",
+      "name": "Hypergraph DPSube with Moerkotte–Neumann CD-C conflict rules",
+      "where": [
+        "pkg/sql/opt/xform/rules/join.opt:ReorderJoins",
+        "pkg/sql/opt/xform/join_order_builder.go:JoinOrderBuilder.Reorder",
+        "pkg/sql/opt/xform/join_order_builder.go:JoinOrderBuilder.dpSube"
+      ],
+      "summary": "Encodes join trees (including inner, left, full, semi, and anti joins) as a hypergraph with TES/conflict rules and enumerates all cross-join-free join orders via DPSube into the Cascades Memo.",
+      "conditions": "Bounded by session variable `reorder_joins_limit` (default 4, max opt.MaxReorderJoinsLimit); skipped when join hints are present.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.greedy",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No greedy/GOO fallback beyond `reorder_joins_limit`; subtrees above the limit retain their normalized join tree shape.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.genetic",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No randomized or genetic join-order search.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.outer-reorder",
+      "support": "full",
+      "name": "CD-C conflict-rule outer/semi/anti join reordering & associativity",
+      "where": [
+        "pkg/sql/opt/xform/join_order_builder.go:JoinOrderBuilder.calculateTES",
+        "pkg/sql/opt/xform/join_order_builder.go:edge.checkNonInnerJoin",
+        "pkg/sql/opt/xform/rules/join.opt:CommuteLeftJoin",
+        "pkg/sql/opt/norm/rules/join.opt:LeftAssociateJoinsLeft",
+        "pkg/sql/opt/norm/rules/join.opt:RightAssociateJoinsLeft"
+      ],
+      "summary": "Computes Total Eligibility Sets (TES) and conflict rules using associative and left/right-asscom tables so outer, semi, and anti joins are safely reordered inside DPSube.",
+      "conditions": "Only valid reorderings preserving outer-join nullability and semi/anti semantics are emitted.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.bushy",
+      "support": "full",
+      "name": "Bushy tree enumeration in DPSube",
+      "where": [
+        "pkg/sql/opt/xform/join_order_builder.go:JoinOrderBuilder.dpSube",
+        "pkg/sql/opt/xform/join_order_builder.go:JoinOrderBuilder.addJoins"
+      ],
+      "summary": "DPSube enumerates all disjoint subset pairs (s1, s2), exploring full bushy join trees without introducing spurious cross joins.",
+      "conditions": "Up to `reorder_joins_limit` base relations.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.cardinality",
+      "support": "full",
+      "name": "Histogram, NDV, multi-column & FK-aware cardinality estimation",
+      "where": [
+        "pkg/sql/opt/doc.go",
+        "pkg/sql/opt/xform/coster.go:ComputeCost",
+        "pkg/sql/opt/xform/join_order_builder.go"
+      ],
+      "summary": "Drives Cascades cost comparison and join ordering using table row counts, HLL distinct counts, single- and multi-column histograms, and foreign-key/FD-derived cardinality bounds.",
+      "conditions": "Statistics collected automatically in background via CREATE STATISTICS.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.hints",
+      "support": "full",
+      "name": "Join algorithm hints, index hints, and reorder_joins_limit",
+      "where": [
+        "pkg/sql/opt/xform/rules/join.opt:ReorderJoins",
+        "pkg/sql/opt/xform/join_order_builder.go:JoinOrderBuilder.populateGraph",
+        "pkg/sql/opt/xform/placeholder_fast_path.go"
+      ],
+      "summary": "Supports explicit SQL join hints (`INNER HASH JOIN`, `LOOKUP JOIN`, `MERGE JOIN`), table index hints (`@{FORCE_INDEX=...}`, `FORCE_ZIGZAG`), and disabling join reordering when join hints are present or via `reorder_joins_limit = 0`.",
+      "conditions": "Join hints set flags on JoinPrivate that bypass ReorderJoins on hinted nodes.",
+      "default": "config: join/index hints, reorder_joins_limit",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.graph-simplify",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No Neumann–Moerkotte query-graph simplification pass.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.join-algo",
+      "support": "full",
+      "name": "Cost-based choice among Hash, Merge, Lookup, Inverted, Zigzag & Cross joins",
+      "where": [
+        "pkg/sql/opt/xform/rules/join.opt:GenerateMergeJoins",
+        "pkg/sql/opt/xform/rules/join.opt:GenerateLookupJoins",
+        "pkg/sql/opt/xform/rules/join.opt:GenerateInvertedJoins",
+        "pkg/sql/opt/xform/rules/select.opt:GenerateZigzagJoins",
+        "pkg/sql/opt/xform/coster.go:computeHashJoinCost",
+        "pkg/sql/opt/xform/coster.go:computeMergeJoinCost",
+        "pkg/sql/opt/xform/coster.go:computeLookupJoinCost"
+      ],
+      "summary": "Cost-based selection across HashJoin, MergeJoin (exploiting interesting orders), batched KV LookupJoin, InvertedJoin, and ZigzagJoin.",
+      "conditions": "MergeJoin requires equality on ordered inputs; LookupJoin requires an index on the right input.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.build-side",
+      "support": "full",
+      "name": "Cost-based hash join build-side selection via commutation",
+      "where": [
+        "pkg/sql/opt/xform/join_order_builder.go:JoinOrderBuilder.addJoin",
+        "pkg/sql/opt/xform/rules/join.opt:CommuteLeftJoin",
+        "pkg/sql/opt/xform/coster.go:computeHashJoinCost"
+      ],
+      "summary": "Explores commuted join inputs (including LeftJoin <-> RightJoin) and costs hash table construction on the smaller side.",
+      "conditions": "Costed via computeHashJoinCost using estimated input cardinalities and row widths.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.runtime-filter",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No runtime bloom or min-max dynamic filter pushdown from hash-join build side to probe scan.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.partitionwise",
+      "support": "partial",
+      "name": "Distribution-aware costing & locality-optimized partitioned scans/joins",
+      "where": [
+        "pkg/sql/opt/xform/coster.go:distributionCost",
+        "pkg/sql/opt/xform/coster.go:localityMatchScore",
+        "pkg/sql/opt/xform/rules/scan.opt:GenerateLocalityOptimizedScan",
+        "pkg/sql/opt/xform/rules/join.opt:GenerateLocalityOptimizedLookupJoin"
+      ],
+      "summary": "Models data distribution and regional locality in costing and plans locality-optimized partitioned scans/lookup joins on REGIONAL BY ROW tables, but does not perform PostgreSQL-style static partition-wise join pairing.",
+      "conditions": "Applies to geo-partitioned / multi-region tables.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.bka-mrr",
+      "support": "full",
+      "name": "Batched KV LookupJoin & IndexJoin",
+      "where": [
+        "pkg/sql/opt/xform/rules/join.opt:GenerateLookupJoins",
+        "pkg/sql/opt/xform/coster.go:computeIndexLookupJoinCost",
+        "pkg/sql/opt/xform/coster.go:indexLookupJoinPerLookupCost"
+      ],
+      "summary": "LookupJoin and IndexJoin batch outer keys into multi-span distributed KV range requests rather than issuing one-by-one nested-loop lookups.",
+      "conditions": "Used whenever a secondary-index back-fetch (IndexJoin) or indexed join (LookupJoin) is chosen.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.memoize",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No PostgreSQL-style Memoize parameterized inner-side result cache operator.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.parallel",
+      "support": "full",
+      "name": "DistSQL distributed/parallel physical execution planning",
+      "where": [
+        "pkg/sql/opt/doc.go",
+        "pkg/sql/opt/xform/optimizer.go",
+        "pkg/sql/opt/xform/coster.go:computeDistributeCost",
+        "pkg/sql/opt/xform/physical_props.go:CanProvidePhysicalProps"
+      ],
+      "summary": "Models distributed/parallel execution across cluster nodes via physical Distribution properties and DistSQL physical planning, parallelizing scans, hash joins, and aggregations across KV ranges.",
+      "conditions": "Controlled by `distsql` session setting (auto by default).",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.adaptive",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No mid-execution adaptive plan switching or runtime re-optimization in pkg/sql/opt.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.vectorize",
+      "support": "partial",
+      "name": "Vectorized-aware PlaceholderScan & operator choices",
+      "where": [
+        "pkg/sql/opt/xform/rules/generic.opt:ConvertParameterizedLookupJoinToPlaceholderScan",
+        "pkg/sql/opt/xform/coster.go"
+      ],
+      "summary": "CockroachDB executes most relational operators on its columnar vectorized engine by default; the optimizer specifically prefers vectorized-friendly operators like PlaceholderScan over general LookupJoin when possible.",
+      "conditions": "Vectorized execution is enabled by default (`vectorize = on`).",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.factorized-rows",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No factorized tuple representation across joins.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.distribution",
+      "support": "full",
+      "name": "Physical Distribution property & Distribute enforcer in Cascades search",
+      "where": [
+        "pkg/sql/opt/xform/optimizer.go",
+        "pkg/sql/opt/xform/physical_props.go:CanProvidePhysicalProps",
+        "pkg/sql/opt/xform/coster.go:computeDistributeCost",
+        "pkg/sql/opt/xform/coster.go:distributionCost"
+      ],
+      "summary": "Tracks physical Distribution properties in the Cascades memo and inserts Distribute enforcers (shuffle/gather) only when required, costing cross-region and network transfer overhead.",
+      "conditions": "Enforced automatically during top-down physical search.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.perfect-hash-agg",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No perfect-hash aggregation specialization in pkg/sql/opt.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.perfect-hash-join",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No perfect-hash join table specialization in pkg/sql/opt.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.inequality-join",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No IEJoin or piecewise merge join operator for pure inequality joins (falls back to cross/nested-loop or index-lookup range scan).",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.asof-join",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No ASOF join operator.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.compressed-materialization",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No optimizer-chosen compressed materialization for spools/sorts.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.stats-range-partitioning",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No statistics-driven range-partitioned shuffle operator in pkg/sql/opt.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.multiple-input",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No Flink-style MultipleInput operator fusion.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.deadlock-breakup",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No pipeline deadlock breakup pass in pkg/sql/opt.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.async-udf",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No async UDF isolation operator.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.secondary-engine",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No secondary-engine offload.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.hash-skew",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No hash-join skew-bucket specialization in pkg/sql/opt.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.materialize-inner",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No explicit Materialize-inner spool operator in pkg/sql/opt.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.eager",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No general eager/partial aggregation pushdown below joins in norm/xform.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.pullup",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No aggregate pull-up above joins.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.two-phase",
+      "support": "partial",
+      "name": "DistSQL local/final aggregation (execution-layer)",
+      "where": [
+        "pkg/sql/opt/xform/coster.go:computeGroupingCost"
+      ],
+      "summary": "DistSQL physical planning splits distributed aggregations into local (partial) and final stages across nodes, though two-phase split is not modeled as separate logical exploration rules in pkg/sql/opt.",
+      "conditions": "Applied during DistSQL physicalization of GroupBy/ScalarGroupBy.",
+      "default": "always",
+      "example": "",
+      "notes": "Logical Memo keeps a single GroupBy/ScalarGroupBy node; partial/final split happens downstream in DistSQL physical planner.",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-split",
+      "support": "partial",
+      "name": "PushAggDistinctIntoGroupBy & key-based AggDistinct elimination",
+      "where": [
+        "pkg/sql/opt/norm/rules/groupby.opt:PushAggDistinctIntoGroupBy",
+        "pkg/sql/opt/norm/rules/groupby.opt:EliminateAggDistinctForKeys",
+        "pkg/sql/opt/norm/rules/groupby.opt:EliminateAggFilteredDistinctForKeys",
+        "pkg/sql/opt/norm/rules/agg.opt:EliminateAggDistinct"
+      ],
+      "summary": "Pushes an aggregate DISTINCT modifier down into an inner GroupBy/DistinctOn when all aggregates share the same distinct column, and eliminates redundant DISTINCT modifiers when the argument is already unique per group.",
+      "conditions": "Does not perform skew-aware salted partial-final DISTINCT splitting.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-reduce",
+      "support": "full",
+      "name": "ReduceGroupingCols & ReduceNotNullGroupingCols (FD-based)",
+      "where": [
+        "pkg/sql/opt/norm/rules/groupby.opt:ReduceGroupingCols",
+        "pkg/sql/opt/norm/rules/groupby.opt:ReduceNotNullGroupingCols"
+      ],
+      "summary": "Removes redundant GROUP BY columns that are functionally determined by other grouping columns, replacing them with ConstAgg passthroughs.",
+      "conditions": "Uses derived FuncDeps on the GroupBy input.",
+      "default": "always",
+      "example": "-- pk is PRIMARY KEY of t\nSELECT pk, a, sum(b) FROM t GROUP BY pk, a;\n-- after\nGroupBy(grouping: [pk], aggs: [ConstAgg(a), sum(b)])",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-elim",
+      "support": "full",
+      "name": "EliminateDistinct & EliminateGroupBy",
+      "where": [
+        "pkg/sql/opt/norm/rules/groupby.opt:EliminateDistinct",
+        "pkg/sql/opt/norm/rules/groupby.opt:EliminateUpsertDistinct",
+        "pkg/sql/opt/norm/rules/groupby.opt:EliminateGroupBy",
+        "pkg/sql/opt/norm/rules/groupby.opt:EliminateDistinctOnValues",
+        "pkg/sql/opt/norm/rules/groupby.opt:EliminateDistinctNoColumns"
+      ],
+      "summary": "Removes DistinctOn or GroupBy completely when the grouping columns already form a strict key of the input (or constant Values are already distinct), and rewrites 0-column DISTINCT to LIMIT 1.",
+      "conditions": "Relies on strict-key (or lax-key for UpsertDistinctOn) FDs.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.minmax-index",
+      "support": "full",
+      "name": "MIN/MAX via ordered index scan + LIMIT 1",
+      "where": [
+        "pkg/sql/opt/xform/rules/groupby.opt:ReplaceScalarMinMaxWithLimit",
+        "pkg/sql/opt/xform/rules/groupby.opt:ReplaceScalarMinMaxWithScalarSubqueries",
+        "pkg/sql/opt/xform/rules/groupby.opt:ReplaceFilteredScalarMinMaxWithSubqueries",
+        "pkg/sql/opt/xform/rules/groupby.opt:ReplaceMinWithLimit",
+        "pkg/sql/opt/xform/rules/groupby.opt:ReplaceMaxWithLimit"
+      ],
+      "summary": "Rewrites scalar MIN/MAX (including multiple MIN/MAX aggregates split into scalar subqueries) and constant-group MIN/MAX into LIMIT 1 over an ordered index scan.",
+      "conditions": "ReplaceMinWithLimit requires NOT NULL because NULLs sort first in CockroachDB; ReplaceScalarMinMaxWithLimit adds an IS NOT NULL filter.",
+      "default": "cost-based",
+      "example": "-- before\nSELECT min(k) FROM t;\n-- after\nSELECT k FROM t@k_idx WHERE k IS NOT NULL ORDER BY k ASC LIMIT 1;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.reuse",
+      "support": "partial",
+      "name": "PruneAggCols & unused aggregate elimination",
+      "where": [
+        "pkg/sql/opt/norm/rules/prune_cols.opt:PruneAggCols",
+        "pkg/sql/opt/norm/rules/prune_cols.opt:PruneGroupByCols"
+      ],
+      "summary": "Prunes unused aggregate outputs from GroupBy/ScalarGroupBy during column pruning (and deduplicates identical scalar aggregate items during optbuilding).",
+      "conditions": "Applied unconditionally during normalization.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-to-groupby",
+      "support": "full",
+      "name": "ConvertGroupByToDistinct",
+      "where": [
+        "pkg/sql/opt/norm/rules/groupby.opt:ConvertGroupByToDistinct"
+      ],
+      "summary": "Converts any GroupBy with no aggregate functions into an equivalent DistinctOn operator, unlocking DistinctOn-specific streaming, pruning, and limit rules.",
+      "conditions": "Fires whenever the aggregations list is empty.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.grouping-sets",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No specialized GROUPING SETS / ROLLUP / CUBE optimization rules in pkg/sql/opt (expanded during optbuilding into UnionAll of GroupBys).",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.filter-extract",
+      "support": "partial",
+      "name": "PushAggFilterIntoScalarGroupBy & filtered distinct elimination",
+      "where": [
+        "pkg/sql/opt/norm/rules/groupby.opt:PushAggFilterIntoScalarGroupBy",
+        "pkg/sql/opt/norm/rules/groupby.opt:EliminateAggFilteredDistinctForKeys"
+      ],
+      "summary": "Pushes an aggregate FILTER clause into a Select below ScalarGroupBy when all aggregates share the same filter, and eliminates redundant DISTINCT on filtered aggregates.",
+      "conditions": "Requires all aggregates in ScalarGroupBy to share the filter.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.streaming",
+      "support": "full",
+      "name": "GenerateStreamingGroupBy & partial-order streaming aggregation",
+      "where": [
+        "pkg/sql/opt/xform/rules/groupby.opt:GenerateStreamingGroupBy",
+        "pkg/sql/opt/xform/rules/limit.opt:GenerateStreamingGroupByLimitOrderingHint",
+        "pkg/sql/opt/xform/rules/groupby.opt:GenerateLimitedGroupByScans",
+        "pkg/sql/opt/xform/coster.go:computeGroupingCost"
+      ],
+      "summary": "Generates ordered/streaming variants of GroupBy and DistinctOn exploiting full or partial interesting orderings from indexes or upstream operators, and aligns GroupBy ordering with an enclosing LIMIT ORDER BY.",
+      "conditions": "Cost-based exploration using interesting orderings.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.const-keys",
+      "support": "full",
+      "name": "ReduceGroupingCols drops constant grouping keys via FDs",
+      "where": [
+        "pkg/sql/opt/norm/rules/groupby.opt:ReduceGroupingCols",
+        "pkg/sql/opt/norm/rules/groupby.opt:ReduceNotNullGroupingCols"
+      ],
+      "summary": "Because constant columns are functionally determined by the empty set in FuncDeps, ReduceGroupingCols automatically eliminates constant grouping keys and replaces them with ConstAgg.",
+      "conditions": "Applies whenever a grouping column is statically constant.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.reduce-functions",
+      "support": "partial",
+      "name": "ConvertCountToCountRows & ConvertRegressionCountToCount",
+      "where": [
+        "pkg/sql/opt/norm/rules/groupby.opt:ConvertCountToCountRows",
+        "pkg/sql/opt/norm/rules/groupby.opt:ConvertRegressionCountToCount"
+      ],
+      "summary": "Rewrites COUNT(non_null_col) to faster CountRows and rewrites regression count functions on non-null columns to Count, though it does not decompose AVG/STDDEV into SUM/COUNT.",
+      "conditions": "Requires non-null argument.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.merge-stacked",
+      "support": "full",
+      "name": "FoldGroupingOperators & FoldGroupByAndWindow",
+      "where": [
+        "pkg/sql/opt/norm/rules/groupby.opt:FoldGroupingOperators",
+        "pkg/sql/opt/norm/rules/groupby.opt:FoldGroupByAndWindow"
+      ],
+      "summary": "Folds stacked DistinctOn/GroupBy operators into a single grouping operator and merges a GroupBy over a compatible Window operator.",
+      "conditions": "Requires compatible grouping columns and aggregate/window semantics.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.measures",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No SQL:2023 MEASURES expansion.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.domain-restriction",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No costed duplicate-eliminated domain restriction for aggregates.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.function-rewrite",
+      "support": "partial",
+      "name": "ConvertCountToCountRows & ConvertRegressionCountToCount",
+      "where": [
+        "pkg/sql/opt/norm/rules/groupby.opt:ConvertCountToCountRows",
+        "pkg/sql/opt/norm/rules/groupby.opt:ConvertRegressionCountToCount",
+        "pkg/sql/opt/norm/rules/scalar.opt:NormalizeArrayFlattenToAgg"
+      ],
+      "summary": "Rewrites COUNT(non-null) to CountRows, regression count to Count, and array flatten patterns to aggregation.",
+      "conditions": "Applies during normalization.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.scalar-aggregate-merge",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No sibling scalar-aggregate merging pass.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-top-key",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No top-key filter pushdown below grouped aggregate.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.limited-distinct",
+      "support": "full",
+      "name": "LimitHint propagation into DistinctOn & streaming GroupBy",
+      "where": [
+        "pkg/sql/opt/xform/physical_props.go:BuildChildPhysicalProps",
+        "pkg/sql/opt/xform/physical_props.go:distinctOnLimitHint",
+        "pkg/sql/opt/xform/rules/groupby.opt:GenerateLimitedGroupByScans"
+      ],
+      "summary": "Propagates LimitHint through DistinctOn and streaming GroupBy (via distinctOnLimitHint and streamingGroupByInputLimitHint) and explores partially ordered index scans for LIMITed GroupBy/DistinctOn.",
+      "conditions": "Requires an enclosing LIMIT and streaming/ordered grouping.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-shared-state",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No shared distinct hash-state across multiple DISTINCT aggregates.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.elim",
+      "support": "full",
+      "name": "Cascades interesting-order tracking & Sort enforcer avoidance",
+      "where": [
+        "pkg/sql/opt/xform/optimizer.go",
+        "pkg/sql/opt/xform/physical_props.go:CanProvidePhysicalProps",
+        "pkg/sql/opt/xform/rules/scan.opt:GenerateIndexScans"
+      ],
+      "summary": "Avoids inserting a Sort enforcer whenever an index scan, MergeJoin, streaming GroupBy, or other operator already satisfies the required physical Ordering.",
+      "conditions": "Derived ordering accounts for functional dependencies and constant columns.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.limit-pushdown",
+      "support": "full",
+      "name": "LIMIT/OFFSET pushdown through Scans, Projects, Joins, IndexJoins, Locks, Windows",
+      "where": [
+        "pkg/sql/opt/norm/rules/limit.opt:PushLimitIntoProject",
+        "pkg/sql/opt/norm/rules/limit.opt:PushOffsetIntoProject",
+        "pkg/sql/opt/norm/rules/limit.opt:PushLimitIntoOffset",
+        "pkg/sql/opt/norm/rules/limit.opt:PushLimitIntoJoinLeft",
+        "pkg/sql/opt/norm/rules/limit.opt:PushLimitIntoJoinRight",
+        "pkg/sql/opt/norm/rules/limit.opt:FoldLimits",
+        "pkg/sql/opt/norm/rules/limit.opt:PushLimitIntoLock",
+        "pkg/sql/opt/norm/rules/window.opt:PushLimitIntoWindow",
+        "pkg/sql/opt/xform/rules/limit.opt:GenerateLimitedScans",
+        "pkg/sql/opt/xform/rules/limit.opt:PushLimitIntoFilteredScan",
+        "pkg/sql/opt/xform/rules/limit.opt:PushLimitIntoIndexJoin"
+      ],
+      "summary": "Pushes LIMIT and OFFSET down through Projects, Offsets, row-preserving Joins, Locks, prefix-safe Windows, IndexJoins, and directly into KV Scans as hard row limits.",
+      "conditions": "Requires positive constant limits and compatible ordering.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.topn",
+      "support": "full",
+      "name": "GenerateTopK, GenerateLimitedTopKScans & GeneratePartialOrderTopK",
+      "where": [
+        "pkg/sql/opt/xform/rules/limit.opt:GenerateTopK",
+        "pkg/sql/opt/xform/rules/limit.opt:GenerateLimitedTopKScans",
+        "pkg/sql/opt/xform/rules/limit.opt:GeneratePartialOrderTopK",
+        "pkg/sql/opt/xform/coster.go:computeTopKCost"
+      ],
+      "summary": "Converts Limit with a non-empty Ordering into a heap-based TopK operator, and explores partially-ordered TopK variants that stop scanning early once K rows are determined.",
+      "conditions": "Requires positive constant limit K and non-empty ordering.",
+      "default": "cost-based",
+      "example": "-- before\nSELECT * FROM tbl ORDER BY b LIMIT 10;\n-- after\nTopK(Scan tbl, limit: 10, ordering: +b)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.incremental",
+      "support": "full",
+      "name": "Segmented / partial-ordering Sort enforcer & PartialOrderTopK",
+      "where": [
+        "pkg/sql/opt/xform/optimizer.go",
+        "pkg/sql/opt/xform/coster.go:computeSortCost",
+        "pkg/sql/opt/xform/coster.go:countSegments",
+        "pkg/sql/opt/xform/rules/limit.opt:GeneratePartialOrderTopK"
+      ],
+      "summary": "The Cascades optimizer explores Sort enforcers that require a partial prefix ordering from their input (segmented/incremental sort) as well as partial-order TopK, costing per-segment sort work.",
+      "conditions": "Used when an index or upstream operator provides a prefix of the required ordering.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.subquery-drop",
+      "support": "full",
+      "name": "Required-ordering pruning & Simplify*Ordering",
+      "where": [
+        "pkg/sql/opt/norm/rules/ordering.opt:SimplifyLimitOrdering",
+        "pkg/sql/opt/norm/rules/ordering.opt:SimplifyOffsetOrdering",
+        "pkg/sql/opt/norm/rules/ordering.opt:SimplifyWithBindingOrdering",
+        "pkg/sql/opt/xform/physical_props.go:BuildChildPhysicalProps"
+      ],
+      "summary": "Physical Ordering is only enforced when required by the root presentation, Limit/Offset, MergeJoin, or streaming operator; unreferenced ORDER BY in subqueries/CTEs without LIMIT is dropped.",
+      "conditions": "ORDER BY paired with LIMIT/OFFSET is preserved as required by SQL semantics.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.key-reduce",
+      "support": "full",
+      "name": "FD-based ordering simplification (ordering.opt & window.opt)",
+      "where": [
+        "pkg/sql/opt/norm/rules/ordering.opt:SimplifyLimitOrdering",
+        "pkg/sql/opt/norm/rules/ordering.opt:SimplifyOffsetOrdering",
+        "pkg/sql/opt/norm/rules/ordering.opt:SimplifyGroupByOrdering",
+        "pkg/sql/opt/norm/rules/ordering.opt:SimplifyOrdinalityOrdering",
+        "pkg/sql/opt/norm/rules/window.opt:SimplifyWindowOrdering"
+      ],
+      "summary": "Strips constant columns and columns functionally determined by earlier sort keys from Limit, Offset, GroupBy, Ordinality, Explain, With, and Window orderings.",
+      "conditions": "Skipped for Window RANGE frames with offsets where execution requires the ordering column.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.interesting-orders-fsm",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Uses Cascades Memo interesting-order propagation rather than a finite-state-machine order optimizer.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.ordered-append",
+      "support": "partial",
+      "name": "Ordered UnionAll via SplitLimitedScanIntoUnionScans / streaming set ops",
+      "where": [
+        "pkg/sql/opt/xform/rules/limit.opt:SplitLimitedScanIntoUnionScans",
+        "pkg/sql/opt/xform/rules/set.opt:GenerateStreamingSetOp"
+      ],
+      "summary": "Supports streaming merge-ordered execution for UNION/INTERSECT/EXCEPT via GenerateStreamingSetOp and per-span UNION ALL splitting under LIMIT, though generic UNION ALL does not have a MergeAppend enforcer.",
+      "conditions": "Cost-based exploration.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.union-distinct",
+      "support": "full",
+      "name": "ConvertUnionToDistinctUnionAll & key-based Except/Intersect simplification",
+      "where": [
+        "pkg/sql/opt/norm/rules/set.opt:ConvertUnionToDistinctUnionAll",
+        "pkg/sql/opt/norm/rules/set.opt:SimplifyExcept",
+        "pkg/sql/opt/norm/rules/set.opt:SimplifyIntersectLeft",
+        "pkg/sql/opt/norm/rules/set.opt:SimplifyIntersectRight",
+        "pkg/sql/opt/norm/rules/groupby.opt:EliminateDistinct"
+      ],
+      "summary": "Rewrites UNION to DistinctOn(UnionAll) when a key/FD simplifies deduplication, and converts EXCEPT/INTERSECT to EXCEPT ALL/INTERSECT ALL when an input already has a strict key.",
+      "conditions": "Uses strict-key FDs.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.intersect-except-join",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Executes INTERSECT and EXCEPT via dedicated hash or streaming set operators (`GenerateStreamingSetOp`) rather than rewriting to semi/anti joins.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.merge",
+      "support": "partial",
+      "name": "Zero-row set-op elimination (set.opt)",
+      "where": [
+        "pkg/sql/opt/norm/rules/set.opt:EliminateSetLeft",
+        "pkg/sql/opt/norm/rules/set.opt:EliminateSetRight",
+        "pkg/sql/opt/norm/rules/set.opt:EliminateDistinctSetLeft",
+        "pkg/sql/opt/norm/rules/set.opt:EliminateDistinctSetRight"
+      ],
+      "summary": "Eliminates empty branches of Union/UnionAll/Except/ExceptAll (preserving DistinctOn when needed), but does not pull common filters/projections out of branches.",
+      "conditions": "Applies when either branch has Cardinality.Max == 0.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.agg-pushdown",
+      "support": "partial",
+      "name": "Column pruning & filter pushdown into set ops",
+      "where": [
+        "pkg/sql/opt/norm/rules/prune_cols.opt:PruneUnionAllCols",
+        "pkg/sql/opt/norm/rules/select.opt:PushFilterIntoSetOp"
+      ],
+      "summary": "Pushes projections (via PruneUnionAllCols) and filters into set-op branches, but does not push aggregates or limits into arbitrary UNION ALL branches (except via SplitLimitedScanIntoUnionScans / SplitGroupByScanIntoUnionScans).",
+      "conditions": "Applies during normalization.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.join-distribute",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No rule distributing a Join over UNION ALL.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.to-filter",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No rule collapsing set operations of same-source filtered scans into a single filter.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.union-streaming",
+      "support": "full",
+      "name": "GenerateStreamingSetOp",
+      "where": [
+        "pkg/sql/opt/xform/rules/set.opt:GenerateStreamingSetOp",
+        "pkg/sql/opt/xform/coster.go:isStreamingSetOperator",
+        "pkg/sql/opt/xform/coster.go:computeSetCost"
+      ],
+      "summary": "Generates streaming (merge-based) variants of UNION, INTERSECT [ALL], and EXCEPT [ALL] exploiting interesting input orderings; UNION ALL is inherently streaming.",
+      "conditions": "Cost-based exploration using interesting orderings.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.merge",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No rule merging multiple Window operators with compatible PARTITION BY / ORDER BY specs (noted as a TODO in pkg/sql/opt/norm/rules/window.opt:5).",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.topn",
+      "support": "partial",
+      "name": "PushLimitIntoWindow (prefix-safe window limit pushdown)",
+      "where": [
+        "pkg/sql/opt/norm/rules/window.opt:PushLimitIntoWindow"
+      ],
+      "summary": "Pushes LIMIT below Window operators when all window functions/frames are prefix-safe (e.g., RANK(), ROW_NUMBER()) using a segmented ordering, though it does not rewrite `WHERE row_number() <= k` into a dedicated partitioned TopN operator.",
+      "conditions": "All window functions in the Window node must be prefix-safe.",
+      "default": "always",
+      "example": "-- before\nSELECT rank() OVER (ORDER BY c) FROM t ORDER BY c LIMIT 10;\n-- after\nSELECT rank() OVER (ORDER BY c) FROM (SELECT c FROM t ORDER BY c LIMIT 10);",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.to-agg",
+      "support": "partial",
+      "name": "FoldGroupByAndWindow",
+      "where": [
+        "pkg/sql/opt/norm/rules/groupby.opt:FoldGroupByAndWindow"
+      ],
+      "summary": "Folds a GroupBy above a compatible Window operator into a single operator when possible, but does not perform general window-to-aggregate+join rewrites.",
+      "conditions": "Applies during normalization when GroupBy and Window share compatible grouping/partitioning.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.prune",
+      "support": "full",
+      "name": "EliminateWindow, PruneWindowOutputCols, PruneWindowInputCols & ReduceWindowPartitionCols",
+      "where": [
+        "pkg/sql/opt/norm/rules/window.opt:EliminateWindow",
+        "pkg/sql/opt/norm/rules/window.opt:ReduceWindowPartitionCols",
+        "pkg/sql/opt/norm/rules/prune_cols.opt:PruneWindowOutputCols",
+        "pkg/sql/opt/norm/rules/prune_cols.opt:PruneWindowInputCols"
+      ],
+      "summary": "Prunes unused window functions and input columns, removes empty Window operators completely, and reduces redundant PARTITION BY columns via functional dependencies.",
+      "conditions": "Always applied during normalization.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.sum-to-sum0",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No windowed SUM-to-SUM0+COUNT rewrite.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.join-pushdown",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No join pushdown below Window operators.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.row-number-virtual-column",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No ROW_NUMBER() OVER () to virtual row_number column rewrite (uses Ordinality operator where applicable).",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.frame-optimize",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No window frame RANGE-to-ROWS simplification in pkg/sql/opt.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.index-scan",
+      "support": "full",
+      "name": "GenerateIndexScans & GenerateConstrainedScans",
+      "where": [
+        "pkg/sql/opt/xform/rules/scan.opt:GenerateIndexScans",
+        "pkg/sql/opt/xform/rules/select.opt:GenerateConstrainedScans",
+        "pkg/sql/opt/xform/index_scan_builder.go:indexScanBuilder"
+      ],
+      "summary": "Explores primary and secondary B-tree index scans (forward and reverse), building tight multi-column KV key spans from filters and costing them against full scans.",
+      "conditions": "Cost-based exploration across all visible indexes on the table.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.index-only",
+      "support": "full",
+      "name": "Covering secondary index scans without IndexJoin",
+      "where": [
+        "pkg/sql/opt/xform/rules/scan.opt:GenerateIndexScans",
+        "pkg/sql/opt/xform/rules/select.opt:GenerateConstrainedScans",
+        "pkg/sql/opt/xform/rules/project.opt:EliminateIndexJoinInsideProject",
+        "pkg/sql/opt/xform/index_scan_builder.go:indexScanBuilder.AddIndexJoin"
+      ],
+      "summary": "Automatically avoids adding an IndexJoin back-fetch to the primary index whenever a secondary index's key + STORING columns (plus constant partial-index columns) cover all required columns.",
+      "conditions": "Enabled automatically via column pruning and index column coverage checks.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.bitmap",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No bitmap heap/index AND/OR scan (uses ZigzagJoin for index intersection and SplitDisjunction UNION ALL for index union instead).",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.skip-scan",
+      "support": "partial",
+      "name": "Multi-span UNION ALL scan splitting (no native SkipScan operator)",
+      "where": [
+        "pkg/sql/opt/xform/general_funcs.go:CustomFuncs.splitScanIntoUnionScansOrSelects",
+        "pkg/sql/opt/xform/rules/limit.opt:SplitLimitedScanIntoUnionScans",
+        "pkg/sql/opt/xform/rules/groupby.opt:SplitGroupByScanIntoUnionScans"
+      ],
+      "summary": "Achieves skip-scan-like behavior for constrained prefix columns (e.g., IN lists or CHECK-constrained enum/hash-bucket prefixes) by splitting into a UNION ALL of per-prefix scans, though there is no native SkipScan operator for unconstrained prefixes (noted in TODO at xform/general_funcs.go:254).",
+      "conditions": "Bounded by `opt_split_scan_limit` (default 256).",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.icp",
+      "support": "partial",
+      "name": "Index-column filter split before IndexJoin",
+      "where": [
+        "pkg/sql/opt/xform/index_scan_builder.go:indexScanBuilder.AddSelectAfterSplit",
+        "pkg/sql/opt/xform/index_scan_builder.go:indexScanBuilder.hasInnerFilters"
+      ],
+      "summary": "Splits residual filter conjuncts into inner filters (evaluated on secondary-index columns before the primary-key IndexJoin back-fetch) and outer filters (evaluated after IndexJoin).",
+      "conditions": "Inner filters must only reference columns available in the secondary index.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.partition-prune",
+      "support": "partial",
+      "name": "Span-based regional/key-prefix pruning & locality-optimized search",
+      "where": [
+        "pkg/sql/opt/xform/rules/select.opt:GenerateConstrainedScans",
+        "pkg/sql/opt/xform/rules/scan.opt:GenerateLocalityOptimizedScan"
+      ],
+      "summary": "In CockroachDB, table partitioning (including REGIONAL BY ROW) prefixes index keys with partition/region columns, so standard span constraint extraction automatically prunes non-matching partitions statically.",
+      "conditions": "Static constraint pruning via KV spans; no separate dynamic runtime partition pruning operator.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.zonemap",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "CockroachDB stores rows in Pebble LSM/MVCC KV ranges rather than columnar row-groups with min/max zone maps.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.sample",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No TABLESAMPLE optimization rules in pkg/sql/opt.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.row-group-reorder",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No columnar row-group reordering.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.remote-pushdown",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No foreign-data-wrapper / remote SQL catalog pushdown.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.agg-pushdown",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No storage-layer aggregate pushdown inside KV scans.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.derived-keys",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No auto-indexing of materialized derived tables.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.index-extensions",
+      "support": "full",
+      "name": "Primary-key columns implicitly appended to secondary indexes",
+      "where": [
+        "pkg/sql/opt/xform/index_scan_builder.go",
+        "pkg/sql/opt/xform/rules/select.opt:GenerateZigzagJoins"
+      ],
+      "summary": "Every secondary index in CockroachDB implicitly includes the table's primary key columns as key suffix columns; the optimizer exploits them for covering scans, ordering, uniqueness, and ZigzagJoin intersection.",
+      "conditions": "Inherent to CockroachDB's secondary index encoding.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.fulltext",
+      "support": "partial",
+      "name": "Trigram similarity inverted index scans",
+      "where": [
+        "pkg/sql/opt/xform/rules/select.opt:GenerateTrigramSimilarityInvertedIndexScans"
+      ],
+      "summary": "Plans inverted trigram index scans for trigram similarity (`%`, `ILIKE`, `LIKE`) filters, though it does not have a dedicated BM25/full-text top-k pushdown index.",
+      "conditions": "Requires a trigram GIN/inverted index.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.search-index",
+      "support": "full",
+      "name": "GenerateVectorSearch (approximate KNN vector index search)",
+      "where": [
+        "pkg/sql/opt/xform/rules/limit.opt:GenerateVectorSearch",
+        "pkg/sql/opt/xform/coster.go:computeVectorSearchCost"
+      ],
+      "summary": "Rewrites `ORDER BY vector_col <-> $query LIMIT k` (L2, cosine, or negative inner product distance) into a `VectorSearch` operator using CockroachDB's C-SPANN vector index.",
+      "conditions": "Requires fixed-width vector column with a vector index, constant or placeholder query vector, and positive constant LIMIT.",
+      "default": "cost-based",
+      "example": "-- before\nSELECT id FROM items ORDER BY embedding <-> $1 LIMIT 10;\n-- after\nVectorSearch(items@embedding_idx, query: $1, limit: 10)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.constraint-exclusion",
+      "support": "full",
+      "name": "Check-constraint-based contradiction & filter simplification",
+      "where": [
+        "pkg/sql/opt/norm/rules/select.opt:SimplifySelectFilters",
+        "pkg/sql/opt/norm/select_funcs.go:SimplifyFilters",
+        "pkg/sql/opt/xform/general_funcs.go:CustomFuncs.numAllowedValues"
+      ],
+      "summary": "Incorporates table CHECK constraints into filter simplification and constraint building, pruning scans whose filters contradict CHECK constraints and using CHECK IN-lists for scan-splitting budgets.",
+      "conditions": "Applies automatically for validated CHECK constraints.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.partial-index",
+      "support": "full",
+      "name": "GeneratePartialIndexScans & partial-index predicate implication",
+      "where": [
+        "pkg/sql/opt/xform/rules/select.opt:GeneratePartialIndexScans",
+        "pkg/sql/opt/xform/rules/select.opt:GenerateConstrainedScans",
+        "pkg/sql/opt/xform/rules/limit.opt:PushLimitIntoProjectFilteredScan",
+        "pkg/sql/opt/xform/rules/project.opt:EliminateIndexJoinInsideProject",
+        "pkg/sql/opt/norm/rules/mutation.opt:SimplifyPartialIndexProjections"
+      ],
+      "summary": "Matches partial indexes whenever query filters logically imply the partial index predicate, removes implied filters, synthesizes constant-projected columns to avoid IndexJoins, and pushes LIMITs through them.",
+      "conditions": "Requires logical implication proof between query filters and the partial index WHERE predicate.",
+      "default": "cost-based",
+      "example": "-- INDEX a_b_idx (a) WHERE b = 1\nSELECT a, b FROM t WHERE a > 0 AND b = 1 LIMIT 1;\n-- after: scan t@a_b_idx,partial + Project(b = 1), no IndexJoin",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.tid-scan",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "CockroachDB tables are primary-key-organized KV ranges without PostgreSQL-style physical tuple IDs (ctid).",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.mv-rewrite",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No automatic materialized-view query rewriting (materialized views are only queried explicitly).",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.subplan-reuse",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No automatic common sub-plan detection/reuse outside explicit CTE `With` bindings.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.result-cache",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No query result cache in pkg/sql/opt.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.plan-cache",
+      "support": "full",
+      "name": "Prepared-statement Memo caching & generic vs custom plans",
+      "where": [
+        "pkg/sql/opt/doc.go",
+        "pkg/sql/opt/xform/optimizer.go:Optimizer.DetachMemo",
+        "pkg/sql/opt/xform/rules/generic.opt:GenerateParameterizedJoin",
+        "pkg/sql/opt/xform/rules/generic.opt:ConvertParameterizedLookupJoinToPlaceholderScan",
+        "pkg/sql/opt/xform/placeholder_fast_path.go:TryPlaceholderFastPath"
+      ],
+      "summary": "Detaches and caches the normalized Memo at PREPARE time, supports generic plans via ParameterizedJoin/PlaceholderScan, and falls back to custom per-EXECUTE re-optimization when placeholder values matter.",
+      "conditions": "TryPlaceholderFastPath optimizes simple PK/unique lookups directly at PREPARE time.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.partial",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No partial continuous/batch materialization.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.lattice-tiles",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No star-schema lattice tile rewriting.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.batch-rollup",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No batch-key JSONB rollup materialization.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.sink-coalesce",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No multi-query sink coalescing.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.residual-agg-factor",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No residual aggregate factoring into sinks.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.param-sink",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No parameterized aggregate sinks.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.stream-semijoin",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No streaming EXISTS/NOT EXISTS materialization.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.scan-reuse-union",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No scan reuse with projection union.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.semi-naive",
+      "support": "full",
+      "name": "Semi-naive iterative evaluation of RecursiveCTE",
+      "where": [
+        "pkg/sql/opt/norm/rules/with.opt:ApplyLimitToRecursiveCTEScan",
+        "pkg/sql/opt/norm/rules/with.opt:TryAddLimitToRecursiveBranch"
+      ],
+      "summary": "Plans SQL `WITH RECURSIVE` queries using standard semi-naive (working-table delta) `RecursiveCTE` operators, and additionally infers/propagates cardinality limits into recursive branches.",
+      "conditions": "Applies to all `WITH RECURSIVE` queries.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.pred-pushdown",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No predicate pushdown from outside a RecursiveCTE into its base and recursive terms.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.magic-sets",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No magic-sets seeded recursion rewrite.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.reach",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No specialized reachability closure rewrite.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.direction",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No forward vs backward recursion direction choice.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.unroll",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No bounded-depth recursion unrolling.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.cycle-elide",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No cycle-detection elision analysis.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.using-key",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No DuckDB-style `USING KEY` keyed recursion.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.late-mat",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No late materialization out of recursive CTEs.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.distinct",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No automatic deduplication rewrite for recursive CTEs.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.schema-shape-reduce",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No schema-shape recursion reduction.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.key-state-join",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No direct hash-probe of USING KEY recursion state.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.invariant-build-side",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No loop-invariant hash build-side reuse across recursive iterations.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.anchor",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native graph query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.expand-order",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native graph query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.expand-into",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native graph query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.varlength-prune",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native graph query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.shortest-path",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native graph query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.label-infer",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native graph query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.rel-uniqueness",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native graph query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.count-store",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native graph query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.optional-elim",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native graph query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.eager",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native graph query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.triadic",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native graph query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.filter-into-expand",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native graph query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.matrix-traverse",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native graph query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.or-leaf",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native graph query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.cartesian-to-join",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native graph query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.ordered",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native graph query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.cypher-to-sql",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native graph query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.split-trail",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native graph query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.undirected-union",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native graph query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.edge-multiplicity-collapse",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native graph query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.edge-bind-elide",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native graph query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.path-mat-elide",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native graph query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.anonymous-chain-fuse",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native graph query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.optional-traverse-fuse",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native graph query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.cartesian-index-seek",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native graph query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.id-seek",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native graph query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.redundant-label-check",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native graph query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.varlen-anchor-promotion",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native graph query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.delta-mxm",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native graph query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.degree-lookup",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native graph query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.qpp-to-varexpand",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native graph query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.qpp-boundary-predicates",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native graph query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.label-scan-join",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native graph query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.multi-label-scan",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native graph query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.bfs-depth-reuse",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native graph query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.selective-path-nfa",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native graph query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.shortest-fixed-length",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native graph query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.merge-specialize",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native graph query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.limit-before-count",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native graph query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.collect-distinct",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native graph query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.into-vs-all-heuristic",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native graph query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.tx-batching",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native graph query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.changelog-infer",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.upsert-key",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.minibatch",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.local-global",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.split-distinct",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.window-agg",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.window-join",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.temporal-join",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.dedup",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.topn",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.watermark-pushdown",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.state-ttl",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.multi-join",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.subplan-reuse",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.async-lookup",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.incremental",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.append-only-promotion",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-join-split",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-agg-split",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-salted-agg",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-salted-join",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-salted-distinct",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.skew-salted-minibatch",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.noop-update-filter",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.join-state-prune",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.interval-join-convert",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.dedup-append-fast",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-join-order",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-window-topn",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-preagg-lookup",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-join-ttl",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-distinct-strategy",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-mat-cut",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.multi-query-dag-fusion",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.nondet-time-rewrite",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.fk-join-and-upsert-align",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.monotonic-agg-collapse",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.stat-hybrid-rollup",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.param-sink-lift",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.subq-stream-lower",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.window-tvf-pane-share",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.anti-join-zero-count",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.union-distinct-dedup",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.or-join-to-union",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.temporal-versioned-join",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.changelog-normalize-pushdown",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.ndu-resolve",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.join-state-layout",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.duplicate-changes",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.temporal-sort",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.window-tvf-fusion",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.early-late-fire",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: CockroachDB is a relational SQL database without a native streaming query engine.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.histograms",
+      "support": "full",
+      "name": "Single-column histograms, HLL NDV sketches & row-count stats",
+      "where": [
+        "pkg/sql/opt/doc.go",
+        "pkg/sql/opt/metadata.go",
+        "pkg/sql/opt/xform/select_funcs.go:cardinalityEstimate",
+        "pkg/sql/opt/xform/coster.go"
+      ],
+      "summary": "Uses automatically collected table row counts, HyperLogLog distinct-count sketches, NULL counts, and equi-depth histograms (including inverted-index histograms for JSONB/array spans) to estimate selectivity and operator cost.",
+      "conditions": "Collected automatically in the background; falls back to heuristics when stats are absent.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.extended-stats",
+      "support": "partial",
+      "name": "Multi-column stats & functional-dependency-aware cardinality",
+      "where": [
+        "pkg/sql/opt/doc.go",
+        "pkg/sql/opt/xform/coster.go"
+      ],
+      "summary": "Collects multi-column distinct-count statistics on index prefixes and uses schema/derived functional dependencies for cardinality estimation, though without PostgreSQL-style user-defined MCV/expression `CREATE STATISTICS` objects.",
+      "conditions": "Multi-column stats are collected automatically on composite index prefixes.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.feedback",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No runtime cardinality feedback loop modifying future query plans.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.framework",
+      "support": "full",
+      "name": "Optgen-driven Cascades optimizer (norm.Factory + xform.Optimizer Memo)",
+      "where": [
+        "pkg/sql/opt/doc.go",
+        "pkg/sql/opt/norm/factory.go",
+        "pkg/sql/opt/xform/optimizer.go:Optimizer",
+        "pkg/sql/opt/xform/explorer.go"
+      ],
+      "summary": "Two-phase Cascades framework: greedy bottom-up normalization (`norm.Factory`, 24 `.opt` rule files) followed by top-down Memo exploration (`xform.explorer`, 10 `.opt` rule files) and branch-and-bound cost-based search with physical enforcers.",
+      "conditions": "Rules are declaratively authored in Optgen DSL and compiled to Go; individual rules can be disabled via `disable_optimizer_rules`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.metadata",
+      "support": "full",
+      "name": "Rich relational & physical property system (FuncDeps, NotNull, Cardinality, Ordering, Distribution)",
+      "where": [
+        "pkg/sql/opt/doc.go",
+        "pkg/sql/opt/metadata.go",
+        "pkg/sql/opt/ordering.go",
+        "pkg/sql/opt/xform/physical_props.go:BuildChildPhysicalProps"
+      ],
+      "summary": "Derives and caches relational properties (functional dependencies, strict/lax keys, equivalence classes, constant cols, NotNullCols, min/max cardinality, outer cols) and physical properties (Ordering, Distribution, Presentation, LimitHint) per Memo group.",
+      "conditions": "Recomputed incrementally on Memo group creation.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.proof",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No machine-checked formal verification of Optgen rules (relies on randomized `costfuzz` and `unoptimized-query-oracle` roachtests in xform/optimizer.go:154-161).",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.plan-choice",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No formal 'correct-for-every-choice' plan selection guarantee.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.index-dives",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No MySQL-style index dives during optimization (relies purely on cached statistics/histograms).",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.support-functions",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No extensible user-facing planner support function protocol (function semantics are built into Optgen custom funcs).",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.zigzag-join",
+      "support": "full",
+      "name": "GenerateZigzagJoins & GenerateInvertedIndexZigzagJoins",
+      "where": [
+        "pkg/sql/opt/xform/rules/select.opt:GenerateZigzagJoins",
+        "pkg/sql/opt/xform/rules/select.opt:GenerateInvertedIndexZigzagJoins",
+        "pkg/sql/opt/xform/coster.go:computeZigzagJoinCost"
+      ],
+      "summary": "Intersects two secondary indexes whose prefix columns are fixed to constants (or two constant JSONB/array paths in the same inverted index) by leapfrogging along their shared trailing primary-key columns without materializing bitmaps.",
+      "conditions": "Requires both index prefixes to be equality-constrained to constants.",
+      "default": "cost-based",
+      "example": "-- INDEX idx_a (a), INDEX idx_b (b) on t(pk, a, b)\nSELECT * FROM t WHERE a = 1 AND b = 2;\n-- after\nZigzagJoin(t@idx_a [a=1], t@idx_b [b=2]) -- leapfrogs on shared pk",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.inverted-index-scan",
+      "support": "full",
+      "name": "Inverted index scans, minimal-span selection, trigram scans & inverted joins",
+      "where": [
+        "pkg/sql/opt/xform/rules/select.opt:GenerateInvertedIndexScans",
+        "pkg/sql/opt/xform/rules/select.opt:GenerateMinimalInvertedIndexScans",
+        "pkg/sql/opt/xform/rules/select.opt:GenerateTrigramSimilarityInvertedIndexScans",
+        "pkg/sql/opt/xform/rules/join.opt:GenerateInvertedJoins",
+        "pkg/sql/opt/xform/rules/join.opt:GenerateInvertedJoinsFromSelect",
+        "pkg/sql/opt/xform/select_funcs.go:cardinalityEstimate"
+      ],
+      "summary": "Generates constrained inverted index scans for JSONB (`@>`, `?`, etc.), array, spatial, and trigram predicates; uses histograms in `GenerateMinimalInvertedIndexScans` to pick the fewest-span subset before IndexJoin; and plans paired `InvertedJoin` lookups.",
+      "conditions": "Requires an inverted (GIN) index on the target column.",
+      "default": "cost-based",
+      "example": "-- INVERTED INDEX j_idx (j)\nSELECT * FROM t WHERE j @> '{\"a\": 1, \"b\": 2}';\n-- after\nIndexJoin(InvertedScan t@j_idx [minimal span via histogram])",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.locality-optimized-search",
+      "support": "full",
+      "name": "Locality-Optimized Search (LOS) for REGIONAL BY ROW tables",
+      "where": [
+        "pkg/sql/opt/xform/rules/scan.opt:GenerateLocalityOptimizedScan",
+        "pkg/sql/opt/xform/rules/join.opt:GenerateLocalityOptimizedLookupJoin",
+        "pkg/sql/opt/xform/rules/join.opt:GenerateLocalityOptimizedAntiJoin",
+        "pkg/sql/opt/xform/rules/join.opt:GenerateLocalityOptimizedSearchOfLocalityOptimizedJoin",
+        "pkg/sql/opt/xform/rules/join.opt:GenerateLocalityOptimizedSearchOfLookupJoins"
+      ],
+      "summary": "Splits multi-region spans on `REGIONAL BY ROW` tables into local-region and remote-region branches (`LocalityOptimizedSearch` or dual local/remote `LookupJoin`), short-circuiting remote RPCs whenever the local region satisfies the query.",
+      "conditions": "Controlled by `locality_optimized_partitioned_index_scan`; requires local + remote spans and bounded/unique cardinality.",
+      "default": "config: locality_optimized_partitioned_index_scan",
+      "example": "-- REGIONAL BY ROW table queried from 'us-east1'\nSELECT * FROM tab WHERE k = 10;\n-- after\nlocality-optimized-search\n ├── scan tab [/'us-east1'/10]\n └── scan tab [/'europe-west1'/10, /'us-west1'/10] -- skipped if local hits",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.distributed-lookup-join",
+      "support": "full",
+      "name": "Batched distributed LookupJoin & PushJoinIntoIndexJoin",
+      "where": [
+        "pkg/sql/opt/xform/rules/join.opt:GenerateLookupJoins",
+        "pkg/sql/opt/xform/rules/join.opt:GenerateLookupJoinsWithFilter",
+        "pkg/sql/opt/xform/rules/join.opt:GenerateLookupJoinsWithVirtualCols",
+        "pkg/sql/opt/xform/rules/join.opt:GenerateLookupJoinsWithVirtualColsAndFilter",
+        "pkg/sql/opt/xform/rules/join.opt:PushJoinIntoIndexJoin",
+        "pkg/sql/opt/xform/coster.go:computeLookupJoinCost"
+      ],
+      "summary": "Converts Inner/Left/Semi/Anti joins (including filtered and virtual-column right inputs) into batched distributed KV `LookupJoin` operators, and pushes cardinality-reducing joins below `IndexJoin` back-fetches.",
+      "conditions": "Requires an index on the right table covering the equijoin key prefix.",
+      "default": "cost-based",
+      "example": "-- before\nInnerJoin(IndexJoin(Scan a@idx), Scan b, on: a.k = b.k)\n-- after (PushJoinIntoIndexJoin)\nLookupJoin(InnerJoin(Scan a@idx, Scan b, on: a.k = b.k), lookup: a@pkey)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.split-span-union",
+      "support": "full",
+      "name": "SplitLimitedScanIntoUnionScans & SplitGroupByScanIntoUnionScans",
+      "where": [
+        "pkg/sql/opt/xform/rules/limit.opt:SplitLimitedScanIntoUnionScans",
+        "pkg/sql/opt/xform/rules/limit.opt:SplitLimitedSelectIntoUnionSelects",
+        "pkg/sql/opt/xform/rules/groupby.opt:SplitGroupByScanIntoUnionScans",
+        "pkg/sql/opt/xform/rules/groupby.opt:SplitGroupByFilteredScanIntoUnionScans",
+        "pkg/sql/opt/xform/general_funcs.go:CustomFuncs.splitScanIntoUnionScansOrSelects"
+      ],
+      "summary": "Splits a constrained multi-span index scan under `ORDER BY ... LIMIT` or `GROUP BY` into a `UNION ALL` of per-span limited/grouped scans so each branch exploits the index's suffix ordering without a full sort.",
+      "conditions": "Span count bounded by `opt_split_scan_limit` (default 256); non-inverted scans only.",
+      "default": "cost-based",
+      "example": "-- INDEX (region, data)\nSELECT data FROM tab WHERE region IN ('ASIA','EUROPE') ORDER BY data DESC LIMIT 1;\n-- after\n(SELECT data FROM tab WHERE region='ASIA' ORDER BY data DESC LIMIT 1)\nUNION ALL\n(SELECT data FROM tab WHERE region='EUROPE' ORDER BY data DESC LIMIT 1)\nORDER BY data DESC LIMIT 1;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.parameterized-lookup-plan",
+      "support": "full",
+      "name": "GenerateParameterizedJoin & PlaceholderScan",
+      "where": [
+        "pkg/sql/opt/xform/rules/generic.opt:GenerateParameterizedJoin",
+        "pkg/sql/opt/xform/rules/generic.opt:ConvertParameterizedLookupJoinToPlaceholderScan",
+        "pkg/sql/opt/xform/placeholder_fast_path.go:TryPlaceholderFastPath"
+      ],
+      "summary": "Rewrites `Select` filters containing placeholders (`$1`) or stable functions into `InnerJoin(Values($1), Scan)` -> `LookupJoin` -> `PlaceholderScan`, giving cached generic prepared plans vectorized KV index lookups without knowing parameter values.",
+      "conditions": "Controlled by `GenericRulesEnabled`; `PlaceholderScan` requires key-only lookups with no residual ON filter and covering index.",
+      "default": "cost-based",
+      "example": "-- before (generic plan)\nSelect(Scan t, i = $1)\n-- after\nInnerJoin(Values($1), Scan t) -> LookupJoin(t@pkey) -> PlaceholderScan(t@pkey, [$1])",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.auto-transient-index",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Automatic transient covering partial B-tree index on base tables optimization identified in the reviewed CockroachDB planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.dml-pushdown",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Connector-level DELETE / UPDATE pushdown optimization identified in the reviewed CockroachDB planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.join-pushdown",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Connector-level join pushdown optimization identified in the reviewed CockroachDB planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.prewhere-pushdown",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching PREWHERE column-first staged filtering optimization identified in the reviewed CockroachDB planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.projection-rewrite",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching MergeTree projection routing (normal & aggregate projections) optimization identified in the reviewed CockroachDB planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.seek-scan",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching SeekScan adjacent-key probe for IN-list index lookups optimization identified in the reviewed CockroachDB planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.table-scan-redirection",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Cross-catalog table scan redirection optimization identified in the reviewed CockroachDB planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.topn-pushdown",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Connector-level Top-N pushdown optimization identified in the reviewed CockroachDB planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.case-preaggregate",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Pre-aggregation of pivoted CASE aggregations optimization identified in the reviewed CockroachDB planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-reorder",
+      "support": "full",
+      "name": "GenerateStreamingGroupBy for DistinctOn",
+      "where": [
+        "pkg/sql/opt/xform/rules/groupby.opt:GenerateStreamingGroupBy",
+        "pkg/sql/opt/xform/groupby_funcs.go:GenerateStreamingGroupBy"
+      ],
+      "summary": "Applies `GenerateStreamingGroupBy` to `DistinctOn` (used to implement `SELECT DISTINCT`), exploring key orderings matching interesting input orderings (`DeriveInterestingOrderings`) to execute streaming deduplication without an extra sort.",
+      "conditions": "Input provides an interesting ordering covering all distinct columns.",
+      "default": "cost-based (exploration)",
+      "example": "-- INDEX idx_ab (a, b)\nSELECT DISTINCT b, a FROM t;\n-- after\nStreamingDistinctOn(Scan t@idx_ab, order: a, b)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.fuse-functions",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Aggregate function family fusion optimization identified in the reviewed CockroachDB planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-reorder",
+      "support": "full",
+      "name": "GenerateStreamingGroupBy (unordered GroupingCols permutation)",
+      "where": [
+        "pkg/sql/opt/xform/rules/groupby.opt:GenerateStreamingGroupBy",
+        "pkg/sql/opt/xform/groupby_funcs.go:GenerateStreamingGroupBy",
+        "pkg/sql/opt/xform/rules/limit.opt:GenerateStreamingGroupByLimitOrderingHint"
+      ],
+      "summary": "Treats `GroupingCols` as an unordered `ColSet`; `GenerateStreamingGroupBy` explores permutations of grouping keys that form a prefix of any interesting input ordering (`DeriveInterestingOrderings`) so streaming aggregation can run directly on an index scan without sorting.",
+      "conditions": "Input provides an interesting ordering whose prefix covers all `GroupingCols`.",
+      "default": "cost-based (exploration)",
+      "example": "-- INDEX idx_ab (a, b)\nSELECT b, a, count(*) FROM t GROUP BY b, a;\n-- after\nStreamingGroupBy(Scan t@idx_ab, grouping order: a, b)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.injective-key-elim",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Injective function removal in GROUP BY / uniq / LIMIT BY optimization identified in the reviewed CockroachDB planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.percentile-fusion",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Approximate percentile sketch fusion optimization identified in the reviewed CockroachDB planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.coalesce-nonnull",
+      "support": "partial",
+      "name": "SimplifyCoalesce & Tuple IS [NOT] NULL folding",
+      "where": [
+        "pkg/sql/opt/norm/rules/scalar.opt:SimplifyCoalesce",
+        "pkg/sql/opt/norm/rules/scalar.opt:EliminateCoalesce",
+        "pkg/sql/opt/norm/scalar_funcs.go:SimplifyCoalesce",
+        "pkg/sql/opt/norm/rules/comp.opt:FoldNonNullTupleIsTupleNull",
+        "pkg/sql/opt/norm/rules/comp.opt:FoldNonNullTupleIsTupleNotNull",
+        "pkg/sql/opt/norm/rules/comp.opt:FoldNullTupleIsTupleNull",
+        "pkg/sql/opt/norm/rules/comp.opt:FoldNullTupleIsTupleNotNull"
+      ],
+      "summary": "Discards leading NULL constants and short-circuits `COALESCE` at a leading non-null constant (`SimplifyCoalesce`), drops single-argument `COALESCE` (`EliminateCoalesce`), and folds `ROW(...) IS [NOT] NULL` (`IsTupleNull`/`IsTupleNotNull`) when tuple elements are constant NULL/non-null. Does not short-circuit `COALESCE` on arbitrary `NOT NULL` columns.",
+      "conditions": "Constant NULL / non-null operands for `SimplifyCoalesce` and `IsTupleNull`/`IsTupleNotNull`.",
+      "default": "always on (normalization)",
+      "example": "COALESCE(NULL, 42, a.x) => 42\n(1, a.x) IS NULL => false",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.distinct-from-simplify",
+      "support": "partial",
+      "name": "SimplifyIsCondition & IS [NOT] NULL folding on non-nullable inputs",
+      "where": [
+        "pkg/sql/opt/norm/rules/select.opt:SimplifyIsCondition",
+        "pkg/sql/opt/norm/rules/comp.opt:FoldIsNull",
+        "pkg/sql/opt/norm/rules/comp.opt:FoldNonNullIsNull",
+        "pkg/sql/opt/norm/rules/comp.opt:FoldIsNotNull",
+        "pkg/sql/opt/norm/rules/comp.opt:FoldNonNullIsNotNull"
+      ],
+      "summary": "Represents `IS NOT DISTINCT FROM` as `Is` and `IS DISTINCT FROM` as `IsNot`; `SimplifyIsCondition` rewrites `IS NOT DISTINCT FROM` to `=` in `Select` filters whenever either operand is non-nullable (`EitherExprIsNeverNull` via `NotNullCols`), and `comp.opt` folds `IS [NOT] NULL` when the operand is never null. `IS DISTINCT FROM` (`IsNot`) is not rewritten to `!=` in general.",
+      "conditions": "Non-tuple operands with identical types where at least one side is proven non-null (`NotNullCols`) in a `Select` filter.",
+      "default": "always on (normalization)",
+      "example": "-- a.x is NOT NULL\nSELECT * FROM a WHERE a.x IS NOT DISTINCT FROM b.x;\n-- after\nSELECT * FROM a WHERE a.x = b.x;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.func-to-subcolumn",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Function-to-subcolumn rewrite optimization identified in the reviewed CockroachDB planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.in-values-to-any",
+      "support": "full",
+      "name": "InlineAnyValuesSingleCol, InlineAnyValuesMultiCol & InlineAnyWithScanOfValues",
+      "where": [
+        "pkg/sql/opt/norm/rules/scalar.opt:InlineAnyValuesSingleCol",
+        "pkg/sql/opt/norm/rules/scalar.opt:InlineAnyValuesMultiCol",
+        "pkg/sql/opt/norm/rules/scalar.opt:InlineAnyWithScanOfValues"
+      ],
+      "summary": "Converts `IN (VALUES ...)` (`Any` over single-column `Values`, multi-column `Project(Values)` tuples, or CTE-backed `WithScan` of `Values`) into `AnyScalar` (`= ANY(ARRAY[...])` / tuple `IN`), unlocking constraint extraction and index scans.",
+      "conditions": "Subquery input to `Any` is a `Values` node (or CTE `WithScan` normalized to `Values`).",
+      "default": "always on (normalization)",
+      "example": "SELECT * FROM t WHERE a IN (VALUES (1), (2), (3));\n-- after\nSELECT * FROM t WHERE a = ANY (ARRAY[1, 2, 3]);",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.inverse-dict-lookup",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Inverse dictionary lookup pushdown optimization identified in the reviewed CockroachDB planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.is-bool-simplify",
+      "support": "partial",
+      "name": "IS TRUE / IS FALSE simplification in filter & non-null join contexts",
+      "where": [
+        "pkg/sql/opt/norm/select_funcs.go:SimplifyFilters",
+        "pkg/sql/opt/norm/select_funcs.go:addConjuncts",
+        "pkg/sql/opt/norm/rules/join.opt:SimplifyJoinNotNullEquality",
+        "pkg/sql/opt/norm/join_funcs.go:SimplifyNotNullEquality"
+      ],
+      "summary": "Simplifies `<expr> IS TRUE` to `<expr>` and `<expr> IS FALSE` to `NOT <expr>` inside `Select`/`Join` filters (`SimplifyFilters`/`addConjuncts`), and simplifies `(a = b) IS [NOT] (TRUE | FALSE | NULL)` in join conditions when both columns are `NotNullCols` (`SimplifyJoinNotNullEquality`). Does not simplify general scalar `IS NOT TRUE/FALSE` in projections.",
+      "conditions": "Filter context (`Select`/`Join`) for `IS TRUE/FALSE`; both equality columns non-null for `SimplifyJoinNotNullEquality`.",
+      "default": "always on (normalization)",
+      "example": "SELECT * FROM a WHERE (a.x > 1) IS TRUE;\n-- after\nSELECT * FROM a WHERE a.x > 1;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.or-to-saop",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching OR-of-equalities to = ANY(ARRAY[...]) (SAOP) optimization identified in the reviewed CockroachDB planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.duplicate-insensitive",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Duplicate-insensitive join marking optimization identified in the reviewed CockroachDB planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.star-schema",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Star-schema join detection & DP pruning optimization identified in the reviewed CockroachDB planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.aqe-skew-split",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching AQE runtime skewed partition splitting optimization identified in the reviewed CockroachDB planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.cooperative-scheduling",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Cooperative async scheduling injection optimization identified in the reviewed CockroachDB planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.hash-join-buffering",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Hash join probe-side buffering optimization identified in the reviewed CockroachDB planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.join-miss-unwind",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching TreeTracker-style join loop unwinding & auto-index pruning optimization identified in the reviewed CockroachDB planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.lazy-final",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Lazy FINAL deduplication for ReplacingMergeTree optimization identified in the reviewed CockroachDB planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.memoize-antijoin",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Memoize caching for anti-joins optimization identified in the reviewed CockroachDB planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.onepass-dml",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Single-pass in-place DELETE / UPDATE without rowid buffering optimization identified in the reviewed CockroachDB planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.output-requirements",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Output requirement bracketing optimization identified in the reviewed CockroachDB planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.partition-independent-exec",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Partition-independent execution (GROUP BY / DISTINCT / WINDOW / LIMIT BY) optimization identified in the reviewed CockroachDB planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.right-semi-join",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Right Semi Join (hash outer, probe inner) optimization identified in the reviewed CockroachDB planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.shuffle-coalesce",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching AQE post-shuffle partition coalescing optimization identified in the reviewed CockroachDB planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.shuffle-local-read",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching AQE local shuffle reader conversion optimization identified in the reviewed CockroachDB planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.shuffle-union-pushdown",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Shuffle exchange pushdown through Union optimization identified in the reviewed CockroachDB planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.spatial-join",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching KDB-tree partitioned spatial join optimization identified in the reviewed CockroachDB planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.having-grouping-sets",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching HAVING to WHERE pushdown on GROUPING SETS optimization identified in the reviewed CockroachDB planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.local-sort-widen",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Local sort widening pushdown optimization identified in the reviewed CockroachDB planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.order-preserving-variants",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Order-preserving operator variant substitution optimization identified in the reviewed CockroachDB planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.topk-repartition-pushdown",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Top-K pushdown below hash repartition optimization identified in the reviewed CockroachDB planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.coroutine",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching Coroutine subquery & compound-branch streaming optimization identified in the reviewed CockroachDB planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.corr-in-lateral",
+      "support": "full",
+      "name": "Correlated IN (Any) subquery normalization to Exists & SemiJoinApply",
+      "where": [
+        "pkg/sql/opt/norm/rules/decorrelate.opt:NormalizeSelectAnyFilter",
+        "pkg/sql/opt/norm/rules/decorrelate.opt:NormalizeJoinAnyFilter",
+        "pkg/sql/opt/norm/rules/decorrelate.opt:HoistSelectExists"
+      ],
+      "summary": "Rewrites correlated (and uncorrelated) `IN` (`Any`) subqueries in `Select` and `Join` filters into `Exists` subqueries, which `HoistSelectExists` hoists into a `SemiJoinApply` (LATERAL semi-join) and decorrelates via `TryDecorrelate*` and `DecorrelateJoin`.",
+      "conditions": "Top-level conjunct in `Select` or `Join` filter.",
+      "default": "always on (normalization)",
+      "example": "SELECT * FROM a WHERE a.x IN (SELECT b.x FROM b WHERE b.y = a.y);\n-- after\nSemiJoin(a, b, a.x = b.x AND b.y = a.y)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.notin-antijoin",
+      "support": "full",
+      "name": "NOT IN / NOT ANY to Anti-Join with null-aware & NotNullCols simplification",
+      "where": [
+        "pkg/sql/opt/norm/rules/decorrelate.opt:NormalizeSelectNotAnyFilter",
+        "pkg/sql/opt/norm/rules/decorrelate.opt:NormalizeJoinNotAnyFilter",
+        "pkg/sql/opt/norm/rules/decorrelate.opt:HoistSelectNotExists",
+        "pkg/sql/opt/norm/rules/join.opt:SimplifyJoinNotNullEquality"
+      ],
+      "summary": "Rewrites top-level `NOT IN (SELECT ...)` (`Not (Any ...)`) in `Select`/`Join` filters into `Not (Exists (Select ... ((a = b) IS NOT False)))`, hoists it into `AntiJoinApply` / `AntiJoin`, and when both columns are `NotNullCols`, `SimplifyJoinNotNullEquality` simplifies `(a = b) IS NOT False` to `a = b` enabling hash and lookup anti-joins.",
+      "conditions": "Top-level conjunct in `Select` or `Join` filter; simplifies to equi-anti-join when both comparison columns are proven `NOT NULL` (`NotNullCols`).",
+      "default": "always on (normalization)",
+      "example": "SELECT * FROM a WHERE a.x NOT IN (SELECT b.x FROM b);\n-- after\nAntiJoin(a, b, a.x = b.x) -- or (a.x = b.x) IS NOT False if nullable",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.row-pattern-optimize",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No matching SQL:2016 MATCH_RECOGNIZE row-pattern optimization optimization identified in the reviewed CockroachDB planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    }
+  ],
+  "new_ids": [
+    {
+      "id": "access.zigzag-join",
+      "category": "access",
+      "name": "Zigzag join over secondary or inverted indexes",
+      "description": "Intersects two secondary indexes (or two constant paths in an inverted JSONB/array index) whose prefix columns are fixed to constants by leapfrogging along shared trailing primary-key columns without materializing bitmaps."
+    },
+    {
+      "id": "access.inverted-index-scan",
+      "category": "access",
+      "name": "Inverted index scan & inverted join (JSONB / array / trigram / spatial)",
+      "description": "Plans constrained inverted index scans, histogram-guided minimal-span inverted scans, trigram similarity scans, and paired inverted lookup joins for JSONB, array, spatial, and trigram predicates."
+    },
+    {
+      "id": "phys.locality-optimized-search",
+      "category": "phys",
+      "name": "Locality-optimized search (geo-partitioned local-first short-circuit)",
+      "description": "Splits multi-region scans and lookup/anti joins on REGIONAL BY ROW tables into local-region and remote-region branches so remote RPCs are short-circuited when local spans satisfy the query."
+    },
+    {
+      "id": "phys.distributed-lookup-join",
+      "category": "phys",
+      "name": "Batched distributed lookup join & index-join folding",
+      "description": "Plans batched KV lookup joins against primary/secondary indexes (including virtual-column and filtered right inputs) and folds joins below index-join back-fetches to minimize distributed KV round-trips."
+    },
+    {
+      "id": "sort.split-span-union",
+      "category": "sort",
+      "name": "Multi-span index split to UNION ALL for suffix ordering",
+      "description": "Splits a multi-span constrained scan under LIMIT/ORDER BY or GROUP BY into a UNION ALL of per-span limited/grouped scans to exploit suffix index ordering on each span without a full sort."
+    },
+    {
+      "id": "mat.parameterized-lookup-plan",
+      "category": "mat",
+      "name": "Generic prepared-plan parameterization to lookup/placeholder scan",
+      "description": "Rewrites filters containing placeholders or stable expressions into Values-joined LookupJoins or PlaceholderScans so generic prepared plans retain index lookups without knowing parameter values."
+    }
+  ]
+}

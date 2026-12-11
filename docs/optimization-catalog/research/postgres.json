@@ -4859,6 +4859,960 @@
       },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
+    },
+    {
+      "id": "subq.notin-antijoin",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "partial"
+      },
+      "name": "NOT IN (SELECT ...) to anti-join",
+      "where": [
+        "src/backend/optimizer/plan/subselect.c:convert_ANY_sublink_to_join",
+        "src/backend/optimizer/plan/subselect.c:sublink_testexpr_is_not_nullable",
+        "src/backend/optimizer/util/clauses.c:query_outputs_are_not_nullable",
+        "src/backend/optimizer/util/clauses.c:expr_is_nonnullable"
+      ],
+      "summary": "Converts `x NOT IN (SELECT y FROM ...)` into a hash/merge/nested-loop anti-join (`JOIN_ANTI` or `NOT EXISTS`) when both outer and inner expressions are proven non-nullable (or via a null-aware anti-join operator).",
+      "conditions": "",
+      "default": "always",
+      "example": "-- before (customers.id NOT NULL, orders.customer_id NOT NULL)\nSELECT count(*) FROM customers WHERE id NOT IN (SELECT customer_id FROM orders);\n-- after\nSELECT count(*) FROM customers WHERE NOT EXISTS (SELECT 1 FROM orders WHERE orders.customer_id = customers.id); -- Hash Anti Join",
+      "notes": "PG15\u201318 never pull up NOT IN (stays SubPlan). PG19 converts NOT IN to JOIN_ANTI when both sides are proven non-nullable (e.g. NOT NULL constraints) and the operator is B-tree/Hash-compatible; rated partial because nullable NOT IN still falls back to a SubPlan (no null-aware anti-join).",
+      "verified": true
+    },
+    {
+      "id": "expr.distinct-from-simplify",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "full"
+      },
+      "name": "IS [NOT] DISTINCT FROM simplification",
+      "where": [
+        "src/backend/optimizer/util/clauses.c:eval_const_expressions_mutator (T_DistinctExpr)",
+        "src/backend/optimizer/util/clauses.c:expr_is_nonnullable"
+      ],
+      "summary": "Rewrites `x IS [NOT] DISTINCT FROM NULL` into `x IS [NOT] NULL`, and rewrites `a IS [NOT] DISTINCT FROM b` into plain `a <> b` / `a = b` when both operands are proven non-nullable (unlocking index scans and EquivalenceClasses).",
+      "conditions": "",
+      "default": "always",
+      "example": "-- before (a, b NOT NULL)\nWHERE x IS DISTINCT FROM NULL AND a IS NOT DISTINCT FROM b\n-- after\nWHERE x IS NOT NULL AND a = b",
+      "notes": "PG15\u201318 only folded DistinctExpr when all arguments were Const. PG19 rewrites IS [NOT] DISTINCT FROM NULL to NullTest and non-nullable DistinctExpr to OpExpr (= / <>).",
+      "verified": true
+    },
+    {
+      "id": "expr.is-bool-simplify",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "full"
+      },
+      "name": "IS [NOT] TRUE/FALSE/UNKNOWN simplification",
+      "where": [
+        "src/backend/optimizer/util/clauses.c:eval_const_expressions_mutator (T_BooleanTest)",
+        "src/backend/optimizer/util/clauses.c:expr_is_nonnullable"
+      ],
+      "summary": "Simplifies `x IS [NOT] TRUE`, `x IS [NOT] FALSE`, and `x IS [NOT] UNKNOWN` into plain boolean expressions (`x`, `NOT x`) or boolean constants (`TRUE`, `FALSE`) when `x` is proven non-nullable.",
+      "conditions": "",
+      "default": "always",
+      "example": "-- before (active NOT NULL)\nWHERE active IS TRUE AND active IS NOT UNKNOWN\n-- after\nWHERE active",
+      "notes": "PG15\u201318 only folded BooleanTest on Const inputs. PG19 uses expr_is_nonnullable to reduce all six BooleanTest variants on non-nullable expressions.",
+      "verified": true
+    },
+    {
+      "id": "expr.coalesce-nonnull",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "full"
+      },
+      "name": "COALESCE / ROW IS NULL non-nullable short-circuiting",
+      "where": [
+        "src/backend/optimizer/util/clauses.c:eval_const_expressions_mutator (T_CoalesceExpr, T_NullTest)",
+        "src/backend/optimizer/util/clauses.c:expr_is_nonnullable"
+      ],
+      "summary": "Truncates `COALESCE(a, b, ...)` after the first provably non-nullable argument (not just non-null constants) and simplifies `ROW(...) IS [NOT] NULL` using per-field non-nullability.",
+      "conditions": "",
+      "default": "always",
+      "example": "-- before (a NOT NULL)\nSELECT COALESCE(a, b, 0) FROM t WHERE ROW(a, b) IS NOT NULL;\n-- after\nSELECT a FROM t WHERE b IS NOT NULL;",
+      "notes": "PG15\u201318 only truncated COALESCE at non-null Const arguments. PG19 short-circuits COALESCE and ROW(...) IS [NOT] NULL using expr_is_nonnullable.",
+      "verified": true
+    },
+    {
+      "id": "expr.or-to-saop",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "full",
+        "19": "full"
+      },
+      "name": "OR-of-equalities to = ANY(ARRAY[...]) (SAOP)",
+      "where": [
+        "src/backend/optimizer/path/indxpath.c:group_similar_or_args",
+        "src/backend/optimizer/path/indxpath.c:match_orclause_to_indexcol"
+      ],
+      "summary": "Rewrites disjunctive equality predicates on the same column (`x = c1 OR x = c2 OR ...`) into `x = ANY(ARRAY[c1, c2, ...])` / `x IN (...)` to enable single B-tree SAOP index scans instead of BitmapOr or Seq Scan.",
+      "conditions": "",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM t WHERE x = 1 OR x = 2 OR x = 3;\n-- after\nIndex Cond: (x = ANY ('{1,2,3}'::integer[]))",
+      "notes": "Introduced in PG18; groups similar OR equality branches on an index column into a ScalarArrayOpExpr for B-tree primitive SAOP scans (added in PG17).",
+      "verified": true
+    },
+    {
+      "id": "expr.in-values-to-any",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "full",
+        "19": "full"
+      },
+      "name": "IN (VALUES ...) to = ANY(ARRAY[...])",
+      "where": [
+        "src/backend/optimizer/plan/subselect.c:convert_VALUES_to_ANY"
+      ],
+      "summary": "Transforms `x IN (VALUES (c1), (c2), ...)` sublinks into `x = ANY(ARRAY[c1, c2, ...])` so the planner can use MCV/histogram selectivity estimates and B-tree SAOP index scans instead of a semi-join against a ValuesScan.",
+      "conditions": "",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM t WHERE x IN (VALUES (1), (2), (3));\n-- after\nSELECT * FROM t WHERE x = ANY (ARRAY[1, 2, 3]);",
+      "notes": "Introduced in PG18; converts single-column VALUES sublinks in ANY_SUBLINK to ScalarArrayOpExpr.",
+      "verified": true
+    },
+    {
+      "id": "subq.corr-in-lateral",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "full",
+        "18": "full",
+        "19": "full"
+      },
+      "name": "Correlated IN subquery pull-up to LATERAL semi-join",
+      "where": [
+        "src/backend/optimizer/plan/subselect.c:convert_ANY_sublink_to_join"
+      ],
+      "summary": "Pulls up correlated `x IN (SELECT ... WHERE inner.k = outer.k)` subqueries into a LATERAL semi-join instead of evaluating a correlated SubPlan per outer row.",
+      "conditions": "",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM a WHERE a.x IN (SELECT b.x FROM b WHERE b.y = a.y);\n-- after\nSemi Join (LATERAL) on b.y = a.y AND a.x = b.x",
+      "notes": "PG15\u201316 rejected ANY_SUBLINK pull-up whenever the subquery contained outer-level Vars. PG17 added `sub_ref_outer_relids` tracking to pull up correlated IN subqueries as LATERAL semi-joins.",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-reorder",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "full",
+        "18": "full",
+        "19": "full"
+      },
+      "name": "GROUP BY key reordering",
+      "where": [
+        "src/backend/optimizer/path/pathkeys.c:get_useful_group_keys_orderings",
+        "src/backend/optimizer/path/pathkeys.c:enable_group_by_reordering",
+        "src/backend/optimizer/plan/planner.c:add_paths_to_grouping_rel"
+      ],
+      "summary": "Reorders `GROUP BY` columns to match an existing input sort order (e.g. an index scan) or a requested `ORDER BY` clause, avoiding or shrinking Sort nodes via incremental sort.",
+      "conditions": "",
+      "default": "always",
+      "example": "-- index on t(b, a)\nSELECT a, b, count(*) FROM t GROUP BY a, b;\n-- planned as GroupAggregate on (b, a) using Index Only Scan on t(b, a) with no Sort",
+      "notes": "Introduced in PG17 (controlled by GUC `enable_group_by_reordering`, default on).",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-reorder",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "full",
+        "19": "full"
+      },
+      "name": "SELECT DISTINCT key reordering",
+      "where": [
+        "src/backend/optimizer/plan/planner.c:enable_distinct_reordering",
+        "src/backend/optimizer/plan/planner.c:create_distinct_paths"
+      ],
+      "summary": "Reorders `SELECT DISTINCT` target keys to align with an existing input pathkey ordering or `ORDER BY`, eliminating extra sorts or enabling incremental sort.",
+      "conditions": "",
+      "default": "always",
+      "example": "-- index on t(b, a)\nSELECT DISTINCT a, b FROM t;\n-- planned as Unique on (b, a) over Index Only Scan on t(b, a)",
+      "notes": "Introduced in PG18 (controlled by GUC `enable_distinct_reordering`, default on).",
+      "verified": true
+    },
+    {
+      "id": "pred.having-grouping-sets",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "full",
+        "19": "full"
+      },
+      "name": "HAVING to WHERE pushdown on GROUPING SETS",
+      "where": [
+        "src/backend/optimizer/plan/planner.c:subquery_planner (expand_grouping_sets + havingQual loop)"
+      ],
+      "summary": "Pushes `HAVING` conjuncts that do not reference aggregates, volatile functions, or columns nullable by `GROUPING SETS` / `ROLLUP` / `CUBE` down into `WHERE` before aggregation.",
+      "conditions": "",
+      "default": "always",
+      "example": "-- before\nSELECT a, b, count(*) FROM t GROUP BY GROUPING SETS ((a, b), (a)) HAVING a > 10;\n-- after\nSELECT a, b, count(*) FROM t WHERE a > 10 GROUP BY GROUPING SETS ((a, b), (a));",
+      "notes": "PG15\u201317 skipped HAVING -> WHERE pushdown whenever `parse->groupingSets` was non-empty. PG18 expands grouping sets earlier and pushes clauses that do not reference grouping-set-nulled columns.",
+      "verified": true
+    },
+    {
+      "id": "phys.right-semi-join",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "full",
+        "19": "full"
+      },
+      "name": "Right Semi Join (hash outer, probe inner)",
+      "where": [
+        "src/backend/optimizer/path/joinpath.c:hash_inner_and_outer",
+        "src/backend/executor/nodeHashjoin.c:JOIN_RIGHT_SEMI"
+      ],
+      "summary": "Executes a semi-join by building the hash table on the outer (LHS) relation and probing with the inner (RHS) relation (`JOIN_RIGHT_SEMI`), advantageous when the outer side is much smaller than the inner side.",
+      "conditions": "",
+      "default": "always",
+      "example": "SELECT * FROM small_a WHERE EXISTS (SELECT 1 FROM huge_b WHERE huge_b.aid = small_a.id);\n-- Hash Right Semi Join: Hash small_a, probe with huge_b",
+      "notes": "Introduced in PG18 (complementing JOIN_RIGHT_ANTI introduced in PG16).",
+      "verified": true
+    },
+    {
+      "id": "phys.memoize-antijoin",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "full"
+      },
+      "name": "Memoize caching for anti-joins",
+      "where": [
+        "src/backend/optimizer/path/joinpath.c:add_paths_to_joinrel",
+        "src/backend/optimizer/path/joinpath.c:get_memoize_path"
+      ],
+      "summary": "Enables parameterized inner-side result caching (`Memoize` with `singlerow`) beneath Nested Loop Anti Joins when the inner relation is provably unique on the join keys.",
+      "conditions": "",
+      "default": "always",
+      "example": "SELECT * FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.pk = a.fk);\n-- Nested Loop Anti Join -> Memoize (Cache Key: a.fk, Single Row) -> Index Scan on b",
+      "notes": "In PG15\u201318, add_paths_to_joinrel forced `extra.inner_unique = false` for JOIN_ANTI, preventing get_memoize_path from ever building a Memoize path. PG19 proves innerrel_is_unique for JOIN_ANTI, enabling Memoize caching.",
+      "verified": true
+    },
+    {
+      "id": "access.auto-transient-index",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Automatic transient covering partial B-tree index on base tables mechanism in PostgreSQL 15\u201319.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.dml-pushdown",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Connector-level DELETE / UPDATE pushdown mechanism in PostgreSQL 15\u201319.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.inverted-index-scan",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Inverted index scan & inverted join (JSONB / array / trigram / spatial) mechanism in PostgreSQL 15\u201319.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.join-pushdown",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Connector-level join pushdown mechanism in PostgreSQL 15\u201319.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.prewhere-pushdown",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent PREWHERE column-first staged filtering mechanism in PostgreSQL 15\u201319.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.projection-rewrite",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent MergeTree projection routing (normal & aggregate projections) mechanism in PostgreSQL 15\u201319.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.seek-scan",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent SeekScan adjacent-key probe for IN-list index lookups mechanism in PostgreSQL 15\u201319.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.table-scan-redirection",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Cross-catalog table scan redirection mechanism in PostgreSQL 15\u201319.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.topn-pushdown",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Connector-level Top-N pushdown mechanism in PostgreSQL 15\u201319.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.zigzag-join",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Zigzag join over secondary or inverted indexes mechanism in PostgreSQL 15\u201319.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.case-preaggregate",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Pre-aggregation of pivoted CASE aggregations mechanism in PostgreSQL 15\u201319.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.fuse-functions",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Aggregate function family fusion mechanism in PostgreSQL 15\u201319.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.injective-key-elim",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Injective function removal in GROUP BY / uniq / LIMIT BY mechanism in PostgreSQL 15\u201319.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.percentile-fusion",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Approximate percentile sketch fusion mechanism in PostgreSQL 15\u201319.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.func-to-subcolumn",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Function-to-subcolumn rewrite mechanism in PostgreSQL 15\u201319.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.inverse-dict-lookup",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Inverse dictionary lookup pushdown mechanism in PostgreSQL 15\u201319.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.duplicate-insensitive",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Duplicate-insensitive join marking mechanism in PostgreSQL 15\u201319.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.parameterized-lookup-plan",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Generic prepared-plan parameterization to lookup/placeholder scan mechanism in PostgreSQL 15\u201319.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.star-schema",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Star-schema join detection & DP pruning mechanism in PostgreSQL 15\u201319.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.aqe-skew-split",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent AQE runtime skewed partition splitting mechanism in PostgreSQL 15\u201319.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.cooperative-scheduling",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Cooperative async scheduling injection mechanism in PostgreSQL 15\u201319.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.distributed-lookup-join",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Batched distributed lookup join & index-join folding mechanism in PostgreSQL 15\u201319.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.hash-join-buffering",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Hash join probe-side buffering mechanism in PostgreSQL 15\u201319.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.join-miss-unwind",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent TreeTracker-style join loop unwinding & auto-index pruning mechanism in PostgreSQL 15\u201319.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.lazy-final",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Lazy FINAL deduplication for ReplacingMergeTree mechanism in PostgreSQL 15\u201319.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.locality-optimized-search",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Locality-optimized search (geo-partitioned local-first short-circuit) mechanism in PostgreSQL 15\u201319.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.onepass-dml",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Single-pass in-place DELETE / UPDATE without rowid buffering mechanism in PostgreSQL 15\u201319.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.output-requirements",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Output requirement bracketing mechanism in PostgreSQL 15\u201319.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.partition-independent-exec",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Partition-independent execution (GROUP BY / DISTINCT / WINDOW / LIMIT BY) mechanism in PostgreSQL 15\u201319.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.shuffle-coalesce",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent AQE post-shuffle partition coalescing mechanism in PostgreSQL 15\u201319.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.shuffle-local-read",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent AQE local shuffle reader conversion mechanism in PostgreSQL 15\u201319.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.shuffle-union-pushdown",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Shuffle exchange pushdown through Union mechanism in PostgreSQL 15\u201319.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.spatial-join",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent KDB-tree partitioned spatial join mechanism in PostgreSQL 15\u201319.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.local-sort-widen",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Local sort widening pushdown mechanism in PostgreSQL 15\u201319.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.order-preserving-variants",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Order-preserving operator variant substitution mechanism in PostgreSQL 15\u201319.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.split-span-union",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Multi-span index split to UNION ALL for suffix ordering mechanism in PostgreSQL 15\u201319.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.topk-repartition-pushdown",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Top-K pushdown below hash repartition mechanism in PostgreSQL 15\u201319.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.coroutine",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent Coroutine subquery & compound-branch streaming mechanism in PostgreSQL 15\u201319.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.row-pattern-optimize",
+      "support": {
+        "15": "none",
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
+      },
+      "name": "",
+      "where": [],
+      "summary": "No equivalent SQL:2016 MATCH_RECOGNIZE row-pattern optimization mechanism in PostgreSQL 15\u201319.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
     }
   ],
   "new_ids": [
