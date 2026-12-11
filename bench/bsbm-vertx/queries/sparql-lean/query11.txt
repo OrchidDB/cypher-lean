@@ -1,0 +1,15 @@
+(SELECT
+  'Offer' AS "property",
+  "t0_0"."nr" AS "hasValue",
+  NULL AS "isValueOf"
+FROM
+  "offer" AS "t0_0"
+WHERE ("t0_0"."nr" = $$@OfferXYZ@$$))
+UNION ALL
+(SELECT
+  'Offer' AS "property",
+  NULL AS "hasValue",
+  "t0_0"."nr" AS "isValueOf"
+FROM
+  "offer" AS "t0_0"
+WHERE ("t0_0"."nr" = $$@OfferXYZ@$$))

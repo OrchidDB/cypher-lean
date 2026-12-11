@@ -1,0 +1,20 @@
+SELECT
+  "t0_0"."nr" AS "product",
+  "t0_0"."label" AS "label"
+FROM
+  "product" AS "t0_0"
+WHERE ("t0_0"."propertynum1" > $$@x@$$) AND EXISTS (SELECT
+  1 AS "_"
+FROM
+  "productfeatureproduct" AS "t1_0"
+WHERE ("t1_0"."productfeature" = $$@ProductFeature2@$$) AND ("t0_0"."nr" = "t1_0"."product")) AND EXISTS (SELECT
+  1 AS "_"
+FROM
+  "productfeatureproduct" AS "t1_0"
+WHERE ("t1_0"."productfeature" = $$@ProductFeature1@$$) AND ("t0_0"."nr" = "t1_0"."product")) AND EXISTS (SELECT
+  1 AS "_"
+FROM
+  "producttypeproduct" AS "t1_0"
+WHERE ("t1_0"."producttype" = $$@ProductType@$$) AND ("t0_0"."nr" = "t1_0"."product"))
+ORDER BY 2 ASC NULLS LAST
+LIMIT 10

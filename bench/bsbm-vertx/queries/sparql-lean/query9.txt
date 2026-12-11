@@ -1,0 +1,11 @@
+SELECT
+  "t0_1"."nr" AS "nr",
+  "t0_1"."name" AS "name",
+  "t0_1"."mbox_sha1sum" AS "mbox_sha1sum",
+  "t0_1"."country" AS "country",
+  "t0_1"."publisher" AS "publisher",
+  "t0_1"."publishdate" AS "publishDate"
+FROM
+  "review" AS "t0_0"
+  INNER JOIN "person" AS "t0_1" ON ("t0_0"."person" = "t0_1"."nr")
+WHERE ("t0_0"."nr" = $$@ReviewXYZ@$$)
