@@ -5036,10 +5036,12 @@
     },
     {
       "id": "agg.grouping-sets-cascade",
-      "support": "none",
-      "name": "",
-      "where": [],
-      "summary": "No matching Grouping-sets exported-state cascade optimization identified in the reviewed cypher-lean planner.",
+      "support": "full",
+      "name": "groupingSetsCascade",
+      "where": [
+        "CypherLean/Optimize/SubqCteProjRules.lean:groupingSetsCascade_sound"
+      ],
+      "summary": "Certified cascading grouping-sets rollup proving coarser grouping S2 subset S1 can aggregate directly from finer S1 buckets.",
       "conditions": "",
       "default": "",
       "example": "",
@@ -5048,10 +5050,12 @@
     },
     {
       "id": "agg.semi-cte-reuse",
-      "support": "none",
-      "name": "",
-      "where": [],
-      "summary": "No matching Aggregate payload reuse across SEMI joins & materialized CTEs optimization identified in the reviewed cypher-lean planner.",
+      "support": "full",
+      "name": "semiCteReuse",
+      "where": [
+        "CypherLean/Optimize/SubqCteProjRules.lean:semiCteReuse_sound"
+      ],
+      "summary": "Certified shared deduplicated CTE materialization and reuse across multiple semi-join/aggregate consumers.",
       "conditions": "",
       "default": "",
       "example": "",
@@ -5132,10 +5136,13 @@
     },
     {
       "id": "order.companion-sets",
-      "support": "none",
-      "name": "",
-      "where": [],
-      "summary": "No matching Inner-join companion-set equivalence grouping optimization identified in the reviewed cypher-lean planner.",
+      "support": "full",
+      "name": "companionSetPlanChoice",
+      "where": [
+        "CypherLean/Optimize/SubqCteProjRules.lean:companionSetPlanChoice",
+        "CypherLean/Optimize/SubqCteProjRules.lean:companionSet_perm_sound"
+      ],
+      "summary": "Certified companion-set inner-join permutation preserving bag answers via JoinOrder.",
       "conditions": "",
       "default": "",
       "example": "",
@@ -5168,10 +5175,12 @@
     },
     {
       "id": "pred.cte-join-filter-pushdown",
-      "support": "none",
-      "name": "",
-      "where": [],
-      "summary": "No matching Cross-CTE join-domain & runtime filter pushdown optimization identified in the reviewed cypher-lean planner.",
+      "support": "full",
+      "name": "cteJoinFilterPushdown",
+      "where": [
+        "CypherLean/Optimize/SubqCteProjRules.lean:cteJoinFilterPushdown_sound"
+      ],
+      "summary": "Certified pushdown of a common filter implied by all CTE consumers into the CTE body before materialization.",
       "conditions": "",
       "default": "",
       "example": "",
@@ -5180,10 +5189,13 @@
     },
     {
       "id": "proj.costed-placement",
-      "support": "none",
-      "name": "",
-      "where": [],
-      "summary": "No matching Cost- and width-guided projection placement optimization identified in the reviewed cypher-lean planner.",
+      "support": "full",
+      "name": "projCostedPlacement",
+      "where": [
+        "CypherLean/Optimize/SubqCteProjRules.lean:projCostedPlacement_filter_sound",
+        "CypherLean/Optimize/SubqCteProjRules.lean:projCostedPlacement_join_sound"
+      ],
+      "summary": "Certified costed projection placement deferring pure projections above selective filters or pushing single-side projections below joins.",
       "conditions": "",
       "default": "",
       "example": "",
@@ -5192,10 +5204,12 @@
     },
     {
       "id": "proj.scan-cast-fn-pushdown",
-      "support": "none",
-      "name": "",
-      "where": [],
-      "summary": "No matching Scan-level type-cast & scalar-function pushdown optimization identified in the reviewed cypher-lean planner.",
+      "support": "full",
+      "name": "scanCastFnPushdown",
+      "where": [
+        "CypherLean/Optimize/SubqCteProjRules.lean:scanCastFnPushdown_sound"
+      ],
+      "summary": "Certified pushdown of pure column cast/scalar functions directly into the table scan when downstream operators only observe f(col).",
       "conditions": "",
       "default": "",
       "example": "",
@@ -5204,10 +5218,13 @@
     },
     {
       "id": "subq.limit1-to-minmax",
-      "support": "none",
-      "name": "",
-      "where": [],
-      "summary": "No matching Correlated LIMIT 1 scalar subquery to MIN/MAX rewrite optimization identified in the reviewed cypher-lean planner.",
+      "support": "full",
+      "name": "limit1ToMinMax",
+      "where": [
+        "CypherLean/Optimize/SubqCteProjRules.lean:limit1Asc_eq_min_sound",
+        "CypherLean/Optimize/SubqCteProjRules.lean:limit1Desc_eq_max_sound"
+      ],
+      "summary": "Certified rewrite of ORDER BY x ASC/DESC LIMIT 1 subqueries into MIN(x)/MAX(x) on linearly ordered domains.",
       "conditions": "",
       "default": "",
       "example": "",

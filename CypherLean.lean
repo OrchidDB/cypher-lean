@@ -130,6 +130,7 @@ import CypherLean.Optimize.ExprPg19Rules
 import CypherLean.Optimize.AggAdvancedRules
 import CypherLean.Optimize.JoinStarAndDupInsensitive
 import CypherLean.Optimize.EagerWinSetOpRules
+import CypherLean.Optimize.SubqCteProjRules
 import CypherLean.Optimize.CandidateKeys
 import CypherLean.Optimize.SkewRewrite
 import CypherLean.Optimize.StreamSkewSalting

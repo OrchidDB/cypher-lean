@@ -65,6 +65,7 @@ import CypherLean.Optimize.ExprPg19Rules
 import CypherLean.Optimize.AggAdvancedRules
 import CypherLean.Optimize.JoinStarAndDupInsensitive
 import CypherLean.Optimize.EagerWinSetOpRules
+import CypherLean.Optimize.SubqCteProjRules
 
 /-!
 # The certified SQL optimization pipeline
