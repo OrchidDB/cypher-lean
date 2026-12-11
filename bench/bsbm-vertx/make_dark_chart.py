@@ -28,7 +28,7 @@ CLIENTS = [1, 4, 8, 16, 32, 64, 128]
 # model shapes match Fluree's dark homepage chart:
 #   circle = RDF / SPARQL, square = graph / Cypher, triangle = relational / SQL, diamond = document / MQL
 ENGINES = {
-    "orchiddb_flink_128": ("PG 18.7 + OrchidDB + Flink MV (128v)", "square"),
+    "orchiddb_flink_128": ("OrchidDB", "square"),
     "orchiddb_flink": ("PostgreSQL 18.7 + OrchidDB + Flink MV", "square"),
     "orchiddb": ("PostgreSQL 18.7 + OrchidDB", "square"),
     "fluree": ("Fluree v5.0.1", "circle"),
@@ -114,21 +114,22 @@ def spread_labels(ys, gap, lo, hi):
     return [placed[i] for i in range(len(ys))]
 
 
-def load_data(fluree_tsv: str, orchid_tsv: str, flink_tsv: str | None = None, flink_128_tsv: str | None = None):
+def load_data(fluree_tsv: str, orchid_tsv: str | None, flink_tsv: str | None = None, flink_128_tsv: str | None = None):
     cells = {}
     with open(fluree_tsv) as f:
         for r in csv.DictReader(f, delimiter="\t"):
             if r["tier"] != "32v" or not r["qmph_median"]:
                 continue
             cells[(r["engine"], int(r["clients"]))] = (float(r["qmph_median"]), r["accepted"] == "yes")
-    with open(orchid_tsv) as f:
-        for r in csv.DictReader(f, delimiter="\t"):
-            cells[("orchiddb", int(r["clients"]))] = (float(r["qmph_median"]), r["accepted"] == "yes")
-    if flink_tsv:
+    if orchid_tsv and orchid_tsv != "-":
+        with open(orchid_tsv) as f:
+            for r in csv.DictReader(f, delimiter="\t"):
+                cells[("orchiddb", int(r["clients"]))] = (float(r["qmph_median"]), r["accepted"] == "yes")
+    if flink_tsv and flink_tsv != "-":
         with open(flink_tsv) as f:
             for r in csv.DictReader(f, delimiter="\t"):
                 cells[("orchiddb_flink", int(r["clients"]))] = (float(r["qmph_median"]), r["accepted"] == "yes")
-    if flink_128_tsv:
+    if flink_128_tsv and flink_128_tsv != "-":
         with open(flink_128_tsv) as f:
             for r in csv.DictReader(f, delimiter="\t"):
                 c = int(r["clients"])
@@ -177,7 +178,7 @@ def render(cells, out_svg: str, out_png: str):
         if not pts:
             continue
         if e == "orchiddb_flink_128":
-            color, wd, r = FLINK_128_ACCENT, 3.8, 5.8
+            color, wd, r = ORCHID_ACCENT, 3.8, 5.8
         elif e == "orchiddb_flink":
             color, wd, r = FLINK_ACCENT, 3.6, 5.6
         elif e == "orchiddb":
@@ -207,7 +208,7 @@ def render(cells, out_svg: str, out_png: str):
     for (e, _, peak), ly in zip(ends_sorted, ys):
         label, shape = ENGINES[e]
         if e == "orchiddb_flink_128":
-            color, lfill, vfill, fw, fs = FLINK_128_ACCENT, TEXT_PRIMARY, FLINK_128_ACCENT, "700", "15"
+            color, lfill, vfill, fw, fs = ORCHID_ACCENT, TEXT_PRIMARY, ORCHID_ACCENT, "700", "16"
         elif e == "orchiddb_flink":
             color, lfill, vfill, fw, fs = FLINK_ACCENT, TEXT_PRIMARY, FLINK_ACCENT, "700", "15"
         elif e == "orchiddb":
@@ -257,7 +258,7 @@ def render(cells, out_svg: str, out_png: str):
     has_128 = any(e == "orchiddb_flink_128" for (e, _) in cells)
     has_flink = any(e == "orchiddb_flink" for (e, _) in cells)
     if has_128:
-        subtitle = "m7a.8xlarge (32 vCPU) &amp; m7a.32xlarge (128 vCPU) · separate driver host · verbatim cypher-lean SQL"
+        subtitle = "OrchidDB on m7a.32xlarge (128 vCPU) · Fluree &amp; others on m7a.8xlarge (32 vCPU) · verbatim cypher-lean SQL"
     elif has_flink:
         subtitle = "m7a.8xlarge (32 vCPU) · separate driver host · same data &amp; queries · verbatim cypher-lean SQL"
     else:
