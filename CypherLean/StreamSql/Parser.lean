@@ -341,38 +341,70 @@ private structure PState where
 
 private abbrev P := StateT PState (Except String)
 
-private def peek (off : Nat := 0) : P Tok := do
-  let st ← get
-  pure (st.toks.getD (st.idx + off) { kind := .eof, text := "", pos := 0 })
+private def PState.peek (st : PState) (off : Nat := 0) : Tok :=
+  st.toks.getD (st.idx + off) { kind := .eof, text := "", pos := 0 }
 
-private def advance : P Tok := do
+private def PState.isKw (st : PState) (kw : String) (off : Nat := 0) : Bool :=
+  let t := st.peek off
+  t.kind == .word && t.text.toUpper == kw
+
+private def PState.isSym (st : PState) (s : String) (off : Nat := 0) : Bool :=
+  let t := st.peek off
+  t.kind == .sym && t.text == s
+
+private def PState.isAnyKw (st : PState) (kws : List String) (off : Nat := 0) : Bool :=
+  let t := st.peek off
+  t.kind == .word && kws.contains t.text.toUpper
+
+private def PState.isAnySym (st : PState) (syms : List String) (off : Nat := 0) : Bool :=
+  let t := st.peek off
+  t.kind == .sym && syms.contains t.text
+
+@[noinline] private def peek (off : Nat := 0) : P Tok := do
+  return (← get).peek off
+
+@[noinline] private def advance : P Tok := do
   let t ← peek
   modify fun st => { st with idx := st.idx + 1 }
   pure t
 
-private def fail (msg : String) : P α := do
+@[noinline] private def fail (msg : String) : P α := do
   let t ← peek
   throw s!"parse error at pos {t.pos} (near '{t.text}'): {msg}"
 
-private def isKw (kw : String) (off : Nat := 0) : P Bool := do
-  let t ← peek off
-  pure (t.kind == .word && t.text.toUpper == kw)
+@[noinline] private def isKw (kw : String) (off : Nat := 0) : P Bool := do
+  return (← get).isKw kw off
 
-private def isSym (s : String) (off : Nat := 0) : P Bool := do
-  let t ← peek off
-  pure (t.kind == .sym && t.text == s)
+@[noinline] private def isSym (s : String) (off : Nat := 0) : P Bool := do
+  return (← get).isSym s off
 
-private def eatKw (kw : String) : P Bool := do
+@[noinline] private def isAnyKw (kws : List String) (off : Nat := 0) : P Bool := do
+  return (← get).isAnyKw kws off
+
+@[noinline] private def isAnySym (syms : List String) (off : Nat := 0) : P Bool := do
+  return (← get).isAnySym syms off
+
+@[noinline] private def eatKw (kw : String) : P Bool := do
   if ← isKw kw then let _ ← advance; pure true else pure false
 
-private def expectKw (kw : String) : P Unit := do
+@[noinline] private def eatAnyKw (kws : List String) : P Bool := do
+  if ← isAnyKw kws then let _ ← advance; pure true else pure false
+
+@[noinline] private def expectKw (kw : String) : P Unit := do
   if !(← eatKw kw) then fail s!"expected keyword '{kw}'"
 
-private def eatSym (s : String) : P Bool := do
+@[noinline] private def eatSym (s : String) : P Bool := do
   if ← isSym s then let _ ← advance; pure true else pure false
 
-private def expectSym (s : String) : P Unit := do
+@[noinline] private def expectSym (s : String) : P Unit := do
   if !(← eatSym s) then fail s!"expected '{s}'"
+
+@[noinline] private def skipBalancedParens : P Unit := do
+  let mut depth : Nat := 1
+  while depth > 0 && (← peek).kind != .eof do
+    let tk ← advance
+    if tk.kind == .sym && tk.text == "(" then depth := depth + 1
+    else if tk.kind == .sym && tk.text == ")" then depth := depth - 1
 
 private def collectHints : P (List QueryHint) := do
   let mut acc : List QueryHint := []
@@ -653,6 +685,17 @@ private def expectTypeGt : P Unit := do
   else
     fail s!"expected '>'"
 
+private def parseOptParen1 (ty : SqlType) : P SqlType := do
+  if ← eatSym "(" then do let _ ← advance; expectSym ")"
+  pure ty
+
+private def parseOptParen2 (ty : SqlType) : P SqlType := do
+  if ← eatSym "(" then
+    let _ ← advance
+    if ← eatSym "," then let _ ← advance
+    expectSym ")"
+  pure ty
+
 mutual
 private partial def parseSqlType : P SqlType := do
   let base ← parseSqlTypeBase
@@ -692,42 +735,24 @@ private partial def parseSqlTypeBase : P SqlType := do
   if t.kind != .word && t.kind != .qident then
     fail "expected SQL type name"
   let u := t.text.toUpper
-  match u with
-  | "BOOL" | "BOOLEAN" => pure .boolean
-  | "TINYINT" | "BYTE" | "UINT8" =>
-    if ← eatSym "(" then do let _ ← advance; expectSym ")"
-    pure .tinyint
-  | "SMALLINT" | "SHORT" | "INT2" | "INT16" | "UINT16" =>
-    if ← eatSym "(" then do let _ ← advance; expectSym ")"
-    pure .smallint
-  | "INT" | "INTEGER" | "INT4" | "INT32" | "UINT32" =>
-    if ← eatSym "(" then do let _ ← advance; expectSym ")"
-    pure .int
-  | "BIGINT" | "LONG" | "INT8" | "INT64" | "UINT64" =>
-    if ← eatSym "(" then do let _ ← advance; expectSym ")"
-    pure .bigint
-  | "SIGNED" | "UNSIGNED" =>
-    let _ := (← eatKw "INTEGER") || (← eatKw "INT")
-    pure .bigint
-  | "FLOAT" | "REAL" | "FLOAT4" | "FLOAT32" =>
-    if ← eatSym "(" then
-      let _ ← advance
-      if ← eatSym "," then let _ ← advance
-      expectSym ")"
-    pure .float
-  | "DOUBLE" | "FLOAT8" | "FLOAT64" =>
+  if u == "BOOL" || u == "BOOLEAN" then return .boolean
+  if ["TINYINT", "BYTE", "UINT8"].contains u then return ← parseOptParen1 .tinyint
+  if ["SMALLINT", "SHORT", "INT2", "INT16", "UINT16"].contains u then return ← parseOptParen1 .smallint
+  if ["INT", "INTEGER", "INT4", "INT32", "UINT32"].contains u then return ← parseOptParen1 .int
+  if ["BIGINT", "LONG", "INT8", "INT64", "UINT64"].contains u then return ← parseOptParen1 .bigint
+  if u == "SIGNED" || u == "UNSIGNED" then
+    let _ ← eatAnyKw ["INTEGER", "INT"]
+    return .bigint
+  if ["FLOAT", "REAL", "FLOAT4", "FLOAT32"].contains u then return ← parseOptParen2 .float
+  if ["DOUBLE", "FLOAT8", "FLOAT64"].contains u then
     let _ ← eatKw "PRECISION"
-    if ← eatSym "(" then
-      let _ ← advance
-      if ← eatSym "," then let _ ← advance
-      expectSym ")"
-    pure .double
-  | "NULLABLE" | "LOWCARDINALITY" =>
+    return ← parseOptParen2 .double
+  if u == "NULLABLE" || u == "LOWCARDINALITY" then
     expectSym "("
     let inner ← parseSqlType
     expectSym ")"
-    pure inner
-  | "DECIMAL" | "NUMERIC" | "DEC" | "NUMBER" | "BIGNUMERIC" =>
+    return inner
+  if ["DECIMAL", "NUMERIC", "DEC", "NUMBER", "BIGNUMERIC"].contains u then
     if ← eatSym "(" then
       let pTok ← advance
       let p := pTok.text.toNat?.getD 10
@@ -735,40 +760,27 @@ private partial def parseSqlTypeBase : P SqlType := do
         let sTok ← advance; pure (sTok.text.toNat?.getD 0)
       else pure 0
       expectSym ")"
-      pure (.decimal p s)
+      return .decimal p s
     else
-      pure (.decimal 10 0)
-  | "STRING" | "TEXT" =>
-    if ← eatSym "(" then
-      let _ ← advance; expectSym ")"
-    pure .string
-  | "VARCHAR" | "CHAR" | "CHARACTER" | "NCHAR" | "NVARCHAR" =>
+      return .decimal 10 0
+  if u == "STRING" || u == "TEXT" then return ← parseOptParen1 .string
+  if ["VARCHAR", "CHAR", "CHARACTER", "NCHAR", "NVARCHAR"].contains u then
     let _ ← eatKw "VARYING"
     if ← eatSym "(" then
-      if ← eatSym ")" then pure (.varchar none)
+      if ← eatSym ")" then return .varchar none
       else
         let isDbl ← eatSym "("
         let nTok ← advance
         if isDbl then expectSym ")"
         expectSym ")"
-        pure (.varchar nTok.text.toNat?)
+        return .varchar nTok.text.toNat?
     else
-      pure (.varchar none)
-  | "BYTES" | "BINARY" | "VARBINARY" | "BYTEA" =>
+      return .varchar none
+  if ["BYTES", "BINARY", "VARBINARY", "BYTEA"].contains u then
     let _ ← eatKw "VARYING"
-    if ← eatSym "(" then
-      let _ ← advance; expectSym ")"
-    pure .bytes
-  | "DATE" | "DATE32" => pure .date
-  | "TIME" =>
-    let p ← if ← eatSym "(" then
-      let _ ← eatSym "-"
-      let n ← advance; expectSym ")"; pure n.text.toNat?
-    else pure none
-    if (← eatKw "WITH") || (← eatKw "WITHOUT") then
-      let _ ← eatKw "TIME"; let _ ← eatKw "ZONE"
-    pure (.time p)
-  | "TIMESTAMP" | "TIMESTAMP_LTZ" | "TIMESTAMP_NTZ" | "TIMESTAMP_TZ" | "TIMESTAMPTZ" | "DATETIME" | "DATETIME64" =>
+    return ← parseOptParen1 .bytes
+  if u == "DATE" || u == "DATE32" then return .date
+  if ["TIMESTAMP", "TIMESTAMP_LTZ", "TIMESTAMP_NTZ", "TIMESTAMP_TZ", "TIMESTAMPTZ", "DATETIME", "DATETIME64"].contains u then
     let p ← if ← eatSym "(" then
       let _ ← eatSym "-"
       let n ← advance
@@ -786,7 +798,16 @@ private partial def parseSqlTypeBase : P SqlType := do
       let _ ← eatKw "TIME"
       let _ ← eatKw "ZONE"
       ltz := false
-    pure (.timestamp p ltz)
+    return .timestamp p ltz
+  match u with
+  | "TIME" =>
+    let p ← if ← eatSym "(" then
+      let _ ← eatSym "-"
+      let n ← advance; expectSym ")"; pure n.text.toNat?
+    else pure none
+    if ← eatAnyKw ["WITH", "WITHOUT"] then
+      let _ ← eatKw "TIME"; let _ ← eatKw "ZONE"
+    pure (.time p)
   | "ARRAY" =>
     if ← eatSym "<" then
       let elem ← parseSqlType
@@ -924,472 +945,16 @@ private def exprAsInterval? : Expr → Option IntervalLit
 
 /-! ## Expression, Relation, and Query Parsers -/
 
-mutual
+private class ParseCtx where
+  expr : P Expr
+  query : P Query
+  relation : P Relation
+  additive : P Expr
 
-private partial def parseExpr : P Expr := do
-  let lhs ← parseOr
-  -- Spark/ClickHouse `x -> body`, ksqlDB `x => body`, and MySQL `@var := expr`
-  if (← eatSym "->") || (← eatSym "=>") || (← eatSym ":=") then
-    let body ← parseExpr
-    pure (.binOp "->" lhs body)
-  else
-    pure lhs
+section WithParse
+variable [ParseCtx]
 
-private partial def parseOr : P Expr := do
-  let mut lhs ← parseAnd
-  while (← eatKw "OR") || (← eatKw "XOR") do
-    let rhs ← parseAnd
-    lhs := .binOp "OR" lhs rhs
-  pure lhs
-
-private partial def parseAnd : P Expr := do
-  let mut lhs ← parseNot
-  while ← eatKw "AND" do
-    let rhs ← parseNot
-    lhs := .binOp "AND" lhs rhs
-  pure lhs
-
-private partial def parseNot : P Expr := do
-  if ← eatKw "NOT" then
-    if ← eatKw "EXISTS" then
-      expectSym "("
-      let q ← parseQuery
-      expectSym ")"
-      return .exists q true
-    let e ← parseNot
-    return .unOp "NOT" e
-  parseComparison
-
-private partial def parseComparison : P Expr := do
-  let mut lhs ← parseAdditive
-  loop lhs
-where
-  loop (lhs : Expr) : P Expr := do
-    if ← eatKw "IS" then
-      let neg ← eatKw "NOT"
-      if ← eatKw "NULL" then
-        loop (.isNull lhs neg)
-      else if ← eatKw "UNKNOWN" then
-        loop (.isNull lhs neg)
-      else if ← eatKw "TRUE" then
-        loop (.isBool lhs true neg)
-      else if ← eatKw "FALSE" then
-        loop (.isBool lhs false neg)
-      else if ← eatKw "DISTINCT" then
-        expectKw "FROM"
-        let rhs ← parseAdditive
-        loop (.isDistinctFrom lhs rhs neg)
-      else if ← eatKw "LABELED" then
-        -- GoogleSQL graph `n IS [NOT] LABELED Account` / `e IS LABELED % | ! %`
-        repeat
-          let _ := (← eatSym "!") || (← eatSym "(")
-          if ← eatSym "%" then pure () else let _ ← parseIdent
-          let _ ← eatSym ")"
-          if !((← eatSym "|") || (← eatSym "&")) then break
-        loop (.isNull lhs neg)
-      else if (← eatKw "SOURCE") || (← eatKw "DESTINATION") then
-        -- GoogleSQL graph `a IS [NOT] SOURCE|DESTINATION OF t`
-        expectKw "OF"
-        let _ ← parsePostfix
-        loop (.isNull lhs neg)
-      else if ← eatKw "JSON" then
-        -- Postgres `x IS [NOT] JSON [VALUE|SCALAR|OBJECT|ARRAY] [[WITH|WITHOUT] UNIQUE KEYS]`
-        let _ := (← eatKw "VALUE") || (← eatKw "SCALAR") || (← eatKw "OBJECT") || (← eatKw "ARRAY")
-        let _ := (← eatKw "WITH") || (← eatKw "WITHOUT")
-        if ← eatKw "UNIQUE" then let _ ← eatKw "KEYS"
-        loop (.isNull lhs neg)
-      else
-        -- SQLite `x IS [NOT] y`
-        let rhs ← parseAdditive
-        loop (.binOp (if neg then "<>" else "=") lhs rhs)
-    else if (← isKw "NOT") && (← isSym "=" 1) then
-      -- Teradata `a NOT= b`
-      let _ ← advance; let _ ← advance
-      let rhs ← parseAdditive
-      loop (.binOp "<>" lhs rhs)
-    else if (← isKw "SOUNDS") && (← isKw "LIKE" 1) then
-      let _ ← advance; let _ ← advance
-      let rhs ← parseAdditive
-      loop (.binOp "LIKE" lhs rhs)
-    else if (← isKw "OVERLAPS") && (← peek 1).kind != .eof && !(← isSym "," 1) && !(← isSym ";" 1) && !(← isSym ")" 1) && !(← isKw "FROM" 1) then
-      let _ ← advance
-      let rhs ← parseAdditive
-      loop (.binOp "OVERLAPS" lhs rhs)
-    else if (← isKw "OPERATOR") && (← isSym "(" 1) then
-      -- Postgres `a OPERATOR(pg_catalog.~) b`
-      let _ ← advance; let _ ← advance
-      let mut depth : Nat := 1
-      while depth > 0 && (← peek).kind != .eof do
-        let tk ← advance
-        if tk.kind == .sym && tk.text == "(" then depth := depth + 1
-        else if tk.kind == .sym && tk.text == ")" then depth := depth - 1
-      let rhs ← parseAdditive
-      loop (.binOp "OPERATOR" lhs rhs)
-    else if (← isKw "NOT") && (← isKw "NULL" 1) then
-      -- SQLite `a NOT NULL`
-      let _ ← advance; let _ ← advance
-      loop (.isNull lhs true)
-    else if (← eatKw "ISNULL") || (← eatKw "NOTNULL") then
-      loop (.isNull lhs false)
-    else
-      let _ ← eatKw "GLOBAL"
-      let neg ← if (← isKw "NOT") &&
-          ((← isKw "IN" 1) || (← isKw "BETWEEN" 1) || (← isKw "LIKE" 1) ||
-           (← isKw "ILIKE" 1) || (← isKw "RLIKE" 1) || (← isKw "REGEXP" 1) || (← isKw "SIMILAR" 1) ||
-           (← isKw "MEMBER" 1) ||
-           (← isKw "MATCH" 1) || (← isKw "MATCH_ANY" 1) || (← isKw "MATCH_ALL" 1) ||
-           (← isKw "MATCH_PHRASE" 1) || (← isKw "MATCH_PHRASE_PREFIX" 1) || (← isKw "MATCH_PHRASE_EDGE" 1) || (← isKw "MATCH_REGEXP" 1)) then
-        let _ ← advance; pure true
-      else pure false
-      if ← eatKw "IN" then
-        if ← eatKw "UNNEST" then
-          expectSym "("
-          let arr ← parseExpr
-          expectSym ")"
-          loop (.inList lhs neg [arr])
-        else if ← eatSym "(" then
-          if (← isKw "SELECT") || (← isKw "WITH") || (← isKw "VALUES") then
-            let q ← parseQuery
-            expectSym ")"
-            loop (.inSubquery lhs neg q)
-          else
-            let mut xs : List Expr := []
-            if !(← isSym ")") then
-              repeat
-                xs := xs ++ [← parseExpr]
-                if !(← eatSym ",") then break
-            expectSym ")"
-            loop (.inList lhs neg xs)
-        else
-          -- ClickHouse `x IN tbl` / `x IN 1 + 2` without parens
-          let rhs ← parseAdditive
-          loop (.inList lhs neg [rhs])
-      else if ← eatKw "BETWEEN" then
-        let _ := (← eatKw "SYMMETRIC") || (← eatKw "ASYMMETRIC")
-        let lo ← parseAdditive
-        while ← eatSym "," do let _ ← parseAdditive
-        expectKw "AND"
-        let hi ← parseAdditive
-        if ← eatKw "EACH" then let _ ← parseAdditive
-        loop (.between lhs lo hi neg)
-      else if ← eatKw "LIKE" then
-        let _ := (← eatKw "ALL") || (← eatKw "ANY") || (← eatKw "SOME")
-        let pat ← if ← eatKw "UNNEST" then do expectSym "("; let a ← parseExpr; expectSym ")"; pure a
-          else parseAdditive
-        if ← eatKw "ESCAPE" then let _ ← parseAdditive
-        loop (.like lhs pat false neg false)
-      else if ← eatKw "ILIKE" then
-        let _ := (← eatKw "ALL") || (← eatKw "ANY") || (← eatKw "SOME")
-        let pat ← if ← eatKw "UNNEST" then do expectSym "("; let a ← parseExpr; expectSym ")"; pure a
-          else parseAdditive
-        if ← eatKw "ESCAPE" then let _ ← parseAdditive
-        loop (.like lhs pat true neg false)
-      else if (← isKw "SIMILAR") && (← isKw "TO" 1) then
-        let _ ← advance; let _ ← advance
-        let pat ← parseAdditive
-        if ← eatKw "ESCAPE" then let _ ← parseAdditive
-        loop (.like lhs pat false neg true)
-      else if (← isKw "MEMBER") && (← isKw "OF" 1) then
-        let _ ← advance; let _ ← advance
-        let rhs ← parseAdditive
-        loop (.binOp "IN" lhs rhs)
-      else if ((← isKw "RLIKE") || (← isKw "REGEXP") ||
-              (← isKw "MATCH") || (← isKw "MATCH_ANY") || (← isKw "MATCH_ALL") ||
-              (← isKw "MATCH_PHRASE") || (← isKw "MATCH_PHRASE_PREFIX") || (← isKw "MATCH_PHRASE_EDGE") || (← isKw "MATCH_REGEXP")) &&
-              (← peek 1).kind != .eof && !(← isSym "," 1) && !(← isSym ";" 1) && !(← isSym ")" 1) && !(← isKw "FROM" 1) then
-        let _ ← advance
-        let pat ← parseAdditive
-        if (← isKw "USING") && (← isKw "ANALYZER" 1) then
-          let _ ← advance; let _ ← advance; let _ ← advance
-        loop (.like lhs pat false neg true)
-      else if neg then
-        fail "unexpected NOT"
-      else
-        let t ← peek
-        if t.kind == .sym && ["=", "==", "<>", "!=", "<=>", "<", "<=", ">", ">=", "~", "~*", "!~", "!~*", "~~", "~~*", "!~~", "!~~*", "&&", "@>", "<@", "^@", "?", "?|", "?&", "@?", "@@", "^=", "-|-", "<->", "<<->>"].contains t.text then
-          let _ ← advance
-          let _ := (← eatKw "ANY") || (← eatKw "ALL") || (← eatKw "SOME")
-          let rhs ← if ← eatKw "UNNEST" then do
-            expectSym "("; let a ← parseExpr; expectSym ")"; pure a
-          else parseAdditive
-          let op := if t.text == "!=" then "<>" else if t.text == "==" then "=" else t.text
-          loop (.binOp op lhs rhs)
-        else if t.kind == .word && ["LT", "LE", "GT", "GE", "EQ", "NE"].contains t.text.toUpper &&
-                (← peek 1).kind != .eof && !(← isSym "," 1) && !(← isSym ";" 1) && !(← isSym ")" 1) && !(← isKw "FROM" 1) then
-          let _ ← advance
-          let rhs ← parseAdditive
-          loop (.binOp t.text.toUpper lhs rhs)
-        else
-          pure lhs
-
-private partial def parseAdditive : P Expr := do
-  let mut lhs ← parseMultiplicative
-  repeat
-    let t ← peek
-    if t.kind == .sym && ["+", "-", "||", "|", "^", "&", "->", "->>", "#>", "#>>", "<<", ">>"].contains t.text &&
-       !(t.text == "|" && (← isSym ">" 1)) &&
-       !(t.text == "->" && ((← isKw "NOT" 1) || (← isKw "CASE" 1) || (← isKw "EXISTS" 1))) then
-      let _ ← advance
-      let rhs ← parseMultiplicative
-      lhs := .binOp t.text lhs rhs
-    else if (← isKw "APPLY") && (← isSym "(" 1) then
-      -- ClickHouse `COLUMNS('.*field') APPLY(toUInt64)`
-      let _ ← advance
-      expectSym "("
-      let _ ← parseExpr
-      expectSym ")"
-    else if (← eatKw "UESCAPE") then
-      let _ ← advance
-    else if (← isKw "AGAINST") && (← isSym "(" 1) then
-      -- MySQL `MATCH(...) AGAINST('abc' IN BOOLEAN MODE)`
-      let _ ← advance; let _ ← advance
-      let mut depth : Nat := 1
-      while depth > 0 && (← peek).kind != .eof do
-        let tk ← advance
-        if tk.kind == .sym && tk.text == "(" then depth := depth + 1
-        else if tk.kind == .sym && tk.text == ")" then depth := depth - 1
-    else if (← eatKw "COLLATE") then
-      -- GoogleSQL / Postgres `expr COLLATE "binary"` or `COLLATE @collation_name`
-      let _ ← eatSym "@"
-      let _ ← advance
-    else if (← eatKw "WATERMARK") then
-      -- Spark 3.5+ Structured Streaming SQL: `FROM tbl WATERMARK ts DELAY OF INTERVAL 5 SECONDS`
-      let _ ← parseIdent
-      expectKw "DELAY"
-      expectKw "OF"
-      let _ ← parseExpr
-    else
-      break
-  pure lhs
-
-private partial def parseMultiplicative : P Expr := do
-  let mut lhs ← parseUnary
-  repeat
-    let t ← peek
-    if t.kind == .sym && (t.text == "*" || t.text == "/" || t.text == "//" ||
-       (t.text == "%" && (← peek 1).kind != .eof && !(← isSym ";" 1) && !(← isSym ")" 1) && !(← isSym "," 1) &&
-        !(← isKw "OFFSET" 1) && !(← isKw "BY" 1) && !(← isKw "WHERE" 1) && !(← isKw "SETTINGS" 1) &&
-        !(← isKw "FORMAT" 1) && !(← isKw "REPEATABLE" 1) && !(← isKw "SEED" 1) && !(← isKw "ORDER" 1) &&
-        !(← isKw "GROUP" 1) && !(← isKw "HAVING" 1) && !(← isKw "LIMIT" 1))) then
-      let _ ← advance
-      let rhs ← parseUnary
-      lhs := .binOp t.text lhs rhs
-    else if ((← isKw "DIV") || (← isKw "MOD")) &&
-            (← peek 1).kind != .eof && !(← isSym "," 1) && !(← isSym ";" 1) && !(← isSym ")" 1) && !(← isKw "FROM" 1) then
-      let _ ← advance
-      let rhs ← parseUnary
-      lhs := .binOp "DIV" lhs rhs
-    else if (← isKw "APPLY") && (← isSym "(" 1) then
-      -- ClickHouse `COLUMNS('.*field') APPLY(toUInt64)`
-      let _ ← advance
-      expectSym "("
-      let _ ← parseExpr
-      expectSym ")"
-    else if (← eatKw "UESCAPE") then
-      let _ ← advance
-    else if (← isKw "AGAINST") && (← isSym "(" 1) then
-      -- MySQL `MATCH(...) AGAINST('abc' IN BOOLEAN MODE)`
-      let _ ← advance; let _ ← advance
-      let mut depth : Nat := 1
-      while depth > 0 && (← peek).kind != .eof do
-        let tk ← advance
-        if tk.kind == .sym && tk.text == "(" then depth := depth + 1
-        else if tk.kind == .sym && tk.text == ")" then depth := depth - 1
-    else if (← eatKw "COLLATE") then
-      -- GoogleSQL / Postgres `expr COLLATE "binary"` or `COLLATE @collation_name`
-      let _ ← eatSym "@"
-      let _ ← advance
-    else if (← eatKw "WATERMARK") then
-      -- Spark 3.5+ Structured Streaming SQL: `FROM tbl WATERMARK ts DELAY OF INTERVAL 5 SECONDS`
-      let _ ← parseIdent
-      expectKw "DELAY"
-      expectKw "OF"
-      let _ ← parseExpr
-    else
-      break
-  pure lhs
-
-private partial def parseUnary : P Expr := do
-  let t ← peek
-  if t.kind == .sym && (t.text == "-" || t.text == "+" || t.text == "~" || t.text == "!" || t.text == "|/" || t.text == "||/" ||
-     (t.text == "@" && ((← isSym "(" 1) || ((← peek 1).kind == .word && (← peek 2).kind == .str)))) then
-    let _ ← advance
-    let e ← parseUnary
-    return .unOp t.text e
-  if (← eatKw "PRIOR") || (← eatKw "CONNECT_BY_ROOT") ||
-     ((← isKw "BINARY") && ((← peek 1).kind == .word || (← peek 1).kind == .str || (← isSym "(" 1))) then
-    if ← isKw "BINARY" then let _ ← advance
-    let e ← parseUnary
-    return .unOp t.text.toUpper e
-  parsePostfix
-
-private partial def parsePostfix : P Expr := do
-  let mut e ← parsePrimary
-  repeat
-    if ← eatSym "::" then
-      let ty ← parseSqlType
-      e := .cast e ty false
-    else if (← isSym ":") && (← isSym "[" 1) then
-      -- Databricks variant path `c1:["foo bar"]`
-      let _ ← advance
-    else if (← isSym ":") && ((← peek 1).kind == .word || (← peek 1).kind == .qident) && !(← isSym "(" 2) &&
-            !(match e with | .lit _ => true | _ => false) &&
-            !((← isKw "TRUE" 1) || (← isKw "FALSE" 1) || (← isKw "NULL" 1)) then
-      -- Snowflake semi-structured path `top:field` / `top:"field"` (not ternary `: TRUE` or literal!)
-      let _ ← advance
-      let tk ← advance
-      e := .fieldAccess e tk.text
-    else if (← isSym "!") && ((← peek 1).kind == .word || (← peek 1).kind == .qident) then
-      -- Snowflake ML/Cortex `model!func(...)`
-      let _ ← advance
-      let tk ← advance
-      if ← isSym "(" then e ← parseFnCall tk.text
-      else e := .fieldAccess e tk.text
-    else if (← isSym "(") && (← isSym "+" 1) && (← isSym ")" 2) then
-      -- Oracle/Snowflake outer join operator `t2.c2 (+)`
-      let _ ← advance; let _ ← advance; let _ ← advance
-    else if (← isSym "?") && (← isSym "::" 1) then
-      -- GoogleSQL safe cast operator `1 ?:: int64`
-      let _ ← advance; let _ ← advance
-      let ty ← parseSqlType
-      e := .cast e ty true
-    else if (← isSym "?") && (← get).dialect == .clickhouse then
-      -- ClickHouse ternary `cond ? a : b` (leave `?` in Postgres as JSONB key-exists operator!)
-      let _ ← advance
-      let tBranch ← parseExpr
-      expectSym ":"
-      let fBranch ← parseExpr
-      e := .caseWhen none [(e, tBranch)] (some fBranch)
-    else if ← eatSym "[" then
-      -- Support empty `[]` (ClickHouse `json.a.b[].c`), subscript `a[i]`, and slice `a[lo:hi:step]` / `a[:-:-1]`
-      if ← eatSym "]" then
-        e := .subscript e (.lit .null)
-      else
-        let idx ← if ← isSym ":" then pure (.lit .null) else parseExpr
-        while ← eatSym ":" do
-          if (← isSym "-") && ((← isSym ":" 1) || (← isSym "]" 1)) then
-            let _ ← advance
-          else if !(← isSym "]") && !(← isSym ":") then
-            let _ ← parseExpr
-        expectSym "]"
-        e := .subscript e idx
-    else if (← peek).kind == .realLit && (← peek).text.startsWith "." then
-      -- BigQuery/ClickHouse `data.144`, `data.144A_FLAG`, `t.1a`, `STRING(data.1e10)`, `(expr).1`
-      let nTok ← advance
-      let mut field := nTok.text.drop 1
-      if (← peek).kind == .word && (← peek).pos == nTok.pos + nTok.text.length then
-        let wTok ← advance
-        field := field ++ wTok.text
-      e := .fieldAccess e field
-    else if ← eatSym "." then
-      if ← eatSym "*" then
-        match e with
-        | .col none tbl => e := .star (some tbl)
-        | _ => e := .star none
-      else if ← eatSym ":" then
-        -- ClickHouse JSON typed path `json.a.:Int64`
-        let ty ← parseSqlType
-        e := .cast e ty false
-      else if ← eatSym "(" then
-        -- GoogleSQL chained call `(val).(safe.sqrt)()`
-        let fn ← parseDottedIdent
-        expectSym ")"
-        if ← isSym "(" then
-          e ← parseFnCall fn
-        else
-          e := .fieldAccess e fn
-      else if (← peek).kind == .intLit then
-        -- ClickHouse tuple positional field `t.1`
-        let n ← advance
-        e := .fieldAccess e n.text
-      else if (← peek).kind == .sym && (← peek).text == "$" then
-        -- Snowflake stage positional column `t.$1`
-        let _ ← advance
-        let n ← advance
-        e := .fieldAccess e ("$" ++ n.text)
-      else if ← eatSym "[" then
-        -- SQLite/T-SQL bracketed field `[a].[b]`
-        let field ← parseIdent
-        expectSym "]"
-        e := .fieldAccess e field
-      else if ← eatSym "^" then
-        -- ClickHouse `col.^nested`
-        let field ← parseIdent
-        e := .fieldAccess e ("^" ++ field)
-      else
-        let field ← parseIdent
-        -- Spark dynamic identifier: `map('a', 1).IDENTIFIER('a')`
-        if field.toUpper == "IDENTIFIER" && (← isSym "(") then
-          expectSym "("
-          let _ ← parseExpr
-          expectSym ")"
-          e := .fieldAccess e field
-        else if (← isSym "(") && !((← isSym "+" 1) && (← isSym ")" 2)) then
-          -- Qualified function call: `default.myDoubleAvg(x)` or chained `a.sqrt()` (not Oracle `(+)`!)
-          let qName := match e with | .col none tbl => s!"{tbl}.{field}" | _ => field
-          e ← parseFnCall qName
-        else match e with
-          | .col none tbl => e := .col (some tbl) field
-          | _ => e := .fieldAccess e field
-    else if (← isSym "(") && ((← isKw "NAMED" 1) || (← isKw "TITLE" 1) || (← isKw "FORMAT" 1) || (← isKw "CASESPECIFIC" 1)) then
-      -- Teradata expression attribute `x (NAMED result)` / `x (TITLE '...')` / `x (FORMAT '...')`
-      let _ ← advance
-      let mut depth : Nat := 1
-      while depth > 0 && (← peek).kind != .eof do
-        let tk ← advance
-        if tk.kind == .sym && tk.text == "(" then depth := depth + 1
-        else if tk.kind == .sym && tk.text == ")" then depth := depth - 1
-    else if ← isSym "(" then
-      -- ClickHouse parametric function call: `quantile(0.5)(a)` / `HISTOGRAM(0.5, 0.6)(x, y)`
-      match e with
-      | .fn fnName _ _ _ _ _ => e ← parseFnCall fnName
-      | _ => break
-    else if (← isKw "AT") && (← isKw "TIME" 1) && (← isKw "ZONE" 2) then
-      let _ ← advance; let _ ← advance; let _ ← advance
-      let tz ← parsePrimary
-      e := .fn "AT_TIME_ZONE" false [e, tz] none [] none
-    else if (← isKw "APPLY") && (← isSym "(" 1) then
-      -- ClickHouse `COLUMNS('.*field') APPLY(toUInt64)`
-      let _ ← advance
-      expectSym "("
-      let _ ← parseExpr
-      expectSym ")"
-    else if (← eatKw "UESCAPE") then
-      let _ ← advance
-    else if (← isKw "AGAINST") && (← isSym "(" 1) then
-      -- MySQL `MATCH(...) AGAINST('abc' IN BOOLEAN MODE)`
-      let _ ← advance; let _ ← advance
-      let mut depth : Nat := 1
-      while depth > 0 && (← peek).kind != .eof do
-        let tk ← advance
-        if tk.kind == .sym && tk.text == "(" then depth := depth + 1
-        else if tk.kind == .sym && tk.text == ")" then depth := depth - 1
-    else if (← eatKw "COLLATE") then
-      -- GoogleSQL / Postgres `expr COLLATE "binary"` or `COLLATE @collation_name`
-      let _ ← eatSym "@"
-      let _ ← advance
-    else if (← peek).kind == .word && isIntervalUnitWord (← peek).text &&
-            ((← isKw "AS" 1) || (← isKw "TO" 1) || (← isSym "," 1) || (← isSym ")" 1) || (← isSym ";" 1) ||
-             (← isSym "=" 1) || (← isSym "<" 1) || (← isSym ">" 1) || (← isSym "<=" 1) || (← isSym ">=" 1) ||
-             (← isSym "<>" 1) || (← isSym "!=" 1) || (← isSym "*" 1) || (← isSym "/" 1) ||
-             (← isSym "+" 1) || (← isSym "-" 1) || (← isKw "FROM" 1) || (← isKw "WHERE" 1) ||
-             (← isKw "AND" 1) || (← isKw "OR" 1) || (← peek 1).kind == .eof) &&
-            (match e with | .binOp "-" _ _ => true | _ => false) then
-      -- ANSI/Calcite/Feldera interval qualifier after subtraction: `(c1 - c2) MONTH`, `(c1 - c2) DAY TO SECOND`
-      let _ ← advance
-      if ← eatKw "TO" then
-        let _ ← advance
-    else if (← eatKw "WATERMARK") then
-      -- Spark 3.5+ Structured Streaming SQL: `FROM tbl WATERMARK ts DELAY OF INTERVAL 5 SECONDS`
-      let _ ← parseIdent
-      expectKw "DELAY"
-      expectKw "OF"
-      let _ ← parseExpr
-    else
-      break
-  pure e
-
-private partial def parseFrameBound : P FrameBound := do
+@[nospecialize, noinline] private partial def parseFrameBound : P FrameBound := do
   if ← eatKw "UNBOUNDED" then
     if ← eatKw "PRECEDING" then pure .unboundedPreceding
     else if ← eatKw "FOLLOWING" then pure .unboundedFollowing
@@ -1409,7 +974,37 @@ private partial def parseFrameBound : P FrameBound := do
     else if ← eatKw "FOLLOWING" then pure (.following txt)
     else fail "expected PRECEDING or FOLLOWING in window frame"
 
-private partial def parseWindowOver : P WindowOver := do
+@[nospecialize, noinline] private partial def parseOrderList : P (List OrderItem) := do
+  let mut items : List OrderItem := []
+  repeat
+    let e ← ParseCtx.expr
+    let dir ← if ← eatKw "DESC" then pure SortDir.desc
+      else let _ ← eatKw "ASC"; pure SortDir.asc
+    let nulls ← (do
+      if ← eatKw "NULLS" then
+        if ← eatKw "FIRST" then pure NullsOrder.first
+        else do expectKw "LAST"; pure NullsOrder.last
+      else pure NullsOrder.default)
+    -- ClickHouse `ORDER BY col WITH FILL [FROM ...] [TO ...] [STEP ...] [STALENESS ...]`
+    if (← isKw "WITH") && (← isKw "FILL" 1) then
+      let _ ← advance; let _ ← advance
+      repeat
+        if (← eatKw "FROM") || (← eatKw "TO") || (← eatKw "STEP") || (← eatKw "STALENESS") then
+          let _ ← ParseCtx.expr
+        else break
+    items := items ++ [{ expr := e, dir, nulls }]
+    if !(← eatSym ",") then break
+  -- ClickHouse `INTERPOLATE [(col [AS expr], ...)]`
+  if ← eatKw "INTERPOLATE" then
+    if ← eatSym "(" then
+      let mut depth : Nat := 1
+      while depth > 0 && (← peek).kind != .eof do
+        let tk ← advance
+        if tk.kind == .sym && tk.text == "(" then depth := depth + 1
+        else if tk.kind == .sym && tk.text == ")" then depth := depth - 1
+  pure items
+
+@[nospecialize, noinline] private partial def parseWindowOver : P WindowOver := do
   if ← eatSym "(" then
     let mut wName : Option String := none
     if !(← isKw "PARTITION") && !(← isKw "ORDER") && !(← isKw "ROWS") && !(← isKw "RANGE") && !(← isKw "GROUPS") && !(← isSym ")") then
@@ -1418,7 +1013,7 @@ private partial def parseWindowOver : P WindowOver := do
     if ← eatKw "PARTITION" then
       expectKw "BY"
       repeat
-        partBy := partBy ++ [← parseExpr]
+        partBy := partBy ++ [← ParseCtx.expr]
         if !(← eatSym ",") then break
     let mut ordBy : List OrderItem := []
     if ← eatKw "ORDER" then
@@ -1448,499 +1043,19 @@ private partial def parseWindowOver : P WindowOver := do
     let wName ← parseIdent
     pure { windowName? := some wName }
 
-private partial def parseOrderList : P (List OrderItem) := do
-  let mut items : List OrderItem := []
-  repeat
-    let e ← parseExpr
-    let dir ← if ← eatKw "DESC" then pure SortDir.desc
-      else let _ ← eatKw "ASC"; pure SortDir.asc
-    let nulls ← (do
-      if ← eatKw "NULLS" then
-        if ← eatKw "FIRST" then pure NullsOrder.first
-        else do expectKw "LAST"; pure NullsOrder.last
-      else pure NullsOrder.default)
-    -- ClickHouse `ORDER BY col WITH FILL [FROM ...] [TO ...] [STEP ...] [STALENESS ...]`
-    if (← isKw "WITH") && (← isKw "FILL" 1) then
-      let _ ← advance; let _ ← advance
-      repeat
-        if (← eatKw "FROM") || (← eatKw "TO") || (← eatKw "STEP") || (← eatKw "STALENESS") then
-          let _ ← parseExpr
-        else break
-    items := items ++ [{ expr := e, dir, nulls }]
-    if !(← eatSym ",") then break
-  -- ClickHouse `INTERPOLATE [(col [AS expr], ...)]`
-  if ← eatKw "INTERPOLATE" then
-    if ← eatSym "(" then
-      let mut depth : Nat := 1
-      while depth > 0 && (← peek).kind != .eof do
-        let tk ← advance
-        if tk.kind == .sym && tk.text == "(" then depth := depth + 1
-        else if tk.kind == .sym && tk.text == ")" then depth := depth - 1
-  pure items
+@[nospecialize, noinline] private partial def parseOptionalFilter : P (Option Expr) := do
+  if ← eatKw "FILTER" then
+    expectSym "("
+    let _ ← eatKw "WHERE"
+    let e ← ParseCtx.expr
+    expectSym ")"
+    pure (some e)
+  else
+    pure none
 
-private partial def parsePrimary : P Expr := do
-  let t ← peek
-  match t.kind with
-  | .str =>
-    let _ ← advance
-    let mut s := t.text
-    -- Adjacent string literals: `'first' 'second'` or Spark `'hello' " " 'lee'`
-    repeat
-      if (← peek).kind == .str then
-        let next ← advance
-        s := s ++ next.text
-      else if (← peek).kind == .qident && (← peek 1).kind == .str then
-        let next ← advance
-        s := s ++ next.text
-      else break
-    pure (.lit (.string s))
-  | .intLit =>
-    let _ ← advance
-    pure (.lit (.int (t.text.toInt?.getD 0)))
-  | .realLit =>
-    let _ ← advance
-    pure (.lit (.float t.text))
-  | .sym =>
-    if t.text == "*" then
-      let _ ← advance
-      -- DuckDB `*COLUMNS(*)` unpack
-      if ← isKw "COLUMNS" then
-        let c ← parsePrimary
-        pure c
-      else
-        pure (.star none)
-    else if t.text == "#" && (← peek 1).kind == .intLit then
-      -- DuckDB positional column reference `#1`, `#2`
-      let _ ← advance
-      let n ← advance
-      pure (.col none ("#" ++ n.text))
-    else if t.text == ":" && ((← peek 1).kind == .intLit || (← peek 1).kind == .word) then
-      -- Snowflake/Oracle positional bind `:1` / `:name`
-      let _ ← advance
-      let nxt ← advance
-      pure (.col none (":" ++ nxt.text))
-    else if t.text == "?" then
-      -- Positional JDBC/Snowflake bind parameter `?`
-      let _ ← advance
-      pure (.col none "?")
-    else if t.text == "%" && (← peek 1).kind == .word then
-      -- Postgres/psycopg2 `%s` placeholder
-      let _ ← advance; let w ← advance
-      pure (.col none ("%" ++ w.text))
-    else if t.text == "%" && (← isSym "(" 1) then
-      -- Postgres/psycopg2 `%(id_param)s` placeholder
-      let _ ← advance; let _ ← advance
-      let mut depth : Nat := 1
-      while depth > 0 && (← peek).kind != .eof do
-        let tk ← advance
-        if tk.kind == .sym && tk.text == "(" then depth := depth + 1
-        else if tk.kind == .sym && tk.text == ")" then depth := depth - 1
-      if (← peek).kind == .word then let _ ← advance
-      pure (.col none "%(param)s")
-    else if t.text == "[" && (← peek 1).kind == .word && (← isSym "]" 2) &&
-            ((← isSym "." 3) || (← isKw "AS" 3) || (← isSym ")" 3) || (← isSym "," 3)) then
-      -- SQLite/T-SQL bracketed identifier `[a].[b]`
-      let _ ← advance; let w ← advance; expectSym "]"
-      pure (.col none w.text)
-    else if t.text == "[" then
-      -- Bare array literal `[1, 2, 3]` or DuckDB list comprehension `[expr FOR x [, i] IN iter [IF cond]]`
-      let _ ← advance
-      let mut xs : List Expr := []
-      if !(← isSym "]") then
-        let first ← parseExpr
-        if ← eatKw "FOR" then
-          repeat
-            let _ ← parseIdent
-            if !(← eatSym ",") then break
-          expectKw "IN"
-          let _ ← parseExpr
-          if ← eatKw "IF" then let _ ← parseExpr
-          xs := [first]
-        else
-          xs := [first]
-          while ← eatSym "," do
-            if ← isSym "]" then break
-            xs := xs ++ [← parseExpr]
-      expectSym "]"
-      pure (.arrayLit xs)
-    else if t.text == "{" then
-      -- Struct / Map literal `{'a': 1, 'b': 2}` / `{* EXCLUDE (c)}` / ODBC `{ fn CONVERT(...) }` / `{}`
-      let _ ← advance
-      if ← eatKw "FN" then
-        let fnE ← parseExpr
-        expectSym "}"
-        pure fnE
-      else
-        let mut xs : List Expr := []
-        if !(← isSym "}") then
-          repeat
-            let k ← parseExpr
-            if (← eatKw "EXCLUDE") || (← eatKw "EXCEPT") || (← eatKw "REPLACE") then
-              if ← eatSym "(" then
-                let mut depth : Nat := 1
-                while depth > 0 && (← peek).kind != .eof do
-                  let tk ← advance
-                  if tk.kind == .sym && tk.text == "(" then depth := depth + 1
-                  else if tk.kind == .sym && tk.text == ")" then depth := depth - 1
-              else let _ ← parseIdent
-            if ← eatSym ":" then
-              let v ← parseExpr
-              xs := xs ++ [k, v]
-            else
-              xs := xs ++ [k]
-            if !(← eatSym ",") then break
-            if ← isSym "}" then break
-        expectSym "}"
-        pure (.mapLit xs)
-    else if t.text == "$" && (← isSym "{" 1) then
-      -- Databricks `${var}` variable substitution
-      let _ ← advance; let _ ← advance
-      let mut depth : Nat := 1
-      while depth > 0 && (← peek).kind != .eof do
-        let tk ← advance
-        if tk.kind == .sym && tk.text == "{" then depth := depth + 1
-        else if tk.kind == .sym && tk.text == "}" then depth := depth - 1
-      pure (.col none "${var}")
-    else if t.text == "$" || t.text == "@" || t.text == "@@" then
-      -- Query parameters `$1`, `$var`, `$"var"`, `@param`, `@@sysvar`
-      let _ ← advance
-      let nxt ← peek
-      if nxt.kind == .word || nxt.kind == .qident || nxt.kind == .intLit then
-        let _ ← advance
-        pure (.col none (t.text ++ nxt.text))
-      else if t.text.startsWith "_" && (← peek).kind == .str then
-        -- MySQL charset introducer `_utf8mb4 'hola'` / `_latin1 x'...'`
-        let s ← advance
-        pure (.lit (.string s.text))
-      else
-        pure (.col none t.text)
-    else if t.text == "(" then
-      let _ ← advance
-      if ← eatSym ")" then
-        pure (.tuple [])
-      else if (← isKw "SELECT") || (← isKw "WITH") || (← isKw "VALUES") || (← isKw "FROM") then
-        let q ← parseQuery
-        expectSym ")"
-        pure (.subquery q)
-      else
-        let e ← parseExpr
-        let _ ← if ← eatKw "AS" then do let _ ← parseIdent; pure true else pure false
-        if ← eatSym "," then
-          let mut xs := [e]
-          repeat
-            let item ← parseExpr
-            let _ ← if ← eatKw "AS" then do let _ ← parseIdent; pure true else pure false
-            xs := xs ++ [item]
-            if !(← eatSym ",") then break
-          expectSym ")"
-          pure (.tuple xs)
-        else
-          expectSym ")"
-          pure e
-    else
-      fail s!"unexpected symbol '{t.text}' in expression"
-  | .qident =>
-    let _ ← advance
-    if t.text.toUpper == "IDENTIFIER" && (← isSym "(") then
-      expectSym "("
-      let _ ← parseExpr
-      expectSym ")"
-      if ← isSym "(" then parseFnCall t.text
-      else pure (.col none t.text)
-    else if ← isSym "(" then parseFnCall t.text
-    else pure (.col none t.text)
-  | .word =>
-    let u := t.text.toUpper
-    match u with
-    | "WITH" =>
-      -- GoogleSQL inline `WITH(a AS expr, b AS expr, body_expr)`
-      if ← isSym "(" 1 then
-        let _ ← advance
-        expectSym "("
-        let mut lastE : Expr := .lit .null
-        if !(← isSym ")") then
-          repeat
-            if ((← peek).kind == .word || (← peek).kind == .qident) && (← isKw "AS" 1) then
-              let _ ← advance; let _ ← advance
-              lastE ← parseExpr
-            else
-              lastE ← parseExpr
-            if !(← eatSym ",") then break
-            if ← isSym ")" then break
-        expectSym ")"
-        pure lastE
-      else
-        let _ ← advance
-        pure (.col none t.text)
-    | "LAMBDA" =>
-      -- DuckDB / Polars `LAMBDA x : body` or `LAMBDA x, y : body`
-      let _ ← advance
-      let mut params : List Expr := []
-      repeat
-        params := params ++ [.col none (← parseIdent)]
-        if !(← eatSym ",") then break
-      expectSym ":"
-      let body ← parseExpr
-      pure (.fn "LAMBDA" false (params ++ [body]) none [] none)
-    | "NEW" =>
-      -- GoogleSQL `NEW proto_type(...)` or `NEW proto_type { k: v ... }`
-      let _ ← advance
-      let tn ← parseDottedIdent
-      if ← isSym "(" then parseFnCall tn
-      else if ← eatSym "{" then
-        let mut depth : Nat := 1
-        while depth > 0 && (← peek).kind != .eof do
-          let tk ← advance
-          if tk.kind == .sym && tk.text == "{" then depth := depth + 1
-          else if tk.kind == .sym && tk.text == "}" then depth := depth - 1
-        pure (.mapLit [])
-      else pure (.col none tn)
-    | "NULL" => let _ ← advance; pure (.lit .null)
-    | "TRUE" => let _ ← advance; pure (.lit (.bool true))
-    | "FALSE" => let _ ← advance; pure (.lit (.bool false))
-    | "INTERVAL" =>
-      if (← isKw "ROWS" 1) || (← isKw "RANGE" 1) || (← isKw "GROUPS" 1) || (← isKw "ASC" 1) || (← isKw "DESC" 1) ||
-         (← isSym "," 1) || (← isSym ")" 1) || (← isSym ";" 1) || (← peek 1).kind == .eof then
-        let _ ← advance; pure (.col none t.text)
-      else
-        let _ ← advance
-        parseIntervalAfterKw
-    | "TIMESTAMP" | "TIMESTAMP_NTZ" | "TIMESTAMP_LTZ" | "TIMESTAMPTZ" | "DATE" | "TIME" | "DATETIME" | "NUMERIC" | "DECIMAL" | "BIGNUMERIC" | "JSON" | "POINT" | "BOX" | "LINE" | "POLYGON" | "CIRCLE" | "INET" | "CIDR" | "UUID" =>
-      if (u == "TIMESTAMP" || u == "TIME") && ((← isKw "WITH" 1) || (← isKw "WITHOUT" 1)) && (← isKw "TIME" 2) && (← isKw "ZONE" 3) &&
-         ((← peek 4).kind == .str || (← peek 4).kind == .qident) then
-        let _ ← advance; let isWith ← eatKw "WITH"; let _ ← eatKw "WITHOUT"; let _ ← advance; let _ ← advance
-        let sTok ← advance
-        let ty := if u == "TIME" then SqlType.time none else SqlType.timestamp none isWith
-        pure (.cast (.lit (.string sTok.text)) ty false)
-      else if (← peek 1).kind == .str || (← peek 1).kind == .qident then
-        let _ ← advance
-        let sTok ← advance
-        let ty := match u with
-          | "DATE" => SqlType.date
-          | "TIME" => SqlType.time none
-          | "TIMESTAMP_LTZ" => SqlType.timestamp none true
-          | "NUMERIC" | "BIGNUMERIC" => SqlType.decimal 38 9
-          | "JSON" => SqlType.raw "JSON"
-          | _ => SqlType.timestamp none false
-        pure (.cast (.lit (.string sTok.text)) ty false)
-      else
-        let _ ← advance
-        if ← isSym "(" then parseFnCall t.text
-        else pure (.col none t.text)
-    | "RANGE" =>
-      let _ ← advance
-      if ← eatSym "<" then
-        let inner ← parseSqlType
-        expectTypeGt
-        if (← peek).kind == .str || (← peek).kind == .qident then
-          let sTok ← advance
-          pure (.cast (.lit (.string sTok.text)) (.raw s!"RANGE<{reprStr inner}>") false)
-        else
-          pure (.col none "RANGE")
-      else if ← isSym "(" then parseFnCall "RANGE"
-      else pure (.col none t.text)
-    | "CASE" =>
-      let _ ← advance
-      let scrut? ← if ← isKw "WHEN" then pure none else some <$> parseExpr
-      let mut arms : List (Expr × Expr) := []
-      while ← eatKw "WHEN" do
-        let c ← parseExpr
-        expectKw "THEN"
-        let r ← parseExpr
-        arms := arms ++ [(c, r)]
-      let els? ← if ← eatKw "ELSE" then some <$> parseExpr else pure none
-      expectKw "END"
-      pure (.caseWhen scrut? arms els?)
-    | "EXISTS" =>
-      let _ ← advance
-      if (← isSym "(") && ((← isKw "SELECT" 1) || (← isKw "WITH" 1) || (← isKw "VALUES" 1)) then
-        expectSym "("
-        let q ← parseQuery
-        expectSym ")"
-        pure (.exists q false)
-      else if ← isSym "(" then
-        -- Spark higher-order `exists(array, x -> pred)`
-        parseFnCall "EXISTS"
-      else if t.text.startsWith "_" && (← peek).kind == .str then
-        -- MySQL charset introducer `_utf8mb4 'hola'` / `_latin1 x'...'`
-        let s ← advance
-        pure (.lit (.string s.text))
-      else
-        pure (.col none t.text)
-    | "CAST" | "TRY_CAST" | "SAFE_CAST" | "TRYCAST" =>
-      let isTry := u == "TRY_CAST" || u == "SAFE_CAST" || u == "TRYCAST"
-      let _ ← advance
-      expectSym "("
-      let e ← parseExpr
-      if ← eatSym "," then
-        -- ClickHouse 2-arg `CAST(expr, 'TypeName')`
-        let tyExpr ← parseExpr
-        expectSym ")"
-        let tyName := match tyExpr with | .lit (.string s) => s | _ => "TEXT"
-        pure (.cast e (.raw tyName) isTry)
-      else
-        expectKw "AS"
-        if ← eatKw "FORMAT" then
-          -- Teradata `CAST('1992-01' AS FORMAT 'YYYY-DD')`
-          let _ ← parseExpr
-          expectSym ")"
-          pure (.cast e (.raw "FORMAT") isTry)
-        else
-          let ty ← parseSqlType
-          -- Optional Snowflake `RENAME FIELDS` / `ADD FIELDS` and BigQuery/Polars `FORMAT '...' [AT TIME ZONE '...']`
-          if (← isKw "RENAME") || (← isKw "ADD") then
-            if ← isKw "FIELDS" 1 then let _ ← advance; let _ ← advance
-          if ← eatKw "FORMAT" then
-            let _ ← parseExpr
-            if ← eatKw "AT" then
-              let _ ← eatKw "TIME"; let _ ← eatKw "ZONE"; let _ ← parseExpr
-          expectSym ")"
-          pure (.cast e ty isTry)
-    | "EXTRACT" =>
-      let _ ← advance
-      expectSym "("
-      if (← peek).kind == .str then
-        -- Spark 2-arg form `extract('year', ts)`
-        let fExpr ← parseExpr
-        expectSym ","
-        let e ← parseExpr
-        expectSym ")"
-        pure (.fn "EXTRACT" false [fExpr, e] none [] none)
-      else
-        let field ← parseIdent
-        if ← eatSym "," then
-          -- ClickHouse 2-arg `extract(haystack, pattern)`
-          let pat ← parseExpr
-          expectSym ")"
-          pure (.fn "EXTRACT" false [.col none field, pat] none [] none)
-        else
-          -- BigQuery `EXTRACT(WEEK(THURSDAY) FROM d)`
-          if ← eatSym "(" then
-            let _ ← parseIdent
-            expectSym ")"
-          expectKw "FROM"
-          let e ← parseExpr
-          expectSym ")"
-          pure (.fn "EXTRACT" false [.lit (.string field.toUpper), e] none [] none)
-    | "IDENTIFIER" =>
-      let name ← parseIdent
-      if ← isSym "(" then parseFnCall name
-      else pure (.col none name)
-    | "ARRAY" | "LIST" | "MULTISET" =>
-      let _ ← advance
-      if ← eatSym "<" then
-        let _ ← parseSqlType
-        expectTypeGt
-      if ← eatSym "[" then
-        let mut xs : List Expr := []
-        if !(← isSym "]") then
-          repeat
-            xs := xs ++ [← parseExpr]
-            if !(← eatSym ",") then break
-            if ← isSym "]" then break
-        expectSym "]"
-        pure (.arrayLit xs)
-      else if (← isSym "(") && ((← isKw "SELECT" 1) || (← isKw "WITH" 1)) then
-        -- BigQuery / GoogleSQL `ARRAY(SELECT ...)`
-        expectSym "("
-        let q ← parseQuery
-        expectSym ")"
-        pure (.fn u false [.subquery q] none [] none)
-      else if ← isSym "(" then
-        parseFnCall u
-      else if t.text.startsWith "_" && (← peek).kind == .str then
-        -- MySQL charset introducer `_utf8mb4 'hola'` / `_latin1 x'...'`
-        let s ← advance
-        pure (.lit (.string s.text))
-      else
-        pure (.col none t.text)
-    | "STRUCT" =>
-      let _ ← advance
-      if ← eatSym "<>" then pure ()
-      else if ← eatSym "<" then
-        let mut depth : Nat := 1
-        while depth > 0 && (← peek).kind != .eof do
-          let tk ← advance
-          if tk.kind == .sym && tk.text == "<" then depth := depth + 1
-          else if tk.kind == .sym && tk.text == ">" then depth := depth - 1
-      if ← isSym "(" then
-        parseFnCall "STRUCT"
-      else if ← eatSym "{" then
-        -- GoogleSQL `STRUCT{f1: expr, f2: expr}`
-        let mut depth : Nat := 1
-        while depth > 0 && (← peek).kind != .eof do
-          let tk ← advance
-          if tk.kind == .sym && tk.text == "{" then depth := depth + 1
-          else if tk.kind == .sym && tk.text == "}" then depth := depth - 1
-        pure (.mapLit [])
-      else if t.text.startsWith "_" && (← peek).kind == .str then
-        -- MySQL charset introducer `_utf8mb4 'hola'` / `_latin1 x'...'`
-        let s ← advance
-        pure (.lit (.string s.text))
-      else
-        pure (.col none t.text)
-    | "MAP" =>
-      let _ ← advance
-      if ← eatSym "[" then
-        let mut xs : List Expr := []
-        if !(← isSym "]") then
-          repeat
-            xs := xs ++ [← parseExpr]
-            if !(← eatSym ",") then break
-        expectSym "]"
-        pure (.mapLit xs)
-      else if ← eatSym "{" then
-        let mut xs : List Expr := []
-        if !(← isSym "}") then
-          repeat
-            let k ← parseExpr
-            if ← eatSym ":" then
-              let v ← parseExpr
-              xs := xs ++ [k, v]
-            else
-              xs := xs ++ [k]
-            if !(← eatSym ",") then break
-            if ← isSym "}" then break
-        expectSym "}"
-        pure (.mapLit xs)
-      else if ← isSym "(" then
-        parseFnCall "MAP"
-      else if t.text.startsWith "_" && (← peek).kind == .str then
-        -- MySQL charset introducer `_utf8mb4 'hola'` / `_latin1 x'...'`
-        let s ← advance
-        pure (.lit (.string s.text))
-      else
-        pure (.col none t.text)
-    | "CURRENT_TIMESTAMP" | "CURRENT_DATE" | "LOCALTIMESTAMP" =>
-      let _ ← advance
-      if ← eatSym "(" then
-        let mut args : List Expr := []
-        if !(← isSym ")") then
-          repeat
-            args := args ++ [← parseExpr]
-            if !(← eatSym ",") then break
-        expectSym ")"
-        pure (.fn u false args none [] none)
-      else
-        pure (.fn u false [] none [] none)
-    | "APPROXIMATE" =>
-      -- Redshift `SELECT APPROXIMATE COUNT(DISTINCT y)`
-      let _ ← advance
-      parsePrimary
-    | _ =>
-      let _ ← advance
-      if (← isSym "(") && !((← isSym "+" 1) && (← isSym ")" 2)) &&
-         !((← isKw "NAMED" 1) || (← isKw "TITLE" 1) || (← isKw "FORMAT" 1) || (← isKw "CASESPECIFIC" 1)) then
-        parseFnCall t.text
-      else if t.text.startsWith "_" && (← peek).kind == .str then
-        -- MySQL charset introducer `_utf8mb4 'hola'` / `_latin1 x'...'`
-        let s ← advance
-        pure (.lit (.string s.text))
-      else
-        pure (.col none t.text)
-  | _ => fail "expected expression"
+-- ### `MATCH_RECOGNIZE` Parser
 
-private partial def parseFnCall (name : String) : P Expr := do
+@[nospecialize, noinline] private partial def parseFnCall (name : String) : P Expr := do
   expectSym "("
   let u := name.toUpper
   -- PROCTIME()
@@ -1953,20 +1068,20 @@ private partial def parseFnCall (name : String) : P Expr := do
     while ← eatSym "," do
       if (← peek 1).kind == .sym && (← peek 1).text == "=>" then
         let _ ← advance; let _ ← advance
-      let _ ← parseExpr
+      let _ ← ParseCtx.expr
     repeat
-      if ← eatKw "WHERE" then let _ ← parseExpr
+      if ← eatKw "WHERE" then let _ ← ParseCtx.expr
       else if ← eatKw "HAVING" then
         let _ := (← eatKw "MAX") || (← eatKw "MIN")
-        let _ ← parseExpr
+        let _ ← ParseCtx.expr
       else if ← eatKw "GROUP" then
         expectKw "BY"
         repeat
-          let _ ← parseExpr
+          let _ ← ParseCtx.expr
           if !(← eatSym ",") then break
       else if ← eatKw "ORDER" then
         expectKw "BY"; let _ ← parseOrderList
-      else if ← eatKw "LIMIT" then let _ ← parseExpr
+      else if ← eatKw "LIMIT" then let _ ← ParseCtx.expr
       else break
     expectSym ")"
     let filter? ← parseOptionalFilter
@@ -1978,27 +1093,27 @@ private partial def parseFnCall (name : String) : P Expr := do
   if !(← isSym ")") then
     -- Special SQL syntax: `FLOOR(x TO DAY)` / `CEIL(x TO HOUR)` and `SUBSTRING(s FROM pos [FOR len])`
     if u == "FLOOR" || u == "CEIL" || u == "CEILING" then
-      let firstArg ← parseExpr
+      let firstArg ← ParseCtx.expr
       if ← eatKw "TO" then
         let unit ← parseIdent
         args := [firstArg, .lit (.string unit.toUpper)]
       else
         args := [firstArg]
         while ← eatSym "," do
-          args := args ++ [← parseExpr]
+          args := args ++ [← ParseCtx.expr]
     else if u == "SUBSTRING" || u == "SUBSTR" || u == "MID" then
-      let firstArg ← parseExpr
+      let firstArg ← ParseCtx.expr
       if (← isKw "FROM") || (← isKw "FOR") then
         let mut extra : List Expr := []
         while (← eatKw "FROM") || (← eatKw "FOR") do
-          extra := extra ++ [← parseExpr]
+          extra := extra ++ [← ParseCtx.expr]
         args := firstArg :: extra
       else
         args := [firstArg]
         while ← eatSym "," do
-          args := args ++ [← parseExpr]
+          args := args ++ [← ParseCtx.expr]
     else if u == "CONVERT" then
-      let firstArg ← parseExpr
+      let firstArg ← ParseCtx.expr
       if ← eatSym "," then
         -- Probe MySQL `CONVERT(expr, TYPE)` vs Postgres `CONVERT(bytes, 'LATIN1', 'UTF8')`
         let savedSt ← get
@@ -2011,9 +1126,9 @@ private partial def parseFnCall (name : String) : P Expr := do
         | .ok (_, st') => set st'; args := [firstArg]
         | .error _ =>
           set savedSt
-          args := [firstArg, ← parseExpr]
+          args := [firstArg, ← ParseCtx.expr]
           while ← eatSym "," do
-            args := args ++ [← parseExpr]
+            args := args ++ [← ParseCtx.expr]
       else if ← eatKw "USING" then
         let _ ← parseIdent
         args := [firstArg]
@@ -2022,47 +1137,47 @@ private partial def parseFnCall (name : String) : P Expr := do
     else if u == "TRIM" then
       let _ := (← eatKw "BOTH") || (← eatKw "LEADING") || (← eatKw "TRAILING")
       if ← eatKw "FROM" then
-        args := [← parseExpr]
+        args := [← ParseCtx.expr]
       else
-        let firstArg ← parseExpr
+        let firstArg ← ParseCtx.expr
         if ← eatKw "FROM" then
-          let target ← parseExpr
+          let target ← ParseCtx.expr
           args := [target, firstArg]
         else
           args := [firstArg]
           while ← eatSym "," do
-            args := args ++ [← parseExpr]
+            args := args ++ [← ParseCtx.expr]
     else if u == "POSITION" then
-      let sub ← parseAdditive
+      let sub ← ParseCtx.additive
       if ← eatKw "IN" then
-        let target ← parseExpr
+        let target ← ParseCtx.expr
         args := [sub, target]
       else
         args := [sub]
         while ← eatSym "," do
-          args := args ++ [← parseExpr]
+          args := args ++ [← ParseCtx.expr]
     else if u == "OVERLAY" then
-      let s ← parseExpr
+      let s ← ParseCtx.expr
       if ← eatKw "PLACING" then
-        let r ← parseExpr
+        let r ← ParseCtx.expr
         expectKw "FROM"
-        let p ← parseExpr
+        let p ← ParseCtx.expr
         if ← eatKw "FOR" then
-          let l ← parseExpr
+          let l ← ParseCtx.expr
           args := [s, r, p, l]
         else
           args := [s, r, p]
       else
         args := [s]
         while ← eatSym "," do
-          args := args ++ [← parseExpr]
+          args := args ++ [← ParseCtx.expr]
     else
       -- Handle leading `ORDER BY` or `WHERE` inside empty-arg aggregate/window fn like `CUME_DIST(ORDER BY foo)` / `CountStar(WHERE x = 1)`
       if ← eatKw "ORDER" then
         expectKw "BY"
         ordBy ← parseOrderList
       else if ← eatKw "WHERE" then
-        let _ ← parseExpr
+        let _ ← ParseCtx.expr
       else
         repeat
           if ← eatSym "," then continue
@@ -2081,7 +1196,7 @@ private partial def parseFnCall (name : String) : P Expr := do
               let _ ← advance
               let tArg ← if ← eatSym "(" then
                 if (← isKw "SELECT") || (← isKw "WITH") || (← isKw "VALUES") then
-                  let q ← parseQuery; expectSym ")"; pure (.subquery q)
+                  let q ← ParseCtx.query; expectSym ")"; pure (.subquery q)
                 else
                   let tbl ← parseDottedIdent; expectSym ")"; pure (.col none tbl)
               else
@@ -2122,9 +1237,9 @@ private partial def parseFnCall (name : String) : P Expr := do
               pure (.fn "DESCRIPTOR" false cols none [] none)
             else if (← isKw "SELECT") || (← isKw "WITH") then
               -- Snowflake `parse_json(SELECT '{}')` / `func(SELECT 1, 2)`
-              .subquery <$> parseQuery
+              .subquery <$> ParseCtx.query
             else
-              parseExpr)
+              ParseCtx.expr)
           -- Optional Snowflake/DuckDB `EXCLUDE (...)` / `REPLACE (...)` after `*` / `t.*` inside function calls
           while (← eatKw "EXCLUDE") || (← eatKw "REPLACE") do
             if ← eatSym "(" then
@@ -2137,10 +1252,10 @@ private partial def parseFnCall (name : String) : P Expr := do
           -- Optional Snowflake typed lambda param `transform(x, a int -> a + 1)`
           if (← peek).kind == .word && (← isSym "->" 1) then
             let _ ← advance; let _ ← advance
-            let _ ← parseExpr
+            let _ ← ParseCtx.expr
           -- Optional ksqlDB `MAP(keyExpr := valExpr)` or Postgres `JSON_OBJECTAGG(k: v)` syntax
           if (← eatSym ":=") || (← eatSym ":") then
-            let _ ← parseExpr
+            let _ ← ParseCtx.expr
           if ← eatKw "FORMAT" then
             let _ ← advance
           -- Optional StarRocks/Snowflake `IGNORE|RESPECT NULLS` after individual arg (`LEAD(x IGNORE NULLS, 1, 0)`)
@@ -2162,9 +1277,9 @@ private partial def parseFnCall (name : String) : P Expr := do
           -- Optional GoogleSQL `CLAMPED BETWEEN lo AND hi` and `WITH REPORT(...)`
           if ← eatKw "CLAMPED" then
             expectKw "BETWEEN"
-            let _ ← parseAdditive
+            let _ ← ParseCtx.additive
             expectKw "AND"
-            let _ ← parseAdditive
+            let _ ← ParseCtx.additive
           if (← isKw "WITH") && (← isKw "REPORT" 1) then
             let _ ← advance; let _ ← advance
             if ← eatSym "(" then
@@ -2175,7 +1290,7 @@ private partial def parseFnCall (name : String) : P Expr := do
                 else if tk.kind == .sym && tk.text == ")" then depth := depth - 1
           -- Snowflake `DATE_PART(year FROM expr)` and Calcite/Feldera `FLOOR(ts TO HOUR)`
           if u == "DATE_PART" && (← eatKw "FROM") then
-            let target ← parseExpr
+            let target ← ParseCtx.expr
             args := args ++ [arg, target]
           else if (u == "FLOOR" || u == "CEIL" || u == "CEILING") && (← eatKw "TO") then
             let unit ← parseIdent
@@ -2187,56 +1302,57 @@ private partial def parseFnCall (name : String) : P Expr := do
         -- Optional BigQuery/GoogleSQL aggregate modifiers inside `(...)`:
         -- `IGNORE|RESPECT NULLS`, `WHERE cond`, `HAVING MAX|MIN expr`, `GROUP BY ...`, `ORDER BY ...`, `LIMIT n`
         repeat
-          if (← isKw "IGNORE") || (← isKw "RESPECT") then
-            if ← isKw "NULLS" 1 then let _ ← advance; let _ ← advance
+          let st ← get
+          if st.isAnyKw ["IGNORE", "RESPECT"] then
+            if st.isKw "NULLS" 1 then let _ ← advance; let _ ← advance
             else break
-          else if ← eatKw "WHERE" then
-            let _ ← parseExpr
-          else if ← eatKw "HAVING" then
-            let _ := (← eatKw "MAX") || (← eatKw "MIN")
-            let _ ← parseExpr
-          else if ← eatKw "GROUP" then
-            expectKw "BY"
+          else if st.isKw "WHERE" then
+            let _ ← advance; let _ ← ParseCtx.expr
+          else if st.isKw "HAVING" then
+            let _ ← advance; let _ ← eatAnyKw ["MAX", "MIN"]; let _ ← ParseCtx.expr
+          else if st.isKw "GROUP" then
+            let _ ← advance; expectKw "BY"
             repeat
-              let _ ← parseExpr
+              let _ ← ParseCtx.expr
               if !(← eatSym ",") then break
-          else if ← eatKw "ORDER" then
-            expectKw "BY"
+          else if st.isKw "ORDER" then
+            let _ ← advance; expectKw "BY"
             ordBy ← parseOrderList
-          else if ← eatKw "LIMIT" then
-            let _ ← parseExpr
-          else if ← eatKw "SEPARATOR" then
-            let _ ← parseExpr
-          else if ← eatKw "RETURNING" then
-            let _ ← parseSqlType
+          else if st.isKw "LIMIT" then
+            let _ ← advance; let _ ← ParseCtx.expr
+          else if st.isKw "SEPARATOR" then
+            let _ ← advance; let _ ← ParseCtx.expr
+          else if st.isKw "RETURNING" then
+            let _ ← advance; let _ ← parseSqlType
             if ← eatKw "FORMAT" then
               let _ ← advance
               if ← eatKw "ENCODING" then let _ ← advance
-          else if ← eatKw "FORMAT" then
-            let _ ← advance
+          else if st.isKw "FORMAT" then
+            let _ ← advance; let _ ← advance
             if ← eatKw "ENCODING" then let _ ← advance
-          else if ((← isKw "ABSENT") || (← isKw "NULL")) && (← isKw "ON" 1) then
+          else if st.isAnyKw ["ABSENT", "NULL"] && st.isKw "ON" 1 then
             let _ ← advance; let _ ← advance; let _ ← advance
-          else if ((← isKw "WITH") || (← isKw "WITHOUT")) && (← isKw "UNIQUE" 1) then
+          else if st.isAnyKw ["WITH", "WITHOUT"] && st.isKw "UNIQUE" 1 then
             let _ ← advance; let _ ← advance; let _ ← eatKw "KEYS"
-          else if ← eatKw "USING" then
-            let _ ← parseIdent
-            if (← isKw "WITH") && (← isKw "ERROR" 1) then do let _ ← advance; let _ ← advance
-          else if (← isKw "ON") && ((← isKw "OVERFLOW" 1) || (← isKw "EMPTY" 1) || (← isKw "ERROR" 1)) then
+          else if st.isKw "USING" then
+            let _ ← advance; let _ ← parseIdent
+            let st2 ← get
+            if st2.isKw "WITH" && st2.isKw "ERROR" 1 then do let _ ← advance; let _ ← advance
+          else if st.isKw "ON" && st.isAnyKw ["OVERFLOW", "EMPTY", "ERROR"] 1 then
             let _ ← advance; let _ ← advance
-            while !(← isSym ")") && !(← isSym ",") && !(← isKw "ON") && !(← isKw "RETURNING") && (← peek).kind != .eof do let _ ← advance
-          else if (← isKw "WITH") && ((← isKw "WRAPPER" 1) || (← isKw "ARRAY" 1) || (← isKw "UNCONDITIONAL" 1) || (← isKw "CONDITIONAL" 1) || (← isKw "TIME" 1)) then
-            while !(← isSym ")") && !(← isSym ",") && !(← isKw "ON") && !(← isKw "RETURNING") && (← peek).kind != .eof do let _ ← advance
-          else if (← isKw "WITHOUT") && ((← isKw "WRAPPER" 1) || (← isKw "ARRAY" 1) || (← isKw "CONDITIONAL" 1) || (← isKw "UNCONDITIONAL" 1)) then
-            while !(← isSym ")") && !(← isSym ",") && !(← isKw "ON") && !(← isKw "RETURNING") && (← peek).kind != .eof do let _ ← advance
-          else if ((← isKw "OMIT") || (← isKw "KEEP")) && (← isKw "QUOTES" 1) then
+            while !(← isAnySym [")", ","]) && !(← isAnyKw ["ON", "RETURNING"]) && (← peek).kind != .eof do let _ ← advance
+          else if (st.isKw "WITH" && st.isAnyKw ["WRAPPER", "ARRAY", "UNCONDITIONAL", "CONDITIONAL", "TIME"] 1) ||
+                  (st.isKw "WITHOUT" && st.isAnyKw ["WRAPPER", "ARRAY", "CONDITIONAL", "UNCONDITIONAL"] 1) then
+            while !(← isAnySym [")", ","]) && !(← isAnyKw ["ON", "RETURNING"]) && (← peek).kind != .eof do let _ ← advance
+          else if st.isAnyKw ["OMIT", "KEEP"] && st.isKw "QUOTES" 1 then
             let _ ← advance; let _ ← advance
-            if (← isKw "ON") && (← isKw "SCALAR" 1) then
+            let st2 ← get
+            if st2.isKw "ON" && st2.isKw "SCALAR" 1 then
               let _ ← advance; let _ ← advance; let _ ← eatKw "STRING"
-          else if ((← isKw "NULL") || (← isKw "EMPTY") || (← isKw "ERROR")) && (← isKw "ON" 1) then
+          else if st.isAnyKw ["NULL", "EMPTY", "ERROR"] && st.isKw "ON" 1 then
             let _ ← advance; let _ ← advance; let _ ← advance
-          else if (← isKw "DEFAULT") && !(← isSym ",") && !(← isSym ")") then
-            let _ ← advance; let _ ← parseExpr
+          else if st.isKw "DEFAULT" && !st.isAnySym [",", ")"] then
+            let _ ← advance; let _ ← ParseCtx.expr
           else
             break
   expectSym ")"
@@ -2327,18 +1443,946 @@ private partial def parseFnCall (name : String) : P Expr := do
     | _ => pure ()
   pure (.fn name distinct args filter? ordBy over?)
 
-private partial def parseOptionalFilter : P (Option Expr) := do
-  if ← eatKw "FILTER" then
-    expectSym "("
-    let _ ← eatKw "WHERE"
-    let e ← parseExpr
-    expectSym ")"
-    pure (some e)
+@[nospecialize, noinline] private partial def parsePrimary : P Expr := do
+  let t ← peek
+  match t.kind with
+  | .str =>
+    let _ ← advance
+    let mut s := t.text
+    -- Adjacent string literals: `'first' 'second'` or Spark `'hello' " " 'lee'`
+    repeat
+      if (← peek).kind == .str then
+        let next ← advance
+        s := s ++ next.text
+      else if (← peek).kind == .qident && (← peek 1).kind == .str then
+        let next ← advance
+        s := s ++ next.text
+      else break
+    pure (.lit (.string s))
+  | .intLit =>
+    let _ ← advance
+    pure (.lit (.int (t.text.toInt?.getD 0)))
+  | .realLit =>
+    let _ ← advance
+    pure (.lit (.float t.text))
+  | .sym =>
+    if t.text == "*" then
+      let _ ← advance
+      -- DuckDB `*COLUMNS(*)` unpack
+      if ← isKw "COLUMNS" then
+        let c ← parsePrimary
+        pure c
+      else
+        pure (.star none)
+    else if t.text == "#" && (← peek 1).kind == .intLit then
+      -- DuckDB positional column reference `#1`, `#2`
+      let _ ← advance
+      let n ← advance
+      pure (.col none ("#" ++ n.text))
+    else if t.text == ":" && ((← peek 1).kind == .intLit || (← peek 1).kind == .word) then
+      -- Snowflake/Oracle positional bind `:1` / `:name`
+      let _ ← advance
+      let nxt ← advance
+      pure (.col none (":" ++ nxt.text))
+    else if t.text == "?" then
+      -- Positional JDBC/Snowflake bind parameter `?`
+      let _ ← advance
+      pure (.col none "?")
+    else if t.text == "%" && (← peek 1).kind == .word then
+      -- Postgres/psycopg2 `%s` placeholder
+      let _ ← advance; let w ← advance
+      pure (.col none ("%" ++ w.text))
+    else if t.text == "%" && (← isSym "(" 1) then
+      -- Postgres/psycopg2 `%(id_param)s` placeholder
+      let _ ← advance; let _ ← advance
+      let mut depth : Nat := 1
+      while depth > 0 && (← peek).kind != .eof do
+        let tk ← advance
+        if tk.kind == .sym && tk.text == "(" then depth := depth + 1
+        else if tk.kind == .sym && tk.text == ")" then depth := depth - 1
+      if (← peek).kind == .word then let _ ← advance
+      pure (.col none "%(param)s")
+    else if t.text == "[" && (← peek 1).kind == .word && (← isSym "]" 2) &&
+            ((← isSym "." 3) || (← isKw "AS" 3) || (← isSym ")" 3) || (← isSym "," 3)) then
+      -- SQLite/T-SQL bracketed identifier `[a].[b]`
+      let _ ← advance; let w ← advance; expectSym "]"
+      pure (.col none w.text)
+    else if t.text == "[" then
+      -- Bare array literal `[1, 2, 3]` or DuckDB list comprehension `[expr FOR x [, i] IN iter [IF cond]]`
+      let _ ← advance
+      let mut xs : List Expr := []
+      if !(← isSym "]") then
+        let first ← ParseCtx.expr
+        if ← eatKw "FOR" then
+          repeat
+            let _ ← parseIdent
+            if !(← eatSym ",") then break
+          expectKw "IN"
+          let _ ← ParseCtx.expr
+          if ← eatKw "IF" then let _ ← ParseCtx.expr
+          xs := [first]
+        else
+          xs := [first]
+          while ← eatSym "," do
+            if ← isSym "]" then break
+            xs := xs ++ [← ParseCtx.expr]
+      expectSym "]"
+      pure (.arrayLit xs)
+    else if t.text == "{" then
+      -- Struct / Map literal `{'a': 1, 'b': 2}` / `{* EXCLUDE (c)}` / ODBC `{ fn CONVERT(...) }` / `{}`
+      let _ ← advance
+      if ← eatKw "FN" then
+        let fnE ← ParseCtx.expr
+        expectSym "}"
+        pure fnE
+      else
+        let mut xs : List Expr := []
+        if !(← isSym "}") then
+          repeat
+            let k ← ParseCtx.expr
+            if (← eatKw "EXCLUDE") || (← eatKw "EXCEPT") || (← eatKw "REPLACE") then
+              if ← eatSym "(" then
+                let mut depth : Nat := 1
+                while depth > 0 && (← peek).kind != .eof do
+                  let tk ← advance
+                  if tk.kind == .sym && tk.text == "(" then depth := depth + 1
+                  else if tk.kind == .sym && tk.text == ")" then depth := depth - 1
+              else let _ ← parseIdent
+            if ← eatSym ":" then
+              let v ← ParseCtx.expr
+              xs := xs ++ [k, v]
+            else
+              xs := xs ++ [k]
+            if !(← eatSym ",") then break
+            if ← isSym "}" then break
+        expectSym "}"
+        pure (.mapLit xs)
+    else if t.text == "$" && (← isSym "{" 1) then
+      -- Databricks `${var}` variable substitution
+      let _ ← advance; let _ ← advance
+      let mut depth : Nat := 1
+      while depth > 0 && (← peek).kind != .eof do
+        let tk ← advance
+        if tk.kind == .sym && tk.text == "{" then depth := depth + 1
+        else if tk.kind == .sym && tk.text == "}" then depth := depth - 1
+      pure (.col none "${var}")
+    else if t.text == "$" || t.text == "@" || t.text == "@@" then
+      -- Query parameters `$1`, `$var`, `$"var"`, `@param`, `@@sysvar`
+      let _ ← advance
+      let nxt ← peek
+      if nxt.kind == .word || nxt.kind == .qident || nxt.kind == .intLit then
+        let _ ← advance
+        pure (.col none (t.text ++ nxt.text))
+      else if t.text.startsWith "_" && (← peek).kind == .str then
+        -- MySQL charset introducer `_utf8mb4 'hola'` / `_latin1 x'...'`
+        let s ← advance
+        pure (.lit (.string s.text))
+      else
+        pure (.col none t.text)
+    else if t.text == "(" then
+      let _ ← advance
+      if ← eatSym ")" then
+        pure (.tuple [])
+      else if (← isKw "SELECT") || (← isKw "WITH") || (← isKw "VALUES") || (← isKw "FROM") then
+        let q ← ParseCtx.query
+        expectSym ")"
+        pure (.subquery q)
+      else
+        let e ← ParseCtx.expr
+        let _ ← if ← eatKw "AS" then do let _ ← parseIdent; pure true else pure false
+        if ← eatSym "," then
+          let mut xs := [e]
+          repeat
+            let item ← ParseCtx.expr
+            let _ ← if ← eatKw "AS" then do let _ ← parseIdent; pure true else pure false
+            xs := xs ++ [item]
+            if !(← eatSym ",") then break
+          expectSym ")"
+          pure (.tuple xs)
+        else
+          expectSym ")"
+          pure e
+    else
+      fail s!"unexpected symbol '{t.text}' in expression"
+  | .qident =>
+    let _ ← advance
+    if t.text.toUpper == "IDENTIFIER" && (← isSym "(") then
+      expectSym "("
+      let _ ← ParseCtx.expr
+      expectSym ")"
+      if ← isSym "(" then parseFnCall t.text
+      else pure (.col none t.text)
+    else if ← isSym "(" then parseFnCall t.text
+    else pure (.col none t.text)
+  | .word =>
+    let u := t.text.toUpper
+    if ["TIMESTAMP", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ", "TIMESTAMPTZ", "DATE", "TIME", "DATETIME",
+        "NUMERIC", "DECIMAL", "BIGNUMERIC", "JSON", "POINT", "BOX", "LINE", "POLYGON", "CIRCLE",
+        "INET", "CIDR", "UUID"].contains u then
+      let st ← get
+      let t1 := st.peek 1
+      let t4 := st.peek 4
+      if (u == "TIMESTAMP" || u == "TIME") && st.isAnyKw ["WITH", "WITHOUT"] 1 && st.isKw "TIME" 2 && st.isKw "ZONE" 3 &&
+         (t4.kind == .str || t4.kind == .qident) then
+        let _ ← advance; let isWith ← eatKw "WITH"; let _ ← eatKw "WITHOUT"; let _ ← advance; let _ ← advance
+        let sTok ← advance
+        let ty := if u == "TIME" then SqlType.time none else SqlType.timestamp none isWith
+        return .cast (.lit (.string sTok.text)) ty false
+      else if t1.kind == .str || t1.kind == .qident then
+        let _ ← advance
+        let sTok ← advance
+        let ty := match u with
+          | "DATE" => SqlType.date
+          | "TIME" => SqlType.time none
+          | "TIMESTAMP_LTZ" => SqlType.timestamp none true
+          | "NUMERIC" | "BIGNUMERIC" => SqlType.decimal 38 9
+          | "JSON" => SqlType.raw "JSON"
+          | _ => SqlType.timestamp none false
+        return .cast (.lit (.string sTok.text)) ty false
+      else
+        let _ ← advance
+        if ← isSym "(" then return ← parseFnCall t.text
+        else return .col none t.text
+    match u with
+    | "WITH" =>
+      -- GoogleSQL inline `WITH(a AS expr, b AS expr, body_expr)`
+      if ← isSym "(" 1 then
+        let _ ← advance
+        expectSym "("
+        let mut lastE : Expr := .lit .null
+        if !(← isSym ")") then
+          repeat
+            if ((← peek).kind == .word || (← peek).kind == .qident) && (← isKw "AS" 1) then
+              let _ ← advance; let _ ← advance
+              lastE ← ParseCtx.expr
+            else
+              lastE ← ParseCtx.expr
+            if !(← eatSym ",") then break
+            if ← isSym ")" then break
+        expectSym ")"
+        pure lastE
+      else
+        let _ ← advance
+        pure (.col none t.text)
+    | "LAMBDA" =>
+      -- DuckDB / Polars `LAMBDA x : body` or `LAMBDA x, y : body`
+      let _ ← advance
+      let mut params : List Expr := []
+      repeat
+        params := params ++ [.col none (← parseIdent)]
+        if !(← eatSym ",") then break
+      expectSym ":"
+      let body ← ParseCtx.expr
+      pure (.fn "LAMBDA" false (params ++ [body]) none [] none)
+    | "NEW" =>
+      -- GoogleSQL `NEW proto_type(...)` or `NEW proto_type { k: v ... }`
+      let _ ← advance
+      let tn ← parseDottedIdent
+      if ← isSym "(" then parseFnCall tn
+      else if ← eatSym "{" then
+        let mut depth : Nat := 1
+        while depth > 0 && (← peek).kind != .eof do
+          let tk ← advance
+          if tk.kind == .sym && tk.text == "{" then depth := depth + 1
+          else if tk.kind == .sym && tk.text == "}" then depth := depth - 1
+        pure (.mapLit [])
+      else pure (.col none tn)
+    | "NULL" => let _ ← advance; pure (.lit .null)
+    | "TRUE" => let _ ← advance; pure (.lit (.bool true))
+    | "FALSE" => let _ ← advance; pure (.lit (.bool false))
+    | "INTERVAL" =>
+      let st ← get
+      if st.isAnyKw ["ROWS", "RANGE", "GROUPS", "ASC", "DESC"] 1 ||
+         st.isAnySym [",", ")", ";"] 1 || (st.peek 1).kind == .eof then
+        let _ ← advance; pure (.col none t.text)
+      else
+        let _ ← advance
+        parseIntervalAfterKw
+    | "RANGE" =>
+      let _ ← advance
+      if ← eatSym "<" then
+        let inner ← parseSqlType
+        expectTypeGt
+        if (← peek).kind == .str || (← peek).kind == .qident then
+          let sTok ← advance
+          pure (.cast (.lit (.string sTok.text)) (.raw s!"RANGE<{reprStr inner}>") false)
+        else
+          pure (.col none "RANGE")
+      else if ← isSym "(" then parseFnCall "RANGE"
+      else pure (.col none t.text)
+    | "CASE" =>
+      let _ ← advance
+      let scrut? ← if ← isKw "WHEN" then pure none else some <$> ParseCtx.expr
+      let mut arms : List (Expr × Expr) := []
+      while ← eatKw "WHEN" do
+        let c ← ParseCtx.expr
+        expectKw "THEN"
+        let r ← ParseCtx.expr
+        arms := arms ++ [(c, r)]
+      let els? ← if ← eatKw "ELSE" then some <$> ParseCtx.expr else pure none
+      expectKw "END"
+      pure (.caseWhen scrut? arms els?)
+    | "EXISTS" =>
+      let _ ← advance
+      if (← isSym "(") && ((← isKw "SELECT" 1) || (← isKw "WITH" 1) || (← isKw "VALUES" 1)) then
+        expectSym "("
+        let q ← ParseCtx.query
+        expectSym ")"
+        pure (.exists q false)
+      else if ← isSym "(" then
+        -- Spark higher-order `exists(array, x -> pred)`
+        parseFnCall "EXISTS"
+      else if t.text.startsWith "_" && (← peek).kind == .str then
+        -- MySQL charset introducer `_utf8mb4 'hola'` / `_latin1 x'...'`
+        let s ← advance
+        pure (.lit (.string s.text))
+      else
+        pure (.col none t.text)
+    | "CAST" | "TRY_CAST" | "SAFE_CAST" | "TRYCAST" =>
+      let isTry := u == "TRY_CAST" || u == "SAFE_CAST" || u == "TRYCAST"
+      let _ ← advance
+      expectSym "("
+      let e ← ParseCtx.expr
+      if ← eatSym "," then
+        -- ClickHouse 2-arg `CAST(expr, 'TypeName')`
+        let tyExpr ← ParseCtx.expr
+        expectSym ")"
+        let tyName := match tyExpr with | .lit (.string s) => s | _ => "TEXT"
+        pure (.cast e (.raw tyName) isTry)
+      else
+        expectKw "AS"
+        if ← eatKw "FORMAT" then
+          -- Teradata `CAST('1992-01' AS FORMAT 'YYYY-DD')`
+          let _ ← ParseCtx.expr
+          expectSym ")"
+          pure (.cast e (.raw "FORMAT") isTry)
+        else
+          let ty ← parseSqlType
+          -- Optional Snowflake `RENAME FIELDS` / `ADD FIELDS` and BigQuery/Polars `FORMAT '...' [AT TIME ZONE '...']`
+          if (← isKw "RENAME") || (← isKw "ADD") then
+            if ← isKw "FIELDS" 1 then let _ ← advance; let _ ← advance
+          if ← eatKw "FORMAT" then
+            let _ ← ParseCtx.expr
+            if ← eatKw "AT" then
+              let _ ← eatKw "TIME"; let _ ← eatKw "ZONE"; let _ ← ParseCtx.expr
+          expectSym ")"
+          pure (.cast e ty isTry)
+    | "EXTRACT" =>
+      let _ ← advance
+      expectSym "("
+      if (← peek).kind == .str then
+        -- Spark 2-arg form `extract('year', ts)`
+        let fExpr ← ParseCtx.expr
+        expectSym ","
+        let e ← ParseCtx.expr
+        expectSym ")"
+        pure (.fn "EXTRACT" false [fExpr, e] none [] none)
+      else
+        let field ← parseIdent
+        if ← eatSym "," then
+          -- ClickHouse 2-arg `extract(haystack, pattern)`
+          let pat ← ParseCtx.expr
+          expectSym ")"
+          pure (.fn "EXTRACT" false [.col none field, pat] none [] none)
+        else
+          -- BigQuery `EXTRACT(WEEK(THURSDAY) FROM d)`
+          if ← eatSym "(" then
+            let _ ← parseIdent
+            expectSym ")"
+          expectKw "FROM"
+          let e ← ParseCtx.expr
+          expectSym ")"
+          pure (.fn "EXTRACT" false [.lit (.string field.toUpper), e] none [] none)
+    | "IDENTIFIER" =>
+      let name ← parseIdent
+      if ← isSym "(" then parseFnCall name
+      else pure (.col none name)
+    | "ARRAY" | "LIST" | "MULTISET" =>
+      let _ ← advance
+      if ← eatSym "<" then
+        let _ ← parseSqlType
+        expectTypeGt
+      if ← eatSym "[" then
+        let mut xs : List Expr := []
+        if !(← isSym "]") then
+          repeat
+            xs := xs ++ [← ParseCtx.expr]
+            if !(← eatSym ",") then break
+            if ← isSym "]" then break
+        expectSym "]"
+        pure (.arrayLit xs)
+      else if (← isSym "(") && ((← isKw "SELECT" 1) || (← isKw "WITH" 1)) then
+        -- BigQuery / GoogleSQL `ARRAY(SELECT ...)`
+        expectSym "("
+        let q ← ParseCtx.query
+        expectSym ")"
+        pure (.fn u false [.subquery q] none [] none)
+      else if ← isSym "(" then
+        parseFnCall u
+      else if t.text.startsWith "_" && (← peek).kind == .str then
+        -- MySQL charset introducer `_utf8mb4 'hola'` / `_latin1 x'...'`
+        let s ← advance
+        pure (.lit (.string s.text))
+      else
+        pure (.col none t.text)
+    | "STRUCT" =>
+      let _ ← advance
+      if ← eatSym "<>" then pure ()
+      else if ← eatSym "<" then
+        let mut depth : Nat := 1
+        while depth > 0 && (← peek).kind != .eof do
+          let tk ← advance
+          if tk.kind == .sym && tk.text == "<" then depth := depth + 1
+          else if tk.kind == .sym && tk.text == ">" then depth := depth - 1
+      if ← isSym "(" then
+        parseFnCall "STRUCT"
+      else if ← eatSym "{" then
+        -- GoogleSQL `STRUCT{f1: expr, f2: expr}`
+        let mut depth : Nat := 1
+        while depth > 0 && (← peek).kind != .eof do
+          let tk ← advance
+          if tk.kind == .sym && tk.text == "{" then depth := depth + 1
+          else if tk.kind == .sym && tk.text == "}" then depth := depth - 1
+        pure (.mapLit [])
+      else if t.text.startsWith "_" && (← peek).kind == .str then
+        -- MySQL charset introducer `_utf8mb4 'hola'` / `_latin1 x'...'`
+        let s ← advance
+        pure (.lit (.string s.text))
+      else
+        pure (.col none t.text)
+    | "MAP" =>
+      let _ ← advance
+      if ← eatSym "[" then
+        let mut xs : List Expr := []
+        if !(← isSym "]") then
+          repeat
+            xs := xs ++ [← ParseCtx.expr]
+            if !(← eatSym ",") then break
+        expectSym "]"
+        pure (.mapLit xs)
+      else if ← eatSym "{" then
+        let mut xs : List Expr := []
+        if !(← isSym "}") then
+          repeat
+            let k ← ParseCtx.expr
+            if ← eatSym ":" then
+              let v ← ParseCtx.expr
+              xs := xs ++ [k, v]
+            else
+              xs := xs ++ [k]
+            if !(← eatSym ",") then break
+            if ← isSym "}" then break
+        expectSym "}"
+        pure (.mapLit xs)
+      else if ← isSym "(" then
+        parseFnCall "MAP"
+      else if t.text.startsWith "_" && (← peek).kind == .str then
+        -- MySQL charset introducer `_utf8mb4 'hola'` / `_latin1 x'...'`
+        let s ← advance
+        pure (.lit (.string s.text))
+      else
+        pure (.col none t.text)
+    | "CURRENT_TIMESTAMP" | "CURRENT_DATE" | "LOCALTIMESTAMP" =>
+      let _ ← advance
+      if ← eatSym "(" then
+        let mut args : List Expr := []
+        if !(← isSym ")") then
+          repeat
+            args := args ++ [← ParseCtx.expr]
+            if !(← eatSym ",") then break
+        expectSym ")"
+        pure (.fn u false args none [] none)
+      else
+        pure (.fn u false [] none [] none)
+    | "APPROXIMATE" =>
+      -- Redshift `SELECT APPROXIMATE COUNT(DISTINCT y)`
+      let _ ← advance
+      parsePrimary
+    | _ =>
+      let _ ← advance
+      if (← isSym "(") && !((← isSym "+" 1) && (← isSym ")" 2)) &&
+         !((← isKw "NAMED" 1) || (← isKw "TITLE" 1) || (← isKw "FORMAT" 1) || (← isKw "CASESPECIFIC" 1)) then
+        parseFnCall t.text
+      else if t.text.startsWith "_" && (← peek).kind == .str then
+        -- MySQL charset introducer `_utf8mb4 'hola'` / `_latin1 x'...'`
+        let s ← advance
+        pure (.lit (.string s.text))
+      else
+        pure (.col none t.text)
+  | _ => fail "expected expression"
+
+@[nospecialize, noinline] private partial def parsePostfix : P Expr := do
+  let mut e ← parsePrimary
+  repeat
+    let st ← get
+    let t0 := st.peek 0
+    let t1 := st.peek 1
+    if st.isSym "::" then
+      let _ ← advance
+      let ty ← parseSqlType
+      e := .cast e ty false
+    else if st.isSym ":" && st.isSym "[" 1 then
+      -- Databricks variant path `c1:["foo bar"]`
+      let _ ← advance
+    else if st.isSym ":" && (t1.kind == .word || t1.kind == .qident) && !st.isSym "(" 2 &&
+            !(match e with | .lit _ => true | _ => false) &&
+            !st.isAnyKw ["TRUE", "FALSE", "NULL"] 1 then
+      -- Snowflake semi-structured path `top:field` / `top:"field"` (not ternary `: TRUE` or literal!)
+      let _ ← advance
+      let tk ← advance
+      e := .fieldAccess e tk.text
+    else if st.isSym "!" && (t1.kind == .word || t1.kind == .qident) then
+      -- Snowflake ML/Cortex `model!func(...)`
+      let _ ← advance
+      let tk ← advance
+      if ← isSym "(" then e ← parseFnCall tk.text
+      else e := .fieldAccess e tk.text
+    else if st.isSym "(" && st.isSym "+" 1 && st.isSym ")" 2 then
+      -- Oracle/Snowflake outer join operator `t2.c2 (+)`
+      let _ ← advance; let _ ← advance; let _ ← advance
+    else if st.isSym "?" && st.isSym "::" 1 then
+      -- GoogleSQL safe cast operator `1 ?:: int64`
+      let _ ← advance; let _ ← advance
+      let ty ← parseSqlType
+      e := .cast e ty true
+    else if st.isSym "?" && st.dialect == .clickhouse then
+      -- ClickHouse ternary `cond ? a : b` (leave `?` in Postgres as JSONB key-exists operator!)
+      let _ ← advance
+      let tBranch ← ParseCtx.expr
+      expectSym ":"
+      let fBranch ← ParseCtx.expr
+      e := .caseWhen none [(e, tBranch)] (some fBranch)
+    else if st.isSym "[" then
+      let _ ← advance
+      -- Support empty `[]` (ClickHouse `json.a.b[].c`), subscript `a[i]`, and slice `a[lo:hi:step]` / `a[:-:-1]`
+      if ← eatSym "]" then
+        e := .subscript e (.lit .null)
+      else
+        let idx ← if ← isSym ":" then pure (.lit .null) else ParseCtx.expr
+        while ← eatSym ":" do
+          let st' ← get
+          if st'.isSym "-" && st'.isAnySym [":", "]"] 1 then
+            let _ ← advance
+          else if !st'.isAnySym ["]", ":"] then
+            let _ ← ParseCtx.expr
+        expectSym "]"
+        e := .subscript e idx
+    else if t0.kind == .realLit && t0.text.startsWith "." then
+      -- BigQuery/ClickHouse `data.144`, `data.144A_FLAG`, `t.1a`, `STRING(data.1e10)`, `(expr).1`
+      let nTok ← advance
+      let mut field := nTok.text.drop 1
+      let nt ← peek
+      if nt.kind == .word && nt.pos == nTok.pos + nTok.text.length then
+        let wTok ← advance
+        field := field ++ wTok.text
+      e := .fieldAccess e field
+    else if st.isSym "." then
+      let _ ← advance
+      let st' ← get
+      let nt := st'.peek 0
+      if st'.isSym "*" then
+        let _ ← advance
+        match e with
+        | .col none tbl => e := .star (some tbl)
+        | _ => e := .star none
+      else if st'.isSym ":" then
+        let _ ← advance
+        -- ClickHouse JSON typed path `json.a.:Int64`
+        let ty ← parseSqlType
+        e := .cast e ty false
+      else if st'.isSym "(" then
+        let _ ← advance
+        -- GoogleSQL chained call `(val).(safe.sqrt)()`
+        let fn ← parseDottedIdent
+        expectSym ")"
+        if ← isSym "(" then
+          e ← parseFnCall fn
+        else
+          e := .fieldAccess e fn
+      else if nt.kind == .intLit then
+        -- ClickHouse tuple positional field `t.1`
+        let n ← advance
+        e := .fieldAccess e n.text
+      else if nt.kind == .sym && nt.text == "$" then
+        -- Snowflake stage positional column `t.$1`
+        let _ ← advance
+        let n ← advance
+        e := .fieldAccess e ("$" ++ n.text)
+      else if st'.isSym "[" then
+        let _ ← advance
+        -- SQLite/T-SQL bracketed field `[a].[b]`
+        let field ← parseIdent
+        expectSym "]"
+        e := .fieldAccess e field
+      else if st'.isSym "^" then
+        let _ ← advance
+        -- ClickHouse `col.^nested`
+        let field ← parseIdent
+        e := .fieldAccess e ("^" ++ field)
+      else
+        let field ← parseIdent
+        let st2 ← get
+        -- Spark dynamic identifier: `map('a', 1).IDENTIFIER('a')`
+        if field.toUpper == "IDENTIFIER" && st2.isSym "(" then
+          expectSym "("
+          let _ ← ParseCtx.expr
+          expectSym ")"
+          e := .fieldAccess e field
+        else if st2.isSym "(" && !(st2.isSym "+" 1 && st2.isSym ")" 2) then
+          -- Qualified function call: `default.myDoubleAvg(x)` or chained `a.sqrt()` (not Oracle `(+)`!)
+          let qName := match e with | .col none tbl => s!"{tbl}.{field}" | _ => field
+          e ← parseFnCall qName
+        else match e with
+          | .col none tbl => e := .col (some tbl) field
+          | _ => e := .fieldAccess e field
+    else if st.isSym "(" && st.isAnyKw ["NAMED", "TITLE", "FORMAT", "CASESPECIFIC"] 1 then
+      -- Teradata expression attribute `x (NAMED result)` / `x (TITLE '...')` / `x (FORMAT '...')`
+      let _ ← advance
+      skipBalancedParens
+    else if st.isSym "(" then
+      -- ClickHouse parametric function call: `quantile(0.5)(a)` / `HISTOGRAM(0.5, 0.6)(x, y)`
+      match e with
+      | .fn fnName _ _ _ _ _ => e ← parseFnCall fnName
+      | _ => break
+    else if st.isKw "AT" && st.isKw "TIME" 1 && st.isKw "ZONE" 2 then
+      let _ ← advance; let _ ← advance; let _ ← advance
+      let tz ← parsePrimary
+      e := .fn "AT_TIME_ZONE" false [e, tz] none [] none
+    else if st.isKw "APPLY" && st.isSym "(" 1 then
+      -- ClickHouse `COLUMNS('.*field') APPLY(toUInt64)`
+      let _ ← advance
+      expectSym "("
+      let _ ← ParseCtx.expr
+      expectSym ")"
+    else if st.isKw "UESCAPE" then
+      let _ ← advance; let _ ← advance
+    else if st.isKw "AGAINST" && st.isSym "(" 1 then
+      -- MySQL `MATCH(...) AGAINST('abc' IN BOOLEAN MODE)`
+      let _ ← advance; let _ ← advance
+      skipBalancedParens
+    else if st.isKw "COLLATE" then
+      -- GoogleSQL / Postgres `expr COLLATE "binary"` or `COLLATE @collation_name`
+      let _ ← advance
+      let _ ← eatSym "@"
+      let _ ← advance
+    else if t0.kind == .word && isIntervalUnitWord t0.text &&
+            (st.isAnyKw ["AS", "TO", "FROM", "WHERE", "AND", "OR"] 1 ||
+             st.isAnySym [",", ")", ";", "=", "<", ">", "<=", ">=", "<>", "!=", "*", "/", "+", "-"] 1 ||
+             t1.kind == .eof) &&
+            (match e with | .binOp "-" _ _ => true | _ => false) then
+      -- ANSI/Calcite/Feldera interval qualifier after subtraction: `(c1 - c2) MONTH`, `(c1 - c2) DAY TO SECOND`
+      let _ ← advance
+      if ← eatKw "TO" then
+        let _ ← advance
+    else if st.isKw "WATERMARK" then
+      -- Spark 3.5+ Structured Streaming SQL: `FROM tbl WATERMARK ts DELAY OF INTERVAL 5 SECONDS`
+      let _ ← advance
+      let _ ← parseIdent
+      expectKw "DELAY"
+      expectKw "OF"
+      let _ ← ParseCtx.expr
+    else
+      break
+  pure e
+
+@[nospecialize, noinline] private partial def parseUnary : P Expr := do
+  let t ← peek
+  if t.kind == .sym && (t.text == "-" || t.text == "+" || t.text == "~" || t.text == "!" || t.text == "|/" || t.text == "||/" ||
+     (t.text == "@" && ((← isSym "(" 1) || ((← peek 1).kind == .word && (← peek 2).kind == .str)))) then
+    let _ ← advance
+    let e ← parseUnary
+    return .unOp t.text e
+  if (← eatKw "PRIOR") || (← eatKw "CONNECT_BY_ROOT") ||
+     ((← isKw "BINARY") && ((← peek 1).kind == .word || (← peek 1).kind == .str || (← isSym "(" 1))) then
+    if ← isKw "BINARY" then let _ ← advance
+    let e ← parseUnary
+    return .unOp t.text.toUpper e
+  parsePostfix
+
+@[nospecialize, noinline] private partial def parseMultiplicative : P Expr := do
+  let mut lhs ← parseUnary
+  repeat
+    let t ← peek
+    if t.kind == .sym && (t.text == "*" || t.text == "/" || t.text == "//" ||
+       (t.text == "%" && (← peek 1).kind != .eof && !(← isSym ";" 1) && !(← isSym ")" 1) && !(← isSym "," 1) &&
+        !(← isKw "OFFSET" 1) && !(← isKw "BY" 1) && !(← isKw "WHERE" 1) && !(← isKw "SETTINGS" 1) &&
+        !(← isKw "FORMAT" 1) && !(← isKw "REPEATABLE" 1) && !(← isKw "SEED" 1) && !(← isKw "ORDER" 1) &&
+        !(← isKw "GROUP" 1) && !(← isKw "HAVING" 1) && !(← isKw "LIMIT" 1))) then
+      let _ ← advance
+      let rhs ← parseUnary
+      lhs := .binOp t.text lhs rhs
+    else if ((← isKw "DIV") || (← isKw "MOD")) &&
+            (← peek 1).kind != .eof && !(← isSym "," 1) && !(← isSym ";" 1) && !(← isSym ")" 1) && !(← isKw "FROM" 1) then
+      let _ ← advance
+      let rhs ← parseUnary
+      lhs := .binOp "DIV" lhs rhs
+    else if (← isKw "APPLY") && (← isSym "(" 1) then
+      -- ClickHouse `COLUMNS('.*field') APPLY(toUInt64)`
+      let _ ← advance
+      expectSym "("
+      let _ ← ParseCtx.expr
+      expectSym ")"
+    else if (← eatKw "UESCAPE") then
+      let _ ← advance
+    else if (← isKw "AGAINST") && (← isSym "(" 1) then
+      -- MySQL `MATCH(...) AGAINST('abc' IN BOOLEAN MODE)`
+      let _ ← advance; let _ ← advance
+      let mut depth : Nat := 1
+      while depth > 0 && (← peek).kind != .eof do
+        let tk ← advance
+        if tk.kind == .sym && tk.text == "(" then depth := depth + 1
+        else if tk.kind == .sym && tk.text == ")" then depth := depth - 1
+    else if (← eatKw "COLLATE") then
+      -- GoogleSQL / Postgres `expr COLLATE "binary"` or `COLLATE @collation_name`
+      let _ ← eatSym "@"
+      let _ ← advance
+    else if (← eatKw "WATERMARK") then
+      -- Spark 3.5+ Structured Streaming SQL: `FROM tbl WATERMARK ts DELAY OF INTERVAL 5 SECONDS`
+      let _ ← parseIdent
+      expectKw "DELAY"
+      expectKw "OF"
+      let _ ← ParseCtx.expr
+    else
+      break
+  pure lhs
+
+@[nospecialize, noinline] private partial def parseAdditiveImpl : P Expr := do
+  let mut lhs ← parseMultiplicative
+  repeat
+    let t ← peek
+    if t.kind == .sym && ["+", "-", "||", "|", "^", "&", "->", "->>", "#>", "#>>", "<<", ">>"].contains t.text &&
+       !(t.text == "|" && (← isSym ">" 1)) &&
+       !(t.text == "->" && ((← isKw "NOT" 1) || (← isKw "CASE" 1) || (← isKw "EXISTS" 1))) then
+      let _ ← advance
+      let rhs ← parseMultiplicative
+      lhs := .binOp t.text lhs rhs
+    else if (← isKw "APPLY") && (← isSym "(" 1) then
+      -- ClickHouse `COLUMNS('.*field') APPLY(toUInt64)`
+      let _ ← advance
+      expectSym "("
+      let _ ← ParseCtx.expr
+      expectSym ")"
+    else if (← eatKw "UESCAPE") then
+      let _ ← advance
+    else if (← isKw "AGAINST") && (← isSym "(" 1) then
+      -- MySQL `MATCH(...) AGAINST('abc' IN BOOLEAN MODE)`
+      let _ ← advance; let _ ← advance
+      let mut depth : Nat := 1
+      while depth > 0 && (← peek).kind != .eof do
+        let tk ← advance
+        if tk.kind == .sym && tk.text == "(" then depth := depth + 1
+        else if tk.kind == .sym && tk.text == ")" then depth := depth - 1
+    else if (← eatKw "COLLATE") then
+      -- GoogleSQL / Postgres `expr COLLATE "binary"` or `COLLATE @collation_name`
+      let _ ← eatSym "@"
+      let _ ← advance
+    else if (← eatKw "WATERMARK") then
+      -- Spark 3.5+ Structured Streaming SQL: `FROM tbl WATERMARK ts DELAY OF INTERVAL 5 SECONDS`
+      let _ ← parseIdent
+      expectKw "DELAY"
+      expectKw "OF"
+      let _ ← ParseCtx.expr
+    else
+      break
+  pure lhs
+
+@[nospecialize, noinline] private partial def parseComparison : P Expr := do
+  let mut lhs ← ParseCtx.additive
+  loop lhs
+where
+  loop (lhs : Expr) : P Expr := do
+    if ← eatKw "IS" then
+      let neg ← eatKw "NOT"
+      if ← eatKw "NULL" then
+        loop (.isNull lhs neg)
+      else if ← eatKw "UNKNOWN" then
+        loop (.isNull lhs neg)
+      else if ← eatKw "TRUE" then
+        loop (.isBool lhs true neg)
+      else if ← eatKw "FALSE" then
+        loop (.isBool lhs false neg)
+      else if ← eatKw "DISTINCT" then
+        expectKw "FROM"
+        let rhs ← ParseCtx.additive
+        loop (.isDistinctFrom lhs rhs neg)
+      else if ← eatKw "LABELED" then
+        -- GoogleSQL graph `n IS [NOT] LABELED Account` / `e IS LABELED % | ! %`
+        repeat
+          let _ := (← eatSym "!") || (← eatSym "(")
+          if ← eatSym "%" then pure () else let _ ← parseIdent
+          let _ ← eatSym ")"
+          if !((← eatSym "|") || (← eatSym "&")) then break
+        loop (.isNull lhs neg)
+      else if (← eatKw "SOURCE") || (← eatKw "DESTINATION") then
+        -- GoogleSQL graph `a IS [NOT] SOURCE|DESTINATION OF t`
+        expectKw "OF"
+        let _ ← parsePostfix
+        loop (.isNull lhs neg)
+      else if ← eatKw "JSON" then
+        -- Postgres `x IS [NOT] JSON [VALUE|SCALAR|OBJECT|ARRAY] [[WITH|WITHOUT] UNIQUE KEYS]`
+        let _ := (← eatKw "VALUE") || (← eatKw "SCALAR") || (← eatKw "OBJECT") || (← eatKw "ARRAY")
+        let _ := (← eatKw "WITH") || (← eatKw "WITHOUT")
+        if ← eatKw "UNIQUE" then let _ ← eatKw "KEYS"
+        loop (.isNull lhs neg)
+      else
+        -- SQLite `x IS [NOT] y`
+        let rhs ← ParseCtx.additive
+        loop (.binOp (if neg then "<>" else "=") lhs rhs)
+    else if (← isKw "NOT") && (← isSym "=" 1) then
+      -- Teradata `a NOT= b`
+      let _ ← advance; let _ ← advance
+      let rhs ← ParseCtx.additive
+      loop (.binOp "<>" lhs rhs)
+    else if (← isKw "SOUNDS") && (← isKw "LIKE" 1) then
+      let _ ← advance; let _ ← advance
+      let rhs ← ParseCtx.additive
+      loop (.binOp "LIKE" lhs rhs)
+    else if (← isKw "OVERLAPS") && (← peek 1).kind != .eof && !(← isSym "," 1) && !(← isSym ";" 1) && !(← isSym ")" 1) && !(← isKw "FROM" 1) then
+      let _ ← advance
+      let rhs ← ParseCtx.additive
+      loop (.binOp "OVERLAPS" lhs rhs)
+    else if (← isKw "OPERATOR") && (← isSym "(" 1) then
+      -- Postgres `a OPERATOR(pg_catalog.~) b`
+      let _ ← advance; let _ ← advance
+      let mut depth : Nat := 1
+      while depth > 0 && (← peek).kind != .eof do
+        let tk ← advance
+        if tk.kind == .sym && tk.text == "(" then depth := depth + 1
+        else if tk.kind == .sym && tk.text == ")" then depth := depth - 1
+      let rhs ← ParseCtx.additive
+      loop (.binOp "OPERATOR" lhs rhs)
+    else if (← isKw "NOT") && (← isKw "NULL" 1) then
+      -- SQLite `a NOT NULL`
+      let _ ← advance; let _ ← advance
+      loop (.isNull lhs true)
+    else if (← eatKw "ISNULL") || (← eatKw "NOTNULL") then
+      loop (.isNull lhs false)
+    else
+      let _ ← eatKw "GLOBAL"
+      let neg ← if (← isKw "NOT") &&
+          ((← isKw "IN" 1) || (← isKw "BETWEEN" 1) || (← isKw "LIKE" 1) ||
+           (← isKw "ILIKE" 1) || (← isKw "RLIKE" 1) || (← isKw "REGEXP" 1) || (← isKw "SIMILAR" 1) ||
+           (← isKw "MEMBER" 1) ||
+           (← isKw "MATCH" 1) || (← isKw "MATCH_ANY" 1) || (← isKw "MATCH_ALL" 1) ||
+           (← isKw "MATCH_PHRASE" 1) || (← isKw "MATCH_PHRASE_PREFIX" 1) || (← isKw "MATCH_PHRASE_EDGE" 1) || (← isKw "MATCH_REGEXP" 1)) then
+        let _ ← advance; pure true
+      else pure false
+      if ← eatKw "IN" then
+        if ← eatKw "UNNEST" then
+          expectSym "("
+          let arr ← ParseCtx.expr
+          expectSym ")"
+          loop (.inList lhs neg [arr])
+        else if ← eatSym "(" then
+          if (← isKw "SELECT") || (← isKw "WITH") || (← isKw "VALUES") then
+            let q ← ParseCtx.query
+            expectSym ")"
+            loop (.inSubquery lhs neg q)
+          else
+            let mut xs : List Expr := []
+            if !(← isSym ")") then
+              repeat
+                xs := xs ++ [← ParseCtx.expr]
+                if !(← eatSym ",") then break
+            expectSym ")"
+            loop (.inList lhs neg xs)
+        else
+          -- ClickHouse `x IN tbl` / `x IN 1 + 2` without parens
+          let rhs ← ParseCtx.additive
+          loop (.inList lhs neg [rhs])
+      else if ← eatKw "BETWEEN" then
+        let _ := (← eatKw "SYMMETRIC") || (← eatKw "ASYMMETRIC")
+        let lo ← ParseCtx.additive
+        while ← eatSym "," do let _ ← ParseCtx.additive
+        expectKw "AND"
+        let hi ← ParseCtx.additive
+        if ← eatKw "EACH" then let _ ← ParseCtx.additive
+        loop (.between lhs lo hi neg)
+      else if ← eatKw "LIKE" then
+        let _ := (← eatKw "ALL") || (← eatKw "ANY") || (← eatKw "SOME")
+        let pat ← if ← eatKw "UNNEST" then do expectSym "("; let a ← ParseCtx.expr; expectSym ")"; pure a
+          else ParseCtx.additive
+        if ← eatKw "ESCAPE" then let _ ← ParseCtx.additive
+        loop (.like lhs pat false neg false)
+      else if ← eatKw "ILIKE" then
+        let _ := (← eatKw "ALL") || (← eatKw "ANY") || (← eatKw "SOME")
+        let pat ← if ← eatKw "UNNEST" then do expectSym "("; let a ← ParseCtx.expr; expectSym ")"; pure a
+          else ParseCtx.additive
+        if ← eatKw "ESCAPE" then let _ ← ParseCtx.additive
+        loop (.like lhs pat true neg false)
+      else if (← isKw "SIMILAR") && (← isKw "TO" 1) then
+        let _ ← advance; let _ ← advance
+        let pat ← ParseCtx.additive
+        if ← eatKw "ESCAPE" then let _ ← ParseCtx.additive
+        loop (.like lhs pat false neg true)
+      else if (← isKw "MEMBER") && (← isKw "OF" 1) then
+        let _ ← advance; let _ ← advance
+        let rhs ← ParseCtx.additive
+        loop (.binOp "IN" lhs rhs)
+      else if ((← isKw "RLIKE") || (← isKw "REGEXP") ||
+              (← isKw "MATCH") || (← isKw "MATCH_ANY") || (← isKw "MATCH_ALL") ||
+              (← isKw "MATCH_PHRASE") || (← isKw "MATCH_PHRASE_PREFIX") || (← isKw "MATCH_PHRASE_EDGE") || (← isKw "MATCH_REGEXP")) &&
+              (← peek 1).kind != .eof && !(← isSym "," 1) && !(← isSym ";" 1) && !(← isSym ")" 1) && !(← isKw "FROM" 1) then
+        let _ ← advance
+        let pat ← ParseCtx.additive
+        if (← isKw "USING") && (← isKw "ANALYZER" 1) then
+          let _ ← advance; let _ ← advance; let _ ← advance
+        loop (.like lhs pat false neg true)
+      else if neg then
+        fail "unexpected NOT"
+      else
+        let t ← peek
+        if t.kind == .sym && ["=", "==", "<>", "!=", "<=>", "<", "<=", ">", ">=", "~", "~*", "!~", "!~*", "~~", "~~*", "!~~", "!~~*", "&&", "@>", "<@", "^@", "?", "?|", "?&", "@?", "@@", "^=", "-|-", "<->", "<<->>"].contains t.text then
+          let _ ← advance
+          let _ := (← eatKw "ANY") || (← eatKw "ALL") || (← eatKw "SOME")
+          let rhs ← if ← eatKw "UNNEST" then do
+            expectSym "("; let a ← ParseCtx.expr; expectSym ")"; pure a
+          else ParseCtx.additive
+          let op := if t.text == "!=" then "<>" else if t.text == "==" then "=" else t.text
+          loop (.binOp op lhs rhs)
+        else if t.kind == .word && ["LT", "LE", "GT", "GE", "EQ", "NE"].contains t.text.toUpper &&
+                (← peek 1).kind != .eof && !(← isSym "," 1) && !(← isSym ";" 1) && !(← isSym ")" 1) && !(← isKw "FROM" 1) then
+          let _ ← advance
+          let rhs ← ParseCtx.additive
+          loop (.binOp t.text.toUpper lhs rhs)
+        else
+          pure lhs
+
+@[nospecialize, noinline] private partial def parseNot : P Expr := do
+  if ← eatKw "NOT" then
+    if ← eatKw "EXISTS" then
+      expectSym "("
+      let q ← ParseCtx.query
+      expectSym ")"
+      return .exists q true
+    let e ← parseNot
+    return .unOp "NOT" e
+  parseComparison
+
+@[nospecialize, noinline] private partial def parseAnd : P Expr := do
+  let mut lhs ← parseNot
+  while ← eatKw "AND" do
+    let rhs ← parseNot
+    lhs := .binOp "AND" lhs rhs
+  pure lhs
+
+@[nospecialize, noinline] private partial def parseOr : P Expr := do
+  let mut lhs ← parseAnd
+  while (← eatKw "OR") || (← eatKw "XOR") do
+    let rhs ← parseAnd
+    lhs := .binOp "OR" lhs rhs
+  pure lhs
+
+@[nospecialize, noinline] private partial def parseExprImpl : P Expr := do
+  let lhs ← parseOr
+  -- Spark/ClickHouse `x -> body`, ksqlDB `x => body`, and MySQL `@var := expr`
+  if (← eatSym "->") || (← eatSym "=>") || (← eatSym ":=") then
+    let body ← ParseCtx.expr
+    pure (.binOp "->" lhs body)
   else
-    pure none
+    pure lhs
 
--- ### `MATCH_RECOGNIZE` Parser
-
+mutual
 private partial def parsePatternAtom : P PatternTerm := do
   let base ← if ← eatSym "(" then
     let inner ← parsePatternAlt
@@ -2384,13 +2428,15 @@ private partial def parsePatternAlt : P PatternTerm := do
     lhs := .alt lhs rhs
   pure lhs
 
-private partial def parseMatchRecognize (input : Relation) : P Relation := do
+end
+
+@[nospecialize, noinline] private partial def parseMatchRecognize (input : Relation) : P Relation := do
   expectSym "("
   let mut partBy : List Expr := []
   if ← eatKw "PARTITION" then
     expectKw "BY"
     repeat
-      partBy := partBy ++ [← parseExpr]
+      partBy := partBy ++ [← ParseCtx.expr]
       if !(← eatSym ",") then break
   let mut ordBy : List OrderItem := []
   if ← eatKw "ORDER" then
@@ -2399,7 +2445,7 @@ private partial def parseMatchRecognize (input : Relation) : P Relation := do
   let mut measures : List (Expr × String) := []
   if ← eatKw "MEASURES" then
     repeat
-      let e ← parseExpr
+      let e ← ParseCtx.expr
       let _ ← eatKw "AS"
       let alias ← parseIdent
       measures := measures ++ [(e, alias)]
@@ -2450,7 +2496,7 @@ private partial def parseMatchRecognize (input : Relation) : P Relation := do
     repeat
       let v ← parseIdent
       expectKw "AS"
-      let e ← parseExpr
+      let e ← ParseCtx.expr
       defines := defines ++ [(v, e)]
       if !(← eatSym ",") then break
   -- GoogleSQL `MATCH_RECOGNIZE (... OPTIONS (...))`
@@ -2470,7 +2516,7 @@ private partial def parseMatchRecognize (input : Relation) : P Relation := do
 
 -- ### Windowing TVF Parser
 
-private partial def parseWindowTvf : P Relation := do
+@[nospecialize, noinline] private partial def parseWindowTvf : P Relation := do
   -- Already consumed `TABLE`, now expecting `( TUMBLE|HOP|CUMULATE|SESSION ( ... ) )`
   expectSym "("
   let fnTok ← advance
@@ -2489,7 +2535,7 @@ private partial def parseWindowTvf : P Relation := do
     else pure none
     if ← eatKw "TABLE" then
       let rel ← if ← eatSym "(" then
-        let q ← parseQuery
+        let q ← ParseCtx.query
         expectSym ")"
         pure (.derived false q none [])
       else
@@ -2508,7 +2554,7 @@ private partial def parseWindowTvf : P Relation := do
           partCols := partCols ++ [← parseIdent]
     else if (← isSym "(") && ((← isKw "SELECT" 1) || (← isKw "WITH" 1) || (← isKw "VALUES" 1)) then
       expectSym "("
-      let q ← parseQuery
+      let q ← ParseCtx.query
       expectSym ")"
       inputRel := some (.derived false q none [])
     else if ← eatKw "DESCRIPTOR" then
@@ -2526,7 +2572,7 @@ private partial def parseWindowTvf : P Relation := do
       else
         partCols := partCols ++ [← parseIdent]
     else if ← isKw "INTERVAL" then
-      let e ← parseExpr
+      let e ← ParseCtx.expr
       match exprAsInterval? e with
       | some iv => intervals := intervals ++ [(paramName?.getD "", iv)]
       | none => intervals := intervals ++ [(paramName?.getD "", { amount := 1, unit := .second })]
@@ -2563,7 +2609,7 @@ private partial def parseWindowTvf : P Relation := do
 
 -- ### `FROM` / `JOIN` Relation Parser
 
-private partial def parsePrimaryRelation : P Relation := do
+@[nospecialize, noinline] private partial def parsePrimaryRelation : P Relation := do
   let lateral ← eatKw "LATERAL"
   if (← isKw "STREAM") && ((← peek 1).kind == .word || (← peek 1).kind == .qident) then
     let _ ← advance
@@ -2576,7 +2622,7 @@ private partial def parsePrimaryRelation : P Relation := do
       else if (← peek 1).kind == .str || ((← peek 1).kind == .sym && ((← peek 1).text == "$" || (← peek 1).text == "?" || (← peek 1).text == ":")) then
         -- Snowflake `TABLE('t1')` / `TABLE($MYVAR)` / `TABLE(?)` / `TABLE(:BINDING)`
         expectSym "("
-        let e ← parseExpr
+        let e ← ParseCtx.expr
         expectSym ")"
         let alias? ← parseOptionalAlias
         let tbl := match e with | .lit (.string s) => s | .col _ s => s | _ => "__table"
@@ -2596,7 +2642,7 @@ private partial def parsePrimaryRelation : P Relation := do
                 let _ ← advance
                 let tArg ← if ← eatSym "(" then
                   if (← isKw "SELECT") || (← isKw "WITH") || (← isKw "VALUES") then
-                    let q ← parseQuery; expectSym ")"; pure (.subquery q)
+                    let q ← ParseCtx.query; expectSym ")"; pure (.subquery q)
                   else
                     let tbl ← parseDottedIdent; expectSym ")"; pure (.col none tbl)
                 else
@@ -2636,9 +2682,9 @@ private partial def parsePrimaryRelation : P Relation := do
                 expectSym ")"
                 pure (.fn "DESCRIPTOR" false cols none [] none)
               else if (← isKw "SELECT") || (← isKw "WITH") then
-                .subquery <$> parseQuery
+                .subquery <$> ParseCtx.query
               else
-                parseExpr)
+                ParseCtx.expr)
             args := args ++ [arg]
             if !(← eatSym ",") then break
         expectSym ")"
@@ -2652,7 +2698,7 @@ private partial def parsePrimaryRelation : P Relation := do
       repeat
         if (← peek 1).kind == .sym && (← peek 1).text == "=>" then
           let _ ← advance; let _ ← advance
-        let a ← parseExpr
+        let a ← ParseCtx.expr
         let _ ← if ← eatKw "AS" then do let _ ← parseIdent; pure true else pure false
         args := args ++ [a]
         if !(← eatSym ",") then break
@@ -2705,20 +2751,20 @@ private partial def parsePrimaryRelation : P Relation := do
           let mut row : List Expr := []
           if !(← isSym ")") then
             repeat
-              row := row ++ [← parseExpr]
+              row := row ++ [← ParseCtx.expr]
               let _ ← if ← eatKw "AS" then do let _ ← parseIdent; pure true else pure false
               if !(← eatSym ",") then break
           expectSym ")"
           rows := rows ++ [row]
         else
-          rows := rows ++ [[← parseExpr]]
+          rows := rows ++ [[← ParseCtx.expr]]
         if !(← eatSym ",") then break
       let alias? ← parseOptionalAlias
       let colAliases ← parseColAliasList
       pure (.derived lateral (.values rows) alias? colAliases)
     else if ← eatSym "(" then
       if (← isKw "SELECT") || (← isKw "WITH") || (← isKw "FROM") then
-        let q ← parseQuery
+        let q ← ParseCtx.query
         expectSym ")"
         let alias? ← parseOptionalAlias
         let colAliases ← parseColAliasList
@@ -2736,7 +2782,7 @@ private partial def parsePrimaryRelation : P Relation := do
         let savedSt ← get
         let tryRel : Except String (Relation × PState) :=
           (do
-            let inner ← parseRelation
+            let inner ← ParseCtx.relation
             expectSym ")"
             let _ ← parseOptionalAlias
             let _ ← parseColAliasList
@@ -2747,7 +2793,7 @@ private partial def parsePrimaryRelation : P Relation := do
           pure inner
         | .error _ =>
           set savedSt
-          let q ← parseQuery
+          let q ← ParseCtx.query
           expectSym ")"
           let alias? ← parseOptionalAlias
           let colAliases ← parseColAliasList
@@ -2778,7 +2824,7 @@ private partial def parsePrimaryRelation : P Relation := do
       pure (.tableFunc lateral false "ROWS_FROM" [] false alias? colAliases)
     else if ← eatKw "UNPIVOT" then
       -- Redshift `FROM c, UNPIVOT c.c_orders[0] [AS val AT attr]`
-      let _ ← parseExpr
+      let _ ← ParseCtx.expr
       let alias? ← parseOptionalAlias
       if ← eatKw "AT" then let _ ← parseIdent
       pure (.table "UNPIVOT" alias? [])
@@ -2824,7 +2870,7 @@ private partial def parsePrimaryRelation : P Relation := do
               if ← eatKw "TABLE" then
                 let tArg ← if ← eatSym "(" then
                   if (← isKw "SELECT") || (← isKw "WITH") || (← isKw "VALUES") then
-                    let q ← parseQuery; expectSym ")"; pure (.subquery q)
+                    let q ← ParseCtx.query; expectSym ")"; pure (.subquery q)
                   else
                     let tbl ← parseDottedIdent; expectSym ")"; pure (.col none tbl)
                 else
@@ -2863,9 +2909,9 @@ private partial def parsePrimaryRelation : P Relation := do
                 expectSym ")"
                 pure (.fn "DESCRIPTOR" false cols none [] none)
               else if (← isKw "SELECT") || (← isKw "WITH") then
-                .subquery <$> parseQuery
+                .subquery <$> ParseCtx.query
               else
-                parseExpr)
+                ParseCtx.expr)
             args := args ++ [arg]
             if !(← eatSym ",") then break
         expectSym ")"
@@ -2902,10 +2948,10 @@ private partial def parsePrimaryRelation : P Relation := do
           let _ ← advance; let _ ← advance
           let _ ← eatKw "TIME"
           let _ ← eatKw "AS"; let _ ← eatKw "OF"
-          let _ ← parseExpr
+          let _ ← ParseCtx.expr
         else if ((← isKw "VERSION") || (← isKw "TIMESTAMP")) && (← isKw "AS" 1) then
           let _ ← advance; let _ ← advance; let _ ← eatKw "OF"
-          let _ ← parseExpr
+          let _ ← ParseCtx.expr
         -- DuckDB `FROM foo: bar` colon-alias
         if ← eatSym ":" then
           let _ ← parseDottedIdent
@@ -2942,7 +2988,7 @@ private partial def parsePrimaryRelation : P Relation := do
       let mut args : List Expr := []
       if !(← isSym ")") then
         repeat
-          args := args ++ [← parseExpr]
+          args := args ++ [← ParseCtx.expr]
           if !(← eatSym ",") then break
       expectSym ")"
       let tblAlias? ← if ← isKw "AS" then pure none else parseOptionalAlias
@@ -2986,8 +3032,8 @@ private partial def parsePrimaryRelation : P Relation := do
           if tk.kind == .sym && tk.text == "(" then depth := depth + 1
           else if tk.kind == .sym && tk.text == ")" then depth := depth - 1
       else
-        let _ ← parseAdditive
-        while ← eatSym "," do let _ ← parseAdditive
+        let _ ← ParseCtx.additive
+        while ← eatSym "," do let _ ← ParseCtx.additive
         let _ := (← eatSym "%") || (← eatKw "PERCENT") || (← eatKw "ROWS") || (← eatKw "ROW")
         if ← eatSym "(" then
           let mut depth : Nat := 1
@@ -2995,7 +3041,7 @@ private partial def parsePrimaryRelation : P Relation := do
             let tk ← advance
             if tk.kind == .sym && tk.text == "(" then depth := depth + 1
             else if tk.kind == .sym && tk.text == ")" then depth := depth - 1
-        if ← eatKw "OFFSET" then let _ ← parseAdditive
+        if ← eatKw "OFFSET" then let _ ← ParseCtx.additive
       if (← eatKw "REPEATABLE") || (← eatKw "SEED") then
         if ← eatSym "(" then
           let mut depth : Nat := 1
@@ -3033,7 +3079,7 @@ private partial def parsePrimaryRelation : P Relation := do
       -- ClickHouse `COLUMNS('.*field') APPLY(toUInt64)`
       let _ ← advance
       expectSym "("
-      let _ ← parseExpr
+      let _ ← ParseCtx.expr
       expectSym ")"
     else if (← eatKw "UESCAPE") then
       let _ ← advance
@@ -3054,17 +3100,17 @@ private partial def parsePrimaryRelation : P Relation := do
       let _ ← parseIdent
       expectKw "DELAY"
       expectKw "OF"
-      let _ ← parseExpr
+      let _ ← ParseCtx.expr
     else
       break
   pure rel
 
-private partial def parseRelation : P Relation := do
+@[nospecialize, noinline] private partial def parseRelationImpl : P Relation := do
   let mut lhs ← parsePrimaryRelation
   -- Standalone `FROM tbl [AS a] FOR SYSTEM_TIME AS OF <expr> [AS a]` (leave JOIN rhs FOR SYSTEM_TIME to temporalJoin below)
   if (← isKw "FOR") && (← isKw "SYSTEM_TIME" 1) then
     let _ ← advance; let _ ← advance; let _ ← eatKw "AS"; let _ ← eatKw "OF"
-    let _ ← parseExpr
+    let _ ← ParseCtx.expr
     let _ ← parseOptionalAlias
   repeat
     -- ClickHouse `[LEFT|INNER] ARRAY JOIN expr [AS alias], ...`
@@ -3074,7 +3120,7 @@ private partial def parseRelation : P Relation := do
       expectKw "ARRAY"
       expectKw "JOIN"
       repeat
-        let _ ← parseExpr
+        let _ ← ParseCtx.expr
         let _ ← parseOptionalAlias
         if !(← eatSym ",") then break
       continue
@@ -3144,10 +3190,10 @@ private partial def parseRelation : P Relation := do
         expectKw "SYSTEM_TIME"
         expectKw "AS"
         expectKw "OF"
-        let asOf ← parseExpr
+        let asOf ← ParseCtx.expr
         -- Optional alias after `FOR SYSTEM_TIME AS OF` (some Flink queries put alias after)
         let extraAlias? ← parseOptionalAlias
-        let on? ← if ← eatKw "ON" then some <$> parseExpr else pure none
+        let on? ← if ← eatKw "ON" then some <$> ParseCtx.expr else pure none
         let (bTable, bAlias?) := match rhs with
           | .table n a _ => (n, a <|> extraAlias?)
           | _ => ("__build", extraAlias?)
@@ -3157,12 +3203,12 @@ private partial def parseRelation : P Relation := do
           -- Snowflake / Feldera `ASOF JOIN u MATCH_CONDITION [(] t.ts >= u.ts [)]`
           if ← eatKw "MATCH_CONDITION" then
             let mc ← if ← eatSym "(" then do
-                let e ← parseExpr
+                let e ← ParseCtx.expr
                 expectSym ")"
                 pure e
-              else parseExpr
+              else ParseCtx.expr
             if ← eatKw "ON" then
-              let on2 ← parseExpr
+              let on2 ← ParseCtx.expr
               pure (some (.binOp "AND" mc on2), [])
             else if ← eatKw "USING" then
               expectSym "("
@@ -3176,15 +3222,15 @@ private partial def parseRelation : P Relation := do
           -- DuckDB `JOIN b [APPROX] NEAREST n BY DISTANCE expr`
           else if (← isKw "NEAREST") || ((← isKw "APPROX") && (← isKw "NEAREST" 1)) then
             let _ ← eatKw "APPROX"; let _ ← eatKw "NEAREST"
-            let _ ← parseExpr
+            let _ ← ParseCtx.expr
             if ← eatKw "BY" then
               let _ ← eatKw "DISTANCE"
-              let _ ← parseExpr
+              let _ ← ParseCtx.expr
             pure (none, [])
           else if ← eatKw "ON" then
-            let mut cond ← parseExpr
+            let mut cond ← ParseCtx.expr
             while ← eatKw "ON" do
-              let c2 ← parseExpr
+              let c2 ← ParseCtx.expr
               cond := .binOp "AND" cond c2
             pure (some cond, [])
           else if ← eatKw "USING" then
@@ -3209,7 +3255,7 @@ private partial def parseRelation : P Relation := do
 
 -- ### Query & SetOp Parser
 
-private partial def parseSelectCore (ctes : List Cte) (recursive : Bool) : P Query := do
+@[nospecialize, noinline] private partial def parseSelectCore (ctes : List Cte) (recursive : Bool) : P Query := do
   expectKw "SELECT"
   let hints ← collectHints
   -- Optional GoogleSQL `SELECT WITH AGGREGATION_THRESHOLD / DIFFERENTIAL_PRIVACY / ANONYMIZATION [OPTIONS(...)]`
@@ -3245,7 +3291,7 @@ private partial def parseSelectCore (ctes : List Cte) (recursive : Bool) : P Que
     if ← eatKw "ON" then
       expectSym "("
       repeat
-        distinctOn := distinctOn ++ [← parseExpr]
+        distinctOn := distinctOn ++ [← ParseCtx.expr]
         if !(← eatSym ",") then break
       expectSym ")"
   else
@@ -3268,10 +3314,10 @@ private partial def parseSelectCore (ctes : List Cte) (recursive : Bool) : P Que
          ((← peek 2).pos > (← peek 1).pos + 1 || (← isSym "(" 3) || !((← peek 2).kind == .word || (← peek 2).kind == .qident)) then
         let al ← parseIdent
         expectSym ":"
-        let ex ← parseExpr
+        let ex ← ParseCtx.expr
         pure (ex, some al)
       else
-        pure (← parseExpr, none))
+        pure (← ParseCtx.expr, none))
     -- Optional Snowflake/BigQuery/DuckDB/ClickHouse `* EXCEPT/EXCLUDE/REPLACE/RENAME/APPLY (...)`
     repeat
       if ((← isKw "EXCEPT") && ((← isSym "(" 1) || ((← peek 1).kind == .word && !((← isKw "SELECT" 1) || (← isKw "WITH" 1) || (← isKw "ALL" 1) || (← isKw "DISTINCT" 1) || (← isKw "FROM" 1))))) ||
@@ -3318,7 +3364,7 @@ private partial def parseSelectCore (ctes : List Cte) (recursive : Bool) : P Que
       if (← isKw "WHERE") || (← isKw "GROUP") || (← isKw "ORDER") || (← isKw "LIMIT") ||
          (← isKw "HAVING") || (← isSym ";") || (← isSym ")") || (← peek).kind == .eof then
         break
-      froms := froms ++ [← parseRelation]
+      froms := froms ++ [← ParseCtx.relation]
       if !(← eatSym ",") then break
   -- ksqlDB `WINDOW [name] TUMBLING|HOPPING|SESSION (...)` right after FROM
   if (← isKw "WINDOW") &&
@@ -3365,18 +3411,18 @@ private partial def parseSelectCore (ctes : List Cte) (recursive : Bool) : P Que
     | lastRel :: rest => froms := rest.reverse ++ [.windowTvf wKind lastRel "ROWTIME" [] none]
     | [] => pure ()
   -- ClickHouse `PREWHERE`
-  let _ ← if ← eatKw "PREWHERE" then some <$> parseExpr else pure none
-  let where? ← if ← eatKw "WHERE" then some <$> parseExpr else pure none
+  let _ ← if ← eatKw "PREWHERE" then some <$> ParseCtx.expr else pure none
+  let where? ← if ← eatKw "WHERE" then some <$> ParseCtx.expr else pure none
   -- Snowflake/Oracle hierarchical `START WITH ... CONNECT BY [PRIOR] ...`
   if (← isKw "START") && (← isKw "WITH" 1) then
-    let _ ← advance; let _ ← advance; let _ ← parseExpr
+    let _ ← advance; let _ ← advance; let _ ← ParseCtx.expr
   if (← isKw "CONNECT") && (← isKw "BY" 1) then
     let _ ← advance; let _ ← advance
     let _ ← eatKw "NOCYCLE"
     let _ ← eatKw "PRIOR"
-    let _ ← parseExpr
+    let _ ← ParseCtx.expr
     if (← isKw "START") && (← isKw "WITH" 1) then
-      let _ ← advance; let _ ← advance; let _ ← parseExpr
+      let _ ← advance; let _ ← advance; let _ ← ParseCtx.expr
   let mut groupBy : List Expr := []
   if ← eatKw "GROUP" then
     expectKw "BY"
@@ -3397,17 +3443,17 @@ private partial def parseSelectCore (ctes : List Cte) (recursive : Bool) : P Que
               let mut nested : List Expr := []
               if !(← isSym ")") then
                 repeat
-                  nested := nested ++ [← parseExpr]
+                  nested := nested ++ [← ParseCtx.expr]
                   if !(← eatSym ",") then break
               expectSym ")"
               sets := sets ++ [.fn "GROUPING SETS" false nested none [] none]
             else
-              sets := sets ++ [← parseExpr]
+              sets := sets ++ [← ParseCtx.expr]
             if !(← eatSym ",") then break
         expectSym ")"
         groupBy := groupBy ++ [.fn "GROUPING SETS" false sets none [] none]
       else
-        groupBy := groupBy ++ [← parseExpr]
+        groupBy := groupBy ++ [← ParseCtx.expr]
       if !(← eatSym ",") then
         if !((← isKw "GROUPING") && (← isKw "SETS" 1)) then break
     -- Spark `GROUP BY a, b WITH CUBE` / `WITH ROLLUP` / ClickHouse `WITH TOTALS` (NOT Redshift `WITH NO SCHEMA BINDING`!)
@@ -3419,7 +3465,7 @@ private partial def parseSelectCore (ctes : List Cte) (recursive : Bool) : P Que
         groupBy := [.fn "ROLLUP" false groupBy none [] none]
       else if ← eatKw "TOTALS" then
         pure ()
-  let having? ← if ← eatKw "HAVING" then some <$> parseExpr else pure none
+  let having? ← if ← eatKw "HAVING" then some <$> ParseCtx.expr else pure none
   let mut windows : List NamedWindow := []
   if ← eatKw "WINDOW" then
     repeat
@@ -3428,7 +3474,7 @@ private partial def parseSelectCore (ctes : List Cte) (recursive : Bool) : P Que
       let spec ← parseWindowOver
       windows := windows ++ [{ name := wName, spec }]
       if !(← eatSym ",") then break
-  let qualify? ← if ← eatKw "QUALIFY" then some <$> parseExpr else pure none
+  let qualify? ← if ← eatKw "QUALIFY" then some <$> ParseCtx.expr else pure none
   if ← eatKw "WINDOW" then
     repeat
       let wName ← parseIdent
@@ -3445,7 +3491,7 @@ private partial def parseSelectCore (ctes : List Cte) (recursive : Bool) : P Que
       let _ ← advance; let _ ← advance
       repeat
         if (← eatKw "FROM") || (← eatKw "TO") || (← eatKw "STEP") || (← eatKw "STALENESS") then
-          let _ ← parseExpr
+          let _ ← ParseCtx.expr
         else break
   -- Spark `DISTRIBUTE BY` / `CLUSTER BY` / `SORT BY`
   repeat
@@ -3457,36 +3503,36 @@ private partial def parseSelectCore (ctes : List Cte) (recursive : Bool) : P Que
   let mut limit? : Option Expr := none
   if ← eatKw "LIMIT" then
     if (← peek).kind != .eof && !(← isSym ";") && !(← isSym ")") then
-      limit? := some (← parseExpr)
+      limit? := some (← ParseCtx.expr)
       let _ := (← eatKw "PERCENT") || (← eatSym "%")
       -- ClickHouse/MySQL `LIMIT offset, count`
       if ← eatSym "," then
-        limit? := some (← parseExpr)
+        limit? := some (← ParseCtx.expr)
     -- ClickHouse `LIMIT n [OFFSET m] BY a, b`
     if ← eatKw "BY" then
       repeat
-        let _ ← parseExpr
+        let _ ← ParseCtx.expr
         if !(← eatSym ",") then break
   let mut offset? : Option Expr := none
   if ← eatKw "OFFSET" then
-    let e ← parseExpr
+    let e ← ParseCtx.expr
     let _ := (← eatKw "ROWS") || (← eatKw "ROW")
     offset? := some e
     -- ClickHouse `LIMIT 2 OFFSET 1 BY a, b`
     if ← eatKw "BY" then
       repeat
-        let _ ← parseExpr
+        let _ ← ParseCtx.expr
         if !(← eatSym ",") then break
   if ← eatKw "FETCH" then
     let _ := (← eatKw "FIRST") || (← eatKw "NEXT")
-    let n ← parseExpr
+    let n ← ParseCtx.expr
     let _ := (← eatKw "ROWS") || (← eatKw "ROW")
     let _ ← eatKw "ONLY"
     if (← isKw "WITH") && (← isKw "TIES" 1) then
       let _ ← advance; let _ ← advance
     limit? := some n
   if offset?.isNone && (← eatKw "OFFSET") then
-    let e ← parseExpr
+    let e ← ParseCtx.expr
     let _ := (← eatKw "ROWS") || (← eatKw "ROW")
     offset? := some e
   if (← isKw "USING") && (← isKw "SAMPLE" 1) then
@@ -3499,7 +3545,7 @@ private partial def parseSelectCore (ctes : List Cte) (recursive : Bool) : P Que
         if tk.kind == .sym && tk.text == "(" then depth := depth + 1
         else if tk.kind == .sym && tk.text == ")" then depth := depth - 1
     else
-      let _ ← parseExpr
+      let _ ← ParseCtx.expr
       let _ := (← eatSym "%") || (← eatKw "PERCENT") || (← eatKw "ROWS") || (← eatKw "ROW")
       if ← eatSym "(" then
         let mut depth : Nat := 1
@@ -3510,7 +3556,7 @@ private partial def parseSelectCore (ctes : List Cte) (recursive : Bool) : P Que
   if ← eatKw "SETTINGS" then
     repeat
       let _ ← parseIdent
-      if ← eatSym "=" then let _ ← parseExpr
+      if ← eatSym "=" then let _ ← ParseCtx.expr
       if !(← eatSym ",") then break
   if ← eatKw "FORMAT" then
     let _ ← parseIdent
@@ -3518,7 +3564,7 @@ private partial def parseSelectCore (ctes : List Cte) (recursive : Bool) : P Que
   if (← isKw "PARTITION") && (← isKw "BY" 1) then
     let _ ← advance; let _ ← advance
     repeat
-      let _ ← parseExpr
+      let _ ← ParseCtx.expr
       if !(← eatSym ",") then break
   if ← eatKw "EMIT" then
     let _ := (← eatKw "CHANGES") || (← eatKw "FINAL")
@@ -3530,7 +3576,7 @@ private partial def parseSelectCore (ctes : List Cte) (recursive : Bool) : P Que
   pure (.select ctes recursive hints distinct distinctOn items froms
                 where? groupBy having? qualify? windows orderBy limit? offset?)
 
-private partial def parseQuery : P Query := do
+@[nospecialize, noinline] private partial def parseQueryImpl : P Query := do
   let mut ctes : List Cte := []
   let mut recursive := false
   if ← eatKw "WITH" then
@@ -3556,7 +3602,7 @@ private partial def parseQuery : P Query := do
               depth := depth - 1
               let _ := (← eatKw "IF") || (← eatKw "LOOP") || (← eatKw "WHILE") || (← eatKw "REPEAT") || (← eatKw "CASE")
         else if ← eatKw "RETURN" then
-          let _ ← parseExpr
+          let _ ← ParseCtx.expr
         let _ ← eatSym ";"
         let _ ← eatSym ","
       let _ ← eatKw "WITH"
@@ -3605,21 +3651,21 @@ private partial def parseQuery : P Query := do
               else if tk.kind == .sym && tk.text == ")" then depth := depth - 1
             pure (.values [])
           else do
-            let q' ← parseQuery
+            let q' ← ParseCtx.query
             expectSym ")"
             pure q'
         -- GoogleSQL `WITH DEPTH AS depth` / Postgres `SEARCH ...` / `CYCLE ...`
         if (← isKw "WITH") && (← isKw "DEPTH" 1) then
           let _ ← advance; let _ ← advance
           if ← eatKw "AS" then let _ ← parseIdent
-          if ← eatKw "BETWEEN" then do let _ ← parseAdditive; expectKw "AND"; let _ ← parseAdditive
+          if ← eatKw "BETWEEN" then do let _ ← ParseCtx.additive; expectKw "AND"; let _ ← ParseCtx.additive
         if (← isKw "SEARCH") || (← isKw "CYCLE") then
           while !(← isSym ",") && !(← isKw "SELECT") && !(← isKw "INSERT") && !(← isKw "UPDATE") && !(← isKw "DELETE") && (← peek).kind != .eof do
             let _ ← advance
         ctes := ctes ++ [{ name, colNames, query := q }]
       else
         -- Expression CTE (`WITH arrayJoin(...) AS arr`) or `WITH group_rows() AS GROUP ROWS`
-        let _ ← parseExpr
+        let _ ← ParseCtx.expr
         let _ ← eatKw "AS"
         if (← isKw "GROUP") && (← isKw "ROWS" 1) then
           let _ ← advance; let _ ← advance
@@ -3634,13 +3680,13 @@ private partial def parseQuery : P Query := do
           let mut row : List Expr := []
           if !(← isSym ")") then
             repeat
-              row := row ++ [← parseExpr]
+              row := row ++ [← ParseCtx.expr]
               let _ ← if ← eatKw "AS" then do let _ ← parseIdent; pure true else pure false
               if !(← eatSym ",") then break
           expectSym ")"
           rows := rows ++ [row]
         else
-          rows := rows ++ [[← parseExpr]]
+          rows := rows ++ [[← ParseCtx.expr]]
         if !(← eatSym ",") then break
       if ← eatKw "AS" then
         let _ ← if ← isSym "(" then pure none else some <$> parseIdent
@@ -3658,7 +3704,7 @@ private partial def parseQuery : P Query := do
     let _ ← parseDottedIdent
   let mut froms : List Relation := []
       repeat
-        froms := froms ++ [← parseRelation]
+        froms := froms ++ [← ParseCtx.relation]
         if !(← eatSym ",") then break
       if (← isKw "MAP") || (← isKw "REDUCE") then
         let mut depth : Nat := 0
@@ -3680,17 +3726,17 @@ private partial def parseQuery : P Query := do
         | other => pure other
       else
         -- DuckDB / BigQuery standalone `FROM tbl [WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT ...]` or `FROM tbl |> ...`
-        let where? ← if ← eatKw "WHERE" then some <$> parseExpr else pure none
+        let where? ← if ← eatKw "WHERE" then some <$> ParseCtx.expr else pure none
         let mut gb : List Expr := []
         if ← eatKw "GROUP" then
           expectKw "BY"
           repeat
-            gb := gb ++ [← parseExpr]
+            gb := gb ++ [← ParseCtx.expr]
             if !(← eatSym ",") then break
-        let hv? ← if ← eatKw "HAVING" then some <$> parseExpr else pure none
+        let hv? ← if ← eatKw "HAVING" then some <$> ParseCtx.expr else pure none
         let mut ob : List OrderItem := []
         if ← eatKw "ORDER" then do expectKw "BY"; ob ← parseOrderList
-        let lim? ← if ← eatKw "LIMIT" then some <$> parseExpr else pure none
+        let lim? ← if ← eatKw "LIMIT" then some <$> ParseCtx.expr else pure none
         while (← isSym "|") && (← isSym ">" 1) do
           let _ ← advance; let _ ← advance
           let mut depth : Nat := 0
@@ -3713,7 +3759,7 @@ private partial def parseQuery : P Query := do
       let tbl ← parseDottedIdent
       pure (.select ctes recursive [] false [] [(.star none, none)] [.table tbl none []] none [] none none [] [] none none)
     else if ← eatSym "(" then
-      let inner ← parseQuery
+      let inner ← ParseCtx.query
       expectSym ")"
       if !(← isKw "COMMENT") then
         let _ ← parseOptionalAlias
@@ -3756,7 +3802,7 @@ private partial def parseQuery : P Query := do
         let _ ← advance; let _ ← advance
       let rhs ← (do
         if ← eatSym "(" then
-          let inner ← parseQuery
+          let inner ← ParseCtx.query
           expectSym ")"
           pure inner
         else if ← eatKw "TABLE" then
@@ -3769,19 +3815,19 @@ private partial def parseQuery : P Query := do
               let mut row : List Expr := []
               if !(← isSym ")") then
                 repeat
-                  row := row ++ [← parseExpr]
+                  row := row ++ [← ParseCtx.expr]
                   if !(← eatSym ",") then break
               expectSym ")"
               rows := rows ++ [row]
             else
-              rows := rows ++ [[← parseExpr]]
+              rows := rows ++ [[← ParseCtx.expr]]
             if !(← eatSym ",") then break
           pure (.values rows)
         else if ← eatKw "FROM" then
           -- DuckDB `FROM t1 UNION FROM t2`
           let mut fs : List Relation := []
           repeat
-            fs := fs ++ [← parseRelation]
+            fs := fs ++ [← ParseCtx.relation]
             if !(← eatSym ",") then break
           pure (.select [] false [] false [] [(.star none, none)] fs none [] none none [] [] none none)
         else
@@ -3789,15 +3835,15 @@ private partial def parseQuery : P Query := do
       lhs := .setOp op lhs rhs [] none none
   -- Trailing ORDER BY / LIMIT / OFFSET / GoogleSQL pipe `|>` / ClickHouse `SETTINGS`
   let orderBy ← if ← eatKw "ORDER" then do expectKw "BY"; parseOrderList else pure []
-  let limit? ← if ← eatKw "LIMIT" then some <$> parseExpr else pure none
+  let limit? ← if ← eatKw "LIMIT" then some <$> ParseCtx.expr else pure none
   let offset? ← if ← eatKw "OFFSET" then do
-      let e ← parseExpr
+      let e ← ParseCtx.expr
       let _ := (← eatKw "ROWS") || (← eatKw "ROW")
       pure (some e)
     else pure none
   if ← eatKw "FETCH" then
     let _ := (← eatKw "FIRST") || (← eatKw "NEXT")
-    let _ ← parseExpr
+    let _ ← ParseCtx.expr
     let _ := (← eatKw "ROWS") || (← eatKw "ROW")
     let _ ← eatKw "ONLY"
     if (← isKw "WITH") && (← isKw "TIES" 1) then do let _ ← advance; let _ ← advance
@@ -3811,7 +3857,7 @@ private partial def parseQuery : P Query := do
       else if tk.kind == .sym && tk.text == ")" && depth > 0 then depth := depth - 1
   if ← eatKw "SETTINGS" then
     repeat
-      let _ ← parseIdent; expectSym "="; let _ ← parseExpr
+      let _ ← parseIdent; expectSym "="; let _ ← ParseCtx.expr
       if !(← eatSym ",") then break
   if ← eatKw "FORMAT" then
     let _ ← parseIdent
@@ -3822,6 +3868,21 @@ private partial def parseQuery : P Query := do
     else pure lhs
   | _ => pure lhs
 
+end WithParse
+
+mutual
+private partial def parseExpr : P Expr :=
+  letI : ParseCtx := ⟨parseExpr, parseQuery, parseRelation, parseAdditive⟩
+  parseExprImpl
+private partial def parseQuery : P Query :=
+  letI : ParseCtx := ⟨parseExpr, parseQuery, parseRelation, parseAdditive⟩
+  parseQueryImpl
+private partial def parseRelation : P Relation :=
+  letI : ParseCtx := ⟨parseExpr, parseQuery, parseRelation, parseAdditive⟩
+  parseRelationImpl
+private partial def parseAdditive : P Expr :=
+  letI : ParseCtx := ⟨parseExpr, parseQuery, parseRelation, parseAdditive⟩
+  parseAdditiveImpl
 end
 
 /-! ## DDL & Multi-Statement Script Parser -/
@@ -3878,7 +3939,8 @@ private def parseCreateTable (temporary orReplace : Bool) : P Stmt := do
   if ← eatSym "(" then
     if !(← isSym ")") then
       repeat
-        if (← isKw "WATERMARK") && ((← isKw "FOR" 1) || (← isKw "DELAY" 2)) then
+        let st ← get
+        if st.isKw "WATERMARK" && (st.isKw "FOR" 1 || st.isKw "DELAY" 2) then
           let _ ← advance
           if ← eatKw "FOR" then
             let col ← parseIdent
@@ -3891,7 +3953,8 @@ private def parseCreateTable (temporary orReplace : Bool) : P Stmt := do
             expectKw "OF"
             let delay ← parseExpr
             watermark? := some { column := col, expr := .binOp "-" (.col none col) delay }
-        else if ← eatKw "PRIMARY" then
+        else if st.isKw "PRIMARY" then
+          let _ ← advance
           expectKw "KEY"
           if !(← isSym "(") && !(← isKw "USING") then let _ ← parseIdent
           if ← eatKw "USING" then let _ ← advance
@@ -3899,26 +3962,24 @@ private def parseCreateTable (temporary orReplace : Bool) : P Stmt := do
           repeat
             primaryKey := primaryKey ++ [← parseIdent]
             if ← eatSym "(" then do let _ ← advance; expectSym ")"
-            let _ := (← eatKw "TIMESERIES") || (← eatKw "ASC") || (← eatKw "DESC")
+            let _ ← eatAnyKw ["TIMESERIES", "ASC", "DESC"]
             if !(← eatSym ",") then break
           expectSym ")"
           repeat
-            if ← eatKw "USING" then let _ ← advance
-            else if ← eatKw "INCLUDE" then
-              if ← eatSym "(" then
-                let mut depth : Nat := 1
-                while depth > 0 && (← peek).kind != .eof do
-                  let tk ← advance
-                  if tk.kind == .sym && tk.text == "(" then depth := depth + 1
-                  else if tk.kind == .sym && tk.text == ")" then depth := depth - 1
-            else if ← eatKw "COMMENT" then let _ ← advance
-            else if (← eatKw "VISIBLE") || (← eatKw "INVISIBLE") then pure ()
-            else if ← eatKw "KEY_BLOCK_SIZE" then do let _ ← eatSym "="; let _ ← advance
-            else if (← isKw "NOT") && (← isKw "ENFORCED" 1) then do
+            let st' ← get
+            if st'.isKw "USING" then let _ ← advance; let _ ← advance
+            else if st'.isKw "INCLUDE" then
+              let _ ← advance
+              if ← eatSym "(" then skipBalancedParens
+            else if st'.isKw "COMMENT" then let _ ← advance; let _ ← advance
+            else if st'.isAnyKw ["VISIBLE", "INVISIBLE"] then let _ ← advance
+            else if st'.isKw "KEY_BLOCK_SIZE" then do let _ ← advance; let _ ← eatSym "="; let _ ← advance
+            else if st'.isKw "NOT" && st'.isKw "ENFORCED" 1 then do
               let _ ← advance; let _ ← advance; pkNotEnforced := true
             else break
-        else if ← eatKw "UNIQUE" then
-          let _ := (← eatKw "KEY") || (← eatKw "INDEX")
+        else if st.isKw "UNIQUE" then
+          let _ ← advance
+          let _ ← eatAnyKw ["KEY", "INDEX"]
           if ← eatKw "NULLS" then do let _ ← eatKw "NOT"; let _ ← eatKw "DISTINCT"
           if !(← isSym "(") && !(← isKw "USING") then let _ ← parseIdent
           if ← eatKw "USING" then let _ ← advance
@@ -3927,18 +3988,20 @@ private def parseCreateTable (temporary orReplace : Bool) : P Stmt := do
           repeat
             ucols := ucols ++ [← parseIdent]
             if ← eatSym "(" then do let _ ← advance; expectSym ")"
-            let _ := (← eatKw "ASC") || (← eatKw "DESC")
+            let _ ← eatAnyKw ["ASC", "DESC"]
             if !(← eatSym ",") then break
           expectSym ")"
           repeat
-            if ← eatKw "USING" then let _ ← advance
-            else if ← eatKw "COMMENT" then let _ ← advance
-            else if (← eatKw "VISIBLE") || (← eatKw "INVISIBLE") then pure ()
-            else if ← eatKw "KEY_BLOCK_SIZE" then do let _ ← eatSym "="; let _ ← advance
-            else if (← isKw "NOT") && (← isKw "ENFORCED" 1) then do let _ ← advance; let _ ← advance
+            let st' ← get
+            if st'.isKw "USING" then let _ ← advance; let _ ← advance
+            else if st'.isKw "COMMENT" then let _ ← advance; let _ ← advance
+            else if st'.isAnyKw ["VISIBLE", "INVISIBLE"] then let _ ← advance
+            else if st'.isKw "KEY_BLOCK_SIZE" then do let _ ← advance; let _ ← eatSym "="; let _ ← advance
+            else if st'.isKw "NOT" && st'.isKw "ENFORCED" 1 then do let _ ← advance; let _ ← advance
             else break
           uniqueKeys := uniqueKeys ++ [ucols]
-        else if ← eatKw "FOREIGN" then
+        else if st.isKw "FOREIGN" then
+          let _ ← advance
           expectKw "KEY"
           if !(← isSym "(") then let _ ← parseIdent
           expectSym "("
@@ -3964,33 +4027,37 @@ private def parseCreateTable (temporary orReplace : Bool) : P Stmt := do
             while ← eatKw "ON" do
               let _ ← advance
               let _ ← advance
-              if (← isKw "NULL") || (← isKw "ACTION") || (← isKw "DEFAULT") then let _ ← advance
+              let _ ← eatAnyKw ["NULL", "ACTION", "DEFAULT"]
             foreignKeys := foreignKeys ++ [{ cols := fcols, refTable, refCols := rcols, notEnforced := fkNe }]
           else
             while ← eatKw "ON" do
               let _ ← advance; let _ ← advance
-              if (← isKw "NULL") || (← isKw "ACTION") || (← isKw "DEFAULT") then let _ ← advance
-        else if (← isKw "CHECK") && (← isSym "(" 1) then
+              let _ ← eatAnyKw ["NULL", "ACTION", "DEFAULT"]
+        else if st.isKw "CHECK" && st.isSym "(" 1 then
           let _ ← advance
           expectSym "("
           let ce ← parseExpr
           expectSym ")"
           checkExprs := checkExprs ++ [ce]
-        else if ← eatKw "CONSTRAINT" then
-          if !((← isKw "PRIMARY") || (← isKw "UNIQUE") || (← isKw "FOREIGN") || (← isKw "CHECK") || (← isKw "ASSUME") || (← isKw "EXCLUDE")) then
+        else if st.isKw "CONSTRAINT" then
+          let _ ← advance
+          if !(← isAnyKw ["PRIMARY", "UNIQUE", "FOREIGN", "CHECK", "ASSUME", "EXCLUDE"]) then
             let _ ← parseIdent
-          if ← eatKw "PRIMARY" then
+          let st' ← get
+          if st'.isKw "PRIMARY" then
+            let _ ← advance
             expectKw "KEY"
             expectSym "("
             repeat
               primaryKey := primaryKey ++ [← parseIdent]
-              let _ := (← eatKw "TIMESERIES") || (← eatKw "ASC") || (← eatKw "DESC")
+              let _ ← eatAnyKw ["TIMESERIES", "ASC", "DESC"]
               if !(← eatSym ",") then break
             expectSym ")"
             if ← eatKw "NOT" then
               expectKw "ENFORCED"
               pkNotEnforced := true
-          else if ← eatKw "UNIQUE" then
+          else if st'.isKw "UNIQUE" then
+            let _ ← advance
             expectSym "("
             let mut ucols : List String := []
             repeat
@@ -3999,7 +4066,8 @@ private def parseCreateTable (temporary orReplace : Bool) : P Stmt := do
             expectSym ")"
             if ← eatKw "NOT" then let _ ← eatKw "ENFORCED"
             uniqueKeys := uniqueKeys ++ [ucols]
-          else if ← eatKw "FOREIGN" then
+          else if st'.isKw "FOREIGN" then
+            let _ ← advance
             expectKw "KEY"
             expectSym "("
             let mut fcols : List String := []
@@ -4023,29 +4091,34 @@ private def parseCreateTable (temporary orReplace : Bool) : P Stmt := do
               while ← eatKw "ON" do
                 let _ ← advance
                 let _ ← advance
-                if (← isKw "NULL") || (← isKw "ACTION") || (← isKw "DEFAULT") then let _ ← advance
+                let _ ← eatAnyKw ["NULL", "ACTION", "DEFAULT"]
               foreignKeys := foreignKeys ++ [{ cols := fcols, refTable, refCols := rcols, notEnforced := fkNe }]
-          else if (← eatKw "CHECK") || (← eatKw "ASSUME") then
+          else if st'.isAnyKw ["CHECK", "ASSUME"] then
+            let _ ← advance
             let ce ← if ← eatSym "(" then do
-                let e ← if (← isKw "SELECT") || (← isKw "WITH") then .subquery <$> parseQuery else parseExpr
+                let e ← if ← isAnyKw ["SELECT", "WITH"] then .subquery <$> parseQuery else parseExpr
                 expectSym ")"
                 pure e
               else parseExpr
             checkExprs := checkExprs ++ [ce]
-          else if ← eatKw "EXCLUDE" then
+          else if st'.isKw "EXCLUDE" then
+            let _ ← advance
             let mut depth : Nat := 0
             while (← peek).kind != .eof do
-              if depth == 0 && ((← isSym ",") || (← isSym ")")) then break
+              let st2 ← get
+              if depth == 0 && st2.isAnySym [",", ")"] then break
               let tk ← advance
               if tk.kind == .sym && tk.text == "(" then depth := depth + 1
               else if tk.kind == .sym && tk.text == ")" && depth > 0 then depth := depth - 1
           else
             fail "expected PRIMARY KEY, UNIQUE, FOREIGN KEY, or CHECK after CONSTRAINT"
-        else if (← eatKw "INDEX") || (← eatKw "PROJECTION") || (← eatKw "EXCLUDE") || (← eatKw "LIKE") || (← eatKw "KEY") then
+        else if st.isAnyKw ["INDEX", "PROJECTION", "EXCLUDE", "LIKE", "KEY"] then
+          let _ ← advance
           -- ClickHouse `INDEX ...`, Postgres `EXCLUDE USING gist(...)` / `LIKE B INCLUDING ...`, MySQL `KEY idx (...)`
           let mut depth : Nat := 0
           while (← peek).kind != .eof do
-            if depth == 0 && ((← isSym ",") || (← isSym ")")) then break
+            let st2 ← get
+            if depth == 0 && st2.isAnySym [",", ")"] then break
             let tk ← advance
             if tk.kind == .sym && tk.text == "(" then depth := depth + 1
             else if tk.kind == .sym && tk.text == ")" && depth > 0 then depth := depth - 1
@@ -4053,11 +4126,12 @@ private def parseCreateTable (temporary orReplace : Bool) : P Stmt := do
           let colName ← parseIdent
           if ← eatKw "AS" then
             let expr ← parseExpr
-            let _ := (← eatKw "STORED") || (← eatKw "VIRTUAL")
-            if (← isKw "NOT") && (← isKw "NULL" 1) then do let _ ← advance; let _ ← advance
+            let _ ← eatAnyKw ["STORED", "VIRTUAL"]
+            let st2 ← get
+            if st2.isKw "NOT" && st2.isKw "NULL" 1 then do let _ ← advance; let _ ← advance
             else let _ ← eatKw "NULL"
             columns := columns ++ [.computed colName expr]
-          else if (← isSym ",") || (← isSym ")") then
+          else if ← isAnySym [",", ")"] then
             -- Snowflake `CREATE DYNAMIC TABLE product (a, b, c) AS SELECT ...`
             columns := columns ++ [.physical colName (.raw "ANY") false]
           else
@@ -4077,41 +4151,49 @@ private def parseCreateTable (temporary orReplace : Bool) : P Stmt := do
               isMeta := true
             if !isMeta then
               repeat
-                if ← eatKw "NOT" then
-                  expectKw "NULL"
+                let st2 ← get
+                let tk0 := st2.peek 0
+                if st2.isKw "NOT" && st2.isKw "NULL" 1 then
+                  let _ ← advance; let _ ← advance
                   notNull := true
-                else if ← eatKw "NULL" then
+                else if st2.isKw "NULL" then
+                  let _ ← advance
                   notNull := false
-                else if ← eatKw "LATENESS" then
+                else if st2.isKw "LATENESS" then
+                  let _ ← advance
                   let _ ← parseExpr
-                else if ← eatKw "PRIMARY" then
+                else if st2.isKw "PRIMARY" then
+                  let _ ← advance
                   expectKw "KEY"
-                  let _ := (← eatKw "ASC") || (← eatKw "DESC")
+                  let _ ← eatAnyKw ["ASC", "DESC"]
                   primaryKey := primaryKey ++ [colName]
                   notNull := true
                   if ← eatKw "NOT" then
                     expectKw "ENFORCED"
                     pkNotEnforced := true
-                else if ← eatKw "CONSTRAINT" then
+                else if st2.isKw "CONSTRAINT" then
+                  let _ ← advance
                   -- Inline column constraint name (optional in MySQL `a INT CONSTRAINT CHECK (a > 0)`)
-                  if !((← isKw "PRIMARY") || (← isKw "UNIQUE") || (← isKw "CHECK") || (← isKw "NOT") || (← isKw "NULL") || (← isKw "REFERENCES")) then
+                  if !(← isAnyKw ["PRIMARY", "UNIQUE", "CHECK", "NOT", "NULL", "REFERENCES"]) then
                     let _ ← parseIdent
-                else if (← eatKw "INVISIBLE") || (← eatKw "VISIBLE") then
-                  pure ()
-                else if ← eatKw "UNIQUE" then
+                else if st2.isAnyKw ["INVISIBLE", "VISIBLE", "HEADERS"] then
+                  let _ ← advance
+                else if st2.isKw "UNIQUE" then
+                  let _ ← advance
                   uniqueKeys := uniqueKeys ++ [[colName]]
-                  if (← isKw "NULLS") then
-                    let _ ← advance; let _ ← eatKw "NOT"; let _ ← eatKw "DISTINCT"
+                  if ← eatKw "NULLS" then
+                    let _ ← eatKw "NOT"; let _ ← eatKw "DISTINCT"
                   if ← eatKw "NOT" then let _ ← eatKw "ENFORCED"
-                else if ← eatKw "KEY" then
+                else if st2.isKw "KEY" then
+                  let _ ← advance
                   primaryKey := primaryKey ++ [colName]
-                else if ← eatKw "HEADERS" then
-                  pure ()
-                else if ← eatKw "HEADER" then
+                else if st2.isKw "HEADER" then
+                  let _ ← advance
                   if ← eatSym "(" then
                     let _ ← advance; expectSym ")"
-                else if (← eatKw "REFERENCES") || ((← isKw "FOREIGN") && (← isKw "KEY" 1)) then
+                else if st2.isKw "REFERENCES" || (st2.isKw "FOREIGN" && st2.isKw "KEY" 1) then
                   if ← eatKw "FOREIGN" then do expectKw "KEY"; expectKw "REFERENCES"
+                  else let _ ← advance
                   let refTable ← parseDottedIdent
                   let mut rcols : List String := []
                   if ← eatSym "(" then
@@ -4126,88 +4208,74 @@ private def parseCreateTable (temporary orReplace : Bool) : P Stmt := do
                   while ← eatKw "ON" do
                     let _ ← advance
                     let _ ← advance
-                    if (← isKw "NULL") || (← isKw "ACTION") || (← isKw "DEFAULT") then let _ ← advance
+                    let _ ← eatAnyKw ["NULL", "ACTION", "DEFAULT"]
                   foreignKeys := foreignKeys ++ [{ cols := [colName], refTable, refCols := rcols, notEnforced := fkNe }]
-                else if ← eatKw "CHECK" then
+                else if st2.isKw "CHECK" then
+                  let _ ← advance
                   expectSym "("
                   let ce ← parseExpr
                   expectSym ")"
                   checkExprs := checkExprs ++ [ce]
-                else if ← eatKw "DEFAULT" then
+                else if st2.isKw "DEFAULT" then
+                  let _ ← advance
                   let _ ← parseExpr
-                else if (← isKw "ON") && (← isKw "UPDATE" 1) then
+                else if st2.isKw "ON" && st2.isKw "UPDATE" 1 then
                   let _ ← advance; let _ ← advance; let _ ← parseExpr
-                else if ← eatKw "COLLATE" then
+                else if st2.isKw "COLLATE" then
+                  let _ ← advance
                   let _ ← parseDottedIdent
-                else if ← eatKw "OPTIONS" then
+                else if st2.isKw "OPTIONS" then
+                  let _ ← advance
                   expectSym "("
-                  let mut depth : Nat := 1
-                  while depth > 0 && (← peek).kind != .eof do
-                    let tk ← advance
-                    if tk.kind == .sym && tk.text == "(" then depth := depth + 1
-                    else if tk.kind == .sym && tk.text == ")" then depth := depth - 1
-                else if (← eatKw "AUTOINCREMENT") || (← eatKw "AUTO_INCREMENT") || (← eatKw "IDENTITY") then
-                  if ← eatSym "(" then
-                    let mut depth : Nat := 1
-                    while depth > 0 && (← peek).kind != .eof do
-                      let tk ← advance
-                      if tk.kind == .sym && tk.text == "(" then depth := depth + 1
-                      else if tk.kind == .sym && tk.text == ")" then depth := depth - 1
+                  skipBalancedParens
+                else if st2.isAnyKw ["AUTOINCREMENT", "AUTO_INCREMENT", "IDENTITY"] then
+                  let _ ← advance
+                  if ← eatSym "(" then skipBalancedParens
                   repeat
-                    if ← eatKw "START" then
-                      let _ ← eatKw "WITH"; let _ ← parseExpr
-                    else if ← eatKw "INCREMENT" then
-                      let _ ← eatKw "BY"; let _ ← parseExpr
-                    else if (← eatKw "ORDER") || (← eatKw "NOORDER") then pure ()
+                    let st3 ← get
+                    if st3.isKw "START" then
+                      let _ ← advance; let _ ← eatKw "WITH"; let _ ← parseExpr
+                    else if st3.isKw "INCREMENT" then
+                      let _ ← advance; let _ ← eatKw "BY"; let _ ← parseExpr
+                    else if st3.isAnyKw ["ORDER", "NOORDER"] then let _ ← advance
                     else break
-                else if ← eatKw "GENERATED" then
-                  let _ := (← eatKw "ALWAYS") || ((← eatKw "BY") && (← eatKw "DEFAULT"))
+                else if st2.isKw "GENERATED" then
+                  let _ ← advance
+                  if ← eatKw "ALWAYS" then pure ()
+                  else if ← eatKw "BY" then let _ ← eatKw "DEFAULT"
                   let _ ← eatKw "AS"
                   if ← eatKw "IDENTITY" then
-                    if ← eatSym "(" then
-                      let mut depth : Nat := 1
-                      while depth > 0 && (← peek).kind != .eof do
-                        let tk ← advance
-                        if tk.kind == .sym && tk.text == "(" then depth := depth + 1
-                        else if tk.kind == .sym && tk.text == ")" then depth := depth - 1
+                    if ← eatSym "(" then skipBalancedParens
                   else
                     let _ ← parseExpr
-                    let _ := (← eatKw "STORED") || (← eatKw "VIRTUAL")
-                else if ← eatKw "AS" then
+                    let _ ← eatAnyKw ["STORED", "VIRTUAL"]
+                else if st2.isKw "AS" then
+                  let _ ← advance
                   -- Snowflake/SQLite generated column `col1 date as (expr) [STORED|VIRTUAL]`
                   let _ ← parseExpr
-                  let _ := (← eatKw "STORED") || (← eatKw "VIRTUAL")
-                else if (← eatKw "FORMAT") || (← eatKw "TITLE") then
+                  let _ ← eatAnyKw ["STORED", "VIRTUAL"]
+                else if st2.isAnyKw ["FORMAT", "TITLE", "ENCODE", "COMMENT"] then
+                  let _ ← advance; let _ ← advance
+                else if st2.isKw "COMPRESS" then
                   let _ ← advance
-                else if ← eatKw "COMPRESS" then
-                  if ← eatSym "(" then
-                    let mut depth : Nat := 1
-                    while depth > 0 && (← peek).kind != .eof do
-                      let tk ← advance
-                      if tk.kind == .sym && tk.text == "(" then depth := depth + 1
-                      else if tk.kind == .sym && tk.text == ")" then depth := depth - 1
+                  if ← eatSym "(" then skipBalancedParens
                   else if (← peek).kind == .str || (← peek).kind == .intLit then
                     let _ ← advance
-                else if (← eatKw "CASESPECIFIC") || (← eatKw "NOT") then
+                else if st2.isAnyKw ["CASESPECIFIC", "NOT"] then
+                  let _ ← advance
                   let _ ← eatKw "CASESPECIFIC"
-                else if (← isKw "CHARACTER") && (← isKw "SET" 1) then
+                else if st2.isKw "CHARACTER" && st2.isKw "SET" 1 then
                   let _ ← advance; let _ ← advance; let _ ← advance
-                else if ← eatKw "CODEC" then
-                  if ← eatSym "(" then
-                    let mut depth : Nat := 1
-                    while depth > 0 && (← peek).kind != .eof do
-                      let tk ← advance
-                      if tk.kind == .sym && tk.text == "(" then depth := depth + 1
-                      else if tk.kind == .sym && tk.text == ")" then depth := depth - 1
-                else if (← eatKw "ALIAS") || (← eatKw "MATERIALIZED") || (← eatKw "EPHEMERAL") || (← eatKw "TTL") then
-                  if !(← isSym ",") && !(← isSym ")") && !(← isKw "CODEC") && !(← isKw "COMMENT") && !(← isKw "TTL") then
+                else if st2.isKw "CODEC" then
+                  let _ ← advance
+                  if ← eatSym "(" then skipBalancedParens
+                else if st2.isAnyKw ["ALIAS", "MATERIALIZED", "EPHEMERAL", "TTL"] then
+                  let _ ← advance
+                  let st3 ← get
+                  if !st3.isAnySym [",", ")"] && !st3.isAnyKw ["CODEC", "COMMENT", "TTL"] then
                     let _ ← parseExpr
-                else if (← peek).kind == .word &&
-                        ["HLL_UNION", "BITMAP_UNION", "SUM", "MAX", "MIN", "REPLACE", "REPLACE_IF_NOT_NULL", "GENERIC"].contains (← peek).text.toUpper then
-                  let _ ← advance
-                else if ← eatKw "ENCODE" then
-                  let _ ← advance
-                else if ← eatKw "COMMENT" then
+                else if tk0.kind == .word &&
+                        ["HLL_UNION", "BITMAP_UNION", "SUM", "MAX", "MIN", "REPLACE", "REPLACE_IF_NOT_NULL", "GENERIC"].contains tk0.text.toUpper then
                   let _ ← advance
                 else
                   break
@@ -4224,19 +4292,19 @@ private def parseCreateTable (temporary orReplace : Bool) : P Stmt := do
   let mut tblProperties : List (String × String) := []
   let mut asQuery? : Option Query := none
   repeat
-    if ← eatKw "USING" then
+    let st ← get
+    let tk0 := st.peek 0
+    if st.isKw "USING" then
+      let _ ← advance
       usingFormat? := some (← parseDottedIdent)
-    else if ← eatKw "ENGINE" then
+    else if st.isKw "ENGINE" then
+      let _ ← advance
       let _ ← eatSym "="
       let eng ← parseIdent
-      if ← eatSym "(" then
-        let mut depth : Nat := 1
-        while depth > 0 && (← peek).kind != .eof do
-          let tk ← advance
-          if tk.kind == .sym && tk.text == "(" then depth := depth + 1
-          else if tk.kind == .sym && tk.text == ")" then depth := depth - 1
+      if ← eatSym "(" then skipBalancedParens
       engine? := some eng
-    else if ← eatKw "ORDER" then
+    else if st.isKw "ORDER" then
+      let _ ← advance
       expectKw "BY"
       if ← eatSym "(" then
         if !(← isSym ")") then
@@ -4248,7 +4316,7 @@ private def parseCreateTable (temporary orReplace : Bool) : P Stmt := do
       else
         let e ← parseExpr
         if let .col _ c := e then clusterBy := clusterBy ++ [c]
-    else if (← isKw "PRIMARY") && (← isKw "KEY" 1) then
+    else if st.isKw "PRIMARY" && st.isKw "KEY" 1 then
       let _ ← advance; let _ ← advance
       if ← eatSym "(" then
         repeat
@@ -4259,7 +4327,8 @@ private def parseCreateTable (temporary orReplace : Bool) : P Stmt := do
       else
         let e ← parseExpr
         if let .col _ c := e then primaryKey := primaryKey ++ [c]
-    else if ← eatKw "CLUSTER" then
+    else if st.isKw "CLUSTER" then
+      let _ ← advance
       expectKw "BY"
       if ← eatSym "(" then
         repeat
@@ -4272,7 +4341,8 @@ private def parseCreateTable (temporary orReplace : Bool) : P Stmt := do
           let e ← parseExpr
           if let .col _ c := e then clusterBy := clusterBy ++ [c]
           if !(← eatSym ",") then break
-    else if ← eatKw "PARTITION" then
+    else if st.isKw "PARTITION" then
+      let _ ← advance
       expectKw "BY"
       if ← eatSym "(" then
         repeat
@@ -4283,8 +4353,7 @@ private def parseCreateTable (temporary orReplace : Bool) : P Stmt := do
           | _ => pure ()
           if !(← eatSym ",") then break
         expectSym ")"
-      else if (← isKw "RANGE") || (← isKw "LIST") || (← isKw "HASH") then
-        let _ ← advance
+      else if ← eatAnyKw ["RANGE", "LIST", "HASH"] then
         expectSym "("
         repeat
           let e ← parseExpr
@@ -4307,27 +4376,30 @@ private def parseCreateTable (temporary orReplace : Bool) : P Stmt := do
           let tk ← advance
           if tk.kind == .sym && (tk.text == "(" || tk.text == "[") then depth := depth + 1
           else if tk.kind == .sym && (tk.text == ")" || tk.text == "]") then depth := depth - 1
-    else if ← eatKw "TTL" then
+    else if st.isKw "TTL" then
+      let _ ← advance
       -- ClickHouse `TTL expr [DELETE|TO VOLUME ...] [WHERE ...]`
-      while !(← isSym ";") && !(← isKw "SETTINGS") && !(← isKw "AS") && (← peek).kind != .eof do
+      while !(← isSym ";") && !(← isAnyKw ["SETTINGS", "AS"]) && (← peek).kind != .eof do
         let _ ← advance
-    else if ← eatKw "STORED" then
+    else if st.isKw "STORED" then
+      let _ ← advance
       expectKw "AS"
       if ← eatKw "INPUTFORMAT" then
         let _ ← advance
         if ← eatKw "OUTPUTFORMAT" then let _ ← advance
       else
         let _ ← parseIdent
-    else if (← isKw "ROW") && (← isKw "FORMAT" 1) then
+    else if st.isKw "ROW" && st.isKw "FORMAT" 1 then
       let _ ← advance; let _ ← advance
       if ← eatKw "SERDE" then let _ ← advance
       else if ← eatKw "DELIMITED" then
-        while !(← isSym ";") && !(← isKw "STORED") && !(← isKw "LOCATION") && !(← isKw "TBLPROPERTIES") && !(← isKw "AS") && (← peek).kind != .eof do
+        while !(← isSym ";") && !(← isAnyKw ["STORED", "LOCATION", "TBLPROPERTIES", "AS"]) && (← peek).kind != .eof do
           let _ ← advance
-    else if ← eatSym "," then
+    else if st.isSym "," then
+      let _ ← advance
       -- MySQL allows commas between table options (`ENGINE=InnoDB, COMMENT='c'`)
       pure ()
-    else if (← peek).kind == .word &&
+    else if tk0.kind == .word &&
             ["COPY", "CLONE", "ON", "TARGET_LAG", "WAREHOUSE", "STORAGE", "BASE_LOCATION",
              "EXTERNAL_VOLUME", "CATALOG", "CHANGE_TRACKING", "TAG", "DEFAULT", "ROW", "EMPTY",
              "SAMPLE", "AUTO_REFRESH", "FILE_FORMAT", "PATTERN", "INTEGRATION", "REFRESH_ON_CREATE",
@@ -4335,104 +4407,100 @@ private def parseCreateTable (temporary orReplace : Bool) : P Stmt := do
              "PROPERTIES", "PRIMARY", "INDEX", "ENGINE", "AUTO_INCREMENT", "CHARSET", "CHARACTER",
              "COLLATE", "DISTSTYLE", "DISTKEY", "SORTKEY", "COMPOUND", "INTERLEAVED", "BACKUP",
              "STRICT", "SHALLOW", "DEEP", "INHERITS", "KEY_BLOCK_SIZE", "MAX_ROWS", "MIN_ROWS",
-             "ROW_FORMAT", "PACK_KEYS", "STATS_PERSISTENT", "COMPRESSION", "ENCRYPTION"].contains (← peek).text.toUpper then
+             "ROW_FORMAT", "PACK_KEYS", "STATS_PERSISTENT", "COMPRESSION", "ENCRYPTION"].contains tk0.text.toUpper then
       let _ ← advance
       -- Track paren depth so `CLONE tbl AT (TIMESTAMP => CAST(... AS TIMESTAMPTZ))` doesn't stop at inner `AS`!
       let mut depth : Nat := 0
       while (← peek).kind != .eof do
-        if depth == 0 && ((← isSym ";") || ((← isKw "AS") && !(← isKw "OF" 1)) || (← isKw "CLUSTER") || (← isKw "WITH")) then break
+        let st2 ← get
+        if depth == 0 && (st2.isSym ";" || (st2.isKw "AS" && !st2.isKw "OF" 1) || st2.isAnyKw ["CLUSTER", "WITH"]) then break
         let tk ← advance
         if tk.kind == .sym && tk.text == "(" then depth := depth + 1
         else if tk.kind == .sym && tk.text == ")" && depth > 0 then depth := depth - 1
-    else if ← eatKw "SETTINGS" then
+    else if st.isKw "SETTINGS" then
+      let _ ← advance
       repeat
         let _ ← parseIdent
         expectSym "="
         let _ ← parseExpr
         if !(← eatSym ",") then break
-    else if ← eatKw "OPTIONS" then
+    else if st.isKw "OPTIONS" then
+      let _ ← advance
       expectSym "("
-      let mut depth : Nat := 1
-      while depth > 0 && (← peek).kind != .eof do
-        let tk ← advance
-        if tk.kind == .sym && tk.text == "(" then depth := depth + 1
-        else if tk.kind == .sym && tk.text == ")" then depth := depth - 1
-    else if ← eatKw "CLUSTERED" then
+      skipBalancedParens
+    else if st.isKw "CLUSTERED" then
+      let _ ← advance
       expectKw "BY"
       expectSym "("
-      let mut depth : Nat := 1
-      while depth > 0 && (← peek).kind != .eof do
-        let tk ← advance
-        if tk.kind == .sym && tk.text == "(" then depth := depth + 1
-        else if tk.kind == .sym && tk.text == ")" then depth := depth - 1
+      skipBalancedParens
       if ← eatKw "SORTED" then
         expectKw "BY"
         expectSym "("
-        let mut d2 : Nat := 1
-        while d2 > 0 && (← peek).kind != .eof do
-          let tk ← advance
-          if tk.kind == .sym && tk.text == "(" then d2 := d2 + 1
-          else if tk.kind == .sym && tk.text == ")" then d2 := d2 - 1
+        skipBalancedParens
       if ← eatKw "INTO" then
         let _ ← advance
         let _ ← eatKw "BUCKETS"
-    else if ← eatKw "LIKE" then
+    else if st.isKw "LIKE" then
+      let _ ← advance
       let _ ← parseDottedIdent
-    else if ← eatKw "PARTITIONED" then
+    else if st.isKw "PARTITIONED" then
+      let _ ← advance
       expectKw "BY"
       expectSym "("
       repeat
         let e ← parseExpr
-        if !(← isSym ",") && !(← isSym ")") then
+        if !(← isAnySym [",", ")"]) then
           let _ ← parseSqlType
         if let .col _ c := e then partitionBy := partitionBy ++ [c]
         if !(← eatSym ",") then break
       expectSym ")"
-    else if ← eatKw "WITH" then
+    else if st.isKw "WITH" then
+      let _ ← advance
       if ← isSym "(" then
         withOptions ← parseKeyValOptions
       else
         -- BigQuery `WITH CONNECTION c` / Snowflake `WITH ROW ACCESS POLICY ...`
         while !(← isSym ";") && !(← isKw "AS") && (← peek).kind != .eof do let _ ← advance
-    else if ← eatKw "TBLPROPERTIES" then
+    else if st.isKw "TBLPROPERTIES" then
+      let _ ← advance
       tblProperties ← parseKeyValOptions
-    else if ← eatKw "COMMENT" then
+    else if st.isKw "COMMENT" then
+      let _ ← advance
       let _ ← eatSym "="
       let _ ← advance
-    else if ← eatKw "LOCATION" then
+    else if st.isKw "LOCATION" then
+      let _ ← advance
       let _ ← eatSym "="
-      while !(← isSym ";") && !(← isKw "AUTO_REFRESH") && !(← isKw "FILE_FORMAT") && !(← isKw "PATTERN") &&
-            !(← isKw "PARTITION") && !(← isKw "AS") && !(← isKw "WITH") && !(← isKw "TBLPROPERTIES") &&
-            !(← isKw "COMMENT") && (← peek).kind != .eof do
+      while !(← isSym ";") && !(← isAnyKw ["AUTO_REFRESH", "FILE_FORMAT", "PATTERN", "PARTITION", "AS", "WITH", "TBLPROPERTIES", "COMMENT"]) && (← peek).kind != .eof do
         let _ ← advance
-    else if ← eatKw "AS" then
+    else if st.isKw "AS" then
+      let _ ← advance
       let _ ← eatKw "MATERIALIZED"
-      if (← isKw "USING") && (← isKw "EXTERNAL" 1) then
+      let st2 ← get
+      if st2.isKw "USING" && st2.isKw "EXTERNAL" 1 then
         -- Athena `CREATE TABLE t ... AS USING EXTERNAL FUNCTION ... SELECT ...`
-        while !(← isKw "SELECT") && !(← isKw "WITH") && !(← isSym ";") && (← peek).kind != .eof do
+        while !(← isAnyKw ["SELECT", "WITH"]) && !(← isSym ";") && (← peek).kind != .eof do
           let _ ← advance
       asQuery? := some (← parseQuery)
-    else if (← isKw "APPLY") && (← isSym "(" 1) then
+    else if st.isKw "APPLY" && st.isSym "(" 1 then
       -- ClickHouse `COLUMNS('.*field') APPLY(toUInt64)`
       let _ ← advance
       expectSym "("
       let _ ← parseExpr
       expectSym ")"
-    else if (← eatKw "UESCAPE") then
-      let _ ← advance
-    else if (← isKw "AGAINST") && (← isSym "(" 1) then
+    else if st.isKw "UESCAPE" then
+      let _ ← advance; let _ ← advance
+    else if st.isKw "AGAINST" && st.isSym "(" 1 then
       -- MySQL `MATCH(...) AGAINST('abc' IN BOOLEAN MODE)`
       let _ ← advance; let _ ← advance
-      let mut depth : Nat := 1
-      while depth > 0 && (← peek).kind != .eof do
-        let tk ← advance
-        if tk.kind == .sym && tk.text == "(" then depth := depth + 1
-        else if tk.kind == .sym && tk.text == ")" then depth := depth - 1
-    else if (← eatKw "COLLATE") then
+      skipBalancedParens
+    else if st.isKw "COLLATE" then
+      let _ ← advance
       -- GoogleSQL / Postgres `expr COLLATE "binary"` or `COLLATE @collation_name`
       let _ ← eatSym "@"
       let _ ← advance
-    else if (← eatKw "WATERMARK") then
+    else if st.isKw "WATERMARK" then
+      let _ ← advance
       -- Spark 3.5+ Structured Streaming SQL: `FROM tbl WATERMARK ts DELAY OF INTERVAL 5 SECONDS`
       let _ ← parseIdent
       expectKw "DELAY"
@@ -4518,7 +4586,9 @@ private def parseCreateView (temporary orReplace : Bool) : P Stmt := do
       while !(← isSym ";") && (← peek).kind != .eof do let _ ← advance
     pure (.createView { temporary, orReplace, ifNotExists, name, colNames, query })
 
-private partial def parseStmt : P Stmt := do
+private partial def parseStmt : P Stmt :=
+  letI : ParseCtx := ⟨parseExpr, parseQuery, parseRelation, parseAdditive⟩
+  do
   let _ ← collectHints
   if ← eatKw "SET" then
     let _ := (← eatKw "VARIABLE") || (← eatKw "VAR") || (← eatKw "SESSION") || (← eatKw "GLOBAL") || (← eatKw "LOCAL") || (← eatKw "PERSIST") || (← eatKw "PERSIST_ONLY")

@@ -1,0 +1,154 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0); leave blank to build without publishing a release"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: macos-14
+            target: aarch64-apple-darwin
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Determine release tag
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG:-dev}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache elan toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.elan
+          key: elan-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}
+
+      - name: Install elan and Lean toolchain
+        shell: bash
+        run: |
+          if ! command -v elan >/dev/null 2>&1; then
+            curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+              | sh -s -- -y --default-toolchain none
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.elan/bin:$PATH"
+          elan toolchain install "$(cat lean-toolchain)"
+          lean --version
+          lake --version
+
+      - name: Cache Lake build
+        uses: actions/cache@v4
+        with:
+          path: .lake/build
+          key: lake-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain', 'lakefile.lean', 'CypherLean/**/*.lean', 'Main.lean') }}
+          restore-keys: |
+            lake-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain', 'lakefile.lean') }}-
+            lake-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Build release binary & verify proofs
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ runner.os }}" == "macOS" ]]; then
+            export LEAN_CC="/usr/bin/clang"
+            export LIBRARY_PATH="$(lean --print-prefix)/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
+          fi
+          lake build CypherLean CypherLean.Proof.GremlinSparqlLaws cypher-lean gremlin-tests stream-sql-tests
+
+      - name: Run smoke tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          .lake/build/bin/cypher-lean --help | head -n 5
+          .lake/build/bin/gremlin-tests
+          .lake/build/bin/stream-sql-tests
+
+      - name: Strip and package binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          strip .lake/build/bin/cypher-lean
+          ls -lh .lake/build/bin/cypher-lean
+
+          ARCHIVE="cypher-lean-${{ steps.meta.outputs.tag }}-${{ matrix.target }}.tar.gz"
+          STAGE="dist/cypher-lean-${{ steps.meta.outputs.tag }}-${{ matrix.target }}"
+          mkdir -p "$STAGE"
+          cp .lake/build/bin/cypher-lean "$STAGE/cypher-lean"
+          cp README.md "$STAGE/README.md"
+          if [[ -d LICENSES ]]; then
+            cp -R LICENSES "$STAGE/LICENSES"
+          fi
+          tar -C dist -czf "dist/${ARCHIVE}" "$(basename "$STAGE")"
+          (cd dist && shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          cat "dist/${ARCHIVE}.sha256"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cypher-lean-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.event.inputs.tag != '')
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Combine checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat dist/*.sha256 > dist/SHA256SUMS.txt
+          cat dist/SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          gh release create "$TAG" \
+            dist/*.tar.gz \
+            dist/SHA256SUMS.txt \
+            --title "$TAG" \
+            --generate-notes

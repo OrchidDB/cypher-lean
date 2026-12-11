@@ -13,6 +13,7 @@ build:
 	$(LAKE_ENV) $(LAKE) build CypherLean cypher-lean cypher-lower
 
 release: build
+	strip .lake/build/bin/cypher-lean .lake/build/bin/cypher-lower
 
 proofs:
 	$(LAKE) build CypherLean CypherLean.Proof.GremlinSparqlLaws

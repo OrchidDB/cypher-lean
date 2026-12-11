@@ -406,36 +406,20 @@ end MathExpr
 
 /-! ## Evaluation -/
 
-mutual
+private class EvalCtx where
+  runSteps : Array CStep → Array Traverser → Bool → M (Array Traverser)
 
-/-- Run steps over traversers; `start` marks the beginning of a root/`g.` traversal. -/
-partial def runSteps (cs : Array CStep) (ts : Array Traverser) (start : Bool) : M (Array Traverser) := do
-  let mut ts := ts
-  let mut start := start
-  for c in cs do
-    if start && ["withSideEffect", "withSack", "withStrategies", "withoutStrategies", "withBulk",
-                 "withPath", "with", "withComputer"].contains c.name then
-      configure c
-      continue
-    ts ← applyStep c ts start
-    start := false
-    if !c.labels.isEmpty then ts := ts.map (·.addLabels c.labels)
-    let mode := (← get).pathMode
-    if mode < 2 then
-      -- only labelled path entries are observable
-      ts := ts.map fun t => { t with path := t.path.filter (!·.2.isEmpty) }
-      if ts.size > 1000 then ts := bulkMerge ts
-    burn (ts.size + 1)
-  return ts
-
-partial def run (steps : Array Step) (t : Traverser) : M (Array Traverser) :=
-  runMany steps #[t]
+section WithEval
+variable [EvalCtx]
 
 partial def runMany (steps : Array Step) (ts : Array Traverser) : M (Array Traverser) := do
   modify fun st => { st with depth := st.depth + 1 }
-  let r ← runSteps (compile steps) ts false
+  let r ← EvalCtx.runSteps (compile steps) ts false
   modify fun st => { st with depth := st.depth - 1 }
   return r
+
+partial def run (steps : Array Step) (t : Traverser) : M (Array Traverser) :=
+  runMany steps #[t]
 
 partial def firstOf (steps : Array Step) (t : Traverser) : M (Option Value) := do
   return (← run steps t)[0]?.map (·.obj)
@@ -448,7 +432,7 @@ partial def testArg (a : Arg) (t : Traverser) : M Bool := do
     | .trav steps => return !(← run steps t).isEmpty
     | _ => return Value.eqC t.obj (← argVal a)
 
-partial def configure (c : CStep) : M Unit := do
+@[nospecialize, noinline] partial def configure (c : CStep) : M Unit := do
   match c.name with
   | "withSideEffect" =>
     let k ← argStr c.args[0]!
@@ -599,6 +583,16 @@ partial def keyProj (k : String) (v : Value) : M (Option Value) := do
   | .map kvs => return Value.mapGet? kvs (.str k)
   | _ => throw s!"The by(\"{k}\") modulator can only be applied to a traverser that is an Element or a Map - it is being applied to [{v.javaString}] a {v.typeRank} class instead"
 
+partial def columnOf (c : String) (v : Value) : Option Value :=
+  match c, v with
+  | "keys", .map kvs => some (.set (kvs.map (·.1)))
+  | "values", .map kvs => some (.list (kvs.map (·.2)))
+  | "keys", .entry k _ => some k
+  | "values", .entry _ x => some x
+  | "keys", .path os => some (.list (os.map fun (_, ls) => .set (ls.map .str)))
+  | "values", .path os => some (.list (os.map (·.1)))
+  | _, _ => none
+
 /-- Apply `by(args)` to a traverser; `none` when the modulator is unproductive. -/
 partial def proj (args : Array Arg) (t : Traverser) : M (Option Value) := do
   match args[0]? with
@@ -614,16 +608,6 @@ partial def proj (args : Array Arg) (t : Traverser) : M (Option Value) := do
     | .token "Column" c => return columnOf c t.obj
     | _ => return some t.obj
   | some _ => return some t.obj
-
-partial def columnOf (c : String) (v : Value) : Option Value :=
-  match c, v with
-  | "keys", .map kvs => some (.set (kvs.map (·.1)))
-  | "values", .map kvs => some (.list (kvs.map (·.2)))
-  | "keys", .entry k _ => some k
-  | "values", .entry _ x => some x
-  | "keys", .path os => some (.list (os.map fun (_, ls) => .set (ls.map .str)))
-  | "values", .path os => some (.list (os.map (·.1)))
-  | _, _ => none
 
 partial def byProj (m : Option Step) (t : Traverser) : M (Option Value) := do
   match m with
@@ -1063,16 +1047,23 @@ partial def groupCountMap (c : CStep) (ts : Array Traverser) : M Value := do
 
 /-- Merge a group computed in this pass into an existing side-effect map. -/
 partial def mergeMaps (old new : Value) : M Value := do
-  match old, new with
-  | .map a, .map b =>
-    let mut out := a
-    for (k, v) in b do
-      match Value.mapGet? out k, v with
-      | some (.list xs), .list ys => out := Value.mapPut out k (.list (xs ++ ys))
-      | some (.num x), .num y => out := Value.mapPut out k (← opApply "sum" (.num x) (.num y))
-      | _, _ => out := Value.mapPut out k v
-    return .map out
-  | _, n => return n
+  if let .map a := old then
+    if let .map b := new then
+      let mut out := a
+      for (k, v) in b do
+        let prev := Value.mapGet? out k
+        if let some (.list xs) := prev then
+          if let .list ys := v then
+            out := Value.mapPut out k (.list (xs ++ ys))
+          else out := Value.mapPut out k v
+        else if let some (.num x) := prev then
+          if let .num y := v then
+            out := Value.mapPut out k (← opApply "sum" (.num x) (.num y))
+          else out := Value.mapPut out k v
+        else
+          out := Value.mapPut out k v
+      return .map out
+  return new
 
 -- ### Sack
 
@@ -1212,6 +1203,8 @@ partial def patLabels (p : Array Step) : Array String :=
     let all := own ++ inner
     all.foldl (fun acc l => if acc.contains l then acc else acc.push l) acc) #[]
 
+mutual
+
 /-- Evaluate one pattern against a binding (a traverser whose path carries the labels). -/
 partial def evalPattern (p : Array Step) (b : Traverser) : M (Array Traverser) := do
   let p := infixConnectives p
@@ -1264,6 +1257,8 @@ partial def matchAll (pats : Array (Array Step)) (b : Traverser) : M (Array Trav
     remaining := remaining.eraseIdx! i
     cur ← concatMapM cur (evalPattern p)
   return cur
+
+end
 
 /-- `match()`: bind the start label to the incoming object, then solve the patterns. -/
 partial def matchStep (c : CStep) (t : Traverser) : M (Array Traverser) := do
@@ -1332,7 +1327,7 @@ partial def repeatStep (c : CStep) (ts : Array Traverser) : M (Array Traverser) 
   while !frontier.isEmpty do
     iter := iter + 1
     if iter > 10000 then throw "repeat() did not terminate"
-    let res ← runSteps body frontier false
+    let res ← EvalCtx.runSteps body frontier false
     let res := res.map fun t => { t with loops := match t.loops with
       | (n, k) :: rest => (n, k + 1) :: rest
       | [] => [] }
@@ -1489,9 +1484,10 @@ partial def stringStep (name : String) (args : Array Arg) (v : Value) : M Value 
     | "replace" =>
       let a ← argVal args[0]!
       let b ← argVal args[1]!
-      match a, b with
-      | .str a, .str b => return .str (if a.isEmpty then s else s.replace a b)
-      | _, _ => return .str s
+      if let .str a := a then
+        if let .str b := b then
+          return .str (if a.isEmpty then s else s.replace a b)
+      return .str s
     | "split" =>
       match ← argVal args[0]! with
       | .str sep =>
@@ -1795,23 +1791,36 @@ partial def setVertexProp (vi : Nat) (card : String) (key : String) (v : Value)
 
 partial def applyPropKV (obj : Value) (card : String) (k v : Value)
     (metas : Array (String × Value) := #[]) : M Unit := do
-  match obj, k with
-  | .vertex _, .token "T" "id" => throw "Property key can not be a hidden key: ~id"
-  | .vertex _, .token "T" "label" => throw "Property key can not be a hidden key: ~label"
-  | .vertex _, .str key =>
-    let vi ← vertexIdxOf obj
-    setVertexProp vi card key v metas
-  | .edge _, .token "T" "id" => throw "Property key can not be a hidden key: ~id"
-  | .edge _, .token "T" "label" => throw "Property key can not be a hidden key: ~label"
-  | .edge _, .str key =>
-    let ei ← edgeIdxOf obj
-    modify fun s => { s with graph := s.graph.setEdgeProp ei key v }
-  | .vprop pid _ _ _, .str key =>
-    let g ← graph
-    let some (vi, pi) := g.vpIndex.get? (idKey pid) | throw "Vertex property not found"
-    modify fun s => { s with graph := s.graph.setMetaProp vi pi key v }
-  | _, .null => throw "Property key can not be null"
-  | _, _ => throw s!"property() cannot be applied to {obj.javaString}"
+  match obj with
+  | .vertex _ =>
+    match k with
+    | .token "T" "id" => throw "Property key can not be a hidden key: ~id"
+    | .token "T" "label" => throw "Property key can not be a hidden key: ~label"
+    | .str key =>
+      let vi ← vertexIdxOf obj
+      setVertexProp vi card key v metas
+    | .null => throw "Property key can not be null"
+    | _ => throw s!"property() cannot be applied to {obj.javaString}"
+  | .edge _ =>
+    match k with
+    | .token "T" "id" => throw "Property key can not be a hidden key: ~id"
+    | .token "T" "label" => throw "Property key can not be a hidden key: ~label"
+    | .str key =>
+      let ei ← edgeIdxOf obj
+      modify fun s => { s with graph := s.graph.setEdgeProp ei key v }
+    | .null => throw "Property key can not be null"
+    | _ => throw s!"property() cannot be applied to {obj.javaString}"
+  | .vprop pid _ _ _ =>
+    match k with
+    | .str key =>
+      let g ← graph
+      let some (vi, pi) := g.vpIndex.get? (idKey pid) | throw "Vertex property not found"
+      modify fun s => { s with graph := s.graph.setMetaProp vi pi key v }
+    | .null => throw "Property key can not be null"
+    | _ => throw s!"property() cannot be applied to {obj.javaString}"
+  | _ =>
+    if k matches .null then throw "Property key can not be null"
+    throw s!"property() cannot be applied to {obj.javaString}"
 
 partial def propertyStep (c : CStep) (t : Traverser) : M Unit := do
   requireWritable "property"
@@ -2073,174 +2082,311 @@ partial def mergeEStep (c : CStep) (ts : Array Traverser) (start : Bool) : M (Ar
 
 -- ### The step table
 
-partial def applyStep (c : CStep) (ts : Array Traverser) (start : Bool) : M (Array Traverser) := do
+partial def listOpStep (c : CStep) (ts : Array Traverser) : M (Array Traverser) :=
+  concatMapM ts fun t => do
+    if t.obj matches .null then throw s!"Incoming traverser for {c.name} step can't be null"
+    let isMapIn := t.obj matches .map _
+    if !isMapIn || c.name != "merge" then discard <| collOf t.obj c.name
+    let arg ← collArg c.args[0]! t c.name (c.name == "merge" && isMapIn)
+    if let .map a := t.obj then
+      if let .map b := arg then
+        return #[t.ext (.map (b.foldl (fun m (k, v) => Value.mapPut m k v) a))]
+      else
+        throw s!"merge step expected provided argument to evaluate to a Map, encountered {← toStr arg}"
+    if arg matches .map _ then
+      throw "step type mismatch: expected argument to be Iterable but got Map"
+    let xs ← collOf t.obj c.name
+    let ys ← collOf arg c.name
+    let r : Value := match c.name with
+      | "combine" => .list (xs ++ ys)
+      | "difference" => .set ((xs.filter fun x => !ys.any (Value.javaEq x)).foldl Value.setInsert #[])
+      | "disjunct" => .set (((xs.filter fun x => !ys.any (Value.javaEq x)) ++
+                              (ys.filter fun y => !xs.any (Value.javaEq y))).foldl Value.setInsert #[])
+      | "intersect" => .set ((xs.filter fun x => ys.any (Value.javaEq x)).foldl Value.setInsert #[])
+      | "merge" => .set ((xs ++ ys).foldl Value.setInsert #[])
+      | _ => .list (xs.foldl (fun acc x => acc ++ ys.map fun y => .list #[x, y]) #[])
+    return #[t.ext r]
+
+partial def adjNavStep (c : CStep) (ts : Array Traverser) : M (Array Traverser) := do
+  let labels ← edgeLabels c.args
+  let dir := if c.name.startsWith "out" then "OUT" else if c.name.startsWith "in" then "IN" else "BOTH"
+  let edges := c.name.endsWith "E"
+  concatMapM ts fun t => do return (← adjacent t.obj dir labels edges).map t.ext
+
+partial def edgeEndStep (c : CStep) (ts : Array Traverser) : M (Array Traverser) :=
+  concatMapM ts fun t => do
+    let e ← edgeRec (← idOf t.obj)
+    let g ← graph
+    let ov := Value.vertex (g.vertices[e.outV]!).id
+    let iv := Value.vertex (g.vertices[e.inV]!).id
+    let vs := match c.name with
+      | "outV" => #[ov]
+      | "inV" => #[iv]
+      | "bothV" => #[ov, iv]
+      | _ =>
+        let prev := if t.path.size ≥ 2 then some (t.path[t.path.size - 2]!).1 else none
+        match prev with
+        | some p => if Value.javaEq p ov then #[iv] else #[ov]
+        | none => #[iv]
+    let mut out := #[]
+    for v in vs do
+      if ← vertexVisible (← vertexIdxOf v) then out := out.push (t.ext v)
+    return out
+
+partial def rangeLimitStep (c : CStep) (isLocal : Bool) (sargs : Array Arg)
+    (ts : Array Traverser) : M (Array Traverser) := do
+  let nums ← sargs.mapM argNat
+  let (lo, hi, isTail) : Int × Int × Bool := match c.name, nums with
+    | "range", #[a, b] => (a, b, false)
+    | "limit", #[n] => (0, n, false)
+    | "skip", #[n] => (n, -1, false)
+    | "tail", #[n] => (n, 0, true)
+    | "tail", #[] => (1, 0, true)
+    | _, _ => (0, -1, false)
+  if isLocal then
+    concatMapM ts fun t => do
+      let r := if isTail then
+          match t.obj with
+          | .list xs | .set xs => rangeLocal t.obj (Int.ofNat xs.size - lo) (Int.ofNat xs.size) (lo == 1)
+          | .map kvs => rangeLocal t.obj (Int.ofNat kvs.size - lo) (Int.ofNat kvs.size) false
+          | v => some v
+        else rangeLocal t.obj lo hi (c.name != "skip")
+      return (r.map t.ext).toArray
+  else
+    let flat := ts.foldl (fun acc t => acc ++ (Array.replicate t.bulk { t with bulk := 1 })) #[]
+    if isTail then
+      let n := flat.size
+      return flat.extract (n - min lo.toNat n) n
+    return rangeOf flat lo hi
+
+partial def numericStep (name : String) (isLocal : Bool) (ts : Array Traverser) : M (Array Traverser) := do
+  if isLocal then
+    concatMapM ts fun t => do
+      let xs := match t.obj with
+        | .list xs | .set xs => xs
+        | v => #[v]
+      match ← numericReduce name xs false with
+      | some v => return #[t.ext v]
+      | none => return #[]
+  else
+    match ← numericReduce name (expand ts) true with
+    | some v => return #[Traverser.fresh v]
+    | none => return #[]
+
+partial def aggregateStep (c : CStep) (isLocal : Bool) (sargs : Array Arg)
+    (ts : Array Traverser) : M (Array Traverser) := do
+  let key ← argStr sargs[0]!
+  let op := (← get).seOps.find? (·.1 == key) |>.map (·.2)
+  if op == some "assign" && !isLocal then
+    let mut vals := #[]
+    for t in ts do
+      if let some v ← byProj c.bys[0]? t then
+        for _ in [0:t.bulk] do vals := vals.push v
+    setSideEffect key (.list vals)
+    return ts
+  for t in ts do
+    let some v ← byProj c.bys[0]? t | continue
+    for _ in [0:t.bulk] do
+      let cur := (← sideEffect? key).getD (.list #[])
+      match op with
+      | some o => setSideEffect key (← opApply o cur v)
+      | none => match cur with
+        | .list xs =>
+          match xs.findIdx? (Value.javaEq v) with
+          | some i =>
+            let j := (xs.extract i xs.size).findIdx? (!Value.javaEq v ·) |>.map (· + i) |>.getD xs.size
+            setSideEffect key (.list (xs.insertIdx! j v))
+          | none => setSideEffect key (.list (xs.push v))
+        | .set xs => setSideEffect key (.set (Value.setInsert xs v))
+        | other => setSideEffect key (← opApply "addAll" other (.list #[v]))
+  return ts
+
+partial def collPredStep (c : CStep) (ts : Array Traverser) : M (Array Traverser) := do
+  if c.args.isEmpty then return #[]
+  let some p ← argPred? c.args[0]! | throw s!"{c.name}() requires a predicate"
+  ts.filterM fun t => do
+    match t.obj with
+    | .list xs | .set xs =>
+      match c.name with
+      | "all" => return xs.all p.holds
+      | "any" => return xs.any p.holds
+      | _ => return !xs.any p.holds
+    | _ => return false
+
+@[nospecialize, noinline] partial def applyStepExtra (c : CStep) (ts : Array Traverser) (start : Bool) : M (Array Traverser) := do
+  let perT (f : Traverser → M (Array Traverser)) : M (Array Traverser) := concatMapM ts f
+  let mapT (f : Traverser → M Value) : M (Array Traverser) := ts.mapM fun t => do return t.ext (← f t)
+  let (isLocal, sargs) := scopeArgs c.args
+  if ["toUpper", "toLower", "length", "trim", "lTrim", "rTrim", "replace", "split", "substring"].contains c.name then
+    return ← mapT fun t => strMap isLocal t (stringStep c.name sargs) c.name
+  match c.name with
+  | "reverse" => mapT fun t => do
+      match t.obj with
+      | .list xs => return .list xs.reverse
+      | .set xs => return .list xs.reverse
+      | .path os => return .list (os.map (·.1)).reverse
+      | .str s => return .str (String.mk s.toList.reverse)
+      | .null => return .null
+      | v => return v
+  | "asString" => mapT fun t => strMap isLocal t fun v => do
+      match v with
+      | .null => return .null
+      | v => return .str (← toStr v)
+  | "concat" => perT fun t => do
+      let base ← match t.obj with
+        | .str s => pure s
+        | .null => pure ""
+        | v => throw s!"String concat() can only take string as argument, encountered {← toStr v}"
+      let mut out := base
+      for a in c.args do
+        match a with
+        | .trav steps =>
+          match ← firstOf steps t with
+          | some (.str s) => out := out ++ s
+          | some .null | none => pure ()
+          | some v => out := out ++ v.javaString
+        | a => match ← argVal a with
+          | .str s => out := out ++ s
+          | .null => pure ()
+          | .list xs => for x in xs do if let .str s := x then out := out ++ s
+          | v => out := out ++ v.javaString
+      if t.obj matches .null && c.args.isEmpty then return #[t.ext .null]
+      return #[t.ext (.str out)]
+  | "format" =>
+    let f ← argStr c.args[0]!
+    perT fun t => do
+      match ← formatStep f c t with
+      | some v => return #[t.ext v]
+      | none => return #[]
+  -- list functions
+  | "combine" | "difference" | "disjunct" | "intersect" | "merge" | "product" =>
+    listOpStep c ts
+  | "conjoin" =>
+    let sep ← argStr c.args[0]!
+    perT fun t => do
+      let xs ← collOf t.obj "conjoin"
+      let parts := xs.filter (!· matches .null) |>.map Value.javaString
+      return #[t.ext (.str (sep.intercalate parts.toList))]
+  | "all" | "any" | "none" =>
+    collPredStep c ts
+  -- dates
+  | "asDate" => mapT fun t => do
+      match t.obj with
+      | .str s => match parseDateTime s with
+        | .ok ms => return .date ms
+        | .error _ => throw s!"Can't parse {s} as Date."
+      | .num (.int _ v) => return .date v
+      | .num n =>
+        if n.toRat.2 != 1 then throw s!"Can't parse {n.toJavaString} as Date."
+        return .date n.toRat.1
+      | .date ms => return .date ms
+      | v => throw s!"Can't parse {← toStr v} as Date."
+  | "dateAdd" =>
+    let unit ← match ← argVal c.args[0]! with
+      | .token _ u => pure u
+      | _ => throw "dateAdd() requires a DT unit"
+    let n ← argNat c.args[1]!
+    let ms : Int := match unit with
+      | "second" => 1000 | "minute" => 60000 | "hour" => 3600000 | _ => 86400000
+    mapT fun t => do
+      match t.obj with
+      | .date d => return .date (d + n * ms)
+      | v => throw s!"dateAdd accepts Date only, encountered {v.javaString}"
+  | "dateDiff" => mapT fun t => do
+      let other ← match c.args[0]! with
+        | .trav steps => do pure ((← firstOf steps t).getD .null)
+        | a => argVal a
+      if let .date a := t.obj then
+        match other with
+        | .date b => return .num (.int .long ((a - b) / 1000))
+        | .null => return .num (.int .long (a / 1000))
+        | _ => throw s!"dateDiff accepts Date only, encountered {t.obj.javaString}"
+      else
+        throw s!"dateDiff accepts Date only, encountered {t.obj.javaString}"
+  -- writes
+  | "addV" =>
+    requireWritable "addV"
+    let mk (t : Option Traverser) : M (Array Traverser) := do
+      let label ← match c.args[0]? with
+        | some (Arg.trav steps) => do
+          match ← firstOf steps (t.getD (Traverser.fresh .null)) with
+          | some (.str s) => pure s
+          | some .null => pure "vertex"
+          | none => return #[]
+          | some v => throw s!"addV() label must be a string, got {v.javaString}"
+        | some a =>
+          match ← argVal a with
+          | .str s => pure s
+          | .null => pure "vertex"
+          | v => throw s!"addV() label must be a string, got {v.javaString}"
+        | none => pure "vertex"
+      let n := match t with | some t0 => t0.bulk | none => 1
+      let mut out := #[]
+      for _ in [0:n] do
+        let g ← graph
+        let (id, g) := g.freshId
+        match g.addVertex id label with
+        | .ok g => set { (← get) with graph := g }
+        | .error e => throw e
+        let v := Value.vertex id
+        out := out.push (match t with
+          | some t0 => { t0.ext v with bulk := 1 }
+          | none => Traverser.fresh v)
+      return out
+    if start then mk none
+    else concatMapM ts fun t => mk (some t)
+  | "addE" =>
+    requireWritable "addE"
+    let mkE (t : Option Traverser) : M (Array Traverser) := do
+      let t0 := t.getD (Traverser.fresh .null)
+      let label ← match c.args[0]? with
+        | some (Arg.trav steps) => do
+          match ← firstOf steps t0 with
+          | some (.str s) => pure s
+          | none => return #[]
+          | some v => throw s!"addE() label must be a string, got {v.javaString}"
+        | some a => argStr a
+        | none => throw "addE() requires an edge label"
+      let fromV ← match c.mod? "from" with
+        | some f => endpoint f.args[0]! t0
+        | none => pure t0.obj
+      let toV ← match c.mod? "to" with
+        | some f => endpoint f.args[0]! t0
+        | none => pure t0.obj
+      let n := match t with | some t0 => t0.bulk | none => 1
+      let mut out := #[]
+      for _ in [0:n] do
+        let g ← graph
+        let (id, g) := g.freshId
+        let some o := g.vertexIdx? (← idOf fromV) | throw "Out Vertex not specified"
+        let some i := g.vertexIdx? (← idOf toV) | throw "In Vertex not specified"
+        match g.addEdge id label o i with
+        | .ok g => set { (← get) with graph := g }
+        | .error e => throw e
+        out := out.push (match t with
+          | some t0 => { t0.ext (.edge id) with bulk := 1 }
+          | none => Traverser.fresh (.edge id))
+      return out
+    if start then mkE none
+    else concatMapM ts fun t => mkE (some t)
+  | "property" =>
+    for t in ts do propertyStep c t
+    return ts
+  | "drop" => dropStep ts
+  | "mergeV" => mergeVStep c ts start
+  | "mergeE" => mergeEStep c ts start
+  | "call" => callStep c ts start
+  | "shortestPath" => shortestPathStep c ts
+  | "connectedComponent" => connectedComponentStep c ts
+  | n => throw s!"unsupported step {n}()"
+
+
+@[nospecialize, noinline] partial def applyStepFlow (c : CStep) (ts : Array Traverser) (start : Bool) : M (Array Traverser) := do
   let perT (f : Traverser → M (Array Traverser)) : M (Array Traverser) := concatMapM ts f
   let mapT (f : Traverser → M Value) : M (Array Traverser) := ts.mapM fun t => do return t.ext (← f t)
   let filterT (f : Traverser → M Bool) : M (Array Traverser) := ts.filterM f
   let (isLocal, sargs) := scopeArgs c.args
   match c.name with
-  | "identity" | "as" => return ts
-  | "barrier" =>
-    let isNorm ← match c.args[0]? with
-      | some a => do pure ((← argVal a) matches .token _ "normSack")
-      | none => pure false
-    if isNorm then
-      let total := ts.foldl (fun acc t => match t.sack with
-        | some (.num n) => acc + n.toFloat * Float.ofNat t.bulk
-        | _ => acc) 0.0
-      return ts.map fun t => match t.sack with
-        | some (.num n) => { t with sack := some (.num (.double (n.toFloat / total))) }
-        | _ => t
-    -- traversers merge at a barrier; with a sack operator their sacks are merged
-    let bulkOn := (← get).bulk
-    match (← get).sackMerge with
-    | none => return ts
-    | some op =>
-      let mut out : Array Traverser := #[]
-      let mut idx : Std.HashMap String Nat := {}
-      for t in ts do
-        let k := t.obj.hashKey
-        match idx.get? k with
-        | some i =>
-          let u := out[i]!
-          let merged ← match u.sack, t.sack with
-            | some a, some b => do pure (some (← opApply op a b))
-            | a, _ => pure a
-          out := out.set! i { u with sack := merged, bulk := if bulkOn then u.bulk + t.bulk else 1 }
-        | none =>
-          idx := idx.insert k out.size
-          out := out.push t
-      return out
-  | "V" | "E" =>
-    let els ← elementsById (c.name == "V") c.args
-    if start then spawn els
-    else perT fun t => return els.map t.ext
-  | "inject" =>
-    let vals ← c.args.mapM argVal
-    let vals := if c.args.isEmpty then #[] else vals
-    let fresh ← spawn vals
-    if (← get).depth > 0 then return ts ++ fresh
-    return fresh ++ ts
-  | "union" =>
-    if start then
-      concatMapM c.args fun a => match a with
-        | .trav steps => runSteps (compile steps) #[] true
-        | _ => return #[]
-    else
-      let branches := c.args.filterMap travOf?
-      -- per traverser (branch-major), except branches with barriers, which see all traversers
-      let mut out := #[]
-      for t in ts do
-        for b in branches do
-          if !isGlobalBranch b then out := out ++ (← run b t)
-      for b in branches do
-        if isGlobalBranch b then out := out ++ (← runMany b ts)
-      return out
-  | "out" | "in" | "both" | "outE" | "inE" | "bothE" =>
-    let labels ← edgeLabels c.args
-    let dir := if c.name.startsWith "out" then "OUT" else if c.name.startsWith "in" then "IN" else "BOTH"
-    let edges := c.name.endsWith "E"
-    perT fun t => do return (← adjacent t.obj dir labels edges).map t.ext
-  | "toDir" | "toEDir" =>
-    let dir := match ← argVal c.args[0]! with
-      | .token _ d => d
-      | _ => "OUT"
-    let labels ← edgeLabels (c.args.extract 1 c.args.size)
-    perT fun t => do return (← adjacent t.obj dir labels (c.name == "toEDir")).map t.ext
-  | "outV" | "inV" | "bothV" | "otherV" =>
-    perT fun t => do
-      let e ← edgeRec (← idOf t.obj)
-      let g ← graph
-      let ov := Value.vertex (g.vertices[e.outV]!).id
-      let iv := Value.vertex (g.vertices[e.inV]!).id
-      let vs := match c.name with
-        | "outV" => #[ov]
-        | "inV" => #[iv]
-        | "bothV" => #[ov, iv]
-        | _ =>
-          let prev := if t.path.size ≥ 2 then some (t.path[t.path.size - 2]!).1 else none
-          match prev with
-          | some p => if Value.javaEq p ov then #[iv] else #[ov]
-          | none => #[iv]
-      let mut out := #[]
-      for v in vs do
-        if ← vertexVisible (← vertexIdxOf v) then out := out.push (t.ext v)
-      return out
-  | "has" => filterT (hasStep c.args)
-  | "hasNot" => filterT fun t => do return !(← hasStep #[c.args[0]!] t)
-  | "hasLabel" => filterT fun t => do
-      if !(t.obj.isElement || t.obj matches .prop ..) then return false
-      matchAny c.args (.str (← labelOf t.obj))
-  | "hasId" => filterT fun t => do
-      if !t.obj.isElement then return false
-      matchAny c.args (← idOf t.obj) (ids := true)
-  | "hasKey" => filterT fun t => do
-      match t.obj with
-      | .vprop _ k _ _ | .prop k _ _ => matchAny c.args (.str k)
-      | _ => return false
-  | "hasValue" => filterT fun t => do
-      match t.obj with
-      | .vprop _ _ x _ | .prop _ x _ => matchAny c.args x
-      | _ => return false
-  | "is" => filterT fun t => do
-      match ← argPred? c.args[0]! with
-      | some p => match p.test t.obj with
-        | some b => return b
-        | none => if (← get).negated > 0 then throw "GremlinTypeError" else return false
-      | none => return Value.eqC t.obj (← argVal c.args[0]!)
-  | "values" => perT (propsStep true c.args)
-  | "properties" => perT (propsStep false c.args)
-  | "valueMap" => mapT (valueMapStep c "valueMap")
-  | "propertyMap" => mapT (valueMapStep c "propertyMap")
-  | "elementMap" => mapT (valueMapStep c "elementMap")
-  | "key" => mapT fun t => tokenValue "key" t.obj
-  | "value" => mapT fun t => tokenValue "value" t.obj
-  | "id" => mapT fun t => idOf t.obj
-  | "label" => mapT fun t => do return .str (← labelOf t.obj)
-  | "element" => mapT fun t => do
-      match t.obj with
-      | .vprop _ _ _ o | .prop _ _ o => return o
-      | _ => throw "element() requires a property"
-  | "constant" => mapT fun _ => argVal c.args[0]!
-  | "loops" => mapT fun t => do
-      match c.args[0]? with
-      | some a =>
-        let n ← argStr a
-        return .num (.int .int ((t.loops.find? (·.1 == n)).map (·.2) |>.getD 0))
-      | none => return .num (.int .int (topLoops t))
-  | "path" => perT fun t => do
-      let mut os := t.path
-      if let some f := c.mod? "from" then
-        let l ← argStr f.args[0]!
-        match os.findIdx? (·.2.contains l) with
-        | some i => os := os.extract i os.size
-        | none => return #[]
-      if let some f := c.mod? "to" then
-        let l ← argStr f.args[0]!
-        match os.findIdx? (·.2.contains l) with
-        | some i => os := os.extract 0 (i + 1)
-        | none => return #[]
-      let mut out := #[]
-      for (o, j) in os.zipIdx do
-        match ← byProj (byAt c j) (t.ext o.1) with
-        | some v => out := out.push (v, o.2)
-        | none => return #[]
-      return #[t.ext (.path out)]
-  | "simplePath" | "cyclicPath" => filterT fun t => do
-      let mut os := t.path
-      if let some f := c.mod? "from" then
-        let l ← argStr f.args[0]!
-        if let some i := os.findIdx? (·.2.contains l) then os := os.extract i os.size
-      if let some f := c.mod? "to" then
-        let l ← argStr f.args[0]!
-        if let some i := os.findIdx? (·.2.contains l) then os := os.extract 0 (i + 1)
-      let mut vals := #[]
-      for (o, j) in os.zipIdx do
-        match ← byProj (byAt c j) (t.ext o.1) with
-        | some v => vals := vals.push v
-        | none => return false
-      let simple := (vals.zipIdx).all fun (v, j) => !(vals.extract 0 j).any (Value.javaEq v)
-      return if c.name == "simplePath" then simple else !simple
   | "select" =>
     -- select(Column), select(traversal), select(pop?, keys..)
     match c.args with
@@ -2255,10 +2401,11 @@ partial def applyStep (c : CStep) (ts : Array Traverser) (start : Bool) : M (Arr
             | _ => "last"
           | _ => "last"
         let some k ← firstOf steps t | return #[]
-        let v ← match t.obj, k with
-          | .map kvs, k => pure (Value.mapGet? kvs k)
-          | _, .str s => scopeValue pop t s
-          | _, _ => pure none
+        let v ← if let .map kvs := t.obj then
+            pure (Value.mapGet? kvs k)
+          else if let .str s := k then
+            scopeValue pop t s
+          else pure none
         let some v := v | return #[]
         match ← byProj (byAt c 0) (t.ext v) with
         | some x => return #[t.ext x]
@@ -2366,30 +2513,7 @@ partial def applyStep (c : CStep) (ts : Array Traverser) (start : Bool) : M (Arr
         modify fun st => { st with dedupSeen := (st.dedupSeen.filter (·.1 != u)).push (u, seen) }
       return out
   | "range" | "limit" | "skip" | "tail" =>
-    let nums ← sargs.mapM argNat
-    let (lo, hi, isTail) : Int × Int × Bool := match c.name, nums with
-      | "range", #[a, b] => (a, b, false)
-      | "limit", #[n] => (0, n, false)
-      | "skip", #[n] => (n, -1, false)
-      | "tail", #[n] => (n, 0, true)
-      | "tail", #[] => (1, 0, true)
-      | _, _ => (0, -1, false)
-    if isLocal then
-      perT fun t => do
-        let r := if isTail then
-            match t.obj with
-            | .list xs | .set xs => rangeLocal t.obj (Int.ofNat xs.size - lo) (Int.ofNat xs.size) (lo == 1)
-            | .map kvs => rangeLocal t.obj (Int.ofNat kvs.size - lo) (Int.ofNat kvs.size) false
-            | v => some v
-          else rangeLocal t.obj lo hi (c.name != "skip")
-        return (r.map t.ext).toArray
-    else
-      -- expand bulks so ranges count traversers
-      let flat := ts.foldl (fun acc t => acc ++ (Array.replicate t.bulk { t with bulk := 1 })) #[]
-      if isTail then
-        let n := flat.size
-        return flat.extract (n - min lo.toNat n) n
-      return rangeOf flat lo hi
+    rangeLimitStep c isLocal sargs ts
   | "order" =>
     if isLocal then mapT (orderLocal c)
     else orderTraversers c ts
@@ -2405,18 +2529,7 @@ partial def applyStep (c : CStep) (ts : Array Traverser) (start : Bool) : M (Arr
       let n := ts.foldl (fun a t => a + t.bulk) (0 : Nat)
       return #[Traverser.fresh (.num (.int .long n))]
   | "sum" | "min" | "max" | "mean" =>
-    if isLocal then
-      perT fun t => do
-        let xs := match t.obj with
-          | .list xs | .set xs => xs
-          | v => #[v]
-        match ← numericReduce c.name xs false with
-        | some v => return #[t.ext v]
-        | none => return #[]
-    else
-      match ← numericReduce c.name (expand ts) true with
-      | some v => return #[Traverser.fresh v]
-      | none => return #[]
+    numericStep c.name isLocal ts
   | "fold" =>
     match c.args with
     | #[seed, op] =>
@@ -2452,32 +2565,7 @@ partial def applyStep (c : CStep) (ts : Array Traverser) (start : Bool) : M (Arr
       return ts
     | none => return #[Traverser.fresh (← groupCountMap c ts)]
   | "aggregate" | "store" =>
-    let key ← argStr sargs[0]!
-    let op := (← get).seOps.find? (·.1 == key) |>.map (·.2)
-    if op == some "assign" && !isLocal then
-      let mut vals := #[]
-      for t in ts do
-        if let some v ← byProj c.bys[0]? t then
-          for _ in [0:t.bulk] do vals := vals.push v
-      setSideEffect key (.list vals)
-      return ts
-    for t in ts do
-      let some v ← byProj c.bys[0]? t | continue
-      for _ in [0:t.bulk] do
-        let cur := (← sideEffect? key).getD (.list #[])
-        match op with
-        | some o => setSideEffect key (← opApply o cur v)
-        | none => match cur with
-          | .list xs =>
-            -- BulkSet: equal elements are kept together
-            match xs.findIdx? (Value.javaEq v) with
-            | some i =>
-              let j := (xs.extract i xs.size).findIdx? (!Value.javaEq v ·) |>.map (· + i) |>.getD xs.size
-              setSideEffect key (.list (xs.insertIdx! j v))
-            | none => setSideEffect key (.list (xs.push v))
-          | .set xs => setSideEffect key (.set (Value.setInsert xs v))
-          | other => setSideEffect key (← opApply "addAll" other (.list #[v]))
-    return ts
+    aggregateStep c isLocal sargs ts
   | "cap" =>
     let keys ← c.args.mapM argStr
     if keys.size == 1 then
@@ -2541,197 +2629,180 @@ partial def applyStep (c : CStep) (ts : Array Traverser) (start : Bool) : M (Arr
     if ts.isEmpty then return ts
     throw msg
   | "match" => perT (matchStep c)
-  -- strings
-  | "toUpper" | "toLower" | "length" | "trim" | "lTrim" | "rTrim" | "replace" | "split" | "substring" =>
-    mapT fun t => strMap isLocal t (stringStep c.name sargs) c.name
-  | "reverse" => mapT fun t => do
-      match t.obj with
-      | .list xs => return .list xs.reverse
-      | .set xs => return .list xs.reverse
-      | .path os => return .list (os.map (·.1)).reverse
-      | .str s => return .str (String.mk s.toList.reverse)
-      | .null => return .null
-      | v => return v
-  | "asString" => mapT fun t => strMap isLocal t fun v => do
-      match v with
-      | .null => return .null
-      | v => return .str (← toStr v)
-  | "concat" => perT fun t => do
-      let base ← match t.obj with
-        | .str s => pure s
-        | .null => pure ""
-        | v => throw s!"String concat() can only take string as argument, encountered {← toStr v}"
-      let mut out := base
-      for a in c.args do
-        match a with
-        | .trav steps =>
-          match ← firstOf steps t with
-          | some (.str s) => out := out ++ s
-          | some .null | none => pure ()
-          | some v => out := out ++ v.javaString
-        | a => match ← argVal a with
-          | .str s => out := out ++ s
-          | .null => pure ()
-          | .list xs => for x in xs do if let .str s := x then out := out ++ s
-          | v => out := out ++ v.javaString
-      if t.obj matches .null && c.args.isEmpty then return #[t.ext .null]
-      return #[t.ext (.str out)]
-  | "format" =>
-    let f ← argStr c.args[0]!
-    perT fun t => do
-      match ← formatStep f c t with
-      | some v => return #[t.ext v]
-      | none => return #[]
-  -- list functions
-  | "combine" | "difference" | "disjunct" | "intersect" | "merge" | "product" =>
-    perT fun t => do
-      if t.obj matches .null then throw s!"Incoming traverser for {c.name} step can't be null"
-      let isMapIn := t.obj matches .map _
-      if !isMapIn || c.name != "merge" then discard <| collOf t.obj c.name
-      let arg ← collArg c.args[0]! t c.name (c.name == "merge" && isMapIn)
-      match t.obj, arg with
-      | .map a, .map b =>
-        return #[t.ext (.map (b.foldl (fun m (k, v) => Value.mapPut m k v) a))]
-      | .map _, v => throw s!"merge step expected provided argument to evaluate to a Map, encountered {← toStr v}"
-      | _, .map _ => throw "step type mismatch: expected argument to be Iterable but got Map"
-      | _, _ =>
-        let xs ← collOf t.obj c.name
-        let ys ← collOf arg c.name
-        let r : Value := match c.name with
-          | "combine" => .list (xs ++ ys)
-          | "difference" => .set ((xs.filter fun x => !ys.any (Value.javaEq x)).foldl Value.setInsert #[])
-          | "disjunct" => .set (((xs.filter fun x => !ys.any (Value.javaEq x)) ++
-                                  (ys.filter fun y => !xs.any (Value.javaEq y))).foldl Value.setInsert #[])
-          | "intersect" => .set ((xs.filter fun x => ys.any (Value.javaEq x)).foldl Value.setInsert #[])
-          | "merge" => .set ((xs ++ ys).foldl Value.setInsert #[])
-          | _ => .list (xs.foldl (fun acc x => acc ++ ys.map fun y => .list #[x, y]) #[])
-        return #[t.ext r]
-  | "conjoin" =>
-    let sep ← argStr c.args[0]!
-    perT fun t => do
-      let xs ← collOf t.obj "conjoin"
-      let parts := xs.filter (!· matches .null) |>.map Value.javaString
-      return #[t.ext (.str (sep.intercalate parts.toList))]
-  | "all" | "any" | "none" =>
-    if c.args.isEmpty then return #[]
-    let some p ← argPred? c.args[0]! | throw s!"{c.name}() requires a predicate"
-    filterT fun t => do
-      match t.obj with
-      | .list xs | .set xs =>
-        match c.name with
-        | "all" => return xs.all p.holds
-        | "any" => return xs.any p.holds
-        | _ => return !xs.any p.holds
-      | _ => return false
-  -- dates
-  | "asDate" => mapT fun t => do
-      match t.obj with
-      | .str s => match parseDateTime s with
-        | .ok ms => return .date ms
-        | .error _ => throw s!"Can't parse {s} as Date."
-      | .num (.int _ v) => return .date v
-      | .num n =>
-        if n.toRat.2 != 1 then throw s!"Can't parse {n.toJavaString} as Date."
-        return .date n.toRat.1
-      | .date ms => return .date ms
-      | v => throw s!"Can't parse {← toStr v} as Date."
-  | "dateAdd" =>
-    let unit ← match ← argVal c.args[0]! with
-      | .token _ u => pure u
-      | _ => throw "dateAdd() requires a DT unit"
-    let n ← argNat c.args[1]!
-    let ms : Int := match unit with
-      | "second" => 1000 | "minute" => 60000 | "hour" => 3600000 | _ => 86400000
-    mapT fun t => do
-      match t.obj with
-      | .date d => return .date (d + n * ms)
-      | v => throw s!"dateAdd accepts Date only, encountered {v.javaString}"
-  | "dateDiff" => mapT fun t => do
-      let other ← match c.args[0]! with
-        | .trav steps => do pure ((← firstOf steps t).getD .null)
-        | a => argVal a
-      match t.obj, other with
-      | .date a, .date b => return .num (.int .long ((a - b) / 1000))
-      | .date a, .null => return .num (.int .long (a / 1000))
-      | v, _ => throw s!"dateDiff accepts Date only, encountered {v.javaString}"
-  -- writes
-  | "addV" =>
-    requireWritable "addV"
-    let mk (t : Option Traverser) : M (Array Traverser) := do
-      let label ← match c.args[0]? with
-        | some (Arg.trav steps) => do
-          match ← firstOf steps (t.getD (Traverser.fresh .null)) with
-          | some (.str s) => pure s
-          | some .null => pure "vertex"
-          | none => return #[]
-          | some v => throw s!"addV() label must be a string, got {v.javaString}"
-        | some a =>
-          match ← argVal a with
-          | .str s => pure s
-          | .null => pure "vertex"
-          | v => throw s!"addV() label must be a string, got {v.javaString}"
-        | none => pure "vertex"
-      let n := match t with | some t0 => t0.bulk | none => 1
-      let mut out := #[]
-      for _ in [0:n] do
-        let g ← graph
-        let (id, g) := g.freshId
-        match g.addVertex id label with
-        | .ok g => set { (← get) with graph := g }
-        | .error e => throw e
-        let v := Value.vertex id
-        out := out.push (match t with
-          | some t0 => { t0.ext v with bulk := 1 }
-          | none => Traverser.fresh v)
-      return out
-    if start then mk none
-    else concatMapM ts fun t => mk (some t)
-  | "addE" =>
-    requireWritable "addE"
-    let mkE (t : Option Traverser) : M (Array Traverser) := do
-      let t0 := t.getD (Traverser.fresh .null)
-      let label ← match c.args[0]? with
-        | some (Arg.trav steps) => do
-          match ← firstOf steps t0 with
-          | some (.str s) => pure s
-          | none => return #[]
-          | some v => throw s!"addE() label must be a string, got {v.javaString}"
-        | some a => argStr a
-        | none => throw "addE() requires an edge label"
-      let fromV ← match c.mod? "from" with
-        | some f => endpoint f.args[0]! t0
-        | none => pure t0.obj
-      let toV ← match c.mod? "to" with
-        | some f => endpoint f.args[0]! t0
-        | none => pure t0.obj
-      let n := match t with | some t0 => t0.bulk | none => 1
-      let mut out := #[]
-      for _ in [0:n] do
-        let g ← graph
-        let (id, g) := g.freshId
-        let some o := g.vertexIdx? (← idOf fromV) | throw "Out Vertex not specified"
-        let some i := g.vertexIdx? (← idOf toV) | throw "In Vertex not specified"
-        match g.addEdge id label o i with
-        | .ok g => set { (← get) with graph := g }
-        | .error e => throw e
-        out := out.push (match t with
-          | some t0 => { t0.ext (.edge id) with bulk := 1 }
-          | none => Traverser.fresh (.edge id))
-      return out
-    if start then mkE none
-    else concatMapM ts fun t => mkE (some t)
-  | "property" =>
-    for t in ts do propertyStep c t
-    return ts
-  | "drop" => dropStep ts
-  | "mergeV" => mergeVStep c ts start
-  | "mergeE" => mergeEStep c ts start
-  | "call" => callStep c ts start
-  | "shortestPath" => shortestPathStep c ts
-  | "connectedComponent" => connectedComponentStep c ts
-  | n => throw s!"unsupported step {n}()"
+  | _ => applyStepExtra c ts start
 
-end
+@[nospecialize, noinline] partial def applyStep (c : CStep) (ts : Array Traverser) (start : Bool) : M (Array Traverser) := do
+  let perT (f : Traverser → M (Array Traverser)) : M (Array Traverser) := concatMapM ts f
+  let mapT (f : Traverser → M Value) : M (Array Traverser) := ts.mapM fun t => do return t.ext (← f t)
+  let filterT (f : Traverser → M Bool) : M (Array Traverser) := ts.filterM f
+  match c.name with
+  | "identity" | "as" => return ts
+  | "barrier" =>
+    let isNorm ← match c.args[0]? with
+      | some a => do pure ((← argVal a) matches .token _ "normSack")
+      | none => pure false
+    if isNorm then
+      let total := ts.foldl (fun acc t => match t.sack with
+        | some (.num n) => acc + n.toFloat * Float.ofNat t.bulk
+        | _ => acc) 0.0
+      return ts.map fun t => match t.sack with
+        | some (.num n) => { t with sack := some (.num (.double (n.toFloat / total))) }
+        | _ => t
+    -- traversers merge at a barrier; with a sack operator their sacks are merged
+    let bulkOn := (← get).bulk
+    match (← get).sackMerge with
+    | none => return ts
+    | some op =>
+      let mut out : Array Traverser := #[]
+      let mut idx : Std.HashMap String Nat := {}
+      for t in ts do
+        let k := t.obj.hashKey
+        match idx.get? k with
+        | some i =>
+          let u := out[i]!
+          let merged ← match u.sack, t.sack with
+            | some a, some b => do pure (some (← opApply op a b))
+            | a, _ => pure a
+          out := out.set! i { u with sack := merged, bulk := if bulkOn then u.bulk + t.bulk else 1 }
+        | none =>
+          idx := idx.insert k out.size
+          out := out.push t
+      return out
+  | "V" | "E" =>
+    let els ← elementsById (c.name == "V") c.args
+    if start then spawn els
+    else perT fun t => return els.map t.ext
+  | "inject" =>
+    let vals ← c.args.mapM argVal
+    let vals := if c.args.isEmpty then #[] else vals
+    let fresh ← spawn vals
+    if (← get).depth > 0 then return ts ++ fresh
+    return fresh ++ ts
+  | "union" =>
+    if start then
+      concatMapM c.args fun a => match a with
+        | .trav steps => EvalCtx.runSteps (compile steps) #[] true
+        | _ => return #[]
+    else
+      let branches := c.args.filterMap travOf?
+      -- per traverser (branch-major), except branches with barriers, which see all traversers
+      let mut out := #[]
+      for t in ts do
+        for b in branches do
+          if !isGlobalBranch b then out := out ++ (← run b t)
+      for b in branches do
+        if isGlobalBranch b then out := out ++ (← runMany b ts)
+      return out
+  | "out" | "in" | "both" | "outE" | "inE" | "bothE" =>
+    adjNavStep c ts
+  | "toDir" | "toEDir" =>
+    let dir := match ← argVal c.args[0]! with
+      | .token _ d => d
+      | _ => "OUT"
+    let labels ← edgeLabels (c.args.extract 1 c.args.size)
+    perT fun t => do return (← adjacent t.obj dir labels (c.name == "toEDir")).map t.ext
+  | "outV" | "inV" | "bothV" | "otherV" =>
+    edgeEndStep c ts
+  | "has" => filterT (hasStep c.args)
+  | "hasNot" => filterT fun t => do return !(← hasStep #[c.args[0]!] t)
+  | "hasLabel" => filterT fun t => do
+      if !(t.obj.isElement || t.obj matches .prop ..) then return false
+      matchAny c.args (.str (← labelOf t.obj))
+  | "hasId" => filterT fun t => do
+      if !t.obj.isElement then return false
+      matchAny c.args (← idOf t.obj) (ids := true)
+  | "hasKey" => filterT fun t => do
+      match t.obj with
+      | .vprop _ k _ _ | .prop k _ _ => matchAny c.args (.str k)
+      | _ => return false
+  | "hasValue" => filterT fun t => do
+      match t.obj with
+      | .vprop _ _ x _ | .prop _ x _ => matchAny c.args x
+      | _ => return false
+  | "is" => filterT fun t => do
+      match ← argPred? c.args[0]! with
+      | some p => match p.test t.obj with
+        | some b => return b
+        | none => if (← get).negated > 0 then throw "GremlinTypeError" else return false
+      | none => return Value.eqC t.obj (← argVal c.args[0]!)
+  | "values" => perT (propsStep true c.args)
+  | "properties" => perT (propsStep false c.args)
+  | "valueMap" => mapT (valueMapStep c "valueMap")
+  | "propertyMap" => mapT (valueMapStep c "propertyMap")
+  | "elementMap" => mapT (valueMapStep c "elementMap")
+  | "key" => mapT fun t => tokenValue "key" t.obj
+  | "value" => mapT fun t => tokenValue "value" t.obj
+  | "id" => mapT fun t => idOf t.obj
+  | "label" => mapT fun t => do return .str (← labelOf t.obj)
+  | "element" => mapT fun t => do
+      match t.obj with
+      | .vprop _ _ _ o | .prop _ _ o => return o
+      | _ => throw "element() requires a property"
+  | "constant" => mapT fun _ => argVal c.args[0]!
+  | "loops" => mapT fun t => do
+      match c.args[0]? with
+      | some a =>
+        let n ← argStr a
+        return .num (.int .int ((t.loops.find? (·.1 == n)).map (·.2) |>.getD 0))
+      | none => return .num (.int .int (topLoops t))
+  | "path" => perT fun t => do
+      let mut os := t.path
+      if let some f := c.mod? "from" then
+        let l ← argStr f.args[0]!
+        match os.findIdx? (·.2.contains l) with
+        | some i => os := os.extract i os.size
+        | none => return #[]
+      if let some f := c.mod? "to" then
+        let l ← argStr f.args[0]!
+        match os.findIdx? (·.2.contains l) with
+        | some i => os := os.extract 0 (i + 1)
+        | none => return #[]
+      let mut out := #[]
+      for (o, j) in os.zipIdx do
+        match ← byProj (byAt c j) (t.ext o.1) with
+        | some v => out := out.push (v, o.2)
+        | none => return #[]
+      return #[t.ext (.path out)]
+  | "simplePath" | "cyclicPath" => filterT fun t => do
+      let mut os := t.path
+      if let some f := c.mod? "from" then
+        let l ← argStr f.args[0]!
+        if let some i := os.findIdx? (·.2.contains l) then os := os.extract i os.size
+      if let some f := c.mod? "to" then
+        let l ← argStr f.args[0]!
+        if let some i := os.findIdx? (·.2.contains l) then os := os.extract 0 (i + 1)
+      let mut vals := #[]
+      for (o, j) in os.zipIdx do
+        match ← byProj (byAt c j) (t.ext o.1) with
+        | some v => vals := vals.push v
+        | none => return false
+      let simple := (vals.zipIdx).all fun (v, j) => !(vals.extract 0 j).any (Value.javaEq v)
+      return if c.name == "simplePath" then simple else !simple
+  | _ => applyStepFlow c ts start
+
+end WithEval
+
+/-- Run steps over traversers; `start` marks the beginning of a root/`g.` traversal. -/
+partial def runSteps (cs : Array CStep) (ts : Array Traverser) (start : Bool) : M (Array Traverser) :=
+  letI : EvalCtx := ⟨runSteps⟩
+  do
+  let mut ts := ts
+  let mut start := start
+  for c in cs do
+    if start && ["withSideEffect", "withSack", "withStrategies", "withoutStrategies", "withBulk",
+                 "withPath", "with", "withComputer"].contains c.name then
+      configure c
+      continue
+    ts ← applyStep c ts start
+    start := false
+    if !c.labels.isEmpty then ts := ts.map (·.addLabels c.labels)
+    let mode := (← get).pathMode
+    if mode < 2 then
+      -- only labelled path entries are observable
+      ts := ts.map fun t => { t with path := t.path.filter (!·.2.isEmpty) }
+      if ts.size > 1000 then ts := bulkMerge ts
+    burn (ts.size + 1)
+  return ts
 
 /-! ## Entry points -/
 
@@ -2749,7 +2820,9 @@ partial def declareSideEffects (steps : Array Step) : M Unit := do
       if let .trav inner := a then declareSideEffects inner
 
 /-- Evaluate a root traversal; results with bulks expanded. -/
-def evalTraversal (t : Traversal) : M (Array Value) := do
+def evalTraversal (t : Traversal) : M (Array Value) :=
+  letI : EvalCtx := ⟨runSteps⟩
+  do
   -- withSideEffect values take precedence over the empty declarations
   let cs := compile t.steps
   let (cfg, rest) := cs.partition fun c => ["withSideEffect", "withSack", "withStrategies",
