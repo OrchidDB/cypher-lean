@@ -1,0 +1,12 @@
+SELECT
+  "t0_0"."product_nr" AS "productURI",
+  "t0_0"."product_label" AS "productlabel",
+  "t0_0"."vendor_label" AS "vendorname",
+  "t0_0"."vendor_homepage" AS "vendorhomepage",
+  "t0_0"."offerwebpage" AS "offerURL",
+  "t0_0"."price" AS "price",
+  "t0_0"."deliverydays" AS "deliveryDays",
+  "t0_0"."validto" AS "validTo"
+FROM
+  "bsbm_mat_offer_product_vendor" AS "t0_0"
+WHERE ("t0_0"."nr" = $$@OfferXYZ@$$)

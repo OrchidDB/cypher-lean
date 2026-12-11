@@ -1,0 +1,8 @@
+SELECT
+  "t0_0"."sim_nr" AS "product",
+  "t0_0"."sim_label" AS "productLabel"
+FROM
+  "bsbm_mat_similar_products" AS "t0_0"
+WHERE ("t0_0"."src_nr" = $$@ProductXYZ@$$)
+ORDER BY 2 ASC NULLS LAST
+LIMIT 5

@@ -681,11 +681,42 @@ theorem chooseTopPlan_observes {α : Type} [Scalar α] [DecidableEq α]
 
 /-! ## The pipeline -/
 
-/-- Deduplicate identical `WHERE` conjuncts while preserving order. -/
+/-- Check if `e` is already guaranteed true by `seen` (either exact duplicate or a disjunction
+whose branch is already guaranteed true in 3-valued Kleene logic). -/
+private def impliedBySeen (seen : List Expr) : Expr → Bool
+  | .or a b => seen.any (exprEq (.or a b)) || impliedBySeen seen a || impliedBySeen seen b
+  | e => seen.any (exprEq e)
+
+private theorem isTrue_of_impliedBySeen {α : Type} [Scalar α] [DecidableEq α]
+    (db : Tables α) (S : Stack α) (seen : List Expr)
+    (hseen : ∀ x ∈ seen, isTrue (evalExpr db S [] x) = true) :
+    ∀ e, impliedBySeen seen e = true → isTrue (evalExpr db S [] e) = true := by
+  intro e h
+  cases e with
+  | or a b =>
+    simp only [impliedBySeen, Bool.or_eq_true] at h
+    rcases h with (hmem | ha) | hb
+    · obtain ⟨e', he'_mem, heq⟩ := List.any_eq_true.mp hmem
+      exact (exprEq_eq (.or a b) e' heq) ▸ hseen e' he'_mem
+    · have hta := isTrue_of_impliedBySeen db S seen hseen a ha
+      simp only [isTrue, beq_iff_eq] at hta ⊢
+      simp only [evalExpr, orCell, truthOf_boolCell, or3, hta]
+    · have htb := isTrue_of_impliedBySeen db S seen hseen b hb
+      simp only [isTrue, beq_iff_eq] at htb ⊢
+      simp only [evalExpr, orCell, truthOf_boolCell, or3, htb]
+      cases hta : truthOf (evalExpr db S [] a) with
+      | none => rfl
+      | some v => cases v <;> rfl
+  | _ =>
+    simp only [impliedBySeen] at h
+    obtain ⟨e', he'_mem, heq⟩ := List.any_eq_true.mp h
+    exact (exprEq_eq _ e' heq) ▸ hseen e' he'_mem
+
+/-- Deduplicate identical `WHERE` conjuncts and absorb disjunctions implied by earlier conjuncts. -/
 private def dedupExprList : List Expr → List Expr → List Expr
   | _, [] => []
   | seen, e :: rest =>
-    if seen.any (exprEq e) then dedupExprList seen rest
+    if impliedBySeen seen e then dedupExprList seen rest
     else e :: dedupExprList (e :: seen) rest
 
 private def dedupFilterSelect (_lvl : Nat) : Select → Select
@@ -693,7 +724,7 @@ private def dedupFilterSelect (_lvl : Nat) : Select → Select
     .mk dis items froms (dedupExprList [] filter) gb ob off lim
   | q => q
 
-/-- Certified `WHERE` conjunct deduplication across a full SQL query. -/
+/-- Certified `WHERE` conjunct deduplication + 3VL disjunction absorption across a full SQL query. -/
 def dedupFilter (q : Query) : Query :=
   q.transformBottomUp (fun _ it => it) dedupFilterSelect 0
 
@@ -709,10 +740,8 @@ private theorem holdsAll_dedupExprList {α : Type} [Scalar α] [DecidableEq α]
   | seen, e :: rest, hseen => by
     simp only [dedupExprList, holdsAll]
     split
-    · rename_i hmem
-      obtain ⟨e', he'_mem, heq⟩ := List.any_eq_true.mp hmem
-      have he_eq : e = e' := exprEq_eq e e' heq
-      have he : isTrue (evalExpr db S [] e) = true := he_eq ▸ hseen e' he'_mem
+    · rename_i himp
+      have he : isTrue (evalExpr db S [] e) = true := isTrue_of_impliedBySeen db S seen hseen e himp
       rw [he, Bool.true_and]
       exact holdsAll_dedupExprList db S seen rest hseen
     · simp only [holdsAll]

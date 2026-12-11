@@ -1,0 +1,10 @@
+SELECT
+  "t0_0"."person_nr" AS "nr",
+  "t0_0"."person_name" AS "name",
+  "t0_0"."person_mbox" AS "mbox_sha1sum",
+  "t0_0"."person_country" AS "country",
+  "t0_0"."person_publisher" AS "publisher",
+  "t0_0"."person_publishdate" AS "publishDate"
+FROM
+  "bsbm_mat_review_person" AS "t0_0"
+WHERE ("t0_0"."nr" = $$@ReviewXYZ@$$)

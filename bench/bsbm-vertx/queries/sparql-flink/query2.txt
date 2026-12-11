@@ -1,0 +1,16 @@
+SELECT
+  "t0_0"."label" AS "label",
+  "t0_0"."comment" AS "comment",
+  "t0_0"."producer_label" AS "producer",
+  "t0_0"."feature_label" AS "productFeature",
+  "t0_0"."propertytex1" AS "propertyTextual1",
+  "t0_0"."propertytex2" AS "propertyTextual2",
+  "t0_0"."propertytex3" AS "propertyTextual3",
+  "t0_0"."propertynum1" AS "propertyNumeric1",
+  "t0_0"."propertynum2" AS "propertyNumeric2",
+  "t0_0"."propertytex4" AS "propertyTextual4",
+  "t0_0"."propertytex5" AS "propertyTextual5",
+  "t0_0"."propertynum4" AS "propertyNumeric4"
+FROM
+  "bsbm_mat_product_detail" AS "t0_0"
+WHERE ("t0_0"."nr" = $$@ProductXYZ@$$)
