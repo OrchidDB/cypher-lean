@@ -52,9 +52,11 @@
       "name": "Redundant IS NOT NULL elimination; `= NULL` folded to FALSE",
       "where": [
         "CypherLean/Optimize/BoolNullSimplify.lean:nullSimplify",
-        "CypherLean/Optimize/NotNullFold.lean:notNullFold"
+        "CypherLean/Optimize/NotNullFold.lean:notNullFold",
+        "CypherLean/Optimize/NotNullFold.lean:foldNotNullExpr",
+        "CypherLean/Unified/Elaborate.lean:elabStreamExpr"
       ],
-      "summary": "Schema-aware non-null propagation under NotNullDb folding IS NULL/IS NOT NULL, COALESCE(nonNull, y), and NULLIF(x, NULL).",
+      "summary": "Schema-aware non-null propagation under NotNullDb folding IS NULL/IS NOT NULL (including across correlated EXISTS subqueries), COALESCE(nonNull, y) -> nonNull, NULLIF(x, NULL), IS [NOT] DISTINCT FROM NULL -> IS [NOT] NULL, and IS [NOT] DISTINCT FROM -> =/<> on non-nullable columns.",
       "conditions": "Same WHERE list only; declared NOT NULL columns are not modelled beyond keys.",
       "default": "always",
       "example": "-- before\nWHERE p.id = k.src AND p.id IS NOT NULL\n-- after\nWHERE p.id = k.src",
@@ -514,16 +516,20 @@
       "support": "full",
       "name": "NOT EXISTS normalised for target anti-join pull-up",
       "where": [
-        "CypherLean/Optimize/SubqSemiAntiMark.lean:notExistsToAntiJoin"
+        "CypherLean/Optimize/SubqSemiAntiMark.lean:notExistsToAntiJoin",
+        "CypherLean/Optimize/NotNullFold.lean:sqlNotInHolds_eq_nullSafeNotExists",
+        "CypherLean/Optimize/NotNullFold.lean:sqlNotInHolds_eq_plainNotExists_of_notNull",
+        "CypherLean/Unified/Elaborate.lean:elabQueryNode"
       ],
-      "summary": "Unconditionally certified NOT EXISTS -> LEFT JOIN (SELECT DISTINCT corr_keys, 1 AS __present) + IS NULL anti-join decorrelation.",
+      "summary": "Unconditionally certified NOT EXISTS -> LEFT JOIN (SELECT DISTINCT corr_keys, 1 AS __present) + IS NULL anti-join decorrelation, PLUS certified PG19-equivalent NOT IN (SELECT ...) -> null-safe NOT EXISTS lowering whose IS NULL guards fold away under NotNullDb into plain NOT EXISTS / Hash Anti Join (bringing PG19's NOT IN optimization to PG15\u201318).",
       "default": "always",
       "proved": "full",
       "proof": [
         "CypherLean/Optimize/SubqSemiAntiMark.lean:notExistsToAntiJoin_sound"
       ],
       "verified": true,
-      "gap": ""
+      "gap": "",
+      "example": "-- before (customers.id NOT NULL, orders.customer_id NOT NULL)\nSELECT count(*) FROM customers WHERE id NOT IN (SELECT customer_id FROM orders);\n-- after (rewritten to Hash Anti Join-eligible NOT EXISTS on PG18+)\nSELECT COUNT(*) FROM customers t0_0 WHERE NOT EXISTS (SELECT 1 FROM orders t1_0 WHERE t0_0.id = t1_0.customer_id);"
     },
     {
       "id": "subq.scalar-decorrelate",

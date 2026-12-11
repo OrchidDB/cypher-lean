@@ -208,15 +208,18 @@ private partial def lowerExpr (ctx : LowerCtx) (cur : Scope) : PgExpr → Except
     let ea ← lowerExpr ctx cur a
     let subCtx := { ctx with outerScopes := ctx.outerScopes ++ [cur] }
     let lq ← lowerSelect subCtx q
+    let mkPred (rhs : Expr) : Expr :=
+      if neg then .or (.cmp .eq ea rhs) (.or (.isNull ea) (.isNull rhs))
+      else .cmp .eq ea rhs
     match lq with
     | .mk _ ((projExpr, _) :: _) froms filter none [] 0 none =>
-      let eqPred := Expr.cmp .eq ea projExpr
+      let eqPred := mkPred projExpr
       let ex := Expr.exists (.mk false [(.lit (.int 1), "_one")] froms (eqPred :: filter) none [] 0 none)
       pure (if neg then .not ex else ex)
     | _ =>
       let subLvl := subCtx.outerScopes.length
       let colName := lq.outputNames.headD "_col_0"
-      let eqPred := Expr.cmp .eq ea (.col subLvl 0 colName)
+      let eqPred := mkPred (.col subLvl 0 colName)
       let ex := Expr.exists (.mk false [(.lit (.int 1), "_one")] [.item (.derived lq)] [eqPred] none [] 0 none)
       pure (if neg then .not ex else ex)
   | .between a lo hi neg => do

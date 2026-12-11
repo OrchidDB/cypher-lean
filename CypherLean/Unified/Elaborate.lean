@@ -286,8 +286,20 @@ partial def elabStreamExpr : StreamSql.Expr → GraphIR.Expr
     let base := .binary .eq (elabStreamExpr a) (.lit (.bool val))
     if neg then .not base else base
   | .isDistinctFrom a b neg =>
-    let eq := .binary .eq (elabStreamExpr a) (elabStreamExpr b)
-    if neg then eq else .not eq
+    let ea := elabStreamExpr a
+    let eb := elabStreamExpr b
+    if neg then
+      -- IS NOT DISTINCT FROM: (a IS NULL AND b IS NULL) OR (a IS NOT NULL AND b IS NOT NULL AND a = b)
+      .binary .or
+        (.binary .and (.isNull ea) (.isNull eb))
+        (.binary .and (.binary .and (.isNotNull ea) (.isNotNull eb)) (.binary .eq ea eb))
+    else
+      -- IS DISTINCT FROM: (a IS NULL AND b IS NOT NULL) OR (a IS NOT NULL AND b IS NULL) OR (a IS NOT NULL AND b IS NOT NULL AND a <> b)
+      .binary .or
+        (.binary .or
+          (.binary .and (.isNull ea) (.isNotNull eb))
+          (.binary .and (.isNotNull ea) (.isNull eb)))
+        (.binary .and (.binary .and (.isNotNull ea) (.isNotNull eb)) (.binary .neq ea eb))
   | .inList a neg xs =>
     let mem := .call "cypher_in" [elabStreamExpr a, .list (xs.map elabStreamExpr)]
     if neg then .not mem else mem
@@ -550,10 +562,58 @@ partial def elabQueryNode (isTop : Bool) (q : StreamSql.Query) : Except String G
           let rn ← elabRelation r'
           pure (.streamJoin false acc rn [] [] [])) first
         pure (combined, none)
-    -- 2. WHERE filter
-    let afterWhere := match where? with
-      | some w => .graphFilter (elabStreamExpr w) baseNode
-      | none => baseNode
+    -- 2. WHERE filter (elaborate EXISTS / NOT EXISTS / IN / NOT IN subqueries into graphApply)
+    let outerAlias? : Option String := match froms with
+      | [.table name alias? _] => some (alias?.getD name)
+      | _ => none
+    let qualifyIfUnqual (alias? : Option String) (e : GraphIR.Expr) : GraphIR.Expr :=
+      match alias?, e with
+      | some a, .binding c => .property a c .nullOnMissing
+      | _, other => other
+    let afterWhere ← match where? with
+      | none => pure baseNode
+      | some w =>
+        (splitStreamAnd w).foldlM (fun acc conj => do
+          match conj with
+          | .exists sub neg =>
+            let subNode ← elabQueryNode false sub
+            pure (.graphApply (if neg then .anti else .semi) [] [] .null acc subNode)
+          | .unOp op (.exists sub false) =>
+            if op.toUpper == "NOT" then
+              let subNode ← elabQueryNode false sub
+              pure (.graphApply .anti [] [] .null acc subNode)
+            else
+              pure (.graphFilter (elabStreamExpr conj) acc)
+          | .inSubquery lhs neg sub =>
+            let ea := qualifyIfUnqual outerAlias? (elabStreamExpr lhs)
+            let (subBase, innerExpr) ← match sub with
+              | .select _ _ _ _ _ ((projExpr, _) :: _) subFroms subWhere? [] none none _ [] none none =>
+                let innerAlias? : Option String := match subFroms with
+                  | [.table name alias? _] => some (alias?.getD name)
+                  | _ => none
+                let sb ← match subFroms with
+                  | [] => pure .graphOneRow
+                  | r :: rest =>
+                    let first ← elabRelation r
+                    rest.foldlM (fun a r' => do pure (.streamJoin false a (← elabRelation r') [] [] [])) first
+                let sbW := match subWhere? with
+                  | some sw => .graphFilter (elabStreamExpr sw) sb
+                  | none => sb
+                pure (sbW, qualifyIfUnqual innerAlias? (elabStreamExpr projExpr))
+              | _ =>
+                let subNode ← elabQueryNode false sub
+                pure (subNode, .binding "_col_0")
+            let corrPred : GraphIR.Expr :=
+              if neg then
+                -- Exact 3-valued SQL NOT IN: `ea = inner OR ea IS NULL OR inner IS NULL`
+                -- (NotNullFold + BoolNullSimplify fold away IS NULL terms whenever NOT NULL)
+                .binary .or (.binary .eq ea innerExpr)
+                  (.binary .or (.isNull ea) (.isNull innerExpr))
+              else
+                .binary .eq ea innerExpr
+            pure (.graphApply (if neg then .anti else .semi) [] [] .null acc (.graphFilter corrPred subBase))
+          | other =>
+            pure (.graphFilter (elabStreamExpr other) acc)) baseNode
     -- 3. QUALIFY (Spark dedup / Top-N)
     let afterQualify := match qualify?.bind detectRowNumQualify with
       | some (pk, ob, lim, isDedup) =>

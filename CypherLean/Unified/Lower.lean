@@ -45,28 +45,39 @@ private def tableColsOf (m : Mapping) (tbl : String) : List String :=
   | some t => t.columns.map (·.name)
   | none => []
 
-private def resolveInScopes (scopes : List TableScope) (alias? : Option String) (col : String) : Sql.Expr :=
+private def resolveInScopeList (lvl : Nat) (scopes : List TableScope) (alias? : Option String) (col : String) :
+    Option Sql.Expr :=
   match alias? with
   | some a =>
-    match scopes.find? (fun s => s.alias == a || s.tableName == a) with
-    | some s => .col 0 s.pos col
-    | none =>
-      if a == "right" || a == "build" || a == "r" || a == "_p1" then
-        .col 0 (if scopes.length > 1 then scopes.length - 1 else 0) col
-      else
-        .col 0 0 col
+    (scopes.find? (fun s => s.alias == a || s.tableName == a)).map fun s => .col lvl s.pos col
   | none =>
-    match scopes.find? (fun s => s.cols.contains col) with
-    | some s => .col 0 s.pos col
-    | none => .col 0 0 col
+    (scopes.find? (fun s => s.cols.contains col)).map fun s => .col lvl s.pos col
 
-private partial def lowerUnifiedExpr (scopes : List TableScope) : GraphIR.Expr → Sql.Expr
+private def resolveInScopes (scopes : List TableScope) (alias? : Option String) (col : String)
+    (lvl : Nat := 0) (outerScopes : List (Nat × List TableScope) := []) : Sql.Expr :=
+  match resolveInScopeList lvl scopes alias? col with
+  | some e => e
+  | none =>
+    match outerScopes.findSome? (fun (olvl, osc) => resolveInScopeList olvl osc alias? col) with
+    | some e => e
+    | none =>
+      match alias? with
+      | some a =>
+        if a == "right" || a == "build" || a == "r" || a == "_p1" then
+          .col lvl (if scopes.length > 1 then scopes.length - 1 else 0) col
+        else
+          .col lvl 0 col
+      | none => .col lvl 0 col
+
+private partial def lowerUnifiedExpr (scopes : List TableScope)
+    (e : GraphIR.Expr) (lvl : Nat := 0) (outerScopes : List (Nat × List TableScope) := []) : Sql.Expr :=
+  match e with
   | .lit v => .lit v
-  | .binding name => resolveInScopes scopes none name
-  | .property b name _ => resolveInScopes scopes (some b) name
+  | .binding name => resolveInScopes scopes none name lvl outerScopes
+  | .property b name _ => resolveInScopes scopes (some b) name lvl outerScopes
   | .binary op a b =>
-    let sa := lowerUnifiedExpr scopes a
-    let sb := lowerUnifiedExpr scopes b
+    let sa := lowerUnifiedExpr scopes a lvl outerScopes
+    let sb := lowerUnifiedExpr scopes b lvl outerScopes
     match binaryToCmpOp? op, binaryToArithOp? op with
     | some cop, _ => .cmp cop sa sb
     | _, some aop => .arith aop sa sb
@@ -76,28 +87,28 @@ private partial def lowerUnifiedExpr (scopes : List TableScope) : GraphIR.Expr �
       | .or => .or sa sb
       | _ => .and sa sb
   | .stringPredicate op t p =>
-    .strPred op (lowerUnifiedExpr scopes t) (lowerUnifiedExpr scopes p)
-  | .not a => .not (lowerUnifiedExpr scopes a)
-  | .isNull a => .isNull (lowerUnifiedExpr scopes a)
-  | .isNotNull a => .isNotNull (lowerUnifiedExpr scopes a)
-  | .call "abs" [a] => .abs (lowerUnifiedExpr scopes a)
-  | .call "size" [a] => .size (lowerUnifiedExpr scopes a)
+    .strPred op (lowerUnifiedExpr scopes t lvl outerScopes) (lowerUnifiedExpr scopes p lvl outerScopes)
+  | .not a => .not (lowerUnifiedExpr scopes a lvl outerScopes)
+  | .isNull a => .isNull (lowerUnifiedExpr scopes a lvl outerScopes)
+  | .isNotNull a => .isNotNull (lowerUnifiedExpr scopes a lvl outerScopes)
+  | .call "abs" [a] => .abs (lowerUnifiedExpr scopes a lvl outerScopes)
+  | .call "size" [a] => .size (lowerUnifiedExpr scopes a lvl outerScopes)
   | .call "count_star" [] => .countStar
   | .call "coalesce" args =>
     match args.reverse with
     | [] => .lit .null
-    | [a] => lowerUnifiedExpr scopes a
+    | [a] => lowerUnifiedExpr scopes a lvl outerScopes
     | last :: rest =>
       let arms := rest.reverse.map fun e =>
-        let se := lowerUnifiedExpr scopes e
+        let se := lowerUnifiedExpr scopes e lvl outerScopes
         (.isNotNull se, se)
-      .caseWhen arms (lowerUnifiedExpr scopes last)
-  | .call name args => .fn name (args.map (lowerUnifiedExpr scopes))
-  | .list xs => .array (xs.map (lowerUnifiedExpr scopes))
+      .caseWhen arms (lowerUnifiedExpr scopes last lvl outerScopes)
+  | .call name args => .fn name (args.map fun x => lowerUnifiedExpr scopes x lvl outerScopes)
+  | .list xs => .array (xs.map fun x => lowerUnifiedExpr scopes x lvl outerScopes)
   | .caseWhen arms els? =>
     .caseWhen
-      (arms.map fun (c, v) => (lowerUnifiedExpr scopes c, lowerUnifiedExpr scopes v))
-      (match els? with | some d => lowerUnifiedExpr scopes d | none => .lit .null)
+      (arms.map fun (c, v) => (lowerUnifiedExpr scopes c lvl outerScopes, lowerUnifiedExpr scopes v lvl outerScopes))
+      (match els? with | some d => lowerUnifiedExpr scopes d lvl outerScopes | none => .lit .null)
 
 private def lowerAggCall (scopes : List TableScope) (ac : GraphIR.AggCall) : Sql.Expr :=
   match ac.kind, ac.arg with
@@ -113,10 +124,10 @@ private def lowerAggCall (scopes : List TableScope) (ac : GraphIR.AggCall) : Sql
   | _, some e => .agg .count (lowerUnifiedExpr scopes e)
   | _, none => .countStar
 
-private def finalizeState (st : StreamLowerState) : Sql.Select :=
+private def finalizeState (st : StreamLowerState) (lvl : Nat := 0) : Sql.Select :=
   let defaultItems : List (Sql.Expr × String) :=
     st.scopes.flatMap fun sc =>
-      sc.cols.map fun c => (.col 0 sc.pos c, c)
+      sc.cols.map fun c => (.col lvl sc.pos c, c)
   let items := st.items.getD defaultItems
   .mk st.distinct items st.froms st.conds st.groupBy st.orderBy st.offset st.limit
 
@@ -141,7 +152,9 @@ private def windowStartExpr (tsExpr : Sql.Expr) (sizeMs : Nat) : Sql.Expr :=
     (.lit (.int sec))
 
 /-- Recursively lower a unified `GraphIR.Node` (containing table/stream ops) into `StreamLowerState`. -/
-private partial def lowerStreamNode (m : Mapping) : GraphIR.Node → Except String StreamLowerState
+private partial def lowerStreamNode (m : Mapping) (node : GraphIR.Node)
+    (lvl : Nat := 0) (outerScopes : List (Nat × List TableScope) := []) : Except String StreamLowerState :=
+  match node with
   | .tableScan tbl alias =>
     let cols := tableColsOf m tbl
     pure { froms := [.item (.table tbl)]
@@ -150,14 +163,24 @@ private partial def lowerStreamNode (m : Mapping) : GraphIR.Node → Except Stri
   | .graphOneRow =>
     pure { froms := [], conds := [], scopes := [] }
   | .graphFilter cond input => do
-    let st0 ← lowerStreamNode m input
+    let st0 ← lowerStreamNode m input lvl outerScopes
     let st := if needsWrapForFilter st0 then wrapAsDerived st0 "_f" else st0
-    let preds := (splitGraphAnd cond).map (lowerUnifiedExpr st.scopes)
+    let preds := (splitGraphAnd cond).map fun e => lowerUnifiedExpr st.scopes e lvl outerScopes
     pure { st with conds := st.conds ++ preds }
+  | .graphApply kind _ _ _ left right => do
+    let sl0 ← lowerStreamNode m left lvl outerScopes
+    let sl := if needsWrapForFilter sl0 then wrapAsDerived sl0 "_a" else sl0
+    let sr ← lowerStreamNode m right (lvl + 1) ((lvl, sl.scopes) :: outerScopes)
+    let subQ : Sql.Select :=
+      .mk sr.distinct [(.lit (.int 1), "_one")] sr.froms sr.conds sr.groupBy sr.orderBy sr.offset sr.limit
+    let pred : Sql.Expr := match kind with
+      | .anti => .not (.exists subQ)
+      | _ => .exists subQ
+    pure { sl with conds := sl.conds ++ [pred] }
   | .graphProject _ projItems _ input => do
-    let st0 ← lowerStreamNode m input
+    let st0 ← lowerStreamNode m input lvl outerScopes
     let st := if st0.items.isSome || st0.groupBy.isSome then wrapAsDerived st0 "_p" else st0
-    let sqlItems := projItems.map fun it => (lowerUnifiedExpr st.scopes it.expr, it.alias)
+    let sqlItems := projItems.map fun it => (lowerUnifiedExpr st.scopes it.expr lvl outerScopes, it.alias)
     pure { st with items := some sqlItems }
   | .streamJoin isLeft left right onPreds _ _ => do
     let sl ← lowerStreamNode m left
@@ -383,10 +406,11 @@ runs `Sql.batch67Passes` (column pruning, filter pushdown, boolean simplificatio
 def optimizeGeneralSql (m : Mapping) (choice : Sql.PlanChoice := {}) (q : Sql.Select) : Sql.Select :=
   Sql.pruneUnionAndJoinCols
     (Sql.pushFilterIntoDerived
-      (Sql.batch810Passes m
-        (Sql.optimizeUnchecked m choice
-          (Sql.checkConstraintFold m
-            (Sql.batch67Passes q)))))
+      (Sql.boolAlgebraSimplify
+        (Sql.batch810Passes m
+          (Sql.optimizeUnchecked m choice
+            (Sql.checkConstraintFold m
+              (Sql.batch67Passes q))))))
 
 /-- Lower ANY unified `GraphIR.Plan` into `Sql.Select` AND run the full certified relational
 optimization pipeline (`optimizeGeneralSql`) — reusing all relational optimizations across

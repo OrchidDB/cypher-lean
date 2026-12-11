@@ -70,6 +70,8 @@ def foldNotNullExpr (m : Mapping) (tbls : List (Nat × String)) (lvl : Nat) : Ex
   | .strPred op a b => .strPred op (foldNotNullExpr m tbls lvl a) (foldNotNullExpr m tbls lvl b)
   | .fn name xs => .fn name (foldNotNullExprs m tbls lvl xs)
   | .array xs => .array (foldNotNullExprs m tbls lvl xs)
+  | .exists (.mk d items froms filter none ord off lim) =>
+    .exists (.mk d items froms (foldNotNullExprs m tbls lvl filter) none ord off lim)
   | e@(.col _ _ _) | e@(.lit _) | e@.countStar | e@(.agg _ _) | e@(.exists _) | e@(.sub _) => e
 
 def foldNotNullExprs (m : Mapping) (tbls : List (Nat × String)) (lvl : Nat) : List Expr → List Expr
@@ -233,12 +235,12 @@ theorem evalFroms_innerTablePositions (db : Tables α) (S : Stack α) :
     exact evalFroms_innerTablePositions db S rest (pos + items.length) known _ hnext lv hlv
 
 private theorem isInnerNotNullCol_evalCol {m : Mapping} {db : Tables α}
-    (hnn : NotNullDb m db) (S : Stack α) {lv : Level α}
+    (hnn : NotNullDb m db) (S : Stack α) {lv : Level α} (ext : Stack α)
     {tbls : List (Nat × String)}
     (htbls : ∀ p t, (p, t) ∈ tbls → ∃ r ∈ db t, lv[p]? = some r)
     {p : Nat} {c : String}
     (hcol : isInnerNotNullCol m tbls p c = true) :
-    (evalExpr db (S ++ [lv]) grp (.col S.length p c)).isSome = true := by
+    (evalExpr db (S ++ lv :: ext) grp (.col S.length p c)).isSome = true := by
   simp only [isInnerNotNullCol, List.any_eq_true, Bool.and_eq_true, beq_iff_eq] at hcol
   obtain ⟨⟨p', tname⟩, hmem, rfl, hnotNull⟩ := hcol
   simp only [isNotNullCol, List.any_eq_true, Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true'] at hnotNull
@@ -251,19 +253,19 @@ private theorem isInnerNotNullCol_evalCol {m : Mapping} {db : Tables α}
 
 mutual
 private theorem evalExpr_foldNotNullExpr (m : Mapping) (db : Tables α) (hnn : NotNullDb m db)
-    (S : Stack α) (lv : Level α) (grp : List (Level α)) (tbls : List (Nat × String))
+    (S : Stack α) (lv : Level α) (ext : Stack α) (grp : List (Level α)) (tbls : List (Nat × String))
     (htbls : ∀ p t, (p, t) ∈ tbls → ∃ r ∈ db t, lv[p]? = some r) :
     ∀ e : Expr,
-      evalExpr db (S ++ [lv]) grp (foldNotNullExpr m tbls S.length e) = evalExpr db (S ++ [lv]) grp e
+      evalExpr db (S ++ lv :: ext) grp (foldNotNullExpr m tbls S.length e) = evalExpr db (S ++ lv :: ext) grp e
   | .isNull (.col l p c) => by
     simp only [foldNotNullExpr]
     split
     · rename_i hcond
       simp only [Bool.and_eq_true, beq_iff_eq] at hcond
       obtain ⟨rfl, hcol⟩ := hcond
-      have hsome := isInnerNotNullCol_evalCol (grp := grp) hnn S htbls hcol
+      have hsome := isInnerNotNullCol_evalCol (grp := grp) hnn S ext htbls hcol
       simp only [evalExpr, Scalar.ofLit_bool]
-      cases h : evalExpr db (S ++ [lv]) grp (.col S.length p c) with
+      cases h : evalExpr db (S ++ lv :: ext) grp (.col S.length p c) with
       | none => rw [h] at hsome; cases hsome
       | some _ => simp [evalExpr] at h; rw [h]; rfl
     · rfl
@@ -273,9 +275,9 @@ private theorem evalExpr_foldNotNullExpr (m : Mapping) (db : Tables α) (hnn : N
     · rename_i hcond
       simp only [Bool.and_eq_true, beq_iff_eq] at hcond
       obtain ⟨rfl, hcol⟩ := hcond
-      have hsome := isInnerNotNullCol_evalCol (grp := grp) hnn S htbls hcol
+      have hsome := isInnerNotNullCol_evalCol (grp := grp) hnn S ext htbls hcol
       simp only [evalExpr, Scalar.ofLit_bool]
-      cases h : evalExpr db (S ++ [lv]) grp (.col S.length p c) with
+      cases h : evalExpr db (S ++ lv :: ext) grp (.col S.length p c) with
       | none => rw [h] at hsome; cases hsome
       | some _ => simp [evalExpr] at h; rw [h]; rfl
     · rfl
@@ -284,80 +286,108 @@ private theorem evalExpr_foldNotNullExpr (m : Mapping) (db : Tables α) (hnn : N
   | .isNull (.size _) | .isNull (.abs _) | .isNull (.strPred ..) | .isNull (.fn ..)
   | .isNull .countStar | .isNull (.agg ..) | .isNull (.exists _) | .isNull (.sub _) | .isNull (.array _) => by
     simp only [foldNotNullExpr, evalExpr,
-      evalExpr_foldNotNullExpr m db hnn S lv grp tbls htbls,
-      evalValues_foldNotNullExprs m db hnn S lv grp tbls htbls,
-      evalArms_foldNotNullArms m db hnn S lv grp tbls htbls]
+      evalExpr_foldNotNullExpr m db hnn S lv ext grp tbls htbls,
+      evalValues_foldNotNullExprs m db hnn S lv ext grp tbls htbls,
+      evalArms_foldNotNullArms m db hnn S lv ext grp tbls htbls]
   | .isNotNull (.lit _) | .isNotNull (.cmp ..) | .isNotNull (.arith ..) | .isNotNull (.and ..) | .isNotNull (.or ..)
   | .isNotNull (.not _) | .isNotNull (.isNull _) | .isNotNull (.isNotNull _) | .isNotNull (.caseWhen ..)
   | .isNotNull (.size _) | .isNotNull (.abs _) | .isNotNull (.strPred ..) | .isNotNull (.fn ..)
   | .isNotNull .countStar | .isNotNull (.agg ..) | .isNotNull (.exists _) | .isNotNull (.sub _) | .isNotNull (.array _) => by
     simp only [foldNotNullExpr, evalExpr,
-      evalExpr_foldNotNullExpr m db hnn S lv grp tbls htbls,
-      evalValues_foldNotNullExprs m db hnn S lv grp tbls htbls,
-      evalArms_foldNotNullArms m db hnn S lv grp tbls htbls]
+      evalExpr_foldNotNullExpr m db hnn S lv ext grp tbls htbls,
+      evalValues_foldNotNullExprs m db hnn S lv ext grp tbls htbls,
+      evalArms_foldNotNullArms m db hnn S lv ext grp tbls htbls]
   | .cmp op a b => by
     simp only [foldNotNullExpr, evalExpr,
-      evalExpr_foldNotNullExpr m db hnn S lv grp tbls htbls a,
-      evalExpr_foldNotNullExpr m db hnn S lv grp tbls htbls b]
+      evalExpr_foldNotNullExpr m db hnn S lv ext grp tbls htbls a,
+      evalExpr_foldNotNullExpr m db hnn S lv ext grp tbls htbls b]
   | .arith op a b => by
     simp only [foldNotNullExpr, evalExpr,
-      evalExpr_foldNotNullExpr m db hnn S lv grp tbls htbls a,
-      evalExpr_foldNotNullExpr m db hnn S lv grp tbls htbls b]
+      evalExpr_foldNotNullExpr m db hnn S lv ext grp tbls htbls a,
+      evalExpr_foldNotNullExpr m db hnn S lv ext grp tbls htbls b]
   | .and a b => by
     simp only [foldNotNullExpr, evalExpr,
-      evalExpr_foldNotNullExpr m db hnn S lv grp tbls htbls a,
-      evalExpr_foldNotNullExpr m db hnn S lv grp tbls htbls b]
+      evalExpr_foldNotNullExpr m db hnn S lv ext grp tbls htbls a,
+      evalExpr_foldNotNullExpr m db hnn S lv ext grp tbls htbls b]
   | .or a b => by
     simp only [foldNotNullExpr, evalExpr,
-      evalExpr_foldNotNullExpr m db hnn S lv grp tbls htbls a,
-      evalExpr_foldNotNullExpr m db hnn S lv grp tbls htbls b]
+      evalExpr_foldNotNullExpr m db hnn S lv ext grp tbls htbls a,
+      evalExpr_foldNotNullExpr m db hnn S lv ext grp tbls htbls b]
   | .not a => by
     simp only [foldNotNullExpr, evalExpr,
-      evalExpr_foldNotNullExpr m db hnn S lv grp tbls htbls a]
+      evalExpr_foldNotNullExpr m db hnn S lv ext grp tbls htbls a]
   | .caseWhen arms d => by
     simp only [foldNotNullExpr, evalExpr,
-      evalArms_foldNotNullArms m db hnn S lv grp tbls htbls arms,
-      evalExpr_foldNotNullExpr m db hnn S lv grp tbls htbls d]
+      evalArms_foldNotNullArms m db hnn S lv ext grp tbls htbls arms,
+      evalExpr_foldNotNullExpr m db hnn S lv ext grp tbls htbls d]
   | .size a => by
     simp only [foldNotNullExpr, evalExpr,
-      evalExpr_foldNotNullExpr m db hnn S lv grp tbls htbls a]
+      evalExpr_foldNotNullExpr m db hnn S lv ext grp tbls htbls a]
   | .abs a => by
     simp only [foldNotNullExpr, evalExpr,
-      evalExpr_foldNotNullExpr m db hnn S lv grp tbls htbls a]
+      evalExpr_foldNotNullExpr m db hnn S lv ext grp tbls htbls a]
   | .strPred op a b => by
     simp only [foldNotNullExpr, evalExpr,
-      evalExpr_foldNotNullExpr m db hnn S lv grp tbls htbls a,
-      evalExpr_foldNotNullExpr m db hnn S lv grp tbls htbls b]
+      evalExpr_foldNotNullExpr m db hnn S lv ext grp tbls htbls a,
+      evalExpr_foldNotNullExpr m db hnn S lv ext grp tbls htbls b]
   | .fn name xs => by
     simp only [foldNotNullExpr, evalExpr,
-      evalValues_foldNotNullExprs m db hnn S lv grp tbls htbls xs]
+      evalValues_foldNotNullExprs m db hnn S lv ext grp tbls htbls xs]
   | .array xs => by
     simp only [foldNotNullExpr, evalExpr,
-      evalValues_foldNotNullExprs m db hnn S lv grp tbls htbls xs]
-  | .col _ _ _ | .lit _ | .countStar | .agg _ _ | .exists _ | .sub _ => rfl
+      evalValues_foldNotNullExprs m db hnn S lv ext grp tbls htbls xs]
+  | .exists (.mk d items froms filter none ord off lim) => by
+    simp only [foldNotNullExpr, evalExpr]
+    congr 2
+    unfold evalSelect
+    dsimp only
+    have hfilt : (evalFroms db (S ++ lv :: ext) froms [[]]).filter
+          (fun lv' => holdsAll db ((S ++ lv :: ext) ++ [lv']) (foldNotNullExprs m tbls S.length filter)) =
+        (evalFroms db (S ++ lv :: ext) froms [[]]).filter
+          (fun lv' => holdsAll db ((S ++ lv :: ext) ++ [lv']) filter) := by
+      apply List.filter_congr
+      intro lv' _
+      have hstack : (S ++ lv :: ext) ++ [lv'] = S ++ lv :: (ext ++ [lv']) := by
+        simp [List.append_assoc]
+      rw [hstack]
+      exact holdsAll_foldNotNullExprs m db hnn S lv (ext ++ [lv']) tbls htbls filter
+    rw [hfilt]
+  | .exists (.mk _ _ _ _ (some _) _ _ _) | .exists (.unionAll ..) => rfl
+  | .col _ _ _ | .lit _ | .countStar | .agg _ _ | .sub _ => rfl
 
 private theorem evalValues_foldNotNullExprs (m : Mapping) (db : Tables α) (hnn : NotNullDb m db)
-    (S : Stack α) (lv : Level α) (grp : List (Level α)) (tbls : List (Nat × String))
+    (S : Stack α) (lv : Level α) (ext : Stack α) (grp : List (Level α)) (tbls : List (Nat × String))
     (htbls : ∀ p t, (p, t) ∈ tbls → ∃ r ∈ db t, lv[p]? = some r) :
     ∀ xs : List Expr,
-      evalValues db (S ++ [lv]) grp (foldNotNullExprs m tbls S.length xs) = evalValues db (S ++ [lv]) grp xs
+      evalValues db (S ++ lv :: ext) grp (foldNotNullExprs m tbls S.length xs) = evalValues db (S ++ lv :: ext) grp xs
   | [] => rfl
   | e :: es => by
     simp only [foldNotNullExprs, evalValues,
-      evalExpr_foldNotNullExpr m db hnn S lv grp tbls htbls e,
-      evalValues_foldNotNullExprs m db hnn S lv grp tbls htbls es]
+      evalExpr_foldNotNullExpr m db hnn S lv ext grp tbls htbls e,
+      evalValues_foldNotNullExprs m db hnn S lv ext grp tbls htbls es]
+
+private theorem holdsAll_foldNotNullExprs (m : Mapping) (db : Tables α) (hnn : NotNullDb m db)
+    (S : Stack α) (lv : Level α) (ext : Stack α) (tbls : List (Nat × String))
+    (htbls : ∀ p t, (p, t) ∈ tbls → ∃ r ∈ db t, lv[p]? = some r) :
+    ∀ fs : List Expr,
+      holdsAll db (S ++ lv :: ext) (foldNotNullExprs m tbls S.length fs) = holdsAll db (S ++ lv :: ext) fs
+  | [] => rfl
+  | f :: rest => by
+    simp only [foldNotNullExprs, holdsAll,
+      evalExpr_foldNotNullExpr m db hnn S lv ext [] tbls htbls f,
+      holdsAll_foldNotNullExprs m db hnn S lv ext tbls htbls rest]
 
 private theorem evalArms_foldNotNullArms (m : Mapping) (db : Tables α) (hnn : NotNullDb m db)
-    (S : Stack α) (lv : Level α) (grp : List (Level α)) (tbls : List (Nat × String))
+    (S : Stack α) (lv : Level α) (ext : Stack α) (grp : List (Level α)) (tbls : List (Nat × String))
     (htbls : ∀ p t, (p, t) ∈ tbls → ∃ r ∈ db t, lv[p]? = some r) :
     ∀ arms : List (Expr × Expr),
-      evalArms db (S ++ [lv]) grp (foldNotNullArms m tbls S.length arms) = evalArms db (S ++ [lv]) grp arms
+      evalArms db (S ++ lv :: ext) grp (foldNotNullArms m tbls S.length arms) = evalArms db (S ++ lv :: ext) grp arms
   | [] => rfl
   | (c, v) :: rest => by
     simp only [foldNotNullArms, evalArms,
-      evalExpr_foldNotNullExpr m db hnn S lv grp tbls htbls c,
-      evalExpr_foldNotNullExpr m db hnn S lv grp tbls htbls v,
-      evalArms_foldNotNullArms m db hnn S lv grp tbls htbls rest]
+      evalExpr_foldNotNullExpr m db hnn S lv ext grp tbls htbls c,
+      evalExpr_foldNotNullExpr m db hnn S lv ext grp tbls htbls v,
+      evalArms_foldNotNullArms m db hnn S lv ext grp tbls htbls rest]
 end
 
 private theorem holdsAll_map_foldNotNull (m : Mapping) (db : Tables α) (hnn : NotNullDb m db)
@@ -368,7 +398,7 @@ private theorem holdsAll_map_foldNotNull (m : Mapping) (db : Tables α) (hnn : N
   | [] => rfl
   | f :: rest => by
     simp only [List.map_cons, holdsAll,
-      evalExpr_foldNotNullExpr m db hnn S lv [] tbls htbls f,
+      evalExpr_foldNotNullExpr m db hnn S lv [] [] tbls htbls f,
       holdsAll_map_foldNotNull m db hnn S lv tbls htbls rest]
 
 private theorem evalItems_map_foldNotNull (m : Mapping) (db : Tables α) (hnn : NotNullDb m db)
@@ -380,7 +410,7 @@ private theorem evalItems_map_foldNotNull (m : Mapping) (db : Tables α) (hnn : 
   | [] => rfl
   | (e, n) :: rest => by
     simp only [List.map_cons, evalItems,
-      evalExpr_foldNotNullExpr m db hnn S lv grp tbls htbls e,
+      evalExpr_foldNotNullExpr m db hnn S lv [] grp tbls htbls e,
       evalItems_map_foldNotNull m db hnn S lv grp tbls htbls rest]
 
 theorem notNullFoldSelect_sound (m : Mapping) (db : Tables α) (hnn : NotNullDb m db)
@@ -430,6 +460,66 @@ theorem notNullFoldSelect_sound (m : Mapping) (db : Tables α) (hnn : NotNullDb 
 theorem notNullFold_sound (m : Mapping) (db : Tables α) (hnn : NotNullDb m db) (q : Query) :
     evalQuery db (notNullFold m q) = evalQuery db q :=
   evalSelect_transformBottomUp (fun _ _ _ => rfl) (notNullFoldSelect_sound m db hnn) [] q
+
+/-! ## Certified PostgreSQL 19 `NOT IN` → `NOT EXISTS` / Anti-Join Nullability Laws -/
+
+/-- Exact SQL three-valued semantics of `x NOT IN (SELECT y FROM ...)` in a `WHERE` clause:
+keeps the outer row iff the subquery is empty, OR `x` is non-null and every inner value `y`
+is non-null and unequal to `x`. -/
+def sqlNotInHolds {β : Type} [DecidableEq β] (x : Option β) (ys : List (Option β)) : Bool :=
+  ys.all fun y =>
+    match x, y with
+    | some a, some b => a != b
+    | _, _ => false
+
+/-- Null-safe `NOT EXISTS (SELECT 1 FROM ... WHERE x = y OR x IS NULL OR y IS NULL)` predicate. -/
+def nullSafeNotExistsHolds {β : Type} [DecidableEq β] (x : Option β) (ys : List (Option β)) : Bool :=
+  !(ys.any fun y =>
+    match x, y with
+    | some a, some b => a == b
+    | _, _ => true)
+
+/-- Plain `NOT EXISTS (SELECT 1 FROM ... WHERE x = y)` predicate (anti-join). -/
+def plainNotExistsHolds {β : Type} [DecidableEq β] (x : Option β) (ys : List (Option β)) : Bool :=
+  !(ys.any fun y =>
+    match x, y with
+    | some a, some b => a == b
+    | _, _ => false)
+
+/-- **Unconditional `NOT IN` → Null-Safe `NOT EXISTS` Equivalence**:
+for every database (nullable or not), `x NOT IN (SELECT y ...)` in `WHERE` is exact to
+`NOT EXISTS (SELECT 1 ... WHERE x = y OR x IS NULL OR y IS NULL)`. -/
+theorem sqlNotInHolds_eq_nullSafeNotExists {β : Type} [DecidableEq β]
+    (x : Option β) (ys : List (Option β)) :
+    sqlNotInHolds x ys = nullSafeNotExistsHolds x ys := by
+  induction ys with
+  | nil => rfl
+  | cons y ys ih =>
+    simp only [sqlNotInHolds, nullSafeNotExistsHolds, List.all_cons, List.any_cons, Bool.not_or] at ih ⊢
+    rw [ih]
+    cases x <;> cases y <;> simp [bne]
+
+/-- **PostgreSQL 19 `NOT IN` → Plain `NOT EXISTS` / Anti-Join under `NOT NULL`**:
+whenever both the outer value `x` and every inner value `y ∈ ys` are proven non-null
+(e.g., via `NotNullDb` schema constraints), `NOT IN` is exact to plain `NOT EXISTS`
+(enabling `Hash Anti Join` on PostgreSQL 15–18 as well as 19). -/
+theorem sqlNotInHolds_eq_plainNotExists_of_notNull {β : Type} [DecidableEq β]
+    (x : Option β) (ys : List (Option β))
+    (hx : x.isSome = true) (hys : ∀ y ∈ ys, y.isSome = true) :
+    sqlNotInHolds x ys = plainNotExistsHolds x ys := by
+  induction ys with
+  | nil => rfl
+  | cons y ys ih =>
+    have hy : y.isSome = true := hys y (List.mem_cons_self ..)
+    have hys' : ∀ z ∈ ys, z.isSome = true := fun z hz => hys z (List.mem_cons_of_mem _ hz)
+    simp only [sqlNotInHolds, plainNotExistsHolds, List.all_cons, List.any_cons, Bool.not_or] at ih ⊢
+    rw [ih hys']
+    cases x with
+    | none => cases hx
+    | some a =>
+      cases y with
+      | none => cases hy
+      | some b => simp [bne]
 
 end Soundness
 end CypherLean.Sql
