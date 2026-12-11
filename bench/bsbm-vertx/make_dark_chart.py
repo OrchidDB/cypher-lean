@@ -28,8 +28,8 @@ CLIENTS = [1, 4, 8, 16, 32, 64, 128]
 # model shapes match Fluree's dark homepage chart:
 #   circle = RDF / SPARQL, square = graph / Cypher, triangle = relational / SQL, diamond = document / MQL
 ENGINES = {
-    "orchiddb_flink_128": ("OrchidDB", "square"),
-    "orchiddb_flink": ("PostgreSQL 18.7 + OrchidDB + Flink MV", "square"),
+    "orchiddb_flink_128": ("OrchidDB (Cypher)", "square"),
+    "orchiddb_flink": ("OrchidDB (SPARQL)", "circle"),
     "orchiddb": ("PostgreSQL 18.7 + OrchidDB", "square"),
     "fluree": ("Fluree v5.0.1", "circle"),
     "neo4j": ("Neo4j 5.26.33", "square"),
