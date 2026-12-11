@@ -1,10 +1,9 @@
 SELECT _o."product", _o."productLabel"
-FROM (SELECT DISTINCT _d."product", _d."productLabel" FROM (SELECT
-  "t0_1"."nr" AS "product",
-  "t0_1"."label" AS "productLabel"
+FROM (SELECT
+  "t0_0"."sim_nr" AS "product",
+  "t0_0"."sim_label" AS "productLabel"
 FROM
-  "bsbm_mat_product_feat_props" AS "t0_0"
-  INNER JOIN "bsbm_mat_product_feat_props" AS "t0_1" ON ("t0_1"."productfeature" = "t0_0"."productfeature") AND (NOT ("t0_1"."nr" = "t0_0"."nr")) AND ("t0_1"."propertynum1" < ("t0_0"."propertynum1" + CAST(120 AS BIGINT))) AND ("t0_1"."propertynum1" > ("t0_0"."propertynum1" - CAST(120 AS BIGINT))) AND ("t0_1"."propertynum2" < ("t0_0"."propertynum2" + CAST(170 AS BIGINT))) AND ("t0_1"."propertynum2" > ("t0_0"."propertynum2" - CAST(170 AS BIGINT)))
-WHERE ("t0_0"."nr" = CAST($$@ProductXYZ@$$ AS BIGINT))) AS _d) AS _o
+  "bsbm_mat_similar_products" AS "t0_0"
+WHERE ("t0_0"."src_nr" = CAST($$@ProductXYZ@$$ AS BIGINT))) AS _o
 ORDER BY _o."productLabel" COLLATE "C" ASC NULLS LAST
 LIMIT 5

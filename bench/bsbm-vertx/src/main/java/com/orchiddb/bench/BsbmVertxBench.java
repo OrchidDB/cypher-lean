@@ -2,6 +2,8 @@ package com.orchiddb.bench;
 
 import benchmark.testdriver.Query;
 import benchmark.testdriver.SQLParameterPool;
+import io.vertx.core.AbstractVerticle;
+import io.vertx.core.DeploymentOptions;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
@@ -130,6 +132,175 @@ public class BsbmVertxBench {
         return mixes;
     }
 
+    private static Future<Void> runSingleMixLocal(
+            Pool pool,
+            PreparedMix mix,
+            boolean recordStats,
+            long[] queryCount,
+            long[] queryNanos,
+            long[] queryRows) {
+        return runStepLocal(pool, mix.calls, 0, recordStats, queryCount, queryNanos, queryRows);
+    }
+
+    private static Future<Void> runStepLocal(
+            Pool pool,
+            PreparedCall[] calls,
+            int idx,
+            boolean recordStats,
+            long[] queryCount,
+            long[] queryNanos,
+            long[] queryRows) {
+        if (idx >= calls.length) {
+            return Future.succeededFuture();
+        }
+        PreparedCall c = calls[idx];
+        long t0 = recordStats ? System.nanoTime() : 0L;
+        return pool.preparedQuery(c.sql).execute(c.params).compose((RowSet<Row> rs) -> {
+            int rowCount = 0;
+            for (Row ignored : rs) {
+                rowCount++;
+            }
+            if (recordStats) {
+                long dt = System.nanoTime() - t0;
+                queryCount[c.queryNr]++;
+                queryNanos[c.queryNr] += dt;
+                queryRows[c.queryNr] += rowCount;
+            }
+            return runStepLocal(pool, calls, idx + 1, recordStats, queryCount, queryNanos, queryRows);
+        });
+    }
+
+    private static Future<Void> runClientLoopLocal(
+            Pool pool,
+            PreparedMix[] mixes,
+            int[] localCursor,
+            long endNanos,
+            int maxMixes,
+            boolean recordStats,
+            long[] completedMixes,
+            long[] queryCount,
+            long[] queryNanos,
+            long[] queryRows) {
+        int id = localCursor[0]++;
+        if ((maxMixes > 0 && completedMixes[0] >= maxMixes) || (endNanos > 0 && System.nanoTime() >= endNanos)) {
+            return Future.succeededFuture();
+        }
+        PreparedMix mix = mixes[id % mixes.length];
+        return runSingleMixLocal(pool, mix, recordStats, queryCount, queryNanos, queryRows)
+            .compose(v -> {
+                completedMixes[0]++;
+                return runClientLoopLocal(pool, mixes, localCursor, endNanos, maxMixes,
+                    recordStats, completedMixes, queryCount, queryNanos, queryRows);
+            });
+    }
+
+    /**
+     * Each ShardVerticle runs on its own dedicated Vert.x event-loop thread with its
+     * own PgPool and thread-local counters — eliminating single-event-loop and
+     * pool/atomic contention across high core counts (64-128+ vCPUs).
+     */
+    static final class ShardVerticle extends AbstractVerticle {
+        private final PgConnectOptions connectOptions;
+        private final PreparedMix[] mixes;
+        private final int shardClients;
+        private final int shardWarmup;
+        private final int startOffset;
+        private final int durationSec;
+        private final CountDownLatch warmupReady;
+        private final CountDownLatch startGate;
+        private final AtomicLong totalDone;
+        private final AtomicLongArray totalQCount;
+        private final AtomicLongArray totalQNanos;
+        private final AtomicLongArray totalQRows;
+        private final CountDownLatch finishLatch;
+        private Pool pool;
+
+        ShardVerticle(
+                PgConnectOptions connectOptions,
+                PreparedMix[] mixes,
+                int shardClients,
+                int shardWarmup,
+                int startOffset,
+                int durationSec,
+                CountDownLatch warmupReady,
+                CountDownLatch startGate,
+                AtomicLong totalDone,
+                AtomicLongArray totalQCount,
+                AtomicLongArray totalQNanos,
+                AtomicLongArray totalQRows,
+                CountDownLatch finishLatch) {
+            this.connectOptions = connectOptions;
+            this.mixes = mixes;
+            this.shardClients = shardClients;
+            this.shardWarmup = shardWarmup;
+            this.startOffset = startOffset;
+            this.durationSec = durationSec;
+            this.warmupReady = warmupReady;
+            this.startGate = startGate;
+            this.totalDone = totalDone;
+            this.totalQCount = totalQCount;
+            this.totalQNanos = totalQNanos;
+            this.totalQRows = totalQRows;
+            this.finishLatch = finishLatch;
+        }
+
+        @Override
+        public void start(Promise<Void> startPromise) {
+            this.pool = PgBuilder.pool()
+                .connectingTo(connectOptions)
+                .with(new PoolOptions().setMaxSize(Math.max(shardClients, 1)))
+                .using(vertx)
+                .build();
+            startPromise.complete();
+
+            // Warmup on this shard's own event loop
+            int[] wCur = new int[]{startOffset};
+            long[] wDone = new long[]{0L};
+            long[] dummyC = new long[13];
+            long[] dummyN = new long[13];
+            long[] dummyR = new long[13];
+            List<Future<Void>> wf = new ArrayList<>(shardClients);
+            for (int c = 0; c < shardClients; c++) {
+                wf.add(runClientLoopLocal(pool, mixes, wCur, 0L, shardWarmup, false, wDone, dummyC, dummyN, dummyR));
+            }
+            Future.all(wf).onComplete(war -> {
+                if (war.failed()) {
+                    war.cause().printStackTrace();
+                    System.exit(2);
+                }
+                warmupReady.countDown();
+                // Wait for barrier on worker thread so we don't block the event loop
+                vertx.executeBlocking(() -> {
+                    startGate.await(300, TimeUnit.SECONDS);
+                    return null;
+                }).onComplete(gar -> {
+                    long endNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(durationSec);
+                    long[] done = new long[]{0L};
+                    long[] qC = new long[13];
+                    long[] qN = new long[13];
+                    long[] qR = new long[13];
+                    List<Future<Void>> mf = new ArrayList<>(shardClients);
+                    for (int c = 0; c < shardClients; c++) {
+                        mf.add(runClientLoopLocal(pool, mixes, wCur, endNanos, 0, true, done, qC, qN, qR));
+                    }
+                    Future.all(mf).onComplete(mar -> {
+                        if (mar.failed()) {
+                            mar.cause().printStackTrace();
+                            System.exit(2);
+                        }
+                        totalDone.addAndGet(done[0]);
+                        for (int nr : QUERY_NRS) {
+                            totalQCount.addAndGet(nr, qC[nr]);
+                            totalQNanos.addAndGet(nr, qN[nr]);
+                            totalQRows.addAndGet(nr, qR[nr]);
+                        }
+                        pool.close().onComplete(car -> finishLatch.countDown());
+                    });
+                });
+            });
+        }
+    }
+
     private static Future<Void> runSingleMix(
             Pool pool,
             PreparedMix mix,
@@ -241,8 +412,10 @@ public class BsbmVertxBench {
         double genMs = (System.nanoTime() - tGen0) / 1e6;
         System.out.printf("Pregenerated %d BSBM Explore mixes (seed=%d) in %.1f ms%n", mixes.length, seed, genMs);
 
+        int eventLoops = Math.min(128, Runtime.getRuntime().availableProcessors());
         Vertx vertx = Vertx.vertx(new VertxOptions()
-            .setEventLoopPoolSize(Math.min(16, Runtime.getRuntime().availableProcessors())));
+            .setEventLoopPoolSize(eventLoops)
+            .setWorkerPoolSize(Math.min(128, Math.max(32, eventLoops))));
 
         PgConnectOptions connectOptions = new PgConnectOptions()
             .setHost(host)
@@ -295,58 +468,40 @@ public class BsbmVertxBench {
 
         System.out.println("clients\tmixes\tseconds\tqmph\tqps");
         for (int clients : clientCounts) {
-            int pSize = Math.min(Math.max(clients, 4), poolMax);
-            Pool pool = PgBuilder.pool()
-                .connectingTo(connectOptions)
-                .with(new PoolOptions().setMaxSize(pSize))
-                .using(vertx)
-                .build();
+            int shards = Math.min(clients, eventLoops);
+            int basePerShard = clients / shards;
+            int extra = clients % shards;
+            int warmupPerShard = Math.max(2, warmupMixes / shards);
 
-            // Warmup
-            {
-                AtomicLongArray dummyC = new AtomicLongArray(13);
-                AtomicLongArray dummyN = new AtomicLongArray(13);
-                AtomicLongArray dummyR = new AtomicLongArray(13);
-                AtomicLong wDone = new AtomicLong();
-                AtomicInteger wCursor = new AtomicInteger();
-                int wClients = Math.min(clients, 16);
-                List<Future<Void>> wf = new ArrayList<>();
-                for (int c = 0; c < wClients; c++) {
-                    wf.add(runClientLoop(pool, mixes, wCursor, 0L, warmupMixes, false, wDone, dummyC, dummyN, dummyR));
-                }
-                CountDownLatch wl = new CountDownLatch(1);
-                Future.all(wf).onComplete(ar -> {
-                    if (ar.failed()) {
-                        ar.cause().printStackTrace();
-                        System.exit(2);
-                    }
-                    wl.countDown();
-                });
-                wl.await(300, TimeUnit.SECONDS);
-            }
-
-            // Measured run
+            CountDownLatch warmupReady = new CountDownLatch(shards);
+            CountDownLatch startGate = new CountDownLatch(1);
+            CountDownLatch finishLatch = new CountDownLatch(shards);
+            AtomicLong done = new AtomicLong();
             AtomicLongArray qCount = new AtomicLongArray(13);
             AtomicLongArray qNanos = new AtomicLongArray(13);
             AtomicLongArray qRows = new AtomicLongArray(13);
-            AtomicLong done = new AtomicLong();
-            AtomicInteger cursor = new AtomicInteger(warmupMixes % mixes.length);
-            long t0 = System.nanoTime();
-            long endNanos = t0 + TimeUnit.SECONDS.toNanos(durationSec);
-            List<Future<Void>> futures = new ArrayList<>(clients);
-            for (int c = 0; c < clients; c++) {
-                futures.add(runClientLoop(pool, mixes, cursor, endNanos, 0, true, done, qCount, qNanos, qRows));
+
+            List<String> deployIds = new ArrayList<>(shards);
+            for (int s = 0; s < shards; s++) {
+                int sc = basePerShard + (s < extra ? 1 : 0);
+                int offset = (s * 97) % mixes.length;
+                ShardVerticle v = new ShardVerticle(
+                    connectOptions, mixes, sc, warmupPerShard, offset, durationSec,
+                    warmupReady, startGate, done, qCount, qNanos, qRows, finishLatch);
+                String depId = vertx.deployVerticle(v).toCompletionStage().toCompletableFuture().get(60, TimeUnit.SECONDS);
+                deployIds.add(depId);
             }
-            CountDownLatch latch = new CountDownLatch(1);
-            Future.all(futures).onComplete(ar -> {
-                if (ar.failed()) {
-                    ar.cause().printStackTrace();
-                    System.exit(2);
-                }
-                latch.countDown();
-            });
-            latch.await(durationSec + 120L, TimeUnit.SECONDS);
+
+            warmupReady.await(300, TimeUnit.SECONDS);
+            long t0 = System.nanoTime();
+            startGate.countDown();
+            finishLatch.await(durationSec + 120L, TimeUnit.SECONDS);
             double secs = (System.nanoTime() - t0) / 1e9;
+
+            for (String depId : deployIds) {
+                vertx.undeploy(depId).toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);
+            }
+
             long completed = done.get();
             double qmph = completed * 3600.0 / secs;
             double qps = completed * 25.0 / secs;
@@ -362,7 +517,6 @@ public class BsbmVertxBench {
                     System.out.printf("  Q%2d: execs=%6d  aqet=%8.3f ms  avg_res=%7.2f%n", nr, c, avgMs, avgRes);
                 }
             }
-            pool.close().toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);
         }
 
         vertx.close().toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);

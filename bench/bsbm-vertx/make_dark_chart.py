@@ -19,6 +19,7 @@ LINE_MUTED = "#8f9baa"
 FLUREE_CYAN = "#38bdf8"
 ORCHID_ACCENT = "#e879f9"  # vibrant orchid purple-magenta
 FLINK_ACCENT = "#34d399"   # bright emerald green
+FLINK_128_ACCENT = "#fbbf24"  # bright amber-gold for 128 vCPU
 FONT = "font-family='-apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, Helvetica, Arial, sans-serif'"
 
 CLIENTS = [1, 4, 8, 16, 32, 64, 128]
@@ -27,6 +28,7 @@ CLIENTS = [1, 4, 8, 16, 32, 64, 128]
 # model shapes match Fluree's dark homepage chart:
 #   circle = RDF / SPARQL, square = graph / Cypher, triangle = relational / SQL, diamond = document / MQL
 ENGINES = {
+    "orchiddb_flink_128": ("PG 18.7 + OrchidDB + Flink MV (128v)", "square"),
     "orchiddb_flink": ("PostgreSQL 18.7 + OrchidDB + Flink MV", "square"),
     "orchiddb": ("PostgreSQL 18.7 + OrchidDB", "square"),
     "fluree": ("Fluree v5.0.1", "circle"),
@@ -59,12 +61,12 @@ def fmt_tick(v: float) -> str:
 
 def nice_axis(top: float):
     target = top * 1.08
-    for step in (0.5e6, 1.0e6, 2.0e6, 2.5e6, 5.0e6):
+    for step in (0.5e6, 1.0e6, 2.0e6, 2.5e6, 5.0e6, 10.0e6, 20.0e6):
         n = math.ceil(target / step)
         if 4 <= n <= 7:
             hi = n * step
             return hi, [i * step for i in range(n + 1)]
-    step = 1.0e6
+    step = 5.0e6
     n = max(3, math.ceil(target / step))
     return n * step, [i * step for i in range(n + 1)]
 
@@ -112,7 +114,7 @@ def spread_labels(ys, gap, lo, hi):
     return [placed[i] for i in range(len(ys))]
 
 
-def load_data(fluree_tsv: str, orchid_tsv: str, flink_tsv: str | None = None):
+def load_data(fluree_tsv: str, orchid_tsv: str, flink_tsv: str | None = None, flink_128_tsv: str | None = None):
     cells = {}
     with open(fluree_tsv) as f:
         for r in csv.DictReader(f, delimiter="\t"):
@@ -126,6 +128,12 @@ def load_data(fluree_tsv: str, orchid_tsv: str, flink_tsv: str | None = None):
         with open(flink_tsv) as f:
             for r in csv.DictReader(f, delimiter="\t"):
                 cells[("orchiddb_flink", int(r["clients"]))] = (float(r["qmph_median"]), r["accepted"] == "yes")
+    if flink_128_tsv:
+        with open(flink_128_tsv) as f:
+            for r in csv.DictReader(f, delimiter="\t"):
+                c = int(r["clients"])
+                if c in CLIENTS:
+                    cells[("orchiddb_flink_128", c)] = (float(r["qmph_median"]), r["accepted"] == "yes")
     return cells
 
 
@@ -159,16 +167,18 @@ def render(cells, out_svg: str, out_png: str):
             f"text-anchor='middle'>{c}</text>"
         )
 
-    # Draw muted engines first, then Fluree, then OrchidDB, then OrchidDB + Flink MV on top
-    draw_order = [e for e in ENGINES if e not in ("fluree", "orchiddb", "orchiddb_flink")] + [
-        "fluree", "orchiddb", "orchiddb_flink"
+    # Draw muted engines first, then Fluree, then OrchidDB, then Flink MV (32v), then Flink MV (128v) on top
+    draw_order = [e for e in ENGINES if e not in ("fluree", "orchiddb", "orchiddb_flink", "orchiddb_flink_128")] + [
+        "fluree", "orchiddb", "orchiddb_flink", "orchiddb_flink_128"
     ]
     ends = []
     for e in draw_order:
         pts = [(i, cells[(e, c)]) for i, c in enumerate(CLIENTS) if (e, c) in cells]
         if not pts:
             continue
-        if e == "orchiddb_flink":
+        if e == "orchiddb_flink_128":
+            color, wd, r = FLINK_128_ACCENT, 3.8, 5.8
+        elif e == "orchiddb_flink":
             color, wd, r = FLINK_ACCENT, 3.6, 5.6
         elif e == "orchiddb":
             color, wd, r = ORCHID_ACCENT, 3.4, 5.4
@@ -196,7 +206,9 @@ def render(cells, out_svg: str, out_png: str):
     lx = ML + pw + 22
     for (e, _, peak), ly in zip(ends_sorted, ys):
         label, shape = ENGINES[e]
-        if e == "orchiddb_flink":
+        if e == "orchiddb_flink_128":
+            color, lfill, vfill, fw, fs = FLINK_128_ACCENT, TEXT_PRIMARY, FLINK_128_ACCENT, "700", "15"
+        elif e == "orchiddb_flink":
             color, lfill, vfill, fw, fs = FLINK_ACCENT, TEXT_PRIMARY, FLINK_ACCENT, "700", "15"
         elif e == "orchiddb":
             color, lfill, vfill, fw, fs = ORCHID_ACCENT, TEXT_PRIMARY, ORCHID_ACCENT, "700", "15"
@@ -242,12 +254,14 @@ def render(cells, out_svg: str, out_png: str):
         f"fill='{TEXT_PRIMARY}' text-anchor='middle'>"
         f"BSBM Explore 100M · query mixes per hour by concurrent clients · higher is faster</text>"
     )
+    has_128 = any(e == "orchiddb_flink_128" for (e, _) in cells)
     has_flink = any(e == "orchiddb_flink" for (e, _) in cells)
-    subtitle = (
-        "m7a.8xlarge (32 vCPU) · separate driver host · same data &amp; queries · verbatim cypher-lean SQL"
-        if has_flink
-        else "m7a.8xlarge (32 vCPU) · same data, queries and hardware · verbatim cypher-lean SQL · median of 3 repeats"
-    )
+    if has_128:
+        subtitle = "m7a.8xlarge (32 vCPU) &amp; m7a.32xlarge (128 vCPU) · separate driver host · verbatim cypher-lean SQL"
+    elif has_flink:
+        subtitle = "m7a.8xlarge (32 vCPU) · separate driver host · same data &amp; queries · verbatim cypher-lean SQL"
+    else:
+        subtitle = "m7a.8xlarge (32 vCPU) · same data, queries and hardware · verbatim cypher-lean SQL · median of 3 repeats"
     s.append(
         f"<text x='{cx:.1f}' y='{MT + ph + 128:.1f}' font-size='15' fill='{TEXT_MUTED}' text-anchor='middle'>"
         f"{subtitle}</text>"
@@ -261,9 +275,10 @@ def render(cells, out_svg: str, out_png: str):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) not in (5, 6):
-        print("Usage: make_dark_chart.py <fluree_summary_tsv> <orchiddb_tsv> <out_svg> <out_png> [orchiddb_flink_tsv]")
+    if len(sys.argv) not in (5, 6, 7):
+        print("Usage: make_dark_chart.py <fluree_summary_tsv> <orchiddb_tsv> <out_svg> <out_png> [orchiddb_flink_tsv] [orchiddb_flink_128_tsv]")
         sys.exit(1)
-    flink_tsv = sys.argv[5] if len(sys.argv) == 6 else None
-    cells = load_data(sys.argv[1], sys.argv[2], flink_tsv)
+    flink_tsv = sys.argv[5] if len(sys.argv) >= 6 else None
+    flink_128_tsv = sys.argv[6] if len(sys.argv) >= 7 else None
+    cells = load_data(sys.argv[1], sys.argv[2], flink_tsv, flink_128_tsv)
     render(cells, sys.argv[3], sys.argv[4])

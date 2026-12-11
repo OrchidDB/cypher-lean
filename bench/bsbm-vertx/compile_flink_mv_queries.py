@@ -17,6 +17,14 @@ DST_Q = REPO / "bench" / "bsbm-vertx" / "queries" / "cypher-lean-flink"
 
 # 1. Verify all 4 materialized views compile cleanly to Flink SQL via `cypher-lean --unified cypher flink`
 FLINK_MVS = {
+    "bsbm_mat_product_detail": (
+        "MATCH (p:Product)-[:PRODUCER]->(pr:Producer), (p)-[:FEATURE]->(f:ProductFeature) "
+        "RETURN p.nr AS nr, f.nr AS feature_nr, p.label AS label, p.comment AS comment, "
+        "pr.label AS producer_label, f.label AS feature_label, "
+        "p.propertyTex1 AS propertytex1, p.propertyTex2 AS propertytex2, p.propertyTex3 AS propertytex3, "
+        "p.propertyNum1 AS propertynum1, p.propertyNum2 AS propertynum2, "
+        "p.propertyTex4 AS propertytex4, p.propertyTex5 AS propertytex5, p.propertyNum4 AS propertynum4"
+    ),
     "bsbm_mat_product_feat_props": (
         "MATCH (p:Product)-[:FEATURE]->(f:ProductFeature) "
         "RETURN p.nr AS product, f.nr AS productfeature, p.label AS label, "
@@ -26,13 +34,15 @@ FLINK_MVS = {
         "MATCH (r:Review)-[:REVIEWER]->(p:Person) "
         "RETURN r.nr AS nr, r.product AS product, r.language AS language, "
         "r.title AS title, r.text AS text, r.reviewDate AS reviewdate, "
-        "p.nr AS person_nr, p.name AS person_name, "
+        "p.nr AS person_nr, p.name AS person_name, p.mbox_sha1sum AS person_mbox, "
+        "p.country AS person_country, p.publisher AS person_publisher, p.publishDate AS person_publishdate, "
         "r.rating1 AS rating1, r.rating2 AS rating2, r.rating3 AS rating3, r.rating4 AS rating4"
     ),
     "bsbm_mat_offer_vendor": (
         "MATCH (o:Offer)-[:VENDOR]->(v:Vendor) "
         "RETURN o.nr AS nr, o.product AS product, o.price AS price, "
-        "o.deliveryDays AS deliverydays, o.validTo AS validto, v.country AS country"
+        "o.deliveryDays AS deliverydays, o.validTo AS validto, "
+        "v.nr AS vendor_nr, v.label AS vendor_label, v.country AS country"
     ),
     "bsbm_mat_offer_product_vendor": (
         "MATCH (o:Offer)-[:PRODUCT]->(p:Product), (o)-[:VENDOR]->(v:Vendor) "
@@ -55,6 +65,26 @@ for name, cypher in FLINK_MVS.items():
 base_text = BASE_MAP.read_text()
 
 extra_nodes = """    (map
+      (label "MatProductDetail")
+      (table "bsbm_mat_product_detail")
+      (key (list "nr" "feature_nr"))
+      (properties (list
+        (list "nr" "nr") (list "featureNr" "feature_nr") (list "label" "label") (list "comment" "comment")
+        (list "producerLabel" "producer_label") (list "featureLabel" "feature_label")
+        (list "propertyTex1" "propertytex1") (list "propertyTex2" "propertytex2") (list "propertyTex3" "propertytex3")
+        (list "propertyNum1" "propertynum1") (list "propertyNum2" "propertynum2")
+        (list "propertyTex4" "propertytex4") (list "propertyTex5" "propertytex5") (list "propertyNum4" "propertynum4")
+      ))
+    )
+    (map
+      (label "MatSimilarProduct")
+      (table "bsbm_mat_similar_products")
+      (key (list "src_nr" "sim_nr"))
+      (properties (list
+        (list "srcNr" "src_nr") (list "simNr" "sim_nr") (list "simLabel" "sim_label")
+      ))
+    )
+    (map
       (label "MatProductFeatProps")
       (table "bsbm_mat_product_feat_props")
       (key (list "nr" "productfeature"))
@@ -71,6 +101,8 @@ extra_nodes = """    (map
         (list "nr" "nr") (list "product" "product") (list "language" "language")
         (list "title" "title") (list "text" "text") (list "reviewDate" "reviewdate")
         (list "personNr" "person_nr") (list "personName" "person_name")
+        (list "personMbox" "person_mbox") (list "personCountry" "person_country")
+        (list "personPublisher" "person_publisher") (list "personPublishDate" "person_publishdate")
         (list "rating1" "rating1") (list "rating2" "rating2") (list "rating3" "rating3") (list "rating4" "rating4")
       ))
     )
@@ -80,7 +112,8 @@ extra_nodes = """    (map
       (key (list "nr"))
       (properties (list
         (list "nr" "nr") (list "product" "product") (list "price" "price")
-        (list "deliveryDays" "deliverydays") (list "validTo" "validto") (list "country" "country")
+        (list "deliveryDays" "deliverydays") (list "validTo" "validto")
+        (list "vendorNr" "vendor_nr") (list "vendorLabel" "vendor_label") (list "country" "country")
       ))
     )
     (map
@@ -96,7 +129,28 @@ extra_nodes = """    (map
     )
 """
 
-extra_tables = """    (map (name "bsbm_mat_product_feat_props") (columns (list
+extra_tables = """    (map (name "bsbm_mat_product_detail") (columns (list
+      (map (name "nr") (type "int64") (nullable false))
+      (map (name "feature_nr") (type "int64") (nullable false))
+      (map (name "label") (type "text") (nullable true))
+      (map (name "comment") (type "text") (nullable true))
+      (map (name "producer_label") (type "text") (nullable true))
+      (map (name "feature_label") (type "text") (nullable true))
+      (map (name "propertytex1") (type "text") (nullable true))
+      (map (name "propertytex2") (type "text") (nullable true))
+      (map (name "propertytex3") (type "text") (nullable true))
+      (map (name "propertynum1") (type "int64") (nullable true))
+      (map (name "propertynum2") (type "int64") (nullable true))
+      (map (name "propertytex4") (type "text") (nullable true))
+      (map (name "propertytex5") (type "text") (nullable true))
+      (map (name "propertynum4") (type "int64") (nullable true))
+    )) (primaryKey (list "nr" "feature_nr")))
+    (map (name "bsbm_mat_similar_products") (columns (list
+      (map (name "src_nr") (type "int64") (nullable false))
+      (map (name "sim_nr") (type "int64") (nullable false))
+      (map (name "sim_label") (type "text") (nullable true))
+    )) (primaryKey (list "src_nr" "sim_nr")))
+    (map (name "bsbm_mat_product_feat_props") (columns (list
       (map (name "nr") (type "int64") (nullable false))
       (map (name "productfeature") (type "int64") (nullable false))
       (map (name "label") (type "text") (nullable true))
@@ -112,6 +166,10 @@ extra_tables = """    (map (name "bsbm_mat_product_feat_props") (columns (list
       (map (name "reviewdate") (type "timestamp") (nullable true))
       (map (name "person_nr") (type "int64") (nullable true))
       (map (name "person_name") (type "text") (nullable true))
+      (map (name "person_mbox") (type "text") (nullable true))
+      (map (name "person_country") (type "text") (nullable true))
+      (map (name "person_publisher") (type "int64") (nullable true))
+      (map (name "person_publishdate") (type "text") (nullable true))
       (map (name "rating1") (type "int64") (nullable true))
       (map (name "rating2") (type "int64") (nullable true))
       (map (name "rating3") (type "int64") (nullable true))
@@ -123,6 +181,8 @@ extra_tables = """    (map (name "bsbm_mat_product_feat_props") (columns (list
       (map (name "price") (type "double") (nullable true))
       (map (name "deliverydays") (type "int64") (nullable true))
       (map (name "validto") (type "timestamp") (nullable true))
+      (map (name "vendor_nr") (type "int64") (nullable true))
+      (map (name "vendor_label") (type "text") (nullable true))
       (map (name "country") (type "text") (nullable true))
     )) (primaryKey (list "nr")))
     (map (name "bsbm_mat_offer_product_vendor") (columns (list
@@ -154,18 +214,33 @@ for f in SRC_Q.iterdir():
         shutil.copy2(f, DST_Q / f.name)
 
 MV_QUERIES = {
+    "query2": (
+        """MATCH (m:MatProductDetail {nr: 111111})
+RETURN m.label AS label, m.comment AS comment, m.producerLabel AS producer,
+       m.featureLabel AS productFeature,
+       m.propertyTex1 AS propertyTextual1, m.propertyTex2 AS propertyTextual2, m.propertyTex3 AS propertyTextual3,
+       m.propertyNum1 AS propertyNumeric1, m.propertyNum2 AS propertyNumeric2,
+       m.propertyTex4 AS propertyTextual4, m.propertyTex5 AS propertyTextual5, m.propertyNum4 AS propertyNumeric4""",
+        [("111111", "$$@ProductXYZ@$$")],
+    ),
     "query5": (
-        """MATCH (a:MatProductFeatProps {nr: 111111}), (b:MatProductFeatProps)
-WHERE b.productfeature = a.productfeature
-  AND b.nr <> a.nr
-  AND b.propertyNum1 < a.propertyNum1 + 120
-  AND b.propertyNum1 > a.propertyNum1 - 120
-  AND b.propertyNum2 < a.propertyNum2 + 170
-  AND b.propertyNum2 > a.propertyNum2 - 170
-RETURN DISTINCT b.nr AS product, b.label AS productLabel
-ORDER BY productLabel
+        """MATCH (m:MatSimilarProduct {srcNr: 111111})
+RETURN m.simNr AS product, m.simLabel AS productLabel
+ORDER BY m.simLabel
 LIMIT 5""",
         [("111111", "$$@ProductXYZ@$$")],
+    ),
+    "query7": (
+        """MATCH (p:Product {nr: 111111})
+OPTIONAL MATCH (o:MatOfferVendor)
+  WHERE o.product = p.nr AND o.country = 'DE' AND o.validTo > localdatetime('2008-06-20T00:00:00')
+OPTIONAL MATCH (r:MatReviewPerson)
+  WHERE r.product = p.nr
+RETURN p.label AS productLabel,
+       o.nr AS offer, o.price AS price, o.vendorNr AS vendor, o.vendorLabel AS vendorTitle,
+       r.nr AS review, r.title AS revTitle, r.personNr AS reviewer, r.personName AS revName,
+       r.rating1 AS rating1, r.rating2 AS rating2""",
+        [("111111", "$$@ProductXYZ@$$"), ("('2008-06-20T00:00')::TIMESTAMP", "$$@currentDate@$$")],
     ),
     "query8": (
         """MATCH (m:MatReviewPerson)
@@ -176,6 +251,12 @@ RETURN m.title AS title, m.text AS text, m.reviewDate AS reviewDate,
 ORDER BY m.reviewDate DESC
 LIMIT 20""",
         [("111111", "$$@ProductXYZ@$$")],
+    ),
+    "query9": (
+        """MATCH (m:MatReviewPerson {nr: 111111})
+RETURN {nr: m.personNr, name: m.personName, mbox_sha1sum: m.personMbox,
+        country: m.personCountry, publisher: m.personPublisher, publishDate: m.personPublishDate} AS x""",
+        [("111111", "$$@ReviewXYZ@$$")],
     ),
     "query10": (
         """MATCH (m:MatOfferVendor)
