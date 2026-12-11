@@ -1,18 +1,21 @@
 {
   "system": "postgres",
-  "display": "PostgreSQL 15 / 16",
+  "display": "PostgreSQL 15 \u2013 19",
   "kind": [
     "relational"
   ],
-  "checkout": "~/orchiddb/db-sources/postgres-16 (and ~/orchiddb/db-sources/postgres-15)",
-  "revision": "REL_15_STABLE @ de5888ecb8; REL_16_STABLE @ af15ae2b8b",
-  "architecture": "PostgreSQL's planner is a hand-written, phased optimizer, not a rule engine. `subquery_planner` (src/backend/optimizer/plan/planner.c) first runs a fixed sequence of heuristic Query-tree rewrites: CTE processing/inlining (`SS_process_ctes`), `replace_empty_jointree`, `pull_up_sublinks` (EXISTS/ANY -> semi/anti joins), SQL-function RTE inlining, `pull_up_subqueries` (view/derived-table flattening), `flatten_simple_union_all`, expression preprocessing (`eval_const_expressions`, `canonicalize_qual`, sublink -> SubPlan/InitPlan), HAVING -> WHERE, `reduce_outer_joins`, and `remove_useless_result_rtes`. `grouping_planner` then handles set operations, grouping-set preprocessing, `remove_useless_groupby_columns`, aggregate dedup (`preprocess_aggrefs`), window clause optimisation and MIN/MAX-to-index rewriting before calling `query_planner`.\n\n`query_planner` (planmain.c) builds RelOptInfos, distributes quals to the lowest legal join level (initsplan.c), forms EquivalenceClasses for transitive equality, removes useless left joins and reduces unique semijoins, extracts OR restrictions, and then `make_one_rel` enumerates access paths per base rel (seq/index/bitmap/TID/parallel/partition children) and join orders bottom-up by dynamic programming (DPsize with bushy trees, bounded by collapse limits) or GEQO above `geqo_threshold`. Every RelOptInfo keeps a set of non-dominated Paths via `add_path` (cost, pathkeys, parameterization, rows, parallel safety). Upper stages (grouping, window, distinct, ordered, final) are themselves RelOptInfos with competing Paths, and `create_plan`/`setrefs` turn the cheapest into a Plan, dropping trivial SubqueryScan/Append nodes.\n\nCosting is an analytic I/O+CPU model (costsize.c) driven by per-column ANALYZE statistics (MCV, histogram, n_distinct, correlation) in selfuncs.c, optional extended statistics (CREATE STATISTICS), FK-aware join selectivity, and an extensible planner-support-function protocol that lets individual functions supply simplifications, selectivities, row counts and index conditions. Execution is Volcano-style with expression programs optionally LLVM-JIT compiled; adaptivity is limited to hash-join batching/skew handling, runtime partition pruning, and the plan cache's generic-vs-custom plan choice.\n\nPG16 vs PG15: the biggest internal change is outer-join-aware Vars (`varnullingrels`) and outer joins having their own relids, which rewrote initsplan.c, equivclass.c (JoinDomains) and prepjointree.c and made outer-join reordering (identity 3) and qual placement more precise. User-visible optimizer additions in 16: right anti joins (JOIN_RIGHT_ANTI), parallel hash FULL/RIGHT joins, presorted ordered/DISTINCT aggregates (`enable_presorted_aggregate`), incremental sort for SELECT DISTINCT, Memoize atop non-partitioned appendrels (UNION ALL/inheritance), window frame RANGE->ROWS optimisation, run conditions for ntile/cume_dist/percent_rank, and parallelizable string_agg/array_agg. In this 16 checkout, join removal and unique-semijoin reduction edit the jointree and restart query_planner. Self-join elimination, skip scan, OR->ANY and eager aggregation are absent in both (later releases).",
+  "checkout": "~/orchiddb/db-sources/postgres-19 (and postgres-15..18)",
+  "revision": "REL_15_STABLE @ de5888ecb8; REL_16_STABLE @ af15ae2b8b; REL_17_STABLE @ 07ab5b7d73; REL_18_STABLE @ e665c36737; REL_19_STABLE @ 7679ce2bed",
+  "architecture": "PostgreSQL's planner is a hand-written, phased optimizer, not a rule engine. `subquery_planner` (src/backend/optimizer/plan/planner.c) first runs a fixed sequence of heuristic Query-tree rewrites: CTE processing/inlining (`SS_process_ctes`), `replace_empty_jointree`, `pull_up_sublinks` (EXISTS/ANY -> semi/anti joins), SQL-function RTE inlining, `pull_up_subqueries` (view/derived-table flattening), `flatten_simple_union_all`, expression preprocessing (`eval_const_expressions`, `canonicalize_qual`, sublink -> SubPlan/InitPlan), HAVING -> WHERE, `reduce_outer_joins`, and `remove_useless_result_rtes`. `grouping_planner` then handles set operations, grouping-set preprocessing, `remove_useless_groupby_columns`, aggregate dedup (`preprocess_aggrefs`), window clause optimisation and MIN/MAX-to-index rewriting before calling `query_planner`.\n\n`query_planner` (planmain.c) builds RelOptInfos, distributes quals to the lowest legal join level (initsplan.c), forms EquivalenceClasses for transitive equality, removes useless left joins and reduces unique semijoins, extracts OR restrictions, and then `make_one_rel` enumerates access paths per base rel (seq/index/bitmap/TID/parallel/partition children) and join orders bottom-up by dynamic programming (DPsize with bushy trees, bounded by collapse limits) or GEQO above `geqo_threshold`. Every RelOptInfo keeps a set of non-dominated Paths via `add_path` (cost, pathkeys, parameterization, rows, parallel safety). Upper stages (grouping, window, distinct, ordered, final) are themselves RelOptInfos with competing Paths, and `create_plan`/`setrefs` turn the cheapest into a Plan, dropping trivial SubqueryScan/Append nodes.\n\nCosting is an analytic I/O+CPU model (costsize.c) driven by per-column ANALYZE statistics (MCV, histogram, n_distinct, correlation) in selfuncs.c, optional extended statistics (CREATE STATISTICS), FK-aware join selectivity, and an extensible planner-support-function protocol that lets individual functions supply simplifications, selectivities, row counts and index conditions. Execution is Volcano-style with expression programs optionally LLVM-JIT compiled; adaptivity is limited to hash-join batching/skew handling, runtime partition pruning, and the plan cache's generic-vs-custom plan choice.\n\nPG16 vs PG15: the biggest internal change is outer-join-aware Vars (`varnullingrels`) and outer joins having their own relids, which rewrote initsplan.c, equivclass.c (JoinDomains) and prepjointree.c and made outer-join reordering (identity 3) and qual placement more precise. User-visible optimizer additions in 16: right anti joins (JOIN_RIGHT_ANTI), parallel hash FULL/RIGHT joins, presorted ordered/DISTINCT aggregates (`enable_presorted_aggregate`), incremental sort for SELECT DISTINCT, Memoize atop non-partitioned appendrels (UNION ALL/inheritance), window frame RANGE->ROWS optimisation, run conditions for ntile/cume_dist/percent_rank, and parallelizable string_agg/array_agg. In this 16 checkout, join removal and unique-semijoin reduction edit the jointree and restart query_planner. Self-join elimination, skip scan, OR->ANY and eager aggregation were absent in 15/16 and arrived in 17\u201319.\n\nPG17 additions: NOT NULL constraint folding (`restriction_is_always_true`/`restriction_is_always_false` in initsplan.c), correlated `IN` (`ANY_SUBLINK`) pull-up to LATERAL semi-join (`subselect.c:convert_ANY_sublink_to_join`), `GROUP BY` column reordering (`enable_group_by_reordering`, `get_useful_group_keys_orderings`), `UNION` (distinct) via `MergeAppend` (`prepunion.c:generate_union_paths`), CTE statistics and pathkey propagation (`allpaths.c:set_cte_pathlist`), B-tree primitive SAOP array scans (`nbtutils.c:_bt_advance_array_keys`), improved `LIMIT` planning on Append/partitioned tables, boolean `IS [NOT] UNKNOWN` partition pruning, GiST/SP-GiST incremental sorts, and range-type histogram stats.\n\nPG18 additions: self-join elimination (`enable_self_join_elimination`, `analyzejoins.c:remove_self_joins_recurse`), B-tree skip scan (`nbtutils.c:_bt_skiparray_set_element`, `SK_BT_SKIP`), `OR`-of-equalities -> `= ANY(ARRAY[...])` SAOP conversion (`indxpath.c:group_similar_or_args`), `IN (VALUES ...)` -> `= ANY(...)` (`subselect.c:convert_VALUES_to_ANY`), `SELECT DISTINCT` key reordering (`enable_distinct_reordering`), `GROUP BY` functional dependency elimination via non-deferred unique indexes (`remove_useless_groupby_columns`), `HAVING` -> `WHERE` pushdown on `GROUPING SETS`, Right Semi Join (`JOIN_RIGHT_SEMI`), incremental sort for merge joins, broader partitionwise joins, SQL-function plan caching, and `disabled_nodes` tracking.\n\nPG19 additions: `NOT IN` -> `JOIN_ANTI` when both sides are proven non-nullable (`subselect.c:convert_ANY_sublink_to_join`, `sublink_testexpr_is_not_nullable`, `clauses.c:query_outputs_are_not_nullable`), eager aggregation / partial aggregate pushdown below joins (`enable_eager_aggregate`, `initsplan.c:setup_eager_aggregation`, `joinrels.c:make_grouped_join_rel`), broader `LEFT JOIN ... IS NULL` -> `JOIN_ANTI` in `reduce_outer_joins_pass2`, `Memoize` for anti-joins with unique inner sides, earlier `var IS [NOT] NULL` constant folding (`clauses.c:expr_is_nonnullable`), `IS [NOT] DISTINCT FROM` simplification, `IS [NOT] TRUE/FALSE/UNKNOWN` simplification on non-nullable inputs, `COALESCE()`/`ROW(...) IS [NOT] NULL` short-circuiting, explicit incremental sort under `Append`/`MergeAppend`, parallel TID Range Scans, extended stats on virtual generated columns, and extensible planner hooks (`util/extendplan.c`).",
   "entries": [
     {
       "id": "expr.const-fold",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "eval_const_expressions",
       "where": [
@@ -32,7 +35,10 @@
       "id": "expr.bool-simplify",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "simplify_and/or_arguments, canonicalize_qual, negate_clause",
       "where": [
@@ -47,32 +53,42 @@
       "conditions": "No full CNF/DNF conversion (deliberately avoids exponential blowup); negate_clause only uses an operator negator when one exists.",
       "default": "always",
       "example": "-- before\nWHERE NOT (a > 1 AND b <> 2) AND true\n-- after\nWHERE (a <= 1 OR b = 2)",
-      "notes": "",
+      "notes": "PG19: simplifies IS [NOT] TRUE/FALSE/UNKNOWN to plain boolean expressions when input is proven non-nullable (clauses.c:eval_const_expressions_mutator).",
       "verified": true
     },
     {
       "id": "expr.null-simplify",
       "support": {
         "15": "partial",
-        "16": "partial"
+        "16": "partial",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
-      "name": "strict-function NULL folding / NullTest / IS NOT NULL constraint refutation",
+      "name": "NOT NULL constraint folding, expr_is_nonnullable, IS DISTINCT FROM / COALESCE / NullTest simplification",
       "where": [
         "src/backend/optimizer/util/clauses.c:eval_const_expressions_mutator (T_NullTest, T_BooleanTest, T_CoalesceExpr)",
         "src/backend/optimizer/util/plancat.c:get_relation_constraints (include_notnull)",
-        "src/backend/optimizer/util/plancat.c:relation_excluded_by_constraints"
+        "src/backend/optimizer/util/plancat.c:relation_excluded_by_constraints",
+        "src/backend/optimizer/plan/initsplan.c:restriction_is_always_true",
+        "src/backend/optimizer/plan/initsplan.c:restriction_is_always_false",
+        "src/backend/optimizer/util/clauses.c:expr_is_nonnullable"
       ],
-      "summary": "IS [NOT] NULL on constants folds; ROW(...) IS NULL split per field; strict functions with a NULL Const argument become NULL; COALESCE drops NULL constant args. NOT NULL column constraints are only used as refutation input in constraint exclusion, not to fold `col IS NULL` in general.",
-      "conditions": "Folding `col IS NOT NULL` to TRUE using attnotnull is not done in 15/16 (arrived in PG17). With constraint_exclusion=on, `WHERE notnullcol IS NULL` proves the rel empty.",
-      "default": "always (constraint path: config: constraint_exclusion)",
-      "notes": "PG16: same as 15.",
-      "verified": true
+      "summary": "IS [NOT] NULL on constants folds; strict functions with NULL Const become NULL. PG17 adds attnotnull-backed folding of `col IS NOT NULL` -> TRUE and `col IS NULL` -> FALSE (eliminating scans) in `initsplan.c`. PG19 moves `var IS [NOT] NULL` folding earlier via `expr_is_nonnullable`, folds `IS [NOT] DISTINCT FROM NULL` -> `IS [NOT] NULL`, `IS [NOT] DISTINCT FROM` -> `=`/`<>` on non-nullable inputs, `IS [NOT] TRUE/FALSE/UNKNOWN` -> plain bool, and short-circuits `COALESCE`/`ROW(...) IS [NOT] NULL`.",
+      "conditions": "PG15/16 only used attnotnull for constraint_exclusion refutation; PG17+ folds IS [NOT] NULL unconditionally on non-nullable columns/expressions; PG19+ applies earlier during eval_const_expressions.",
+      "default": "always",
+      "notes": "PG17: restriction_is_always_true/false in initsplan.c. PG19: earlier expr_is_nonnullable folding, IS DISTINCT FROM, BooleanTest, COALESCE and ROW() IS NULL simplifications in clauses.c.",
+      "verified": true,
+      "example": "-- before (id NOT NULL)\nSELECT * FROM t WHERE id IS NOT NULL AND x IS DISTINCT FROM NULL;\n-- after (PG17+ / PG19+)\nSELECT * FROM t WHERE x IS NOT NULL;"
     },
     {
       "id": "expr.contradiction",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "constant-false gating quals, self-refuting restrictions, EC const conflicts",
       "where": [
@@ -94,7 +110,10 @@
       "id": "expr.redundant-pred",
       "support": {
         "15": "partial",
-        "16": "partial"
+        "16": "partial",
+        "17": "partial",
+        "18": "partial",
+        "19": "partial"
       },
       "name": "EC dedup of equalities; partial-index predicate subsumption; redundant IS NULL removal after anti-join reduction",
       "where": [
@@ -114,7 +133,10 @@
       "id": "expr.transitive-pred",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "Equivalence classes",
       "where": [
@@ -135,27 +157,36 @@
       "id": "expr.in-list",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "IN list -> ScalarArrayOpExpr; hashed SAOP",
       "where": [
         "src/backend/parser/parse_expr.c:transformAExprIn",
         "src/backend/optimizer/util/clauses.c:convert_saop_to_hashed_saop",
         "src/backend/optimizer/path/indxpath.c:match_saopclause_to_indexcol",
-        "src/backend/executor/execExprInterp.c:EEOP_HASHED_SCALARARRAYOP"
+        "src/backend/executor/execExprInterp.c:EEOP_HASHED_SCALARARRAYOP",
+        "src/backend/access/nbtree/nbtutils.c:_bt_advance_array_keys",
+        "src/backend/optimizer/plan/subselect.c:convert_VALUES_to_ANY",
+        "src/backend/optimizer/path/indxpath.c:group_similar_or_args"
       ],
       "summary": "Parser turns `x IN (c1..cn)` into `x = ANY('{...}')`; it can be an index qual (btree handles the array natively, bitmap scans otherwise); constant arrays with >= 9 elements get a hash table at execution instead of linear search.",
       "conditions": "Hashing requires hashable equality whose left/right hash functions match; NOT IN (`<> ALL`) hashing needs the negator to be hashable.",
       "default": "always",
       "example": "WHERE x IN (1,2,...,20)\n-> Filter: (x = ANY ('{1,...,20}'::integer[]))  -- hashed at runtime",
-      "notes": "NOT IN hashed SAOP (useOr=false branch) already in 15; 14 had only IN. No IN -> VALUES-join rewrite.",
+      "notes": "NOT IN hashed SAOP (useOr=false branch) already in 15; 14 had only IN. No IN -> VALUES-join rewrite. PG17: B-tree primitive SAOP index scans (_bt_advance_array_keys). PG18: converts IN (VALUES ...) to x = ANY(ARRAY[...]) (convert_VALUES_to_ANY) and OR-of-equalities to SAOP (group_similar_or_args).",
       "verified": true
     },
     {
       "id": "expr.like-range",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "LIKE/regex prefix index conditions (planner support functions)",
       "where": [
@@ -177,23 +208,31 @@
       "id": "expr.range-merge",
       "support": {
         "15": "partial",
-        "16": "partial"
+        "16": "partial",
+        "17": "partial",
+        "18": "full",
+        "19": "full"
       },
       "name": "range pair selectivity / btree scan-key preprocessing",
       "where": [
         "src/backend/optimizer/path/clausesel.c:addRangeClause",
-        "src/backend/access/nbtree/nbtutils.c:_bt_preprocess_keys"
+        "src/backend/access/nbtree/nbtutils.c:_bt_preprocess_keys",
+        "src/backend/optimizer/path/indxpath.c:match_orclause_to_indexcol",
+        "src/backend/optimizer/path/indxpath.c:group_similar_or_args"
       ],
       "summary": "Planner does not rewrite or merge range predicates; clausesel recognises `x > a AND x < b` pairs for joint selectivity, and btree scan-key preprocessing discards redundant keys at index scan start.",
       "default": "always",
-      "notes": "Range-pair selectivity and redundant btree scan-key removal are narrower than a general relational rewrite.",
+      "notes": "Range-pair selectivity and redundant btree scan-key removal are narrower than a general relational rewrite. PG17: improved range containment (<@, @>) optimization. PG18+: transforms OR-of-equalities on the same index column into `col = ANY(ARRAY[...])` (SAOP) via group_similar_or_args in indxpath.c.",
       "verified": true
     },
     {
       "id": "expr.case-simplify",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "CASE/COALESCE/NULLIF folding",
       "where": [
@@ -202,14 +241,17 @@
       "summary": "CASE arms with constant-FALSE/NULL tests are dropped, a constant-TRUE arm becomes the result (later arms removed), CASE with no arms left reduces to its ELSE; COALESCE drops NULL constant args and truncates after the first non-null constant; NULLIF of constants folds.",
       "default": "always",
       "example": "CASE WHEN 1=1 THEN a ELSE b END  ->  a\nCOALESCE(NULL, x, 5, y)  ->  COALESCE(x, 5)",
-      "notes": "",
+      "notes": "PG19: simplifies COALESCE() to drop arguments after the first provably non-nullable argument (clauses.c:eval_const_expressions_mutator).",
       "verified": true
     },
     {
       "id": "expr.cast-simplify",
       "support": {
         "15": "partial",
-        "16": "partial"
+        "16": "partial",
+        "17": "partial",
+        "18": "partial",
+        "19": "partial"
       },
       "name": "RelabelType collapse, CoerceViaIO folding, length-coercion support functions",
       "where": [
@@ -230,7 +272,10 @@
       "id": "expr.cse",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "name": "",
       "where": [],
@@ -242,7 +287,10 @@
       "id": "expr.arith-simplify",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "name": "",
       "where": [],
@@ -254,7 +302,10 @@
       "id": "expr.monotonic",
       "support": {
         "15": "partial",
-        "16": "partial"
+        "16": "partial",
+        "17": "partial",
+        "18": "partial",
+        "19": "partial"
       },
       "name": "SupportRequestWFuncMonotonic / SupportRequestIndexCondition",
       "where": [
@@ -272,7 +323,10 @@
       "id": "expr.param-fold",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "custom plans with bound params; estimate_expression_value",
       "where": [
@@ -290,7 +344,10 @@
       "id": "pred.pushdown-project",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "subquery qual pushdown",
       "where": [
@@ -311,7 +368,10 @@
       "id": "pred.pushdown-join",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "distribute_qual_to_rels / outer-join-aware placement",
       "where": [
@@ -330,7 +390,10 @@
       "id": "pred.pushdown-agg",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "HAVING -> WHERE",
       "where": [
@@ -340,14 +403,17 @@
       "conditions": "With grouping sets an expression must be in every set (otherwise kept in HAVING).",
       "default": "always",
       "example": "SELECT g, sum(x) FROM t GROUP BY g HAVING g > 10;\n-> Filter on scan: (g > 10); no HAVING filter",
-      "notes": "",
+      "notes": "PG18: allows pushing eligible HAVING clauses on GROUPING SETS down to WHERE.",
       "verified": true
     },
     {
       "id": "pred.pushdown-setop",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "recurse_push_qual / appendrel quals",
       "where": [
@@ -366,7 +432,10 @@
       "id": "pred.pushdown-window",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "push quals on PARTITION BY columns into window subquery",
       "where": [
@@ -384,7 +453,10 @@
       "id": "pred.pushdown-scan",
       "support": {
         "15": "partial",
-        "16": "partial"
+        "16": "partial",
+        "17": "partial",
+        "18": "partial",
+        "19": "partial"
       },
       "name": "scan quals, index quals, FDW remote conds",
       "where": [
@@ -401,7 +473,10 @@
       "id": "pred.pushdown-cte",
       "support": {
         "15": "partial",
-        "16": "partial"
+        "16": "partial",
+        "17": "partial",
+        "18": "partial",
+        "19": "partial"
       },
       "name": "CTE inlining enables pushdown",
       "where": [
@@ -418,7 +493,10 @@
       "id": "pred.pullup",
       "support": {
         "15": "partial",
-        "16": "partial"
+        "16": "partial",
+        "17": "partial",
+        "18": "partial",
+        "19": "partial"
       },
       "name": "correlated qual pull-up in EXISTS conversion",
       "where": [
@@ -434,7 +512,10 @@
       "id": "pred.join-derive",
       "support": {
         "15": "partial",
-        "16": "partial"
+        "16": "partial",
+        "17": "partial",
+        "18": "partial",
+        "19": "partial"
       },
       "name": "EC-derived join clauses; OR restriction extraction",
       "where": [
@@ -452,7 +533,10 @@
       "id": "pred.reorder",
       "support": {
         "15": "partial",
-        "16": "partial"
+        "16": "partial",
+        "17": "partial",
+        "18": "partial",
+        "19": "partial"
       },
       "name": "order_qual_clauses",
       "where": [
@@ -468,7 +552,10 @@
       "id": "pred.or-expansion",
       "support": {
         "15": "partial",
-        "16": "partial"
+        "16": "partial",
+        "17": "partial",
+        "18": "partial",
+        "19": "partial"
       },
       "name": "OR factoring, OR restriction extraction, BitmapOr",
       "where": [
@@ -487,7 +574,10 @@
       "id": "proj.prune",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "attr_needed tracking; remove_unused_subquery_outputs",
       "where": [
@@ -505,7 +595,10 @@
       "id": "proj.merge",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "trivial SubqueryScan / single-child Append removal, projection elision",
       "where": [
@@ -524,7 +617,10 @@
       "id": "proj.late-mat",
       "support": {
         "15": "partial",
-        "16": "partial"
+        "16": "partial",
+        "17": "partial",
+        "18": "partial",
+        "19": "partial"
       },
       "name": "postponed tlist evaluation past Sort/Limit",
       "where": [
@@ -540,7 +636,10 @@
       "id": "proj.unused-cte",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "unreferenced CTE skip",
       "where": [
@@ -556,7 +655,10 @@
       "id": "proj.expr-pushdown",
       "support": {
         "15": "partial",
-        "16": "partial"
+        "16": "partial",
+        "17": "partial",
+        "18": "partial",
+        "19": "partial"
       },
       "name": "apply_scanjoin_target_to_paths / PlaceHolderVars",
       "where": [
@@ -572,7 +674,10 @@
       "id": "subq.exists-semijoin",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "pull_up_sublinks: convert_EXISTS_sublink_to_join / convert_ANY_sublink_to_join",
       "where": [
@@ -584,32 +689,42 @@
       "conditions": "Must be a top-level AND conjunct; ANY sublink must be uncorrelated (Vars of level 1 forbidden); EXISTS body must not contain aggregates/SRF/set-ops (simplify_EXISTS_query) and correlated quals must reference available rels.",
       "default": "always",
       "example": "SELECT * FROM a WHERE a.id IN (SELECT b.aid FROM b);\n-> Hash Semi Join (or Hash Join + HashAgg on b.aid)",
-      "notes": "",
+      "notes": "PG17: correlated IN (ANY_SUBLINK) subqueries can be pulled up as LATERAL semi-joins (sub_ref_outer_relids). PG18: adds Right Semi Join (JOIN_RIGHT_SEMI). PG19: improved semijoin planning.",
       "verified": true
     },
     {
       "id": "subq.notexists-antijoin",
       "support": {
         "15": "partial",
-        "16": "partial"
+        "16": "partial",
+        "17": "partial",
+        "18": "partial",
+        "19": "partial"
       },
-      "name": "NOT EXISTS -> anti join; LEFT JOIN ... IS NULL -> anti join",
+      "name": "NOT EXISTS -> JOIN_ANTI; LEFT JOIN ... IS NULL -> JOIN_ANTI; PG19 NOT IN -> JOIN_ANTI (when non-nullable)",
       "where": [
         "src/backend/optimizer/plan/subselect.c:convert_EXISTS_sublink_to_join (under_not)",
         "src/backend/optimizer/prep/prepjointree.c:reduce_outer_joins_pass2",
-        "src/backend/executor/nodeHashjoin.c:JOIN_RIGHT_ANTI"
+        "src/backend/executor/nodeHashjoin.c:JOIN_RIGHT_ANTI",
+        "src/backend/optimizer/plan/subselect.c:convert_ANY_sublink_to_join",
+        "src/backend/optimizer/plan/subselect.c:sublink_testexpr_is_not_nullable",
+        "src/backend/optimizer/util/clauses.c:query_outputs_are_not_nullable"
       ],
-      "summary": "NOT EXISTS becomes JOIN_ANTI; `LEFT JOIN b ... WHERE b.k IS NULL` (strict join qual) also reduced to anti-join. NOT IN is never turned into an anti-join (no null-aware anti-join); it stays a (possibly hashed) SubPlan.",
+      "summary": "NOT EXISTS becomes JOIN_ANTI; `LEFT JOIN b ... WHERE b.k IS NULL` also reduces to anti-join (broadened in PG19). PG15\u201318 never convert NOT IN (stays a SubPlan due to SQL three-valued NULL semantics). PG19 converts `NOT IN` (`NOT ANY_SUBLINK`) into `JOIN_ANTI` whenever both outer and inner expressions are proven non-nullable (e.g. via `NOT NULL` constraints) and the comparison operator is in a B-tree/Hash opfamily; nullable `NOT IN` still falls back to a SubPlan (no null-aware anti-join operator).",
       "default": "always",
-      "example": "SELECT * FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.x = a.x);\n-> Hash Anti Join / PG16: Hash Right Anti Join (hash a)",
-      "notes": "PG16: adds JOIN_RIGHT_ANTI so an anti-join can hash the *outer* (preserved) side and probe with the inner (joinrels.c:populate_joinrel_with_paths); also anti-join from sublink gets an RTE (subselect.c:add_antijoin_rte) for nullingrels.",
-      "verified": true
+      "example": "-- PG19+ (both customers.id and orders.customer_id NOT NULL):\nSELECT count(*) FROM customers WHERE id NOT IN (SELECT customer_id FROM orders);\n-- planned as Hash Anti Join instead of SubPlan",
+      "notes": "PG19: convert_ANY_sublink_to_join handles under_not=true using expr_is_nonnullable + query_outputs_are_not_nullable; also broadens LEFT JOIN -> JOIN_ANTI in reduce_outer_joins_pass2. Rated partial because nullable NOT IN still lacks a null-aware anti-join.",
+      "verified": true,
+      "conditions": "NOT EXISTS: uncorrelated or simple correlated without LIMIT/OFFSET/grouping. NOT IN (PG19+): requires `sublink_testexpr_is_not_nullable` (outer NOT NULL + safe B-tree/Hash op) AND `query_outputs_are_not_nullable` (inner NOT NULL); otherwise falls back to SubPlan."
     },
     {
       "id": "subq.scalar-decorrelate",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "name": "",
       "where": [],
@@ -621,7 +736,10 @@
       "id": "subq.lateral-decorrelate",
       "support": {
         "15": "partial",
-        "16": "partial"
+        "16": "partial",
+        "17": "partial",
+        "18": "partial",
+        "19": "partial"
       },
       "name": "pull_up_simple_subquery with LATERAL; parameterized nestloop",
       "where": [
@@ -639,7 +757,10 @@
       "id": "subq.uncorrelated-once",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "InitPlan",
       "where": [
@@ -658,7 +779,10 @@
       "id": "subq.cache",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "name": "",
       "where": [],
@@ -670,7 +794,10 @@
       "id": "subq.magic-decorrelate",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "name": "",
       "where": [],
@@ -682,7 +809,10 @@
       "id": "subq.any-all",
       "support": {
         "15": "partial",
-        "16": "partial"
+        "16": "partial",
+        "17": "partial",
+        "18": "partial",
+        "19": "partial"
       },
       "name": "ANY -> semijoin; hashed ANY SubPlan",
       "where": [
@@ -699,7 +829,10 @@
       "id": "subq.exists-limit",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "simplify_EXISTS_query",
       "where": [
@@ -716,7 +849,10 @@
       "id": "merge.view",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "view expansion + pull_up_subqueries",
       "where": [
@@ -736,25 +872,32 @@
       "id": "merge.cte-inline",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "inline_cte (MATERIALIZED / NOT MATERIALIZED)",
       "where": [
         "src/backend/optimizer/plan/subselect.c:SS_process_ctes",
-        "src/backend/optimizer/plan/subselect.c:inline_cte"
+        "src/backend/optimizer/plan/subselect.c:inline_cte",
+        "src/backend/optimizer/path/allpaths.c:set_cte_pathlist"
       ],
       "summary": "Since PG12, a non-recursive side-effect-free SELECT CTE referenced once is inlined; NOT MATERIALIZED forces inlining even if multiply referenced; MATERIALIZED forces a CteScan.",
       "conditions": "Not recursive, no DML, no volatile functions, not multiply referenced with outer self-reference.",
       "default": "always (single-ref)",
       "example": "WITH w AS NOT MATERIALIZED (SELECT * FROM t) SELECT * FROM w a JOIN w b ON a.k=b.ref;\n-> two scans of t, no CTE Scan",
-      "notes": "",
+      "notes": "PG17: propagates column statistics and sort order (pathkeys) from materialized CTEs to outer references.",
       "verified": true
     },
     {
       "id": "merge.setop-flatten",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "flatten_simple_union_all, pull_up_simple_union_all, recurse_set_operations",
       "where": [
@@ -772,7 +915,10 @@
       "id": "merge.cte-reuse",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "shared CTE tuplestore",
       "where": [
@@ -788,7 +934,10 @@
       "id": "join.elim-fk",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "name": "",
       "where": [],
@@ -800,7 +949,10 @@
       "id": "join.elim-outer-unique",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "left join removal (remove_useless_joins / remove_useless_outer_joins)",
       "where": [
@@ -821,19 +973,32 @@
       "id": "join.elim-self",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "full",
+        "19": "full"
       },
-      "name": "",
-      "where": [],
-      "summary": "Self-join elimination is absent in 15 and 16 (remove_useless_self_joins arrived in PG17; grep finds no self-join code in analyzejoins.c).",
-      "notes": "",
-      "verified": true
+      "name": "Self-join elimination (remove_useless_self_joins)",
+      "where": [
+        "src/backend/optimizer/plan/planmain.c:remove_useless_self_joins",
+        "src/backend/optimizer/plan/analyzejoins.c:remove_self_joins_recurse",
+        "src/backend/optimizer/plan/analyzejoins.c:enable_self_join_elimination"
+      ],
+      "summary": "PG18+ automatically removes redundant inner self-joins on the same relation when join quals match a unique index (or provably unique key) and no volatile/incompatible features block merging the two RTEs.",
+      "notes": "Added in PG18 (enable_self_join_elimination=on by default).",
+      "verified": true,
+      "conditions": "PG18+: inner self-join of the same base relation with equality on a unique index (not deferred, non-partial or satisfied), no volatile functions or conflicting quals. Absent in PG15\u201317.",
+      "default": "config: enable_self_join_elimination (on by default, PG18+)",
+      "example": "-- before (id is PRIMARY KEY)\nSELECT a.x, b.y FROM t a JOIN t b ON a.id = b.id;\n-- after (PG18+)\nSELECT a.x, a.y FROM t a;"
     },
     {
       "id": "join.outer-to-inner",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "reduce_outer_joins",
       "where": [
@@ -845,14 +1010,17 @@
       "summary": "Strict (null-rejecting) quals above an outer join that reference the nullable side convert LEFT/RIGHT to INNER; LEFT joins with a forced-null strict join key become ANTI.",
       "default": "always",
       "example": "SELECT * FROM a LEFT JOIN b ON a.id=b.id WHERE b.v > 0;\n-> Hash Join (inner)",
-      "notes": "PG16: also strips the reduced join's RT index from Vars' varnullingrels.",
+      "notes": "PG16: also strips the reduced join's RT index from Vars' varnullingrels. PG19: converts more LEFT JOINs to JOIN_ANTI in reduce_outer_joins_pass2.",
       "verified": true
     },
     {
       "id": "join.full-to-left",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "reduce_outer_joins (FULL)",
       "where": [
@@ -868,7 +1036,10 @@
       "id": "join.semi-reduce",
       "support": {
         "15": "partial",
-        "16": "partial"
+        "16": "partial",
+        "17": "partial",
+        "18": "partial",
+        "19": "partial"
       },
       "name": "reduce_unique_semijoins; unique-ified semijoin",
       "where": [
@@ -885,7 +1056,10 @@
       "id": "join.empty-prune",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "dummy rels / remove_useless_result_rtes",
       "where": [
@@ -905,7 +1079,10 @@
       "id": "join.cross-to-inner",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "join clause-driven search",
       "where": [
@@ -922,7 +1099,10 @@
       "id": "join.redundant-distinct",
       "support": {
         "15": "partial",
-        "16": "partial"
+        "16": "partial",
+        "17": "partial",
+        "18": "partial",
+        "19": "partial"
       },
       "name": "innerrel_is_unique / query_is_distinct_for",
       "where": [
@@ -939,7 +1119,10 @@
       "id": "order.dp",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "standard_join_search (bottom-up DP by level)",
       "where": [
@@ -958,7 +1141,10 @@
       "id": "order.greedy",
       "support": {
         "15": "partial",
-        "16": "partial"
+        "16": "partial",
+        "17": "partial",
+        "18": "partial",
+        "19": "partial"
       },
       "name": "collapse limits",
       "where": [
@@ -974,7 +1160,10 @@
       "id": "order.genetic",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "GEQO",
       "where": [
@@ -992,7 +1181,10 @@
       "id": "order.outer-reorder",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "SpecialJoinInfo legality + outer-join identities",
       "where": [
@@ -1010,7 +1202,10 @@
       "id": "order.bushy",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "bushy joinrels in join_search_one_level",
       "where": [
@@ -1025,7 +1220,10 @@
       "id": "order.cardinality",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "selectivity estimation",
       "where": [
@@ -1045,7 +1243,10 @@
       "id": "order.hints",
       "support": {
         "15": "partial",
-        "16": "partial"
+        "16": "partial",
+        "17": "partial",
+        "18": "partial",
+        "19": "partial"
       },
       "name": "join_collapse_limit=1, enable_* GUCs",
       "where": [
@@ -1061,7 +1262,10 @@
       "id": "phys.join-algo",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "add_paths_to_joinrel",
       "where": [
@@ -1082,23 +1286,30 @@
       "id": "phys.build-side",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "both input orders tried",
       "where": [
         "src/backend/optimizer/path/joinrels.c:populate_joinrel_with_paths",
-        "src/backend/optimizer/path/joinpath.c:hash_inner_and_outer"
+        "src/backend/optimizer/path/joinpath.c:hash_inner_and_outer",
+        "src/backend/optimizer/path/joinrels.c:JOIN_RIGHT_SEMI"
       ],
       "summary": "Each join is costed with both rel orders (LEFT vs RIGHT, SEMI vs UNIQUE, ANTI and in 16 RIGHT_ANTI), so the hash build side is chosen by cost.",
       "default": "cost-based",
-      "notes": "PG16: JOIN_RIGHT_ANTI allows building the hash table on the preserved side of an anti-join; 15 could only hash the inner (NOT EXISTS) side.",
+      "notes": "PG16: JOIN_RIGHT_ANTI allows building the hash table on the preserved side of an anti-join; 15 could only hash the inner (NOT EXISTS) side. PG18: adds Right Semi Join (JOIN_RIGHT_SEMI), letting hash join hash the outer side of a semijoin.",
       "verified": true
     },
     {
       "id": "phys.runtime-filter",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "name": "",
       "where": [],
@@ -1110,7 +1321,10 @@
       "id": "phys.partitionwise",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "partitionwise join / aggregate",
       "where": [
@@ -1121,14 +1335,17 @@
       ],
       "summary": "Joins between identically partitioned tables on the partition key are done per partition pair (also with non-identical bounds via partition bound merging); aggregation is done fully per partition when GROUP BY contains the partition key, otherwise partial per partition + finalize.",
       "default": "config: enable_partitionwise_join=off, enable_partitionwise_aggregate=off",
-      "notes": "",
+      "notes": "PG18: allows partitionwise joins in more cases and reduces memory usage during planning.",
       "verified": true
     },
     {
       "id": "phys.bka-mrr",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "name": "",
       "where": [],
@@ -1140,7 +1357,10 @@
       "id": "phys.memoize",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "Memoize",
       "where": [
@@ -1153,14 +1373,17 @@
       "conditions": "Param exprs must be hashable (or binary-mode); no volatile functions; inner must be fully scanned unless inner_unique/semijoin single-row mode.",
       "default": "config: enable_memoize=on (cost-based)",
       "example": "Nested Loop\n  -> Seq Scan on orders o\n  -> Memoize  Cache Key: o.cust_id\n       -> Index Scan using customers_pkey on customers c",
-      "notes": "PG16: Append paths on any baserel (inheritance parents and flattened UNION ALL appendrels, not only partitioned tables) now get a full ParamPathInfo (pathnode.c:create_append_path), so Memoize can sit atop a parameterized UNION ALL / inheritance Append.",
+      "notes": "PG16: Append paths on any baserel (inheritance parents and flattened UNION ALL appendrels, not only partitioned tables) now get a full ParamPathInfo (pathnode.c:create_append_path), so Memoize can sit atop a parameterized UNION ALL / inheritance Append. PG19: allows Memoize for JOIN_ANTI with unique inner sides.",
       "verified": true
     },
     {
       "id": "phys.parallel",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "Gather / Gather Merge / partial paths",
       "where": [
@@ -1176,14 +1399,17 @@
       ],
       "summary": "Parallel seq/index/bitmap scans, parallel append, partial joins (with shared Parallel Hash), partial aggregation, parallel DISTINCT; results collected with Gather or order-preserving Gather Merge.",
       "default": "cost-based (max_parallel_workers_per_gather=2)",
-      "notes": "PG16: Parallel Hash now supports FULL and RIGHT (and RIGHT_ANTI) joins via a shared hash table (joinpath.c:hash_inner_and_outer no longer excludes them from the parallel_hash case); string_agg/array_agg got combine/serial functions (varlena.c:string_agg_combine, array_userfuncs.c:array_agg_combine) enabling parallel aggregation.",
+      "notes": "PG16: Parallel Hash now supports FULL and RIGHT (and RIGHT_ANTI) joins via a shared hash table (joinpath.c:hash_inner_and_outer no longer excludes them from the parallel_hash case); string_agg/array_agg got combine/serial functions (varlena.c:string_agg_combine, array_userfuncs.c:array_agg_combine) enabling parallel aggregation. PG17: allows parallel plans in more query node contexts. PG19: parallel TID Range Scans and startup-cost awareness for partial paths.",
       "verified": true
     },
     {
       "id": "phys.adaptive",
       "support": {
         "15": "partial",
-        "16": "partial"
+        "16": "partial",
+        "17": "partial",
+        "18": "partial",
+        "19": "partial"
       },
       "name": "hash join batch growth & skew buckets; async append",
       "where": [
@@ -1201,7 +1427,10 @@
       "id": "phys.vectorize",
       "support": {
         "15": "partial",
-        "16": "partial"
+        "16": "partial",
+        "17": "partial",
+        "18": "partial",
+        "19": "partial"
       },
       "name": "JIT (LLVM) of expressions and tuple deforming",
       "where": [
@@ -1218,7 +1447,10 @@
       "id": "phys.factorized-rows",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "The reviewed PostgreSQL planner and executor produce tuples through joins. No factorized row-group rewrite was found.",
       "verified": true
@@ -1227,7 +1459,10 @@
       "id": "phys.distribution",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "name": "",
       "where": [],
@@ -1239,19 +1474,32 @@
       "id": "agg.eager",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "full"
       },
-      "name": "",
-      "where": [],
-      "summary": "No aggregate push-down below joins in 15/16 (eager aggregation landed much later).",
-      "notes": "",
-      "verified": true
+      "name": "Eager aggregation (partial aggregate pushdown below joins)",
+      "where": [
+        "src/backend/optimizer/plan/initsplan.c:setup_eager_aggregation",
+        "src/backend/optimizer/util/relnode.c:create_rel_agg_info",
+        "src/backend/optimizer/path/joinrels.c:make_grouped_join_rel"
+      ],
+      "summary": "PG19+ pushes partial aggregation below joins (creating grouped base/join RelOptInfos) and finalizes aggregation above the join when cost-effective, shrinking join inputs.",
+      "notes": "Added in PG19 (enable_eager_aggregate=on by default).",
+      "verified": true,
+      "conditions": "PG19+: GROUP BY query with decomposable (partial/combine-capable) aggregates over a single base rel or join side; controlled by enable_eager_aggregate. Absent in PG15\u201318.",
+      "default": "cost-based; config: enable_eager_aggregate (on by default, PG19+)",
+      "example": "-- before\nSELECT d.name, SUM(o.amt) FROM dept d JOIN orders o ON d.id = o.dept_id GROUP BY d.name;\n-- after (PG19+, cost-based)\n-- Partial HashAggregate on orders(dept_id) -> Join -> Finalize Aggregate"
     },
     {
       "id": "agg.pullup",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "name": "",
       "where": [],
@@ -1263,7 +1511,10 @@
       "id": "agg.two-phase",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "partial / finalize aggregation",
       "where": [
@@ -1283,7 +1534,10 @@
       "id": "agg.distinct-split",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "name": "",
       "where": [],
@@ -1295,7 +1549,10 @@
       "id": "agg.groupby-reduce",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "remove_useless_groupby_columns",
       "where": [
@@ -1305,14 +1562,17 @@
       "conditions": "Only non-deferrable PRIMARY KEY (not unique indexes); not with grouping sets.",
       "default": "always",
       "example": "SELECT t.id, t.name, count(*) FROM t JOIN u ON ... GROUP BY t.id, t.name;\n-> Group Key: t.id",
-      "notes": "",
+      "notes": "PG18: extends remove_useless_groupby_columns to drop columns functionally dependent on non-deferred unique indexes (not only primary keys).",
       "verified": true
     },
     {
       "id": "agg.groupby-elim",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "name": "",
       "where": [],
@@ -1324,7 +1584,10 @@
       "id": "agg.minmax-index",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "preprocess_minmax_aggregates",
       "where": [
@@ -1343,7 +1606,10 @@
       "id": "agg.reuse",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "preprocess_aggrefs: shared aggregates and transition states",
       "where": [
@@ -1361,25 +1627,32 @@
       "id": "agg.distinct-to-groupby",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "create_distinct_paths (sort+Unique or HashAggregate)",
       "where": [
         "src/backend/optimizer/plan/planner.c:create_distinct_paths",
         "src/backend/optimizer/plan/planner.c:create_final_distinct_paths",
         "src/backend/optimizer/plan/planner.c:create_partial_distinct_paths",
-        "src/backend/optimizer/prep/prepunion.c:generate_union_paths"
+        "src/backend/optimizer/prep/prepunion.c:generate_union_paths",
+        "src/backend/optimizer/plan/planner.c:get_useful_pathkeys_for_distinct"
       ],
       "summary": "SELECT DISTINCT and UNION are implemented by cost choice between Sort/Unique (or Group) and HashAggregate, with a parallel partial-distinct phase.",
       "default": "cost-based",
-      "notes": "PG16: DISTINCT can use Incremental Sort over partially-presorted input (create_final_distinct_paths / create_partial_distinct_paths); 15 only full sort or fully presorted.",
+      "notes": "PG16: DISTINCT can use Incremental Sort over partially-presorted input (create_final_distinct_paths / create_partial_distinct_paths); 15 only full sort or fully presorted. PG18: reorders SELECT DISTINCT keys internally to avoid extra sorting (enable_distinct_reordering=on).",
       "verified": true
     },
     {
       "id": "agg.grouping-sets",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "consider_groupingsets_paths",
       "where": [
@@ -1398,7 +1671,10 @@
       "id": "agg.filter-extract",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "name": "",
       "where": [],
@@ -1410,25 +1686,32 @@
       "id": "agg.streaming",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "GroupAggregate on presorted input; presorted ordered aggregates",
       "where": [
         "src/backend/optimizer/plan/planner.c:add_paths_to_grouping_rel",
         "src/backend/optimizer/plan/planner.c:adjust_group_pathkeys_for_groupagg",
-        "src/backend/optimizer/path/pathkeys.c:pathkeys_count_contained_in"
+        "src/backend/optimizer/path/pathkeys.c:pathkeys_count_contained_in",
+        "src/backend/optimizer/plan/planner.c:get_useful_group_keys_orderings"
       ],
       "summary": "Sorted grouping uses existing order (index, merge join) or incremental sort; in 16 aggregates with ORDER BY/DISTINCT can consume presorted input instead of sorting inside the Agg.",
       "default": "cost-based (PG16: config enable_presorted_aggregate=on)",
       "example": "-- PG16\nSELECT g, string_agg(s, ',' ORDER BY s) FROM t GROUP BY g;\n-> GroupAggregate -> Sort Key: g, s   (one sort, no per-group sort)",
-      "notes": "PG16: adjust_group_pathkeys_for_groupagg appends the ORDER BY/DISTINCT keys of the most useful ordered aggregates to group_pathkeys; absent in 15.",
+      "notes": "PG16: adjust_group_pathkeys_for_groupagg appends the ORDER BY/DISTINCT keys of the most useful ordered aggregates to group_pathkeys; absent in 15. PG17: reorders GROUP BY columns internally to match ORDER BY or input pathkeys (enable_group_by_reordering=on).",
       "verified": true
     },
     {
       "id": "agg.const-keys",
       "support": {
         "15": "partial",
-        "16": "partial"
+        "16": "partial",
+        "17": "partial",
+        "18": "partial",
+        "19": "partial"
       },
       "name": "redundant pathkeys for constant group keys",
       "where": [
@@ -1444,7 +1727,10 @@
       "id": "sort.elim",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "pathkeys / interesting orders",
       "where": [
@@ -1463,7 +1749,10 @@
       "id": "sort.limit-pushdown",
       "support": {
         "15": "partial",
-        "16": "partial"
+        "16": "partial",
+        "17": "partial",
+        "18": "partial",
+        "19": "partial"
       },
       "name": "ExecSetTupleBound; fractional path selection",
       "where": [
@@ -1474,14 +1763,17 @@
       ],
       "summary": "LIMIT is used as tuple_fraction to pick fast-start plans; at runtime the bound is propagated through Append, MergeAppend, Result, SubqueryScan, Gather/GatherMerge to Sort/IncrementalSort (top-N). No logical LIMIT duplication into union branches or outer joins; LIMIT ALL/OFFSET 0 removed.",
       "default": "always",
-      "notes": "",
+      "notes": "PG17: improved LIMIT optimization on partitioned tables, inheritance parents, and UNION ALL.",
       "verified": true
     },
     {
       "id": "sort.topn",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "bounded tuplesort (top-N heapsort)",
       "where": [
@@ -1498,25 +1790,33 @@
       "id": "sort.incremental",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "Incremental Sort",
       "where": [
         "src/backend/optimizer/util/pathnode.c:create_incremental_sort_path",
         "src/backend/optimizer/path/costsize.c:cost_incremental_sort",
         "src/backend/executor/nodeIncrementalSort.c",
-        "src/backend/optimizer/path/allpaths.c:generate_useful_gather_paths"
+        "src/backend/optimizer/path/allpaths.c:generate_useful_gather_paths",
+        "src/backend/optimizer/path/joinpath.c:sort_inner_and_outer",
+        "src/backend/optimizer/path/allpaths.c:create_incremental_sort_path"
       ],
       "summary": "When input is sorted on a prefix of the required keys, rows are sorted per prefix group (full-sort and prefix-sort modes), used for ORDER BY, grouping, window input, merge join input and gather merge.",
       "default": "config: enable_incremental_sort=on (cost-based)",
-      "notes": "PG16: also applied to SELECT DISTINCT (planner.c:create_final_distinct_paths/create_partial_distinct_paths) and to presorted ordered aggregates.",
+      "notes": "PG16: also applied to SELECT DISTINCT (planner.c:create_final_distinct_paths/create_partial_distinct_paths) and to presorted ordered aggregates. PG17: GiST and SP-GiST indexes can feed incremental sorts. PG18: merge joins can use incremental sorts. PG19: Append and MergeAppend consider explicit incremental sorts.",
       "verified": true
     },
     {
       "id": "sort.subquery-drop",
       "support": {
         "15": "partial",
-        "16": "partial"
+        "16": "partial",
+        "17": "partial",
+        "18": "partial",
+        "19": "partial"
       },
       "name": "ORDER BY dropped inside EXISTS only",
       "where": [
@@ -1532,7 +1832,10 @@
       "id": "sort.key-reduce",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "redundant pathkey removal",
       "where": [
@@ -1549,7 +1852,10 @@
       "id": "setop.union-distinct",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "name": "",
       "where": [],
@@ -1561,7 +1867,10 @@
       "id": "setop.intersect-except-join",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "name": "",
       "where": [],
@@ -1573,23 +1882,30 @@
       "id": "setop.merge",
       "support": {
         "15": "partial",
-        "16": "partial"
+        "16": "partial",
+        "17": "partial",
+        "18": "partial",
+        "19": "partial"
       },
       "name": "set-op tree flattening",
       "where": [
         "src/backend/optimizer/prep/prepunion.c:plan_union_children",
-        "src/backend/optimizer/prep/prepjointree.c:flatten_simple_union_all"
+        "src/backend/optimizer/prep/prepjointree.c:flatten_simple_union_all",
+        "src/backend/optimizer/prep/prepunion.c:generate_union_paths"
       ],
       "summary": "Nested UNION [ALL] of the same kind are merged into one Append; common filters/projections are not pulled out of branches.",
       "default": "always",
-      "notes": "",
+      "notes": "PG17: UNION (without ALL) can use MergeAppend to preserve input sort order. PG18: faster INTERSECT/EXCEPT processing.",
       "verified": true
     },
     {
       "id": "setop.agg-pushdown",
       "support": {
         "15": "partial",
-        "16": "partial"
+        "16": "partial",
+        "17": "partial",
+        "18": "partial",
+        "19": "partial"
       },
       "name": "quals/limit bound/target into appendrel children",
       "where": [
@@ -1606,7 +1922,10 @@
       "id": "win.merge",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "WindowClause dedup and sort sharing",
       "where": [
@@ -1625,7 +1944,10 @@
       "id": "win.topn",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "WindowAgg run conditions",
       "where": [
@@ -1644,7 +1966,10 @@
       "id": "win.to-agg",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "name": "",
       "where": [],
@@ -1656,7 +1981,10 @@
       "id": "win.prune",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "unused window outputs removed",
       "where": [
@@ -1673,7 +2001,10 @@
       "id": "access.index-scan",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "create_index_paths",
       "where": [
@@ -1692,7 +2023,10 @@
       "id": "access.index-only",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "Index Only Scan",
       "where": [
@@ -1708,7 +2042,10 @@
       "id": "access.bitmap",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "BitmapAnd / BitmapOr",
       "where": [
@@ -1728,19 +2065,31 @@
       "id": "access.skip-scan",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "full",
+        "19": "full"
       },
-      "name": "",
-      "where": [],
-      "summary": "No btree skip/loose index scan in 15/16 (arrived in PG18).",
-      "notes": "",
-      "verified": true
+      "name": "B-tree skip scan (_bt_skiparray_set_element / SK_BT_SKIP)",
+      "where": [
+        "src/backend/access/nbtree/nbtutils.c:_bt_skiparray_set_element",
+        "src/backend/access/nbtree/nbtutils.c:_bt_preprocess_array_keys"
+      ],
+      "summary": "PG18+ supports B-tree skip scans on multi-column indexes when leading column(s) lack an equality predicate by synthesizing skip array keys (`SK_BT_SKIP`) and advancing across distinct prefix values.",
+      "notes": "Added in PG18 on top of PG17's SAOP primitive scan infrastructure.",
+      "verified": true,
+      "conditions": "PG18+: B-tree index with discrete/skippable leading column(s) and selective trailing index column predicate. Absent in PG15\u201317.",
+      "default": "cost-based (PG18+)",
+      "example": "-- index on (a, b)\nSELECT * FROM t WHERE b = 42;\n-- PG18+ uses Index Scan with skip array over distinct values of a"
     },
     {
       "id": "access.icp",
       "support": {
         "15": "partial",
-        "16": "partial"
+        "16": "partial",
+        "17": "partial",
+        "18": "partial",
+        "19": "partial"
       },
       "name": "index quals and index-only filters",
       "where": [
@@ -1756,7 +2105,10 @@
       "id": "access.partition-prune",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "partition pruning (plan-time, init-time, exec-time)",
       "where": [
@@ -1768,14 +2120,17 @@
       "summary": "Declarative partitions are pruned at plan time from constant quals, at executor startup from external params/stable functions, and during execution from join params (e.g. nested-loop inner Append re-pruned per outer row).",
       "default": "config: enable_partition_pruning=on",
       "example": "EXPLAIN SELECT * FROM m WHERE logdate = $1;\n Append  Subplans Removed: 11\n   -> Seq Scan on m_2024_03",
-      "notes": "partprune.c itself (src/backend/partitioning) is not in the sparse checkout; verified via callers and executor.",
+      "notes": "partprune.c itself (src/backend/partitioning) is not in the sparse checkout; verified via callers and executor. PG17: supports partition pruning on boolean columns with IS [NOT] UNKNOWN.",
       "verified": true
     },
     {
       "id": "access.zonemap",
       "support": {
         "15": "partial",
-        "16": "partial"
+        "16": "partial",
+        "17": "partial",
+        "18": "partial",
+        "19": "partial"
       },
       "name": "BRIN indexes",
       "where": [
@@ -1791,7 +2146,10 @@
       "id": "access.sample",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "TABLESAMPLE",
       "where": [
@@ -1807,7 +2165,10 @@
       "id": "mat.mv-rewrite",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "name": "",
       "where": [],
@@ -1819,7 +2180,10 @@
       "id": "mat.subplan-reuse",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "name": "",
       "where": [],
@@ -1831,7 +2195,10 @@
       "id": "mat.result-cache",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "name": "",
       "where": [],
@@ -1843,7 +2210,10 @@
       "id": "mat.plan-cache",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "plancache generic vs custom plans",
       "where": [
@@ -1852,14 +2222,17 @@
       ],
       "summary": "Prepared statements / PL/pgSQL cache plans; first five executions get custom plans with bound values, then a generic plan is used if its cost is not much worse than the average custom plan; plan_cache_mode forces either.",
       "default": "config: plan_cache_mode=auto",
-      "notes": "The initial custom-plan sample applies when bound parameters exist and no setting or cursor option forces a strategy.",
+      "notes": "The initial custom-plan sample applies when bound parameters exist and no setting or cursor option forces a strategy. PG18: improved plan caching for SQL-language functions.",
       "verified": true
     },
     {
       "id": "mat.partial",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "name": "",
       "where": [],
@@ -1871,7 +2244,10 @@
       "id": "rec.semi-naive",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "WITH RECURSIVE: RecursiveUnion + WorkTableScan",
       "where": [
@@ -1890,7 +2266,10 @@
       "id": "rec.pred-pushdown",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "name": "",
       "where": [],
@@ -1902,7 +2281,10 @@
       "id": "rec.magic-sets",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "name": "",
       "where": [],
@@ -1914,7 +2296,10 @@
       "id": "rec.reach",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "name": "",
       "where": [],
@@ -1926,7 +2311,10 @@
       "id": "rec.direction",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "name": "",
       "where": [],
@@ -1938,7 +2326,10 @@
       "id": "rec.unroll",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "name": "",
       "where": [],
@@ -1950,7 +2341,10 @@
       "id": "rec.cycle-elide",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "name": "",
       "where": [],
@@ -1962,7 +2356,10 @@
       "id": "rec.using-key",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "name": "",
       "where": [],
@@ -1974,7 +2371,10 @@
       "id": "rec.late-mat",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "name": "",
       "where": [],
@@ -1986,7 +2386,10 @@
       "id": "rec.distinct",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "name": "",
       "where": [],
@@ -1998,7 +2401,10 @@
       "id": "graph.anchor",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "name": "",
       "where": [],
@@ -2010,7 +2416,10 @@
       "id": "graph.expand-order",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "name": "",
       "where": [],
@@ -2022,7 +2431,10 @@
       "id": "graph.expand-into",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "name": "",
       "where": [],
@@ -2034,7 +2446,10 @@
       "id": "graph.varlength-prune",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "name": "",
       "where": [],
@@ -2046,7 +2461,10 @@
       "id": "graph.shortest-path",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "name": "",
       "where": [],
@@ -2058,7 +2476,10 @@
       "id": "graph.label-infer",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "name": "",
       "where": [],
@@ -2070,7 +2491,10 @@
       "id": "graph.rel-uniqueness",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "name": "",
       "where": [],
@@ -2082,7 +2506,10 @@
       "id": "graph.count-store",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "name": "",
       "where": [],
@@ -2094,7 +2521,10 @@
       "id": "graph.optional-elim",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "name": "",
       "where": [],
@@ -2106,7 +2536,10 @@
       "id": "graph.eager",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "name": "",
       "where": [],
@@ -2118,7 +2551,10 @@
       "id": "graph.triadic",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "name": "",
       "where": [],
@@ -2130,7 +2566,10 @@
       "id": "graph.filter-into-expand",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "name": "",
       "where": [],
@@ -2142,7 +2581,10 @@
       "id": "graph.matrix-traverse",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "name": "",
       "where": [],
@@ -2154,7 +2596,10 @@
       "id": "graph.or-leaf",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "name": "",
       "where": [],
@@ -2166,7 +2611,10 @@
       "id": "graph.cartesian-to-join",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "name": "",
       "where": [],
@@ -2178,7 +2626,10 @@
       "id": "graph.ordered",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "name": "",
       "where": [],
@@ -2190,7 +2641,10 @@
       "id": "graph.cypher-to-sql",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "name": "",
       "where": [],
@@ -2202,7 +2656,10 @@
       "id": "stream.changelog-infer",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "name": "",
       "where": [],
@@ -2214,7 +2671,10 @@
       "id": "stream.upsert-key",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "name": "",
       "where": [],
@@ -2226,7 +2686,10 @@
       "id": "stream.minibatch",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "name": "",
       "where": [],
@@ -2238,7 +2701,10 @@
       "id": "stream.local-global",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "name": "",
       "where": [],
@@ -2250,7 +2716,10 @@
       "id": "stream.split-distinct",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "name": "",
       "where": [],
@@ -2262,7 +2731,10 @@
       "id": "stream.window-agg",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "name": "",
       "where": [],
@@ -2274,7 +2746,10 @@
       "id": "stream.window-join",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "name": "",
       "where": [],
@@ -2286,7 +2761,10 @@
       "id": "stream.temporal-join",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "name": "",
       "where": [],
@@ -2298,7 +2776,10 @@
       "id": "stream.dedup",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "name": "",
       "where": [],
@@ -2310,7 +2791,10 @@
       "id": "stream.topn",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "name": "",
       "where": [],
@@ -2322,7 +2806,10 @@
       "id": "stream.watermark-pushdown",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "name": "",
       "where": [],
@@ -2334,7 +2821,10 @@
       "id": "stream.state-ttl",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "name": "",
       "where": [],
@@ -2346,7 +2836,10 @@
       "id": "stream.multi-join",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "name": "",
       "where": [],
@@ -2358,7 +2851,10 @@
       "id": "stream.subplan-reuse",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "name": "",
       "where": [],
@@ -2370,7 +2866,10 @@
       "id": "stream.async-lookup",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "name": "",
       "where": [],
@@ -2382,7 +2881,10 @@
       "id": "stream.incremental",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "name": "",
       "where": [
@@ -2396,7 +2898,10 @@
       "id": "cost.histograms",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "ANALYZE / pg_statistic",
       "where": [
@@ -2409,14 +2914,17 @@
       ],
       "summary": "ANALYZE samples 300*default_statistics_target rows (Vitter reservoir) and stores null fraction, avg width, n_distinct (Haas-Stokes estimator), MCV list, equi-depth histogram, physical correlation, plus element MCVs/length histograms for arrays and ranges.",
       "default": "always (autovacuum ANALYZE)",
-      "notes": "",
+      "notes": "PG17: adds range-type histogram stats to pg_stats. PG19: adds statistics for boolean-returning functions and speeds up join selectivity for large stats targets.",
       "verified": true
     },
     {
       "id": "cost.extended-stats",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "CREATE STATISTICS (ndistinct, dependencies, mcv, expressions)",
       "where": [
@@ -2427,14 +2935,17 @@
       "summary": "User-declared multi-column statistics: n-distinct for GROUP BY estimates, functional dependencies and multi-column MCV lists for correlated predicates, and statistics on expressions.",
       "default": "off by default (must CREATE STATISTICS)",
       "example": "CREATE STATISTICS s (dependencies, mcv) ON city, zip FROM addr;",
-      "notes": "Estimation code in src/backend/statistics; hooked from clausesel.c. Same feature set in 15/16.",
+      "notes": "Estimation code in src/backend/statistics; hooked from clausesel.c. Same feature set in 15/16. PG19: supports extended statistics on virtual generated columns and adds pg_restore_extended_stats()/pg_clear_extended_stats().",
       "verified": true
     },
     {
       "id": "cost.feedback",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "name": "",
       "where": [],
@@ -2446,7 +2957,10 @@
       "id": "cost.framework",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "phased preprocessing + bottom-up DP path search",
       "where": [
@@ -2454,18 +2968,22 @@
         "src/backend/optimizer/plan/planner.c:grouping_planner",
         "src/backend/optimizer/plan/planmain.c:query_planner",
         "src/backend/optimizer/util/pathnode.c:add_path",
-        "src/backend/optimizer/plan/createplan.c:create_plan"
+        "src/backend/optimizer/plan/createplan.c:create_plan",
+        "src/backend/optimizer/util/extendplan.c"
       ],
       "summary": "Fixed sequence of heuristic rewrites over the Query tree, then cost-based enumeration of Paths per RelOptInfo with add_path dominance pruning, then upper-rel stages (grouping, window, distinct, ordered, final) each producing Paths, then createplan and setrefs.",
       "default": "always",
-      "notes": "",
+      "notes": "PG18: tracks disabled_nodes explicitly instead of inflating costs. PG19: adds extensible planner hooks in util/extendplan.c.",
       "verified": true
     },
     {
       "id": "cost.metadata",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "RelOptInfo / Path properties",
       "where": [
@@ -2483,7 +3001,10 @@
       "id": "cost.proof",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "name": "",
       "where": [],
@@ -2495,7 +3016,10 @@
       "id": "subq.hashed-subplan",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "hashed SubPlan",
       "where": [
@@ -2516,7 +3040,10 @@
       "id": "access.constraint-exclusion",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "constraint exclusion (predtest)",
       "where": [
@@ -2534,7 +3061,10 @@
       "id": "access.partial-index",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "partial index predicate proof",
       "where": [
@@ -2552,7 +3082,10 @@
       "id": "access.tid-scan",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "TID scan / TID range scan",
       "where": [
@@ -2569,7 +3102,10 @@
       "id": "merge.sql-function-inline",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "SQL function inlining",
       "where": [
@@ -2588,7 +3124,10 @@
       "id": "win.frame-optimize",
       "support": {
         "15": "none",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "optimize_window_clauses (SupportRequestOptimizeWindowClause)",
       "where": [
@@ -2605,7 +3144,10 @@
       "id": "phys.hash-skew",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "hash join skew optimization",
       "where": [
@@ -2621,7 +3163,10 @@
       "id": "join.inner-unique",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "inner_unique join flag",
       "where": [
@@ -2639,7 +3184,10 @@
       "id": "sort.ordered-append",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "ordered Append over partitions",
       "where": [
@@ -2656,7 +3204,10 @@
       "id": "pred.security-barrier",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "security_barrier / leakproof qual ordering",
       "where": [
@@ -2674,7 +3225,10 @@
       "id": "cost.support-functions",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "planner support functions",
       "where": [
@@ -2694,7 +3248,10 @@
       "id": "phys.materialize-inner",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "name": "Material node for rescanned inners",
       "where": [
@@ -2711,7 +3268,10 @@
       "id": "access.remote-pushdown",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "where": [
         "contrib/postgres_fdw/postgres_fdw.c:postgresGetForeignUpperPaths",
@@ -2724,7 +3284,10 @@
       "id": "access.agg-pushdown",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "where": [
         "contrib/postgres_fdw/postgres_fdw.c:foreign_grouping_ok"
@@ -2736,7 +3299,10 @@
       "id": "setop.union-streaming",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "where": [
         "src/backend/optimizer/prep/prepjointree.c:flatten_simple_union_all",
@@ -2749,7 +3315,10 @@
       "id": "access.fulltext",
       "support": {
         "15": "partial",
-        "16": "partial"
+        "16": "partial",
+        "17": "partial",
+        "18": "partial",
+        "19": "partial"
       },
       "where": [
         "src/backend/utils/adt/tsginidx.c:gin_extract_tsquery",
@@ -2762,7 +3331,10 @@
       "id": "subq.sj-firstmatch",
       "support": {
         "15": "full",
-        "16": "full"
+        "16": "full",
+        "17": "full",
+        "18": "full",
+        "19": "full"
       },
       "where": [
         "src/backend/executor/nodeNestloop.c:ExecNestLoop"
@@ -2774,7 +3346,10 @@
       "id": "subq.sj-loosescan",
       "support": {
         "15": "partial",
-        "16": "partial"
+        "16": "partial",
+        "17": "partial",
+        "18": "partial",
+        "19": "partial"
       },
       "where": [
         "src/backend/optimizer/util/pathnode.c:create_unique_path"
@@ -2786,7 +3361,10 @@
       "id": "subq.sj-materialization",
       "support": {
         "15": "partial",
-        "16": "partial"
+        "16": "partial",
+        "17": "partial",
+        "18": "partial",
+        "19": "partial"
       },
       "where": [
         "src/backend/optimizer/plan/subselect.c:build_subplan"
@@ -2798,7 +3376,10 @@
       "id": "access.derived-keys",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -2807,7 +3388,10 @@
       "id": "access.index-extensions",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -2816,7 +3400,10 @@
       "id": "access.row-group-reorder",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -2825,7 +3412,10 @@
       "id": "access.search-index",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -2834,7 +3424,10 @@
       "id": "agg.distinct-shared-state",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -2843,7 +3436,10 @@
       "id": "agg.domain-restriction",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -2852,7 +3448,10 @@
       "id": "agg.function-rewrite",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -2861,7 +3460,10 @@
       "id": "agg.groupby-top-key",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -2870,7 +3472,10 @@
       "id": "agg.limited-distinct",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -2879,7 +3484,10 @@
       "id": "agg.measures",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -2888,7 +3496,10 @@
       "id": "agg.merge-stacked",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -2897,7 +3508,10 @@
       "id": "agg.reduce-functions",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -2906,7 +3520,10 @@
       "id": "agg.scalar-aggregate-merge",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -2915,7 +3532,10 @@
       "id": "cost.index-dives",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -2924,7 +3544,10 @@
       "id": "cost.plan-choice",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -2933,7 +3556,10 @@
       "id": "expr.date-extract-range",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -2942,7 +3568,10 @@
       "id": "expr.decimal-reduce",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -2951,7 +3580,10 @@
       "id": "expr.gc-substitute",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -2960,7 +3592,10 @@
       "id": "expr.spatial-index",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -2969,7 +3604,10 @@
       "id": "graph.anonymous-chain-fuse",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
@@ -2978,7 +3616,10 @@
       "id": "graph.bfs-depth-reuse",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
@@ -2987,7 +3628,10 @@
       "id": "graph.cartesian-index-seek",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
@@ -2996,7 +3640,10 @@
       "id": "graph.collect-distinct",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
@@ -3005,7 +3652,10 @@
       "id": "graph.degree-lookup",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
@@ -3014,7 +3664,10 @@
       "id": "graph.delta-mxm",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
@@ -3023,7 +3676,10 @@
       "id": "graph.edge-bind-elide",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
@@ -3032,7 +3688,10 @@
       "id": "graph.edge-multiplicity-collapse",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
@@ -3041,7 +3700,10 @@
       "id": "graph.id-seek",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
@@ -3050,7 +3712,10 @@
       "id": "graph.into-vs-all-heuristic",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
@@ -3059,7 +3724,10 @@
       "id": "graph.label-scan-join",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
@@ -3068,7 +3736,10 @@
       "id": "graph.limit-before-count",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
@@ -3077,7 +3748,10 @@
       "id": "graph.merge-specialize",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
@@ -3086,7 +3760,10 @@
       "id": "graph.multi-label-scan",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
@@ -3095,7 +3772,10 @@
       "id": "graph.optional-traverse-fuse",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
@@ -3104,7 +3784,10 @@
       "id": "graph.path-mat-elide",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
@@ -3113,7 +3796,10 @@
       "id": "graph.qpp-boundary-predicates",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
@@ -3122,7 +3808,10 @@
       "id": "graph.qpp-to-varexpand",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
@@ -3131,7 +3820,10 @@
       "id": "graph.redundant-label-check",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
@@ -3140,7 +3832,10 @@
       "id": "graph.selective-path-nfa",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
@@ -3149,7 +3844,10 @@
       "id": "graph.shortest-fixed-length",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
@@ -3158,7 +3856,10 @@
       "id": "graph.split-trail",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
@@ -3167,7 +3868,10 @@
       "id": "graph.tx-batching",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
@@ -3176,7 +3880,10 @@
       "id": "graph.undirected-union",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
@@ -3185,7 +3892,10 @@
       "id": "graph.varlen-anchor-promotion",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "Native Cypher pattern planning is outside the surveyed engine layer.",
       "verified": true
@@ -3194,7 +3904,10 @@
       "id": "join.const-table",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -3203,7 +3916,10 @@
       "id": "join.self-join-to-aggregate",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -3212,7 +3928,10 @@
       "id": "join.single-row-values",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -3221,7 +3940,10 @@
       "id": "mat.batch-rollup",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "The row concerns continuous workload materialization with a separate residual query.",
       "verified": true
@@ -3230,7 +3952,10 @@
       "id": "mat.lattice-tiles",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -3239,7 +3964,10 @@
       "id": "mat.param-sink",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "The row concerns continuous workload materialization with a separate residual query.",
       "verified": true
@@ -3248,7 +3976,10 @@
       "id": "mat.residual-agg-factor",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "The row concerns continuous workload materialization with a separate residual query.",
       "verified": true
@@ -3257,7 +3988,10 @@
       "id": "mat.scan-reuse-union",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -3266,7 +4000,10 @@
       "id": "mat.sink-coalesce",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "The row concerns continuous workload materialization with a separate residual query.",
       "verified": true
@@ -3275,7 +4012,10 @@
       "id": "mat.stream-semijoin",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "The row concerns continuous workload materialization with a separate residual query.",
       "verified": true
@@ -3284,7 +4024,10 @@
       "id": "order.graph-simplify",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -3293,7 +4036,10 @@
       "id": "phys.asof-join",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -3302,7 +4048,10 @@
       "id": "phys.async-udf",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -3311,7 +4060,10 @@
       "id": "phys.compressed-materialization",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -3320,7 +4072,10 @@
       "id": "phys.deadlock-breakup",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -3329,7 +4084,10 @@
       "id": "phys.inequality-join",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -3338,7 +4096,10 @@
       "id": "phys.multiple-input",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -3347,7 +4108,10 @@
       "id": "phys.perfect-hash-agg",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -3356,7 +4120,10 @@
       "id": "phys.perfect-hash-join",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -3365,7 +4132,10 @@
       "id": "phys.secondary-engine",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -3374,7 +4144,10 @@
       "id": "phys.stats-range-partitioning",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -3383,7 +4156,10 @@
       "id": "proj.cached-properties",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -3392,7 +4168,10 @@
       "id": "proj.nested-field-prune",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -3401,7 +4180,10 @@
       "id": "rec.invariant-build-side",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -3410,7 +4192,10 @@
       "id": "rec.key-state-join",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -3419,7 +4204,10 @@
       "id": "rec.schema-shape-reduce",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -3428,7 +4216,10 @@
       "id": "setop.join-distribute",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -3437,7 +4228,10 @@
       "id": "setop.to-filter",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -3446,7 +4240,10 @@
       "id": "sort.interesting-orders-fsm",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -3455,7 +4252,10 @@
       "id": "stream.append-only-promotion",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
@@ -3464,7 +4264,10 @@
       "id": "stream.changelog-normalize-pushdown",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
@@ -3473,7 +4276,10 @@
       "id": "stream.duplicate-changes",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
@@ -3482,7 +4288,10 @@
       "id": "stream.early-late-fire",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
@@ -3491,7 +4300,10 @@
       "id": "stream.join-state-layout",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
@@ -3500,7 +4312,10 @@
       "id": "stream.ndu-resolve",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
@@ -3509,7 +4324,10 @@
       "id": "stream.temporal-sort",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
@@ -3518,7 +4336,10 @@
       "id": "stream.window-tvf-fusion",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
@@ -3527,7 +4348,10 @@
       "id": "subq.batched-apply",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -3536,7 +4360,10 @@
       "id": "subq.checked-output",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -3545,7 +4372,10 @@
       "id": "subq.correlate-topn-to-rank",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -3554,7 +4384,10 @@
       "id": "subq.delim-elim",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -3563,7 +4396,10 @@
       "id": "subq.in-to-exists",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -3572,7 +4408,10 @@
       "id": "subq.mark-join",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -3581,7 +4420,10 @@
       "id": "subq.mat-vs-exists",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -3590,7 +4432,10 @@
       "id": "subq.or-apply-multiplexer",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -3599,7 +4444,10 @@
       "id": "subq.sj-dupsweedout",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -3608,7 +4456,10 @@
       "id": "subq.sj-table-pullout",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -3617,7 +4468,10 @@
       "id": "subq.table-to-derived",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -3626,7 +4480,10 @@
       "id": "subq.unnest-uncollect",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -3635,7 +4492,10 @@
       "id": "win.join-pushdown",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -3644,7 +4504,10 @@
       "id": "win.row-number-virtual-column",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -3653,7 +4516,10 @@
       "id": "win.sum-to-sum0",
       "support": {
         "15": "none",
-        "16": "none"
+        "16": "none",
+        "17": "none",
+        "18": "none",
+        "19": "none"
       },
       "summary": "No corresponding mechanism was identified in the planner and execution surfaces covered by the source audit.",
       "verified": true
@@ -3662,7 +4528,10 @@
       "id": "stream.skew-join-split",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
@@ -3671,7 +4540,10 @@
       "id": "stream.skew-agg-split",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
@@ -3680,7 +4552,10 @@
       "id": "stream.skew-salted-agg",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
@@ -3689,7 +4564,10 @@
       "id": "stream.skew-salted-join",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
@@ -3698,7 +4576,10 @@
       "id": "stream.skew-salted-distinct",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
@@ -3707,7 +4588,10 @@
       "id": "stream.skew-salted-minibatch",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
@@ -3716,7 +4600,10 @@
       "id": "stream.noop-update-filter",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
@@ -3725,7 +4612,10 @@
       "id": "stream.join-state-prune",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
@@ -3734,7 +4624,10 @@
       "id": "stream.interval-join-convert",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
@@ -3743,7 +4636,10 @@
       "id": "stream.dedup-append-fast",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
@@ -3752,7 +4648,10 @@
       "id": "stream.stat-join-order",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
@@ -3761,7 +4660,10 @@
       "id": "stream.stat-window-topn",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
@@ -3770,7 +4672,10 @@
       "id": "stream.stat-preagg-lookup",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
@@ -3779,7 +4684,10 @@
       "id": "stream.stat-join-ttl",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
@@ -3788,7 +4696,10 @@
       "id": "stream.stat-distinct-strategy",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
@@ -3797,7 +4708,10 @@
       "id": "stream.stat-mat-cut",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
@@ -3806,7 +4720,10 @@
       "id": "stream.multi-query-dag-fusion",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
@@ -3815,7 +4732,10 @@
       "id": "stream.nondet-time-rewrite",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
@@ -3824,7 +4744,10 @@
       "id": "stream.fk-join-and-upsert-align",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
@@ -3833,7 +4756,10 @@
       "id": "stream.monotonic-agg-collapse",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
@@ -3842,7 +4768,10 @@
       "id": "stream.stat-hybrid-rollup",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
@@ -3851,7 +4780,10 @@
       "id": "stream.param-sink-lift",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
@@ -3860,7 +4792,10 @@
       "id": "stream.subq-stream-lower",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
@@ -3869,7 +4804,10 @@
       "id": "stream.window-tvf-pane-share",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
@@ -3878,7 +4816,10 @@
       "id": "stream.anti-join-zero-count",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
@@ -3887,7 +4828,10 @@
       "id": "stream.union-distinct-dedup",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
@@ -3896,7 +4840,10 @@
       "id": "stream.or-join-to-union",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true
@@ -3905,7 +4852,10 @@
       "id": "stream.temporal-versioned-join",
       "support": {
         "15": "n/a",
-        "16": "n/a"
+        "16": "n/a",
+        "17": "n/a",
+        "18": "n/a",
+        "19": "n/a"
       },
       "summary": "SQL changelog and watermark planning is outside the scope of this engine.",
       "verified": true

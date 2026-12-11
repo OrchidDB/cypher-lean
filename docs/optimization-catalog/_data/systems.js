@@ -1,5 +1,5 @@
 // Column order of the comparison matrix and pinned source revisions.
-// `key` matches research/<key>.json. Postgres is split into two columns (15, 16).
+// `key` matches research/<key>.json. Postgres is split into five columns (15, 16, 17, 18, 19).
 export default [
   { key: "cypher-lean", col: "cypher-lean", label: "cypher-lean", short: "ours", kind: ["graph", "relational", "streaming"],
     repo: "https://github.com/OrchidDB/cypher-lean", sha: "6445ad39362f97be53b9a615020880237af80fe2", ours: true },
@@ -9,6 +9,12 @@ export default [
     repo: "https://github.com/postgres/postgres", sha: "de5888ecb8944efc667c66f2144448dd0741536f" },
   { key: "postgres", col: "postgres-16", version: "16", label: "PG 16", kind: ["relational"],
     repo: "https://github.com/postgres/postgres", sha: "af15ae2b8bdc252d86d967276f68e06632d28f2d" },
+  { key: "postgres", col: "postgres-17", version: "17", label: "PG 17", kind: ["relational"],
+    repo: "https://github.com/postgres/postgres", sha: "07ab5b7d7329c940275027506b9e873d8c140a59" },
+  { key: "postgres", col: "postgres-18", version: "18", label: "PG 18", kind: ["relational"],
+    repo: "https://github.com/postgres/postgres", sha: "e665c36737d70299479407488f5b14d48113ef7b" },
+  { key: "postgres", col: "postgres-19", version: "19", label: "PG 19", kind: ["relational"],
+    repo: "https://github.com/postgres/postgres", sha: "7679ce2bedbd4565c1d8c3aefa2ed3610d905a01" },
   { key: "mysql", col: "mysql", label: "MySQL", kind: ["relational"],
     repo: "https://github.com/mysql/mysql-server", sha: "4573da3722ad8cb3395b032b06f990226dd2db4d" },
   { key: "duckdb", col: "duckdb", label: "DuckDB", kind: ["relational"],
