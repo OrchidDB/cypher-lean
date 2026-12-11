@@ -124,17 +124,23 @@ def load_data(fluree_tsv: str, orchid_tsv: str | None, flink_tsv: str | None = N
     if orchid_tsv and orchid_tsv != "-":
         with open(orchid_tsv) as f:
             for r in csv.DictReader(f, delimiter="\t"):
-                cells[("orchiddb", int(r["clients"]))] = (float(r["qmph_median"]), r["accepted"] == "yes")
+                q = float(r.get("qmph_median") or r["qmph"])
+                ok = r.get("accepted", "yes") == "yes"
+                cells[("orchiddb", int(r["clients"]))] = (q, ok)
     if flink_tsv and flink_tsv != "-":
         with open(flink_tsv) as f:
             for r in csv.DictReader(f, delimiter="\t"):
-                cells[("orchiddb_flink", int(r["clients"]))] = (float(r["qmph_median"]), r["accepted"] == "yes")
+                q = float(r.get("qmph_median") or r["qmph"])
+                ok = r.get("accepted", "yes") == "yes"
+                cells[("orchiddb_flink", int(r["clients"]))] = (q, ok)
     if flink_128_tsv and flink_128_tsv != "-":
         with open(flink_128_tsv) as f:
             for r in csv.DictReader(f, delimiter="\t"):
                 c = int(r["clients"])
                 if c in CLIENTS:
-                    cells[("orchiddb_flink_128", c)] = (float(r["qmph_median"]), r["accepted"] == "yes")
+                    q = float(r.get("qmph_median") or r["qmph"])
+                    ok = r.get("accepted", "yes") == "yes"
+                    cells[("orchiddb_flink_128", c)] = (q, ok)
     return cells
 
 
@@ -258,7 +264,7 @@ def render(cells, out_svg: str, out_png: str):
     has_128 = any(e == "orchiddb_flink_128" for (e, _) in cells)
     has_flink = any(e == "orchiddb_flink" for (e, _) in cells)
     if has_128:
-        subtitle = "OrchidDB on m7a.32xlarge (128 vCPU) · Fluree &amp; others on m7a.8xlarge (32 vCPU) · verbatim cypher-lean SQL"
+        subtitle = "OrchidDB on c7a.metal-48xl (192 physical cores) · Fluree &amp; others on m7a.8xlarge (32 vCPU) · verbatim cypher-lean SQL"
     elif has_flink:
         subtitle = "m7a.8xlarge (32 vCPU) · separate driver host · same data &amp; queries · verbatim cypher-lean SQL"
     else:

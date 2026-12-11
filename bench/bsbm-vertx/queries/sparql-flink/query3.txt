@@ -2,10 +2,8 @@ SELECT
   "t0_0"."nr" AS "product",
   "t0_0"."label" AS "label"
 FROM
-  "product" AS "t0_0"
-  INNER JOIN "producttypeproduct" AS "t0_1" ON ("t0_0"."nr" = "t0_1"."product")
-  INNER JOIN "productfeatureproduct" AS "t0_2" ON ("t0_0"."nr" = "t0_2"."product") AND ("t0_1"."product" = "t0_2"."product")
-  LEFT OUTER JOIN "productfeatureproduct" AS "t0_3" ON (((((((((((("t0_0"."nr" = "t0_3"."product") AND ("t0_3"."productfeature" = $$@ProductFeature2@$$)) AND ("t0_0"."nr" = "t0_1"."product")) AND ("t0_1"."producttype" = "t0_1"."producttype")) AND ("t0_1"."producttype" = $$@ProductType@$$)) AND ("t0_0"."nr" = "t0_2"."product")) AND ("t0_2"."productfeature" = "t0_2"."productfeature")) AND ("t0_2"."productfeature" = $$@ProductFeature1@$$)) AND ("t0_0"."propertynum1" > $$@x@$$)) AND ("t0_0"."propertynum3" < $$@y@$$)) AND ("t0_1"."producttype" = $$@ProductType@$$)) AND ("t0_2"."productfeature" = $$@ProductFeature1@$$))
-WHERE (NOT ("t0_3"."productfeature" IS NOT NULL)) AND ("t0_1"."producttype" = $$@ProductType@$$) AND ("t0_2"."productfeature" = $$@ProductFeature1@$$) AND ("t0_0"."propertynum1" > $$@x@$$) AND ("t0_0"."propertynum3" < $$@y@$$)
+  "bsbm_mat_product_type_feat" AS "t0_0"
+  LEFT OUTER JOIN "bsbm_mat_product_type_feat" AS "t0_1" ON (((((("t0_1"."producttype" = $$@ProductType@$$) AND (("t0_1"."productfeature" = $$@ProductFeature2@$$) AND ("t0_1"."nr" = "t0_0"."nr"))) AND ("t0_0"."producttype" = $$@ProductType@$$)) AND ("t0_0"."productfeature" = $$@ProductFeature1@$$)) AND ("t0_0"."propertynum1" > $$@x@$$)) AND ("t0_0"."propertynum3" < $$@y@$$))
+WHERE (NOT ("t0_1"."label" IS NOT NULL)) AND ("t0_0"."producttype" = $$@ProductType@$$) AND ("t0_0"."productfeature" = $$@ProductFeature1@$$) AND ("t0_0"."propertynum1" > $$@x@$$) AND ("t0_0"."propertynum3" < $$@y@$$)
 ORDER BY 2 ASC NULLS LAST
 LIMIT 10

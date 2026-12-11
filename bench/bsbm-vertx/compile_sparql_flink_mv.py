@@ -19,6 +19,17 @@ DST_Q = REPO / "bench" / "bsbm-vertx" / "queries" / "sparql-flink"
 base_text = BASE_MAP.read_text()
 
 extra_nodes = """    (map
+      (label "MatProductTypeFeat")
+      (table "bsbm_mat_product_type_feat")
+      (key (list "nr" "producttype" "productfeature"))
+      (properties (list
+        (list "nr" "nr") (list "productTypeId" "producttype") (list "productFeatureId" "productfeature")
+        (list "label" "label") (list "productPropertyNumeric1" "propertynum1")
+        (list "productPropertyNumeric2" "propertynum2") (list "productPropertyNumeric3" "propertynum3")
+        (list "productPropertyTextual1" "propertytex1")
+      ))
+    )
+    (map
       (label "MatProductDetail")
       (table "bsbm_mat_product_detail")
       (key (list "nr" "feature_nr"))
@@ -75,7 +86,17 @@ extra_nodes = """    (map
     )
 """
 
-extra_tables = """    (map (name "bsbm_mat_product_detail") (columns (list
+extra_tables = """    (map (name "bsbm_mat_product_type_feat") (columns (list
+      (map (name "nr") (type "int64") (nullable false))
+      (map (name "producttype") (type "int64") (nullable false))
+      (map (name "productfeature") (type "int64") (nullable false))
+      (map (name "label") (type "text") (nullable false))
+      (map (name "propertynum1") (type "int64") (nullable false))
+      (map (name "propertynum2") (type "int64") (nullable false))
+      (map (name "propertynum3") (type "int64") (nullable true))
+      (map (name "propertytex1") (type "text") (nullable true))
+    )) (primaryKey (list "nr" "producttype" "productfeature")))
+    (map (name "bsbm_mat_product_detail") (columns (list
       (map (name "nr") (type "int64") (nullable false))
       (map (name "feature_nr") (type "int64") (nullable false))
       (map (name "label") (type "text") (nullable false))
@@ -150,6 +171,27 @@ for f in SRC_Q.iterdir():
         shutil.copy2(f, DST_Q / f.name)
 
 SPARQL_MV_QUERIES = {
+    "query1": (
+        """PREFIX mv: <http://orchiddb.io/mv/>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+SELECT ?product ?label
+WHERE {
+  ?m1 rdf:type mv:MatProductTypeFeat .
+  ?m1 mv:productTypeId 111001 .
+  ?m1 mv:productFeatureId 111002 .
+  ?m1 mv:productPropertyNumeric1 ?v1 .
+  FILTER (?v1 > 111008)
+  ?m1 mv:nr ?product .
+  ?m1 mv:label ?label .
+  ?m2 rdf:type mv:MatProductTypeFeat .
+  ?m2 mv:productTypeId 111001 .
+  ?m2 mv:productFeatureId 111003 .
+  ?m2 mv:nr ?product .
+}
+ORDER BY ?label
+LIMIT 10""",
+        [("111001", "$$@ProductType@$$"), ("111002", "$$@ProductFeature1@$$"), ("111003", "$$@ProductFeature2@$$"), ("111008", "$$@x@$$")],
+    ),
     "query2": (
         """PREFIX mv: <http://orchiddb.io/mv/>
 PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
@@ -172,6 +214,71 @@ WHERE {
   OPTIONAL { ?m mv:productPropertyNumeric4 ?propertyNumeric4 }
 }""",
         [("111005", "$$@ProductXYZ@$$")],
+    ),
+    "query3": (
+        """PREFIX mv: <http://orchiddb.io/mv/>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+SELECT ?product ?label
+WHERE {
+  ?m1 rdf:type mv:MatProductTypeFeat .
+  ?m1 mv:productTypeId 111001 .
+  ?m1 mv:productFeatureId 111002 .
+  ?m1 mv:productPropertyNumeric1 ?p1 .
+  FILTER (?p1 > 111008)
+  ?m1 mv:productPropertyNumeric3 ?p3 .
+  FILTER (?p3 < 111009)
+  ?m1 mv:nr ?product .
+  ?m1 mv:label ?label .
+  OPTIONAL {
+    ?m2 rdf:type mv:MatProductTypeFeat .
+    ?m2 mv:productTypeId 111001 .
+    ?m2 mv:productFeatureId 111003 .
+    ?m2 mv:nr ?product .
+    ?m2 mv:label ?testVar .
+  }
+  FILTER (!bound(?testVar))
+}
+ORDER BY ?label
+LIMIT 10""",
+        [("111001", "$$@ProductType@$$"), ("111002", "$$@ProductFeature1@$$"), ("111003", "$$@ProductFeature2@$$"), ("111008", "$$@x@$$"), ("111009", "$$@y@$$")],
+    ),
+    "query4": (
+        """PREFIX mv: <http://orchiddb.io/mv/>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+SELECT DISTINCT ?product ?label ?propertyTextual
+WHERE {
+  {
+    ?m1 rdf:type mv:MatProductTypeFeat .
+    ?m1 mv:productTypeId 111001 .
+    ?m1 mv:productFeatureId 111002 .
+    ?m1 mv:productPropertyNumeric1 ?p1 .
+    FILTER (?p1 > 111008)
+    ?m1 mv:nr ?product .
+    ?m1 mv:label ?label .
+    ?m1 mv:productPropertyTextual1 ?propertyTextual .
+    ?m2 rdf:type mv:MatProductTypeFeat .
+    ?m2 mv:productTypeId 111001 .
+    ?m2 mv:productFeatureId 111003 .
+    ?m2 mv:nr ?product .
+  } UNION {
+    ?m1 rdf:type mv:MatProductTypeFeat .
+    ?m1 mv:productTypeId 111001 .
+    ?m1 mv:productFeatureId 111002 .
+    ?m1 mv:productPropertyNumeric2 ?p2 .
+    FILTER (?p2 > 111009)
+    ?m1 mv:nr ?product .
+    ?m1 mv:label ?label .
+    ?m1 mv:productPropertyTextual1 ?propertyTextual .
+    ?m2 rdf:type mv:MatProductTypeFeat .
+    ?m2 mv:productTypeId 111001 .
+    ?m2 mv:productFeatureId 111004 .
+    ?m2 mv:nr ?product .
+  }
+}
+ORDER BY ?label
+OFFSET 5
+LIMIT 10""",
+        [("111001", "$$@ProductType@$$"), ("111002", "$$@ProductFeature1@$$"), ("111003", "$$@ProductFeature2@$$"), ("111004", "$$@ProductFeature3@$$"), ("111008", "$$@x@$$"), ("111009", "$$@y@$$")],
     ),
     "query5": (
         """PREFIX mv: <http://orchiddb.io/mv/>

@@ -85,6 +85,17 @@
       ))
     )
     (map
+      (label "MatProductTypeFeat")
+      (table "bsbm_mat_product_type_feat")
+      (key (list "nr" "producttype" "productfeature"))
+      (properties (list
+        (list "nr" "nr") (list "productTypeId" "producttype") (list "productFeatureId" "productfeature")
+        (list "label" "label") (list "productPropertyNumeric1" "propertynum1")
+        (list "productPropertyNumeric2" "propertynum2") (list "productPropertyNumeric3" "propertynum3")
+        (list "productPropertyTextual1" "propertytex1")
+      ))
+    )
+    (map
       (label "MatProductDetail")
       (table "bsbm_mat_product_detail")
       (key (list "nr" "feature_nr"))
@@ -311,6 +322,16 @@
       (map (name "publisher") (type "int64") (nullable true))
       (map (name "publishdate") (type "text") (nullable true))
     )) (primaryKey (list "nr")))
+    (map (name "bsbm_mat_product_type_feat") (columns (list
+      (map (name "nr") (type "int64") (nullable false))
+      (map (name "producttype") (type "int64") (nullable false))
+      (map (name "productfeature") (type "int64") (nullable false))
+      (map (name "label") (type "text") (nullable false))
+      (map (name "propertynum1") (type "int64") (nullable false))
+      (map (name "propertynum2") (type "int64") (nullable false))
+      (map (name "propertynum3") (type "int64") (nullable true))
+      (map (name "propertytex1") (type "text") (nullable true))
+    )) (primaryKey (list "nr" "producttype" "productfeature")))
     (map (name "bsbm_mat_product_detail") (columns (list
       (map (name "nr") (type "int64") (nullable false))
       (map (name "feature_nr") (type "int64") (nullable false))

@@ -17,6 +17,12 @@ DST_Q = REPO / "bench" / "bsbm-vertx" / "queries" / "cypher-lean-flink"
 
 # 1. Verify all 4 materialized views compile cleanly to Flink SQL via `cypher-lean --unified cypher flink`
 FLINK_MVS = {
+    "bsbm_mat_product_type_feat": (
+        "MATCH (p:Product)-[:TYPE]->(pt:ProductType), (p)-[:FEATURE]->(pf:ProductFeature) "
+        "RETURN p.nr AS nr, pt.nr AS producttype, pf.nr AS productfeature, p.label AS label, "
+        "p.propertyNum1 AS propertynum1, p.propertyNum2 AS propertynum2, p.propertyNum3 AS propertynum3, "
+        "p.propertyTex1 AS propertytex1"
+    ),
     "bsbm_mat_product_detail": (
         "MATCH (p:Product)-[:PRODUCER]->(pr:Producer), (p)-[:FEATURE]->(f:ProductFeature) "
         "RETURN p.nr AS nr, f.nr AS feature_nr, p.label AS label, p.comment AS comment, "
@@ -65,6 +71,16 @@ for name, cypher in FLINK_MVS.items():
 base_text = BASE_MAP.read_text()
 
 extra_nodes = """    (map
+      (label "MatProductTypeFeat")
+      (table "bsbm_mat_product_type_feat")
+      (key (list "nr" "producttype" "productfeature"))
+      (properties (list
+        (list "nr" "nr") (list "productType" "producttype") (list "productFeature" "productfeature")
+        (list "label" "label") (list "propertyNum1" "propertynum1") (list "propertyNum2" "propertynum2")
+        (list "propertyNum3" "propertynum3") (list "propertyTex1" "propertytex1")
+      ))
+    )
+    (map
       (label "MatProductDetail")
       (table "bsbm_mat_product_detail")
       (key (list "nr" "feature_nr"))
@@ -129,7 +145,17 @@ extra_nodes = """    (map
     )
 """
 
-extra_tables = """    (map (name "bsbm_mat_product_detail") (columns (list
+extra_tables = """    (map (name "bsbm_mat_product_type_feat") (columns (list
+      (map (name "nr") (type "int64") (nullable false))
+      (map (name "producttype") (type "int64") (nullable false))
+      (map (name "productfeature") (type "int64") (nullable false))
+      (map (name "label") (type "text") (nullable false))
+      (map (name "propertynum1") (type "int64") (nullable false))
+      (map (name "propertynum2") (type "int64") (nullable false))
+      (map (name "propertynum3") (type "int64") (nullable true))
+      (map (name "propertytex1") (type "text") (nullable true))
+    )) (primaryKey (list "nr" "producttype" "productfeature")))
+    (map (name "bsbm_mat_product_detail") (columns (list
       (map (name "nr") (type "int64") (nullable false))
       (map (name "feature_nr") (type "int64") (nullable false))
       (map (name "label") (type "text") (nullable true))
@@ -214,6 +240,15 @@ for f in SRC_Q.iterdir():
         shutil.copy2(f, DST_Q / f.name)
 
 MV_QUERIES = {
+    "query1": (
+        """MATCH (m:MatProductTypeFeat {productType: 111001, productFeature: 111002})
+WHERE m.propertyNum1 > 111008
+  AND EXISTS { MATCH (m2:MatProductTypeFeat {productType: 111001, productFeature: 111003, nr: m.nr}) }
+RETURN m.nr AS product, m.label AS label
+ORDER BY m.label
+LIMIT 10""",
+        [("111001", "$$@ProductType@$$"), ("111002", "$$@ProductFeature1@$$"), ("111003", "$$@ProductFeature2@$$"), ("111008", "$$@x@$$")],
+    ),
     "query2": (
         """MATCH (m:MatProductDetail {nr: 111111})
 RETURN m.label AS label, m.comment AS comment, m.producerLabel AS producer,
@@ -222,6 +257,25 @@ RETURN m.label AS label, m.comment AS comment, m.producerLabel AS producer,
        m.propertyNum1 AS propertyNumeric1, m.propertyNum2 AS propertyNumeric2,
        m.propertyTex4 AS propertyTextual4, m.propertyTex5 AS propertyTextual5, m.propertyNum4 AS propertyNumeric4""",
         [("111111", "$$@ProductXYZ@$$")],
+    ),
+    "query3": (
+        """MATCH (m:MatProductTypeFeat {productType: 111001, productFeature: 111002})
+WHERE m.propertyNum1 > 111008 AND m.propertyNum3 < 111009
+  AND NOT EXISTS { MATCH (m2:MatProductTypeFeat {productType: 111001, productFeature: 111003, nr: m.nr}) }
+RETURN m.nr AS product, m.label AS label
+ORDER BY m.label
+LIMIT 10""",
+        [("111001", "$$@ProductType@$$"), ("111002", "$$@ProductFeature1@$$"), ("111003", "$$@ProductFeature2@$$"), ("111008", "$$@x@$$"), ("111009", "$$@y@$$")],
+    ),
+    "query4": (
+        """MATCH (m:MatProductTypeFeat {productType: 111001, productFeature: 111002})
+WHERE (m.propertyNum1 > 111008 AND EXISTS { MATCH (m2:MatProductTypeFeat {productType: 111001, productFeature: 111003, nr: m.nr}) })
+   OR (m.propertyNum2 > 111009 AND EXISTS { MATCH (m3:MatProductTypeFeat {productType: 111001, productFeature: 111004, nr: m.nr}) })
+RETURN m.nr AS product, m.label AS label, m.propertyTex1 AS propertyTextual
+ORDER BY m.label
+SKIP 5
+LIMIT 10""",
+        [("111001", "$$@ProductType@$$"), ("111002", "$$@ProductFeature1@$$"), ("111003", "$$@ProductFeature2@$$"), ("111004", "$$@ProductFeature3@$$"), ("111008", "$$@x@$$"), ("111009", "$$@y@$$")],
     ),
     "query5": (
         """MATCH (m:MatSimilarProduct {srcNr: 111111})

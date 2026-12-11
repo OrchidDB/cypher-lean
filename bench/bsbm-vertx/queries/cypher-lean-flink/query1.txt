@@ -1,17 +1,10 @@
-SELECT DISTINCT
-  "t0_1"."nr" AS "product",
-  "t0_1"."label" AS "label"
+SELECT _o."product", _o."label"
+FROM (SELECT
+  "t0_0"."nr" AS "product",
+  "t0_0"."label" AS "label"
 FROM
-  "producttypeproduct" AS "t0_0"
-  INNER JOIN "product" AS "t0_1" ON ("t0_0"."product" = "t0_1"."nr")
-WHERE ("t0_0"."producttype" = $$@ProductType@$$) AND ("t0_0"."producttype" = $$@ProductType@$$) AND ("t0_1"."propertynum1" > $$@x@$$) AND EXISTS (SELECT
-  1 AS "_"
-FROM
-  "productfeatureproduct" AS "t1_0"
-WHERE ("t1_0"."productfeature" = $$@ProductFeature2@$$) AND ("t0_1"."nr" = "t1_0"."product")) AND EXISTS (SELECT
-  1 AS "_"
-FROM
-  "productfeatureproduct" AS "t1_0"
-WHERE ("t1_0"."productfeature" = $$@ProductFeature1@$$) AND ("t0_1"."nr" = "t1_0"."product"))
-ORDER BY 2 ASC NULLS LAST
+  "bsbm_mat_product_type_feat" AS "t0_0"
+  INNER JOIN "bsbm_mat_product_type_feat" AS "t0_1" ON ("t0_1"."nr" = "t0_0"."nr")
+WHERE ("t0_0"."producttype" = CAST($$@ProductType@$$ AS BIGINT)) AND ("t0_0"."productfeature" = CAST($$@ProductFeature1@$$ AS BIGINT)) AND ("t0_1"."producttype" = CAST($$@ProductType@$$ AS BIGINT)) AND ("t0_1"."productfeature" = CAST($$@ProductFeature2@$$ AS BIGINT)) AND ("t0_0"."propertynum1" > CAST($$@x@$$ AS BIGINT))) AS _o
+ORDER BY _o."label" COLLATE "C" ASC NULLS LAST
 LIMIT 10

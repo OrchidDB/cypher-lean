@@ -13,22 +13,18 @@ FROM
   "t0_0"."label" AS "label",
   "t0_0"."propertytex1" AS "propertyTextual"
 FROM
-  "product" AS "t0_0"
-  INNER JOIN "producttypeproduct" AS "t0_1" ON ("t0_0"."nr" = "t0_1"."product")
-  INNER JOIN "productfeatureproduct" AS "t0_2" ON ("t0_0"."nr" = "t0_2"."product") AND ("t0_1"."product" = "t0_2"."product")
-  INNER JOIN "productfeatureproduct" AS "t0_3" ON ("t0_0"."nr" = "t0_3"."product") AND ("t0_1"."product" = "t0_3"."product") AND ("t0_2"."product" = "t0_3"."product")
-WHERE ("t0_1"."producttype" = $$@ProductType@$$) AND ("t0_2"."productfeature" = $$@ProductFeature1@$$) AND ("t0_3"."productfeature" = $$@ProductFeature2@$$) AND ("t0_0"."propertynum1" > $$@x@$$))
+  "bsbm_mat_product_type_feat" AS "t0_0"
+  INNER JOIN "bsbm_mat_product_type_feat" AS "t0_1" ON ("t0_1"."nr" = "t0_0"."nr")
+WHERE ("t0_0"."producttype" = $$@ProductType@$$) AND ("t0_0"."productfeature" = $$@ProductFeature1@$$) AND ("t0_1"."producttype" = $$@ProductType@$$) AND ("t0_1"."productfeature" = $$@ProductFeature2@$$) AND ("t0_0"."propertynum1" > $$@x@$$))
 UNION ALL
 (SELECT
   "t0_0"."nr" AS "product",
   "t0_0"."label" AS "label",
   "t0_0"."propertytex1" AS "propertyTextual"
 FROM
-  "product" AS "t0_0"
-  INNER JOIN "producttypeproduct" AS "t0_1" ON ("t0_0"."nr" = "t0_1"."product")
-  INNER JOIN "productfeatureproduct" AS "t0_2" ON ("t0_0"."nr" = "t0_2"."product") AND ("t0_1"."product" = "t0_2"."product")
-  INNER JOIN "productfeatureproduct" AS "t0_3" ON ("t0_0"."nr" = "t0_3"."product") AND ("t0_1"."product" = "t0_3"."product") AND ("t0_2"."product" = "t0_3"."product")
-WHERE ("t0_1"."producttype" = $$@ProductType@$$) AND ("t0_2"."productfeature" = $$@ProductFeature1@$$) AND ("t0_3"."productfeature" = $$@ProductFeature3@$$) AND ("t0_0"."propertynum2" > $$@y@$$))) AS "t0_0") AS "t0_0"
+  "bsbm_mat_product_type_feat" AS "t0_0"
+  INNER JOIN "bsbm_mat_product_type_feat" AS "t0_1" ON ("t0_1"."nr" = "t0_0"."nr")
+WHERE ("t0_0"."producttype" = $$@ProductType@$$) AND ("t0_0"."productfeature" = $$@ProductFeature1@$$) AND ("t0_1"."producttype" = $$@ProductType@$$) AND ("t0_1"."productfeature" = $$@ProductFeature3@$$) AND ("t0_0"."propertynum2" > $$@y@$$))) AS "t0_0") AS "t0_0"
 ORDER BY 2 ASC NULLS LAST
 LIMIT 10
 OFFSET 5
