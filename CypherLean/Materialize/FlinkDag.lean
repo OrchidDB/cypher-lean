@@ -699,6 +699,10 @@ structure MultiSplitConfig where
   `integer[]` array narrowing, and wide non-filter `text` column splitting for `ORDER BY ... LIMIT K`
   queries over array-membership predicates (e.g. BSBM Q1/Q3/Q4). -/
   invertOrderIndex : Bool := false
+  /-- Cost-model fanout budget for promoting 1-key `invertOrderIndex` to a 2-key composite
+  covering Index-Only table `(key1, key2, ordCol, pk) INCLUDE (...)` (`0` = disabled; e.g. `100`
+  enables composite `(producttype, productfeature, label, nr)` when `fanout1 * fanout2 <= 100`). -/
+  maxCompositeInvertFanout : Nat := 0
   exactTemporalJoins : Bool := false
   requireBenefit : Bool := false
   minAggregateRows : Nat := 0
@@ -2370,6 +2374,33 @@ def compileMultiQuery (cfg : MultiSplitConfig) (m : Mapping) (queries : List Sql
                 let int4ArrCols : List String :=
                   coreColNames.filter fun c =>
                     (cs.sink.columns.find? (·.name == c)).any fun col => col.type == .list .int64
+                -- Check whether a second top-level array-overlap column qualifies for a 2-key composite
+                -- covering Index-Only table `(valCol, valCol2, ordCol, pkCol)` within `maxCompositeInvertFanout`.
+                let secondKey? : Option (String × String × String × String) :=
+                  if cfg.maxCompositeInvertFanout == 0 then none
+                  else
+                    int4ArrCols.findSome? fun c2 =>
+                      let allHaveTopOverlap := qIdxs.all fun qi =>
+                        match qs[qi]? with
+                        | some (_, Sql.Select.mk _ _ _ fs _ _ _ _) =>
+                          (fs.flatMap splitConjuncts).any fun f =>
+                            match extractArrOverlap f with
+                            | some (c, _) => c == c2
+                            | none => false
+                        | _ => false
+                      if !allHaveTopOverlap then none
+                      else match findArrayAggSource c2 cs.plan with
+                      | none => none
+                      | some (bt2, fk2, v2) =>
+                        let f1 : Float := match stats.colMultiplicity? m bridgeTbl fkCol with
+                          | some (avgM, _) => avgM
+                          | none => 1.0
+                        let f2 : Float := match stats.colMultiplicity? m bt2 fk2 with
+                          | some (avgM, _) => avgM
+                          | none => 1.0
+                        if f1 * f2 <= cfg.maxCompositeInvertFanout.toFloat then
+                          some (c2, bt2, fk2, v2)
+                        else none
                 let invIdx := ss.size
                 let invTbl := s!"{cfg.sinkPrefix}{invIdx}"
                 let (valTy, _) := lookupColSchema m bridgeTbl valCol
@@ -2378,33 +2409,58 @@ def compileMultiQuery (cfg : MultiSplitConfig) (m : Mapping) (queries : List Sql
                     if int4ArrCols.contains c then { col with sqlType := some "integer[]" }
                     else if c == ordCol then { col with nullable := false }
                     else col
-                let invCols : List Column :=
-                  { name := valCol, type := valTy, nullable := false, sqlType := some "integer" } :: coreSpecs
+                let (invCols, invPk, invPlan) : List Column × List String × FlinkPlan :=
+                  match secondKey? with
+                  | some (_, bt2, fk2, v2) =>
+                    let (v2Ty, _) := lookupColSchema m bt2 v2
+                    let cols :=
+                      { name := valCol, type := valTy, nullable := false, sqlType := some "integer" } ::
+                      { name := v2, type := v2Ty, nullable := false, sqlType := some "integer" } :: coreSpecs
+                    let j1 : FlinkPlan :=
+                      .streamJoin false (.scan bridgeTbl) (.scan bt2)
+                        [.cmp .eq (.col 0 0 fkCol) (.col 0 1 fk2)]
+                        [(fkCol, fkCol), (valCol, valCol)]
+                        [(v2, v2)]
+                    let j2 : FlinkPlan :=
+                      .streamJoin false j1 cs.plan
+                        [.cmp .eq (.col 0 0 fkCol) (.col 0 1 pkCol)]
+                        [(valCol, valCol), (v2, v2)]
+                        (coreColNames.map fun c => (c, c))
+                    (cols, [valCol, v2, ordCol, pkCol], j2)
+                  | none =>
+                    let cols :=
+                      { name := valCol, type := valTy, nullable := false, sqlType := some "integer" } :: coreSpecs
+                    let j : FlinkPlan :=
+                      .streamJoin false (.scan bridgeTbl) cs.plan
+                        [.cmp .eq (.col 0 0 fkCol) (.col 0 1 pkCol)]
+                        [(valCol, valCol)]
+                        (coreColNames.map fun c => (c, c))
+                    (cols, [valCol, ordCol, pkCol], j)
                 let incCols : List String := coreColNames.filter fun c => c != ordCol && c != pkCol
-                let invPlan : FlinkPlan :=
-                  .streamJoin false (.scan bridgeTbl) cs.plan
-                    [.cmp .eq (.col 0 0 fkCol) (.col 0 1 pkCol)]
-                    [(valCol, valCol)]
-                    (coreColNames.map fun c => (c, c))
                 let invSink : SinkSpec := {
                   tableName := invTbl
                   columns := invCols
-                  primaryKey := [valCol, ordCol, pkCol]
+                  primaryKey := invPk
                   eventTimeCol := none
-                  changelog := .upsert [valCol, ordCol, pkCol]
-                  coveringIndexes := [(s!"idx_{invTbl}_cover", [valCol, ordCol, pkCol], incCols)]
+                  changelog := .upsert invPk
+                  coveringIndexes := [(s!"idx_{invTbl}_cover", invPk, incCols)]
                 }
                 let ss' := ss.push { plan := invPlan, sink := invSink }
                 let qs' := qIdxs.foldl (fun qsAcc qi =>
                   match qsAcc[qi]? with
                   | some (owner?, Sql.Select.mk false items [.item (.table _)] filters none ord off lim) =>
                     let flatF := filters.flatMap splitConjuncts
-                    let newFilters := flatF.map fun f =>
+                    let (newFiltersRev, _) := flatF.foldl (fun (acc, usedSecond) f =>
                       match extractArrOverlap f with
                       | some (c, arg) =>
-                        if c == arrKeyCol then Sql.Expr.cmp .eq (.col 0 0 valCol) arg
-                        else rewriteInt4Arr int4ArrCols f
-                      | none => rewriteInt4Arr int4ArrCols f
+                        if c == arrKeyCol then (Sql.Expr.cmp .eq (.col 0 0 valCol) arg :: acc, usedSecond)
+                        else match secondKey?, usedSecond with
+                        | some (c2, _, _, v2), false =>
+                          if c == c2 then (Sql.Expr.cmp .eq (.col 0 0 v2) arg :: acc, true)
+                          else (rewriteInt4Arr int4ArrCols f :: acc, usedSecond)
+                        | _, _ => (rewriteInt4Arr int4ArrCols f :: acc, usedSecond)
+                      | none => (rewriteInt4Arr int4ArrCols f :: acc, usedSecond)) ([], false)
+                    let newFilters := newFiltersRev.reverse
                     let extraItems := items.filter fun (e, _) =>
                       match e with
                       | .col 0 0 c => !coreColNames.contains c

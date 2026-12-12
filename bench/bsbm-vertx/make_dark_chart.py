@@ -22,7 +22,7 @@ FLINK_ACCENT = "#34d399"   # bright emerald green
 FLINK_128_ACCENT = "#fbbf24"  # bright amber-gold for 128 vCPU
 FONT = "font-family='-apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, Helvetica, Arial, sans-serif'"
 
-CLIENTS = [1, 4, 8, 16, 32, 64, 128]
+CLIENTS = [1, 4, 8, 16, 32, 64, 128, 192, 256]
 
 # engine key -> (display label, model shape)
 # model shapes match Fluree's dark homepage chart:
@@ -61,7 +61,7 @@ def fmt_tick(v: float) -> str:
 
 def nice_axis(top: float):
     target = top * 1.08
-    for step in (0.5e6, 1.0e6, 2.0e6, 2.5e6, 5.0e6, 10.0e6, 20.0e6):
+    for step in (0.5e6, 1.0e6, 2.0e6, 2.5e6, 5.0e6, 10.0e6, 20.0e6, 25.0e6, 30.0e6):
         n = math.ceil(target / step)
         if 4 <= n <= 7:
             hi = n * step

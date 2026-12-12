@@ -154,6 +154,7 @@ public class BsbmVertxBench {
     private static volatile boolean usePipeline = false;
     private static volatile boolean batchMix = false;
     private static volatile boolean skewRoute = false;
+    private static volatile int pipelineDepth = 1;
 
     /**
      * Rewrite Q1/Q3/Q4 calls based on runtime key cardinality (`typeCounts`, `featCounts`):
@@ -170,7 +171,7 @@ public class BsbmVertxBench {
         final String TYPE_COL = "t0_0.__arr_producttypeproduct_producttype";
         final String FEAT_WRAP = "coalesce(" + FEAT_COL + ", '{}'::bigint[])";
         final String TYPE_WRAP = "coalesce(" + TYPE_COL + ", '{}'::bigint[])";
-        int rBothHot = 0, rTypeFirst = 0, rFeatFirst = 0, rBothGin = 0;
+        int rBothHot = 0, rTypeFirst = 0, rFeatFirst = 0, rBothGin = 0, rInvFeat = 0, rInvType = 0;
         PreparedMix[] out = new PreparedMix[mixes.length];
         for (int m = 0; m < mixes.length; m++) {
             PreparedCall[] src = mixes[m].calls;
@@ -178,6 +179,56 @@ public class BsbmVertxBench {
             for (int i = 0; i < src.length; i++) {
                 PreparedCall c = src[i];
                 if ((c.queryNr == 1 || c.queryNr == 3 || c.queryNr == 4)
+                        && c.sql.contains("bsbm_mat_10") && c.sql.contains(".producttype = ")) {
+                    // Dual-key covering Index-Only Scan routing:
+                    // Pick whichever of `bsbm_mat_11` (productfeature, label, nr) or `bsbm_mat_10` (producttype, label, nr)
+                    // has fewer rows for this query's runtime keys!
+                    String sql = c.sql;
+                    if (c.queryNr == 1 && c.params.size() >= 4) {
+                        long pf1 = ((Number) c.params.getValue(1)).longValue();
+                        long pf2 = ((Number) c.params.getValue(2)).longValue();
+                        long pt  = ((Number) c.params.getValue(3)).longValue();
+                        long f1Cnt = featCounts.getOrDefault(pf1, 100L);
+                        long f2Cnt = featCounts.getOrDefault(pf2, 100L);
+                        long tCnt  = typeCounts.getOrDefault(pt, 500L);
+                        if (f1Cnt <= f2Cnt && f1Cnt < tCnt) {
+                            sql = sql.replace("bsbm_mat_10", "bsbm_mat_11")
+                                     .replace("(t0_0.__arr_productfeatureproduct_productfeature && ARRAY[$2]::integer[])", "(t0_0.productfeature = $2)")
+                                     .replace("(t0_0.producttype = $4)", "(t0_0.__arr_producttypeproduct_producttype && ARRAY[$4]::integer[])");
+                            rInvFeat++;
+                        } else if (f2Cnt < f1Cnt && f2Cnt < tCnt) {
+                            sql = sql.replace("bsbm_mat_10", "bsbm_mat_11")
+                                     .replace("(t0_0.__arr_productfeatureproduct_productfeature && ARRAY[$3]::integer[])", "(t0_0.productfeature = $3)")
+                                     .replace("(t0_0.producttype = $4)", "(t0_0.__arr_producttypeproduct_producttype && ARRAY[$4]::integer[])");
+                            rInvFeat++;
+                        } else {
+                            rInvType++;
+                        }
+                    } else if (c.queryNr == 3 && c.params.size() >= 6) {
+                        long pf1 = ((Number) c.params.getValue(2)).longValue();
+                        long pt  = ((Number) c.params.getValue(5)).longValue();
+                        if (featCounts.getOrDefault(pf1, 100L) < typeCounts.getOrDefault(pt, 500L)) {
+                            sql = sql.replace("bsbm_mat_10", "bsbm_mat_11")
+                                     .replace("(t0_0.__arr_productfeatureproduct_productfeature && ARRAY[$3]::integer[])", "(t0_0.productfeature = $3)")
+                                     .replace("(t0_0.producttype = $6)", "(t0_0.__arr_producttypeproduct_producttype && ARRAY[$6]::integer[])");
+                            rInvFeat++;
+                        } else {
+                            rInvType++;
+                        }
+                    } else if (c.queryNr == 4 && c.params.size() >= 6) {
+                        long pf1 = ((Number) c.params.getValue(0)).longValue();
+                        long pt  = ((Number) c.params.getValue(5)).longValue();
+                        if (featCounts.getOrDefault(pf1, 100L) < typeCounts.getOrDefault(pt, 500L)) {
+                            sql = sql.replace("bsbm_mat_10", "bsbm_mat_11")
+                                     .replace("(t1_0.__arr_productfeatureproduct_productfeature && ARRAY[$1]::integer[])", "(t1_0.productfeature = $1)")
+                                     .replace("(t1_0.producttype = $6)", "(t1_0.__arr_producttypeproduct_producttype && ARRAY[$6]::integer[])");
+                            rInvFeat++;
+                        } else {
+                            rInvType++;
+                        }
+                    }
+                    dst[i] = new PreparedCall(c.queryNr, sql, c.params);
+                } else if ((c.queryNr == 1 || c.queryNr == 3 || c.queryNr == 4)
                         && c.sql.contains(FEAT_COL) && c.sql.contains(TYPE_COL)) {
                     // Extract ProductType and positive ProductFeature parameter values
                     long ptId = -1, pf1Id = -1, pf2Id = -1;
@@ -230,8 +281,8 @@ public class BsbmVertxBench {
             }
             out[m] = new PreparedMix(dst);
         }
-        System.out.printf("Skew-routed Q1/Q3/Q4: bothGin=%d, featFirst=%d, typeFirst=%d, labelEarlyExit=%d%n",
-            rBothGin, rFeatFirst, rTypeFirst, rBothHot);
+        System.out.printf("Skew-routed Q1/Q3/Q4: invFeat=%d, invType=%d, bothGin=%d, featFirst=%d, typeFirst=%d, labelEarlyExit=%d%n",
+            rInvFeat, rInvType, rBothGin, rFeatFirst, rTypeFirst, rBothHot);
         return out;
     }
 
@@ -560,17 +611,32 @@ public class BsbmVertxBench {
             long[] queryCount,
             long[] queryNanos,
             long[] queryRows) {
-        int id = localCursor[0]++;
         if ((maxMixes > 0 && completedMixes[0] >= maxMixes) || (endNanos > 0 && System.nanoTime() >= endNanos)) {
             return Future.succeededFuture();
         }
-        PreparedMix mix = mixes[id % mixes.length];
-        return runMixPipelinedLocal(conn, mix, recordStats, queryCount, queryNanos, queryRows)
-            .compose(v -> {
-                completedMixes[0]++;
-                return runClientLoopPipelined(conn, mixes, localCursor, endNanos, maxMixes,
-                    recordStats, completedMixes, queryCount, queryNanos, queryRows);
-            });
+        int depth = (maxMixes > 0) ? Math.min(pipelineDepth, (int) (maxMixes - completedMixes[0])) : pipelineDepth;
+        if (depth <= 1) {
+            int id = localCursor[0]++;
+            PreparedMix mix = mixes[id % mixes.length];
+            return runMixPipelinedLocal(conn, mix, recordStats, queryCount, queryNanos, queryRows)
+                .compose(v -> {
+                    completedMixes[0]++;
+                    return runClientLoopPipelined(conn, mixes, localCursor, endNanos, maxMixes,
+                        recordStats, completedMixes, queryCount, queryNanos, queryRows);
+                });
+        }
+        List<Future<Void>> batchFuts = new ArrayList<>(depth);
+        for (int d = 0; d < depth; d++) {
+            int id = localCursor[0]++;
+            PreparedMix mix = mixes[id % mixes.length];
+            batchFuts.add(runMixPipelinedLocal(conn, mix, recordStats, queryCount, queryNanos, queryRows));
+        }
+        final int doneCount = depth;
+        return Future.all(batchFuts).compose(v -> {
+            completedMixes[0] += doneCount;
+            return runClientLoopPipelined(conn, mixes, localCursor, endNanos, maxMixes,
+                recordStats, completedMixes, queryCount, queryNanos, queryRows);
+        });
     }
 
     private static Future<Void> runStepLocal(
@@ -832,6 +898,7 @@ public class BsbmVertxBench {
                 case "--pipeline": usePipeline = true; break;
                 case "--batch-mix": batchMix = true; break;
                 case "--skew-route": skewRoute = true; break;
+                case "--pipeline-depth": pipelineDepth = Integer.parseInt(args[++i]); break;
                 default:
                     throw new IllegalArgumentException("Unknown arg: " + args[i]);
             }
@@ -863,7 +930,9 @@ public class BsbmVertxBench {
             .setPassword(password)
             .setCachePreparedStatements(true)
             .setPreparedStatementCacheMaxSize(256)
-            .setPipeliningLimit(32);
+            .setPipeliningLimit(Math.max(32, 16 * pipelineDepth))
+            .setSendBufferSize(262144)
+            .setReceiveBufferSize(262144);
 
         if (skewRoute) {
             Pool statsPool = PgBuilder.pool().connectingTo(connectOptions)

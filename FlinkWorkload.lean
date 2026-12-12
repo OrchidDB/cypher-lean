@@ -475,6 +475,7 @@ private def handleWorkload (raw : String) : Except String WireValue := do
     wireRollup := (cfgObj.getObjValAs? Bool "wireRollup").toOption.getD false
     compressBlobs := (cfgObj.getObjValAs? Bool "compressBlobs").toOption.getD false
     invertOrderIndex := (cfgObj.getObjValAs? Bool "invertOrderIndex").toOption.getD false
+    maxCompositeInvertFanout := (cfgObj.getObjValAs? Nat "maxCompositeInvertFanout").toOption.getD 0
     exactTemporalJoins := (cfgObj.getObjValAs? Bool "exactTemporalJoins").toOption.getD false
     requireBenefit := (cfgObj.getObjValAs? Bool "requireBenefit").toOption.getD false
     minAggregateRows := (cfgObj.getObjValAs? Nat "minAggregateRows").toOption.getD 0
