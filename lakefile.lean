@@ -11,6 +11,17 @@ package «cypher-lean» where
 
 lean_lib «CypherLean»
 
+target posix_net_fs.o pkg : System.FilePath := do
+  let oFile := pkg.buildDir / "c" / "posix_net_fs.o"
+  let srcJob ← inputTextFile <| pkg.dir / "c" / "posix_net_fs.c"
+  let weakArgs := #["-I", (← getLeanIncludeDir).toString]
+  buildO oFile srcJob weakArgs #["-fPIC", "-O2", "-Wall", "-Wextra"] "cc" getLeanTrace
+
+extern_lib libposix_net_fs pkg := do
+  let ffiO ← posix_net_fs.o.fetch
+  let name := nameToStaticLib "posix_net_fs"
+  buildStaticLib (pkg.staticLibDir / name) #[ffiO]
+
 @[default_target]
 lean_exe «cypher-lower» where
   root := `Main
@@ -39,3 +50,15 @@ lean_exe «stream-sql-tests» where
 
 lean_exe «unified-ir-tests» where
   root := `UnifiedIRTests
+
+lean_exe «dist-bsbm-bench» where
+  root := `DistBsbmBench
+
+lean_exe «dist-worker» where
+  root := `ClusterWorker
+
+lean_exe «dist-coord» where
+  root := `ClusterCoord
+
+lean_exe «single-posix-bench» where
+  root := `SingleNodeBench

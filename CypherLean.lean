@@ -168,6 +168,16 @@ import CypherLean.Materialize.StreamTraits
 import CypherLean.Materialize.MvRewrite
 import CypherLean.Materialize.MatProofs
 import CypherLean.StreamSql
+import CypherLean.Distributed.PhysPlan
+import CypherLean.Distributed.StreamExec
+import CypherLean.Distributed.Storage
+import CypherLean.Distributed.BTree
+import CypherLean.Distributed.GinIndex
+import CypherLean.Distributed.PosixFFI
+import CypherLean.Distributed.PosixBTree
+import CypherLean.Distributed.RoaringGin
+import CypherLean.Distributed.ColumnarStrip
+import CypherLean.Distributed.EndToEnd
 
 /-!
 # What is proved
