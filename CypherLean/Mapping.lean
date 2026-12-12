@@ -160,25 +160,140 @@ def CheckConstraint.col : CheckConstraint → String
   | .strNeq c _ => c
   | .strIn c _ => c
 
+/-- Kind of columnar, search, or range index declared on a physical table in `Mapping`.
+Used by `Cost.lean` (anchor selection, join ordering, `PREWHERE`/predicate scoring) and
+storage-aware rewrite passes without coupling `Sql.Select` to engine-specific operators. -/
+inductive ColumnarIndexKind where
+  | btree
+  | bkd
+  | inverted
+  | bloom
+  | ngramBloom
+  | bitmap
+  | fst
+  | zoneMap
+  | starTree
+  | vectorAnn
+  | custom
+  deriving Repr, DecidableEq
+
+wire_enum ColumnarIndexKind [btree, bkd, inverted, bloom, ngramBloom, bitmap, fst, zoneMap, starTree, vectorAnn, custom]
+
+/-- A single index or custom index method declared on a table in `Mapping`. -/
+structure ColumnarIndexSpec where
+  name : String
+  kind : ColumnarIndexKind
+  columns : List String
+  /-- Optional declarative pattern tag (e.g. `"fts_match"`, `"knn_l2"`) for `access.custom-index-method`. -/
+  pattern : Option String := none
+  deriving Repr, DecidableEq
+
+instance : ToWire ColumnarIndexSpec where
+  toWire idx := WireValue.mkObj
+    ([("name", toWire idx.name), ("kind", toWire idx.kind), ("columns", toWire idx.columns)] ++
+      (match idx.pattern with | some p => [("pattern", toWire p)] | none => []))
+
+instance : FromWire ColumnarIndexSpec where
+  fromWire? j := do
+    let name ← j.getObjValAs? String "name"
+    let kind ← j.getObjValAs? ColumnarIndexKind "kind"
+    let columns ← j.getObjValAs? (List String) "columns"
+    let pattern := (j.getObjValAs? (Option String) "pattern").toOption.join
+    pure { name, kind, columns, pattern }
+
+/-- Optional columnar, search, and physical-layout metadata attached to a `Table` in `Mapping`.
+Enables index-aware costing (BKD/range/inverted/Bloom/bitmap/FST/zone-map/ANN), sort-key prefix
+exploitation, shard colocation, `LowCardinality` dictionary awareness, and storage rollup routing. -/
+structure ColumnarMeta where
+  /-- Physical sorting/clustering key prefix (e.g. ClickHouse `ORDER BY`, Doris/StarRocks key). -/
+  sortKey : List String := []
+  /-- Partitioning columns (time/range/list partitioning). -/
+  partitionKey : List String := []
+  /-- Sharding/bucketing columns for colocated shard joins & local `GROUP BY`. -/
+  shardKey : List String := []
+  /-- Number of shards/buckets (must match across tables for colocation). -/
+  shardCount : Option Nat := none
+  /-- Declared columnar, search, range (BKD), skipping, or custom indexes. -/
+  indexes : List ColumnarIndexSpec := []
+  /-- Columns stored with global / `LowCardinality` dictionary encoding. -/
+  lowCardinalityCols : List String := []
+  /-- When set, the table is an `AggregatingMergeTree` / Aggregate-Key table pre-aggregated by these keys. -/
+  preAggregatedKeys : Option (List String) := none
+  /-- Storage-level pre-sorted or pre-aggregated projections `(projectionName, keyColumns)`. -/
+  projections : List (String × List String) := []
+  deriving Repr, DecidableEq
+
+def ColumnarMeta.isSortKeyPrefix (cm : ColumnarMeta) (cols : List String) : Bool :=
+  !cols.isEmpty && cols.length ≤ cm.sortKey.length &&
+    (cols.zip cm.sortKey).all fun (a, b) => a == b
+
+def ColumnarMeta.hasLeadingSortKey (cm : ColumnarMeta) (col : String) : Bool :=
+  cm.sortKey.head? == some col
+
+def ColumnarMeta.hasIndexOn (cm : ColumnarMeta) (col : String) (kinds : List ColumnarIndexKind) : Bool :=
+  cm.indexes.any fun idx =>
+    kinds.contains idx.kind && (idx.columns.head? == some col || idx.columns.contains col)
+
+def ColumnarMeta.isLowCardinality (cm : ColumnarMeta) (col : String) : Bool :=
+  cm.lowCardinalityCols.contains col
+
+def ColumnarMeta.isColocatedWith (a b : ColumnarMeta) (aCols bCols : List String) : Bool :=
+  !a.shardKey.isEmpty && a.shardKey == aCols && b.shardKey == bCols &&
+    a.shardCount.isSome && a.shardCount == b.shardCount
+
+def ColumnarMeta.matchingCustomIndex (cm : ColumnarMeta) (col : String) (pat : String) : Option ColumnarIndexSpec :=
+  cm.indexes.find? fun idx =>
+    idx.kind == .custom && idx.columns.contains col && idx.pattern == some pat
+
+instance : ToWire ColumnarMeta where
+  toWire cm := WireValue.mkObj
+    [("sortKey", toWire cm.sortKey), ("partitionKey", toWire cm.partitionKey),
+     ("shardKey", toWire cm.shardKey), ("shardCount", toWire cm.shardCount),
+     ("indexes", toWire cm.indexes), ("lowCardinalityCols", toWire cm.lowCardinalityCols),
+     ("preAggregatedKeys", toWire cm.preAggregatedKeys),
+     ("projections", WireValue.mkObj (cm.projections.map fun (n, ks) => (n, toWire ks)))]
+
+instance : FromWire ColumnarMeta where
+  fromWire? j := do
+    let sortKey := (j.getObjValAs? (List String) "sortKey").toOption.getD []
+    let partitionKey := (j.getObjValAs? (List String) "partitionKey").toOption.getD []
+    let shardKey := (j.getObjValAs? (List String) "shardKey").toOption.getD []
+    let shardCount := (j.getObjValAs? (Option Nat) "shardCount").toOption.join
+    let indexes := (j.getObjValAs? (List ColumnarIndexSpec) "indexes").toOption.getD []
+    let lowCardinalityCols := (j.getObjValAs? (List String) "lowCardinalityCols").toOption.getD []
+    let preAggregatedKeys := (j.getObjValAs? (Option (List String)) "preAggregatedKeys").toOption.join
+    let projections : List (String × List String) :=
+      match j.getObjVal? "projections" with
+      | .ok (.obj kvs) => kvs.filterMap fun (k, v) => (fromWire? (α := List String) v).toOption.map (k, ·)
+      | _ => []
+    pure { sortKey, partitionKey, shardKey, shardCount, indexes, lowCardinalityCols, preAggregatedKeys, projections }
+
 structure Table where
   name : String
   columns : List Column
   stream : Option StreamMeta := none
   checkConstraints : List CheckConstraint := []
+  columnar : Option ColumnarMeta := none
   deriving Repr
 
 instance : ToWire Table where
   toWire t :=
-    match t.stream with
-    | none => WireValue.mkObj [("name", toWire t.name), ("columns", toWire t.columns)]
-    | some s => WireValue.mkObj [("name", toWire t.name), ("columns", toWire t.columns), ("stream", toWire s)]
+    let base := [("name", toWire t.name), ("columns", toWire t.columns)]
+    let withStream := match t.stream with
+      | none => base
+      | some s => base ++ [("stream", toWire s)]
+    let withCol := match t.columnar with
+      | none => withStream
+      | some cm => withStream ++ [("columnar", toWire cm)]
+    WireValue.mkObj withCol
 
 instance : FromWire Table where
   fromWire? j := do
     let name ← j.getObjValAs? String "name"
     let columns ← j.getObjValAs? (List Column) "columns"
     let stream := (j.getObjValAs? (Option StreamMeta) "stream").toOption.join
-    pure { name, columns, stream }
+    let columnar := (j.getObjValAs? (Option ColumnarMeta) "columnar").toOption.join
+    pure { name, columns, stream, columnar }
 
 structure SubtypeSpec where
   column : String

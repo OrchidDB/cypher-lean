@@ -491,21 +491,161 @@ def joinChoice (s : Statistics) (site : JoinSite) : List Nat :=
             go fuel (best :: chosen) (joinRows chosen card best)
       go n [] 1
 
-/-- Statistics-driven selectivity score (`0..1000`, lower runs first) for `WHERE`
-conjunct reordering (`pred.reorder`), penalizing subqueries so local filters run first. -/
-def predScoreChoice (s : Statistics) (lvl : Nat) (froms : List From) (e : Expr) : Nat :=
+/-! ## Columnar & Index-Aware Costing (`Mapping.ColumnarMeta`) -/
+
+/-- Look up the optional `ColumnarMeta` for table `tbl` in `m`. -/
+def tableColumnarMeta? (m : Mapping) (tbl : String) : Option ColumnarMeta :=
+  (m.tables.find? (·.name == tbl)).bind (·.columnar)
+
+/-- Multiplicative access-cost factor (`0.05..1.0`, lower = cheaper) when evaluating predicate `e`
+against table `tbl` with `ColumnarMeta`:
+- Sort-key prefix or BKD/range index on range/equality: `0.10`
+- Inverted / Roaring bitmap / FST / Bloom / custom index match: `0.15`–`0.25`
+- Zone-map granule skipping or `LowCardinality` dictionary filter: `0.40`–`0.50`
+- Full unindexed column scan: `1.0`. -/
+def columnarPredicateFactor (m : Mapping) (lvl : Nat) (tables : List (Option String)) (e : Expr) : Float :=
+  let lookup (pos : Nat) : Option ColumnarMeta :=
+    (tables[pos]?).join.bind (tableColumnarMeta? m)
+  match e with
+  | .cmp op (.col l p c) (.lit _) | .cmp op (.lit _) (.col l p c) =>
+    if l != lvl then 1.0
+    else match lookup p with
+    | none => 1.0
+    | some cm =>
+      if op == .eq then
+        if cm.hasLeadingSortKey c || cm.hasIndexOn c [.btree, .bkd, .inverted, .bitmap] then 0.10
+        else if cm.hasIndexOn c [.bloom, .custom] then 0.20
+        else if cm.isLowCardinality c || cm.hasIndexOn c [.zoneMap] then 0.40
+        else 1.0
+      else if op == .lt || op == .le || op == .gt || op == .ge then
+        if cm.hasLeadingSortKey c || cm.hasIndexOn c [.btree, .bkd] then 0.12
+        else if cm.hasIndexOn c [.zoneMap, .starTree] then 0.35
+        else if cm.isLowCardinality c then 0.50
+        else 1.0
+      else if cm.isLowCardinality c then 0.55
+      else 1.0
+  | .strPred sp (.col l p c) (.lit _) =>
+    if l != lvl then 1.0
+    else match lookup p with
+    | none => 1.0
+    | some cm =>
+      match sp with
+      | .startsWith =>
+        if cm.hasIndexOn c [.fst, .inverted, .btree] || cm.hasLeadingSortKey c then 0.15
+        else if cm.hasIndexOn c [.ngramBloom] then 0.30
+        else 1.0
+      | .contains | .endsWith =>
+        if cm.hasIndexOn c [.ngramBloom, .inverted, .fst] then 0.25
+        else 1.0
+  | .isNull (.col l p c) | .isNotNull (.col l p c) =>
+    if l != lvl then 1.0
+    else match lookup p with
+    | none => 1.0
+    | some cm =>
+      if cm.hasIndexOn c [.zoneMap, .bitmap, .inverted] || cm.isLowCardinality c then 0.20
+      else 1.0
+  | _ => 1.0
+
+/-- Whether two tables in `m` are shard-colocated on equi-join keys `(lCols, rCols)`,
+eliminating network shuffle cost (`col.colocated-shard`). -/
+def isColocatedJoin (m : Mapping) (lTbl rTbl : String) (lCols rCols : List String) : Bool :=
+  match tableColumnarMeta? m lTbl, tableColumnarMeta? m rTbl with
+  | some a, some b => a.isColocatedWith b lCols rCols
+  | _, _ => false
+
+/-- Whether `GROUP BY groupCols` on `tbl` can execute locally per shard without a shuffle. -/
+def isColocatedGroupBy (m : Mapping) (tbl : String) (groupCols : List String) : Bool :=
+  match tableColumnarMeta? m tbl with
+  | some cm => !cm.shardKey.isEmpty && cm.shardKey.all groupCols.contains
+  | none => false
+
+/-- Index- and columnar-aware effective scan cost of reading table `tbl` with single-table
+predicates `preds` (at `lvl = 0, pos = 0`). Combines cardinality selectivity with BKD/inverted/
+sort-key/Bloom/zone-map pruning factors from `Mapping.ColumnarMeta`. -/
+def tableAccessCost (s : Statistics) (m : Mapping) (tbl : String) (preds : List Expr) : Float :=
+  let baseRows :=
+    match (s.table? tbl).bind (·.rows) with
+    | some n => n.toFloat
+    | none =>
+      match (m.tables.find? (·.name == tbl)).bind (fun t => t.stream.bind (·.estimatedRows)) with
+      | some n => n.toFloat
+      | none => 1000.0
+  let sc : Scope := ⟨s, 0, [some tbl]⟩
+  let tables := [some tbl]
+  let factor := preds.foldl (fun acc e =>
+    let sel := sc.selectivity e
+    let idx := columnarPredicateFactor m 0 tables e
+    acc * min 1.0 (max 0.01 (sel * idx))) 1.0
+  baseRows * factor
+
+/-- Cost-based choice between a correlated subquery plan (probed `outerRows` times with
+per-probe cost `innerProbeCost`) and an unnested join/group plan (`unnestedCost`), wired to
+`chooseUnnestPlan` (`subq.cost-based-unnest`). -/
+def chooseUnnestByCost {α : Type} (outerRows innerProbeCost unnestedCost : Float)
+    (correlatedPlan unnestedPlan : α) : α :=
+  let corrCost := (outerRows * innerProbeCost).toUInt64.toNat
+  let unnCost := unnestedCost.toUInt64.toNat
+  (chooseUnnestPlan (fun p => p.2) (correlatedPlan, corrCost) (unnestedPlan, unnCost)).1
+
+/-- Statistics- and columnar-index-aware predicate score (`0..1000`, lower runs first) for
+`WHERE` conjunct reordering (`pred.reorder`) and `PREWHERE` staging. Predicates backed by
+BKD, inverted, sort-key prefix, Bloom, bitmap, FST, or `LowCardinality` dictionary indexes
+receive a proportional cost discount so index-prunable filters execute first. -/
+def predScoreChoice (s : Statistics) (m : Mapping) (lvl : Nat) (froms : List From) (e : Expr) : Nat :=
   if e.hasSubquery then 900
   else
-    let sc : Scope := ⟨s, lvl, fromTables froms⟩
+    let tables := fromTables froms
+    let sc : Scope := ⟨s, lvl, tables⟩
     let sel := min 1.0 (max 0.0 (sc.selectivity e))
-    (sel * 1000.0).toUInt64.toNat
+    let idxFactor := columnarPredicateFactor m lvl tables e
+    ((sel * idxFactor) * 1000.0).toUInt64.toNat
 
-/-- The plan choice these statistics support. -/
+/-- Join ordering that incorporates `Mapping.ColumnarMeta` index/sort-key access discounts and
+shard-colocation bonuses when choosing join anchors and join order. -/
+def joinChoiceWithMapping (s : Statistics) (m : Mapping) (site : JoinSite) : List Nat :=
+  let n := site.tables.length
+  let identity := List.range n
+  let tables := site.tables.map some
+  let sc : Scope := ⟨s, site.lvl, tables⟩
+  match (List.range n).mapM sc.rows? with
+  | none => identity
+  | some baseRows =>
+    -- Scale each table's effective initial scan cost by its best single-table index/columnar factor.
+    let flat := site.filter.flatMap flattenAnd
+    let adjRows := (List.range n).map fun i =>
+      let r := baseRows.getD i 1.0
+      let bestFactor := flat.foldl (fun acc e =>
+        match colRefs site.lvl e with
+        | some refs =>
+          if !refs.isEmpty && refs.all (fun (p, _) => p == i) then
+            min acc (columnarPredicateFactor m site.lvl tables e)
+          else acc
+        | none => acc) 1.0
+      max 1.0 (r * bestFactor)
+    let conjuncts := flat.filterMap fun e =>
+      (colRefs site.lvl e).map fun refs =>
+        let sel := sc.selectivity e
+        -- Discount equi-joins on shard-colocated tables (no network shuffle).
+        let colocBonus := match e with
+          | .cmp .eq (.col l₁ p₁ c₁) (.col l₂ p₂ c₂) =>
+            if l₁ == site.lvl && l₂ == site.lvl then
+              match site.tables[p₁]?, site.tables[p₂]? with
+              | some t₁, some t₂ => if isColocatedJoin m t₁ t₂ [c₁] [c₂] then 0.5 else 1.0
+              | _, _ => 1.0
+            else 1.0
+          | _ => 1.0
+        (refs.map (·.1), sel * colocBonus)
+    if 2 ≤ n && n ≤ 10 then
+      dpJoinOrder n adjRows conjuncts
+    else
+      s.joinChoice site
+
+/-- The plan choice these statistics and mapping support. -/
 def planChoice (s : Statistics) (m : Mapping) : PlanChoice :=
   { reach := s.reachChoice m
     magic := s.magicChoice m
-    join := s.joinChoice
-    predScore := s.predScoreChoice }
+    join := s.joinChoiceWithMapping m
+    predScore := s.predScoreChoice m }
 
 /-! ## Multiplicity and Selectivity Estimators for Flink Streaming Workloads -/
 
