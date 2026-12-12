@@ -662,7 +662,7 @@ private def runUnifiedCli (srcName dstName : String) (mappingText? : Option Stri
     else Unified.renderUnifiedFeldera plan.root
   | other =>
     match Sql.Dialect.ofString? other with
-    | some d => Unified.renderUnifiedBatchSql d m plan
+    | some d => Unified.renderUnifiedBatchSql d m plan (Statistics.planChoice {} m)
     | none => throw s!"unknown unified target '{other}' (expected plan|cypher|flink|spark-streaming|ksql|postgres|duckdb|trino|spark|clickhouse|mysql|sqlite|snowflake|bigquery|polars)"
 
 private def usage := "usage: cypher-lean MAPPING.sexp [--lang cypher|gremlin|sparql] [--emit ast|explain|graph|ir|sql] [--dialect postgres|duckdb|trino|mysql|sqlite|spark|clickhouse|snowflake|bigquery|polars] [--no-fold] [--params SEXP] [--statistics STATS.sexp] [--skew-rewrite] < query\n       cypher-lean --compile-request < request.sexp\n       cypher-lean --pg-opt < workload.sexp\n       cypher-lean --pg-equiv < pairs.sexp\n       cypher-lean --flink-skew-plan < plan.sexp\n       cypher-lean --stream-sql <flink|spark|spark-streaming|postgres|duckdb|trino|clickhouse|mysql|sqlite|snowflake|bigquery|polars> <flink|spark|spark-streaming|postgres|duckdb|trino|clickhouse|mysql|sqlite|snowflake|bigquery|polars> < query.sql\n       cypher-lean --unified <cypher|gremlin|sparql|flink|spark|spark-streaming|postgres|duckdb|trino|clickhouse|mysql|sqlite|snowflake|bigquery|polars> <plan|cypher|flink|spark-streaming|postgres|duckdb|trino|spark|clickhouse|mysql|sqlite|snowflake|bigquery|polars> [MAPPING.sexp] < query"

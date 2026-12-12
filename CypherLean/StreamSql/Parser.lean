@@ -3410,9 +3410,13 @@ end
     match froms.reverse with
     | lastRel :: rest => froms := rest.reverse ++ [.windowTvf wKind lastRel "ROWTIME" [] none]
     | [] => pure ()
-  -- ClickHouse `PREWHERE`
-  let _ ← if ← eatKw "PREWHERE" then some <$> ParseCtx.expr else pure none
-  let where? ← if ← eatKw "WHERE" then some <$> ParseCtx.expr else pure none
+  -- ClickHouse `PREWHERE` (preserve and combine with `WHERE` so nothing is dropped)
+  let prewhere? ← if ← eatKw "PREWHERE" then some <$> ParseCtx.expr else pure none
+  let whereRaw? ← if ← eatKw "WHERE" then some <$> ParseCtx.expr else pure none
+  let where? := match prewhere?, whereRaw? with
+    | some pw, some w => some (.binOp "AND" pw w)
+    | some pw, none => some pw
+    | none, w? => w?
   -- Snowflake/Oracle hierarchical `START WITH ... CONNECT BY [PRIOR] ...`
   if (← isKw "START") && (← isKw "WITH" 1) then
     let _ ← advance; let _ ← advance; let _ ← ParseCtx.expr

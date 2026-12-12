@@ -436,7 +436,44 @@ partial def renderQuery (d : Dialect) : Query → String
       | none => renderExpr d e)
     let fromStr := if froms.isEmpty then ""
       else "\nFROM " ++ String.intercalate ", " (froms.map (renderRelation d))
-    let whereStr := match where? with | some w => s!"\nWHERE {renderExpr d w}" | none => ""
+    let isSingleBaseTable := match froms with
+      | [.table ..] => true
+      | _ => false
+    let rec flattenAndExpr : Expr → List Expr
+      | .binOp op a b => if op.toUpper == "AND" then flattenAndExpr a ++ flattenAndExpr b else [.binOp op a b]
+      | e => [e]
+    let rec exprHasSubquery : Expr → Bool
+      | .subquery _ | .exists _ _ | .inSubquery _ _ _ => true
+      | .unOp _ a | .isNull a _ | .isBool a _ _ | .cast a _ _ | .fieldAccess a _ => exprHasSubquery a
+      | .binOp _ a b | .isDistinctFrom a b _ | .like a b _ _ _ | .subscript a b =>
+        exprHasSubquery a || exprHasSubquery b
+      | .between e lo hi _ => exprHasSubquery e || exprHasSubquery lo || exprHasSubquery hi
+      | .inList e _ xs => exprHasSubquery e || xs.any exprHasSubquery
+      | .fn _ _ args _ _ _ => args.any exprHasSubquery
+      | .arrayLit xs | .mapLit xs | .tuple xs => xs.any exprHasSubquery
+      | .caseWhen base arms els? =>
+        (base.map exprHasSubquery |>.getD false) ||
+        arms.any (fun (c, v) => exprHasSubquery c || exprHasSubquery v) ||
+        (els?.map exprHasSubquery |>.getD false)
+      | _ => false
+    let prewherePrio : Expr → Nat
+      | .binOp "=" _ _ | .isNull _ _ | .inList _ _ _ => 0
+      | .binOp "<" _ _ | .binOp "<=" _ _ | .binOp ">" _ _ | .binOp ">=" _ _ | .between .. => 1
+      | .like .. => 2
+      | _ => 3
+    let whereStr := match where? with
+      | none => ""
+      | some w =>
+        if d == Dialect.clickhouse && isSingleBaseTable then
+          let cs := flattenAndExpr w
+          let (pw, rw) := cs.partition (fun e => !exprHasSubquery e)
+          let pwSorted := pw.mergeSort (fun a b => prewherePrio a ≤ prewherePrio b)
+          let pwStr := if pwSorted.isEmpty then ""
+            else "\nPREWHERE " ++ String.intercalate " AND " (pwSorted.map (renderExpr d))
+          let rwStr := if rw.isEmpty then ""
+            else "\nWHERE " ++ String.intercalate " AND " (rw.map (renderExpr d))
+          pwStr ++ rwStr
+        else s!"\nWHERE {renderExpr d w}"
     let gbStr := if groupBy.isEmpty then ""
       else "\nGROUP BY " ++ String.intercalate ", " (groupBy.map (renderExpr d))
     let hvStr := match having? with | some h => s!"\nHAVING {renderExpr d h}" | none => ""

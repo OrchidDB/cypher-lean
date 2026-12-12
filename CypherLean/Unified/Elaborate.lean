@@ -160,7 +160,13 @@ def extractMappingFromScript (script : StreamSql.Script)
     let sm : StreamMeta :=
       { kind := kind, primaryKey := ct.primaryKey, watermark := wmSpec, indexes := idxCandidates }
     let checks : List CheckConstraint := ct.checkExprs.flatMap extractCheckConstraintsFromExpr
-    { name := ct.name, columns := cols, stream := some sm, checkConstraints := checks }
+    let colIndexes : List ColumnarIndexSpec :=
+      (if !ct.primaryKey.isEmpty then [{ name := s!"{ct.name}_pk", kind := .btree, columns := ct.primaryKey }] else []) ++
+      (if !ct.clusterBy.isEmpty then [{ name := s!"{ct.name}_sort", kind := .zoneMap, columns := ct.clusterBy }] else [])
+    let cm : Option ColumnarMeta :=
+      if ct.clusterBy.isEmpty && ct.partitionBy.isEmpty && colIndexes.isEmpty then none
+      else some { sortKey := ct.clusterBy, partitionKey := ct.partitionBy, indexes := colIndexes }
+    { name := ct.name, columns := cols, stream := some sm, checkConstraints := checks, columnar := cm }
   let existingTableNames := base.tables.map (·.name)
   let mergedTables := base.tables ++ ddlTables.filter fun t => !existingTableNames.contains t.name
   -- Harvest NodeMappings from PRIMARY KEY / UNIQUE constraints so CandidateKeys,
@@ -309,7 +315,28 @@ partial def elabStreamExpr : StreamSql.Expr → GraphIR.Expr
                              (.binary .lte (elabStreamExpr a) (elabStreamExpr hi))
     if neg then .not cond else cond
   | .like a pat _ neg _ =>
-    let e := .stringPredicate .contains (elabStreamExpr a) (elabStreamExpr pat)
+    let ea := elabStreamExpr a
+    let e := match pat with
+      | .lit (.string s) =>
+        if s.contains '_' then
+          .stringPredicate .contains ea (.lit (.string s))
+        else if s.startsWith "%" && s.endsWith "%" && s.length ≥ 2 then
+          let inner := (s.drop 1).dropRight 1
+          if inner.contains '%' then .stringPredicate .contains ea (.lit (.string s))
+          else .stringPredicate .contains ea (.lit (.string inner))
+        else if s.endsWith "%" && s.length ≥ 1 then
+          let inner := s.dropRight 1
+          if inner.contains '%' then .stringPredicate .contains ea (.lit (.string s))
+          else .stringPredicate .startsWith ea (.lit (.string inner))
+        else if s.startsWith "%" && s.length ≥ 1 then
+          let inner := s.drop 1
+          if inner.contains '%' then .stringPredicate .contains ea (.lit (.string s))
+          else .stringPredicate .endsWith ea (.lit (.string inner))
+        else if !s.contains '%' then
+          .binary .eq ea (.lit (.string s))
+        else
+          .stringPredicate .contains ea (.lit (.string s))
+      | _ => .stringPredicate .contains ea (elabStreamExpr pat)
     if neg then .not e else e
   | .caseWhen none arms els? =>
     .caseWhen (arms.map fun (c, v) => (elabStreamExpr c, elabStreamExpr v)) (els?.map elabStreamExpr)
