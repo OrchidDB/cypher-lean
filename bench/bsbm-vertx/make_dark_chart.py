@@ -22,7 +22,7 @@ FLINK_ACCENT = "#34d399"   # bright emerald green
 FLINK_128_ACCENT = "#fbbf24"  # bright amber-gold for 128 vCPU
 FONT = "font-family='-apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, Helvetica, Arial, sans-serif'"
 
-CLIENTS = [1, 4, 8, 16, 32, 64, 128, 192, 256]
+CLIENTS = [1, 4, 8, 16, 32, 64, 128]
 
 # engine key -> (display label, model shape)
 # model shapes match Fluree's dark homepage chart:
