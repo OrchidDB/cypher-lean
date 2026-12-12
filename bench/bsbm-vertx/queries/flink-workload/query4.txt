@@ -1,4 +1,4 @@
-SELECT DISTINCT t0_0.nr AS nr,
+SELECT t0_0.nr AS nr,
   t0_0.label AS label,
   t0_0.propertytex1 AS propertytex1
 FROM

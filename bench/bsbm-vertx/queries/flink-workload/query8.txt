@@ -8,7 +8,6 @@ SELECT t0_0.title AS title,
   t0_0.rating3 AS rating3,
   t0_0.rating4 AS rating4
 FROM
-  bsbm_mat_7 AS t0_0
+  bsbm_mat_6 AS t0_0
 WHERE (t0_0.product = $$@ProductXYZ@$$)
-ORDER BY 3 DESC
-LIMIT 20
+ORDER BY t0_0.__rn ASC

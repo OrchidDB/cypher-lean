@@ -68,7 +68,7 @@ inductive PartialAgg where
   | sum (arg : Sql.Expr)
   | min (arg : Sql.Expr)
   | max (arg : Sql.Expr)
-  | jsonbObjAgg (fields : List (String × Sql.Expr))
+  | jsonbObjAgg (fields : List (String × Sql.Expr)) (orderBy : List (Sql.Expr × GraphIR.SortDir) := [])
   /-- Collects non-null child column values into a Flink `ARRAY_AGG(expr)` (PostgreSQL `ARRAY_AGG(expr)`)
   so correlated `IN`/`NOT IN`/`EXISTS` child checks become single-row array membership checks. -/
   | arrayAgg (expr : Sql.Expr)
@@ -815,7 +815,7 @@ def evalPartialAgg {α : Type} [Scalar α] [DecidableEq α]
   | .max e =>
     let vals := rows.filterMap fun r => Sql.evalExpr db [[r]] [] e
     Scalar.max vals
-  | .jsonbObjAgg _ => none
+  | .jsonbObjAgg _ _ => none
   | .arrayAgg _ => none
   | .filtered inner pred =>
     evalPartialAgg db (rows.filter fun r => isTrue (Sql.evalExpr db [[r]] [] pred)) inner

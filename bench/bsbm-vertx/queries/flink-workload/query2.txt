@@ -1,7 +1,7 @@
 SELECT t0_0.label AS label,
   t0_0.comment AS comment,
   t0_0.producer AS producer,
-  t0_0.__t1_productfeature AS productfeature,
+  t0_0.__arr_productfeature AS __arr_productfeature,
   t0_0.propertytex1 AS propertytex1,
   t0_0.propertytex2 AS propertytex2,
   t0_0.propertytex3 AS propertytex3,

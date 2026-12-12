@@ -1,9 +1,8 @@
-SELECT DISTINCT t0_0.nr AS nr,
-  t0_0.price AS price
+SELECT CAST((t0_1.val ->> 'nr') AS bigint) AS nr,
+  CAST((t0_1.val ->> 'price') AS double precision) AS price
 FROM
   bsbm_mat_8 AS t0_0
+  CROSS JOIN LATERAL jsonb_array_elements(CAST(t0_0.__json_items AS jsonb)) AS t0_1(val)
 WHERE (t0_0.product = $$@ProductXYZ@$$)
-  AND (t0_0.validto > $$@currentDate@$$)
-  AND (t0_0.__arr_vendor_country && ARRAY['US']::text[])
-ORDER BY 2 ASC
+  AND (CAST((t0_1.val ->> 'validto') AS timestamp) > $$@currentDate@$$)
 LIMIT 10

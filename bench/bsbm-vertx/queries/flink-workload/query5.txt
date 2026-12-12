@@ -1,6 +1,6 @@
 SELECT t0_0.__d_0 AS nr,
   t0_0.__d_1 AS label
 FROM
-  bsbm_mat_3 AS t0_0
+  bsbm_mat_2 AS t0_0
 WHERE (t0_0.__dp_0 = $$@ProductXYZ@$$)
-ORDER BY 2 ASC
+ORDER BY t0_0.__rn ASC

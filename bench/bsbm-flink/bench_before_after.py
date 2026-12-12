@@ -69,6 +69,7 @@ def main() -> None:
     ap.add_argument("--max-products", type=int, default=1000)
     ap.add_argument("--runs", type=int, default=15)
     ap.add_argument("--event-time", action="store_true", help="Enable appendStream + event-time temporal joins (FOR SYSTEM_TIME AS OF)")
+    ap.add_argument("--rollup", action="store_true", help="Enable nested-row JSONB rollups + pre-sorted sort elimination")
     args = ap.parse_args()
 
     # 1. Seed real BSBM slice into isolated Docker Postgres + standard base indexes
@@ -134,7 +135,7 @@ ORDER BY count(*) DESC LIMIT 1""")
     config = {
         "sinkPrefix": "bsbm_mat_", "allowUpsertAgg": True, "allowStreamToStreamJoin": True,
         "allowMutableDrive": True, "exactCurrentState": False, "mergeDisjunctiveFilters": True,
-        "pushTopN": True, "source": "postgres-cdc", "pgHost": "postgres", "pgPort": 5432,
+        "pushTopN": True, "rollupDependentEntities": args.rollup, "source": "postgres-cdc", "pgHost": "postgres", "pgPort": 5432,
         "pgUser": "postgres", "pgPassword": "postgres", "pgDatabase": "bsbm_flink", "pgSchema": "public",
         "postgresCdc": {"slotPrefix": "bsbm_cdc_", "publication": "bsbm_pub", "changelogMode": "all"},
         "jdbc": {"url": "jdbc:postgresql://postgres:5432/bsbm_flink", "properties": {"username": "postgres", "password": "postgres"}},
@@ -152,13 +153,8 @@ ORDER BY count(*) DESC LIMIT 1""")
         psql_exec(ddl)
     for bf in res["backfillSqls"]:
         psql_exec(bf + ";")
-    # Add GIN indexes on generated array columns (standard PG indexing for ARRAY_AGG sinks)
-    psql_exec("""
-CREATE INDEX IF NOT EXISTS idx_mat0_feat_gin ON bsbm_mat_0 USING GIN (__arr_productfeatureproduct_productfeature);
-CREATE INDEX IF NOT EXISTS idx_mat0_type_gin ON bsbm_mat_0 USING GIN (__arr_producttypeproduct_producttype);
-CREATE INDEX IF NOT EXISTS idx_mat2_feat_gin ON bsbm_mat_2 USING GIN (__arr_productfeatureproduct_productfeature);
-ANALYZE;
-""")
+    # Flush GIN pending lists & update planner stats after backfill
+    psql_exec("VACUUM ANALYZE;")
 
     # Parameter substitutions per query
     param_bindings: dict[str, list[tuple[str, str]]] = {

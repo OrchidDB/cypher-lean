@@ -87,6 +87,14 @@ structure SplitConfig where
   /-- Maximum peak multiplicity (children per parent key) allowed for `jsonbObjAgg` rollups
   (`0` = unlimited). Guards against multi-MB JSONB cells on skewed keys. -/
   maxJsonbFanout : Nat := 200
+  /-- Roll up bounded 1:N dependent entities & partitioned Top-N sinks into single-row
+  keyed JSONB arrays (`PRIMARY KEY (keyCol)`, `__json_items JSONB`) unrolled in PostgreSQL
+  via `LATERAL jsonb_array_elements(...)` (enabling pre-sorted sort elimination). -/
+  rollupDependentEntities : Bool := false
+  /-- Opt-in wire-format rollup: rolls up 1:N scalar child columns (e.g. BSBM Q2
+  `productfeature`) into `ARRAY_AGG(...)` on a 1-row-per-parent PK sink so the client
+  expands the array in memory instead of repeating wide parent columns over TCP. -/
+  wireRollup : Bool := false
   /-- Optional query name (used to match query-specific `BatchAccessStats` hints in `Statistics`). -/
   queryName : Option String := none
   /-- Allow `SELECT DISTINCT` pushdown into Flink `upsertAgg` (`GROUP BY`) even when
@@ -142,7 +150,7 @@ private def pgUnrollCastType (col : Column) : Option (Option String) :=
     | .int64 => some (some "bigint")
     | .double => some (some "double precision")
     | .boolean => some (some "boolean")
-    | .timestamp => some (some "timestamptz")
+    | .timestamp => some (some "timestamp")
     | _ => none
 
 /-- Whether an expression is Flink-safe (no subqueries, no `EXISTS`, no aggregates). -/
@@ -425,7 +433,7 @@ def rewriteFrom (f : Nat → String → Sql.Expr) : Sql.From → Sql.From
 /-! ## Decomposable aggregate splitting (Flink partial agg → Postgres rollup) -/
 
 /-- Structural equality on `Sql.Expr` for matching `SELECT` items against `GROUP BY` keys. -/
-def exprBeq : Sql.Expr → Sql.Expr → Bool
+partial def exprBeq : Sql.Expr → Sql.Expr → Bool
   | .col l1 p1 c1, .col l2 p2 c2 => l1 == l2 && p1 == p2 && c1 == c2
   | .lit v1, .lit v2 => v1 == v2
   | .cmp o1 a1 b1, .cmp o2 a2 b2 => o1 == o2 && exprBeq a1 a2 && exprBeq b1 b2
@@ -440,6 +448,7 @@ def exprBeq : Sql.Expr → Sql.Expr → Bool
   | .strPred o1 a1 b1, .strPred o2 a2 b2 => o1 == o2 && exprBeq a1 a2 && exprBeq b1 b2
   | .countStar, .countStar => true
   | .agg f1 a1, .agg f2 a2 => f1 == f2 && exprBeq a1 a2
+  | .fn n1 a1, .fn n2 a2 => n1 == n2 && a1.length == a2.length && (a1.zip a2).all fun (x, y) => exprBeq x y
   | _, _ => false
 
 /-- Type of a simple scalar expression: a column (typed by `colTy`), or integer arithmetic /
@@ -757,7 +766,8 @@ private def colsAtPos (targetPos : Nat) (e : Sql.Expr) : List String :=
 private def partialAggCols0 : PartialAgg → List String
   | .countStar => []
   | .count e | .countDistinct e | .sum e | .min e | .max e | .arrayAgg e => colsAtPos 0 e
-  | .jsonbObjAgg fs => fs.flatMap fun (_, e) => colsAtPos 0 e
+  | .jsonbObjAgg fs ob =>
+    (fs.flatMap fun (_, e) => colsAtPos 0 e) ++ (ob.flatMap fun (e, _) => colsAtPos 0 e)
   | .filtered inner pred => partialAggCols0 inner ++ colsAtPos 0 pred
 
 /-- **Projection Pushdown (Column Pruning) inside `FlinkPlan`**:
@@ -1064,21 +1074,22 @@ private partial def rewriteParamChildExists (m : Mapping) (absPositions : List N
   | some (isNot, hasNullGuard, p, pc, ct, fk, vc, pe) =>
     match arrMap.find? (fun (k, _) => k == (p, pc, ct, fk, vc)) with
     | some (_, arrCol) =>
+      let elemTy := match (lookupColSchema m ct vc).1 with
+        | .int64 => "bigint"
+        | .double => "double precision"
+        | .boolean => "boolean"
+        | .timestamp => "timestamp"
+        | .date => "date"
+        | _ => "text"
+      let arrContains := .fn "__pg_arr_contains" [.col 0 drivePos arrCol, pe, .lit (.string elemTy)]
       if !isNot then
-        let elemTy := match (lookupColSchema m ct vc).1 with
-          | .int64 => "bigint"
-          | .double => "double precision"
-          | .boolean => "boolean"
-          | .timestamp => "timestamp"
-          | .date => "date"
-          | _ => "text"
-        .fn "__pg_arr_contains" [.col 0 drivePos arrCol, pe, .lit (.string elemTy)]
+        arrContains
       else if !hasNullGuard then
-        .not (.fn "__pg_any_=" [pe, .fn "coalesce" [.col 0 drivePos arrCol, .array []]])
+        .not (.fn "coalesce" [arrContains, .lit (.bool false)])
       else
         -- 3VL-exact `NOT IN`: false if `pe` is in `arr` OR (`pe IS NULL` AND `arr` is non-empty)
         .not (.or
-          (.fn "__pg_any_=" [pe, .fn "coalesce" [.col 0 drivePos arrCol, .array []]])
+          (.fn "coalesce" [arrContains, .lit (.bool false)])
           (.and (.isNull pe) (.cmp .gt (.fn "coalesce" [.fn "cardinality" [.col 0 drivePos arrCol], .lit (.int 0)]) (.lit (.int 0)))))
     | none => e
   | none =>
@@ -2118,32 +2129,56 @@ private def splitSelectCore (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) (
                     else none
                   | none => none
                 else none
-              let (rawFp, sinkCols, pkCols, pgOrderBy, pgLimit) :
-                  FlinkPlan × List Column × List String × List (Nat × GraphIR.SortDir × GraphIR.NullsOrder) × Option Nat :=
-                match distinctTopN? with
-                | some (ob, lim) =>
-                  let obDet := ob ++ (baseGrpNamed.map (·.2) |>.filter (fun c => !ob.any (·.1 == c))).map (·, .asc)
-                  (FlinkPlan.topN rawAggFp partCols obDet lim,
-                   grpSinkCols ++ [{ name := "__rn", type := .int64, nullable := false }],
-                   partCols ++ ["__rn"],
-                   orderBy,
-                   none)
-                | none =>
-                  (rawAggFp, grpSinkCols, grpNamed.map (·.2), orderBy, limit)
-              let fp := if cfg.pruneColumns then pruneFlinkPlan m [] rawFp else rawFp
-              let sink : SinkSpec := {
-                tableName := cfg.sinkTable
-                columns := sinkCols
-                primaryKey := pkCols
-                eventTimeCol := none
-                changelog := .upsert pkCols
-              }
-              let pgItems := (items.zip baseGrpNamed).map fun ((_, outName), (_, dName)) => (.col 0 0 dName, outName)
-              let pgParamFilters := (paramEqs.zip paramGrpNamed).map fun ((_, _, pExpr), (_, dpName)) =>
-                Sql.Expr.cmp .eq (.col 0 0 dpName) pExpr
-              let pgSelect : Sql.Select :=
-                .mk false pgItems [.item (.table cfg.sinkTable)] pgParamFilters none pgOrderBy offset pgLimit
-              some { flink := some (fp, sink), postgres := pgSelect }
+              match distinctTopN?, partCols with
+              | some (ob, lim), [partCol] =>
+                let obDet := ob ++ (baseGrpNamed.map (·.2) |>.filter (fun c => !ob.any (·.1 == c))).map (·, .asc)
+                let topNFp := FlinkPlan.topN rawAggFp [partCol] obDet lim
+                let fp := if cfg.pruneColumns then pruneFlinkPlan m [] topNFp else topNFp
+                let sink : SinkSpec := {
+                  tableName := cfg.sinkTable
+                  columns := grpSinkCols ++ [{ name := "__rn", type := .int64, nullable := false }]
+                  primaryKey := [partCol, "__rn"]
+                  eventTimeCol := none
+                  changelog := .upsert [partCol, "__rn"]
+                }
+                let basePgItems := (items.zip baseGrpNamed).map fun ((_, outName), (_, dName)) => (.col 0 0 dName, outName)
+                -- Order by the PK's `__rn` column (hidden `__ord_rn` item) instead of the original
+                -- sort key: PostgreSQL serves `WHERE partCol = $1 ORDER BY __rn ASC` via a pure PK
+                -- Index Scan with ZERO `Sort` node, ZERO `LATERAL`, and ZERO JSONB/TOAST overhead!
+                let pgItems := basePgItems ++ [(.col 0 0 "__rn", "__ord_rn")]
+                let pgOrderBy := [(basePgItems.length, GraphIR.SortDir.asc, GraphIR.NullsOrder.last)]
+                let pgParamFilters := (paramEqs.zip paramGrpNamed).map fun ((_, _, pExpr), (_, dpName)) =>
+                  Sql.Expr.cmp .eq (.col 0 0 dpName) pExpr
+                let pgSelect : Sql.Select :=
+                  .mk false pgItems [.item (.table cfg.sinkTable)] pgParamFilters none pgOrderBy offset none
+                some { flink := some (fp, sink), postgres := pgSelect }
+              | _, _ =>
+                let (rawFp, sinkCols, pkCols, pgOrderBy, pgLimit) :
+                    FlinkPlan × List Column × List String × List (Nat × GraphIR.SortDir × GraphIR.NullsOrder) × Option Nat :=
+                  match distinctTopN? with
+                  | some (ob, lim) =>
+                    let obDet := ob ++ (baseGrpNamed.map (·.2) |>.filter (fun c => !ob.any (·.1 == c))).map (·, .asc)
+                    (FlinkPlan.topN rawAggFp partCols obDet lim,
+                     grpSinkCols ++ [{ name := "__rn", type := .int64, nullable := false }],
+                     partCols ++ ["__rn"],
+                     orderBy,
+                     none)
+                  | none =>
+                    (rawAggFp, grpSinkCols, grpNamed.map (·.2), orderBy, limit)
+                let fp := if cfg.pruneColumns then pruneFlinkPlan m [] rawFp else rawFp
+                let sink : SinkSpec := {
+                  tableName := cfg.sinkTable
+                  columns := sinkCols
+                  primaryKey := pkCols
+                  eventTimeCol := none
+                  changelog := .upsert pkCols
+                }
+                let pgItems := (items.zip baseGrpNamed).map fun ((_, outName), (_, dName)) => (.col 0 0 dName, outName)
+                let pgParamFilters := (paramEqs.zip paramGrpNamed).map fun ((_, _, pExpr), (_, dpName)) =>
+                  Sql.Expr.cmp .eq (.col 0 0 dpName) pExpr
+                let pgSelect : Sql.Select :=
+                  .mk false pgItems [.item (.table cfg.sinkTable)] pgParamFilters none pgOrderBy offset pgLimit
+                some { flink := some (fp, sink), postgres := pgSelect }
             else none
           else none
       match aggSplit? with
@@ -2414,6 +2449,183 @@ private def splitSelectCore (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) (
         if !sink.isValid || !sink.primaryKey.all (sinkCols.map (·.name)).contains then
           { flink := none, postgres := q }
         else
+        -- PostgreSQL buffer + TOAST cost model for keyed 1:N JSONB nested-row rollups:
+        -- 1. Never roll up when `sinkKeyName` is already the leading PK column (clustered B-tree scan
+        --    like Q2 `PK (nr, prod, feat)` or Top-N `PK (partCol, __rn)` — flat scan is faster & has no LATERAL).
+        -- 2. Estimate inline JSONB payload (`K * (rowBytes + 8 * numCols)`) against PostgreSQL's
+        --    2000-byte `TOAST_TUPLE_THRESHOLD`; reject rollups that spill to TOAST or lose on buffer+CPU cost.
+        let estColBytes (col : Column) : Float :=
+          match col.type with
+          | .int64 | .double | .timestamp | .date => 8.0
+          | .boolean => 1.0
+          | .text =>
+            let lc := col.name.toLower
+            let hasSub (sub : String) : Bool := (lc.splitOn sub).length > 1
+            if hasSub "comment" || hasSub "text" || hasSub "body" || hasSub "desc" then 512.0
+            else 32.0
+          | _ => 32.0
+        let keyed1NRollup? : Option (String × List Column × List (Sql.Expr × GraphIR.SortDir) × Bool) :=
+          if !cfg.rollupDependentEntities || topNOrd?.isSome || !remFroms.isEmpty || groupBy.isSome || offset != 0 then none
+          else
+            boundEqs.findSome? fun (bp, bKeyCol, _) =>
+              let sinkKeyName := matColName drivePos bp bKeyCol
+              -- Guard 1: skip if `sinkKeyName` is already the leading PK column (clustered scan: Q2, Q9, Q12).
+              if sink.primaryKey.head? == some sinkKeyName then none
+              else
+                let nonKeyCols := baseSinkCols.filter (·.name != sinkKeyName)
+                if baseSinkCols.any (·.name == sinkKeyName) && !nonKeyCols.isEmpty &&
+                   nonKeyCols.all (fun c => (pgUnrollCastType c).isSome) then
+                  let ordExprs? : Option (List (Sql.Expr × GraphIR.SortDir)) :=
+                    if orderBy.isEmpty then some []
+                    else orderBy.mapM fun (ord, dir, _) =>
+                      match items[ord]? with
+                      | some (.col 0 p c, _) =>
+                        if absPositions.contains p then some (.col 0 0 (matColName drivePos p c), dir) else none
+                      | _ => none
+                  let (ordDet, elimSort) : List (Sql.Expr × GraphIR.SortDir) × Bool :=
+                    match ordExprs? with
+                    | some ordExprs =>
+                      let es := !orderBy.isEmpty
+                      let od :=
+                        if ordExprs.isEmpty then []
+                        else
+                          let pkTies := sink.primaryKey.filter fun pk =>
+                            pk != sinkKeyName && baseSinkCols.any (·.name == pk) &&
+                            !ordExprs.any (fun (e, _) => match e with | .col 0 0 c => c == pk | _ => false)
+                          ordExprs ++ pkTies.map fun pk => (Sql.Expr.col 0 0 pk, GraphIR.SortDir.asc)
+                      (od, es)
+                    | none => ([], false)
+                  -- Guard 2: PostgreSQL buffer + TOAST + unroll CPU cost model.
+                  let keyTbl := match absorbedTbls.find? (fun (q : Nat × String) => q.1 == bp) with
+                    | some (_, t) => t
+                    | none => ""
+                  let avgK : Float :=
+                    match stats.colMultiplicity? m keyTbl bKeyCol with
+                    | some (avg, _) => if avg > 1.0 then avg else 1.0
+                    | none => 8.0
+                  let rowBytes : Float := nonKeyCols.foldl (fun acc c => acc + estColBytes c) 0.0
+                  let jsonBytes : Float := avgK * (rowBytes + 8.0 * nonKeyCols.length.toFloat)
+                  let toastBufs : Float :=
+                    if jsonBytes <= 2000.0 then 0.0
+                    else 3.0 + 2.0 * Float.ceil ((0.6 * jsonBytes) / 2000.0)
+                  let flatCost : Float := 3.0 + avgK + (if elimSort then 1.5 * avgK else 0.0)
+                  let rollupCost : Float := 4.0 + toastBufs + 0.15 * avgK * nonKeyCols.length.toFloat
+                  if jsonBytes <= 2000.0 && rollupCost < flatCost then
+                    some (sinkKeyName, nonKeyCols, ordDet, elimSort)
+                  else none
+                else none
+        let sinkPkProjected : Bool :=
+          !sink.primaryKey.isEmpty &&
+          sink.primaryKey.all fun pkCol =>
+            items.any fun (e, _) =>
+              match e with
+              | .col 0 p c => absPositions.contains p && matColName drivePos p c == pkCol
+              | _ => false
+        match keyed1NRollup? with
+        | some (sinkKeyName, nonKeyCols, ordDet, elimSort) =>
+          let keyColSpec := (baseSinkCols.find? (·.name == sinkKeyName)).getD
+            { name := sinkKeyName, type := .int64, nullable := false }
+          let guardedProj := FlinkPlan.filter (.isNotNull (.col 0 0 sinkKeyName)) rawProjFp
+          let objFields := nonKeyCols.map fun col => (col.name, Sql.Expr.col 0 0 col.name)
+          let aggPlan : FlinkPlan := .upsertAgg guardedProj
+            [(.col 0 0 sinkKeyName, sinkKeyName)]
+            [(.jsonbObjAgg objFields ordDet, "__json_items")]
+          let rollupSinkCols : List Column := [
+            { keyColSpec with nullable := false },
+            { name := "__json_items", type := .jsonb, nullable := true, sqlType := some "jsonb" }
+          ]
+          let rollupSink : SinkSpec := {
+            tableName := cfg.sinkTable
+            columns := rollupSinkCols
+            primaryKey := [sinkKeyName]
+            eventTimeCol := none
+            changelog := .upsert [sinkKeyName]
+          }
+          let rewriteRollupPg (e : Sql.Expr) : Sql.Expr :=
+            rewriteLevel0Expr (fun p c =>
+              if absPositions.contains p then
+                let mName := matColName drivePos p c
+                if mName == sinkKeyName then .col 0 0 sinkKeyName
+                else
+                  let rawText : Sql.Expr := .fn "__pg_jsonb_text" [.col 0 1 "val", .lit (.string mName)]
+                  match (nonKeyCols.find? (·.name == mName)).bind pgUnrollCastType with
+                  | some (some pgTy) => .fn "__pg_cast" [rawText, .lit (.string pgTy)]
+                  | _ => rawText
+              else .col 0 p c) e
+          let pgFroms : List Sql.From := [
+            .item (.table cfg.sinkTable),
+            .item (.unnest (.fn "__pg_jsonb_elements" [.col 0 0 "__json_items"]))
+          ]
+          let pgItems := items.map fun (e, n) => (rewriteRollupPg e, n)
+          let pgFilter := remFilters.map rewriteRollupPg
+          let pgDistinct := if distinct && sinkPkProjected then false else distinct
+          let pgOrderBy := if elimSort then [] else orderBy
+          let pgSelect : Sql.Select :=
+            .mk pgDistinct pgItems pgFroms pgFilter none pgOrderBy offset limit
+          { flink := some (aggPlan, rollupSink), postgres := pgSelect }
+        | none =>
+        -- Opt-in wire-format 1:N scalar array rollup (`cfg.wireRollup = true`, e.g. BSBM Q2):
+        -- When `drivePos` is 1:1 with the parameter-bound key `bKeyCol` (`driveSm.primaryKey == [bKeyCol]`),
+        -- `sink` is 1:N (`sink.primaryKey.length > 1`), and `items` projects exactly 1 scalar column
+        -- from a joined table (`p != drivePos`), roll up that child column via `ARRAY_AGG` into a
+        -- 1-row-per-parent sink (`PRIMARY KEY (bKeyCol)`) so the client expands the array in memory
+        -- instead of repeating wide parent columns 20x over TCP!
+        let wireArrayRollup? : Option (String × Nat × String × String × Ty) :=
+          if !cfg.wireRollup || topNOrd?.isSome || !remFroms.isEmpty || groupBy.isSome || !orderBy.isEmpty || limit.isSome || offset != 0 then none
+          else
+            match boundEqs.find? (fun (bp, bKeyCol, _) => bp == drivePos && driveSm.primaryKey == [bKeyCol]) with
+            | none => none
+            | some (_, bKeyCol, _) =>
+              if sink.primaryKey.length <= 1 then none
+              else
+                let nonDriveItemCols : List (Nat × String) :=
+                  dedupList ((items.flatMap fun (e, _) => collectLevel0Cols e).filter fun (p, _) => p != drivePos)
+                let remFilterUsesNonDrive : Bool :=
+                  (remFilters.flatMap collectLevel0Cols).any fun (p, _) => p != drivePos
+                match nonDriveItemCols, remFilterUsesNonDrive with
+                | [(cp, cc)], false =>
+                  let childMc := matColName drivePos cp cc
+                  match baseSinkCols.find? (·.name == childMc) with
+                  | some colSpec =>
+                    match colSpec.type with
+                    | .list _ | .jsonb => none
+                    | scalarTy => some (bKeyCol, cp, cc, childMc, scalarTy)
+                  | none => none
+                | _, _ => none
+        match wireArrayRollup? with
+        | some (bKeyCol, cp, cc, childMc, scalarTy) =>
+          let arrColName := s!"__arr_{cc}"
+          let driveKeepCols := dedupList (bKeyCol :: ((items.flatMap fun (e, _) => collectLevel0Cols e).filterMap fun (p, c) =>
+            if p == drivePos then some c else none))
+          let grpKeys := driveKeepCols.map fun c => (Sql.Expr.col 0 0 c, c)
+          let guardedProj := FlinkPlan.filter (.isNotNull (.col 0 0 bKeyCol)) rawProjFp
+          let aggPlan : FlinkPlan := .upsertAgg guardedProj grpKeys [(.arrayAgg (.col 0 0 childMc), arrColName)]
+          let driveColSpecs : List Column := driveKeepCols.map fun c =>
+            let base := (baseSinkCols.find? (·.name == c)).getD { name := c, type := .text, nullable := true }
+            if c == bKeyCol then { base with nullable := false } else base
+          let arrSinkCols : List Column := driveColSpecs ++ [{ name := arrColName, type := .list scalarTy, nullable := true }]
+          let arrSink : SinkSpec := {
+            tableName := cfg.sinkTable
+            columns := arrSinkCols
+            primaryKey := [bKeyCol]
+            eventTimeCol := none
+            changelog := .upsert [bKeyCol]
+          }
+          let rewriteWirePg (e : Sql.Expr) : Sql.Expr :=
+            rewriteLevel0Expr (fun p c =>
+              if p == cp && c == cc then .col 0 0 arrColName
+              else .col 0 0 (matColName drivePos p c)) e
+          let pgItems := items.map fun (e, n) =>
+            let e' := rewriteWirePg e
+            let n' := match e with
+              | .col 0 p c => if p == cp && c == cc then arrColName else n
+              | _ => n
+            (e', n')
+          let pgFilter := remFilters.map rewriteWirePg
+          let pgSelect : Sql.Select :=
+            .mk false pgItems [.item (.table cfg.sinkTable)] pgFilter none [] offset none
+          { flink := some (aggPlan, arrSink), postgres := pgSelect }
+        | none =>
         -- Map each remaining From's old start position to its new position (starting at 1).
         let rec buildPosMap (entries : List (Nat × Sql.From)) (nextPos : Nat) : List (Nat × Nat) :=
           match entries with
@@ -2436,11 +2648,23 @@ private def splitSelectCore (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) (
             else match posMap.find? (·.1 == p) with
               | some (_, newP) => .col 0 newP c
               | none => .col 0 p c) f)
-        let pgItems := items.map fun (e, n) => (rewritePg e, n)
+        let basePgItems := items.map fun (e, n) => (rewritePg e, n)
         let pgFilter := remFilters.map rewritePg
         let pgGroupBy := groupBy.map fun ks => ks.map rewritePg
+        -- For partitioned Top-N sinks (`PK (partCols..., __rn)`), rewrite `ORDER BY` to
+        -- `ORDER BY t0_0.__rn ASC` (and drop `LIMIT`) so PostgreSQL serves the Top-K via a
+        -- pure PK Index Scan with ZERO `Sort`, ZERO `LATERAL`, and ZERO JSONB/TOAST!
+        let (pgItems, pgOrderBy, pgLimit) :=
+          if topNOrd?.isSome && remFroms.isEmpty && groupBy.isNone && offset == 0 then
+            (basePgItems ++ [(.col 0 0 "__rn", "__ord_rn")],
+             [(basePgItems.length, GraphIR.SortDir.asc, GraphIR.NullsOrder.last)],
+             none)
+          else
+            (basePgItems, orderBy, limit)
+        -- Drop redundant `DISTINCT` when querying a single sink whose full PK is projected.
+        let pgDistinct := if distinct && remFroms.isEmpty && groupBy.isNone && sinkPkProjected then false else distinct
         let pgSelect : Sql.Select :=
-          .mk distinct pgItems pgFroms pgFilter pgGroupBy orderBy offset limit
+          .mk pgDistinct pgItems pgFroms pgFilter pgGroupBy pgOrderBy offset pgLimit
         { flink := some (flinkPlan, sink), postgres := pgSelect }
 
 /-- Same-parameter equality transitivity (`col1 = $k ∧ col2 = $k ⇔ col1 = $k ∧ col1 = col2`):
@@ -2565,9 +2789,101 @@ private def trySplitDerivedAggWrapper (cfg : SplitConfig) (m : Mapping) (stats :
     | none => none
   | _ => none
 
+/-- **PK-Unique Join-to-`EXISTS` Rewrite** (100% bag-exact from schema PK):
+When an inner join table `cTbl` at `cPos` has a 2-column primary key `(fk, val)`,
+is NOT referenced in `SELECT` / `ORDER BY` / `GROUP BY`, and appears in `WHERE` ONLY in:
+  1. an equi-join `cPos.fk = pPos.pCol` (`pPos ≠ cPos`), and
+  2. a constant/parameter equality `cPos.val = paramExpr` (`exprHasNoCols paramExpr`),
+then each `pPos` row matches AT MOST 1 row in `cTbl`. Replacing the join with
+`EXISTS (SELECT 1 FROM cTbl WHERE cTbl.fk = pPos.pCol AND cTbl.val = paramExpr)` is
+unconditionally bag-exact and lets `stream.child-array-agg-rollup` absorb it into the
+shared parent sink (e.g., unifying BSBM Q3 onto `bsbm_mat_0` with Q1 & Q4!). -/
+private partial def rewritePkUniqueJoinToExists (m : Mapping) : Sql.Select → Sql.Select
+  | q@(.mk d items froms filter none ord off lim) =>
+    let allSimpleTables := froms.length >= 2 && froms.all fun f => match f with | .item (.table _) => true | _ => false
+    if !allSimpleTables then q
+    else
+      let flatFilter := filter.flatMap splitConjuncts
+      let itemCols := items.flatMap fun (e, _) => collectLevel0Cols e
+      let cand? : Option (Nat × String × Nat × String × String × String × Sql.Expr × List Sql.Expr) :=
+        (List.range froms.length).findSome? fun cPos =>
+          match froms[cPos]? with
+          | some (Sql.From.item (Sql.Item.table cTbl)) =>
+            let sm := tableStreamMeta m cTbl
+            match sm.primaryKey with
+            | [pk1, pk2] =>
+              if itemCols.any (·.1 == cPos) then none
+              else
+                let (usesC, otherPreds) := flatFilter.partition fun e =>
+                  (collectLevel0Cols e).any (·.1 == cPos)
+                match usesC with
+                | [e1, e2] =>
+                  let matchJoin : Sql.Expr → Option (String × Nat × String)
+                    | .cmp .eq (.col 0 p1 c1) (.col 0 p2 c2) =>
+                      if p1 == cPos && p2 != cPos then some (c1, p2, c2)
+                      else if p2 == cPos && p1 != cPos then some (c2, p1, c1)
+                      else none
+                    | _ => none
+                  let matchParam : Sql.Expr → Option (String × Sql.Expr)
+                    | .cmp .eq (.col 0 p1 c1) rhs => if p1 == cPos && exprHasNoCols rhs then some (c1, rhs) else none
+                    | .cmp .eq lhs (.col 0 p1 c1) => if p1 == cPos && exprHasNoCols lhs then some (c1, lhs) else none
+                    | _ => none
+                  let pair? :=
+                    match matchJoin e1, matchParam e2 with
+                    | some (fk, pPos, pCol), some (val, pe) => some (fk, pPos, pCol, val, pe)
+                    | _, _ =>
+                      match matchJoin e2, matchParam e1 with
+                      | some (fk, pPos, pCol), some (val, pe) => some (fk, pPos, pCol, val, pe)
+                      | _, _ => none
+                  match pair? with
+                  | some (fk, pPos, pCol, val, pe) =>
+                    if (fk == pk1 && val == pk2) || (fk == pk2 && val == pk1) then
+                      some (cPos, cTbl, pPos, pCol, fk, val, pe, otherPreds)
+                    else none
+                  | none => none
+                | _ => none
+            | _ => none
+          | _ => none
+      match cand? with
+      | none => q
+      | some (cPos, cTbl, pPos, pCol, fk, val, pe, otherPreds) =>
+        let shiftPos (p : Nat) : Nat := if p > cPos then p - 1 else p
+        let rec shiftExpr : Sql.Expr → Sql.Expr
+          | .col 0 p c => .col 0 (shiftPos p) c
+          | .col l p c => .col l p c
+          | .lit v => .lit v
+          | .cmp op a b => .cmp op (shiftExpr a) (shiftExpr b)
+          | .arith op a b => .arith op (shiftExpr a) (shiftExpr b)
+          | .and a b => .and (shiftExpr a) (shiftExpr b)
+          | .or a b => .or (shiftExpr a) (shiftExpr b)
+          | .not a => .not (shiftExpr a)
+          | .isNull a => .isNull (shiftExpr a)
+          | .isNotNull a => .isNotNull (shiftExpr a)
+          | .caseWhen arms el => .caseWhen (arms.map fun (c, v) => (shiftExpr c, shiftExpr v)) (shiftExpr el)
+          | .size a => .size (shiftExpr a)
+          | .abs a => .abs (shiftExpr a)
+          | .strPred op a b => .strPred op (shiftExpr a) (shiftExpr b)
+          | .fn n args => .fn n (args.map shiftExpr)
+          | .array args => .array (args.map shiftExpr)
+          | .exists (.mk sd si sf sfl sg so soff slim) =>
+            .exists (.mk sd (si.map fun (e, n) => (shiftExpr e, n)) sf (sfl.map shiftExpr) sg so soff slim)
+          | .sub (.mk sd si sf sfl sg so soff slim) =>
+            .sub (.mk sd (si.map fun (e, n) => (shiftExpr e, n)) sf (sfl.map shiftExpr) sg so soff slim)
+          | e => e
+        let newFroms := froms.eraseIdx cPos
+        let newItems := items.map fun (e, n) => (shiftExpr e, n)
+        let pPos' := shiftPos pPos
+        let existsPred : Sql.Expr :=
+          .exists (.mk false [(.lit (.int 1), "_one")] [.item (.table cTbl)]
+            [.cmp .eq (.col 1 0 fk) (.col 0 pPos' pCol), .cmp .eq (.col 1 0 val) pe] none [] 0 none)
+        let newFilter := otherPreds.map shiftExpr ++ [existsPred]
+        rewritePkUniqueJoinToExists m (.mk d newItems newFroms newFilter none ord off lim)
+  | other => other
+
 /-- Split a `Sql.Select` into a Flink SQL continuous query + sink DDL + residual PostgreSQL query.
 Handles `DISTINCT ON` → Flink Stream Deduplication, `HAVING` / derived-agg wrappers,
-`= ANY($ids)` batch-filter pull-up, derived `DISTINCT` flattening, and same-parameter equality transitivity. -/
+`= ANY($ids)` batch-filter pull-up, derived `DISTINCT` flattening, PK-unique join-to-EXISTS,
+and same-parameter equality transitivity. -/
 def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) (stats : Statistics := {}) : SplitPlan :=
   match trySplitDistinctOn cfg m q with
   | some sp => sp
@@ -2575,6 +2891,6 @@ def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) (stats : Stat
     match trySplitDerivedAggWrapper cfg m stats q with
     | some sp => sp
     | none =>
-      splitSelectCore cfg m (inferSameParamEqualities (flattenDerivedDistinctSelect (pullBatchAnyFromDerived q))) stats
+      splitSelectCore cfg m (rewritePkUniqueJoinToExists m (inferSameParamEqualities (flattenDerivedDistinctSelect (pullBatchAnyFromDerived q)))) stats
 
 end CypherLean.Materialize

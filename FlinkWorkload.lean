@@ -223,11 +223,18 @@ private def renderPgPartialAgg (colRef : Nat → String → String) : PartialAgg
   | .sum e => do pure s!"SUM({← renderPgExpr colRef e})"
   | .min e => do pure s!"MIN({← renderPgExpr colRef e})"
   | .max e => do pure s!"MAX({← renderPgExpr colRef e})"
-  | .jsonbObjAgg fields => do
+  | .jsonbObjAgg fields ordBy => do
     let pairs ← fields.mapM fun (k, e) => do
       let kEsc := k.replace "'" "''"
       pure s!"'{kEsc}', {← renderPgExpr colRef e}"
-    pure s!"COALESCE(jsonb_agg(jsonb_build_object({String.intercalate ", " pairs})), '[]'::jsonb)"
+    let ordClause ←
+      if ordBy.isEmpty then pure ""
+      else do
+        let os ← ordBy.mapM fun (oe, dir) => do
+          let s ← renderPgExpr colRef oe
+          pure s!"{s} {if dir == .desc then "DESC" else "ASC"}"
+        pure s!" ORDER BY {String.intercalate ", " os}"
+    pure s!"COALESCE(jsonb_agg(jsonb_build_object({String.intercalate ", " pairs}){ordClause}), '[]'::jsonb)"
   | .arrayAgg e => do
     pure s!"array_agg({← renderPgExpr colRef e})"
   | .filtered inner pred => do
@@ -455,6 +462,7 @@ private def handleWorkload (raw : String) : Except String WireValue := do
     maxRegularJoinStateRows := (cfgObj.getObjValAs? Nat "maxRegularJoinStateRows").toOption.getD 0
     materializeResidualCounts := (cfgObj.getObjValAs? Bool "materializeResidualCounts").toOption.getD false
     rollupDependentEntities := (cfgObj.getObjValAs? Bool "rollupDependentEntities").toOption.getD false
+    wireRollup := (cfgObj.getObjValAs? Bool "wireRollup").toOption.getD false
     exactTemporalJoins := (cfgObj.getObjValAs? Bool "exactTemporalJoins").toOption.getD false
     requireBenefit := (cfgObj.getObjValAs? Bool "requireBenefit").toOption.getD false
     minAggregateRows := (cfgObj.getObjValAs? Nat "minAggregateRows").toOption.getD 0

@@ -160,7 +160,7 @@ def partialAggToAggCall (pa : PartialAgg) (alias : String) : GraphIR.AggCall :=
   | .sum e => { kind := .sum, alias, arg := some (sqlExprToGraphExpr (fun _ c => .binding c) e), distinct := false }
   | .min e => { kind := .min, alias, arg := some (sqlExprToGraphExpr (fun _ c => .binding c) e), distinct := false }
   | .max e => { kind := .max, alias, arg := some (sqlExprToGraphExpr (fun _ c => .binding c) e), distinct := false }
-  | .jsonbObjAgg fields =>
+  | .jsonbObjAgg fields _ =>
     let args := fields.flatMap fun (k, e) => [.lit (.string k), sqlExprToGraphExpr (fun _ c => .binding c) e]
     { kind := .engineFunction, alias, arg := some (.call "jsonb_obj_agg" args), distinct := false }
   | .arrayAgg e =>

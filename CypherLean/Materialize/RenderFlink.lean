@@ -177,7 +177,7 @@ def renderPartialAgg (colRef : Nat → String → String) : PartialAgg → Excep
   | .sum e => do pure s!"SUM({← renderFlinkExpr colRef e})"
   | .min e => do pure s!"MIN({← renderFlinkExpr colRef e})"
   | .max e => do pure s!"MAX({← renderFlinkExpr colRef e})"
-  | .jsonbObjAgg fields => do
+  | .jsonbObjAgg fields _ => do
     let pairs ← fields.mapM fun (k, e) => do
       let kEsc := k.replace "'" "''"
       pure s!"'{kEsc}' VALUE {← renderFlinkExpr colRef e}"
@@ -596,45 +596,89 @@ def renderPostgresSinkDDL (sink : SinkSpec) : String :=
   let body := String.intercalate ",\n" (colDefs ++ pkDef)
   s!"CREATE TABLE {pgIdent sink.tableName} (\n{body}\n);"
 
-/-- Emit PostgreSQL secondary `CREATE INDEX IF NOT EXISTS` statements for `sink`:
-1. Composite multi-column B-tree indexes when a residual query filters on 2+ columns,
-2. Single-column B-tree indexes for non-leading-PK filter/group columns,
-3. `ORDER BY` B-tree indexes for `ORDER BY ... LIMIT K` queries so Postgres can serve
-   top-K via an Index Scan without sorting the entire materialized table. -/
-def renderPostgresSinkIndexes (sink : SinkSpec) (queries : List Sql.Select) : List String :=
-  let collectSpecs : List (List String) := queries.foldl (fun acc q =>
-    match q with
-    | .mk _ items froms filter grp orderBy _ limit? =>
-      let sinkPositions := (indexFroms froms).filterMap fun (pos, f) =>
-        match f with
-        | .item (.table t) => if t == sink.tableName then some pos else none
-        | _ => none
-      if sinkPositions.isEmpty then acc
+private partial def collectSinkIndexSpecs (sink : SinkSpec) (q : Sql.Select) :
+    List (Bool × List (String × GraphIR.SortDir)) :=
+  let isArrayCol (c : String) : Bool :=
+    match sink.columns.find? (·.name == c) with
+    | some col => match col.type with | .list _ => true | _ => false
+    | none => false
+  let rec flattenAnds : Sql.Expr → List Sql.Expr
+    | .and a b => flattenAnds a ++ flattenAnds b
+    | e => [e]
+  match q with
+  | .unionAll _ a b => collectSinkIndexSpecs sink a ++ collectSinkIndexSpecs sink b
+  | .mk _ items froms filter grp orderBy _ _ =>
+    let subSpecs := froms.flatMap fun f =>
+      match f with
+      | .item (.derived sub) => collectSinkIndexSpecs sink sub
+      | .leftJoin its _ => its.flatMap fun it =>
+          match it with | .derived sub => collectSinkIndexSpecs sink sub | _ => []
+      | _ => []
+    let sinkPositions := (indexFroms froms).filterMap fun (pos, f) =>
+      match f with
+      | .item (.table t) => if t == sink.tableName then some pos else none
+      | _ => none
+    let hereSpecs : List (Bool × List (String × GraphIR.SortDir)) :=
+      if sinkPositions.isEmpty then []
       else
-        let filterCols := (filter.flatMap collectLevel0Cols ++ (grp.getD []).flatMap collectLevel0Cols).filterMap fun (p, c) =>
+        let allFilterCols := (filter.flatMap collectLevel0Cols ++ (grp.getD []).flatMap collectLevel0Cols).filterMap fun (p, c) =>
           if sinkPositions.contains p then some c else none
-        let uniqFilterCols := filterCols.foldl (fun a c => if a.contains c then a else a ++ [c]) []
-        let ordCols :=
-          if limit?.isSome then
-            orderBy.filterMap fun (ord, _, _) =>
-              match items[ord]? with
-              | some (.col 0 p c, _) => if sinkPositions.contains p then some c else none
-              | _ => none
-          else []
-        let uniqOrdCols := ordCols.foldl (fun a c => if a.contains c then a else a ++ [c]) []
-        let candSpecs : List (List String) :=
-          -- Composite filter (+ trailing order) index when ≥ 2 filter columns
-          (if uniqFilterCols.length >= 2 then [uniqFilterCols] else []) ++
-          -- Single filter column if not already the leading PK column
-          (if uniqFilterCols.length == 1 && sink.primaryKey.head? != uniqFilterCols.head? then [uniqFilterCols] else []) ++
-          -- ORDER BY ... LIMIT index when unfiltered and not already leading PK
-          (if uniqFilterCols.isEmpty && !uniqOrdCols.isEmpty && sink.primaryKey.head? != uniqOrdCols.head? then [uniqOrdCols] else [])
-        candSpecs.foldl (fun a sp => if a.contains sp then a else a ++ [sp]) acc
-    | .unionAll _ _ _ => acc) []
-  collectSpecs.map fun cols =>
-    let idxSuffix := String.intercalate "_" cols
-    let colList := String.intercalate ", " (cols.map pgIdent)
-    s!"CREATE INDEX IF NOT EXISTS {pgIdent s!"idx_{sink.tableName}_{idxSuffix}"} ON {pgIdent sink.tableName} ({colList});"
+        let uniqAllFilterCols := allFilterCols.foldl (fun a c => if a.contains c then a else a ++ [c]) []
+        let arrCols := uniqAllFilterCols.filter isArrayCol
+        let flatFilters := filter.flatMap flattenAnds
+        let eqScalarCols := (flatFilters.filterMap fun e =>
+          match e with
+          | .cmp .eq (.col 0 p c) rhs =>
+            if sinkPositions.contains p && !isArrayCol c && (collectLevel0Cols rhs).isEmpty then some c else none
+          | .cmp .eq lhs (.col 0 p c) =>
+            if sinkPositions.contains p && !isArrayCol c && (collectLevel0Cols lhs).isEmpty then some c else none
+          | _ => none).foldl (fun a c => if a.contains c then a else a ++ [c]) []
+        let otherScalarCols := (uniqAllFilterCols.filter fun c => !isArrayCol c && !eqScalarCols.contains c)
+        let allScalarFilterCols := eqScalarCols ++ otherScalarCols
+        let ordCols : List (String × GraphIR.SortDir) :=
+          (orderBy.filterMap fun (ord, dir, _) =>
+            match items[ord]? with
+            | some (.col 0 p c, _) =>
+              if sinkPositions.contains p && !isArrayCol c then some (c, dir) else none
+            | _ => none).foldl (fun a (c, d) => if a.any (·.1 == c) then a else a ++ [(c, d)]) []
+        let isPkPrefix (cols : List (String × GraphIR.SortDir)) : Bool :=
+          !cols.isEmpty && cols.length <= sink.primaryKey.length &&
+            (cols.zip sink.primaryKey).all fun ((c, d), pk) => c == pk && d == .asc
+        let ginSpecs := arrCols.map fun c => (true, [(c, GraphIR.SortDir.asc)])
+        let ordSpec : List (Bool × List (String × GraphIR.SortDir)) :=
+          if ordCols.isEmpty then []
+          else
+            let eqPairs := eqScalarCols.filter (fun c => !ordCols.any (·.1 == c)) |>.map (·, GraphIR.SortDir.asc)
+            let combined := eqPairs ++ ordCols
+            if isPkPrefix combined then [] else [(false, combined)]
+        let filtSpec : List (Bool × List (String × GraphIR.SortDir)) :=
+          if allScalarFilterCols.isEmpty then []
+          else
+            let pairs := allScalarFilterCols.map (·, GraphIR.SortDir.asc)
+            if isPkPrefix pairs || !ordSpec.isEmpty && allScalarFilterCols.length == eqScalarCols.length then []
+            else [(false, pairs)]
+        ginSpecs ++ ordSpec ++ filtSpec
+    hereSpecs ++ subSpecs
+
+/-- Emit PostgreSQL secondary `CREATE INDEX IF NOT EXISTS` statements for `sink`:
+1. `USING GIN` indexes for array columns (`Ty.list _`) referenced in `WHERE` filters,
+2. Order-matching B-tree indexes `(eqScalarCols..., orderCols...)` (or `(orderCols...)` when
+   no scalar equality filter is present) so `ORDER BY ... LIMIT K` queries can use an Index Scan
+   with early exit and zero `Sort` node,
+3. Composite / single-column B-tree indexes for non-leading-PK scalar filter/group columns,
+   recursing into derived subqueries (`FROM (SELECT ...)` / `LEFT JOIN (SELECT ...)`). -/
+def renderPostgresSinkIndexes (sink : SinkSpec) (queries : List Sql.Select) : List String :=
+  let specs := queries.foldl (fun acc q =>
+    (collectSinkIndexSpecs sink q).foldl (fun a sp => if a.contains sp then a else a ++ [sp]) acc) []
+  specs.map fun (isGin, cols) =>
+    let idxSuffix := String.intercalate "_" (cols.map fun (c, d) => if d == .desc then s!"{c}_desc" else c)
+    if isGin then
+      let colList := String.intercalate ", " (cols.map fun (c, _) => pgIdent c)
+      s!"CREATE INDEX IF NOT EXISTS {pgIdent s!"idx_{sink.tableName}_{idxSuffix}_gin"} ON {pgIdent sink.tableName} USING GIN ({colList});"
+    else
+      let colList := String.intercalate ", " (cols.map fun (c, d) =>
+        if d == .desc then s!"{pgIdent c} DESC" else pgIdent c)
+      s!"CREATE INDEX IF NOT EXISTS {pgIdent s!"idx_{sink.tableName}_{idxSuffix}"} ON {pgIdent sink.tableName} ({colList});"
 
 /-- Render the target-engine DDL / view registration for a materialized sink table:
 - `postgres`: `CREATE TABLE ...`

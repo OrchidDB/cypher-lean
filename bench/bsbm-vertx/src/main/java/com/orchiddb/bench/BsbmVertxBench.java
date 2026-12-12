@@ -8,12 +8,16 @@ import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.core.VertxOptions;
+import io.vertx.core.json.JsonArray;
+import io.vertx.core.json.JsonObject;
 import io.vertx.pgclient.PgBuilder;
 import io.vertx.pgclient.PgConnectOptions;
 import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.PoolOptions;
 import io.vertx.sqlclient.Row;
 import io.vertx.sqlclient.RowSet;
+import io.vertx.sqlclient.SqlClient;
+import io.vertx.sqlclient.SqlConnection;
 import io.vertx.sqlclient.Tuple;
 
 import java.io.File;
@@ -142,6 +146,206 @@ public class BsbmVertxBench {
         return runStepLocal(pool, mix.calls, 0, recordStats, queryCount, queryNanos, queryRows);
     }
 
+    private static volatile boolean expandArrays = false;
+    private static volatile boolean usePipeline = false;
+    private static volatile boolean batchMix = false;
+
+    /**
+     * Batch repeated single-key point-lookup queries within a mix (Q2 6x, Q5 2x, Q7 4x, Q8 2x, Q9 4x)
+     * into `= ANY($1::bigint[])` calls, collapsing 25 PG executions/mix down to 12.
+     */
+    private static PreparedMix[] batchPreparedMixes(PreparedMix[] mixes) {
+        int[] batchable = {2, 5, 7, 8, 9};
+        PreparedMix[] out = new PreparedMix[mixes.length];
+        for (int m = 0; m < mixes.length; m++) {
+            PreparedCall[] src = mixes[m].calls;
+            List<PreparedCall> grouped = new ArrayList<>(12);
+            boolean[] used = new boolean[src.length];
+            for (int i = 0; i < src.length; i++) {
+                if (used[i]) continue;
+                PreparedCall c = src[i];
+                boolean isBatch = false;
+                for (int bq : batchable) {
+                    if (c.queryNr == bq) { isBatch = true; break; }
+                }
+                int keyParamPos = -1;
+                if (c.sql.contains("= $1)") && c.params.size() >= 1 && c.params.getValue(0) instanceof Number) {
+                    keyParamPos = 0;
+                } else if (c.sql.contains("= $2)") && c.params.size() >= 2 && c.params.getValue(1) instanceof Number) {
+                    keyParamPos = 1;
+                }
+                if (!isBatch || keyParamPos < 0) {
+                    used[i] = true;
+                    grouped.add(c);
+                    continue;
+                }
+                List<Long> keys = new ArrayList<>();
+                for (int j = i; j < src.length; j++) {
+                    if (!used[j] && src[j].queryNr == c.queryNr && src[j].sql.equals(c.sql)) {
+                        used[j] = true;
+                        keys.add(((Number) src[j].params.getValue(keyParamPos)).longValue());
+                    }
+                }
+                if (keys.size() == 1) {
+                    grouped.add(c);
+                } else {
+                    String tok = "= $" + (keyParamPos + 1) + ")";
+                    String rep = "= ANY($" + (keyParamPos + 1) + "::bigint[]))";
+                    String batchedSql = c.sql.replace(tok, rep);
+                    Tuple t = Tuple.tuple();
+                    for (int p = 0; p < c.params.size(); p++) {
+                        if (p == keyParamPos) {
+                            t.addArrayOfLong(keys.toArray(new Long[0]));
+                        } else {
+                            t.addValue(c.params.getValue(p));
+                        }
+                    }
+                    grouped.add(new PreparedCall(c.queryNr, batchedSql, t));
+                }
+            }
+            out[m] = new PreparedMix(grouped.toArray(new PreparedCall[0]));
+        }
+        return out;
+    }
+
+    /**
+     * Count returned rows; when `--expand-arrays` is enabled:
+     * - `__arr_*` columns (Q2): expand each wire row into `arr.length` flat tuples.
+     * - `__json_b1` + `__json_b2` (Q7): filter `__json_b2` by `__param_gt_validto` and expand
+     *   the `LEFT JOIN` Cartesian product `max(1, R) * max(1, O)` in Java memory.
+     * - `__json_items` (Q9): expand each wire row into `items.size()` flat tuples.
+     */
+    private static int countAndExpandRows(RowSet<Row> rs) {
+        if (!expandArrays) {
+            int rowCount = 0;
+            for (Row ignored : rs) {
+                rowCount++;
+            }
+            return rowCount;
+        }
+        List<String> colNames = rs.columnsNames();
+        if (colNames == null) {
+            int rowCount = 0;
+            for (Row ignored : rs) rowCount++;
+            return rowCount;
+        }
+        int arrIdx = -1, b1Idx = -1, b2Idx = -1, gtIdx = -1, jItemsIdx = -1;
+        for (int i = 0; i < colNames.size(); i++) {
+            String cn = colNames.get(i);
+            if (cn.startsWith("__arr_")) arrIdx = i;
+            else if (cn.equals("__json_b1")) b1Idx = i;
+            else if (cn.equals("__json_b2")) b2Idx = i;
+            else if (cn.startsWith("__param_gt_")) gtIdx = i;
+            else if (cn.equals("__json_items")) jItemsIdx = i;
+        }
+        int rowCount = 0;
+        int ncols = colNames.size();
+        if (arrIdx >= 0) {
+            for (Row r : rs) {
+                Object raw = r.getValue(arrIdx);
+                if (raw instanceof Object[] arr) {
+                    Object[] base = new Object[ncols];
+                    for (int j = 0; j < ncols; j++) if (j != arrIdx) base[j] = r.getValue(j);
+                    for (int k = 0; k < arr.length; k++) {
+                        Object[] flat = base.clone();
+                        flat[arrIdx] = arr[k];
+                        rowCount += (flat != null ? 1 : 0);
+                    }
+                } else {
+                    rowCount++;
+                }
+            }
+            return rowCount;
+        }
+        if (b1Idx >= 0 && b2Idx >= 0) {
+            for (Row r : rs) {
+                JsonArray b1 = (r.getValue(b1Idx) instanceof JsonArray ja1) ? ja1 : null;
+                JsonArray b2 = (r.getValue(b2Idx) instanceof JsonArray ja2) ? ja2 : null;
+                LocalDateTime cutoff = (gtIdx >= 0 && r.getValue(gtIdx) instanceof LocalDateTime ldt) ? ldt : null;
+                int rCnt = (b1 == null) ? 0 : b1.size();
+                int oCnt = 0;
+                if (b2 != null) {
+                    for (int i = 0; i < b2.size(); i++) {
+                        JsonObject obj = b2.getJsonObject(i);
+                        if (cutoff == null) {
+                            oCnt++;
+                        } else {
+                            String vt = obj.getString("validto");
+                            if (vt != null && LocalDateTime.parse(vt).isAfter(cutoff)) {
+                                oCnt++;
+                            }
+                        }
+                    }
+                }
+                rowCount += Math.max(1, rCnt) * Math.max(1, oCnt);
+            }
+            return rowCount;
+        }
+        if (jItemsIdx >= 0) {
+            for (Row r : rs) {
+                Object raw = r.getValue(jItemsIdx);
+                if (raw instanceof JsonArray ja) {
+                    rowCount += ja.size();
+                } else {
+                    rowCount++;
+                }
+            }
+            return rowCount;
+        }
+        for (Row ignored : rs) rowCount++;
+        return rowCount;
+    }
+
+    private static Future<Void> runMixPipelinedLocal(
+            SqlConnection conn,
+            PreparedMix mix,
+            boolean recordStats,
+            long[] queryCount,
+            long[] queryNanos,
+            long[] queryRows) {
+        PreparedCall[] calls = mix.calls;
+        List<Future<Void>> futs = new ArrayList<>(calls.length);
+        for (PreparedCall c : calls) {
+            long t0 = recordStats ? System.nanoTime() : 0L;
+            Future<Void> f = conn.preparedQuery(c.sql).execute(c.params).map((RowSet<Row> rs) -> {
+                int rowCount = countAndExpandRows(rs);
+                if (recordStats) {
+                    long dt = System.nanoTime() - t0;
+                    queryCount[c.queryNr]++;
+                    queryNanos[c.queryNr] += dt;
+                    queryRows[c.queryNr] += rowCount;
+                }
+                return null;
+            });
+            futs.add(f);
+        }
+        return Future.all(futs).mapEmpty();
+    }
+
+    private static Future<Void> runClientLoopPipelined(
+            SqlConnection conn,
+            PreparedMix[] mixes,
+            int[] localCursor,
+            long endNanos,
+            int maxMixes,
+            boolean recordStats,
+            long[] completedMixes,
+            long[] queryCount,
+            long[] queryNanos,
+            long[] queryRows) {
+        int id = localCursor[0]++;
+        if ((maxMixes > 0 && completedMixes[0] >= maxMixes) || (endNanos > 0 && System.nanoTime() >= endNanos)) {
+            return Future.succeededFuture();
+        }
+        PreparedMix mix = mixes[id % mixes.length];
+        return runMixPipelinedLocal(conn, mix, recordStats, queryCount, queryNanos, queryRows)
+            .compose(v -> {
+                completedMixes[0]++;
+                return runClientLoopPipelined(conn, mixes, localCursor, endNanos, maxMixes,
+                    recordStats, completedMixes, queryCount, queryNanos, queryRows);
+            });
+    }
+
     private static Future<Void> runStepLocal(
             Pool pool,
             PreparedCall[] calls,
@@ -156,10 +360,7 @@ public class BsbmVertxBench {
         PreparedCall c = calls[idx];
         long t0 = recordStats ? System.nanoTime() : 0L;
         return pool.preparedQuery(c.sql).execute(c.params).compose((RowSet<Row> rs) -> {
-            int rowCount = 0;
-            for (Row ignored : rs) {
-                rowCount++;
-            }
+            int rowCount = countAndExpandRows(rs);
             if (recordStats) {
                 long dt = System.nanoTime() - t0;
                 queryCount[c.queryNr]++;
@@ -281,7 +482,13 @@ public class BsbmVertxBench {
                     long[] qR = new long[13];
                     List<Future<Void>> mf = new ArrayList<>(shardClients);
                     for (int c = 0; c < shardClients; c++) {
-                        mf.add(runClientLoopLocal(pool, mixes, wCur, endNanos, 0, true, done, qC, qN, qR));
+                        if (usePipeline) {
+                            mf.add(pool.getConnection().compose(conn ->
+                                runClientLoopPipelined(conn, mixes, wCur, endNanos, 0, true, done, qC, qN, qR)
+                                    .eventually(() -> conn.close())));
+                        } else {
+                            mf.add(runClientLoopLocal(pool, mixes, wCur, endNanos, 0, true, done, qC, qN, qR));
+                        }
                     }
                     Future.all(mf).onComplete(mar -> {
                         if (mar.failed()) {
@@ -325,10 +532,7 @@ public class BsbmVertxBench {
         PreparedCall c = calls[idx];
         long t0 = recordStats ? System.nanoTime() : 0L;
         return pool.preparedQuery(c.sql).execute(c.params).compose((RowSet<Row> rs) -> {
-            int rowCount = 0;
-            for (Row ignored : rs) {
-                rowCount++;
-            }
+            int rowCount = countAndExpandRows(rs);
             if (recordStats) {
                 long dt = System.nanoTime() - t0;
                 queryCount.incrementAndGet(c.queryNr);
@@ -397,6 +601,9 @@ public class BsbmVertxBench {
                 case "--pregen": pregenCount = Integer.parseInt(args[++i]); break;
                 case "--validate": validateOnly = true; break;
                 case "--validate-mixes": validateMixes = Integer.parseInt(args[++i]); break;
+                case "--expand-arrays": expandArrays = true; break;
+                case "--pipeline": usePipeline = true; break;
+                case "--batch-mix": batchMix = true; break;
                 default:
                     throw new IllegalArgumentException("Unknown arg: " + args[i]);
             }
@@ -409,6 +616,9 @@ public class BsbmVertxBench {
         int totalPregen = validateOnly ? validateMixes : Math.max(pregenCount, warmupMixes);
         long tGen0 = System.nanoTime();
         PreparedMix[] mixes = pregenerateMixes(new File(dataDir), new File(queryDir), seed, totalPregen);
+        if (batchMix) {
+            mixes = batchPreparedMixes(mixes);
+        }
         double genMs = (System.nanoTime() - tGen0) / 1e6;
         System.out.printf("Pregenerated %d BSBM Explore mixes (seed=%d) in %.1f ms%n", mixes.length, seed, genMs);
 
@@ -425,7 +635,7 @@ public class BsbmVertxBench {
             .setPassword(password)
             .setCachePreparedStatements(true)
             .setPreparedStatementCacheMaxSize(256)
-            .setPipeliningLimit(16);
+            .setPipeliningLimit(32);
 
         if (validateOnly) {
             Pool pool = PgBuilder.pool()

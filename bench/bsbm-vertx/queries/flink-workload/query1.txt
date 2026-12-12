@@ -1,4 +1,4 @@
-SELECT DISTINCT t0_0.nr AS nr,
+SELECT t0_0.nr AS nr,
   t0_0.label AS label
 FROM
   bsbm_mat_0 AS t0_0
