@@ -1,0 +1,2932 @@
+{
+  "system": "lynxdb",
+  "display": "LynxDB",
+  "kind": [
+    "columnar",
+    "search"
+  ],
+  "checkout": "~/orchiddb/db-sources/lynxdb",
+  "revision": "main @ b3cb6dbba9",
+  "architecture": "LynxDB is a Go-based columnar log and event analytics database executing Piped Processing Language (PPL) queries over immutable, time-partitioned, schema-free shredded columnar parts (`pkg/colstore`). Queries flow through four stages: (1) PPL parsing and compilation (`pkg/ppl`) with an LRU compiled-plan cache (`pkg/query/cache.go`) that keeps relative time bounds symbolic; (2) an 8-pass fixpoint rule-based IR optimizer (`pkg/ir/opt/opt.go`) running 7 rewrite rules (`fold-constants`, `merge-filters`, `remove-true-filter`, `prune-scan`, `time-range-to-scan`, `sort-limit-to-topn`, `limit-into-scan`) followed by top-down column and unused-aggregate pruning (`pkg/ir/opt/prune.go`); (3) subquery resolution (`pkg/engine/columnar/subquery.go`) and two-phase aggregate rewrites (`pkg/engine/columnar/values.go`: `collected` and `premapped`); and (4) maximal bottom-up pushdown of scan-rooted subplans into the vectorized columnar executor (`pkg/colstore/exec`), with any remaining operators (joins, window/eventstats/streamstats, unions) running over streamed columnar batches in the row pipeline (`pkg/engine/physical`, `pkg/engine/pipeline`).\n\nLynxDB has no Volcano/Cascades cost-based join enumerator; instead, its optimization depth lives in storage-aware columnar specialization inside `pkg/colstore/exec/compile.go` and `pkg/colstore/part`. Incoming JSON/log documents are shredded directly into typed subcolumns without storing a row-oriented `_source` blob (`pkg/colstore/shred`), and parts store rich metadata and specialized encodings: striped Elias-Fano partitioned cell token/prefix/numeric filters (`pkg/colstore/tokenfilter/cells.go`), budgeted per-block `WordIndex` inverted posting lists (bitmap/RLE/Elias-Fano) with 80-byte `UnlistedSummary` (`pkg/colstore/part/index.go`), part-level shared dictionaries with per-position bit-packed templates (`pkg/colstore/part/dictionary.go`, `packed.go`), part-footer low-cardinality `Counts`, multi-resolution UTC `TimeCount` block histograms (`pkg/colstore/part/timecounts.go`), and optional materialized `Recent` blocks on sort-key-ordered parts (`pkg/colstore/recent.go`).\n\nAt execution time, the columnar compiler selects specialized fast paths: sort-key-ordered zero-hash streaming aggregation (`agg_ordered.go`), part-dictionary code-level grouping and distinct-count bitmaps (`agg_codes.go`), atomic shared dictionary predicate verdict caching (`filter_codes.go`), branch-aware scalar DAG CSE with coalesced single-pass JSON-trie and regex extraction (`cse.go`, `json_extract.go`), dynamic atomic N-th bound pruning for Top-N/Dedup/earliest-latest groups (`topbound.go`, `dedup.go`, `agg_least.go`), per-part adaptive filter miss/latest-time/sparse-row memoization (`part/misses.go`), coalesced `MADV_WILLNEED` I/O read-ahead (`advise_unix.go`), and Go 1.27 SIMD mask and AVX2/AVX-512 Teddy multi-pattern string kernels (`vec/mask_simd.go`, `tokenfilter/words_simd_amd64.go`).",
+  "entries": [
+    {
+      "id": "expr.const-fold",
+      "support": "full",
+      "name": "Constant folding",
+      "where": [
+        "pkg/ir/opt/opt.go:foldConstants",
+        "pkg/query/query.go:Fold",
+        "pkg/colstore/exec/agg_plan.go:evalConst"
+      ],
+      "summary": "Evaluates deterministic expressions over literals at plan time using the pipeline expression evaluator, and folds constant aggregate keys in the columnar executor.",
+      "conditions": "Fires on ir.Filter and ir.Compute for foldable expressions whose children are all literals (excluding volatile functions, subqueries, Search, and RelativeTime).",
+      "default": "always",
+      "example": "-- before\nsource=logs | where status = 200 + 300\n-- after\nsource=logs | where status = 500",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.bool-simplify",
+      "support": "partial",
+      "name": "Boolean simplification (true-filter & double negation)",
+      "where": [
+        "pkg/ir/opt/opt.go:removeTrueFilter",
+        "pkg/ir/opt/opt.go:mergeFilters",
+        "pkg/colstore/exec/compile.go:pred"
+      ],
+      "summary": "Removes Filters with literal TRUE conditions, merges adjacent Filters into AND, eliminates double negation NOT(NOT(x)) during columnar predicate compilation, and converts OpMatch == false into negated within-column match.",
+      "conditions": "No general CNF/DNF normalization, absorption, or De Morgan pass on arbitrary boolean trees.",
+      "default": "always",
+      "example": "-- before\nsource=logs | where true | where NOT(NOT(level = 'ERROR'))\n-- after\nScan(logs) -> Filter(level = 'ERROR')",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.null-simplify",
+      "support": "partial",
+      "name": "Presence & nullability predicate compilation",
+      "where": [
+        "pkg/colstore/exec/compile.go:presence",
+        "pkg/colstore/exec/filter.go:decide"
+      ],
+      "summary": "Compiles IS NULL and IS MISSING on columns into fast presence-only predicates (predHas) that settle from block column directory metadata (Count == 0 or Count == rows) without decoding values.",
+      "conditions": "Schema is open/dynamic at plan time, so NOT NULL constraint folding happens per block at scan time rather than statically in IR.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.distinct-from-simplify",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "PPL does not have SQL IS [NOT] DISTINCT FROM syntax.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.is-bool-simplify",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented in LynxDB's IR or columnar expression optimizer.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.coalesce-nonnull",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented in LynxDB's IR or columnar expression optimizer.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.or-to-saop",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented in LynxDB's IR or columnar expression optimizer.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.in-values-to-any",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "PPL does not have SQL IN (VALUES ...) syntax.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.contradiction",
+      "support": "partial",
+      "name": "Range contradiction & empty-set detection",
+      "where": [
+        "pkg/colstore/exec/compile.go:mergeRanges",
+        "pkg/colstore/exec/filter.go:ints",
+        "pkg/colstore/exec/compile.go:pred"
+      ],
+      "summary": "Detects unsatisfiable merged integer ranges (lo > hi sets p.none = true), empty IN / ValueSet predicates, and type-mismatched column predicates (compiling to predConst false), skipping all blocks.",
+      "conditions": "Applies to merged integer range conjuncts and empty membership sets; does not detect general equality contradictions like x = 'a' AND x = 'b'.",
+      "default": "always",
+      "example": "-- before\nsource=logs | where latency > 100 AND latency < 50\n-- after\npredNum{lo: 101, hi: 49, none: true} -> verdict none (0 blocks scanned)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.redundant-pred",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented in LynxDB's IR or columnar expression optimizer.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.transitive-pred",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented in LynxDB's IR or columnar expression optimizer.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.in-list",
+      "support": "full",
+      "name": "IN-list to hash set, NumberSet, ValueSet, and sort-key pushdown",
+      "where": [
+        "pkg/colstore/exec/irplan/inlist.go:inList",
+        "pkg/colstore/exec/compile.go:pred",
+        "pkg/colstore/exec/compile.go:pushdown"
+      ],
+      "summary": "Rewrites IN lists of <= 16 literals to individual comparisons and longer literal lists (> 16) to typed hash sets (OpIn / OpInNum) or compact ValueSet (OpInSet) for subqueries, with sort-key and token-filter pushdown.",
+      "conditions": "Constant literal lists > listedComparisons (16) use hash sets; single-column IN subqueries stream into exec.ValueSet.",
+      "default": "always",
+      "example": "-- before\nsource=logs | where host IN ('h1','h2',...,'h50')\n-- after\nOpIn(host, map[string]struct{...}) + KeyFilter.In / TokenTest pushdown",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.like-range",
+      "support": "full",
+      "name": "LIKE / regex / glob pattern compilation & token/prefix extraction",
+      "where": [
+        "pkg/colstore/exec/irplan/irplan.go:likeSubstring",
+        "pkg/colstore/exec/irplan/irplan.go:likeRegexp",
+        "pkg/colstore/tokenfilter/pattern.go",
+        "pkg/colstore/tokenfilter/dfa.go",
+        "pkg/colstore/regex/regex.go"
+      ],
+      "summary": "Rewrites LIKE '%sub%' to fast substring matching, compiles general LIKE/regex/glob patterns into tokenfilter.Pattern with extracted whole-token and 4-byte prefix hashes for block skipping, lazy DFA execution, and low-cardinality sort-key expansion via countedSortValues.",
+      "conditions": "Applies to LIKE, contains, regexp_match, and search predicates in the columnar executor.",
+      "default": "always",
+      "example": "-- before\nsource=logs | where like(msg, '%timeout%')\n-- after\nOpMatch(msg, Substring('timeout')) + TokenFilter('timeout') block skip",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.range-merge",
+      "support": "partial",
+      "name": "Integer range predicate merging & time-bound tightening",
+      "where": [
+        "pkg/colstore/exec/compile.go:mergeRanges",
+        "pkg/ir/opt/opt.go:timeRangeToScan",
+        "pkg/colstore/exec/compile.go:timeRange"
+      ],
+      "summary": "Merges multiple integer range conjuncts on the same column into a single [lo, hi] interval predicate (reading the column once per block) and tightens _time comparisons into scan MinTime/MaxTime bounds.",
+      "conditions": "Merges integer-only range conjuncts (non-float, non-NE) within an AND; does not merge float ranges or rewrite OR-of-equalities into IN.",
+      "default": "always",
+      "example": "-- before\nsource=logs | where status >= 400 AND status < 500\n-- after\npredNum{path: 'status', lo: 400, hi: 499}",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.case-simplify",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented in LynxDB's IR or columnar expression optimizer.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.cast-simplify",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented in LynxDB's IR or columnar expression optimizer.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.cse",
+      "support": "full",
+      "name": "Branch-aware scalar DAG CSE with regex & JSON extraction coalescing",
+      "where": [
+        "pkg/colstore/exec/cse.go:optimizeScalars",
+        "pkg/colstore/exec/json_extract.go:evalJSONExtract"
+      ],
+      "summary": "Deduplicates pure scalar subexpressions across filter, group keys, aggregate args, dedup keys, and projections into a memoized DAG, links narrowed conditional branches to top-level full-block caches, and coalesces sibling OpExtract (regex) and OpJSONExtract (JSON trie) calls on the same source.",
+      "conditions": "Applies to all pure scan-side scalar expressions in the columnar executor.",
+      "default": "always",
+      "example": "-- before\neval a=json_extract(body,'$.a'), b=json_extract(body,'$.b'), c=a+1, d=a+1\n-- after\n1 shared JSONTrie scan for ($.a, $.b) + 1 memoized slot for (a+1)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.arith-simplify",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented in LynxDB's IR or columnar expression optimizer.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.monotonic",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented in LynxDB's IR or columnar expression optimizer.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.param-fold",
+      "support": "partial",
+      "name": "Symbolic relative time & reference-time binding",
+      "where": [
+        "pkg/query/cache.go:planCache",
+        "pkg/engine/physical/source.go:ScanHints",
+        "pkg/ir/time.go"
+      ],
+      "summary": "Keeps relative time expressions (e.g. earliest=-15m) symbolic in the cached compiled plan and resolves them once per execution against opts.Now into concrete MinTime/MaxTime scan bounds.",
+      "conditions": "Applies to relative time bounds and query plan caching; no SQL prepared-statement parameter sniffing.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-project",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented in LynxDB's IR optimizer (filter pushdown targets scans directly rather than through joins/aggregates/windows/set-ops).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-join",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented in LynxDB's IR optimizer (filter pushdown targets scans directly rather than through joins/aggregates/windows/set-ops).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-agg",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented in LynxDB's IR optimizer (filter pushdown targets scans directly rather than through joins/aggregates/windows/set-ops).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.having-grouping-sets",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "PPL does not support SQL GROUPING SETS.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-setop",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented in LynxDB's IR optimizer (filter pushdown targets scans directly rather than through joins/aggregates/windows/set-ops).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-window",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented in LynxDB's IR optimizer (filter pushdown targets scans directly rather than through joins/aggregates/windows/set-ops).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-scan",
+      "support": "full",
+      "name": "Multi-layer predicate pushdown into columnar scans",
+      "where": [
+        "pkg/ir/opt/opt.go:pruneScan",
+        "pkg/ir/opt/opt.go:timeRangeToScan",
+        "pkg/colstore/exec/compile.go:pushdown",
+        "pkg/colstore/scan.go:ScanOptions"
+      ],
+      "summary": "Pushes time ranges, sort-key prefix equalities/IN-lists/min-max ranges, per-column and cross-column token/prefix/numeric probes, disjunctive TokenTest trees (OR/IN/AtLeast), and pattern-expanded sort-key values directly into colstore.ScanOptions.",
+      "conditions": "Fires on filters directly above ir.Scan and on all columnar exec.Scan filters.",
+      "default": "always",
+      "example": "-- before\nsource=logs | where _time >= '2026-01-01' AND service = 'api' AND match(msg, 'timeout')\n-- after\nScan(MinTime=..., Key=[service='api'], ColumnTokens=[msg:'timeout'])",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-cte",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "PPL has no SQL CTEs or views.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pullup",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented in LynxDB's IR optimizer (filter pushdown targets scans directly rather than through joins/aggregates/windows/set-ops).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.join-derive",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented in LynxDB's IR optimizer (filter pushdown targets scans directly rather than through joins/aggregates/windows/set-ops).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.reorder",
+      "support": "full",
+      "name": "Cost- and token-length-based conjunct reordering",
+      "where": [
+        "pkg/colstore/exec/compile.go:pred",
+        "pkg/colstore/exec/compile.go:longestToken"
+      ],
+      "summary": "Sorts AND conjuncts stably by estimated evaluation cost (presence=1, equality/IN/bool=2, numeric=3, expr=12, match=16, any-column=64), breaking ties by descending longest token length so rarer tokens narrow the selection vector first.",
+      "conditions": "Static compile-time ordering per AND node in the columnar executor; no runtime adaptive selectivity reordering.",
+      "default": "always",
+      "example": "-- before\nwhere match(msg, 'ok') AND match(msg, 'OutOfMemoryError') AND status = 500\n-- after\n1. status = 500 (cost 2) -> 2. 'OutOfMemoryError' (len 16) -> 3. 'ok' (len 2)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.or-expansion",
+      "support": "partial",
+      "name": "OR word-group batching & disjunctive TokenTest pushdown",
+      "where": [
+        "pkg/colstore/exec/compile.go:wordGroups",
+        "pkg/colstore/exec/compile.go:stringInOr",
+        "pkg/colstore/exec/compile.go:tokenTest",
+        "pkg/colstore/exec/compile.go:collapseOrTokens"
+      ],
+      "summary": "Batches up to 64 OR word predicates into single-pass wordGroups (using SIMD Teddy or WordIndex) and pushes OR/IN/AtLeast trees as disjunctive TokenTest structures for block pruning, collapsing redundant leaves.",
+      "conditions": "Does not rewrite general OR into UNION ALL or factor arbitrary common conjuncts across OR branches.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.prune",
+      "support": "full",
+      "name": "Top-down column, subcolumn & unused-aggregate pruning",
+      "where": [
+        "pkg/ir/opt/prune.go:columnPruning",
+        "pkg/ir/opt/prune.go:prune",
+        "pkg/colstore/exec/compile.go:markScanAhead"
+      ],
+      "summary": "Walks the IR plan top-down through Project, Aggregate, Filter, Compute, Sort, TopN, Limit, Reverse, ChartSeries, Dedup, RenameColumns, and Extract to record minimal Scan.Columns, pruning nested object subcolumns via prefix matching and dropping unreferenced aggregates.",
+      "conditions": "Disabled when an open wildcard free-text search or wildcard field pattern requires all columns.",
+      "default": "always",
+      "example": "-- before\nsource=logs | where level='ERROR' | fields _time, service\n-- after\nScan(logs, Columns=[_time, level, service])",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.merge",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented in LynxDB's IR optimizer.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.late-mat",
+      "support": "full",
+      "name": "Late materialization via row-place locators (Top-N, Rest, FirstRow/Earliest/Latest)",
+      "where": [
+        "pkg/colstore/exec/compile.go:lateRows",
+        "pkg/colstore/exec/compile.go:markScanAhead",
+        "pkg/colstore/exec/agg_plan.go:aggOut"
+      ],
+      "summary": "Replaces non-sort columns under a Top-N sort, wildcard Rest fields, and picked-row aggregate outputs (FirstRow/Earliest/Latest/ArgMin/ArgMax) with opPlace row locators so wide column values are fetched only for final surviving rows.",
+      "conditions": "Fires under Sort+Limit, Rest projections, and pick aggregates (unless HAVING or ORDER BY reads the located column, which sets q.early).",
+      "default": "always",
+      "example": "-- before\nsource=logs | sort -_time | head 20 | fields _time, msg, payload\n-- after\nScan(_time, opPlace) -> TopN(20) -> Materialize(msg, payload for 20 rows)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.unused-cte",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "PPL has no SQL CTEs (WITH clauses).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.expr-pushdown",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented in LynxDB's IR optimizer.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.exists-semijoin",
+      "support": "full",
+      "name": "IN subquery to streaming columnar ValueSet & partitioned semi-join",
+      "where": [
+        "pkg/engine/columnar/subquery.go:answeredValueSet",
+        "pkg/engine/columnar/subquery.go:partitionedSemiJoin",
+        "pkg/colstore/exec/valueset_stream.go"
+      ],
+      "summary": "Streams recognized single-column IN subqueries directly into a compact columnar exec.ValueSet (ir.InSet) with token-filter and sort-key range pushdown, switching to a 64-shard partitioned semi-join when both sides exceed 40M keys.",
+      "conditions": "Applies to uncorrelated single-column IN/NOT IN subqueries over linear scan chains; EXISTS is evaluated once with Limit 1.",
+      "default": "always",
+      "example": "-- before\nsource=a | where user_id IN [ source=b | where active=true | fields user_id ]\n-- after\nCollectValueSet(b.user_id) -> Scan(a, OpInSet(user_id, ValueSet))",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.corr-in-lateral",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "PPL does not support correlated subqueries or LATERAL joins.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.notexists-antijoin",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented; LynxDB only supports uncorrelated EXISTS, scalar, and IN/NOT IN subqueries (no correlated subquery decorrelation).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.notin-antijoin",
+      "support": "partial",
+      "name": "NOT IN subquery via negated columnar ValueSet / InList",
+      "where": [
+        "pkg/engine/columnar/subquery.go:answeredValueSet",
+        "pkg/engine/columnar/subquery.go:answered"
+      ],
+      "summary": "Evaluates uncorrelated single-column NOT IN subqueries via a negated exec.ValueSet (ir.InSet{Not: true}) or literal InList with three-valued NULL tracking.",
+      "conditions": "Uncorrelated subqueries only; correlated NOT IN subqueries are not supported.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.scalar-decorrelate",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "PPL does not support correlated scalar subqueries.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.lateral-decorrelate",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "PPL does not support LATERAL / APPLY joins.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.uncorrelated-once",
+      "support": "full",
+      "name": "Evaluate uncorrelated subqueries once before outer execution",
+      "where": [
+        "pkg/engine/columnar/subquery.go:resolved",
+        "pkg/engine/columnar/subquery.go:answered"
+      ],
+      "summary": "Pre-evaluates every uncorrelated EXISTS, scalar, and IN/NOT IN subquery once before pushing the outer plan to the columnar executor, replacing it with a boolean literal, scalar literal, ir.InSet, or ir.InList.",
+      "conditions": "Always runs in columnar.Run via resolved() before columnar pushdown.",
+      "default": "always",
+      "example": "-- before\nsource=logs | where latency > [ source=logs | stats avg(latency) ]\n-- after\n1. Run subquery (Limit 2) -> 42.5\n2. Scan(logs, Filter(latency > 42.5))",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.cache",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "PPL does not support correlated subqueries.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.magic-decorrelate",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "PPL does not support correlated subqueries.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.any-all",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented; LynxDB only supports uncorrelated EXISTS, scalar, and IN/NOT IN subqueries (no correlated subquery decorrelation).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.exists-limit",
+      "support": "full",
+      "name": "Subquery Limit-1/Limit-2 injection & redundant Dedup/Aggregate stripping",
+      "where": [
+        "pkg/engine/columnar/subquery.go:answered",
+        "pkg/engine/columnar/subquery.go:extractValueSetSubquery"
+      ],
+      "summary": "Wraps EXISTS subqueries in Limit 1 (stopping at first match) and scalar subqueries in Limit 2, and strips redundant Dedup or single-key Aggregate nodes inside single-column IN subqueries before streaming into ValueSet.",
+      "conditions": "Applies to EXISTS, scalar, and recognized linear-scan single-column IN subqueries.",
+      "default": "always",
+      "example": "-- before\nwhere user_id IN [ source=b | stats count() by user_id | fields user_id ]\n-- after\nCollectValueSet(Project(Scan(b), user_id))  -- Aggregate stripped",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.count-gt-zero-to-exists",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented; LynxDB only supports uncorrelated EXISTS, scalar, and IN/NOT IN subqueries (no correlated subquery decorrelation).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.view",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "PPL has no SQL views or derived-table view merging.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.cte-inline",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "PPL has no SQL CTEs (WITH clauses).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.setop-flatten",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented; PPL queries have no SQL views or CTEs, and UNIONs are executed directly in the row pipeline.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.cte-reuse",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "PPL has no SQL CTEs (WITH clauses).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.elim-fk",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "LynxDB is a schema-free columnar log store without foreign-key constraints.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.elim-outer-unique",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented; LynxDB has no relational foreign keys, uniqueness constraints, or join-elimination/simplification rules.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.elim-self",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented; LynxDB has no relational foreign keys, uniqueness constraints, or join-elimination/simplification rules.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.outer-to-inner",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented; LynxDB has no relational foreign keys, uniqueness constraints, or join-elimination/simplification rules.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.full-to-left",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented; LynxDB has no relational foreign keys, uniqueness constraints, or join-elimination/simplification rules.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.semi-reduce",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented; LynxDB has no relational foreign keys, uniqueness constraints, or join-elimination/simplification rules.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.empty-prune",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented; LynxDB has no relational foreign keys, uniqueness constraints, or join-elimination/simplification rules.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.cross-to-inner",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented; LynxDB has no relational foreign keys, uniqueness constraints, or join-elimination/simplification rules.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.redundant-distinct",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented; LynxDB has no relational foreign keys, uniqueness constraints, or join-elimination/simplification rules.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.dp",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented; PPL joins execute in written pipeline order without DP/greedy/bushy join reordering.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.greedy",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented; PPL joins execute in written pipeline order without DP/greedy/bushy join reordering.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.genetic",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented; PPL joins execute in written pipeline order without DP/greedy/bushy join reordering.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.outer-reorder",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented; PPL joins execute in written pipeline order without DP/greedy/bushy join reordering.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.bushy",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented; PPL joins execute in written pipeline order without DP/greedy/bushy join reordering.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.cardinality",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented; PPL joins execute in written pipeline order without DP/greedy/bushy join reordering.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.hints",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented; PPL joins execute in written pipeline order without DP/greedy/bushy join reordering.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.join-algo",
+      "support": "partial",
+      "name": "Hash join in physical row pipeline & partitioned semi-join in columnar",
+      "where": [
+        "pkg/engine/physical/operators.go:join",
+        "pkg/engine/physical/rows.go",
+        "pkg/engine/columnar/subquery.go:partitionedSemiJoin"
+      ],
+      "summary": "Executes explicit PPL joins in the row pipeline via hash join (joinIterator) and executes high-cardinality IN subqueries via columnar ValueSet / 64-shard partitioned semi-join.",
+      "conditions": "No cost-based choice between hash, merge, and nested-loop joins.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.build-side",
+      "support": "partial",
+      "name": "Outer-vs-inner cardinality swap in partitioned ValueSet semi-join",
+      "where": [
+        "pkg/engine/columnar/subquery.go:partitionedSemiJoin"
+      ],
+      "summary": "When an IN subquery exceeds 40M keys, checks whether the filtered outer side's distinct keys fit under the threshold and swaps build/probe roles to filter inner against outerSet in one pass before falling back to 64-shard rounds.",
+      "conditions": "Applies only to single-column IN subqueries exceeding valueSetCardinalityThreshold (40M); regular PPL joins do not swap build/probe sides.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.right-semi-join",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented in LynxDB's physical planner.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.runtime-filter",
+      "support": "partial",
+      "name": "Dynamic Top-N / Dedup / Least-time atomic scan bounds & ValueSet pushdown",
+      "where": [
+        "pkg/colstore/exec/topbound.go:planRowTop",
+        "pkg/colstore/exec/agg_least.go:leastScan",
+        "pkg/colstore/exec/dedup.go:dedupScan",
+        "pkg/colstore/exec/compile.go:pushdown"
+      ],
+      "summary": "Propagates dynamic atomic N-th bounds from Top-N, Dedup, and earliest/latest-group aggregations back into the block scanner to prune blocks and rows, and pushes subquery ValueSet min/max ranges and token hashes into outer scan pruning.",
+      "conditions": "Applies to Top-N/Dedup/Least-time scans and IN-subquery ValueSets; no general hash-join Bloom runtime filters.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.partitionwise",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented in LynxDB's physical planner.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.bka-mrr",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented in LynxDB's physical planner.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.memoize",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented in LynxDB's physical planner.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.memoize-antijoin",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented in LynxDB's physical planner.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.parallel",
+      "support": "full",
+      "name": "Multi-worker parallel block scanning with adaptive concurrency sharing & partitioned aggregation",
+      "where": [
+        "pkg/colstore/exec/exec.go:run",
+        "pkg/colstore/scan.go:Scan",
+        "pkg/colstore/exec/agg_partition.go:partitionBitsFor"
+      ],
+      "summary": "Scans blocks across parallel worker goroutines, dynamically sharing CPUs across concurrent queries (2*CPUs / running), with 256..4096 cache-sized hash partitions and 64-shard shared group tables.",
+      "conditions": "Enabled by default (Workers == 0 auto-scales); falls back to 1 worker only when a row-level sort requires snapshot tie-breaking order.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.adaptive",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented in LynxDB's physical planner.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.vectorize",
+      "support": "full",
+      "name": "Vectorized columnar block execution with Go SIMD kernels",
+      "where": [
+        "pkg/vec/column.go",
+        "pkg/vec/mask.go",
+        "pkg/vec/mask_simd.go",
+        "pkg/colstore/tokenfilter/words_simd_amd64.go"
+      ],
+      "summary": "Processes columnar blocks in vectorized arrays and selection masks/indices, with Go 1.27 SIMD hardware kernels for mask comparison/AND/popcount (vec/mask_simd.go) and AVX2/AVX-512 Teddy multi-word string search (tokenfilter/words_simd_amd64.go).",
+      "conditions": "SIMD kernels require goexperiment.simd + go1.27 (and AVX2/AVX-512 for Teddy); portable scalar/SWAR fallbacks always active.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.factorized-rows",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "LynxDB is a log/event columnar engine without factorized multi-way join representations.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.distribution",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "LynxDB is a single-node engine without distributed network exchanges.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.eager",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented in LynxDB's aggregation planner.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.pullup",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented in LynxDB's aggregation planner.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.two-phase",
+      "support": "full",
+      "name": "Two-phase pre-aggregation (parallel local/partition merge, collected values, premapped eval)",
+      "where": [
+        "pkg/colstore/exec/agg_partition.go:groupPartition",
+        "pkg/engine/columnar/values.go:collected",
+        "pkg/engine/columnar/values.go:premapped",
+        "pkg/engine/columnar/values.go:inTwo"
+      ],
+      "summary": "Executes parallel columnar aggregations in two phases (worker-local staging merged into cache-sized hash partitions), and rewrites values(x) and eval-before-stats queries into two logical IR aggregates so the first runs fast in the columnar engine.",
+      "conditions": "collected/premapped apply when all aggregates decompose additively (count, sum, min, max, avg, values) without FILTER clauses.",
+      "default": "always",
+      "example": "-- before\nsource=logs | eval bucket=if(status>=500,'5xx','ok') | stats count() by bucket\n-- after\n1. Columnar Aggregate: stats count() by status\n2. Eval bucket on distinct status values -> Rollup Aggregate: sum(part) by bucket",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-split",
+      "support": "partial",
+      "name": "Two-phase values(x) distinct collection & partitioned distinct-count merge",
+      "where": [
+        "pkg/engine/columnar/values.go:collected",
+        "pkg/colstore/exec/agg_codes.go:codedBits",
+        "pkg/colstore/exec/agg.go:partitionBits"
+      ],
+      "summary": "Rewrites stats values(x) by g into a columnar pre-aggregate grouped by (g, x) followed by a rollup collecting values(x), and partitions exact COUNT(DISTINCT) states across 256 hash partitions or per-part dictionary code bitmaps.",
+      "conditions": "Does not split skewed COUNT(DISTINCT) with a random salt key.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-reduce",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented in LynxDB's aggregation planner.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-elim",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented in LynxDB's aggregation planner.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.minmax-index",
+      "support": "full",
+      "name": "Metadata/index-assisted COUNT(*), MIN/MAX, and ordered run-time extremes",
+      "where": [
+        "pkg/colstore/exec/agg_parts.go:countParts",
+        "pkg/colstore/exec/agg_ordered.go:planRunTimes",
+        "pkg/colstore/exec/worker.go:countsWords",
+        "pkg/colstore/exec/agg_time.go:byTime"
+      ],
+      "summary": "Answers grouped COUNT(*) from part-footer Counts, word-filtered COUNT(*) from WordIndex directories, time-bucketed COUNT(*) from per-block TimeCount summaries, and MIN/MAX(_time) in sort-key-ordered runs from just the first and last row of each run.",
+      "conditions": "Fires automatically when query shape matches part/block metadata capabilities.",
+      "default": "always",
+      "example": "-- before\nsource=logs | stats count() by service\n-- after\ncountParts() reads part.Counts from footer -> 0 blocks opened",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.reuse",
+      "support": "full",
+      "name": "Unused aggregate pruning & shared aggregate argument/word deduplication",
+      "where": [
+        "pkg/ir/opt/prune.go:prune",
+        "pkg/colstore/exec/agg_plan.go:arg",
+        "pkg/colstore/exec/agg_plan.go:word",
+        "pkg/colstore/exec/agg_plan.go:sumIntWord"
+      ],
+      "summary": "Drops unreferenced aggregates during IR column pruning and deduplicates identical aggregate arguments and state words in the columnar aggPlan (e.g. sum(x), avg(x), and count(x) share the same sum and count state words).",
+      "conditions": "Unused aggregate pruning requires a grouped Aggregate with known output column requirements.",
+      "default": "always",
+      "example": "-- before\nsource=logs | stats sum(bytes), avg(bytes), count(bytes) by host\n-- after\nShared aggArg(bytes) -> 1 wordSumInt pair + 1 wordCount shared by all 3 outputs",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-to-groupby",
+      "support": "full",
+      "name": "Dedup (DISTINCT) lowered to FirstRow columnar Aggregate",
+      "where": [
+        "pkg/colstore/exec/irplan/irplan.go:dedup",
+        "pkg/colstore/exec/dedup.go:planFirstRowSkip"
+      ],
+      "summary": "Lowers single-row Dedup (Count == 1, DropNulls) on scans into a columnar Aggregate grouped by the dedup keys with FirstRow row-place picks, enabling sort-key interior block skipping via planFirstRowSkip.",
+      "conditions": "Fires when Count == 1, !Consecutive, and DedupDropNulls without an enclosing Sort+Limit dedup plan.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.grouping-sets",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "PPL does not support SQL GROUPING SETS, ROLLUP, or CUBE.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.filter-extract",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented in LynxDB's aggregation planner.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.streaming",
+      "support": "full",
+      "name": "Sort-key-ordered streaming aggregation without hashing",
+      "where": [
+        "pkg/colstore/exec/agg_ordered.go:planOrdered",
+        "pkg/colstore/exec/agg_ordered.go:runOrdered"
+      ],
+      "summary": "When filters fix leading sort-key columns and group keys (plus an optional distinct-count argument) match the remaining sort key, merges sorted runs in streaming order, holding only one group in memory at a time and skipping single-group blocks via part index metadata.",
+      "conditions": "Requires ordered parts whose sort key covers the filter prefix + group keys; falls back to hashed aggregation (errUnordered) if a row has a missing or non-string key.",
+      "default": "always",
+      "example": "-- before (part sort key: [service, host, user_id])\nsource=logs | where service='api' | stats count(), dc(user_id) by host\n-- after\norderedPlan: k-way merge by host -> streaming count & exact dc without hash table",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-reorder",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented in LynxDB's aggregation planner.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-reorder",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented in LynxDB's aggregation planner.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.const-keys",
+      "support": "full",
+      "name": "Constant grouping key elimination",
+      "where": [
+        "pkg/colstore/exec/agg_plan.go:aggregate",
+        "pkg/colstore/exec/agg_plan.go:evalConst"
+      ],
+      "summary": "Detects constant GROUP BY key expressions via evalConst and omits them from hash/code grouping (setting aggKeyCol.varIdx = -1), re-attaching the constant value directly to output columns.",
+      "conditions": "Applies to any grouping key expression that depends on no table columns.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.elim",
+      "support": "partial",
+      "name": "Event-order elision when downstream operator owns order",
+      "where": [
+        "pkg/query/order.go:eventOrder",
+        "pkg/colstore/exec/agg_ordered.go:planOrdered"
+      ],
+      "summary": "Omits the implicit descending _time event-order sort whenever a query ends in an explicit Sort, Aggregate, or combining operator, and exploits physical sort-key order for ordered aggregation.",
+      "conditions": "Does not have a general interesting-orders property tracker to eliminate arbitrary redundant user Sort nodes.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.limit-pushdown",
+      "support": "full",
+      "name": "LIMIT/OFFSET pushdown into Scan and through row-preserving operators",
+      "where": [
+        "pkg/ir/opt/opt.go:limitIntoScan",
+        "pkg/ir/opt/opt.go:BoundSort",
+        "pkg/engine/columnar/page.go:pagePlan"
+      ],
+      "summary": "Pushes Limit+Offset through Compute, Project, and RenameColumns into Scan.Limit, pushes pagination bounds into BoundSort/Limit via QueryPage, and enables early-terminating scan ramping when no sort is required.",
+      "conditions": "Pushes through row-count-preserving operators only; does not push LIMIT into UNION branches.",
+      "default": "always",
+      "example": "-- before\nsource=logs | eval x = a + 1 | fields _time, x | head 10\n-- after\nScan(logs, Limit=10) -> Compute -> Project -> Limit(10)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.topn",
+      "support": "full",
+      "name": "Sort + Limit to Top-N heap & dynamic bound pruning",
+      "where": [
+        "pkg/ir/opt/opt.go:sortLimitToTopN",
+        "pkg/ir/opt/opt.go:BoundSort",
+        "pkg/engine/pipeline/topn.go",
+        "pkg/colstore/exec/topbound.go:planRowTop"
+      ],
+      "summary": "Fuses Sort + Limit (through Project/Compute/RenameColumns/FillNull/Extract) into ir.TopN, executes bounded heap Top-N in both columnar and row pipelines, and applies dynamic N-th bound pruning to skip blocks and rows.",
+      "conditions": "Fires on any Limit over Sort or tighter Limit over TopN; preserves Offset above TopN.",
+      "default": "always",
+      "example": "-- before\nsource=logs | sort -latency | fields _time, host, latency | head 10\n-- after\nTopN(Keys=[-latency], Count=10) + rowTop dynamic N-th bound block/row skip",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.incremental",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented in LynxDB's sort planner.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.subquery-drop",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented in LynxDB's sort planner.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.key-reduce",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented in LynxDB's sort planner.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.union-distinct",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented; UNION/append runs directly in the row pipeline without set-op rewrites.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.intersect-except-join",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented; UNION/append runs directly in the row pipeline without set-op rewrites.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.merge",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented; UNION/append runs directly in the row pipeline without set-op rewrites.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.agg-pushdown",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented; UNION/append runs directly in the row pipeline without set-op rewrites.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.merge",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented; PPL eventstats/streamstats/trendline execute in the row pipeline without window merging or Top-N ranking rewrites.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.topn",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented; PPL eventstats/streamstats/trendline execute in the row pipeline without window merging or Top-N ranking rewrites.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.to-agg",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented; PPL eventstats/streamstats/trendline execute in the row pipeline without window merging or Top-N ranking rewrites.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.prune",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented; PPL eventstats/streamstats/trendline execute in the row pipeline without window merging or Top-N ranking rewrites.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.index-scan",
+      "support": "partial",
+      "name": "Sort-key binary-search range narrowing & per-block WordIndex lookup",
+      "where": [
+        "pkg/colstore/ordered.go",
+        "pkg/colstore/part/index.go",
+        "pkg/colstore/exec/compile.go:pushdown"
+      ],
+      "summary": "Uses part sort-key first-key indexes to binary-search matching block ranges and uses per-block WordIndex inverted posting lists to locate matching rows for word and prefix predicates.",
+      "conditions": "No secondary B-tree indexes; access paths are time partitions, sort-key ordering, token filters, and in-block WordIndex.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.index-only",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented in LynxDB's storage access layer.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.bitmap",
+      "support": "full",
+      "name": "Bitmap/selection-mask AND/OR & WordIndex posting-list intersection",
+      "where": [
+        "pkg/vec/mask.go",
+        "pkg/vec/mask_bitmap.go",
+        "pkg/vec/mask_simd.go",
+        "pkg/colstore/part/index.go"
+      ],
+      "summary": "Evaluates boolean filter trees via vectorized byte masks and bitmaps (with SIMD AND/popcount) and intersects WordIndex posting lists (bitmap, RLE runs, or Elias-Fano) for multi-word queries.",
+      "conditions": "Applies to all columnar block filter evaluations.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.skip-scan",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented in LynxDB's storage access layer.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.icp",
+      "support": "full",
+      "name": "Storage-level predicate evaluation & late column decoding",
+      "where": [
+        "pkg/colstore/exec/filter.go",
+        "pkg/colstore/exec/filter_codes.go",
+        "pkg/colstore/scan.go"
+      ],
+      "summary": "Evaluates filters directly inside the columnar storage scan over dictionary codes, zone-map statistics, and token filters before decoding non-filter payload columns.",
+      "conditions": "Applies to all scans pushed into pkg/colstore/exec.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.partition-prune",
+      "support": "full",
+      "name": "UTC time-partition & part-level time-range pruning",
+      "where": [
+        "pkg/colstore/partitions.go",
+        "pkg/colstore/scan.go",
+        "pkg/ir/opt/opt.go:timeRangeToScan"
+      ],
+      "summary": "Prunes entire time partitions and immutable parts whose [MinTime, MaxTime] interval is disjoint from the scan's resolved [MinTime, MaxTime] bounds before opening any blocks.",
+      "conditions": "Fires whenever _time range predicates or query time flags bound the scan.",
+      "default": "always",
+      "example": "-- before\nsource=logs | where _time >= '2026-04-01T00:00:00Z' AND _time < '2026-04-02T00:00:00Z'\n-- after\nPart-level pruning skips all parts outside [2026-04-01, 2026-04-02)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.zonemap",
+      "support": "full",
+      "name": "Block-level min/max int, NaN-aware float, constant, and presence zone-map pruning",
+      "where": [
+        "pkg/colstore/exec/filter.go:decide",
+        "pkg/colstore/exec/filter.go:ints",
+        "pkg/colstore/exec/filter.go:floats",
+        "pkg/colstore/part/format.go"
+      ],
+      "summary": "Every block's column directory stores min/max int64, min/max float64 (with flagNoNaN), constant values (encConst), and non-null counts; decide() settles predicates to all/none/some without reading column chunks.",
+      "conditions": "Applies to numeric range/equality, presence, and constant string predicates on every columnar block.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.sample",
+      "support": "partial",
+      "name": "Exact-then-sketch HLL (dc) & DDSketch (percentile) approximate aggregation",
+      "where": [
+        "pkg/colstore/exec/hll.go",
+        "pkg/colstore/exec/ddsketch.go"
+      ],
+      "summary": "Provides deterministic, order-independent HyperLogLog (exact up to 383 hashes, then 4096 6-bit registers) for approximate distinct counts and DDSketch (exact up to 63 distinct values, then 1% relative-error buckets) for percentiles.",
+      "conditions": "No SQL TABLESAMPLE operator; approximate execution is via HLL and DDSketch aggregate states.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.mv-rewrite",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented in LynxDB (no materialized views, sub-plan reuse, or query result caching).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.subplan-reuse",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented in LynxDB (no materialized views, sub-plan reuse, or query result caching).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.result-cache",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented in LynxDB (no materialized views, sub-plan reuse, or query result caching).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.plan-cache",
+      "support": "full",
+      "name": "LRU compiled IR plan cache with symbolic relative times",
+      "where": [
+        "pkg/query/cache.go:planCache",
+        "pkg/query/query.go:CompileWith"
+      ],
+      "summary": "Caches up to 1024 compiled and optimized IR plans (for queries <= 2 KiB) keyed by query text and options; relative times stay symbolic so cached plans never go stale.",
+      "conditions": "Enabled by default for all queries <= 2048 bytes.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.partial",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "LynxDB is a batch/interactive query engine without a continuous streaming engine.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.semi-naive",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "Not applicable: PPL has no recursive CTEs or transitive-closure queries.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.pred-pushdown",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "Not applicable: PPL has no recursive CTEs or transitive-closure queries.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.magic-sets",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "Not applicable: PPL has no recursive CTEs or transitive-closure queries.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.reach",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "Not applicable: PPL has no recursive CTEs or transitive-closure queries.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.direction",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "Not applicable: PPL has no recursive CTEs or transitive-closure queries.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.unroll",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "Not applicable: PPL has no recursive CTEs or transitive-closure queries.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.cycle-elide",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "Not applicable: PPL has no recursive CTEs or transitive-closure queries.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.using-key",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "Not applicable: PPL has no recursive CTEs or transitive-closure queries.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.late-mat",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "Not applicable: PPL has no recursive CTEs or transitive-closure queries.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.distinct",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "Not applicable: PPL has no recursive CTEs or transitive-closure queries.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.anchor",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "Not applicable: LynxDB is a columnar log/event analytics engine without a graph data model.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.expand-order",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "Not applicable: LynxDB is a columnar log/event analytics engine without a graph data model.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.expand-into",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "Not applicable: LynxDB is a columnar log/event analytics engine without a graph data model.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.varlength-prune",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "Not applicable: LynxDB is a columnar log/event analytics engine without a graph data model.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.shortest-path",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "Not applicable: LynxDB is a columnar log/event analytics engine without a graph data model.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.label-infer",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "Not applicable: LynxDB is a columnar log/event analytics engine without a graph data model.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.rel-uniqueness",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "Not applicable: LynxDB is a columnar log/event analytics engine without a graph data model.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.count-store",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "Not applicable: LynxDB is a columnar log/event analytics engine without a graph data model.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.optional-elim",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "Not applicable: LynxDB is a columnar log/event analytics engine without a graph data model.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.eager",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "Not applicable: LynxDB is a columnar log/event analytics engine without a graph data model.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.triadic",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "Not applicable: LynxDB is a columnar log/event analytics engine without a graph data model.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.filter-into-expand",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "Not applicable: LynxDB is a columnar log/event analytics engine without a graph data model.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.matrix-traverse",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "Not applicable: LynxDB is a columnar log/event analytics engine without a graph data model.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.or-leaf",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "Not applicable: LynxDB is a columnar log/event analytics engine without a graph data model.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.cartesian-to-join",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "Not applicable: LynxDB is a columnar log/event analytics engine without a graph data model.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.ordered",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "Not applicable: LynxDB is a columnar log/event analytics engine without a graph data model.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.cypher-to-sql",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "Not applicable: LynxDB is a columnar log/event analytics engine without a graph data model.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.changelog-infer",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "Not applicable: LynxDB is a batch/interactive query engine without continuous streaming queries.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.upsert-key",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "Not applicable: LynxDB is a batch/interactive query engine without continuous streaming queries.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.minibatch",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "Not applicable: LynxDB is a batch/interactive query engine without continuous streaming queries.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.local-global",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "Not applicable: LynxDB is a batch/interactive query engine without continuous streaming queries.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.split-distinct",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "Not applicable: LynxDB is a batch/interactive query engine without continuous streaming queries.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.window-agg",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "Not applicable: LynxDB is a batch/interactive query engine without continuous streaming queries.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.window-join",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "Not applicable: LynxDB is a batch/interactive query engine without continuous streaming queries.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.temporal-join",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "Not applicable: LynxDB is a batch/interactive query engine without continuous streaming queries.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.dedup",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "Not applicable: LynxDB is a batch/interactive query engine without continuous streaming queries.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.topn",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "Not applicable: LynxDB is a batch/interactive query engine without continuous streaming queries.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.watermark-pushdown",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "Not applicable: LynxDB is a batch/interactive query engine without continuous streaming queries.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.state-ttl",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "Not applicable: LynxDB is a batch/interactive query engine without continuous streaming queries.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.multi-join",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "Not applicable: LynxDB is a batch/interactive query engine without continuous streaming queries.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.subplan-reuse",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "Not applicable: LynxDB is a batch/interactive query engine without continuous streaming queries.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.async-lookup",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "Not applicable: LynxDB is a batch/interactive query engine without continuous streaming queries.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.incremental",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "Not applicable: LynxDB is a batch/interactive query engine without continuous streaming queries.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.histograms",
+      "support": "partial",
+      "name": "Part-footer low-cardinality value counts & per-block time histograms",
+      "where": [
+        "pkg/colstore/part/format.go",
+        "pkg/colstore/part/timecounts.go",
+        "pkg/colstore/scan.go:decideCounted"
+      ],
+      "summary": "Stores exact value-frequency tables (part.Counts) for low-cardinality columns in part footers and multi-resolution UTC time-bucket histograms (TimeCount) per block; used for part pruning, skipping futile bloom probes, and metadata-only aggregations.",
+      "conditions": "No general-purpose SQL cardinality estimator with equi-depth histograms or MCV selectivity formulas.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.extended-stats",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "Not implemented in LynxDB.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.feedback",
+      "support": "partial",
+      "name": "Per-part adaptive learned filter miss, latest-time, and sparse-match cache",
+      "where": [
+        "pkg/colstore/part/misses.go:Misses",
+        "pkg/colstore/exec/condition.go:condition",
+        "pkg/colstore/exec/exec.go:block"
+      ],
+      "summary": "Learns and caches per immutable part (up to 128 canonical filter conditions) which blocks have zero matches, tightened latest-match timestamps, and sparse matching row IDs (<= 32 rows/block) for reuse by subsequent queries.",
+      "conditions": "Enabled by default unless exec.Options.Forgetful is set.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.framework",
+      "support": "full",
+      "name": "Two-tier rule-based fixpoint IR optimizer + columnar physical specialization",
+      "where": [
+        "pkg/ir/opt/opt.go:Optimize",
+        "pkg/ir/opt/prune.go:columnPruning",
+        "pkg/engine/columnar/columnar.go:push",
+        "pkg/colstore/exec/compile.go:compile"
+      ],
+      "summary": "Combines an 8-pass fixpoint rule-based IR optimizer (7 rewrite rules + top-down column pruning), a bottom-up columnar pushdown splitter (running maximal scan-rooted subplans in colstore/exec and remaining operators in row pipeline), and a rich columnar plan compiler with specialized fast paths (ordered, coded, time-bucket, least-time, rowTop, dedup).",
+      "conditions": "Heuristic/rule-based rather than Volcano/Cascades cost-based search.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.metadata",
+      "support": "partial",
+      "name": "Closed/open schema tracking, sort-key metadata, and per-block directory stats",
+      "where": [
+        "pkg/ir/schema.go",
+        "pkg/colstore/exec/compile.go:compile",
+        "pkg/colstore/part/format.go"
+      ],
+      "summary": "Tracks open vs closed IR schemas, column kinds/bitmasks, part sort-key prefixes, and per-block column directory statistics (min/max, constants, counts, noNaN, presence) to drive physical fast-path selection.",
+      "conditions": "No relational functional-dependency or uniqueness-key propagation framework.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.proof",
+      "support": "n/a",
+      "name": "Not applicable",
+      "where": [],
+      "summary": "LynxDB rewrites are verified by differential and golden tests rather than a formal proof assistant.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.dict-filter",
+      "support": "full",
+      "name": "Shared atomic part-dictionary predicate verdict cache & packed-layout ruling-out",
+      "where": [
+        "pkg/colstore/exec/filter_codes.go:verdicts",
+        "pkg/colstore/exec/filter_codes.go:evalCodes",
+        "pkg/colstore/exec/filter_codes.go:anyCodes",
+        "pkg/colstore/exec/filter_codes.go:judge"
+      ],
+      "summary": "Evaluates string predicates (equality, range, IN, ValueSet, regex/glob/word patterns) once per distinct part-dictionary code into an atomic 2-bit-per-code bitset shared across all worker goroutines, and rules out entire packed dictionaries via PackedMayHold without decoding strings.",
+      "conditions": "Fires on encShared (part-dictionary) string columns and block-local encDict columns.",
+      "default": "always",
+      "example": "-- before\nsource=logs | where match(user_agent, 'Chrome')  -- 10M rows, 5k distinct codes\n-- after\njudge() tests each of 5k codes once via atomic 2-bit verdicts; rows test 1 bit/row",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.dict-agg",
+      "support": "full",
+      "name": "Dictionary-code grouping (sparse/dense range tables) & code-bitmap distinct counting",
+      "where": [
+        "pkg/colstore/exec/agg_codes.go:codedGroups",
+        "pkg/colstore/exec/agg_codes.go:codedBits",
+        "pkg/colstore/exec/agg.go:classifyShared",
+        "pkg/colstore/exec/agg.go:classifyKey"
+      ],
+      "summary": "Groups directly on integer part-dictionary codes (partitioned into cache-sized code ranges that auto-promote from sparse hash tables to dense code-indexed arrays) and computes COUNT(DISTINCT) via per-group code bitmaps before decoding codes to strings once the scan leaves the part; also uses block-local dictionary entry counts (flagCounts) without reading row codes.",
+      "conditions": "Fires on encShared and encDict string columns when grouping or counting distinct values.",
+      "default": "always",
+      "example": "-- before\nsource=logs | stats count(), dc(session_id) by endpoint\n-- after\ncodedGroups aggregates by uint32 endpoint code; codedBits marks session_id code bits;\ndecodes to strings once per distinct group after leaving each part",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.global-dict",
+      "support": "partial",
+      "name": "Part-level shared dictionary (encShared) across all blocks of a part",
+      "where": [
+        "pkg/colstore/part/dictionary.go:Dictionary",
+        "pkg/colstore/part/shared.go",
+        "pkg/colstore/exec/filter_codes.go",
+        "pkg/colstore/exec/agg_codes.go"
+      ],
+      "summary": "Builds sorted, page-checksummed per-part shared dictionaries (encShared) spanning all blocks of a part, enabling part-wide dictionary predicate caching and code-level aggregation; dictionaries are per-part rather than table-global across parts.",
+      "conditions": "Built automatically during part merges when a string column's shared dictionary saves space vs per-block encoding.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.rle-exec",
+      "support": "full",
+      "name": "Constant-block (encConst) & RLE-code (codesRuns) compressed execution",
+      "where": [
+        "pkg/colstore/part/format.go:encConst",
+        "pkg/colstore/part/format.go:codesRuns",
+        "pkg/colstore/exec/filter.go:decide",
+        "pkg/colstore/exec/agg.go:partConst"
+      ],
+      "summary": "Evaluates predicates on encConst columns directly from the single directory value (settling to all/none with zero chunk reads), aggregates constant key columns as partConst without per-row hashing, and stores/decodes dictionary codes as RLE runs (codesRuns) when runs beat bitpacking.",
+      "conditions": "Applies automatically to constant blocks and run-encoded dictionary code streams.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.bitpacked-simd",
+      "support": "full",
+      "name": "FOR/delta bit-packing + Go SIMD mask & AVX2/AVX-512 Teddy kernels",
+      "where": [
+        "pkg/colstore/part/intcodec.go:appendInts",
+        "pkg/colstore/part/bitpack.go",
+        "pkg/vec/mask_simd.go",
+        "pkg/colstore/tokenfilter/words_simd_amd64.go"
+      ],
+      "summary": "Encodes integers with adaptive 128-value frame-of-reference, delta-FOR, GCD-scaled, or byte-plane codecs, and evaluates selection masks and multi-word string searches with hardware SIMD (Go 1.27 simd package + AVX2/AVX-512 Teddy).",
+      "conditions": "SIMD kernels active under goexperiment.simd + go1.27; FOR bit-packing always active.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.late-decode",
+      "support": "full",
+      "name": "Deferred column decoding, paged string reads, length-only & presence-only reads",
+      "where": [
+        "pkg/colstore/exec/compile.go:lateRows",
+        "pkg/colstore/exec/compile.go:lengthPath",
+        "pkg/colstore/exec/worker.go:use",
+        "pkg/colstore/part/pages.go"
+      ],
+      "summary": "Decodes only filter columns before filtering, reads only presence bitmaps (UsePresence) for IS NULL checks, reads only string byte lengths (UseLengths) for length(col), skips untouched text pages in paged string chunks (flagPaged), and defers non-sort/wildcard/picked-row columns to final surviving rows.",
+      "conditions": "Enabled automatically across all columnar scans.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.prewhere-stage",
+      "support": "full",
+      "name": "Staged block-level filter evaluation & cost/token-length conjunct ordering",
+      "where": [
+        "pkg/colstore/exec/compile.go:pred",
+        "pkg/colstore/exec/worker.go:decideCheap",
+        "pkg/colstore/exec/exec.go:block"
+      ],
+      "summary": "Stages filtering from cheapest metadata checks (decideCheap: zone maps, constants, token filters) to WordIndex lookups, to low-cost scalar/code predicates ordered by cost and longest token, only issuing read-ahead (b.Ahead) and decoding post-filter columns if rows survive.",
+      "conditions": "Automatic on all columnar exec.Scan plans; no manual PREWHERE syntax needed.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.bloom-skip",
+      "support": "full",
+      "name": "Striped Elias-Fano cell token, 4-byte prefix, and numeric pruning filters",
+      "where": [
+        "pkg/colstore/tokenfilter/cells.go",
+        "pkg/colstore/part/format.go",
+        "pkg/colstore/scan.go:mayContainSet",
+        "pkg/colstore/exec/filter.go:filtersRuleOut"
+      ],
+      "summary": "Stores striped Elias-Fano partitioned cell filters (FPR 1/200 shared, 1/800 per-column for columns >= 16 KiB) holding whole-token hashes, 4-byte prefix hashes (filterPrefix4), and numeric hashes, cutting filters into 128 stripes so probing one token across 128 blocks reads a single 48 KiB stripe.",
+      "conditions": "Built automatically on every part; used for both block skipping and per-column skipping inside blocks.",
+      "default": "always",
+      "example": "-- Query: source=logs | where match(msg, 'deadlock')\n-- Scan probes 1 stripe (48 KiB) across 128 blocks -> skips non-matching blocks before opening",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.bitmap-index",
+      "support": "partial",
+      "name": "In-block WordIndex bitmap/RLE/Elias-Fano posting lists & shared presence bitmaps",
+      "where": [
+        "pkg/colstore/part/index.go:listBitmap",
+        "pkg/colstore/part/format.go:flagSharedPresence",
+        "pkg/vec/bitmap.go"
+      ],
+      "summary": "Uses compressed bitmaps (alongside RLE runs and Elias-Fano) inside per-block WordIndex posting lists and shares identical presence bitmaps across sparse columns in a block (flagSharedPresence), but does not maintain standalone Roaring bitmap indexes on general low-cardinality columns.",
+      "conditions": "Built on large paged text columns within a 1/16 block size budget.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.inverted-skip",
+      "support": "full",
+      "name": "Budgeted per-block WordIndex inverted posting lists with UnlistedSummary",
+      "where": [
+        "pkg/colstore/part/index.go",
+        "pkg/colstore/exec/worker.go:countsWords",
+        "pkg/colstore/exec/filter.go"
+      ],
+      "summary": "Embeds an exact per-block inverted word index (sorted prefix-compressed word dictionary + adaptive bitmap/RLE/Elias-Fano posting lists) on large paged text columns, answering word/phrase/prefix filters and word-filtered COUNT(*) directly from the index without scanning text.",
+      "conditions": "Budgeted to at most 1/16 of block size; omitted words are tracked in an 80-byte UnlistedSummary.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.bkd-range-skip",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "LynxDB does not use BKD/kd-tree range indexes; numeric and timestamp ranges use block min/max zone maps, time partitions, and numeric cell token filters.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.fst-prefix-skip",
+      "support": "partial",
+      "name": "4-byte prefix hash filters, sorted WordIndex prefix lookup & UnlistedSummary",
+      "where": [
+        "pkg/colstore/part/format.go:filterPrefix4",
+        "pkg/colstore/part/index.go:UnlistedSummary",
+        "pkg/colstore/tokenfilter/pattern.go"
+      ],
+      "summary": "Accelerates prefix, wildcard, and glob searches via 4-byte prefix hashes in striped token filters, binary search over the sorted prefix-compressed WordIndex dictionary, and an 80-byte UnlistedSummary (length/char/2-3-4-byte prefix bitmasks) rather than an FST or N-gram index.",
+      "conditions": "Prefix hashes apply to prefixes of length >= MinPrefixLen; UnlistedSummary handles all prefix lengths.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.page-index-prune",
+      "support": "full",
+      "name": "Block column-directory zone maps & paged string chunk skipping",
+      "where": [
+        "pkg/colstore/part/format.go:dirEntrySize",
+        "pkg/colstore/part/pages.go",
+        "pkg/colstore/exec/filter.go:decide"
+      ],
+      "summary": "Prunes blocks via per-block column directories (min/max int, NaN-aware min/max float, constants, non-null counts) and skips unreferenced pages inside paged string/variant chunks (flagPaged) when only a subset of rows survives filtering.",
+      "conditions": "Enabled on all parts and paged string/variant columns.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.shard-segment-prune",
+      "support": "full",
+      "name": "Partition, part-level time-range, source-scope, and footer-Counts pruning",
+      "where": [
+        "pkg/colstore/scan.go:decideCounted",
+        "pkg/colstore/partitions.go",
+        "pkg/engine/physical/hints.go:PlanHints",
+        "pkg/engine/columnar/columnar.go:sourceNames"
+      ],
+      "summary": "Prunes entire indexes/sources by scope/glob, time partitions and parts by [MinTime, MaxTime], and whole parts by path existence and footer Counts tables before touching any block.",
+      "conditions": "Always active for single-node multi-index/multi-part snapshots.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.delete-vector-push",
+      "support": "n/a",
+      "name": "Append-only immutable parts (partition-level drops only)",
+      "where": [
+        "pkg/colstore/partitions.go:DropPartition"
+      ],
+      "summary": "LynxDB is an append-only log/event store with immutable parts and whole-partition drops/detaches; there are no row-level deletes or delete-bitmap tombstones.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.sort-key-prefix",
+      "support": "full",
+      "name": "Sort-key prefix/IN/range narrowing, ordered streaming agg & interior-block skipping",
+      "where": [
+        "pkg/colstore/exec/compile.go:pushdown",
+        "pkg/colstore/exec/compile.go:countedSortValues",
+        "pkg/colstore/ordered.go",
+        "pkg/colstore/exec/agg_ordered.go",
+        "pkg/colstore/exec/dedup.go:planFirstRowSkip"
+      ],
+      "summary": "Narrows ordered part scans using the longest matching sort-key equality prefix plus an optional trailing IN-list, ValueSet range, or pattern-expanded value list; also enables zero-hash streaming aggregation and interior-block skipping for Dedup and FirstRow.",
+      "conditions": "Applies to parts configured with a sort key (Handle.Ordered()).",
+      "default": "always",
+      "example": "-- Part sort key: [service, host]\n-- Query: source=logs | where service='api' AND host IN ('h1','h2') | stats count() by host\n-- Binary-searches [service='api', host in {h1,h2}] blocks + streaming ordered agg",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.rollup-rewrite",
+      "support": "partial",
+      "name": "Transparent routing to part-footer Counts & per-block TimeCount summaries",
+      "where": [
+        "pkg/colstore/exec/agg_parts.go:countParts",
+        "pkg/colstore/exec/agg_time.go:timeKeysOf",
+        "pkg/colstore/part/timecounts.go"
+      ],
+      "summary": "Transparently routes single-column grouped COUNT(*) queries to pre-aggregated part-footer Counts and time-bucketed COUNT(*) queries (bin(_time, width), hour(_time)) to per-block UTC TimeCount summaries; does not support user-defined materialized rollup tables.",
+      "conditions": "Fires automatically when aggregate is count-only and filter/keys match footer Counts or TimeCount granularity.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.star-tree",
+      "support": "none",
+      "name": "Not implemented",
+      "where": [],
+      "summary": "LynxDB does not build Star-Tree multi-dimensional pre-aggregation trees.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.metadata-agg",
+      "support": "full",
+      "name": "Part-footer Counts, WordIndex directory counts, block/index counts & run-time extremes",
+      "where": [
+        "pkg/colstore/exec/agg_parts.go:countParts",
+        "pkg/colstore/exec/worker.go:countsWords",
+        "pkg/colstore/exec/agg_ordered.go:orderedPlan",
+        "pkg/colstore/exec/agg.go:classifyKey"
+      ],
+      "summary": "Answers grouped COUNT(*) from part-footer Counts (0 blocks opened), word-filtered COUNT(*) from WordIndex directory row counts, single-group ordered block counts from the part index, dictionary-entry counts from flagCounts without reading row codes, and MIN/MAX(_time) from first/last rows of ordered runs.",
+      "conditions": "Fires automatically when query shape matches metadata availability.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.topn-early-term",
+      "support": "full",
+      "name": "Dynamic atomic N-th bound pruning for Top-N sorts, Dedup & earliest/latest groups",
+      "where": [
+        "pkg/colstore/exec/topbound.go:planRowTop",
+        "pkg/colstore/exec/agg_least.go:leastScan",
+        "pkg/colstore/exec/dedup.go:dedupScan",
+        "pkg/colstore/scan.go:ScanOptions"
+      ],
+      "summary": "Maintains a shared atomic N-th threshold across parallel workers for numeric/cast Top-N sorts, time-ordered Top-N, Dedup under Limit, and min/max(_time) group Top-N, skipping entire blocks via zone maps and pruning rows before materialization.",
+      "conditions": "Fires on bounded Top-N, Dedup+Limit, and single-aggregate min/max(_time) Top-N queries.",
+      "default": "always",
+      "example": "-- Query: source=logs | stats max(_time) as last by host | sort -last | head 10\n-- Scans blocks newest-first; once 10 hosts found, atomic bound skips all older blocks",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.index-sort-early-term",
+      "support": "full",
+      "name": "Time-ordered block scanning with dynamic cutoff & materialized Recent block",
+      "where": [
+        "pkg/colstore/exec/exec.go:run",
+        "pkg/colstore/recent.go:Recent",
+        "pkg/colstore/exec/topbound.go:probeLeadColumn",
+        "pkg/colstore/scan.go:ScanOptions"
+      ],
+      "summary": "Orders block scans by MaxTime/MinTime for time-sorted Top-N (and auto-detects monotonic numeric columns via probeLeadColumn to scan newest-first), stopping once the K-th row's bound excludes remaining blocks, and uses the materialized Recent block on keyed parts for unfiltered newest-first head N.",
+      "conditions": "Fires for ORDER BY _time [DESC|ASC] LIMIT N and monotonic numeric ORDER BY col DESC LIMIT N.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.subcolumn-prune",
+      "support": "full",
+      "name": "Schema-free JSON shredding into typed subcolumns with direct filter rewrite",
+      "where": [
+        "pkg/colstore/shred/column.go",
+        "pkg/colstore/exec/compile.go:shredDirectColumn",
+        "pkg/colstore/exec/compile.go:rewriteShreddedFilter",
+        "pkg/ir/opt/prune.go:hasObjectPrefix"
+      ],
+      "summary": "Shreds semi-structured JSON documents at ingest into typed columnar subcolumns keyed by flattened path and value kind (with _rest overflow), prunes unused subcolumns in IR, and rewrites json_extract(obj, 'a.b') filters directly onto shredded OpColumn references for sort-key, token-filter, and zone-map pruning.",
+      "conditions": "Direct column rewrite fires when the target path is shredded without _rest overflow and has no wildcard/array steps.",
+      "default": "always",
+      "example": "-- before\nsource=logs | where json_extract(req, '$.method') = 'POST'\n-- after\nrewriteShreddedFilter -> OpEq(OpColumn('req.method'), 'POST') + token/zone-map skip",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.adaptive-cracking",
+      "support": "partial",
+      "name": "Per-part adaptive learned filter miss, latest-time, and sparse row-ID memoization",
+      "where": [
+        "pkg/colstore/part/misses.go:Misses",
+        "pkg/colstore/exec/condition.go:condition"
+      ],
+      "summary": "Adaptively builds lightweight per-part query-driven indexes (block miss bitsets, tightened latest-match timestamps, and sparse matching row-ID lists up to 32 rows/block) on immutable parts as queries execute; does not physically crack or reorder column arrays.",
+      "conditions": "Maintains up to 128 LRU canonical filter conditions per part; disabled if Forgetful is set.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.colocated-shard",
+      "support": "n/a",
+      "name": "Single-node embedded/server engine",
+      "where": [],
+      "summary": "LynxDB is a single-node columnar engine without distributed network sharding.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.vector-ann-filter",
+      "support": "n/a",
+      "name": "No vector/ANN search",
+      "where": [],
+      "summary": "LynxDB does not implement vector embeddings or ANN graph indexes.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.synthetic-source",
+      "support": "full",
+      "name": "Columnar document reconstruction without storing raw _source row blobs",
+      "where": [
+        "pkg/colstore/shred/column.go",
+        "pkg/colstore/exec/rest.go",
+        "pkg/colstore/exec/compile.go:lateRows"
+      ],
+      "summary": "Shreds incoming JSON/log events directly into typed columns at ingest without storing a compressed row-oriented _source blob, reconstructing full documents on demand only for final surviving rows (opPlace / Rest) when wildcard fields are requested.",
+      "conditions": "Always active by storage design.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.short-circuit-agg",
+      "support": "full",
+      "name": "WordIndex directory counts & per-block TimeCount histogram short-circuiting",
+      "where": [
+        "pkg/colstore/exec/worker.go:countsWords",
+        "pkg/colstore/exec/agg_time.go:byTime",
+        "pkg/colstore/exec/agg_time.go:cutByTime",
+        "pkg/colstore/exec/agg_parts.go:countParts"
+      ],
+      "summary": "Short-circuits word-filtered COUNT(*) queries by reading row counts directly from WordIndex directories (UseCounts), short-circuits date-histogram / bin(_time) / hour(_time) counts from per-block TimeCount summaries (even partially for time-range-cut blocks), and answers single-key grouped counts from part-footer Counts.",
+      "conditions": "Fires automatically when aggregate is count-only and filter/keys qualify.",
+      "default": "always",
+      "example": "-- Query: source=logs | where match(msg, 'error') | stats count()\n-- countsWords=true -> reads WordIndex directory u16 count per block without decoding posting lists or text",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.io-coalesce",
+      "support": "full",
+      "name": "Fine-grained coalesced madvise(MADV_WILLNEED) read-ahead & MADV_RANDOM paging",
+      "where": [
+        "pkg/colstore/advise_unix.go:adviseWillNeed",
+        "pkg/colstore/advise_unix.go:adviseRandom",
+        "pkg/colstore/exec/worker.go:aheadEarly",
+        "pkg/colstore/exec/exec.go:block"
+      ],
+      "summary": "Maps parts with MADV_RANDOM to suppress wasteful OS readahead and issues targeted, coalesced 128 KiB chunked MADV_WILLNEED read-ahead hints per block sub-section (UseCounts, UseLists, UsePresence, UseLengths, UseValues) staged separately for filter vs post-filter columns, dictionaries (d.Ahead), and recent blocks (AheadRecent).",
+      "conditions": "Active on Unix platforms via unix.Madvise.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.striped-ef-token-filter",
+      "support": "full",
+      "name": "Striped Elias-Fano partitioned cell token & prefix filters",
+      "where": [
+        "pkg/colstore/tokenfilter/cells.go:Cells",
+        "pkg/colstore/tokenfilter/cells.go:Blocks",
+        "pkg/colstore/part/format.go:filterStripes",
+        "pkg/colstore/scan.go:mayContainSet"
+      ],
+      "summary": "Stores block- and column-level token, 4-byte prefix, and numeric hashes in Elias-Fano coded cells (tighter than Bloom filters: ~log2(1/FPR)+1 bits/key) transposed across 128-block stripes so probing one token across 128 blocks touches one contiguous 48 KiB stripe.",
+      "conditions": "Built automatically on all parts; columns >= 16 KiB get dedicated filters at 1/800 FPR, smaller columns share a 1/200 FPR filter.",
+      "default": "always",
+      "example": "-- 128 blocks x 128 stripes -> stripe k holds cell k of all 128 blocks contiguously\n-- Probing token 'timeout' reads 1 stripe (~48 KiB) to skip blocks across the group",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.part-filter-miss-cache",
+      "support": "full",
+      "name": "Per-part learned filter miss, latest-time & sparse row-ID cache",
+      "where": [
+        "pkg/colstore/part/misses.go:Misses",
+        "pkg/colstore/part/misses.go:RememberRows",
+        "pkg/colstore/exec/condition.go:condition"
+      ],
+      "summary": "Memoizes per immutable part (up to 128 LRU canonical filter conditions) a block miss bitset, tightened latest-match timestamps per block, and sparse matching row-ID lists (<= 32 rows/block across 16 slots) so repeated log queries skip empty blocks and re-use exact row selections.",
+      "conditions": "Enabled by default for canonical filters <= maxCondition bytes; disabled when Forgetful is set.",
+      "default": "always",
+      "example": "-- Query 1: source=logs | where level='FATAL' | head 50  (records misses & sparse row IDs)\n-- Query 2: same filter skips empty blocks & reuses MatchingRows(block) without re-evaluating",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.recent-rows-block",
+      "support": "full",
+      "name": "Materialized recent-rows secondary block on keyed parts",
+      "where": [
+        "pkg/colstore/recent.go:Recent",
+        "pkg/colstore/part/recent.go",
+        "pkg/colstore/exec/exec.go:run"
+      ],
+      "summary": "Attaches an optional secondary 'recent' block to sort-key-ordered parts holding the newest rows across the part; unfiltered newest-first LIMIT N queries compute a time floor from block maxima and read only the compact recent blocks instead of scanning key-sorted blocks.",
+      "conditions": "Fires on unfiltered descending _time Top-N queries when part.RecentCount() >= limit.",
+      "default": "always",
+      "example": "-- Keyed part (1000 blocks sorted by service, host) + 1 recent block\n-- Query: source=logs | head 50 -> Snapshot.Recent(50) reads 1 recent block (999 skipped)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.packed-template-dict",
+      "support": "full",
+      "name": "Per-position bit-packed template string dictionary with layout-level pattern pruning",
+      "where": [
+        "pkg/colstore/part/packed.go",
+        "pkg/colstore/part/dictionary.go:Dictionary",
+        "pkg/colstore/exec/filter_codes.go:verdictsOf"
+      ],
+      "summary": "Packs fixed-length structured strings (UUIDs, hashes, hex/base32 IDs with <= 64 varying symbols) as a template plus per-position symbol bit-widths (0 bits for constant positions), enabling PackedMayHold to rule out entire dictionaries or restrict testing to exception strings without decoding.",
+      "conditions": "Applies when fixed-length strings have <= 64 distinct symbols per varying position and beat general compression.",
+      "default": "always",
+      "example": "-- Column: trace_id (32-char lowercase hex)\n-- Query: where match(trace_id, 'ERROR') -> PackedMayHold=false -> 0 entries decoded",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.simd-teddy-multipath",
+      "support": "full",
+      "name": "AVX2/AVX-512 Teddy SIMD multi-pattern word search",
+      "where": [
+        "pkg/colstore/tokenfilter/words_simd_amd64.go:scanRangeSIMD",
+        "pkg/colstore/tokenfilter/words_simd_amd64.go:scanTeddy3AVX512",
+        "pkg/colstore/tokenfilter/words.go"
+      ],
+      "summary": "Evaluates multi-word OR predicates (up to 64 words via wordGroups) over contiguous columnar string buffers using 2-byte and 3-byte AVX2/AVX-512 Teddy SIMD fingerprinting with bucket verification.",
+      "conditions": "Active on amd64 builds with goexperiment.simd + go1.27 and AVX2/AVX-512; falls back to scalar/SWAR words_nosimd.go.",
+      "default": "always",
+      "example": "-- Query: source=logs | where match(msg, 'timeout') OR match(msg, 'refused') OR match(msg, 'reset')\n-- wordGroups batches all 3 words -> single AVX2/AVX-512 Teddy pass over block strings",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.json-regex-coalesce",
+      "support": "full",
+      "name": "Coalesced single-pass multi-path JSON trie & multi-capture regex extraction",
+      "where": [
+        "pkg/colstore/exec/cse.go:optimizeScalars",
+        "pkg/colstore/exec/json_extract.go:evalJSONExtract",
+        "pkg/colstore/exec/json_scan.go:compileJSONTrie",
+        "pkg/colstore/exec/extract.go"
+      ],
+      "summary": "Coalesces multiple OpJSONExtract expressions sharing a source and branch into a single compiled JSONTrie scan (evaluating dictionary-encoded JSON once per distinct entry) and coalesces sibling OpExtract expressions sharing a source and regex pattern into a single zero-allocation regex pass.",
+      "conditions": "Fires automatically during query.optimizeScalars() in the columnar executor.",
+      "default": "always",
+      "example": "-- before\neval a=json_extract(body,'$.user.id'), b=json_extract(body,'$.user.role'), c=json_extract(body,'$.status')\n-- after\n1 jsonGroup with compiled JSONTrie extracts all 3 paths in a single scan per value",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.time-bucket-counts",
+      "support": "full",
+      "name": "Multi-resolution per-block UTC time-bucket count summaries",
+      "where": [
+        "pkg/colstore/part/timecounts.go:appendTimeCounts",
+        "pkg/colstore/exec/agg_time.go:timeKeysOf",
+        "pkg/colstore/exec/agg_time.go:cutByTime"
+      ],
+      "summary": "Stores per-block UTC row counts at 1m, 1h, and 1d resolutions in part footers; answers bin(_time, width) and hour(_time) count queries without decoding _time, and for time-range-cut blocks sums interior buckets from metadata while reading row timestamps only for boundary buckets.",
+      "conditions": "Fires on count-only aggregates whose keys are time buckets (multiple of recorded width) and constant-per-block columns.",
+      "default": "always",
+      "example": "-- Query: source=logs | stats count() by bin(_time, 1h)\n-- Reads 24-bucket TimeCount record per block instead of decoding 16,384 int64 timestamps",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.pre-eval-group-rewrite",
+      "support": "full",
+      "name": "Group-before-eval two-phase aggregation over stored columns",
+      "where": [
+        "pkg/engine/columnar/values.go:premapped",
+        "pkg/engine/columnar/values.go:inTwo"
+      ],
+      "summary": "Rewrites aggregations over deterministic single-column computed expressions (such as case/if bucketing or string formatting) into a first columnar aggregate grouped by the raw stored column (exploiting dictionary codes), followed by evaluating the expression once per distinct value and a second rollup aggregate.",
+      "conditions": "Fires when each computed column reads only itself, is non-volatile, serves only as a group key, and all aggregates are additive (count, sum, min, max, avg).",
+      "default": "always",
+      "example": "-- before\nsource=logs | eval cls=if(status>=500,'err','ok') | stats count(), avg(ms) by cls\n-- after\n1. Columnar stats sum(ms), count(ms), count() by status\n2. eval cls on distinct status -> rollup stats by cls",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.adaptive-scan-ramp",
+      "support": "full",
+      "name": "Adaptive exponential & hit-rate-driven block scan ramping",
+      "where": [
+        "pkg/colstore/scan.go:ScanOptions",
+        "pkg/colstore/exec/exec.go:run",
+        "pkg/colstore/exec/exec.go:Each"
+      ],
+      "summary": "When a query can terminate early (unordered LIMIT or dynamic Top-N bound), starts by scanning 1 block and scales subsequent rounds exponentially (1, 2, 4...) or proportionally to the caller's observed hit rate (Kept() -> have, want) instead of scheduling all blocks immediately.",
+      "conditions": "Enabled when q.agg == nil && q.limit > 0 && (len(q.order) == 0 || x.rowTop != nil).",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.partitioned-valueset-semijoin",
+      "support": "full",
+      "name": "Adaptive 64-shard partitioned ValueSet semi-join for high-cardinality IN subqueries",
+      "where": [
+        "pkg/engine/columnar/subquery.go:answeredValueSet",
+        "pkg/engine/columnar/subquery.go:partitionedSemiJoin",
+        "pkg/colstore/exec/valueset_stream.go"
+      ],
+      "summary": "Streams single-column IN subqueries into a compact exec.ValueSet; if both inner and outer exceed 40M keys, first tests if the filtered outer key set fits below 40M (reversing build/probe), and otherwise partitions the 64-shard key space into 4..64 disjoint rounds so peak memory stays bounded.",
+      "conditions": "Fires on single-column IN/NOT IN subqueries over linear scan chains exceeding valueSetCardinalityThreshold (40M).",
+      "default": "always",
+      "example": "-- High-cardinality IN subquery (>40M distinct keys on both sides)\n-- Runs 4..64 disjoint shard-partitioned rounds, intersecting inner & outer per round",
+      "notes": "",
+      "verified": true
+    }
+  ],
+  "new_ids": [
+    {
+      "id": "col.striped-ef-token-filter",
+      "category": "col",
+      "name": "Striped Elias-Fano partitioned cell token & prefix filters",
+      "description": "Partitions per-block and per-column token/prefix/numeric hashes into Elias-Fano coded cells transposed across 128-block stripes so probing one token across 128 blocks reads a single contiguous stripe."
+    },
+    {
+      "id": "col.part-filter-miss-cache",
+      "category": "col",
+      "name": "Per-part learned filter miss, latest-time & sparse row-ID cache",
+      "description": "Caches per immutable part (for up to 128 canonical filter conditions) a block miss bitset, tightened per-block latest-match timestamps, and sparse matching row-ID lists to accelerate repeated log queries."
+    },
+    {
+      "id": "col.recent-rows-block",
+      "category": "col",
+      "name": "Materialized recent-rows secondary block on keyed parts",
+      "description": "Stores a compact secondary block holding the newest rows of a sort-key-ordered part so unfiltered newest-first head-N queries read one block instead of scanning across key-sorted blocks."
+    },
+    {
+      "id": "col.packed-template-dict",
+      "category": "col",
+      "name": "Per-position bit-packed template string dictionary with layout-level pattern pruning",
+      "description": "Encodes fixed-length structured strings (UUIDs, hashes, hex/base32 IDs) with a template and per-position symbol bit-widths, allowing pattern filters to rule out an entire dictionary from its layout without decoding entries."
+    },
+    {
+      "id": "col.simd-teddy-multipath",
+      "category": "col",
+      "name": "AVX2/AVX-512 Teddy SIMD multi-pattern word search",
+      "description": "Uses 2-byte and 3-byte SIMD Teddy fingerprinting over contiguous columnar string buffers to evaluate multi-word OR searches in a single vectorized pass."
+    },
+    {
+      "id": "col.json-regex-coalesce",
+      "category": "col",
+      "name": "Coalesced single-pass multi-path JSON trie & multi-capture regex extraction",
+      "description": "Groups sibling JSON path extractions sharing a source into a single compiled JSONTrie scan and groups sibling regex extractions sharing a source and pattern into one regex execution."
+    },
+    {
+      "id": "col.time-bucket-counts",
+      "category": "col",
+      "name": "Multi-resolution per-block UTC time-bucket count summaries",
+      "description": "Records pre-aggregated 1m/1h/1d UTC time-bucket row counts per block in part footers to answer timechart/bin(_time)/hour(_time) counts without reading row timestamps, including partial-block time cuts."
+    },
+    {
+      "id": "col.pre-eval-group-rewrite",
+      "category": "col",
+      "name": "Group-before-eval two-phase aggregation over stored columns",
+      "description": "Rewrites aggregations over single-column computed expressions (e.g. eval bucket=case(...) | stats count() by bucket) to first aggregate by the raw stored column in the columnar engine, evaluate the expression once per distinct value, and roll up."
+    },
+    {
+      "id": "col.adaptive-scan-ramp",
+      "category": "col",
+      "name": "Adaptive exponential & hit-rate-driven block scan ramping",
+      "description": "Starts bounded/early-terminating scans with a single block and scales subsequent block batches exponentially or proportionally to observed row hit rate (Kept) to minimize wasted I/O."
+    },
+    {
+      "id": "col.partitioned-valueset-semijoin",
+      "category": "col",
+      "name": "Adaptive 64-shard partitioned ValueSet semi-join for high-cardinality IN subqueries",
+      "description": "Streams single-column IN subqueries into a compact columnar ValueSet and, when both sides exceed 40M distinct keys, adaptively swaps build/probe or runs disjoint 64-shard rounds (4..64) to bound peak memory."
+    }
+  ]
+}

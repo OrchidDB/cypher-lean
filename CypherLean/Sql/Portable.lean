@@ -2,6 +2,7 @@ import CypherLean.Mapping
 import CypherLean.Sql.Values
 import CypherLean.Cypher.Functions
 import CypherLean.Optimize.InnerJoin
+import CypherLean.Optimize.ColumnarPrewhereRules
 
 /-!
 # Native SQL for a declared profile
@@ -1651,7 +1652,7 @@ partial def renderSelect (d : Dialect) (m : Mapping) (outer : Stack) (want : Opt
     let canPlaceJoins := froms.all fun
       | .item (.table _) | .item (.derived _) => true
       | _ => false
-    let (fromClause, wheres) ← if canPlaceJoins && !fromSql.isEmpty then do
+    let (fromClause, prewheres, wheres) ← if canPlaceJoins && !fromSql.isEmpty then do
         let (joins, whereExprs) := planJoinPredicates lvl froms filters
         let mut clause := ""
         for ((rel, (_, onExprs)), idx) in (fromSql.zip joins).zipIdx do
@@ -1660,12 +1661,21 @@ partial def renderSelect (d : Dialect) (m : Mapping) (outer : Stack) (want : Opt
           else
             let onSql ← onExprs.mapM (predicate d m .none stack)
             clause := clause ++ s!"\n  INNER JOIN {rel} ON {String.intercalate " AND " onSql}"
-        let wheres ← whereExprs.mapM (predicate d m .none stack)
-        pure (clause, wheres)
+        let singleBaseTable := match froms with
+          | [.item (.table _)] => true
+          | _ => false
+        if d == .clickhouse && singleBaseTable && !whereExprs.isEmpty then
+          let (pwExprs, rwExprs) := clickhousePrewhereSplit whereExprs
+          let prewheres ← pwExprs.mapM (predicate d m .none stack)
+          let wheres ← rwExprs.mapM (predicate d m .none stack)
+          pure (clause, prewheres, wheres)
+        else
+          let wheres ← whereExprs.mapM (predicate d m .none stack)
+          pure (clause, [], wheres)
       else do
         let clause := if fromSql.isEmpty then "" else "\nFROM\n  " ++ String.intercalate "\n  CROSS JOIN " fromSql
         let wheres ← filters.mapM (predicate d m .none stack)
-        pure (clause, wheres)
+        pure (clause, [], wheres)
     let groupKeys := items.zipIdx.filter (!hasAgg ·.1.1) |>.map (·.2 + 1)
     let groupSql ← match group with
       | some (k :: ks) =>
@@ -1680,6 +1690,7 @@ partial def renderSelect (d : Dialect) (m : Mapping) (outer : Stack) (want : Opt
     let selCols := if trackOrd then projection ++ [s!"{rowOrd} AS {ordCol}"] else projection
     let core := s!"SELECT\n  {String.intercalate ",\n  " selCols}" ++
       fromClause ++
+      (if prewheres.isEmpty then "" else "\nPREWHERE " ++ String.intercalate " AND " prewheres) ++
       (if wheres.isEmpty then "" else "\nWHERE " ++ String.intercalate " AND " wheres) ++ groupSql
     let cols := names.zip types
     -- DISTINCT keeps the first row of each set of equal rows.

@@ -2,6 +2,7 @@
   "system": "clickhouse",
   "display": "ClickHouse",
   "kind": [
+    "columnar",
     "relational"
   ],
   "checkout": "~/orchiddb/db-sources/clickhouse",
@@ -4979,6 +4980,518 @@
       "example": "",
       "notes": "",
       "verified": true
+    },
+    {
+      "id": "col.dict-filter",
+      "support": "full",
+      "name": "LowCardinality dictionary-level function & predicate evaluation",
+      "where": [
+        "src/Functions/IFunction.cpp:replaceLowCardinalityColumnByNestedAndGetDictionaryIndexes",
+        "src/Columns/ColumnLowCardinality.h:ColumnLowCardinality"
+      ],
+      "summary": "Evaluates deterministic functions and filter predicates directly on the unique dictionary entries of a `ColumnLowCardinality` column instead of expanding to full flat rows, then maps results back via the integer dictionary indexes.",
+      "conditions": "Fires when the function returns `canBeExecutedOnLowCardinalityDictionary() == true`, there is at most one non-const `LowCardinality` argument, and all other arguments are constants.",
+      "default": "always",
+      "example": "-- `status` is LowCardinality(String) with 5 distinct values across 100M rows\nSELECT * FROM events WHERE status = 'error';\n-- Predicate evaluates on 5 dictionary strings, producing a 5-entry mask indexed by UInt8 codes.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.dict-agg",
+      "support": "full",
+      "name": "LowCardinality dictionary-indexed aggregation",
+      "where": [
+        "src/Interpreters/AggregatedDataVariants.h:AggregationMethodSingleLowCardinalityColumn",
+        "src/Interpreters/AggregationMethod.h:AggregationMethodSingleLowCardinalityColumn",
+        "src/Common/ColumnsHashing.h:HashMethodSingleLowCardinalityColumn"
+      ],
+      "summary": "Uses specialized `low_cardinality_key*` aggregation methods that maintain a per-dictionary-code cache (`VisitValue`) so repeated integer dictionary codes hit the aggregate state directly without re-hashing or decoding the underlying string/value.",
+      "conditions": "Applies when grouping by a single `LowCardinality` column (or fixed-size `LowCardinality` key combinations via `low_cardinality_keys128`/`256`).",
+      "default": "always",
+      "example": "-- `country` is LowCardinality(String)\nSELECT country, count() FROM visits GROUP BY country;\n-- Aggregator selects `low_cardinality_key_string` and caches hash-table slots per dictionary index.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.global-dict",
+      "support": "none",
+      "name": "No table-wide global dictionary rewrite",
+      "where": [
+        "src/Columns/ColumnLowCardinality.h:ColumnLowCardinality"
+      ],
+      "summary": "ClickHouse `LowCardinality` dictionaries are local per-part / per-block (`ColumnUnique`) and merged on the fly at operator boundaries rather than rewritten into a single table-wide global integer dictionary across scans, joins, and aggregations.",
+      "conditions": "",
+      "default": "none",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.rle-exec",
+      "support": "partial",
+      "name": "ColumnConst, ColumnSparse & ColumnReplicated compressed execution",
+      "where": [
+        "src/Functions/IFunction.cpp:IExecutableFunction::executeWithoutLowCardinalityColumns",
+        "src/Columns/ColumnConst.h:ColumnConst",
+        "src/Columns/ColumnSparse.h:ColumnSparse",
+        "src/Columns/ColumnReplicated.h:ColumnReplicated"
+      ],
+      "summary": "Executes expressions directly on `ColumnConst` (single-value constant blocks), `ColumnSparse` (runs of default values stored only as non-default offsets), and `ColumnReplicated` (lazy index-indirected replication) without materializing flat vectors; arbitrary-value RLE is handled by on-disk compression codecs rather than an in-memory RLE column.",
+      "conditions": "Sparse serialization activates automatically when default-value ratio >= `ratio_of_defaults_for_sparse_serialization` (0.95); constant and replicated execution apply whenever functions declare support.",
+      "default": "always",
+      "example": "-- Sparse column (99% zeros) stored as (non_default_values, offsets)\nSELECT sparse_col + 1 FROM t;\n-- Executed only on the 1% non-default entries + 1 default entry.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.bitpacked-simd",
+      "support": "full",
+      "name": "SIMD selection-vector filtering & bitpacked posting-list codecs",
+      "where": [
+        "src/Columns/ColumnVector.cpp:ColumnVector<T>::filter",
+        "src/Columns/ColumnVector.cpp:doFilterAlignedShuffle",
+        "src/Columns/ColumnsCommon.cpp:filterArraysImplGeneric",
+        "src/Storages/MergeTree/BitpackingBlockCodec.h"
+      ],
+      "summary": "Packs 64-byte filter masks into 64-bit bitmasks (`bytes64MaskToBits64Mask`) and compacts matching rows using SSSE3/AVX2/AVX-512/ARM NEON shuffle-compress instructions (`doFilterAlignedShuffle`, `compressBlock`) with fast-paths for all-zero/all-one 64-row blocks; also uses SIMD bitpacking (`BitpackingBlockCodec`) for text-index posting lists.",
+      "conditions": "Runtime multi-target CPU dispatch selects AVX-512 / AVX2 / SSSE3 / NEON implementations automatically.",
+      "default": "always",
+      "example": "-- 64-row SIMD filter loop in ColumnVector<T>::filter\n-- mask = bytes64MaskToBits64Mask(filt_pos);\n-- 0 -> skip 64 rows; ~0ULL -> memcpy 64 elements; else SIMD compressBlock.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.late-decode",
+      "support": "full",
+      "name": "Lazy materialization for Top-K, joins, FINAL & PREWHERE",
+      "where": [
+        "src/Processors/QueryPlan/Optimizations/optimizeLazyMaterialization.cpp:optimizeLazyMaterialization2",
+        "src/Processors/QueryPlan/Optimizations/optimizeLazyMaterialization3.cpp:optimizeLazyMaterialization3",
+        "src/Processors/QueryPlan/Optimizations/optimizeLazyFinal.cpp:optimizeLazyFinal",
+        "src/Processors/QueryPlan/LazilyReadFromMergeTree.h:LazilyReadFromMergeTree"
+      ],
+      "summary": "Defers reading and decoding wide non-filter/non-sort payload columns until after `ORDER BY ... LIMIT`, joins, or `FINAL` deduplication by carrying lightweight `(part_index, row_offset)` locators and fetching surviving rows via `LazilyReadFromMergeTree` / `LazyMaterializingTransform`.",
+      "conditions": "Controlled by `query_plan_optimize_lazy_materialization` (on) and `query_plan_max_limit_for_lazy_materialization`.",
+      "default": "config: query_plan_optimize_lazy_materialization (on)",
+      "example": "-- before: read all 20 wide columns, sort, take 10 rows\nSELECT * FROM logs ORDER BY ts DESC LIMIT 10;\n-- after: read only `ts` + row_id -> Top-10 -> LazilyReadFromMergeTree fetches 19 payload cols for 10 rows.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.prewhere-stage",
+      "support": "full",
+      "name": "Automatic PREWHERE multi-step staged column filtering",
+      "where": [
+        "src/Processors/QueryPlan/Optimizations/optimizePrewhere.cpp:optimizePrewhere",
+        "src/Storages/MergeTree/MergeTreeWhereOptimizer.h:MergeTreeWhereOptimizer",
+        "src/Storages/MergeTree/MergeTreeSplitPrewhereIntoReadSteps.cpp:tryBuildPrewhereSteps"
+      ],
+      "summary": "Automatically moves selective `WHERE` conjuncts into `PREWHERE` and splits them into ordered read steps (`tryBuildPrewhereSteps`), reading the smallest/cheapest filter columns first and skipping I/O and decompression of remaining columns for granules where no rows pass.",
+      "conditions": "Enabled when `optimize_move_to_prewhere = 1` and `query_plan_optimize_prewhere = 1`; orders steps by compressed column size and selectivity.",
+      "default": "config: optimize_move_to_prewhere (on), query_plan_optimize_prewhere (on)",
+      "example": "-- before\nSELECT payload FROM events WHERE event_type = 5 AND length(body) > 1000;\n-- after: Step 1 reads `event_type` (1B/row); Step 2 reads `body` only for matching granules; Step 3 reads `payload`.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.bloom-skip",
+      "support": "full",
+      "name": "Bloom, tokenbf_v1 & ngrambf_v1 skip indexes",
+      "where": [
+        "src/Storages/MergeTree/MergeTreeIndexBloomFilter.h:MergeTreeIndexBloomFilter",
+        "src/Storages/MergeTree/MergeTreeIndexBloomFilterText.h:MergeTreeIndexBloomFilterText"
+      ],
+      "summary": "Supports per-granule `bloom_filter` skip indexes for equality/`IN`/`has` predicates and tokenizer-backed `tokenbf_v1` / `ngrambf_v1` Bloom filter indexes for string token, substring, `LIKE`, and regex granule skipping.",
+      "conditions": "Requires user-defined `INDEX ... TYPE bloom_filter / tokenbf_v1 / ngrambf_v1` on the MergeTree table and `use_skip_indexes = 1`.",
+      "default": "config: use_skip_indexes (on)",
+      "example": "ALTER TABLE logs ADD INDEX idx_msg msg TYPE tokenbf_v1(10240, 3, 0) GRANULARITY 4;\nSELECT * FROM logs WHERE hasToken(msg, 'timeout');\n-- Granules whose Bloom filter lacks 'timeout' are skipped before reading `msg`.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.bitmap-index",
+      "support": "partial",
+      "name": "Roaring Bitmap posting lists inside MergeTree text index",
+      "where": [
+        "src/Storages/MergeTree/MergeTreeIndexText.h:PostingList",
+        "src/Storages/MergeTree/MergeTreeIndexText.h:MergeTreeIndexText",
+        "src/Storages/MergeTree/MergeTreeIndexConditionText.h:MergeTreeIndexConditionText"
+      ],
+      "summary": "Stores inverted-index posting lists as portable Roaring Bitmaps (`roaring::Roaring`) split into blocks with min-max row ranges and performs bitmap intersections/unions across query tokens; does not expose a standalone general-purpose `CREATE BITMAP INDEX` for arbitrary numeric/low-cardinality columns.",
+      "conditions": "Used by `TYPE text` indexes when posting-list cardinality exceeds the embedded-list threshold and codec is `none` (Roaring).",
+      "default": "config: use_skip_indexes (on)",
+      "example": "-- Roaring Bitmap posting lists intersected for multi-token search\nSELECT * FROM docs WHERE hasAllTokens(body, ['clickhouse', 'mergetree']);",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.inverted-skip",
+      "support": "full",
+      "name": "MergeTree full-text inverted index (`TYPE text`) & direct index read",
+      "where": [
+        "src/Storages/MergeTree/MergeTreeIndexText.h:MergeTreeIndexText",
+        "src/Storages/MergeTree/MergeTreeIndexConditionText.h:MergeTreeIndexConditionText",
+        "src/Storages/MergeTree/MergeTreeReaderTextIndex.h:MergeTreeReaderTextIndex",
+        "src/Processors/QueryPlan/Optimizations/optimizeDirectReadFromTextIndex.cpp:processAndOptimizeTextIndexFunctions"
+      ],
+      "summary": "Maintains front-coded sorted dictionary blocks (`.dct`) and Roaring/bitpacked posting lists (`.pst`) to prune non-matching granules and even evaluate `hasToken`/`hasAnyTokens`/`hasAllTokens`/`hasPhrase` directly from the index via `MergeTreeReaderTextIndex` without reading the underlying string column.",
+      "conditions": "Requires `INDEX ... TYPE text(...)` and `use_skip_indexes = 1`; direct read is controlled by `query_plan_direct_read_from_text_index`.",
+      "default": "config: use_skip_indexes (on), query_plan_direct_read_from_text_index (on)",
+      "example": "SELECT id FROM logs WHERE hasAnyTokens(message, ['OOM', 'segfault']);\n-- Prunes granules via `.dct`/`.pst` and evaluates the predicate directly from posting lists.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.bkd-range-skip",
+      "support": "partial",
+      "name": "Space-filling curve (Morton/Hilbert) hyperrectangle & MinMax range pruning",
+      "where": [
+        "src/Storages/MergeTree/KeyCondition.cpp:KeyCondition::space_filling_curve_name_to_type",
+        "src/Storages/MergeTree/KeyCondition.cpp:KeyCondition::checkInHyperrectangle",
+        "src/Storages/MergeTree/MergeTreeIndexMinMax.h:MergeTreeIndexMinMax"
+      ],
+      "summary": "Rather than a Lucene BKD tree, ClickHouse supports multi-dimensional numeric/geo range pruning by analyzing `ORDER BY mortonEncode(x, y)` or `hilbertEncode(x, y)` primary keys via `KeyCondition::checkInHyperrectangle`, alongside per-granule `minmax` skip indexes.",
+      "conditions": "Space-filling curve analysis requires `analyze_index_with_space_filling_curves = 1` and a `mortonEncode`/`hilbertEncode` sorting key.",
+      "default": "config: analyze_index_with_space_filling_curves (on)",
+      "example": "CREATE TABLE geo (x UInt32, y UInt32) ENGINE = MergeTree ORDER BY hilbertEncode(x, y);\nSELECT count() FROM geo WHERE x BETWEEN 100 AND 200 AND y BETWEEN 300 AND 400;\n-- `KeyCondition::checkInHyperrectangle` prunes non-overlapping Hilbert-curve granules.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.fst-prefix-skip",
+      "support": "full",
+      "name": "Text-index dictionary DFA & N-gram Bloom prefix/wildcard/regex pruning",
+      "where": [
+        "src/Storages/MergeTree/TextIndexDictionaryDFA.h:TextIndexDictionaryDFA",
+        "src/Storages/MergeTree/MergeTreeIndexBloomFilterText.h:MergeTreeIndexBloomFilterText",
+        "src/Storages/MergeTree/KeyCondition.cpp:KeyCondition"
+      ],
+      "summary": "Compiles prefix, `LIKE`, and RE2 regular expressions into a byte-level DFA (`TextIndexDictionaryDFA`) to seek matching tokens across sorted front-coded text-index dictionary blocks without scanning every token; also accelerates substring/LIKE/regex via `ngrambf_v1` skip indexes and constant-prefix `LIKE 'abc%'` via primary-key `KeyCondition` ranges.",
+      "conditions": "Dictionary DFA applies on `TYPE text` indexes; `ngrambf_v1` applies when an n-gram Bloom index is defined; prefix range pruning applies on sorting-key string columns.",
+      "default": "always",
+      "example": "SELECT * FROM logs WHERE message LIKE 'service%error';\n-- `TextIndexDictionaryDFA::fromRegexp` walks sorted `.dct` blocks matching the pattern.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.page-index-prune",
+      "support": "full",
+      "name": "Sparse primary-key mark index, part min-max & granule skip-index pruning",
+      "where": [
+        "src/Processors/QueryPlan/ReadFromMergeTree.cpp:ReadFromMergeTree::selectRangesToRead",
+        "src/Storages/MergeTree/MergeTreeDataSelectExecutor.cpp:MergeTreeDataSelectExecutor::filterMarksUsingIndex",
+        "src/Storages/MergeTree/KeyCondition.cpp:KeyCondition",
+        "src/Storages/MergeTree/MergeTreeIndexMinMax.h:MergeTreeIndexMinMax",
+        "src/Storages/MergeTree/MergeTreeIndexSet.h:MergeTreeIndexSet"
+      ],
+      "summary": "Prunes MergeTree data parts via partition/min-max indexes (`MergeTreePartMinMaxIndex`), narrows mark ranges via binary search over the sparse primary index (`KeyCondition`), and further eliminates individual granules using `minmax`, `set`, Bloom, and text skip indexes (`filterMarksUsingIndex`).",
+      "conditions": "Applies automatically to all MergeTree reads when predicates reference partition keys, sorting-key columns, or columns with secondary skip indexes.",
+      "default": "always",
+      "example": "SELECT * FROM events WHERE date = '2025-01-01' AND user_id = 42 AND status = 'fail';\n-- Prunes partitions (`date`), binary-searches primary marks (`user_id`), skips granules (`minmax`/`set`).",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.shard-segment-prune",
+      "support": "full",
+      "name": "Distributed shard pruning (`optimize_skip_unused_shards`) & part pruning",
+      "where": [
+        "src/Storages/StorageDistributed.cpp:StorageDistributed::getOptimizedCluster",
+        "src/Processors/QueryPlan/ReadFromMergeTree.cpp:ReadFromMergeTree::selectRangesToRead"
+      ],
+      "summary": "Evaluates `WHERE` predicates against the `Distributed` table's `sharding_key` on the initiator node (`StorageDistributed::getOptimizedCluster`) to dispatch queries only to shards that can contain matching rows, complemented by part/partition pruning on each shard.",
+      "conditions": "Requires a numeric/deterministic `sharding_key` on the `Distributed` table and `optimize_skip_unused_shards = 1`.",
+      "default": "config: optimize_skip_unused_shards (off by default)",
+      "example": "-- Distributed table sharded by `tenant_id`\nSELECT count() FROM dist_events WHERE tenant_id = 7;\n-- Initiator computes shard(7) and queries only that single shard.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.delete-vector-push",
+      "support": "full",
+      "name": "Lightweight delete `_row_exists` PREWHERE pushdown & Patch Parts",
+      "where": [
+        "src/Storages/MergeTree/MergeTreeBlockReadUtils.cpp:createLightweightDeleteStep",
+        "src/Processors/QueryPlan/ReadFromMergeTree.cpp:ReadFromMergeTree",
+        "src/Storages/MergeTree/PatchParts/MergeTreePatchReader.h:MergeTreePatchReader"
+      ],
+      "summary": "Pushes lightweight-delete tombstone masks (`_row_exists`) into the first `PREWHERE` read step (`createLightweightDeleteStep`) so deleted rows are filtered out before reading payload columns, and applies lightweight updates/deletes lazily during range reads via `MergeTreePatchReader`.",
+      "conditions": "Active automatically on parts with lightweight deletes (`apply_deleted_mask`) or active patch parts (`mutations_snapshot->hasPatchParts()`).",
+      "default": "always",
+      "example": "DELETE FROM events WHERE user_id = 99; -- writes `_row_exists` mask\nSELECT payload FROM events;\n-- `createLightweightDeleteStep` reads `_row_exists` first and skips deleted rows before reading `payload`.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.sort-key-prefix",
+      "support": "full",
+      "name": "MergeTree sorting-key prefix pruning & read/aggregation/distinct-in-order",
+      "where": [
+        "src/Processors/QueryPlan/Optimizations/optimizeReadInOrder.cpp:optimizeReadInOrder",
+        "src/Processors/QueryPlan/Optimizations/optimizePrimaryKeyConditionAndLimit.cpp",
+        "src/Storages/MergeTree/MergeTreeReadPoolInOrder.h:MergeTreeReadPoolInOrder",
+        "src/Processors/QueryPlan/Optimizations/optimizeLimitForAggregationInOrder.cpp"
+      ],
+      "summary": "Exploits the physical MergeTree sorting-key prefix to narrow scan ranges (`KeyCondition`), replace full sorts with `FinishSorting` or streaming merge (`optimizeReadInOrder`), perform streaming ordered `GROUP BY`/`DISTINCT`/`LIMIT BY`, and push `LIMIT` into ordered aggregation.",
+      "conditions": "Requires `optimize_read_in_order = 1` / `optimize_aggregation_in_order = 1` and query sort/group keys matching a prefix of the table (or normal projection) sorting key.",
+      "default": "config: optimize_read_in_order (on), optimize_aggregation_in_order (off by default)",
+      "example": "-- Table ORDER BY (tenant_id, ts)\nSELECT * FROM events WHERE tenant_id = 1 ORDER BY ts LIMIT 100;\n-- Reads marks in physical order via `MergeTreeReadPoolInOrder` with no full sort.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.rollup-rewrite",
+      "support": "full",
+      "name": "Transparent Aggregate & Normal Projection routing",
+      "where": [
+        "src/Processors/QueryPlan/Optimizations/optimizeUseAggregateProjection.cpp:optimizeUseAggregateProjections",
+        "src/Processors/QueryPlan/Optimizations/optimizeUseNormalProjection.cpp:optimizeUseNormalProjections",
+        "src/Processors/QueryPlan/Optimizations/projectionsCommon.cpp"
+      ],
+      "summary": "Automatically rewrites aggregate queries to read from pre-aggregated `GROUP BY` projections (`optimizeUseAggregateProjections`) and point/range/sort queries to re-sorted normal projections (`optimizeUseNormalProjections`), choosing the lowest-granule-count candidate per part.",
+      "conditions": "Requires `optimize_use_projections = 1` and matching projection definitions on the MergeTree table.",
+      "default": "config: optimize_use_projections (on)",
+      "example": "-- Table has PROJECTION p_daily (SELECT toDate(ts), count(), sum(v) GROUP BY toDate(ts))\nSELECT toDate(ts), sum(v) FROM metrics GROUP BY toDate(ts);\n-- Transparently routed to `p_daily` instead of scanning raw rows.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.star-tree",
+      "support": "none",
+      "name": "No Star-Tree index structure",
+      "where": [
+        "src/Processors/QueryPlan/Optimizations/optimizeUseAggregateProjection.cpp:optimizeUseAggregateProjections"
+      ],
+      "summary": "ClickHouse does not implement a Pinot/OpenSearch-style Star-Tree hierarchical pre-aggregation index; multi-dimensional pre-aggregations are instead expressed via Aggregate `PROJECTION`s and incremental `MATERIALIZED VIEW`s.",
+      "conditions": "",
+      "default": "none",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.metadata-agg",
+      "support": "full",
+      "name": "Metadata-only trivial COUNT(*), sparsity COUNT, and format-statistics MIN/MAX",
+      "where": [
+        "src/Planner/PlannerJoinTree.cpp:buildQueryPlanForTableExpression",
+        "src/Storages/MergeTree/SparsityFilter.h:SparsityPredicateClass",
+        "src/Processors/QueryPlan/Optimizations/optimizeMinMaxFromStatistics.cpp:tryMinMaxFromFormatStatistics"
+      ],
+      "summary": "Answers `SELECT count()` (including partition-filtered and default/null sparsity-filtered counts) directly from MergeTree part metadata and `serialization.json` `num_defaults` (`optimize_trivial_count_query`, `optimize_trivial_count_with_sparsity_filter`), and answers `MIN`/`MAX` from external file format statistics (`tryMinMaxFromFormatStatistics`).",
+      "conditions": "Requires no row-level mutations/policies/patch parts that invalidate exact counts; `tryMinMaxFromFormatStatistics` applies to ungrouped `min`/`max` over formats exposing min/max stats (e.g. Parquet).",
+      "default": "config: optimize_trivial_count_query (on), optimize_trivial_count_with_sparsity_filter (on)",
+      "example": "SELECT count() FROM events WHERE toYYYYMM(ts) = 202501;\n-- Answered directly from part row-count metadata with 0 granules read.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.topn-early-term",
+      "support": "full",
+      "name": "Dynamic Top-K threshold pruning (`TopKThresholdTracker`) & GroupBy Top-K",
+      "where": [
+        "src/Processors/QueryPlan/Optimizations/optimizeTopK.cpp:tryOptimizeTopK",
+        "src/Processors/QueryPlan/Optimizations/optimizeTopK.cpp:installTopKDynamicFilter",
+        "src/Processors/QueryPlan/Optimizations/optimizeGroupByTopK.cpp:tryOptimizeGroupByTopK",
+        "src/Processors/QueryPlan/Optimizations/aggregationBucketTopK.cpp:tryPushBucketTopKIntoAggregation",
+        "src/Storages/MergeTree/TextIndexPostingsRankCursor.h:TextIndexPostingsRankCursor"
+      ],
+      "summary": "Shares a runtime `TopKThresholdTracker` between `SortingStep` and `ReadFromMergeTree` (`installTopKDynamicFilter`) so as the K-th best sort key tightens, subsequent granules and rows worse than the threshold are dynamically pruned; also pushes Top-K heaps into `GROUP BY` (`tryOptimizeGroupByTopK`, `tryPushBucketTopKIntoAggregation`), joins (`topKThroughJoin`), and array joins (`topKThroughArrayJoin`).",
+      "conditions": "Controlled by `use_top_k_dynamic_filtering` / `query_plan_max_limit_for_top_k_optimization`; requires `ORDER BY <single key> LIMIT N`.",
+      "default": "config: use_top_k_dynamic_filtering (on)",
+      "example": "SELECT * FROM events ORDER BY score DESC LIMIT 10;\n-- `TopKThresholdTracker` feeds current 10th-highest `score` back into MergeTree granule/PREWHERE filtering.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.index-sort-early-term",
+      "support": "full",
+      "name": "Read-in-order early termination for `ORDER BY ... LIMIT`",
+      "where": [
+        "src/Processors/QueryPlan/Optimizations/optimizeReadInOrder.cpp:optimizeReadInOrder",
+        "src/Processors/QueryPlan/Optimizations/optimizePrimaryKeyConditionAndLimit.cpp",
+        "src/Storages/MergeTree/MergeTreeReadPoolInOrder.h:MergeTreeReadPoolInOrder"
+      ],
+      "summary": "When `ORDER BY` matches a prefix of the MergeTree sorting key (or a normal projection's sorting key) in ascending or descending order, `ReadFromMergeTree` reads granules strictly in sort order and terminates scanning immediately once `LIMIT` rows have been emitted.",
+      "conditions": "Requires `optimize_read_in_order = 1`, no conflicting `FINAL`/filter that destroys order, and sort expression matching a sorting-key prefix.",
+      "default": "config: optimize_read_in_order (on)",
+      "example": "-- Table ORDER BY ts\nSELECT * FROM logs ORDER BY ts DESC LIMIT 20;\n-- Reads from the last mark backwards and stops as soon as 20 rows are emitted.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.subcolumn-prune",
+      "support": "full",
+      "name": "JSON / Dynamic / Variant / Tuple / Nullable subcolumn extraction & pruning",
+      "where": [
+        "src/Processors/QueryPlan/Optimizations/removeUnusedSubcolumns.cpp:removeUnusedSubcolumns",
+        "src/Analyzer/Passes/FunctionToSubcolumnsPass.h:FunctionToSubcolumnsPass",
+        "src/Columns/ColumnObject.h:ColumnObject",
+        "src/Columns/ColumnDynamic.h:ColumnDynamic",
+        "src/Storages/MergeTree/MergeTreeIndexJSONSubcolumnHelper.h"
+      ],
+      "summary": "Rewrites functions like `isNull(x)`, `length(arr)`, `mapKeys(m)`, and `json.path` into direct subcolumn accesses (`FunctionToSubcolumnsPass`) and propagates exact required subcolumn sets top-down (`removeUnusedSubcolumns`) so MergeTree only reads the needed typed `.bin` substreams of `JSON`, `Dynamic`, `Variant`, `Tuple`, `Map`, `Array`, and `Nullable` columns.",
+      "conditions": "Gated by `optimize_functions_to_subcolumns = 1` and `query_plan_remove_unused_columns = 1`.",
+      "default": "config: optimize_functions_to_subcolumns (on), query_plan_remove_unused_columns (on)",
+      "example": "SELECT payload.user.id FROM json_events WHERE payload.meta.status = 200;\n-- Only the two typed JSON subcolumn substreams are read from disk; rest of JSON object is untouched.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.adaptive-cracking",
+      "support": "partial",
+      "name": "Query Condition Cache (on-demand per-granule predicate bitmap cache)",
+      "where": [
+        "src/Processors/QueryPlan/Optimizations/updateQueryConditionCache.cpp:updateQueryConditionCache",
+        "src/Interpreters/Cache/QueryConditionCache.h:QueryConditionCache",
+        "src/Processors/QueryPlan/ReadFromMergeTree.cpp:ReadFromMergeTree::selectRangesToRead"
+      ],
+      "summary": "ClickHouse does not perform in-place database cracking, but its **Query Condition Cache** adaptively records a per-granule match bitmap on the first execution of any deterministic `WHERE` predicate and reuses it on subsequent queries (`filterPartsByQueryConditionCache`) to skip granules with zero matches.",
+      "conditions": "Enabled by `use_query_condition_cache = 1` for deterministic filter expressions (excluding non-deterministic functions).",
+      "default": "config: use_query_condition_cache (on)",
+      "example": "-- 1st query scans granules and caches 1 bit/granule for `status = 'rare_err'`\n-- 2nd query with `WHERE status = 'rare_err' AND ...` skips all 0-bit granules via QueryConditionCache.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.colocated-shard",
+      "support": "full",
+      "name": "Shard/partition-aligned local join (`optimizeJoinByShards`) & sharding-key local GROUP BY",
+      "where": [
+        "src/Processors/QueryPlan/Optimizations/optimizeJoinByShards.cpp:optimizeJoinByShards",
+        "src/Storages/StorageDistributed.cpp:StorageDistributed::read",
+        "src/Processors/QueryPlan/Optimizations/useDataParallelAggregation.cpp:tryUseDataParallelAggregation"
+      ],
+      "summary": "Executes joins locally per shard/partition without network shuffle when inputs are aligned on join keys (`optimizeJoinByShards`), finishes `GROUP BY` locally on each shard without coordinator merge when grouping keys include the `Distributed` sharding key (`optimize_distributed_group_by_sharding_key`), and aggregates partition-disjoint MergeTree parts independently (`tryUseDataParallelAggregation`).",
+      "conditions": "Controlled by `optimize_distributed_group_by_sharding_key`, `distributed_aggregation_memory_efficient`, and `query_plan_join_shard_by_pk_ranges` / `allow_aggregate_partitions_independently`.",
+      "default": "config: optimize_distributed_group_by_sharding_key (off), allow_aggregate_partitions_independently (off)",
+      "example": "-- Both Distributed tables sharded by `user_id`\nSELECT a.user_id, count() FROM dist_a a JOIN dist_b b USING (user_id) GROUP BY a.user_id;\n-- Executed locally on each shard with zero cross-shard shuffle.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.vector-ann-filter",
+      "support": "full",
+      "name": "Hybrid ANN vector search (`MergeTreeIndexVectorSimilarity`) with pre/post/auto filtering & rescoring",
+      "where": [
+        "src/Processors/QueryPlan/Optimizations/useVectorSearch.cpp:tryUseVectorSearchWithVectorIndexFirstPass",
+        "src/Processors/QueryPlan/Optimizations/useVectorSearch.cpp:optimizeVectorSearchWithVectorIndexSecondPass",
+        "src/Storages/MergeTree/MergeTreeIndexVectorSimilarity.h:MergeTreeIndexVectorSimilarity",
+        "src/Processors/QueryPlan/Optimizations/useVectorSearchWithQuantizedCodes.cpp:optimizeVectorSearchWithQuantizedCodes"
+      ],
+      "summary": "Accelerates `ORDER BY cosineDistance(vec, q) LIMIT K` using USearch HNSW vector similarity skip indexes (`MergeTreeIndexVectorSimilarity`), choosing between `PREFILTER`, `POSTFILTER`, and `AUTO` hybrid filtering strategies (`vector_search_filter_strategy`) plus optional exact rescoring (`vector_search_with_rescoring`) and quantized-code shortlist search.",
+      "conditions": "Requires `INDEX ... TYPE vector_similarity('hnsw', ...)` and `use_skip_indexes = 1`; filter strategy controlled by `vector_search_filter_strategy`.",
+      "default": "config: vector_search_filter_strategy (auto)",
+      "example": "SELECT id FROM items WHERE category = 'books'\nORDER BY cosineDistance(emb, [0.1, 0.2, ...]) LIMIT 10\nSETTINGS vector_search_filter_strategy = 'auto', vector_search_with_rescoring = 1;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.synthetic-source",
+      "support": "n/a",
+      "name": "Pure columnar storage (no row-oriented `_source` blob)",
+      "where": [],
+      "summary": "ClickHouse stores every column and typed JSON subcolumn natively in separate columnar `.bin` streams without a Lucene-style row-oriented `_source` document blob, so `_source` elision / synthetic reconstruction does not apply.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.short-circuit-agg",
+      "support": "full",
+      "name": "Direct `COUNT(*)` from inverted text index & sparsity metadata",
+      "where": [
+        "src/Processors/QueryPlan/Optimizations/optimizeTrivialCountFromTextIndex.cpp:optimizeTrivialCountFromTextIndex",
+        "src/Processors/QueryPlan/ReadFromTextIndexCount.h:ReadFromTextIndexCount",
+        "src/Storages/MergeTree/SparsityFilter.h:SparsityPredicateClass",
+        "src/Planner/PlannerJoinTree.cpp:buildQueryPlanForTableExpression"
+      ],
+      "summary": "Short-circuits `SELECT count() FROM t WHERE <text predicate>` by reading cardinalities directly from the inverted text index posting lists (`ReadFromTextIndexCount`) without scanning any data columns, and short-circuits default/null-filtered `SELECT count()` directly from `serialization.json` `num_defaults` metadata (`optimize_trivial_count_with_sparsity_filter`).",
+      "conditions": "Text-index count requires a `TYPE text` index and no row-level mutations/policies that require row inspection; sparsity count requires `exact_num_defaults: true` in part metadata.",
+      "default": "config: optimize_trivial_count_query (on), optimize_trivial_count_with_sparsity_filter (on)",
+      "example": "SELECT count() FROM logs WHERE hasToken(body, 'timeout');\n-- Rewritten to `ReadFromTextIndexCount`: returns Roaring Bitmap posting-list cardinality directly.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.io-coalesce",
+      "support": "full",
+      "name": "Mark-range I/O coalescing, bounded streams & async prefetched read pools",
+      "where": [
+        "src/Storages/MergeTree/MergeTreeDataSelectExecutor.cpp:MergeTreeDataSelectExecutor::filterMarksUsingIndex",
+        "src/Storages/MergeTree/MergeTreeReaderStream.cpp:MergeTreeReaderStream::adjustRightMark",
+        "src/Storages/MergeTree/MergeTreePrefetchedReadPool.h:MergeTreePrefetchedReadPool",
+        "src/IO/AsynchronousReadBufferFromFile.h:AsynchronousReadBufferFromFile"
+      ],
+      "summary": "Coalesces adjacent mark ranges separated by less than `merge_tree_min_bytes_for_seek` into contiguous reads, bounds stream reads up front via `adjustRightMark`, and asynchronously prefetches upcoming granules/tasks across local disks and object storage via `MergeTreePrefetchedReadPool` and `AsynchronousReadBufferFromFile`.",
+      "conditions": "Controlled by `merge_tree_min_bytes_for_seek`, `allow_prefetched_read_pool_for_remote_filesystem` / `local_filesystem`, and `local_filesystem_read_method` / `remote_filesystem_read_method`.",
+      "default": "always (coalescing); config: allow_prefetched_read_pool_for_remote_filesystem (on)",
+      "example": "-- Marks [10..12] and [13..15] separated by < merge_tree_min_bytes_for_seek\n-- Coalesced into single contiguous range [10..15] and prefetched asynchronously by MergeTreePrefetchedReadPool.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.query-condition-cache",
+      "support": "full",
+      "name": "Per-granule Query Condition Cache",
+      "where": [
+        "src/Processors/QueryPlan/Optimizations/updateQueryConditionCache.cpp:updateQueryConditionCache",
+        "src/Processors/QueryPlan/Optimizations/updateQueryConditionCache.cpp:disableTopKQueryConditionCacheUnderNonDeterministicFilters",
+        "src/Interpreters/Cache/QueryConditionCache.h:QueryConditionCache"
+      ],
+      "summary": "Caches a 1-bit-per-granule match bitmap keyed by `(table_id, part_name, condition_hash)` for arbitrary deterministic `WHERE` predicates (including Top-K threshold predicates) during execution, enabling future queries with the same filter to skip non-matching granules without any column I/O or secondary index.",
+      "conditions": "Gated by `use_query_condition_cache = 1`; automatically disabled for Top-K keys under non-deterministic filters (`disableTopKQueryConditionCacheUnderNonDeterministicFilters`).",
+      "default": "config: use_query_condition_cache (on)",
+      "example": "-- Query 1 populates QueryConditionCache for `col_without_index = 999`\n-- Query 2 with `WHERE col_without_index = 999` skips all 0-bit granules in O(marks).",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.direct-text-index-read",
+      "support": "full",
+      "name": "Direct virtual-column evaluation from inverted text index",
+      "where": [
+        "src/Processors/QueryPlan/Optimizations/optimizeDirectReadFromTextIndex.cpp:processAndOptimizeTextIndexFunctions",
+        "src/Storages/MergeTree/MergeTreeReaderTextIndex.h:MergeTreeReaderTextIndex"
+      ],
+      "summary": "Replaces text-search predicate functions (`hasToken`, `hasAnyTokens`, `hasAllTokens`, `hasPhrase`, etc.) with a synthesized virtual boolean column populated directly from the inverted text index posting lists (`MergeTreeReaderTextIndex`), avoiding reading and decompressing the full `String` column altogether when it is not otherwise referenced.",
+      "conditions": "Requires a `TYPE text` index with matching tokenizer, `query_plan_direct_read_from_text_index = 1`, and a text predicate supported by direct read.",
+      "default": "config: query_plan_direct_read_from_text_index (on)",
+      "example": "SELECT id FROM logs WHERE hasToken(body, 'timeout');\n-- `body` column is never read from disk; `MergeTreeReaderTextIndex` emits the boolean match mask directly.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.quantized-vector-rescore",
+      "support": "full",
+      "name": "Two-stage quantized vector shortlist search with lazy rescoring",
+      "where": [
+        "src/Processors/QueryPlan/Optimizations/useVectorSearchWithQuantizedCodes.cpp:optimizeVectorSearchWithQuantizedCodes",
+        "src/Columns/ColumnQBit.h:ColumnQBit"
+      ],
+      "summary": "Rewrites vector similarity Top-K queries to scan compact quantized vector codes first to build an oversampled shortlist (`vector_search_index_fetch_multiplier`), then lazily reads full-precision vectors only for shortlist candidates to compute exact final distances (`vector_search_quantized_codes_with_rescoring`).",
+      "conditions": "Requires quantized vector column/codes and `ORDER BY <distance_func>(vec, q) LIMIT K`.",
+      "default": "config: vector_search_quantized_codes_with_rescoring (on)",
+      "example": "SELECT id FROM docs ORDER BY L2Distance(emb, q) LIMIT 10;\n-- Stage 1: scan quantized codes -> top 10*multiplier candidates; Stage 2: exact L2Distance rescoring on shortlist.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.sparsity-metadata-count",
+      "support": "full",
+      "name": "Sparsity-metadata trivial COUNT for default/NULL predicates",
+      "where": [
+        "src/Storages/MergeTree/SparsityFilter.h:SparsityPredicateClass",
+        "src/Planner/PlannerJoinTree.cpp:buildQueryPlanForTableExpression"
+      ],
+      "summary": "Recognizes `WHERE` predicates that partition a column into exact type-default vs non-default rows (`col = 0`, `col != 0`, `isNull(col)`, `isNotNull(col)`, `empty(col)`) and answers `SELECT count()` directly from exact `num_defaults` counts stored in MergeTree `serialization.json` with zero granule reads.",
+      "conditions": "Requires `optimize_trivial_count_with_sparsity_filter = 1`, `exact_num_defaults: true` in part metadata, and no active patch parts/mutations/row policies.",
+      "default": "config: optimize_trivial_count_with_sparsity_filter (on)",
+      "example": "SELECT count() FROM events WHERE error_code != 0;\n-- Answered in O(parts) from `total_rows - num_defaults` in `serialization.json` without scanning `error_code`.",
+      "notes": "",
+      "verified": true
     }
   ],
   "new_ids": [
@@ -5029,6 +5542,30 @@
       "category": "phys",
       "name": "Lazy FINAL deduplication for ReplacingMergeTree",
       "description": "Defers reading non-key payload columns during SELECT ... FINAL on ReplacingMergeTree so only primary-key and version columns are merged to determine surviving rows, then lazily fetches payload columns only for winners."
+    },
+    {
+      "id": "col.query-condition-cache",
+      "category": "col",
+      "name": "Per-granule Query Condition Cache",
+      "description": "Memoize per-granule boolean match bitmaps for arbitrary deterministic WHERE predicates across queries to skip non-matching granules without secondary indexes."
+    },
+    {
+      "id": "col.direct-text-index-read",
+      "category": "col",
+      "name": "Direct virtual-column read from inverted text index",
+      "description": "Evaluate full-text search predicates directly into a virtual boolean column from posting lists without reading or decompressing the underlying string column."
+    },
+    {
+      "id": "col.quantized-vector-rescore",
+      "category": "col",
+      "name": "Two-stage quantized vector shortlist + lazy rescoring",
+      "description": "Scan compact quantized vector codes to form an oversampled shortlist and lazily fetch full-precision vectors only for exact final distance rescoring."
+    },
+    {
+      "id": "col.sparsity-metadata-count",
+      "category": "col",
+      "name": "Sparsity-metadata trivial COUNT for default/NULL predicates",
+      "description": "Serve COUNT(*) filtered by default/non-default or IS [NOT] NULL predicates directly from exact per-column default counts stored in part metadata."
     }
   ]
 }

@@ -1,4 +1,13 @@
 {
   "expr.render-guards": null,
-  "graph.label-order": null
+  "graph.label-order": null,
+  "col.condition-cache": "col.query-condition-cache",
+  "col.compressed-materialize": "phys.compressed-materialization",
+  "col.compressed-materialization": "phys.compressed-materialization",
+  "col.scalar-type-scan-pushdown": "proj.scan-cast-fn-pushdown",
+  "col.short-circuit-point-query": "col.pk-short-circuit",
+  "col.quantized-ann-rescore-early-term": "col.quantized-vector-rescore",
+  "col.knn-bbq-quantization": "col.quantized-vector-rescore",
+  "col.skew-join-split": "join.skew-salt",
+  "col.flat-json-columnar": "col.subcolumn-prune"
 }

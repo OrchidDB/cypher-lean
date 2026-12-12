@@ -1,0 +1,3152 @@
+{
+  "system": "pinot",
+  "display": "Apache Pinot",
+  "kind": [
+    "columnar",
+    "relational"
+  ],
+  "checkout": "~/orchiddb/db-sources/pinot",
+  "revision": "master @ d5df0951ad",
+  "architecture": "Apache Pinot has a **dual-engine query optimization architecture** combining a low-latency **Single-Stage Engine (SSE / V1)** with a distributed **Multi-Stage Engine (MSE / V2)** built on Apache Calcite, backed by a deeply optimized columnar segment execution layer:\n\n1. **SQL Rewriters & Single-Stage Optimizer (V1)**: Before broker routing and on servers, `CalciteSqlParser` runs `QueryRewriterFactory` rewriters (`CompileTimeFunctionsInvoker`, `AggregationOptimizer`, `PredicateComparisonRewriter`, `NonAggregationGroupByToDistinctQueryRewriter`, `OrderByLiteralRemover`, `ExprMinMaxRewriter`, `ClpRewriter`, `RlsFiltersRewriter`). `QueryOptimizer` then runs an ordered pipeline of 8 `FilterOptimizer` passes (`FlattenAndOrFilterOptimizer`, `ArrayContainsFilterOptimizer`, `IdenticalPredicateFilterOptimizer`, `MergeEqInFilterOptimizer`, `NumericalFilterOptimizer`, `TimePredicateFilterOptimizer`, `MergeRangeFilterOptimizer`, `TextMatchFilterOptimizer`) and `AggregateFunctionRewriteOptimizer`.\n2. **Broker & Server Pruning + Columnar Segment Planning**: At the broker, `SegmentPrunerFactory` prunes segments using ZK metadata (`TimeSegmentPruner`, `SinglePartitionColumnSegmentPruner`, `MultiPartitionColumnsSegmentPruner`, `EmptySegmentPruner`) and optional `TableSampler`s, while `MaterializedViewQueryRewriteEngine` (`pinot-materialized-view`) supports full and split (MV + fresh base-table) query rewrites. On servers, `ColumnValueSegmentPruner`, `BloomFilterSegmentPruner` (with async `FetchPlanner` prefetching), and `SelectionQuerySegmentPruner` (min/max Top-N pruning) prune further before per-segment plan nodes (`FilterPlanNode`, `AggregationPlanNode`, `GroupByPlanNode`, `DistinctPlanNode`, `SelectionPlanNode`) select Star-Tree, dictionary/metadata non-scan, fast filtered count, sorted/inverted/BSI-range/FST/H3/JSON/OpenStruct/vector indexes, and late-materialized sorted selection.\n3. **Multi-Stage Calcite Planner (V2) & Physical Optimizer V2**: `QueryEnvironment` runs Calcite `SqlToRelConverter` (with `SearchSealer` sealing large `IN`/`SEARCH` Sargs to avoid `O(N log N)` rebuilds), `PinotRelDecorrelator`, and `trimUnusedFields`, followed by a multi-phase `HepPlanner` program (`BASIC` \u2192 `FILTER_PUSHDOWN` \u2192 `PROJECT_PUSHDOWN` \u2192 `FILTER_PUSHDOWN` \u2192 `PRUNE`). A `BOTTOM_UP` trait/post-logical phase then inserts exchanges, two-phase aggregations, dynamic broadcast semi-joins, and partition-colocation hints (`PinotImplicitTableHintRule`, `PinotExchangeEliminationRule`) \u2014 or, when `usePhysicalOptimizer=true`, hands off to `PhysicalOptRuleSet` (`LeafStageBoundaryRule`, `LeafStageWorkerAssignmentRule`, `LeafStageAggregateRule`, `WorkerExchangeAssignmentRule` / `LiteModeWorkerAssignmentRule`, `LookupJoinRule`, `AggregatePushdownRule`, `SortPushdownRule`, `LiteModeSortInsertRule`, `RootExchangeInsertRule`).\n4. **Cost Model & Statistics**: Pinot is predominantly **rule-based and heuristic-driven** (`HepPlanner` without Volcano cost-based join enumeration). Cost/selectivity decisions occur locally at the segment layer (e.g., `VectorSearchStrategy` selectivity thresholds for pre-filter vs post-filter vs exact vector scan, `FilterOperatorUtils` operator-priority ordering, `AndRestrictionPushdown` eager vs streaming mode, and `DictionaryBasedGroupKeyGenerator` array vs map sizing based on cardinality products). Stage-level common sub-plan sharing (`EquivalentStagesFinder` + `SpoolDeadlockGuard`) eliminates duplicate work across multi-stage fragments.",
+  "entries": [
+    {
+      "id": "expr.const-fold",
+      "support": "full",
+      "name": "Compile-Time Function Folding & Literal Evaluation",
+      "where": [
+        "pinot-common/src/main/java/org/apache/pinot/sql/parsers/rewriter/CompileTimeFunctionsInvoker.java:CompileTimeFunctionsInvoker",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotEvaluateLiteralRule.java:PinotEvaluateLiteralRule",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rex/PinotRexExecutor.java:PinotRexExecutor"
+      ],
+      "summary": "Evaluates deterministic scalar function calls with constant arguments at parse/plan time in both V1 (`CompileTimeFunctionsInvoker`) and V2 (`PinotEvaluateLiteralRule`, `PinotRexExecutor`, `CoreRules.FILTER_REDUCE_EXPRESSIONS`).",
+      "conditions": "All arguments must be literals and the scalar function must be deterministic (non-volatile).",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM events WHERE ts > toEpochSeconds('2025-01-01T00:00:00Z');\n-- after\nSELECT * FROM events WHERE ts > 1735689600;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.bool-simplify",
+      "support": "full",
+      "name": "Boolean AND/OR Flattening & Simplification",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/query/optimizer/filter/FlattenAndOrFilterOptimizer.java:FlattenAndOrFilterOptimizer",
+        "pinot-core/src/main/java/org/apache/pinot/core/query/optimizer/filter/BaseAndOrBooleanFilterOptimizer.java:BaseAndOrBooleanFilterOptimizer",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotQueryRuleSets.java:POST_LOGICAL_RULES"
+      ],
+      "summary": "Flattens nested AND/OR trees, short-circuits TRUE/FALSE boolean literals in V1 (`BaseAndOrBooleanFilterOptimizer`), and applies Calcite's `RexSimplify` and `CoreRules.FILTER_REDUCE_EXPRESSIONS` in V2.",
+      "conditions": "Applies to all boolean filter expressions in V1 and V2.",
+      "default": "always",
+      "example": "-- before\nWHERE (a = 1 AND (b = 2 AND TRUE)) OR FALSE\n-- after\nWHERE a = 1 AND b = 2",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.null-simplify",
+      "support": "partial",
+      "name": "Nullability-Aware Expression & Filter Simplification",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/plan/FilterPlanNode.java:constructPhysicalOperator",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/filter/FilterOperatorUtils.java:getLeafFilterOperator",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rex/SearchSealer.java:SearchSealer"
+      ],
+      "summary": "In V1, `IS_NULL`/`IS_NOT_NULL` fold to `EmptyFilterOperator`/`MatchAllFilterOperator` when a segment has no `NullValueVectorReader`; in V2, Calcite simplifies `IS NOT NULL` when `enableNullHandling=true`.",
+      "conditions": "Segment-level null folding in V1 depends on null-value vector absence; V2 uses Calcite nullability metadata when null handling is enabled.",
+      "default": "always",
+      "example": "-- segment with no null bitmap on col\nWHERE col IS NULL  -->  EmptyFilterOperator\nWHERE col IS NOT NULL  -->  MatchAllFilterOperator",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.distinct-from-simplify",
+      "support": "partial",
+      "name": "Calcite RexSimplify IS DISTINCT FROM Simplification",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/query/QueryEnvironment.java:toRelation",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotQueryRuleSets.java:POST_LOGICAL_RULES"
+      ],
+      "summary": "In V2 (MSE), Calcite's `SqlToRelConverter` / `RexSimplify` and `CoreRules.FILTER_REDUCE_EXPRESSIONS` simplify `IS [NOT] DISTINCT FROM` on non-nullable or literal-NULL operands; not present in V1.",
+      "conditions": "Multi-stage engine only.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.is-bool-simplify",
+      "support": "partial",
+      "name": "Calcite IS TRUE/FALSE Simplification",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotQueryRuleSets.java:POST_LOGICAL_RULES",
+        "pinot-core/src/main/java/org/apache/pinot/core/query/optimizer/QueryOptimizer.java:applyExpressionOverrideToFilterOperands"
+      ],
+      "summary": "V2 inherits Calcite's `RexSimplify` / `FILTER_REDUCE_EXPRESSIONS` simplification of `IS [NOT] TRUE/FALSE`; V1 unwraps `ISTRUE` on boolean filter expressions.",
+      "conditions": "V2 for full SQL 3-valued boolean simplification; V1 only unwraps `ISTRUE`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.coalesce-nonnull",
+      "support": "partial",
+      "name": "Calcite COALESCE Short-Circuiting",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/query/QueryEnvironment.java:toRelation",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/sql2rel/PinotConvertletTable.java:PinotConvertletTable"
+      ],
+      "summary": "In V2, Calcite expands `COALESCE` to `CASE` during `SqlToRelConverter` and eliminates unreachable branches when operands are provably non-null; V1 evaluates `COALESCE` as a scalar transform function.",
+      "conditions": "Multi-stage engine only.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.or-to-saop",
+      "support": "full",
+      "name": "OR-of-Equalities to IN Predicate Merging",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/query/optimizer/filter/MergeEqInFilterOptimizer.java:MergeEqInFilterOptimizer",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rex/SearchSealer.java:seal"
+      ],
+      "summary": "In V1, `MergeEqInFilterOptimizer` merges `OR`-connected `EQ` and `IN` predicates on the same column into a single deduplicated `IN` (or `EQ`) predicate; in V2, Calcite builds a single `SEARCH(..., Sarg[...])`.",
+      "conditions": "Requires flattened OR children on the same column/expression.",
+      "default": "always",
+      "example": "-- before\nWHERE status = 'OK' OR status = 'WARN' OR status IN ('ERR', 'OK')\n-- after\nWHERE status IN ('ERR', 'OK', 'WARN')",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.in-values-to-any",
+      "support": "partial",
+      "name": "Large IN-List Conversion to SEARCH SARG",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rex/SearchSealer.java:markInLists",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/sql2rel/PinotConvertletTable.java:PinotConvertletTable"
+      ],
+      "summary": "In V2, `SearchSealer.markInLists` + `PinotConvertletTable` bypasses Calcite's `IN`-to-`OR` expansion for large literal `IN` lists and emits a single `SEARCH` SARG; `IN (VALUES ...)` subqueries use standard Calcite semi-join/Values conversion.",
+      "conditions": "Applies to literal IN lists exceeding the `inSubQueryThreshold` / `SearchSealer` threshold in V2.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.contradiction",
+      "support": "full",
+      "name": "Contradiction & Empty Range / Always-False Folding",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/query/optimizer/filter/MergeRangeFilterOptimizer.java:MergeRangeFilterOptimizer",
+        "pinot-core/src/main/java/org/apache/pinot/core/query/optimizer/filter/NumericalFilterOptimizer.java:NumericalFilterOptimizer",
+        "pinot-core/src/main/java/org/apache/pinot/core/query/optimizer/filter/IdenticalPredicateFilterOptimizer.java:IdenticalPredicateFilterOptimizer",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotQueryRuleSets.java:PRUNE_RULES"
+      ],
+      "summary": "Detects unsatisfiable range intersections (`x > 10 AND x < 5`), out-of-type numerical comparisons (`intCol = 1.5`), and self-contradictions (`col != col`) in V1, folding to `FALSE`/`EmptyFilterOperator`; in V2, `FILTER_REDUCE_EXPRESSIONS` + `PruneEmptyRules` prune empty subplans.",
+      "conditions": "Applies in both V1 filter optimizer and V2 Calcite planner.",
+      "default": "always",
+      "example": "-- before\nWHERE price > 100 AND price < 50\n-- after\nWHERE FALSE  -->  EmptyFilterOperator / LogicalValues(tuples=[])",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.redundant-pred",
+      "support": "full",
+      "name": "Identical, Duplicate & Implied Predicate Elimination",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/query/optimizer/filter/IdenticalPredicateFilterOptimizer.java:IdenticalPredicateFilterOptimizer",
+        "pinot-core/src/main/java/org/apache/pinot/core/query/optimizer/filter/MergeEqInFilterOptimizer.java:MergeEqInFilterOptimizer",
+        "pinot-core/src/main/java/org/apache/pinot/core/query/optimizer/filter/MergeRangeFilterOptimizer.java:MergeRangeFilterOptimizer",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/filter/FilterOperatorUtils.java:getAndFilterOperator"
+      ],
+      "summary": "Folds tautologies (`col = col`), deduplicates `IN` values, tightens overlapping ranges, and drops `MatchAllFilterOperator` children from `AND` in V1; V2 additionally uses Calcite `RexSimplify` and `FilterMergeRule`.",
+      "conditions": "Always active in both engines.",
+      "default": "always",
+      "example": "-- before\nWHERE col = col AND x > 5 AND x > 10\n-- after\nWHERE x > 10",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.transitive-pred",
+      "support": "partial",
+      "name": "Join Transitive Predicate Inference",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotJoinPushTransitivePredicatesRule.java:PinotJoinPushTransitivePredicatesRule"
+      ],
+      "summary": "In V2, `PinotJoinPushTransitivePredicatesRule` infers and pushes predicates across join equivalence classes (e.g., `a.k = b.k AND a.k = 5 => b.k = 5`), skipping pushdown into the right side of lookup joins.",
+      "conditions": "Multi-stage engine joins only (excluding lookup join right side); no general single-table equivalence closure in V1.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM a JOIN b ON a.k = b.k WHERE a.k = 42\n-- after\nSELECT * FROM (SELECT * FROM a WHERE k = 42) JOIN (SELECT * FROM b WHERE k = 42) ON a.k = b.k",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.in-list",
+      "support": "full",
+      "name": "IN-List Deduplication, SARG Sealing & ID-Set Subquery Rewrite",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/query/optimizer/filter/MergeEqInFilterOptimizer.java:MergeEqInFilterOptimizer",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rex/SearchSealer.java:SearchSealer",
+        "pinot-broker/src/main/java/org/apache/pinot/broker/requesthandler/IdSetSubqueryRewriter.java:IdSetSubqueryRewriter",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/filter/predicate/PredicateEvaluatorProvider.java:getPredicateEvaluator"
+      ],
+      "summary": "Deduplicates `IN` lists and converts single-element `IN` to `EQ` in V1; converts `IN` to dictionary-id hash/bitmap lookup at execution time; seals large `IN` Sargs in V2 via `SearchSealer`; supports `IN_ID_SET` subquery rewriting in V1.",
+      "conditions": "Applies across V1 and V2.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.like-range",
+      "support": "partial",
+      "name": "LIKE / REGEXP_LIKE to FST & Dictionary Evaluation",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/filter/predicate/PredicateEvaluatorProvider.java:getPredicateEvaluator",
+        "pinot-segment-local/src/main/java/org/apache/pinot/segment/local/segment/index/fst/FstIndexType.java:FstIndexType"
+      ],
+      "summary": "Pinot does not rewrite `LIKE 'abc%'` into a lexicographical range predicate (`>= 'abc' AND < 'abd'`), but accelerates `REGEXP_LIKE` and prefix/wildcard patterns via FST/IFST automaton traversal over the dictionary.",
+      "conditions": "Requires dictionary-encoded column (and FST/IFST index for automaton lookup).",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.range-merge",
+      "support": "full",
+      "name": "Range Predicate Intersection & Calcite SARG Merging",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/query/optimizer/filter/MergeRangeFilterOptimizer.java:MergeRangeFilterOptimizer",
+        "pinot-core/src/main/java/org/apache/pinot/core/query/optimizer/filter/Range.java:Range",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rex/SearchSealer.java:seal"
+      ],
+      "summary": "V1's `MergeRangeFilterOptimizer` intersects multiple `RANGE` predicates on the same column under `AND` into a single tight `RANGE` (or `FALSE` if empty); V2 uses Calcite's `Sarg` range-set merging.",
+      "conditions": "Runs after `FlattenAndOrFilterOptimizer` and `NumericalFilterOptimizer` in V1.",
+      "default": "always",
+      "example": "-- before\nWHERE ts >= 100 AND ts > 150 AND ts <= 500 AND ts < 400\n-- after\nWHERE ts > 150 AND ts < 400  (single RangePredicate)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.case-simplify",
+      "support": "partial",
+      "name": "CASE-to-FILTER Aggregation & Calcite CASE Simplification",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotQueryRuleSets.java:BASIC_RULES",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotEvaluateLiteralRule.java:PinotEvaluateLiteralRule"
+      ],
+      "summary": "In V2, `AggregateCaseToFilterRule` converts `AGG(CASE WHEN p THEN x END)` to filtered aggregates, and Calcite's `FILTER_REDUCE_EXPRESSIONS` / `RexSimplify` simplifies constant `CASE` branches; V1 has no dedicated CASE simplifier.",
+      "conditions": "Multi-stage engine only.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.cast-simplify",
+      "support": "full",
+      "name": "Numerical Cast Unwrapping & Type Normalization",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/query/optimizer/filter/NumericalFilterOptimizer.java:NumericalFilterOptimizer",
+        "pinot-common/src/main/java/org/apache/pinot/sql/parsers/rewriter/CastTypeAliasRewriter.java:CastTypeAliasRewriter"
+      ],
+      "summary": "`NumericalFilterOptimizer` unwraps cross-type numeric comparisons (e.g., `intCol > 1.5` \u2192 `intCol > 1`, `intCol = 1.5` \u2192 `FALSE`, `intCol < 1e20` \u2192 `TRUE`) so dictionary/range/sorted indexes remain usable without per-row casting.",
+      "conditions": "Applies to single-value numeric columns compared against numeric literals in V1.",
+      "default": "always",
+      "example": "-- before (intCol is INT)\nWHERE intCol > 3.7 AND intCol = 2.5\n-- after\nWHERE intCol > 3 AND FALSE  -->  FALSE",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.cse",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Pinot does not perform intra-operator expression DAG common sub-expression elimination (CSE) in either V1 transform projections or V2 `TransformOperator`.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.arith-simplify",
+      "support": "partial",
+      "name": "Predicate Comparison Flip, Time-Function Inversion & Linear Sum Rewrite",
+      "where": [
+        "pinot-common/src/main/java/org/apache/pinot/sql/parsers/rewriter/PredicateComparisonRewriter.java:PredicateComparisonRewriter",
+        "pinot-common/src/main/java/org/apache/pinot/sql/parsers/rewriter/AggregationOptimizer.java:AggregationOptimizer",
+        "pinot-core/src/main/java/org/apache/pinot/core/query/optimizer/filter/TimePredicateFilterOptimizer.java:TimePredicateFilterOptimizer"
+      ],
+      "summary": "`PredicateComparisonRewriter` normalizes comparisons (`5 < col` \u2192 `col > 5`); `TimePredicateFilterOptimizer` inverts `timeConvert`/`dateTimeConvert` predicates onto the raw time column; `AggregationOptimizer` rewrites `SUM(col + c)` \u2192 `SUM(col) + c * COUNT(col)`.",
+      "conditions": "Does not perform general algebraic comparison rearrangement like `x + 1 > 5 => x > 4`.",
+      "default": "always",
+      "example": "-- before\nWHERE dateTimeConvert(ts, '1:MILLISECONDS:EPOCH', '1:HOURS:EPOCH', '1:HOURS') >= 480000\n-- after\nWHERE ts >= 1728000000000",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.monotonic",
+      "support": "partial",
+      "name": "Monotonic Time-Conversion Predicate Inversion",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/query/optimizer/filter/TimePredicateFilterOptimizer.java:TimePredicateFilterOptimizer",
+        "pinot-core/src/main/java/org/apache/pinot/core/plan/SelectionPlanNode.java:isSorted"
+      ],
+      "summary": "`TimePredicateFilterOptimizer` exploits monotonicity of `TIME_CONVERT` and `DATE_TIME_CONVERT` (epoch/SDF conversions) to push range/equality predicates directly onto the underlying time column so time-pruning and sorted/range indexes apply.",
+      "conditions": "Limited to `TIME_CONVERT`/`DATE_TIME_CONVERT`; `SelectionPlanNode.isSorted` explicitly notes monotonic functions in ORDER BY are not yet optimized.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.param-fold",
+      "support": "partial",
+      "name": "Plan-Time Volatile/Time Function Folding",
+      "where": [
+        "pinot-common/src/main/java/org/apache/pinot/sql/parsers/rewriter/CompileTimeFunctionsInvoker.java:CompileTimeFunctionsInvoker",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotEvaluateLiteralRule.java:PinotEvaluateLiteralRule"
+      ],
+      "summary": "Evaluates `now()` and constant-argument scalar functions once at query compile/rewrite time on the broker before scattering to servers; Pinot does not have prepared-statement custom vs generic plan switching.",
+      "conditions": "Query-level compilation; no prepared statement plan cache.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-project",
+      "support": "full",
+      "name": "Filter-Project Transpose",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotQueryRuleSets.java:FILTER_PUSHDOWN_RULES"
+      ],
+      "summary": "V2 runs Calcite's `FilterProjectTransposeRule` in `BASIC_RULES` and twice in `FILTER_PUSHDOWN_RULES` (before and after projection pushdown) to push filters below projections and derived tables.",
+      "conditions": "Multi-stage engine.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-join",
+      "support": "full",
+      "name": "Outer-Join & Lookup-Join-Aware Filter Pushdown",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotFilterJoinRule.java:PinotFilterIntoJoinRule",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotFilterJoinRule.java:PinotJoinConditionPushRule",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotQueryRuleSets.java:FILTER_PUSHDOWN_RULES"
+      ],
+      "summary": "Extends Calcite's `FilterJoinRule` (`PinotFilterIntoJoinRule` and `PinotJoinConditionPushRule`) to push filters into join inputs and join conditions (and simplify outer joins), while guarding against pushing filters into the right side of a dimension `LOOKUP` join.",
+      "conditions": "Multi-stage engine; skips right-side pushdown on lookup joins.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-agg",
+      "support": "full",
+      "name": "HAVING-to-WHERE Filter Pushdown Below Aggregation",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotFilterAggregateTransposeRule.java:PinotFilterAggregateTransposeRule",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotQueryRuleSets.java:FILTER_PUSHDOWN_RULES"
+      ],
+      "summary": "Pushes predicates on grouping keys below `Aggregate` (`HAVING` \u2192 `WHERE`), with a Pinot-specific guard preventing pushdown of filters referencing multi-value `ARRAY_TO_MV` group keys.",
+      "conditions": "Multi-stage engine; skips `ARRAY_TO_MV` multi-value group keys.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.having-grouping-sets",
+      "support": "partial",
+      "name": "Calcite FilterAggregateTransposeRule with Grouping Sets",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotFilterAggregateTransposeRule.java:PinotFilterAggregateTransposeRule",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/GroupingSetsPlanUtils.java:GroupingSetsPlanUtils"
+      ],
+      "summary": "Inherits Calcite's `FilterAggregateTransposeRule` handling for pushing eligible predicates on common grouping keys below `GROUPING SETS`.",
+      "conditions": "Multi-stage engine only; only predicates referencing columns present in all grouping sets are pushed.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-setop",
+      "support": "full",
+      "name": "Filter Pushdown Through Set Operations",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotQueryRuleSets.java:FILTER_PUSHDOWN_RULES"
+      ],
+      "summary": "Runs Calcite's `FilterSetOpTransposeRule` in `BASIC_RULES` and `FILTER_PUSHDOWN_RULES` to push filters into every branch of `UNION`, `INTERSECT`, and `EXCEPT`.",
+      "conditions": "Multi-stage engine.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-window",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Pinot's `PinotQueryRuleSets` does not include a filter-through-window transpose rule to push `PARTITION BY` predicates below `Window` operators.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-scan",
+      "support": "full",
+      "name": "Leaf-Stage & Segment-Level Filter Pushdown",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/query/planner/physical/v2/opt/rules/LeafStageBoundaryRule.java:LeafStageBoundaryRule",
+        "pinot-query-planner/src/main/java/org/apache/pinot/query/planner/logical/LeafStageToPinotQuery.java:LeafStageToPinotQuery",
+        "pinot-core/src/main/java/org/apache/pinot/core/plan/FilterPlanNode.java:FilterPlanNode"
+      ],
+      "summary": "Pushes `Filter` nodes into the MSE leaf stage (`LeafStageToPinotQuery`) where they execute as native V1 segment-level index/bitmap filters and trigger broker/server segment pruning.",
+      "conditions": "All filter predicates supported by Pinot's single-stage `FilterPlanNode`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-cte",
+      "support": "partial",
+      "name": "Filter Pushdown into Inlined CTEs",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/query/QueryEnvironment.java:toRelation",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotQueryRuleSets.java:FILTER_PUSHDOWN_RULES"
+      ],
+      "summary": "Because Calcite's `SqlToRelConverter` inlines non-recursive CTEs into the relational tree, `FILTER_PUSHDOWN_RULES` automatically pushes outer predicates into each CTE reference (which may prevent spool sharing if references receive different predicates).",
+      "conditions": "Multi-stage engine; CTEs are inlined rather than materialized before pushdown.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pullup",
+      "support": "partial",
+      "name": "Predicates Metadata & Constant Pull-Up",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotQueryRuleSets.java:PRUNE_RULES",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotJoinPushTransitivePredicatesRule.java:PinotJoinPushTransitivePredicatesRule"
+      ],
+      "summary": "Uses Calcite's `RelMdPredicates` (pulled-up predicates metadata) to drive `PinotJoinPushTransitivePredicatesRule`, `AggregateProjectPullUpConstantsRule`, and `SortRemoveConstantKeysRule`; does not have a general filter-pullup rewrite pass.",
+      "conditions": "Multi-stage engine only.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.join-derive",
+      "support": "full",
+      "name": "Transitive Join Predicate Derivation",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotJoinPushTransitivePredicatesRule.java:PinotJoinPushTransitivePredicatesRule"
+      ],
+      "summary": "Derives and pushes inferred equality/range predicates from one join side to the other via `PinotJoinPushTransitivePredicatesRule`.",
+      "conditions": "Multi-stage engine; skips right side of lookup joins.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.reorder",
+      "support": "full",
+      "name": "Cost/Index-Priority AND Filter Reordering",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/filter/FilterOperatorUtils.java:reorderAndFilterChildOperators",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/filter/PrioritizedFilterOperator.java:PrioritizedFilterOperator"
+      ],
+      "summary": "Reorders `AND` child filter operators by index cost tier: Sorted index \u2192 Bitmap/Inverted index \u2192 Range/Text/JSON/H3 index \u2192 nested AND \u2192 OR \u2192 SV scan \u2192 MV scan \u2192 Expression scan.",
+      "conditions": "Always applied when constructing `AndFilterOperator`; SV/MV scan reordering can be disabled via `skipScanFilterReorder=true`.",
+      "default": "always",
+      "example": "-- Execution order for: WHERE expr(a) = 1 AND mvCol = 'x' AND invCol = 5 AND sortedCol = 10\n-- 1. SortedIndex(sortedCol=10) -> 2. InvertedIndex(invCol=5)\n-- 3. Scan(mvCol='x') -> 4. Expression(expr(a)=1)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.or-expansion",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Pinot does not expand `OR` predicates into `UNION ALL` or factor common conjuncts out of `OR` branches (beyond merging `OR`-of-equalities on the same column into `IN` via `MergeEqInFilterOptimizer`).",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.prune",
+      "support": "full",
+      "name": "Unused Field Trimming, Projection Pushdown & Unnest Column Pruning",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/query/QueryEnvironment.java:toRelation",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotQueryRuleSets.java:PROJECT_PUSHDOWN_RULES",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotProjectJoinTransposeRule.java:PinotProjectJoinTransposeRule",
+        "pinot-core/src/main/java/org/apache/pinot/core/plan/ProjectPlanNode.java:ProjectPlanNode"
+      ],
+      "summary": "Trims unused columns via `SqlToRelConverter.trimUnusedFields`, pushes projections through filters/joins/set-ops/windows (`PROJECT_PUSHDOWN_RULES`), optionally prunes unused `UNNEST` passthrough columns (`unnestColumnPruning`), and in V1 `ProjectPlanNode` only acquires columns referenced by the query.",
+      "conditions": "Always active in both engines; `unnestColumnPruning` is opt-in.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.merge",
+      "support": "full",
+      "name": "Project Merging & Identity Project Removal",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotQueryRuleSets.java:PRUNE_RULES",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotProjectAggregateMergeRule.java:PinotProjectAggregateMergeRule"
+      ],
+      "summary": "Merges adjacent projections (`ProjectMergeRule`), removes trivial identity projections (`ProjectRemoveRule`), and merges projections with aggregates while preserving Pinot hints (`PinotProjectAggregateMergeRule`, `AggregateProjectMergeRule`).",
+      "conditions": "Multi-stage engine.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.late-mat",
+      "support": "full",
+      "name": "Two-Pass Late Materialization for ORDER BY LIMIT Selection",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/plan/SelectionPlanNode.java:run",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/query/SelectionOrderByOperator.java:SelectionOrderByOperator",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/query/SelectionPartiallyOrderedByLinearOperator.java:SelectionPartiallyOrderedByLinearOperator",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/query/StreamingSelectionOrderByOperator.java:StreamingSelectionOrderByOperator"
+      ],
+      "summary": "In `SelectionPlanNode`, the initial scan projects *only* the `ORDER BY` expressions to determine the top `limit + offset` docIds; all remaining wide `SELECT` columns are fetched in a second pass solely for the surviving winning docIds.",
+      "conditions": "Applies to single-stage (and MSE leaf-stage) `SELECT ... ORDER BY ... LIMIT K` queries.",
+      "default": "always",
+      "example": "-- SELECT col1, wide_json, wide_blob FROM t WHERE a = 1 ORDER BY ts DESC LIMIT 10\n-- Pass 1: project only [ts] to find top-10 docIds\n-- Pass 2: fetch [col1, wide_json, wide_blob] only for those 10 docIds",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.unused-cte",
+      "support": "full",
+      "name": "Unused CTE / Subquery Output Elimination",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/query/QueryEnvironment.java:toRelation"
+      ],
+      "summary": "Because Calcite inlines CTEs during `SqlToRelConverter` and immediately runs `trimUnusedFields`, unreferenced CTEs and unused CTE output columns are completely eliminated.",
+      "conditions": "Multi-stage engine.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.expr-pushdown",
+      "support": "full",
+      "name": "Expression Pushdown Below Joins & Into Leaf Stage",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotProjectJoinTransposeRule.java:PinotProjectJoinTransposeRule",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotQueryRuleSets.java:BASIC_RULES",
+        "pinot-query-planner/src/main/java/org/apache/pinot/query/planner/physical/v2/opt/rules/LeafStageBoundaryRule.java:LeafStageBoundaryRule"
+      ],
+      "summary": "Pushes join-condition expressions (`JoinPushExpressionsRule`) and projections (`PinotProjectJoinTransposeRule`) below joins, and pushes `Project` nodes into the leaf stage so expressions evaluate directly on Pinot segments before shuffling.",
+      "conditions": "Multi-stage engine.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.exists-semijoin",
+      "support": "full",
+      "name": "EXISTS / IN Subquery to Semi-Join Conversion",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/sql2rel/PinotRelDecorrelator.java:PinotRelDecorrelator",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotQueryRuleSets.java:BASIC_RULES",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotSemiJoinDistinctProjectRule.java:PinotSemiJoinDistinctProjectRule",
+        "pinot-broker/src/main/java/org/apache/pinot/broker/requesthandler/IdSetSubqueryRewriter.java:IdSetSubqueryRewriter"
+      ],
+      "summary": "In V2, `SqlToRelConverter` + `PinotRelDecorrelator` + `ProjectToSemiJoinRule` + `PinotSemiJoinDistinctProjectRule` rewrite `EXISTS` and `IN (SELECT ...)` into semi-joins (optionally pushed to leaf via `PinotJoinToDynamicBroadcastRule`). V1 also supports `IN_SUBQUERY` via `IdSetSubqueryRewriter`.",
+      "conditions": "Multi-stage engine for general SQL subqueries; V1 only for explicit `IN_SUBQUERY` with `ID_SET`.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM orders o WHERE o.cust_id IN (SELECT id FROM vip_customers)\n-- after\nLogicalJoin(condition=[=($cust_id, $id)], joinType=[semi])",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.corr-in-lateral",
+      "support": "partial",
+      "name": "Correlated IN Subquery Decorrelation",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/sql2rel/PinotRelDecorrelator.java:PinotRelDecorrelator"
+      ],
+      "summary": "Decorrelates correlated `IN`/`ANY` subqueries via `PinotRelDecorrelator` into joins/semi-joins rather than leaving them as `LATERAL` loops.",
+      "conditions": "Multi-stage engine; relies on Calcite's `RelDecorrelator` patterns.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.notexists-antijoin",
+      "support": "full",
+      "name": "NOT EXISTS to Anti-Join Rewrite",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/sql2rel/PinotRelDecorrelator.java:PinotRelDecorrelator",
+        "pinot-query-runtime/src/main/java/org/apache/pinot/query/runtime/operator/HashJoinOperator.java:HashJoinOperator"
+      ],
+      "summary": "Converts `NOT EXISTS` subqueries into `ANTI` joins during Calcite `SqlToRelConverter` + `PinotRelDecorrelator`, executed natively by `HashJoinOperator` (`JoinRelType.ANTI`).",
+      "conditions": "Multi-stage engine.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.notin-antijoin",
+      "support": "partial",
+      "name": "NOT IN Subquery Decorrelation",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/sql2rel/PinotRelDecorrelator.java:PinotRelDecorrelator"
+      ],
+      "summary": "Uses Calcite's `SqlToRelConverter` + `PinotRelDecorrelator` to rewrite `NOT IN (SELECT ...)` into null-aware anti-join / left-join + null-count check plans.",
+      "conditions": "Multi-stage engine.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.scalar-decorrelate",
+      "support": "full",
+      "name": "Correlated Scalar & Aggregate Subquery Decorrelation",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/sql2rel/PinotRelDecorrelator.java:PinotRelDecorrelator",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotSingleValueAggregateRemoveRule.java:PinotSingleValueAggregateRemoveRule"
+      ],
+      "summary": "`PinotRelDecorrelator` (forked from Calcite `RelDecorrelator` to fix post-decorrelation nullability checks) decorrelates correlated scalar/aggregate subqueries into `LEFT JOIN` + `GROUP BY`, and `PinotSingleValueAggregateRemoveRule` removes redundant `SINGLE_VALUE` wrappers.",
+      "conditions": "Multi-stage engine.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.lateral-decorrelate",
+      "support": "partial",
+      "name": "Calcite RelDecorrelator Correlate Flattening",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/sql2rel/PinotRelDecorrelator.java:PinotRelDecorrelator"
+      ],
+      "summary": "Flattens `LogicalCorrelate` generated from correlated subqueries via `PinotRelDecorrelator`; Pinot does not support arbitrary `LATERAL` table-valued joins at runtime if decorrelation cannot eliminate the correlate.",
+      "conditions": "Multi-stage engine; fails if correlation cannot be removed.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.uncorrelated-once",
+      "support": "partial",
+      "name": "Broadcast / Spool Reuse of Uncorrelated Subqueries",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotJoinExchangeNodeInsertRule.java:PinotJoinExchangeNodeInsertRule",
+        "pinot-query-planner/src/main/java/org/apache/pinot/query/planner/logical/EquivalentStagesFinder.java:EquivalentStagesFinder"
+      ],
+      "summary": "Uncorrelated scalar subqueries are planned as a singleton/broadcast join stage evaluated once rather than per outer row; repeated identical subqueries can be shared via `EquivalentStagesFinder` spools.",
+      "conditions": "Multi-stage engine.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.cache",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Pinot does not memoize correlated subquery results per parameter value (all supported subqueries must be decorrelated).",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.magic-decorrelate",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Pinot relies on Calcite's `PinotRelDecorrelator` (join + group-by decorrelation) and does not implement general magic-set decorrelation.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.any-all",
+      "support": "partial",
+      "name": "Calcite Quantified ANY/ALL Subquery Expansion",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/query/QueryEnvironment.java:toRelation",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/sql2rel/PinotRelDecorrelator.java:PinotRelDecorrelator"
+      ],
+      "summary": "Inherits Calcite's `SqlToRelConverter` expansion of `ANY`/`SOME`/`ALL` quantified subqueries into semi-join or `MIN`/`MAX` aggregate joins.",
+      "conditions": "Multi-stage engine.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.exists-limit",
+      "support": "partial",
+      "name": "Calcite EXISTS Simplification",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/query/QueryEnvironment.java:toRelation",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotSemiJoinDistinctProjectRule.java:PinotSemiJoinDistinctProjectRule"
+      ],
+      "summary": "In V2, Calcite strips trivial projections inside `EXISTS` and converts to semi-join, which stops probing once a match is found in `HashJoinOperator`.",
+      "conditions": "Multi-stage engine.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.count-gt-zero-to-exists",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Pinot does not have a rule rewriting `(SELECT COUNT(*) FROM ...) > 0` subqueries into `EXISTS` semi-joins.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.view",
+      "support": "full",
+      "name": "Derived-Table & Subquery Flattening",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/query/QueryEnvironment.java:toRelation",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotQueryRuleSets.java:PRUNE_RULES"
+      ],
+      "summary": "Calcite's `SqlToRelConverter` flattens derived tables and subqueries into a unified relational algebra tree, where `ProjectMergeRule`, `FilterMergeRule`, and `SortMergeRule` collapse stacked layers.",
+      "conditions": "Multi-stage engine.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.cte-inline",
+      "support": "full",
+      "name": "CTE Inlining with Optional Spool Sharing",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/query/QueryEnvironment.java:toRelation",
+        "pinot-query-planner/src/main/java/org/apache/pinot/query/planner/logical/SpoolMode.java:SpoolMode",
+        "pinot-query-planner/src/main/java/org/apache/pinot/query/planner/logical/EquivalentStagesFinder.java:EquivalentStagesFinder"
+      ],
+      "summary": "CTEs are always inlined during SQL-to-Rel conversion (enabling predicate/projection pushdown), and then structurally identical stages can be re-shared into a single producer via `SpoolMode` (`useSpools`) with deadlock checking.",
+      "conditions": "Multi-stage engine; spool sharing controlled by `useSpools` query option / broker config.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.setop-flatten",
+      "support": "full",
+      "name": "Nested UNION ALL Flattening",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotQueryRuleSets.java:PRUNE_RULES"
+      ],
+      "summary": "`UnionMergeRule` in `PRUNE_RULES` flattens nested `UNION ALL` trees into a single n-ary union, eliminating intermediate exchange stages.",
+      "conditions": "Multi-stage engine.",
+      "default": "always",
+      "example": "-- before\n(SELECT a FROM t1 UNION ALL SELECT a FROM t2) UNION ALL SELECT a FROM t3\n-- after\nLogicalUnion(all=[true]) with 3 inputs (single exchange stage)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.cte-reuse",
+      "support": "full",
+      "name": "Equivalent-Stage Spool Reuse for Multi-Referenced CTEs",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/query/planner/logical/EquivalentStagesFinder.java:EquivalentStagesFinder",
+        "pinot-query-planner/src/main/java/org/apache/pinot/query/planner/logical/EquivalentStagesReplacer.java:EquivalentStagesReplacer",
+        "pinot-query-planner/src/main/java/org/apache/pinot/query/planner/logical/SpoolDeadlockGuard.java:SpoolDeadlockGuard"
+      ],
+      "summary": "After logical planning, `EquivalentStagesFinder` identifies identical multi-stage sub-plans (commonly produced by multi-referenced CTEs) and `EquivalentStagesReplacer` replaces them with one shared spool stage guarded by `SpoolDeadlockGuard`.",
+      "conditions": "Multi-stage engine (non-v2 physical optimizer path); requires identical normalized stage subtrees and deadlock-free consumer topology.",
+      "default": "config: pinot.broker.mse.spools.mode / useSpools",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.elim-fk",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Pinot schemas do not declare foreign-key constraints and the planner does not perform FK-based inner join elimination.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.elim-outer-unique",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Pinot's `PinotQueryRuleSets` does not include outer-join elimination rules (`CoreRules.JOIN_LEFT_UNION_TRANSPOSE` / unique-key left-join removal).",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.elim-self",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Pinot does not perform unique-key self-join elimination.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.outer-to-inner",
+      "support": "full",
+      "name": "Outer-to-Inner Join Simplification via Null-Rejecting Predicates",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotFilterJoinRule.java:PinotFilterIntoJoinRule"
+      ],
+      "summary": "`PinotFilterIntoJoinRule` (extending Calcite `FilterJoinRule` with `smart=true`) converts `LEFT`/`RIGHT`/`FULL OUTER` joins to `INNER` (or `LEFT`/`RIGHT`) when a filter above the join rejects NULLs from the nullable side.",
+      "conditions": "Multi-stage engine.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM a LEFT JOIN b ON a.id = b.id WHERE b.region = 'US'\n-- after\nSELECT * FROM a INNER JOIN (SELECT * FROM b WHERE region = 'US') ON a.id = b.id",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.full-to-left",
+      "support": "full",
+      "name": "FULL OUTER Join Simplification to LEFT/RIGHT/INNER",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotFilterJoinRule.java:PinotFilterIntoJoinRule"
+      ],
+      "summary": "Handled by `PinotFilterIntoJoinRule` (`smart=true`) when a null-rejecting filter constrains one or both sides of a `FULL OUTER JOIN`.",
+      "conditions": "Multi-stage engine.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.semi-reduce",
+      "support": "full",
+      "name": "Project-to-Semi-Join & Distinct-Project Semi-Join Conversion",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotQueryRuleSets.java:BASIC_RULES",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotSemiJoinDistinctProjectRule.java:PinotSemiJoinDistinctProjectRule"
+      ],
+      "summary": "`ProjectToSemiJoinRule` converts an inner join into a `SEMI` join when only left-side columns are projected and the right side is aggregated/distinct; `PinotSemiJoinDistinctProjectRule` optionally appends distinct projection on the right side of semi-joins.",
+      "conditions": "Multi-stage engine.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.empty-prune",
+      "support": "full",
+      "name": "Empty Relation Propagation Across Joins, Unions & Correlates",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotQueryRuleSets.java:PRUNE_RULES"
+      ],
+      "summary": "`PRUNE_RULES` registers all Calcite `PruneEmptyRules` (`JOIN_LEFT`, `JOIN_RIGHT`, `UNION`, `AGGREGATE`, `FILTER`, `PROJECT`, `SORT`, `CORRELATE_LEFT`, `CORRELATE_RIGHT`) to propagate provably empty inputs and eliminate redundant joins/unions.",
+      "conditions": "Multi-stage engine.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.cross-to-inner",
+      "support": "full",
+      "name": "Cartesian Product to Inner Equi-Join Conversion",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotFilterJoinRule.java:PinotFilterIntoJoinRule"
+      ],
+      "summary": "`PinotFilterIntoJoinRule` pushes equality predicates from a `Filter` above a `CROSS JOIN` (or `INNER JOIN TRUE`) into the join condition, converting it into a hash equi-join.",
+      "conditions": "Multi-stage engine.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.redundant-distinct",
+      "support": "partial",
+      "name": "Semi-Join Distinct Project Insertion",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotSemiJoinDistinctProjectRule.java:PinotSemiJoinDistinctProjectRule"
+      ],
+      "summary": "`PinotSemiJoinDistinctProjectRule` inserts a distinct aggregation on the right side of a semi-join when hinted (`append_distinct_to_semi_join_project`) to shrink broadcast/hash traffic; Pinot does not drop redundant `DISTINCT` above unique-key joins.",
+      "conditions": "Multi-stage engine; hint-driven.",
+      "default": "config: joinOptions(append_distinct_to_semi_join_project='true')",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.dp",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Pinot uses `HepPlanner` without dynamic-programming join order enumeration; joins execute in SQL `FROM`-clause order.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.greedy",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Pinot does not register Calcite's `LoptOptimizeJoinRule` or `MultiJoin` greedy join ordering.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.genetic",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Pinot has no randomized or genetic join ordering.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.outer-reorder",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Pinot does not apply join associativity/commutativity rules to reorder outer/semi/anti joins.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.bushy",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Pinot does not explore bushy join trees (only user-parenthesized join trees are preserved).",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.cardinality",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Pinot's multi-stage planner has no catalog histograms or cost-based cardinality-driven join ordering (marked `TODO: add support for cost factory` in `QueryEnvironment.optimize`).",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.hints",
+      "support": "partial",
+      "name": "Join Strategy & Distribution Hints (Fixed SQL Join Order)",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/hint/PinotHintOptions.java:JoinHintOptions"
+      ],
+      "summary": "Join order is fixed by the SQL `FROM` clause, and users control join strategy (`join_strategy='hash'|'dynamic_broadcast'|'lookup'`), colocation (`is_colocated_by_join_keys`), and distribution (`left_distribution_type`, `right_distribution_type`) via `/*+ joinOptions(...) */` hints.",
+      "conditions": "Multi-stage engine.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.join-algo",
+      "support": "full",
+      "name": "Hash, Lookup, Non-Equi, Dynamic-Broadcast & ASOF Join Selection",
+      "where": [
+        "pinot-query-runtime/src/main/java/org/apache/pinot/query/runtime/operator/factory/DefaultJoinOperatorFactory.java:DefaultJoinOperatorFactory",
+        "pinot-query-runtime/src/main/java/org/apache/pinot/query/runtime/operator/HashJoinOperator.java:HashJoinOperator",
+        "pinot-query-runtime/src/main/java/org/apache/pinot/query/runtime/operator/LookupJoinOperator.java:LookupJoinOperator",
+        "pinot-query-runtime/src/main/java/org/apache/pinot/query/runtime/operator/NonEquiJoinOperator.java:NonEquiJoinOperator",
+        "pinot-query-runtime/src/main/java/org/apache/pinot/query/runtime/operator/AsofJoinOperator.java:AsofJoinOperator",
+        "pinot-query-planner/src/main/java/org/apache/pinot/query/planner/physical/v2/opt/rules/LookupJoinRule.java:LookupJoinRule"
+      ],
+      "summary": "Selects among primitive-specialized `HashJoinOperator` (`Int`/`Long`/`Float`/`Double`/`ObjectLookupTable`), dimension-table `LookupJoinOperator`, `NonEquiJoinOperator` (nested-loop for non-equi/cross joins), `AsofJoinOperator`, and leaf-pushed dynamic broadcast semi-join.",
+      "conditions": "Multi-stage engine; Hash vs NonEqui vs ASOF chosen by join type/keys, Lookup & Dynamic Broadcast via hints or rules.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.build-side",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Pinot's `HashJoinOperator` always builds the hash table on the right input and probes with the left input without cost-based build-side swapping.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.right-semi-join",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Pinot does not implement a Right Semi Join operator (semi-joins always build on the right side and probe from the left).",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.runtime-filter",
+      "support": "partial",
+      "name": "Dynamic Broadcast Semi-Join Filtering into Leaf Stage",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotJoinToDynamicBroadcastRule.java:PinotJoinToDynamicBroadcastRule"
+      ],
+      "summary": "For semi-joins, `PinotJoinToDynamicBroadcastRule` broadcasts the right-hand key set dynamically into the left leaf stage's V1 filter pipeline (`DynamicBroadcastExchange`), leveraging segment indexes; general Bloom/min-max sideways runtime filters for inner joins are not implemented.",
+      "conditions": "Multi-stage engine; semi-joins where the left side is a leaf stage.",
+      "default": "config: enableDynamicFilteringSemiJoin / joinOptions(join_strategy='dynamic_broadcast')",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.partitionwise",
+      "support": "full",
+      "name": "Partition-Colocated Joins, Aggregations, Windows & SetOps",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotImplicitTableHintRule.java:PinotImplicitTableHintRule",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotExchangeEliminationRule.java:PinotExchangeEliminationRule",
+        "pinot-query-planner/src/main/java/org/apache/pinot/query/planner/physical/v2/opt/rules/LeafStageWorkerAssignmentRule.java:LeafStageWorkerAssignmentRule",
+        "pinot-query-planner/src/main/java/org/apache/pinot/query/planner/physical/v2/opt/rules/WorkerExchangeAssignmentRule.java:WorkerExchangeAssignmentRule"
+      ],
+      "summary": "Infers table partitioning from Helix/segment partition metadata (or `tableOptions`/`aggOptions`/`joinOptions` hints) to execute partition-wise joins, single-phase leaf aggregations (`is_leaf_return_final_result`), windows, and set ops without network shuffles.",
+      "conditions": "Multi-stage engine; requires aligned partition key, partition function, and server-to-partition mapping.",
+      "default": "config: inferPartitionHint / usePhysicalOptimizer / hints",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.bka-mrr",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Pinot does not implement batched key access (BKA) or multi-range read (MRR) for joins (dimension lookup joins probe an in-memory primary-key map directly).",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.memoize",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Pinot does not have a parameterized inner-side Memoize join cache operator.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.memoize-antijoin",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Pinot does not implement Memoize caching for anti-joins.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.parallel",
+      "support": "full",
+      "name": "Per-Segment Multi-Threaded Execution & Multi-Stage Mailbox Exchange",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/plan/CombinePlanNode.java:CombinePlanNode",
+        "pinot-query-runtime/src/main/java/org/apache/pinot/query/runtime/operator/MailboxSendOperator.java:MailboxSendOperator",
+        "pinot-query-runtime/src/main/java/org/apache/pinot/query/runtime/operator/MailboxReceiveOperator.java:MailboxReceiveOperator",
+        "pinot-query-planner/src/main/java/org/apache/pinot/query/planner/physical/v2/opt/rules/WorkerExchangeAssignmentRule.java:WorkerExchangeAssignmentRule"
+      ],
+      "summary": "V1 executes segments in parallel across server worker threads and merges via `CombinePlanNode`; V2 distributes stages across servers/workers with parallel `HashExchange`, `BroadcastExchange`, `RandomExchange`, and `SingletonExchange` mailboxes (plus `LiteModeWorkerAssignmentRule` for low-fanout execution).",
+      "conditions": "Always active in both engines.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.adaptive",
+      "support": "partial",
+      "name": "Selectivity-Adaptive Vector Mode & Threshold-Adaptive Smart Sketches",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/filter/VectorSearchStrategy.java:decide",
+        "pinot-core/src/main/java/org/apache/pinot/core/query/aggregation/groupby/DictionaryBasedGroupKeyGenerator.java:DictionaryBasedGroupKeyGenerator",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotApproximateAggregateRewriteRule.java:PinotApproximateAggregateRewriteRule"
+      ],
+      "summary": "Adapts per segment at runtime for vector hybrid search (`VectorSearchStrategy` based on exact materialized filter cardinality) and group-key storage (`ARRAY_BASED` \u2192 `INT_MAP` \u2192 `LONG_MAP` \u2192 `ARRAY_MAP`), and adapts exact-to-sketch aggregation above cardinality thresholds; does not re-plan multi-stage join trees mid-query.",
+      "conditions": "Segment-level execution adaptations.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.vectorize",
+      "support": "partial",
+      "name": "Block-At-A-Time Columnar Batch Execution (No LLVM/JIT Codegen)",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/plan/DocIdSetPlanNode.java:MAX_DOC_PER_CALL",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/ProjectionOperator.java:ProjectionOperator",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/blocks/ValueBlock.java:ValueBlock"
+      ],
+      "summary": "Single-stage and MSE leaf-stage operators process columns in fixed-size doc-id batches (`MAX_DOC_PER_CALL = 10,000`) over primitive arrays (`int[]`/`long[]`/`double[]`), avoiding per-row boxing; MSE intermediate operators are row-oriented `DataBlock` batches, and Pinot does not use JIT codegen or Java Vector API SIMD.",
+      "conditions": "Columnar batching in V1/leaf-stage; row-oriented intermediate stages in V2.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.factorized-rows",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Pinot does not use factorized row representations for joins (`JoinedRowView` materializes flat joined rows).",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.distribution",
+      "support": "full",
+      "name": "Distribution Trait Propagation, Exchange Placement & Elimination",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotRelDistributionTraitRule.java:PinotRelDistributionTraitRule",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotExchangeEliminationRule.java:PinotExchangeEliminationRule",
+        "pinot-query-planner/src/main/java/org/apache/pinot/query/planner/physical/v2/opt/rules/WorkerExchangeAssignmentRule.java:WorkerExchangeAssignmentRule",
+        "pinot-query-planner/src/main/java/org/apache/pinot/query/planner/physical/v2/PinotDataDistribution.java:PinotDataDistribution"
+      ],
+      "summary": "Tracks `RelDistribution` (v1 MSE) and `PinotDataDistribution` with `DistHashFunction` (v2 physical optimizer) to place `HASH`/`BROADCAST`/`SINGLETON`/`IDENTITY` exchanges only when required traits are unsatisfied, eliminating redundant shuffles.",
+      "conditions": "Multi-stage engine.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.eager",
+      "support": "full",
+      "name": "Aggregate Pushdown Below Joins",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotQueryRuleSets.java:BASIC_RULES"
+      ],
+      "summary": "`AggregateJoinTransposeRule.Config.DEFAULT` (default-on for grouping-only/distinct) and `EXTENDED` (opt-in for aggregate functions via `usePlannerRules`) push partial aggregations below joins to reduce join input cardinality.",
+      "conditions": "Multi-stage engine; `AGGREGATE_JOIN_TRANSPOSE` is default-on, `AGGREGATE_JOIN_TRANSPOSE_EXTENDED` is default-off.",
+      "default": "always (DEFAULT); config: usePlannerRules=AggregateJoinTransposeExtended",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.pullup",
+      "support": "partial",
+      "name": "Aggregate-Union Merge (Opt-In)",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotQueryRuleSets.java:BASIC_RULES"
+      ],
+      "summary": "`AggregateUnionAggregateRule` (default-off) can pull up/collapse `Agg(Union(Agg(A), B))` into `Agg(Union(A, B))`; Pinot does not pull aggregations up above joins.",
+      "conditions": "Multi-stage engine; disabled by default because distributed OLAP favors pushing aggregates into union branches.",
+      "default": "off by default (config: usePlannerRules=AggregateUnionAggregate)",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.two-phase",
+      "support": "full",
+      "name": "Two-Phase Leaf/Intermediate & Final Distributed Aggregation",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotAggregateExchangeNodeInsertRule.java:PinotAggregateExchangeNodeInsertRule",
+        "pinot-query-planner/src/main/java/org/apache/pinot/query/planner/physical/v2/opt/rules/AggregatePushdownRule.java:AggregatePushdownRule",
+        "pinot-query-planner/src/main/java/org/apache/pinot/query/planner/physical/v2/opt/rules/LeafStageAggregateRule.java:LeafStageAggregateRule",
+        "pinot-core/src/main/java/org/apache/pinot/core/query/reduce/BrokerReduceService.java:BrokerReduceService"
+      ],
+      "summary": "In V1, servers compute per-segment/per-server partial aggregates and the broker merges them; in V2, `PinotAggregateExchangeNodeInsertRule` (and `AggregatePushdownRule` / `LeafStageAggregateRule` in physical v2) splits aggregations into `LEAF` \u2192 `INTERMEDIATE` \u2192 `FINAL` (or single-phase `DIRECT` when data is already partitioned by group keys).",
+      "conditions": "Always active in both engines; leaf stage can be skipped via `is_skip_leaf_stage_group_by` hint.",
+      "default": "always",
+      "example": "-- SELECT country, AVG(latency) FROM logs GROUP BY country\n-- Leaf stage:  GROUP BY country -> AVG_INTERMEDIATE(sum, count)\n-- Exchange:    HASH_DISTRIBUTED(country)\n-- Final stage: GROUP BY country -> AVG_FINAL(avg_intermediate)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-split",
+      "support": "full",
+      "name": "Two-Stage / Skew-Resistant DISTINCT & Grouping-Key Split",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotAggregateExchangeNodeInsertRule.java:PinotAggregateExchangeNodeInsertRule",
+        "pinot-query-planner/src/main/java/org/apache/pinot/query/planner/physical/v2/opt/rules/AggregatePushdownRule.java:AggregatePushdownRule"
+      ],
+      "summary": "Supports `COUNT(DISTINCT x)` via Pinot's native distributed `DISTINCTCOUNT` (or sketch-based `DISTINCTCOUNTHLL`/`ULL`) intermediate-state two-phase aggregation, and supports `is_skip_leaf_stage_group_by` when high-cardinality distinct keys would bloat leaf state.",
+      "conditions": "Multi-stage and single-stage engines.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-reduce",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Pinot does not remove redundant `GROUP BY` keys via functional dependencies (though it does remove constant grouping keys via `AggregateProjectPullUpConstantsRule`).",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-elim",
+      "support": "full",
+      "name": "Redundant Aggregate Removal on Unique Inputs",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotQueryRuleSets.java:BASIC_RULES",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotQueryRuleSets.java:PRUNE_RULES"
+      ],
+      "summary": "Registers Calcite's `AggregateRemoveRule` in both `BASIC_RULES` and `PRUNE_RULES` to eliminate an `Aggregate` with no aggregate calls when its input is already provably unique on the group-by keys.",
+      "conditions": "Multi-stage engine.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.minmax-index",
+      "support": "full",
+      "name": "Metadata & Dictionary Non-Scan MIN/MAX/COUNT/DISTINCTCOUNT",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/plan/AggregationPlanNode.java:isFitForNonScanBasedPlan",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/query/NonScanBasedAggregationOperator.java:NonScanBasedAggregationOperator",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/query/FastFilteredCountOperator.java:FastFilteredCountOperator"
+      ],
+      "summary": "Resolves `COUNT(*)`, `MIN`, `MAX`, `MINMAXRANGE`, and `DISTINCTCOUNT*` directly from segment metadata or column dictionaries without scanning rows \u2014 even partially when mixed with scanned aggregates \u2014 and accelerates filtered `COUNT(*)` via Roaring bitmap cardinality (`FastFilteredCountOperator`).",
+      "conditions": "Applies when filter matches all docs (or bitmap-exact filter for `FastFilteredCountOperator`) and no nulls are present under `nullHandlingEnabled`.",
+      "default": "always",
+      "example": "-- SELECT COUNT(*), MIN(ts), MAX(ts), DISTINCTCOUNT(user_id) FROM events\n-- Executed via NonScanBasedAggregationOperator (0 docs scanned)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.reuse",
+      "support": "full",
+      "name": "Unused Aggregate Pruning & EXPR_MIN/EXPR_MAX Consolidation",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotProjectAggregateMergeRule.java:PinotProjectAggregateMergeRule",
+        "pinot-common/src/main/java/org/apache/pinot/sql/parsers/rewriter/ExprMinMaxRewriter.java:ExprMinMaxRewriter"
+      ],
+      "summary": "`PinotProjectAggregateMergeRule` drops unused aggregate calls when an overlying `Project` doesn't reference them (preserving Pinot hints); `ExprMinMaxRewriter` consolidates multiple `EXPR_MIN`/`EXPR_MAX` calls sharing the same measuring expressions into a single scan.",
+      "conditions": "Multi-stage (`PinotProjectAggregateMergeRule`) and single-stage (`ExprMinMaxRewriter`).",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-to-groupby",
+      "support": "full",
+      "name": "Non-Aggregation GROUP BY \u2194 DISTINCT Rewrite",
+      "where": [
+        "pinot-common/src/main/java/org/apache/pinot/sql/parsers/rewriter/NonAggregationGroupByToDistinctQueryRewriter.java:NonAggregationGroupByToDistinctQueryRewriter",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotQueryRuleSets.java:BASIC_RULES"
+      ],
+      "summary": "In V1, `NonAggregationGroupByToDistinctQueryRewriter` rewrites `SELECT c1, c2 FROM t GROUP BY c1, c2` to `SELECT DISTINCT c1, c2 FROM t` so `DistinctPlanNode` can use dictionary/inverted-index distinct paths; in V2, Calcite converts `DISTINCT` and `UNION` (`UnionToDistinctRule`) into `Aggregate`.",
+      "conditions": "Active by default in both engines.",
+      "default": "always",
+      "example": "-- V1 before\nSELECT country FROM events GROUP BY country\n-- V1 after\nSELECT DISTINCT country FROM events  (uses DictionaryBasedDistinctOperator)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.grouping-sets",
+      "support": "full",
+      "name": "GROUPING SETS / ROLLUP / CUBE Expansion & Distributed Planning",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/GroupingSetsPlanUtils.java:GroupingSetsPlanUtils",
+        "pinot-core/src/main/java/org/apache/pinot/core/query/aggregation/groupby/GroupingSetsGroupKeyGenerator.java:GroupingSetsGroupKeyGenerator"
+      ],
+      "summary": "Supports `GROUPING SETS`, `ROLLUP`, and `CUBE` in both V1 (`GroupingSetsGroupKeyGenerator` single-scan multi-set grouping) and V2 (`GroupingSetsPlanUtils` shared between default and physical v2 planners).",
+      "conditions": "Both V1 and V2 engines.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.filter-extract",
+      "support": "full",
+      "name": "Filtered Aggregates & CASE-to-FILTER Rewrite",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotQueryRuleSets.java:BASIC_RULES",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/query/FilteredAggregationOperator.java:FilteredAggregationOperator",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/query/FilteredGroupByOperator.java:FilteredGroupByOperator"
+      ],
+      "summary": "In V2, `AggregateCaseToFilterRule` rewrites `AGG(CASE WHEN cond THEN x END)` into native `AGG(x) FILTER (WHERE cond)`; in V1/leaf-stage, `FilteredAggregationOperator` and `FilteredGroupByOperator` evaluate each distinct sub-filter using segment indexes (including Star-Tree per sub-filter).",
+      "conditions": "Always active in both engines.",
+      "default": "always",
+      "example": "-- before\nSELECT SUM(CASE WHEN status = 200 THEN bytes END) FROM logs\n-- after\nSELECT SUM(bytes) FILTER (WHERE status = 200) FROM logs",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.streaming",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Pinot performs hash/dictionary-based aggregation and does not have a sorted/streaming ordered aggregation operator.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-reorder",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Pinot does not reorder `GROUP BY` keys to match `ORDER BY` or segment sort order.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-reorder",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Pinot does not reorder `SELECT DISTINCT` keys to avoid sorting.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.const-keys",
+      "support": "full",
+      "name": "Constant GROUP BY Key Removal",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotQueryRuleSets.java:PRUNE_RULES"
+      ],
+      "summary": "`AggregateProjectPullUpConstantsRule.Config.ANY` drops provably constant columns from `GROUP BY` keys (e.g., `WHERE tenant_id = 'X' GROUP BY tenant_id, country` \u2192 `GROUP BY country`), shrinking hash-table and shuffle key widths.",
+      "conditions": "Multi-stage engine.",
+      "default": "always",
+      "example": "-- before\nSELECT tenant_id, country, COUNT(*) FROM t WHERE tenant_id = 'acme' GROUP BY tenant_id, country\n-- after\nGROUP BY country (tenant_id projected as constant 'acme')",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.elim",
+      "support": "full",
+      "name": "Sort Elimination via Collation Traits & Segment Sorted Prefix",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotQueryRuleSets.java:PRUNE_RULES",
+        "pinot-core/src/main/java/org/apache/pinot/core/plan/SelectionPlanNode.java:getSortedColumnsPrefix"
+      ],
+      "summary": "In V2, `SortRemoveRule` removes sorts already satisfied by upstream `RelCollation`; in V1/leaf-stage, `SelectionPlanNode.getSortedColumnsPrefix` skips sorting when the `ORDER BY` columns match the segment's physical sorted column (both ASC and DESC via `ReverseDocIdSetOperator`).",
+      "conditions": "V1 requires non-null (or null handling off) sorted column; V2 uses Calcite collation traits.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.limit-pushdown",
+      "support": "full",
+      "name": "Sort/LIMIT Pushdown Across Exchanges, Projects & Joins",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotSortExchangeCopyRule.java:PinotSortExchangeCopyRule",
+        "pinot-query-planner/src/main/java/org/apache/pinot/query/planner/physical/v2/opt/rules/SortPushdownRule.java:SortPushdownRule",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotQueryRuleSets.java:BASIC_RULES",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotQueryRuleSets.java:PRUNE_RULES"
+      ],
+      "summary": "Copies `Sort`/`LIMIT` below `Exchange` (`PinotSortExchangeCopyRule` / `SortPushdownRule`) so each worker trims to `limit + offset` before shuffling; collapses stacked sorts (`SortMergeRule.Config.LIMIT_MERGE`); opt-in `SortJoinTransposeRule`, `SortJoinCopyRule`, and `SortProjectTransposeRule`.",
+      "conditions": "Exchange copy applies when `limit + offset <= sortExchangeCopyLimit` (default 100,000).",
+      "default": "always (exchange copy & limit merge); opt-in for join/project transpose",
+      "example": "-- before\nSort(ts DESC, fetch=20) -> Exchange -> LeafScan\n-- after\nSort(ts DESC, fetch=20) -> Exchange -> Sort(ts DESC, fetch=20) -> LeafScan",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.topn",
+      "support": "full",
+      "name": "Top-N Heap Sort & Priority-Queue Selection",
+      "where": [
+        "pinot-query-runtime/src/main/java/org/apache/pinot/query/runtime/operator/TopNSortOperator.java:TopNSortOperator",
+        "pinot-query-runtime/src/main/java/org/apache/pinot/query/runtime/operator/LimitSortOperator.java:LimitSortOperator",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/query/SelectionOrderByOperator.java:SelectionOrderByOperator"
+      ],
+      "summary": "Both V1 (`SelectionOrderByOperator` bounded priority queue) and V2 (`TopNSortOperator` for `ORDER BY ... LIMIT`, `LimitSortOperator` for `LIMIT` without `ORDER BY`, vs `FullSortOperator`) use bounded Top-N heaps instead of full sorts.",
+      "conditions": "Whenever `LIMIT` is present.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.incremental",
+      "support": "full",
+      "name": "Partial/Incremental Sort on Presorted Column Prefix",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/plan/SelectionPlanNode.java:getSortedColumnsPrefix",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/query/SelectionPartiallyOrderedByLinearOperator.java:SelectionPartiallyOrderedByLinearOperator",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/query/SelectionPartiallyOrderedByDescOperation.java:SelectionPartiallyOrderedByDescOperation"
+      ],
+      "summary": "When `ORDER BY sorted_col, unsorted_col LIMIT K` has a physically sorted leading prefix, `SelectionPartiallyOrderedByLinearOperator` scans in prefix order, sorts only tie-groups of the prefix, and terminates as soon as `limit + offset` rows are finalized.",
+      "conditions": "Single-stage / leaf-stage selection queries with a physically sorted leading `ORDER BY` prefix.",
+      "default": "always",
+      "example": "-- sorted_col is physically sorted\nSELECT a, b FROM t ORDER BY sorted_col ASC, unsorted_col DESC LIMIT 10\n-- Uses SelectionPartiallyOrderedByLinearOperator (stops after first >=10 prefix rows)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.subquery-drop",
+      "support": "partial",
+      "name": "Calcite Redundant Sort Removal",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotQueryRuleSets.java:PRUNE_RULES"
+      ],
+      "summary": "Calcite's `SortRemoveRule` and `SortMergeRule` drop redundant/overridden sorts in V2 when collation or outer limits subsume them.",
+      "conditions": "Multi-stage engine.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.key-reduce",
+      "support": "full",
+      "name": "Constant & Literal ORDER BY Key Removal",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotQueryRuleSets.java:PRUNE_RULES",
+        "pinot-common/src/main/java/org/apache/pinot/sql/parsers/rewriter/OrderByLiteralRemover.java:OrderByLiteralRemover"
+      ],
+      "summary": "Drops constant `ORDER BY` keys in V2 via `SortRemoveConstantKeysRule` (e.g., `WHERE x = 'Y' ORDER BY x, ts` \u2192 `ORDER BY ts`) and removes literal `ORDER BY` expressions in V1 via `OrderByLiteralRemover`.",
+      "conditions": "Always active in both engines.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.union-distinct",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Pinot always converts `UNION` (distinct) into `UNION ALL` + `Aggregate` (`UnionToDistinctRule`) and does not eliminate deduplication by proving branch disjointness.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.intersect-except-join",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Pinot executes `INTERSECT` and `EXCEPT` (`MINUS`) with dedicated hash-based set operators (`IntersectOperator`, `MinusOperator`) rather than rewriting them into semi/anti-joins.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.merge",
+      "support": "full",
+      "name": "Nested UNION Merging & Branch Filter/Projection Pushdown",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotQueryRuleSets.java:PRUNE_RULES",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotQueryRuleSets.java:BASIC_RULES"
+      ],
+      "summary": "`UnionMergeRule` flattens nested `UNION ALL` trees; `FilterSetOpTransposeRule` and `ProjectSetOpTransposeRule` push filters and projections into all set-op branches.",
+      "conditions": "Multi-stage engine.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.agg-pushdown",
+      "support": "full",
+      "name": "Aggregate & Projection Pushdown into UNION ALL Branches",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotAggregateUnionTransposeRule.java:PinotAggregateUnionTransposeRule",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotQueryRuleSets.java:BASIC_RULES"
+      ],
+      "summary": "`PinotAggregateUnionTransposeRule` (default-on) pushes `Aggregate` into every `UNION ALL` branch so each branch pre-aggregates before the union's exchange, minimizing shuffle volume; `ProjectSetOpTransposeRule` pushes projections into branches.",
+      "conditions": "Multi-stage engine.",
+      "default": "always",
+      "example": "-- before\nSELECT k, SUM(v) FROM (SELECT k, v FROM t1 UNION ALL SELECT k, v FROM t2) GROUP BY k\n-- after\nAgg(UnionAll(Agg(t1), Agg(t2)))  (pre-aggregated before union exchange)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.merge",
+      "support": "partial",
+      "name": "Calcite ProjectToLogicalProjectAndWindow Grouping & Window Split",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotQueryRuleSets.java:BASIC_RULES",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotWindowSplitRule.java:PinotWindowSplitRule",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotWindowExchangeNodeInsertRule.java:PinotWindowExchangeNodeInsertRule"
+      ],
+      "summary": "Calcite's `ProjectToLogicalProjectAndWindowRule` groups window calls with identical partition/order/frame specs into a single `Window.Group` (sharing one sort/exchange), while `PinotWindowSplitRule` splits distinct `Window.Group`s into separate `WindowAggregateOperator` stages.",
+      "conditions": "Multi-stage engine; only identical window specs share a sort/exchange.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.topn",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Pinot does not rewrite `ROW_NUMBER()/RANK() ... WHERE rn <= K` into a dedicated Top-N / deduplication operator.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.to-agg",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Pinot does not rewrite window functions into aggregate + join plans or vice versa.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.prune",
+      "support": "full",
+      "name": "Unused Window Column Pruning",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotQueryRuleSets.java:BASIC_RULES"
+      ],
+      "summary": "`ProjectWindowTransposeRule` pushes projections through `Window` nodes to prune unused input columns and unused window outputs.",
+      "conditions": "Multi-stage engine.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.index-scan",
+      "support": "full",
+      "name": "Multi-Index Leaf Filter Selection (Sorted, Inverted, BSI Range, FST, Text, JSON, H3, Vector)",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/plan/FilterPlanNode.java:constructPhysicalOperator",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/filter/FilterOperatorUtils.java:getLeafFilterOperator"
+      ],
+      "summary": "Automatically selects the best available per-column index on each segment: `SortedIndexBasedFilterOperator` (O(log D) binary search \u2192 docId range), `InvertedIndexFilterOperator`, `RangeIndexBasedFilterOperator` (BSI/range), `Fst`/`IFST`, `TextMatchFilterOperator`, `JsonMatchFilterOperator`, `H3IndexFilterOperator`, `VectorSimilarityFilterOperator`, falling back to `ScanBasedFilterOperator`.",
+      "conditions": "Per-segment index availability and `isIndexUseAllowed` query options (`skipIndexes`).",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.index-only",
+      "support": "full",
+      "name": "Non-Scan Dictionary/Metadata Aggregation, Fast Filtered Count & Index-Only Distinct",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/plan/AggregationPlanNode.java:buildNonFilteredAggOperator",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/query/FastFilteredCountOperator.java:FastFilteredCountOperator",
+        "pinot-core/src/main/java/org/apache/pinot/core/plan/DistinctPlanNode.java:run",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/transform/function/JsonExtractIndexTransformFunction.java:JsonExtractIndexTransformFunction"
+      ],
+      "summary": "Answers aggregations from dictionary/metadata (`NonScanBasedAggregationOperator`), filtered `COUNT(*)` from bitmap cardinality (`FastFilteredCountOperator`), `DISTINCT` from dictionaries/inverted/JSON indexes (`DictionaryBasedDistinctOperator`, `InvertedIndexDistinctOperator`, `JsonIndexDistinctOperator`), and JSON extraction via `JsonExtractIndexTransformFunction` without touching forward indexes.",
+      "conditions": "Index/dictionary availability; `useIndexBasedDistinctOperator` opt-in for inverted/JSON distinct.",
+      "default": "always (agg/dict-distinct/fast-count); opt-in for inverted/JSON distinct",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.bitmap",
+      "support": "full",
+      "name": "Roaring Bitmap AND/OR/NOT Intersection & Union",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/filter/AndFilterOperator.java:getBitmaps",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/filter/OrFilterOperator.java:OrFilterOperator",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/filter/BitmapCollection.java:BitmapCollection"
+      ],
+      "summary": "Combines Roaring bitmaps produced by inverted, sorted, range, JSON, text, H3, and null-value indexes using `BufferFastAggregation.and` / `or` / `andCardinality` (including 3-valued NULL bitmap propagation when `nullHandlingEnabled=true`).",
+      "conditions": "All bitmap-capable filter operators.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.skip-scan",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Pinot does not implement loose/skip index scans over composite B-trees (Pinot indexes are single-column columnar structures plus Star-Tree).",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.icp",
+      "support": "full",
+      "name": "Index-Level Predicate Pushdown & Dictionary-Id Predicate Evaluation",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/filter/predicate/PredicateEvaluatorProvider.java:getPredicateEvaluator",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/filter/ScanBasedFilterOperator.java:ScanBasedFilterOperator"
+      ],
+      "summary": "Evaluates predicates directly inside the segment storage layer against dictionary IDs, sorted ranges, inverted/range/FST/JSON/text/vector indexes before any row projection or decoding occurs.",
+      "conditions": "Always active for all pushed-down predicates.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.partition-prune",
+      "support": "full",
+      "name": "Broker & Server Partition Pruning (Single & Multi-Column)",
+      "where": [
+        "pinot-broker/src/main/java/org/apache/pinot/broker/routing/segmentpruner/SinglePartitionColumnSegmentPruner.java:SinglePartitionColumnSegmentPruner",
+        "pinot-broker/src/main/java/org/apache/pinot/broker/routing/segmentpruner/MultiPartitionColumnsSegmentPruner.java:MultiPartitionColumnsSegmentPruner",
+        "pinot-core/src/main/java/org/apache/pinot/core/query/pruner/ColumnValueSegmentPruner.java:pruneEqPredicate"
+      ],
+      "summary": "Prunes segments at both broker routing time (using ZK partition metadata) and server execution time (using segment metadata) for `EQ` and `IN` predicates on partitioned columns (including nested `AND`/`OR` filters).",
+      "conditions": "Table configured with `segmentPartitionConfig`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.zonemap",
+      "support": "full",
+      "name": "Segment-Level Min/Max Zone-Map & Time-Interval Pruning",
+      "where": [
+        "pinot-broker/src/main/java/org/apache/pinot/broker/routing/segmentpruner/TimeSegmentPruner.java:TimeSegmentPruner",
+        "pinot-broker/src/main/java/org/apache/pinot/broker/routing/segmentpruner/interval/IntervalTree.java:IntervalTree",
+        "pinot-core/src/main/java/org/apache/pinot/core/query/pruner/ColumnValueSegmentPruner.java:ColumnValueSegmentPruner"
+      ],
+      "summary": "Broker `TimeSegmentPruner` indexes segment `[startTime, endTime]` bounds in an `IntervalTree` for O(log S + K) time pruning; server `ColumnValueSegmentPruner` prunes segments on any column's `[minValue, maxValue]` metadata for `EQ`, `IN`, and `RANGE` predicates.",
+      "conditions": "Min/max metadata enabled (default-on for segments); broker time pruner enabled via routing config.",
+      "default": "always",
+      "example": "-- Segment S1 has ts in [100, 200], S2 has ts in [300, 400]\nSELECT COUNT(*) FROM events WHERE ts >= 350\n-- TimeSegmentPruner / ColumnValueSegmentPruner prunes S1 before scan",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.sample",
+      "support": "partial",
+      "name": "Segment-Level Table Sampling (TableSampler)",
+      "where": [
+        "pinot-broker/src/main/java/org/apache/pinot/broker/routing/tablesampler/TableSampler.java:TableSampler",
+        "pinot-broker/src/main/java/org/apache/pinot/broker/routing/tablesampler/FirstNSegmentsTableSampler.java:FirstNSegmentsTableSampler",
+        "pinot-query-planner/src/main/java/org/apache/pinot/query/routing/WorkerManager.java:getSegments"
+      ],
+      "summary": "Supports pluggable broker-side segment sampling (`TableSampler`, e.g., `FirstNSegmentsTableSampler`) selected via `samplerName` query option, plus approximate sketch aggregations (`DISTINCTCOUNTHLL`, `TDIGEST`, `THETASKETCH`); does not implement standard SQL `TABLESAMPLE BERNOULLI/SYSTEM` row sampling.",
+      "conditions": "Configured table samplers invoked via query option.",
+      "default": "config: samplerName query option",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.mv-rewrite",
+      "support": "full",
+      "name": "Materialized View Subsumption & Sketch-Merge Query Rewrite",
+      "where": [
+        "pinot-materialized-view/src/main/java/org/apache/pinot/materializedview/rewrite/MaterializedViewQueryRewriteEngine.java:MaterializedViewQueryRewriteEngine",
+        "pinot-materialized-view/src/main/java/org/apache/pinot/materializedview/rewrite/strategy/ExactSubsumptionStrategy.java:ExactSubsumptionStrategy",
+        "pinot-materialized-view/src/main/java/org/apache/pinot/materializedview/rewrite/strategy/ScanSubsumptionStrategy.java:ScanSubsumptionStrategy",
+        "pinot-materialized-view/src/main/java/org/apache/pinot/materializedview/rewrite/strategy/AggregationSubsumptionStrategy.java:AggregationSubsumptionStrategy",
+        "pinot-materialized-view/src/main/java/org/apache/pinot/materializedview/rewrite/equivalence/SketchMergeEquivalence.java:SketchMergeEquivalence"
+      ],
+      "summary": "Broker-side `MaterializedViewQueryRewriteEngine` transparently matches queries against materialized views via `Exact`, `Scan`, and `Aggregation` subsumption strategies, rolling up finer-granularity MVs using `PassthroughEquivalence` (e.g. `COUNT` \u2192 `SUM`) and `SketchMergeEquivalence` (e.g. `DISTINCTCOUNT` \u2192 raw HLL/Theta sketch merge).",
+      "conditions": "Materialized views defined and enabled in ZK metadata cache.",
+      "default": "config: materialized view rewrite enabled",
+      "example": "-- MV stores hourly (ts_hour, country, SUM(rev) AS rev_sum, COUNT(*) AS cnt)\n-- User query: SELECT country, SUM(rev), COUNT(*) FROM sales GROUP BY country\n-- Rewritten:  SELECT country, SUM(rev_sum), SUM(cnt) FROM sales_hourly_mv GROUP BY country",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.subplan-reuse",
+      "support": "full",
+      "name": "Multi-Stage Equivalent Sub-Plan Spooling",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/query/planner/logical/EquivalentStagesFinder.java:EquivalentStagesFinder",
+        "pinot-query-planner/src/main/java/org/apache/pinot/query/planner/logical/EquivalentStagesReplacer.java:EquivalentStagesReplacer",
+        "pinot-query-planner/src/main/java/org/apache/pinot/query/planner/logical/SpoolDeadlockGuard.java:SpoolDeadlockGuard"
+      ],
+      "summary": "Detects equivalent stage DAGs within a multi-stage query and replaces duplicate stages with a single shared spool stage broadcasting to all consumers, guarded against pipeline deadlocks by `SpoolDeadlockGuard`.",
+      "conditions": "Multi-stage engine (default planner path); requires deadlock-safe consumer topology.",
+      "default": "config: pinot.broker.mse.spools.mode / useSpools",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.result-cache",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Pinot does not include a built-in broker or server query result cache.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.plan-cache",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Pinot compiles and optimizes each query fresh per request without a prepared query plan cache (though `PinotRexExecutor` caches compiled cast templates and `MaterializedViewMetadataCache` caches compiled MV definitions).",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.partial",
+      "support": "full",
+      "name": "Watermark-Split Materialized View Execution (MV + Fresh Base Table)",
+      "where": [
+        "pinot-materialized-view/src/main/java/org/apache/pinot/materializedview/rewrite/ExecutionMode.java:SPLIT_REWRITE",
+        "pinot-materialized-view/src/main/java/org/apache/pinot/materializedview/handler/MaterializedViewSplitDispatcher.java:MaterializedViewSplitDispatcher"
+      ],
+      "summary": "When a materialized view only covers historical partitions (`ts < watermarkMs`), `ExecutionMode.SPLIT_REWRITE` and `MaterializedViewSplitDispatcher` split execution into a historical MV query (`ts < watermarkMs`) plus a residual real-time base-table query (`ts >= watermarkMs`) and merge their results on the broker.",
+      "conditions": "Materialized view with time-partitioned watermark lag.",
+      "default": "config: materialized view rewrite enabled",
+      "example": "-- MV materialized up to watermark T0; query spans [T0 - 7d, now]\n-- Split 1 (MV):   SELECT country, SUM(rev_sum) FROM mv WHERE ts < T0 GROUP BY country\n-- Split 2 (Base): SELECT country, SUM(rev)     FROM base WHERE ts >= T0 GROUP BY country\n-- Broker merges both partial results",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.semi-naive",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Pinot does not support recursive CTEs (`WITH RECURSIVE`).",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.pred-pushdown",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Pinot does not support recursive CTEs (`WITH RECURSIVE`).",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.magic-sets",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Pinot does not support recursive CTEs (`WITH RECURSIVE`).",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.reach",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Pinot does not support recursive CTEs (`WITH RECURSIVE`).",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.direction",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Pinot does not support recursive CTEs (`WITH RECURSIVE`).",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.unroll",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Pinot does not support recursive CTEs (`WITH RECURSIVE`).",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.cycle-elide",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Pinot does not support recursive CTEs (`WITH RECURSIVE`).",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.using-key",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Pinot does not support recursive CTEs (`WITH RECURSIVE`).",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.late-mat",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Pinot does not support recursive CTEs (`WITH RECURSIVE`).",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.distinct",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Pinot does not support recursive CTEs (`WITH RECURSIVE`).",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.anchor",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Pinot is a columnar OLAP/relational engine without a graph query planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.expand-order",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Pinot is a columnar OLAP/relational engine without a graph query planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.expand-into",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Pinot is a columnar OLAP/relational engine without a graph query planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.varlength-prune",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Pinot is a columnar OLAP/relational engine without a graph query planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.shortest-path",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Pinot is a columnar OLAP/relational engine without a graph query planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.label-infer",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Pinot is a columnar OLAP/relational engine without a graph query planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.rel-uniqueness",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Pinot is a columnar OLAP/relational engine without a graph query planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.count-store",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Pinot is a columnar OLAP/relational engine without a graph query planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.optional-elim",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Pinot is a columnar OLAP/relational engine without a graph query planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.eager",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Pinot is a columnar OLAP/relational engine without a graph query planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.triadic",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Pinot is a columnar OLAP/relational engine without a graph query planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.filter-into-expand",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Pinot is a columnar OLAP/relational engine without a graph query planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.matrix-traverse",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Pinot is a columnar OLAP/relational engine without a graph query planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.or-leaf",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Pinot is a columnar OLAP/relational engine without a graph query planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.cartesian-to-join",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Pinot is a columnar OLAP/relational engine without a graph query planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.ordered",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Pinot is a columnar OLAP/relational engine without a graph query planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.cypher-to-sql",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Pinot is a columnar OLAP/relational engine without a graph query planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.changelog-infer",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Pinot executes bounded snapshot OLAP queries (even over real-time Kafka-ingested tables), not continuous streaming queries.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.upsert-key",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Pinot handles real-time upserts at ingestion via `validDocIds` bitmaps rather than streaming changelog-normalize operators.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.minibatch",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Pinot executes bounded OLAP queries, not continuous mini-batch streaming plans.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.local-global",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Pinot's two-phase aggregation is batch/OLAP (`agg.two-phase`), not continuous streaming local-global aggregation.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.split-distinct",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable to Pinot's bounded OLAP query engine.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.window-agg",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Pinot does not have continuous streaming window TVF slicing/pane sharing.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.window-join",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Pinot does not have continuous streaming interval/window joins (its `ASOF JOIN` is a bounded batch/OLAP join).",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.temporal-join",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Pinot's `LookupJoinOperator` is a bounded OLAP dimension-table lookup, not a versioned streaming temporal join.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.dedup",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Pinot deduplicates at ingestion time rather than via streaming `ROW_NUMBER` dedup operators.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.topn",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Pinot does not have continuous streaming Top-N state operators.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.watermark-pushdown",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Pinot does not execute continuous watermark-driven streaming queries.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.state-ttl",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Pinot does not maintain continuous streaming operator state with TTL.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.multi-join",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Pinot does not have continuous streaming multi-way delta joins.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.subplan-reuse",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Pinot executes single-statement OLAP queries (multi-stage sub-plan reuse is covered under `mat.subplan-reuse`).",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.async-lookup",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Pinot's `LookupJoinOperator` performs synchronous in-memory local table lookups.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.incremental",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Pinot does not perform continuous streaming incremental view maintenance (MVs refresh via scheduled Minion tasks + `SPLIT_REWRITE`).",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.histograms",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Pinot does not maintain planner-side histograms or MCV lists for cost-based cardinality estimation (only per-segment min/max, cardinality, and totalDocs metadata).",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.extended-stats",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Pinot does not maintain multi-column correlation statistics or functional dependency catalogs for the query planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.feedback",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Pinot does not persist or feed back runtime cardinality statistics across queries.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.framework",
+      "support": "full",
+      "name": "Multi-Phase Calcite HepPlanner + Physical Optimizer V2 + V1 Filter Pipeline",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/query/QueryEnvironment.java:getOptProgram",
+        "pinot-query-planner/src/main/java/org/apache/pinot/query/planner/physical/v2/opt/PhysicalOptRuleSet.java:create",
+        "pinot-core/src/main/java/org/apache/pinot/core/query/optimizer/QueryOptimizer.java:QueryOptimizer"
+      ],
+      "summary": "Combines an ordered V1 `QueryOptimizer` pipeline, a multi-phase Calcite `HepPlanner` (`BASIC` \u2192 `FILTER_PUSHDOWN` \u2192 `PROJECT_PUSHDOWN` \u2192 `FILTER_PUSHDOWN` \u2192 `PRUNE` \u2192 `POST_LOGICAL` with pluggable `RuleSetCustomizer` SPI and per-query `usePlannerRules`/`skipPlannerRules`), and a post-order `PhysicalOptRuleSet` for V2 physical planning.",
+      "conditions": "Rule-based heuristic framework (no Volcano/Cascades cost-based memo search).",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.metadata",
+      "support": "full",
+      "name": "Calcite RelMetadata & Pinot Distribution/Collation/Partition Metadata",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotRelDistributionTraitRule.java:PinotRelDistributionTraitRule",
+        "pinot-query-planner/src/main/java/org/apache/pinot/query/planner/physical/v2/PinotDataDistribution.java:PinotDataDistribution",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotImplicitTableHintRule.java:PinotImplicitTableHintRule"
+      ],
+      "summary": "Uses Calcite metadata (`RelMdPredicates`, `RelMdUniqueKeys`, `RelMdCollation`) for constant key removal, aggregate/sort elimination, and transitive predicates, plus Pinot's own `PinotDataDistribution` / Helix partition metadata for shuffle elimination.",
+      "conditions": "Multi-stage engine.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.proof",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Pinot does not use a proof assistant or formal verification for query rewrites.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.dict-filter",
+      "support": "full",
+      "name": "Dictionary-Encoded Predicate Evaluation on Integer DictIds",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/filter/predicate/PredicateEvaluatorProvider.java:getPredicateEvaluator",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/filter/ScanBasedFilterOperator.java:ScanBasedFilterOperator"
+      ],
+      "summary": "Pre-evaluates `EQ`, `NOT_EQ`, `IN`, `NOT_IN`, `RANGE`, `REGEXP_LIKE`, and dictionary-level `TEXT_MATCH` predicates directly against the segment dictionary to obtain matching `int` dictionary IDs (or contiguous dictId ranges for sorted dictionaries), then compares only integer codes during scan or index lookup.",
+      "conditions": "Dictionary-encoded columns (default in Pinot); immediately folds to `AlwaysTrue`/`AlwaysFalse` if no dictionary entries match.",
+      "default": "always",
+      "example": "-- WHERE country = 'US' (dictId=42)\n-- PredicateEvaluator resolves 'US' -> dictId 42 once per segment\n-- Scan/Index compares int codes (dictId == 42) without decoding strings",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.dict-agg",
+      "support": "full",
+      "name": "Dictionary-Id Group-By & Non-Scan Dictionary Aggregation",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/query/aggregation/groupby/DictionaryBasedGroupKeyGenerator.java:DictionaryBasedGroupKeyGenerator",
+        "pinot-core/src/main/java/org/apache/pinot/core/plan/AggregationPlanNode.java:DICTIONARY_BASED_FUNCTIONS",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/query/NonScanBasedAggregationOperator.java:NonScanBasedAggregationOperator"
+      ],
+      "summary": "`DictionaryBasedGroupKeyGenerator` packs dictionary IDs of group-by columns into direct array indices (`<10K` cardinality product), `int`, `long`, or `int[]` keys\u2014decoding strings/values only when emitting final groups. `AggregationPlanNode` also answers 27+ `MIN`/`MAX`/`DISTINCTCOUNT*` functions directly from the dictionary.",
+      "conditions": "All group-by expressions must be dictionary-encoded columns (with optional reserved null dictId when null handling is enabled).",
+      "default": "always",
+      "example": "-- SELECT region, device, SUM(rev) FROM events GROUP BY region, device\n-- Dict cardinalities: 10 x 50 = 500 (< 10K)\n-- Group key = regionDictId * 50 + deviceDictId (direct array indexing, 0 hashing)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.global-dict",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Pinot dictionaries are strictly per-segment (local); Pinot does not maintain table-wide global dictionaries across segments or join/shuffle boundaries.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.rle-exec",
+      "support": "partial",
+      "name": "Constant-Column / Same-Value Forward & Sorted Index Execution",
+      "where": [
+        "pinot-segment-local/src/main/java/org/apache/pinot/segment/local/segment/creator/impl/SameValueForwardIndexCreator.java:SameValueForwardIndexCreator",
+        "pinot-segment-local/src/main/java/org/apache/pinot/segment/local/segment/index/readers/constant/ConstantSortedIndexReader.java:ConstantSortedIndexReader"
+      ],
+      "summary": "Pinot represents single-value (constant) columns with zero-storage `ConstantSortedIndexReader` / `SameValueForwardIndexCreator` and sorted columns as `(startDocId, endDocId)` runs in `SortedIndexReaderImpl`, but does not execute general RLE-compressed chunks without expanding to flat doc-id arrays.",
+      "conditions": "Constant or physically sorted dictionary-encoded columns.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.bitpacked-simd",
+      "support": "partial",
+      "name": "Bit-Packed Fixed-Bit Forward Indexes (No SIMD Vector API)",
+      "where": [
+        "pinot-segment-local/src/main/java/org/apache/pinot/segment/local/segment/index/readers/forward/FixedBitSVForwardIndexReaderV2.java:FixedBitSVForwardIndexReaderV2",
+        "pinot-segment-local/src/main/java/org/apache/pinot/segment/local/segment/index/readers/forward/FixedBitMVForwardIndexReader.java:FixedBitMVForwardIndexReader"
+      ],
+      "summary": "Stores dictionary IDs in tight bit-packed arrays (`FixedBitSVForwardIndexReaderV2` using `PinotBitUnpackingUtils`) with batch unpacking into `int[]` buffers, but does not use hardware SIMD / Java Vector API instructions for predicate evaluation.",
+      "conditions": "Dictionary-encoded columns.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.late-decode",
+      "support": "full",
+      "name": "Lazy Column Projection, On-Demand Block Decoding & Two-Pass Order-By",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/ProjectionOperator.java:ProjectionOperator",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/docvalsets/ProjectionBlockValSet.java:ProjectionBlockValSet",
+        "pinot-core/src/main/java/org/apache/pinot/core/common/DataBlockCache.java:DataBlockCache",
+        "pinot-core/src/main/java/org/apache/pinot/core/plan/SelectionPlanNode.java:run"
+      ],
+      "summary": "`ProjectionBlockValSet` + `DataBlockCache` lazily read and decode column values only for docIds surviving `FilterPlanNode` (and only when an operator requests dictIds vs decoded values); `SelectionPlanNode` further defers projecting non-order-by columns until after top-K docIds are selected.",
+      "conditions": "Always active in single-stage and MSE leaf-stage execution.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.prewhere-stage",
+      "support": "full",
+      "name": "Multi-Tier Filter Ordering & Streaming/Eager AND Restriction Pushdown",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/filter/FilterOperatorUtils.java:reorderAndFilterChildOperators",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/docidsets/AndRestrictionPushdown.java:AndRestrictionPushdown",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/docidsets/AndDocIdSet.java:AndDocIdSet"
+      ],
+      "summary": "Stages `AND` filter evaluation by cost tier (Sorted \u2192 Inverted/Bitmap \u2192 Range/Text/JSON/H3 \u2192 SV Scan \u2192 MV Scan \u2192 Expression) and pushes matched doc-id sets from cheap index filters down into scan and composite children (`AndRestrictionPushdown` `EAGER` or lazy `STREAMING` chunks for `LIMIT`).",
+      "conditions": "Always reorders `AND` filters; `AndRestrictionPushdown` strategy resolved per query.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.bloom-skip",
+      "support": "full",
+      "name": "Segment-Level Bloom Filter Pruning with Async Prefetch",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/query/pruner/BloomFilterSegmentPruner.java:BloomFilterSegmentPruner",
+        "pinot-segment-local/src/main/java/org/apache/pinot/segment/local/segment/index/readers/bloom/OffHeapGuavaBloomFilterReader.java:OffHeapGuavaBloomFilterReader",
+        "pinot-core/src/main/java/org/apache/pinot/core/query/prefetch/DefaultFetchPlanner.java:planFetchForPruning"
+      ],
+      "summary": "`BloomFilterSegmentPruner` skips entire segments on `EQ` and bounded `IN` predicates using on-heap/off-heap Guava Bloom filters (after metadata min/max pruning), with optional async prefetching (`enablePrefetch`) from tiered/remote storage.",
+      "conditions": "Columns configured with `bloomFilterColumns`; `IN` list size within `inPredicatePreCreationLimit`.",
+      "default": "always (when bloom index configured)",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.bitmap-index",
+      "support": "full",
+      "name": "Roaring Bitmap Inverted, Range, Null & Upsert Index Evaluation",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/filter/BitmapBasedFilterOperator.java:BitmapBasedFilterOperator",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/filter/InvertedIndexFilterOperator.java:InvertedIndexFilterOperator",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/filter/AndFilterOperator.java:getBitmaps"
+      ],
+      "summary": "Per-dictionary-value Roaring bitmaps (`ImmutableRoaringBitmap`), bit-sliced range bitmaps, null-value bitmaps, and upsert valid-doc bitmaps are intersected/unioned directly via `BufferFastAggregation` and short-circuit `COUNT(*)` via `andCardinality`.",
+      "conditions": "Columns with inverted, range, JSON, text, H3, or null-value indexes.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.inverted-skip",
+      "support": "full",
+      "name": "Inverted Posting-List & Lucene/Native Full-Text Index Filtering",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/filter/InvertedIndexFilterOperator.java:InvertedIndexFilterOperator",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/filter/TextMatchFilterOperator.java:TextMatchFilterOperator",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/filter/predicate/TextMatchDictIdPredicateEvaluatorFactory.java:TextMatchDictIdPredicateEvaluatorFactory"
+      ],
+      "summary": "Evaluates `EQ`, `IN`, `NOT_EQ`, `NOT_IN`, and dictionary-resolved `REGEXP_LIKE`/`TEXT_MATCH` via inverted Roaring posting lists, and full-text `TEXT_MATCH` via single-column, multi-column, or dictionary-level Lucene/native text indexes.",
+      "conditions": "Columns configured with inverted or text indexes.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.bkd-range-skip",
+      "support": "full",
+      "name": "Bit-Sliced (BSI) & Range-Encoded Bitmap Index Filtering",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/filter/RangeIndexBasedFilterOperator.java:RangeIndexBasedFilterOperator",
+        "pinot-segment-local/src/main/java/org/apache/pinot/segment/local/segment/index/readers/BitSlicedRangeIndexReader.java:BitSlicedRangeIndexReader",
+        "pinot-segment-local/src/main/java/org/apache/pinot/segment/local/segment/index/readers/RangeIndexReaderImpl.java:RangeIndexReaderImpl"
+      ],
+      "summary": "Accelerates numeric, timestamp, and dictionary-id range predicates (`<`, `<=`, `>`, `>=`, `BETWEEN`) using Roaring `RangeBitmap` Bit-Sliced Indexes (v2 `BitSlicedRangeIndexReader`, exact without post-scan) or bucketed range bitmaps (v1 `RangeIndexReaderImpl`, with partial-bucket scan refinement).",
+      "conditions": "Columns configured with `rangeIndexColumns` (works on both dictionary-encoded and raw numeric columns).",
+      "default": "always (when range index configured)",
+      "example": "-- WHERE price BETWEEN 100 AND 250  (with v2 BSI range index)\n-- BitSlicedRangeIndexReader computes exact ImmutableRoaringBitmap via bitwise ops\n-- Zero forward-index rows scanned",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.fst-prefix-skip",
+      "support": "full",
+      "name": "FST & Case-Insensitive IFST Automaton Index for REGEXP_LIKE",
+      "where": [
+        "pinot-segment-local/src/main/java/org/apache/pinot/segment/local/segment/index/fst/FstIndexType.java:FstIndexType",
+        "pinot-segment-local/src/main/java/org/apache/pinot/segment/local/segment/index/fst/IFSTIndexType.java:IFSTIndexType",
+        "pinot-segment-local/src/main/java/org/apache/pinot/segment/local/segment/index/readers/LuceneIFSTIndexReader.java:LuceneIFSTIndexReader",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/filter/predicate/PredicateEvaluatorProvider.java:getPredicateEvaluator"
+      ],
+      "summary": "Traverses a Lucene/native Finite State Transducer (`FST` or case-insensitive `IFST`) over the column dictionary to find matching `dictId`s for `REGEXP_LIKE` (prefix, wildcard, regex) in sub-linear time, then resolves docIds via sorted/inverted index or scan.",
+      "conditions": "Dictionary-encoded `STRING` columns configured with `fstIndex` or `ifstIndex`.",
+      "default": "always (when FST/IFST index configured)",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.page-index-prune",
+      "support": "partial",
+      "name": "Segment-Level Min/Max Metadata Pruning (No Intra-Segment Chunk Min/Max)",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/query/pruner/ColumnValueSegmentPruner.java:ColumnValueSegmentPruner",
+        "pinot-segment-local/src/main/java/org/apache/pinot/segment/local/segment/index/readers/forward/BaseChunkForwardIndexReader.java:BaseChunkForwardIndexReader"
+      ],
+      "summary": "Pinot prunes whole segments using per-column `[minValue, maxValue]` metadata (`ColumnValueSegmentPruner`) and skips forward-index chunks via docId random access when driven by bitmap indexes, but raw forward-index chunks do not carry per-chunk min/max page indexes for scan skipping.",
+      "conditions": "Segment granularity only.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.shard-segment-prune",
+      "support": "full",
+      "name": "Broker-Level Time, Partition & Empty-Segment Metadata Pruning",
+      "where": [
+        "pinot-broker/src/main/java/org/apache/pinot/broker/routing/segmentpruner/TimeSegmentPruner.java:TimeSegmentPruner",
+        "pinot-broker/src/main/java/org/apache/pinot/broker/routing/segmentpruner/SinglePartitionColumnSegmentPruner.java:SinglePartitionColumnSegmentPruner",
+        "pinot-broker/src/main/java/org/apache/pinot/broker/routing/segmentpruner/MultiPartitionColumnsSegmentPruner.java:MultiPartitionColumnsSegmentPruner",
+        "pinot-broker/src/main/java/org/apache/pinot/broker/routing/segmentpruner/EmptySegmentPruner.java:EmptySegmentPruner"
+      ],
+      "summary": "Prunes segments on the broker *before* scattering requests to servers using ZooKeeper segment metadata: time intervals (`IntervalTree`), single/multi-column partition IDs, and zero-doc empty segments (also integrated into MSE `LeafStageWorkerAssignmentRule` via `useBrokerPruning`).",
+      "conditions": "Configured in table `routing.segmentPrunerTypes` (empty pruner always active).",
+      "default": "always (empty); config: routing.segmentPrunerTypes (time, partition)",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.delete-vector-push",
+      "support": "full",
+      "name": "Upsert Valid-DocIds & Soft-Delete Bitmap Pushdown",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/plan/FilterPlanNode.java:run",
+        "pinot-segment-local/src/main/java/org/apache/pinot/segment/local/upsert/BasePartitionUpsertMetadataManager.java:BasePartitionUpsertMetadataManager",
+        "pinot-segment-local/src/main/java/org/apache/pinot/segment/local/upsert/ConcurrentMapPartitionUpsertMetadataManagerForConsistentDeletes.java:ConcurrentMapPartitionUpsertMetadataManagerForConsistentDeletes"
+      ],
+      "summary": "Captures a consistent snapshot of the segment's live `validDocIds` Roaring bitmap (`_segmentContext.getDocIdsSnapshot()`) and pushes it directly into `FilterPlanNode` (ANDed with user filters, and pushed as `_requiredVectorDocIds` into filter-aware vector ANN candidate generation).",
+      "conditions": "Tables with Upsert or soft-delete (`deletedKeysTTL`) enabled.",
+      "default": "always (on upsert tables)",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.sort-key-prefix",
+      "support": "full",
+      "name": "Sorted-Column O(log D) Range Scan & Order-Preserving Selection",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/filter/SortedIndexBasedFilterOperator.java:SortedIndexBasedFilterOperator",
+        "pinot-segment-local/src/main/java/org/apache/pinot/segment/local/segment/index/readers/sorted/SortedIndexReaderImpl.java:SortedIndexReaderImpl",
+        "pinot-core/src/main/java/org/apache/pinot/core/plan/SelectionPlanNode.java:getSortedColumnsPrefix"
+      ],
+      "summary": "Physically sorted dictionary-encoded columns store contiguous `[startDocId, endDocId]` ranges per dictId (`SortedIndexReaderImpl`), turning `EQ`/`IN`/`RANGE` predicates into instant `SortedDocIdSet` range scans (`HIGH_PRIORITY`) and eliminating sorts in `SelectionPlanNode`.",
+      "conditions": "Table `indexingConfig.sortedColumn` (one primary sorted column per segment).",
+      "default": "always (when sortedColumn configured)",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.rollup-rewrite",
+      "support": "full",
+      "name": "Ingestion Metric Rollup, Star-Tree & Materialized View Rollup Routing",
+      "where": [
+        "pinot-segment-local/src/main/java/org/apache/pinot/segment/local/indexsegment/mutable/MutableSegmentImpl.java:MutableSegmentImpl",
+        "pinot-core/src/main/java/org/apache/pinot/core/startree/StarTreeUtils.java:StarTreeUtils",
+        "pinot-materialized-view/src/main/java/org/apache/pinot/materializedview/rewrite/strategy/AggregationSubsumptionStrategy.java:AggregationSubsumptionStrategy"
+      ],
+      "summary": "Supports ingestion-time metric rollup (`aggregateMetrics=true` in real-time segments), per-segment Star-Tree pre-aggregated documents, and transparent broker-level routing to coarser/finer materialized views via `AggregationSubsumptionStrategy`.",
+      "conditions": "Configured via `aggregateMetrics`, `starTreeIndexConfigs`, or materialized view definitions.",
+      "default": "config: aggregateMetrics / starTreeIndexConfigs / MVs",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.star-tree",
+      "support": "full",
+      "name": "Star-Tree V2 Multi-Dimensional Pre-Aggregation Traversal",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/startree/StarTreeUtils.java:StarTreeUtils",
+        "pinot-core/src/main/java/org/apache/pinot/core/startree/operator/StarTreeFilterOperator.java:StarTreeFilterOperator",
+        "pinot-core/src/main/java/org/apache/pinot/core/startree/executor/StarTreeAggregationExecutor.java:StarTreeAggregationExecutor",
+        "pinot-core/src/main/java/org/apache/pinot/core/startree/executor/StarTreeGroupByExecutor.java:StarTreeGroupByExecutor",
+        "pinot-core/src/main/java/org/apache/pinot/core/plan/AggregationPlanNode.java:buildNonFilteredAggOperator"
+      ],
+      "summary": "Priority-1 execution path in `AggregationPlanNode` and `GroupByPlanNode` (including filtered aggregations): traverses pre-aggregated Star-Tree V2 nodes matching query dimensions and `EQ`/`IN`/`RANGE` predicates, reading pre-computed metric rollups (`StarTreePreAggregatedBlockValSet`) in bounded latency.",
+      "conditions": "Segment has a `StarTreeV2` covering all query filter/group-by dimensions and aggregation function-column pairs; can be bypassed via `skipStarTree=true`.",
+      "default": "always (when Star-Tree index configured)",
+      "example": "-- Star-Tree configured on dims=[country, device], aggs=[SUM(rev), COUNT(*)]\nSELECT device, SUM(rev) FROM events WHERE country = 'US' GROUP BY device\n-- StarTreeFilterOperator jumps directly to star-node docIds for (country='US', device=*)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.metadata-agg",
+      "support": "full",
+      "name": "Segment Metadata-Only COUNT(*), MIN, MAX & Partial Non-Scan Resolution",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/plan/AggregationPlanNode.java:METADATA_BASED_FUNCTIONS",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/query/NonScanBasedAggregationOperator.java:NonScanBasedAggregationOperator"
+      ],
+      "summary": "Answers `COUNT(*)`, `MIN`, `MAX`, `MINMAXRANGE` directly from `SegmentMetadata.getTotalDocs()` and `DataSourceMetadata.getMinValue()/getMaxValue()` with zero doc scans; even when mixed with scan-only aggregates (e.g., `SELECT COUNT(*), SUM(x)`), resolves eligible functions from metadata so their columns are not scanned.",
+      "conditions": "Filter matches all documents (and no nulls when `nullHandlingEnabled=true`); numeric columns for `MIN`/`MAX`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.topn-early-term",
+      "support": "partial",
+      "name": "Segment-Level Min/Max Top-N Pruning & Bounded Priority Queues",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/query/pruner/SelectionQuerySegmentPruner.java:pruneSelectionOrderBy",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/query/SelectionOrderByOperator.java:SelectionOrderByOperator"
+      ],
+      "summary": "`SelectionQuerySegmentPruner` prunes whole segments that cannot beat the top-K min/max boundary, and `SelectionOrderByOperator` maintains a bounded heap; Pinot does not implement Lucene Block-Max WAND dynamic threshold skipping inside posting lists.",
+      "conditions": "Selection `ORDER BY col LIMIT K` queries.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.index-sort-early-term",
+      "support": "full",
+      "name": "Sorted-Segment Early Termination & Streaming K-Way Merge (ASC & DESC)",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/plan/SelectionPlanNode.java:run",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/ReverseDocIdSetOperator.java:ReverseDocIdSetOperator",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/query/SelectionPartiallyOrderedByLinearOperator.java:SelectionPartiallyOrderedByLinearOperator",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/query/StreamingSelectionOrderByOperator.java:StreamingSelectionOrderByOperator",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/combine/StreamingSelectionOrderByCombineOperator.java:StreamingSelectionOrderByCombineOperator"
+      ],
+      "summary": "When `ORDER BY` matches the segment's sorted column (ASC, or DESC via `ReverseDocIdSetOperator`), `SelectionPlanNode` caps `maxDocsPerCall = min(limit + offset, 10000)` and terminates as soon as `limit + offset` rows are collected; opt-in `StreamingSelectionOrderByCombineOperator` performs lazy k-way merge across sorted segments.",
+      "conditions": "Sorted column without nulls (when null handling is on); DESC reverse scan requires compatible filter operators.",
+      "default": "always (per-segment early term); config: sortedSelectionMergeMode (k-way merge)",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.subcolumn-prune",
+      "support": "full",
+      "name": "OpenStruct Materialized Typed Subcolumns & JSON Index Path Extraction",
+      "where": [
+        "pinot-segment-local/src/main/java/org/apache/pinot/segment/local/segment/creator/impl/openstruct/OpenStructColumnSplitter.java:OpenStructColumnSplitter",
+        "pinot-segment-local/src/main/java/org/apache/pinot/segment/local/segment/index/openstruct/ImmutableOpenStructDataSource.java:ImmutableOpenStructDataSource",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/filter/MapFilterOperator.java:MapFilterOperator",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/filter/JsonMatchFilterOperator.java:JsonMatchFilterOperator",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/transform/function/JsonExtractIndexTransformFunction.java:JsonExtractIndexTransformFunction"
+      ],
+      "summary": "`OpenStructColumnSplitter` splits high-frequency keys of semi-structured/map columns into materialized typed subcolumns with full Pinot indexes (dictionary, inverted, range, metadata agg in `AggregationPlanNode.tryResolveKeyedDataSource`), keeping sparse keys in `OpenStructSparseBlobReader`; JSON columns also support flattened inverted `JsonIndexReader` filtering (`JSON_MATCH`) and index-only path extraction (`JsonExtractIndexTransformFunction`).",
+      "conditions": "Configured via `openStruct` index or `jsonIndexColumns`.",
+      "default": "always (when OpenStruct or JSON index configured)",
+      "example": "-- OpenStruct column 'attrs' materializes key 'env' as a typed subcolumn\nSELECT COUNT(*), MIN(attrs['latency']) FROM events WHERE attrs['env'] = 'prod'\n-- Reads only materialized 'env' & 'latency' subcolumns (sparse blob untouched)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.adaptive-cracking",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Pinot builds indexes statically at segment creation/reload time and does not perform query-driven adaptive indexing or database cracking.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.colocated-shard",
+      "support": "full",
+      "name": "Partition-Aligned Colocated Joins & Single-Phase Leaf Aggregations",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotImplicitTableHintRule.java:PinotImplicitTableHintRule",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotExchangeEliminationRule.java:PinotExchangeEliminationRule",
+        "pinot-query-planner/src/main/java/org/apache/pinot/query/planner/physical/v2/opt/rules/LeafStageWorkerAssignmentRule.java:LeafStageWorkerAssignmentRule",
+        "pinot-query-planner/src/main/java/org/apache/pinot/query/planner/physical/v2/opt/rules/LeafStageAggregateRule.java:LeafStageAggregateRule"
+      ],
+      "summary": "Automatically detects partition alignment across servers (`PinotImplicitTableHintRule` / `LeafStageWorkerAssignmentRule`) or honors `is_colocated_by_join_keys` / `is_partitioned_by_group_by_keys` hints to run colocated joins and single-phase leaf aggregations with zero network shuffle.",
+      "conditions": "Tables partitioned with matching partition function, partition count, and server placement.",
+      "default": "config: inferPartitionHint / usePhysicalOptimizer / hints",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.vector-ann-filter",
+      "support": "full",
+      "name": "Selectivity-Aware Hybrid ANN Vector Search (Pre-Filter, Post-Filter, Exact Scan)",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/filter/VectorSearchStrategy.java:decide",
+        "pinot-core/src/main/java/org/apache/pinot/core/plan/FilterPlanNode.java:wirePreFilterForVectorOperators",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/filter/VectorSimilarityFilterOperator.java:VectorSimilarityFilterOperator",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/filter/ExactVectorScanFilterOperator.java:ExactVectorScanFilterOperator",
+        "pinot-segment-local/src/main/java/org/apache/pinot/segment/local/segment/index/vector/IvfPqVectorIndexCreator.java:IvfPqVectorIndexCreator"
+      ],
+      "summary": "For `AND` predicates combining `VECTOR_SIMILARITY` (HNSW, IVF_FLAT, IVF_PQ) with bitmap-producing metadata filters, `FilterPlanNode.wirePreFilterForVectorOperators` materializes the metadata bitmap and invokes `VectorSearchStrategy.decide`: `< 1%` selectivity \u2192 `FILTER_THEN_ANN` (in-graph pre-filtering) or `EXACT_SCAN` (`< 1000` docs); `> 20%` \u2192 `POST_FILTER_ANN`; middle range \u2192 cost model, with optional exact distance reranking.",
+      "conditions": "Requires `FilterAwareVectorIndexReader` for `FILTER_THEN_ANN` and bitmap-producing metadata sibling filters.",
+      "default": "always",
+      "example": "-- SELECT id FROM docs WHERE category = 'tech' AND VECTOR_SIMILARITY(emb, ARRAY[...], 10)\n-- FilterPlanNode evaluates category='tech' bitmap -> cardinality=400 (<1000)\n-- VectorSearchStrategy selects EXACT_SCAN over 400 docs (or FILTER_THEN_ANN if <1%)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.synthetic-source",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Pinot is purely columnar (no row-oriented `_source` document blob to elide or reconstruct).",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.short-circuit-agg",
+      "support": "full",
+      "name": "Bitmap-Cardinality Fast Filtered COUNT(*) & Text-Index Corpus Stats",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/query/FastFilteredCountOperator.java:FastFilteredCountOperator",
+        "pinot-core/src/main/java/org/apache/pinot/core/plan/AggregationPlanNode.java:canOptimizeFilteredCount",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/filter/AndFilterOperator.java:getNumMatchingDocs"
+      ],
+      "summary": "When a query asks only for `COUNT(*)` and the entire filter tree can produce exact bitmaps (`filterOperator.canOptimizeCount()` \u2014 e.g., sorted, inverted, BSI range, JSON, text, H3, and their `AND`/`OR`/`NOT`), `FastFilteredCountOperator` returns `BufferFastAggregation.andCardinality(...)` directly without iterating docIds or touching forward indexes.",
+      "conditions": "Single `COUNT(*)` aggregation, bitmap-exact filter tree, and no nulls under `nullHandlingEnabled`.",
+      "default": "always",
+      "example": "-- SELECT COUNT(*) FROM events WHERE country = 'US' AND price BETWEEN 10 AND 50\n-- FastFilteredCountOperator: Roaring andCardinality(invBitmap, bsiRangeBitmap)\n-- Zero docId iteration, zero forward-index reads",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.io-coalesce",
+      "support": "partial",
+      "name": "Column & Bloom-Filter Prefetch Planning (`FetchPlanner`)",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/query/prefetch/FetchPlanner.java:FetchPlanner",
+        "pinot-core/src/main/java/org/apache/pinot/core/query/prefetch/DefaultFetchPlanner.java:DefaultFetchPlanner",
+        "pinot-core/src/main/java/org/apache/pinot/core/query/pruner/BloomFilterSegmentPruner.java:prefetch",
+        "pinot-core/src/main/java/org/apache/pinot/core/plan/AcquireReleaseColumnsSegmentPlanNode.java:AcquireReleaseColumnsSegmentPlanNode"
+      ],
+      "summary": "`FetchPlanner` (`DefaultFetchPlanner`) plans per-segment `FetchContext`s to asynchronously prefetch Bloom filters before pruning (`planFetchForPruning`) and query-referenced column indexes before segment execution (`planFetchForProcessing`), especially for tiered/remote storage; does not perform general sub-file byte-range coalescing.",
+      "conditions": "Enabled via `enablePrefetch` query/server option and tiered storage segment loaders.",
+      "default": "config: enablePrefetch",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.bit-sliced-range",
+      "support": "full",
+      "name": "Bit-Sliced Range Index (BSI) Bitmap Evaluation",
+      "where": [
+        "pinot-segment-local/src/main/java/org/apache/pinot/segment/local/segment/index/readers/BitSlicedRangeIndexReader.java:BitSlicedRangeIndexReader",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/filter/RangeIndexBasedFilterOperator.java:RangeIndexBasedFilterOperator"
+      ],
+      "summary": "Encodes numeric column values or dictionary IDs as bit-sliced Roaring bitmaps (`RangeBitmap`), answering arbitrary `<`, `<=`, `>`, `>=`, and `BETWEEN` range predicates via exact bitwise Roaring operations with zero forward-index scanning.",
+      "conditions": "Columns configured with v2 range index (`rangeIndexVersion=2`, the default).",
+      "default": "always (when range index configured)",
+      "example": "-- Range index v2 on 'latency_ms'\nWHERE latency_ms >= 250 AND latency_ms < 1000\n-- BitSlicedRangeIndexReader.getMatchingDocIds() -> exact RoaringBitmap",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.h3-geospatial-index",
+      "support": "full",
+      "name": "H3 Hexagonal Geospatial Distance & Inclusion Index Filtering",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/plan/FilterPlanNode.java:canApplyH3IndexForDistanceCheck",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/filter/H3IndexFilterOperator.java:H3IndexFilterOperator",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/filter/H3InclusionIndexFilterOperator.java:H3InclusionIndexFilterOperator",
+        "pinot-segment-local/src/main/java/org/apache/pinot/segment/local/segment/index/readers/geospatial/ImmutableH3IndexReader.java:ImmutableH3IndexReader"
+      ],
+      "summary": "Translates `ST_Distance(geoCol, literal) < r` and `ST_Within`/`ST_Contains` predicates into H3 hexagonal grid cell lookups, separating cells fully inside the query shape (direct bitmap union) from boundary cells (refined by exact geometry checks).",
+      "conditions": "Geo column configured with H3 index at one or more resolutions.",
+      "default": "always (when H3 index configured)",
+      "example": "-- WHERE ST_Distance(location, ST_Point(-122.4, 37.8, 1)) < 5000\n-- H3IndexFilterOperator: inner H3 cells -> guaranteed bitmap; border cells -> exact ST_Distance",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.clp-log-compression",
+      "support": "full",
+      "name": "CLP (Compressed Log Processor) Template Decomposition & Query Rewrite",
+      "where": [
+        "pinot-common/src/main/java/org/apache/pinot/sql/parsers/rewriter/ClpRewriter.java:ClpRewriter",
+        "pinot-segment-local/src/main/java/org/apache/pinot/segment/local/segment/index/readers/forward/CLPForwardIndexReaderV1.java:CLPForwardIndexReaderV1",
+        "pinot-segment-local/src/main/java/org/apache/pinot/segment/local/segment/index/readers/forward/CLPForwardIndexReaderV2.java:CLPForwardIndexReaderV2"
+      ],
+      "summary": "Decomposes unstructured log lines at ingestion into dictionary-encoded log-type templates and typed dictionary/encoded variable subcolumns; `ClpRewriter` rewrites `clpMatch`/`clpDecode` queries into indexed predicates over the decomposed subcolumns.",
+      "conditions": "Columns encoded with CLP forward index (`CLPForwardIndexReaderV1`/`V2`) or CLP column groups.",
+      "default": "always (when CLP encoding configured)",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.dict-text-index",
+      "support": "full",
+      "name": "Dictionary-Level Full-Text Index Resolution",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/plan/FilterPlanNode.java:constructPhysicalOperator",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/filter/predicate/TextMatchDictIdPredicateEvaluatorFactory.java:TextMatchDictIdPredicateEvaluatorFactory"
+      ],
+      "summary": "Builds the text index over unique dictionary values (`isBuildOnDictionary()`) rather than all segment documents; `TEXT_MATCH` queries probe the compact dictionary-level text index to get matching `dictId`s and delegate docId resolution to standard sorted/inverted indexes.",
+      "conditions": "Dictionary-encoded columns configured with dictionary-based text index.",
+      "default": "config: text index buildOnDictionary",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.and-restriction-pushdown",
+      "support": "full",
+      "name": "Eager & Lazy Streaming AND Restriction Pushdown",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/docidsets/AndRestrictionPushdown.java:AndRestrictionPushdown",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/docidsets/AndDocIdSet.java:AndDocIdSet",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/filter/RowLevelSecurityFilterOperator.java:RowLevelSecurityFilterOperator"
+      ],
+      "summary": "Pushes the matched docId set from selective index children in an `AND` down into downstream scan and composite (`AND`/`OR`/`NOT`) children\u2014either `EAGER`ly (bitmap) for aggregations or `STREAMING` one chunk at a time for `LIMIT` queries (including RLS filters) so early termination avoids scanning remaining chunks.",
+      "conditions": "Controlled per query by `AndRestrictionPushdown.Strategy` (`OFF`, `EAGER`, `STREAMING`).",
+      "default": "config: query option / automatic for RLS & LIMIT",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.segment-topn-prune",
+      "support": "full",
+      "name": "Segment-Level Min/Max Top-N Selection Pruning",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/query/pruner/SelectionQuerySegmentPruner.java:pruneSelectionOrderBy",
+        "pinot-core/src/main/java/org/apache/pinot/core/query/pruner/SelectionQuerySegmentPruner.java:pruneProtectedTop1"
+      ],
+      "summary": "Sorts candidate segments by their `ORDER BY` column min/max metadata and prunes segments whose best possible value cannot beat the `limit + offset` boundary established by higher-ranked segments\u2014working even with filters (using provably-fully-matching segments' row counts) and RLS-protected Top-1 queries.",
+      "conditions": "Selection queries with `ORDER BY col LIMIT K`, non-upsert segments, and null handling inactive on the order-by column.",
+      "default": "always",
+      "example": "-- 100 time-ordered segments; query: SELECT * FROM logs ORDER BY ts DESC LIMIT 50\n-- SelectionQuerySegmentPruner keeps only the newest 1-2 segments covering >= 50 rows",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.inverted-index-distinct",
+      "support": "full",
+      "name": "Dictionary, Inverted-Index & JSON-Index-Only DISTINCT Execution",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/plan/DistinctPlanNode.java:run",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/query/DictionaryBasedDistinctOperator.java:DictionaryBasedDistinctOperator",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/query/InvertedIndexDistinctOperator.java:InvertedIndexDistinctOperator",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/query/JsonIndexDistinctOperator.java:JsonIndexDistinctOperator"
+      ],
+      "summary": "Evaluates single-column `SELECT DISTINCT` without touching forward indexes: unfiltered queries read directly from the column dictionary (`DictionaryBasedDistinctOperator`), while filtered queries can probe sorted/inverted posting lists (`InvertedIndexDistinctOperator`, with `ORDER BY` early termination) or JSON indexes (`JsonIndexDistinctOperator`).",
+      "conditions": "Dictionary-only path is always on; inverted/JSON index distinct paths are opt-in via `useIndexBasedDistinctOperator=true`.",
+      "default": "always (dict); config: useIndexBasedDistinctOperator=true (inverted/JSON)",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.text-match-merge",
+      "support": "full",
+      "name": "Lucene TEXT_MATCH Predicate Consolidation",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/query/optimizer/filter/TextMatchFilterOptimizer.java:TextMatchFilterOptimizer"
+      ],
+      "summary": "Merges multiple `TEXT_MATCH` predicates on the same column under `AND` or `OR` into a single compound Lucene query string, reducing Lucene index probes and enabling Lucene's internal boolean scoring/intersection.",
+      "conditions": "Runs after `FlattenAndOrFilterOptimizer` in V1 `QueryOptimizer`.",
+      "default": "always",
+      "example": "-- before\nWHERE TEXT_MATCH(msg, 'timeout') AND TEXT_MATCH(msg, 'retry')\n-- after\nWHERE TEXT_MATCH(msg, '(timeout) AND (retry)')",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.sarg-sealing",
+      "support": "full",
+      "name": "Large IN-List SARG Sealing During Calcite Optimization",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rex/SearchSealer.java:SearchSealer",
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rex/PinotSealedSearchOperator.java:PinotSealedSearchOperator",
+        "pinot-query-planner/src/main/java/org/apache/pinot/query/QueryEnvironment.java:toRelation"
+      ],
+      "summary": "Replaces large `IN`/`SEARCH` Sargs with an opaque `PinotSealedSearchOperator` before Calcite rule firing so rules and metadata handlers do not repeatedly rebuild `O(N log N)` range sets, then unseals back to `SEARCH` before physical planning and leaf execution.",
+      "conditions": "Multi-stage engine; fires when Sarg range count >= threshold.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.auto-approx-rewrite",
+      "support": "full",
+      "name": "Threshold-Based Automatic Approximate Aggregation Rewrite",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotApproximateAggregateRewriteRule.java:PinotApproximateAggregateRewriteRule",
+        "pinot-broker/src/main/java/org/apache/pinot/broker/requesthandler/ApproximateFunctionOverrideProvider.java:ApproximateFunctionOverrideProvider"
+      ],
+      "summary": "Cluster/query-configurable rewrite that transparently converts exact `DISTINCT_COUNT`/`COUNT(DISTINCT x)` and `PERCENTILE` into hybrid smart-sketch functions (`DISTINCT_COUNT_SMART_HLL`, etc.) that remain exact below a cardinality threshold and switch to sketches above it to protect server memory.",
+      "conditions": "Controlled by `useApproximateFunction` broker config or query option.",
+      "default": "config: pinot.broker.use.approximate.function / useApproximateFunction",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.group-trim",
+      "support": "full",
+      "name": "Segment/Server/Stage-Level Top-K Group Trimming",
+      "where": [
+        "pinot-core/src/main/java/org/apache/pinot/core/data/table/TableResizer.java:TableResizer",
+        "pinot-core/src/main/java/org/apache/pinot/core/operator/query/GroupByOperator.java:GroupByOperator",
+        "pinot-query-runtime/src/main/java/org/apache/pinot/query/runtime/operator/AggregateOperator.java:AggregateOperator"
+      ],
+      "summary": "For `GROUP BY ... ORDER BY ... LIMIT K` queries, periodically trims intermediate group tables on segments, servers, and MSE stages down to `max(minTrimSize, K * factor)` top groups (`TableResizer`), capping memory and network shuffle for high-cardinality group-bys.",
+      "conditions": "Enabled via `enableGroupTrim` / `minSegmentGroupTrimSize` / `mseMinGroupTrimSize`.",
+      "default": "config: enableGroupTrim (default-on in V1/V2 with configurable threshold)",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.lookup-join",
+      "support": "full",
+      "name": "Replicated Dimension Table Local Lookup Join",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/query/planner/physical/v2/opt/rules/LookupJoinRule.java:LookupJoinRule",
+        "pinot-query-runtime/src/main/java/org/apache/pinot/query/runtime/operator/LookupJoinOperator.java:LookupJoinOperator"
+      ],
+      "summary": "Joins a distributed fact table against a locally replicated Pinot dimension table (`DimensionTableDataManager`) via primary-key hash lookups on each server without broadcasting or shuffling either table.",
+      "conditions": "Right table must be a Pinot dimension table (`isDimTable=true`) joined on primary key with `joinOptions(join_strategy='lookup')`.",
+      "default": "config: joinOptions(join_strategy='lookup')",
+      "example": "-- SELECT /*+ joinOptions(join_strategy='lookup') */\n--   f.order_id, d.store_name FROM orders f JOIN stores d ON f.store_id = d.store_id\n-- LookupJoinOperator probes local DimensionTableDataManager per server (0 shuffle)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.dynamic-broadcast-leaf",
+      "support": "full",
+      "name": "Dynamic Broadcast Semi-Join Pushdown to Leaf Stage",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/calcite/rel/rules/PinotJoinToDynamicBroadcastRule.java:PinotJoinToDynamicBroadcastRule"
+      ],
+      "summary": "Rewrites a multi-stage semi-join so the right side's output is dynamically broadcast directly into the left table's V1 leaf stage, turning the join predicate into a native segment-level index filter (inverted/sorted/range/bloom) on the fact table.",
+      "conditions": "Semi-join where the left side is a leaf stage; enabled via `enableDynamicFilteringSemiJoin` or `join_strategy='dynamic_broadcast'`.",
+      "default": "config: enableDynamicFilteringSemiJoin / joinOptions(join_strategy='dynamic_broadcast')",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.spool-deadlock-guard",
+      "support": "full",
+      "name": "Deadlock-Safe Stage Spooling for Common Sub-Plans",
+      "where": [
+        "pinot-query-planner/src/main/java/org/apache/pinot/query/planner/logical/EquivalentStagesFinder.java:EquivalentStagesFinder",
+        "pinot-query-planner/src/main/java/org/apache/pinot/query/planner/logical/EquivalentStagesReplacer.java:EquivalentStagesReplacer",
+        "pinot-query-planner/src/main/java/org/apache/pinot/query/planner/logical/SpoolDeadlockGuard.java:SpoolDeadlockGuard",
+        "pinot-query-planner/src/main/java/org/apache/pinot/query/planner/logical/SpoolMode.java:SpoolMode"
+      ],
+      "summary": "Shares one producer stage across multiple equivalent consumer stages in MSE (avoiding repeated scans/shuffles for CTEs and self-joins) while statically analyzing blocking operators (e.g., hash-join build vs probe) via `SpoolDeadlockGuard` to reject spooling topologies that could deadlock.",
+      "conditions": "Multi-stage engine (default planner path); controlled by `useSpools`.",
+      "default": "config: pinot.broker.mse.spools.mode / useSpools",
+      "example": "",
+      "notes": "",
+      "verified": true
+    }
+  ],
+  "new_ids": [
+    {
+      "id": "col.bit-sliced-range",
+      "category": "col",
+      "name": "Bit-Sliced Range Index (BSI)",
+      "description": "Roaring-bitmap bit-sliced index evaluating numeric and dictionary-id range predicates via exact bitwise Roaring operations without scanning forward indexes."
+    },
+    {
+      "id": "col.h3-geospatial-index",
+      "category": "col",
+      "name": "H3 Hexagonal Geospatial Index Filtering",
+      "description": "Translates ST_Distance and ST_Within/ST_Contains predicates into H3 hex-cell bitmap lookups separating guaranteed-match cells from boundary refinement cells."
+    },
+    {
+      "id": "col.clp-log-compression",
+      "category": "col",
+      "name": "CLP Log Template Decomposition & Rewrite",
+      "description": "Decomposes semi-structured log strings into dictionary-encoded templates and typed variable subcolumns, rewriting log match/decode predicates onto indexed subcolumns."
+    },
+    {
+      "id": "col.dict-text-index",
+      "category": "col",
+      "name": "Dictionary-Level Full-Text Index",
+      "description": "Builds a full-text index over unique dictionary values rather than documents, resolving text queries to dictIds and delegating docId lookup to inverted/sorted indexes."
+    },
+    {
+      "id": "col.and-restriction-pushdown",
+      "category": "col",
+      "name": "Eager & Streaming AND Restriction Pushdown",
+      "description": "Pushes matched docId bitmaps or lazy chunks from selective index filters into downstream scan and composite (AND/OR/NOT) children for early LIMIT termination."
+    },
+    {
+      "id": "col.segment-topn-prune",
+      "category": "col",
+      "name": "Segment-Level Min/Max Top-N Pruning",
+      "description": "Prunes whole segments for ORDER BY col LIMIT K queries using per-segment min/max bounds and provable matching row lower bounds (even with filters and RLS)."
+    },
+    {
+      "id": "col.inverted-index-distinct",
+      "category": "col",
+      "name": "Dictionary / Inverted / JSON Index-Only DISTINCT",
+      "description": "Evaluates SELECT DISTINCT directly from column dictionaries, inverted/sorted posting lists (with ORDER BY early termination), or JSON indexes without forward-index scans."
+    },
+    {
+      "id": "col.text-match-merge",
+      "category": "col",
+      "name": "Lucene TEXT_MATCH Predicate Consolidation",
+      "description": "Merges multiple TEXT_MATCH predicates on the same column across AND/OR into a single compound Lucene query to minimize text-index probes."
+    },
+    {
+      "id": "expr.sarg-sealing",
+      "category": "expr",
+      "name": "Large IN-List SARG Sealing During Optimization",
+      "description": "Seals large SEARCH/IN Sargs into opaque operators during Calcite rule firing to avoid O(N log N) range-set rebuilds, unsealing before physical planning."
+    },
+    {
+      "id": "agg.auto-approx-rewrite",
+      "category": "agg",
+      "name": "Threshold-Based Automatic Approximate Aggregation Rewrite",
+      "description": "Transparently rewrites exact DISTINCT_COUNT/PERCENTILE calls into hybrid smart-sketch functions that stay exact below a cardinality threshold and switch to sketches above it."
+    },
+    {
+      "id": "agg.group-trim",
+      "category": "agg",
+      "name": "Server/Stage-Level Top-K Group Trimming",
+      "description": "Periodically trims intermediate GROUP BY ... ORDER BY ... LIMIT K hash tables on segments/servers/stages to bound memory and network shuffle."
+    },
+    {
+      "id": "phys.lookup-join",
+      "category": "phys",
+      "name": "Replicated Dimension Table Lookup Join",
+      "description": "Joins a distributed fact table against a locally replicated dimension table via primary-key hash lookups per server with zero network shuffle."
+    },
+    {
+      "id": "phys.dynamic-broadcast-leaf",
+      "category": "phys",
+      "name": "Dynamic Broadcast Semi-Join Pushdown to Leaf Stage",
+      "description": "Broadcasts the right side of a semi-join into the left leaf stage's single-stage V1 filter/index pipeline to exploit segment indexes on the fact table."
+    },
+    {
+      "id": "phys.spool-deadlock-guard",
+      "category": "phys",
+      "name": "Deadlock-Safe Stage Spooling for Common Sub-Plans",
+      "description": "Detects equivalent multi-stage sub-plans and shares one producer stage across consumers with static deadlock analysis over blocking operators."
+    }
+  ]
+}

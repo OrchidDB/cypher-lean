@@ -571,6 +571,11 @@ private def regressions : IO Unit := do
       require ((sql.splitOn fragment).length > 1) s!"missing ClickHouse SQL {fragment}: {sql}"
       require ((sql.splitOn "ARRAY[").length == 1 && (sql.splitOn "UNNEST(").length == 1)
         s!"non-ClickHouse array syntax: {sql}"
+    do
+      let pwPlan ← elaborateCypher mapping (← parseWire "MATCH (p:Person) WHERE p.id = 1 AND p.name CONTAINS 'a' RETURN p.name AS n")
+      let pwSql ← Sql.renderPortable .clickhouse mapping (← compileOptimized ⟨pwPlan, mapping⟩) false
+      require ((pwSql.splitOn "PREWHERE ").length > 1)
+        s!"expected ClickHouse PREWHERE staging for single-table filter: {pwSql}"
     let rejectsCh := fun (query : String) => do
       let plan ← elaborateCypher mapping (← parseWire query)
       let result := Sql.renderPortable .clickhouse mapping (← compileOptimized ⟨plan, mapping⟩) false

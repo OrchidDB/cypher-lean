@@ -1,0 +1,3037 @@
+{
+  "system": "druid",
+  "display": "Apache Druid",
+  "kind": [
+    "columnar",
+    "relational"
+  ],
+  "checkout": "~/orchiddb/db-sources/druid",
+  "revision": "master @ 52bec65975",
+  "architecture": "Apache Druid uses a two-layer query planning and execution architecture combining an **Apache Calcite SQL optimizer** with a specialized **columnar, segment-oriented native query engine** (plus the **Multi-Stage Query (MSQ)** distributed DAG engine).\n\n### SQL Planner (Calcite Hep + Volcano)\nSQL planning in `sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java` runs a multi-phase pipeline:\n1. **Pre-program (Hep)**: `InlineValuesSubQueryRule` (rewrites `IN (VALUES ...)` to `SEARCH`/Sarg), Calcite `Programs.subQuery`, `DecorrelateAndTrimFieldsProgram` (`RelDecorrelator` + `DruidRelFieldTrimmer`), and `buildReductionProgram` (fixpoint Hep with `CaseToCoalesceRule`, `CoalesceLookupRule`, `RewriteFirstValueLastValueRule`, `FlattenConcatRule`, `FilterDecomposeCoalesceRule`, `FilterDecomposeConcatRule`, `AggregatePullUpLookupRule`, `ReverseLookupRule`, and Calcite `REDUCTION_RULES` backed by `DruidRexExecutor` evaluating Druid's own expression engine).\n2. **Cost-based Volcano / Decoupled Logical Planner**: Either the classic `DRUID_CONVENTION_RULES` Volcano planner (which fuses relational operators into `PartialDruidQuery` stages via `DruidRules`) or the decoupled `DRUID_DAG_CONVENTION_RULES` (a bottom-up Hep logical optimization pass + `DruidTrimFieldsProgram` + logical Volcano conversion). Because native queries execute broadcast hash joins without requiring a subquery on the base (left) input, join-reordering rules (`FANCY_JOIN_RULES`) are enabled only when the selected `JoinAlgorithm` requires subqueries (e.g. MSQ `SORT_MERGE`).\n3. **Filtration & Native Query Selection**: `Filtration.optimize` combines and simplifies bounds, extracts `__time` predicates into segment `intervals` (`MoveTimeFiltersToIntervals`), folds point ranges into equalities, and converts `OR`-of-equalities into `TypedInFilter`/`InDimFilter`. `DruidQuery` then lowers each `PartialDruidQuery` in priority order to the most specialized native query: `TimeBoundaryQuery`, `TimeseriesQuery`, `TopNQuery`, `GroupByQuery`, `ScanQuery`, or `WindowOperatorQuery`.\n\n### Cost Model & Statistics\nDruid's Calcite cost model (`CostEstimates.java`, `PartialDruidQuery#estimateCost`) is heuristic rather than histogram-driven: it assigns fixed per-row weights and multipliers (`MULTIPLIER_FILTER = 0.1`, `MULTIPLIER_LIMIT = 0.5`, `MULTIPLIER_ORDER_BY = 10`, `COST_SUBQUERY = 1e5`, `COST_JOIN_CROSS = 1e8`) to encourage filter/limit pushdown and avoid Broker-materialized subqueries and cross joins. At runtime, however, segment-level metadata (time intervals, `ShardSpec` range/hash/value-set partitioning, dictionary cardinalities, bitmap index `estimatedComputeCost()`, and `TimeBoundaryInspector`) drives aggressive physical pruning and algorithm selection.\n\n### Native Columnar & Distributed Execution\nImmutable Druid segments store dictionary-encoded string columns (with optional front-coded dictionaries `FrontCodedIndexed`), Roaring/Concise inverted bitmap indexes, bit-packed/delta/LZ4/ZSTD numeric columns, typed JSON/nested subcolumns (`NestedCommonFormatColumn`), pre-aggregated `AggregateProjectionMetadata` projections, and intra-segment cluster groups (`ClusterGroupQueryPlan`). Brokers prune segments via `VersionedIntervalTimeline` and `SegmentPruner`/`ShardSpec#possibleInDomain`, and both Brokers and Historicals cache segment-level (`CachingQueryRunner`) and result-level (`ResultLevelCachingQueryRunner`) outputs. Historicals execute vectorized cursors (`VectorCursor`, `VectorGroupByEngine`), direct array-indexed dictionary groupers (`BufferArrayGrouper`), two-pass metric-first Top-N (`AggregateTopNMetricFirstAlgorithm`), and runtime ASM bytecode-specialized Top-N scanners (`SpecializationService`).",
+  "entries": [
+    {
+      "id": "expr.const-fold",
+      "support": "full",
+      "name": "Constant expression reduction via DruidRexExecutor",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:REDUCTION_RULES",
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/DruidRexExecutor.java:reduce"
+      ],
+      "summary": "Folds deterministic constant expressions in Project, Filter, Calc, and Window during the Hep reduction program by evaluating them with Druid's own native expression engine so plan-time folding matches runtime semantics.",
+      "conditions": "Deterministic constant expressions without dynamic non-reducible functions; JOIN_REDUCE_EXPRESSIONS is intentionally omitted.",
+      "default": "always",
+      "example": "-- before\nSELECT dim1 FROM druid.foo WHERE m1 > 1 + 2 * 3\n-- after\nSELECT dim1 FROM druid.foo WHERE m1 > 7",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.bool-simplify",
+      "support": "full",
+      "name": "Boolean algebra & CNF simplification (Calcite RexSimplify + native DimFilter.optimize)",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:REDUCTION_RULES",
+        "processing/src/main/java/org/apache/druid/query/filter/AndDimFilter.java:optimize",
+        "processing/src/main/java/org/apache/druid/query/filter/OrDimFilter.java:optimize",
+        "processing/src/main/java/org/apache/druid/segment/filter/cnf/CalciteCnfHelper.java"
+      ],
+      "summary": "Simplifies boolean expressions (TRUE/FALSE absorption, double negation, De Morgan, flattening nested AND/OR) both in Calcite's RexSimplify and in native DimFilter.optimize(), plus CNF conversion for join filter pushdown.",
+      "conditions": "Applied during SQL reduction and native filter optimization; CNF conversion guards against explosion via CNFFilterExplosionException.",
+      "default": "always",
+      "example": "-- before\nWHERE NOT (NOT (dim1 = 'a')) AND TRUE\n-- after\nWHERE dim1 = 'a'",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.null-simplify",
+      "support": "full",
+      "name": "Null propagation and IS NULL simplification",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:REDUCTION_RULES",
+        "sql/src/main/java/org/apache/druid/sql/calcite/filtration/CombineAndSimplifyBounds.java"
+      ],
+      "summary": "Calcite RexSimplify folds IS [NOT] NULL on NOT NULL columns (such as __time) and simplifies null-propagating expressions; Druid's filtration pass also normalizes null bounds.",
+      "conditions": "Requires non-nullability metadata (e.g. __time or NOT NULL expressions).",
+      "default": "always",
+      "example": "-- before\nSELECT COUNT(*) FROM druid.foo WHERE __time IS NOT NULL\n-- after\nSELECT COUNT(*) FROM druid.foo",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.distinct-from-simplify",
+      "support": "full",
+      "name": "IS [NOT] DISTINCT FROM simplification",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:REDUCTION_RULES"
+      ],
+      "summary": "Calcite's RexSimplify simplifies IS [NOT] DISTINCT FROM NULL to IS [NOT] NULL and downgrades IS [NOT] DISTINCT FROM to = / <> when inputs are non-nullable.",
+      "conditions": "Runs during Calcite FILTER_REDUCE_EXPRESSIONS / PROJECT_REDUCE_EXPRESSIONS.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.is-bool-simplify",
+      "support": "full",
+      "name": "IS TRUE / IS FALSE / IS UNKNOWN simplification",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/filtration/RemoveRedundantIsTrue.java",
+        "processing/src/main/java/org/apache/druid/query/filter/IsTrueDimFilter.java:optimize",
+        "processing/src/main/java/org/apache/druid/query/filter/IsFalseDimFilter.java:optimize"
+      ],
+      "summary": "Calcite RexSimplify simplifies IS [NOT] TRUE/FALSE on non-nullable predicates, and Druid's RemoveRedundantIsTrue filtration pass and IsTrueDimFilter/IsFalseDimFilter.optimize() strip redundant boolean wrappers.",
+      "conditions": "Applies when the inner predicate already evaluates to 2-valued boolean or at top-level WHERE filters.",
+      "default": "always",
+      "example": "-- before\nIsTrueDimFilter(EqualityFilter(dim1 = 'a'))\n-- after\nEqualityFilter(dim1 = 'a')",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.coalesce-nonnull",
+      "support": "full",
+      "name": "COALESCE restoration, short-circuiting & LOOKUP folding",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/rule/CaseToCoalesceRule.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/rule/CoalesceLookupRule.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:buildReductionProgram"
+      ],
+      "summary": "CaseToCoalesceRule restores COALESCE from Calcite's CASE expansion before RexSimplify runs, RexSimplify short-circuits non-nullable COALESCE arguments, and CoalesceLookupRule folds COALESCE(LOOKUP(x, 'l'), 'def') into LOOKUP(x, 'l', 'def').",
+      "conditions": "Runs at the start of buildReductionProgram prior to Calcite REDUCTION_RULES.",
+      "default": "always",
+      "example": "-- before\nSELECT COALESCE(LOOKUP(dim1, 'countries'), 'Unknown') FROM druid.foo\n-- after\nSELECT LOOKUP(dim1, 'countries', 'Unknown') FROM druid.foo",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.or-to-saop",
+      "support": "full",
+      "name": "Convert OR-of-equalities to TypedInFilter / InDimFilter",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/filtration/ConvertSelectorsToIns.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/filtration/Filtration.java:optimize"
+      ],
+      "summary": "Rewrites disjunctions of equality/selector filters on the same column into a single TypedInFilter or InDimFilter, enabling sorted binary-search dictionary lookups and batched Roaring bitmap unions.",
+      "conditions": "Fires on OR chains of SelectorDimFilter / EqualityFilter referencing the same column and type.",
+      "default": "always",
+      "example": "-- before\nWHERE dim1 = 'a' OR dim1 = 'b' OR dim1 = 'c'\n-- after (native filter)\nTypedInFilter(column='dim1', values=['a', 'b', 'c'])",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.in-values-to-any",
+      "support": "full",
+      "name": "InlineValuesSubQueryRule (IN (SELECT ... VALUES) to SEARCH Sarg)",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/rule/InlineValuesSubQueryRule.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:buildPreProgram"
+      ],
+      "summary": "Rewrites `<expr> [NOT] IN (SELECT col FROM (VALUES ...))` directly into `SEARCH(<expr>, Sarg[...])` before Calcite's SubQueryRemoveRule converts it into a join.",
+      "conditions": "Applies when the subquery is a constant VALUES list within inSubQueryThreshold.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM druid.foo WHERE dim1 IN (SELECT v FROM (VALUES ('a'), ('b')) t(v))\n-- after\nSELECT * FROM druid.foo WHERE SEARCH(dim1, Sarg['a', 'b'])",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.contradiction",
+      "support": "full",
+      "name": "Contradiction detection to FalseDimFilter / Empty Values",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/filtration/CombineAndSimplifyBounds.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:ABSTRACT_RULES",
+        "processing/src/main/java/org/apache/druid/query/filter/AndDimFilter.java:optimize"
+      ],
+      "summary": "Detects unsatisfiable range and equality conjunctions (e.g. `x = 1 AND x = 2`, `x > 5 AND x < 3`, `WHERE FALSE`) via Calcite RexSimplify, CombineAndSimplifyBounds, and PruneEmptyRules, collapsing them to empty Values or FalseDimFilter.",
+      "conditions": "Works for constant comparisons, contradictory ranges, and empty intervals.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM druid.foo WHERE m1 > 10 AND m1 < 5\n-- after\nEmpty Values / FalseDimFilter (0 segments scanned)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.redundant-pred",
+      "support": "full",
+      "name": "Duplicate and implied conjunct elimination",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/filtration/CombineAndSimplifyBounds.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/rule/FilterJoinExcludePushToChildRule.java",
+        "processing/src/main/java/org/apache/druid/query/filter/AndDimFilter.java:optimize"
+      ],
+      "summary": "Removes duplicate conjuncts (using LinkedHashSet deduplication in AndFilter/AndDimFilter), merges implied range predicates in CombineAndSimplifyBounds, and strips redundant IS NOT NULL filters on inner join keys.",
+      "conditions": "Applies across SQL RexSimplify, Filtration.optimize, and native DimFilter.optimize.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.transitive-pred",
+      "support": "partial",
+      "name": "Transitive predicate inference via Calcite predicates",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:FANCY_JOIN_RULES"
+      ],
+      "summary": "Calcite's FilterJoinRule / RexSimplify performs limited equivalence inference when FANCY_JOIN_RULES is active (sort-merge joins), while native broadcast joins rely on JoinFilterAnalyzer's RHS-to-LHS correlation rather than full equivalence-class closure.",
+      "conditions": "Full transitive closure across joins is restricted for broadcast joins where FANCY_JOIN_RULES is omitted.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.in-list",
+      "support": "full",
+      "name": "IN-list to Sarg, TypedInFilter, or VALUES semi-join",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/rule/InlineValuesSubQueryRule.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/filtration/ConvertSelectorsToIns.java",
+        "processing/src/main/java/org/apache/druid/query/filter/TypedInFilter.java:optimize",
+        "processing/src/main/java/org/apache/druid/query/filter/InDimFilter.java:optimize"
+      ],
+      "summary": "Small/medium IN-lists become Calcite SEARCH/Sarg and lower to TypedInFilter/InDimFilter (singleton IN folds to EqualityFilter/SelectorDimFilter; empty IN folds to FalseDimFilter), while IN-lists exceeding `inSubQueryThreshold` convert to an inline VALUES join.",
+      "conditions": "Controlled by `inSubQueryThreshold` (default 20 in PlannerConfig for SqlToRelConverter, configurable in query context).",
+      "default": "config: inSubQueryThreshold",
+      "example": "-- singleton IN optimization\nTypedInFilter(dim1, ['a']) -> EqualityFilter(dim1, 'a')",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.like-range",
+      "support": "full",
+      "name": "LIKE prefix & RegexAnalysis dictionary range narrowing",
+      "where": [
+        "processing/src/main/java/org/apache/druid/segment/filter/LikeFilter.java",
+        "processing/src/main/java/org/apache/druid/segment/index/RegexAnalysis.java:analyze",
+        "processing/src/main/java/org/apache/druid/segment/index/IndexedUtf8RegexMatchIndexes.java",
+        "processing/src/main/java/org/apache/druid/segment/index/IndexedUtf8LexicographicalRangeIndexes.java"
+      ],
+      "summary": "LikeFilter extracts literal prefixes to binary-search sorted UTF-8 dictionaries via LexicographicalRangeIndexes, and RegexAnalysis conservatively extracts exact matches, required prefixes, and required literals from Java regex Patterns to narrow dictionary scans.",
+      "conditions": "Requires sorted dictionary-encoded string columns with LexicographicalRangeIndexes / RegexMatchIndexes.",
+      "default": "always",
+      "example": "-- LIKE 'abc%' narrows dictionary to ['abc', 'abd') via binary search\n-- REGEXP_LIKE(dim1, '^foo.*bar') narrows dictionary to prefix 'foo' before running regex",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.range-merge",
+      "support": "full",
+      "name": "CombineAndSimplifyBounds & ConvertBoundsToSelectors",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/filtration/CombineAndSimplifyBounds.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/filtration/ConvertBoundsToSelectors.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/filtration/Filtration.java:optimize"
+      ],
+      "summary": "Merges and intersects/unions range predicates (RangeFilter/BoundDimFilter) on the same column using Guava RangeSet arithmetic, simplifies contiguous ranges, and converts degenerate point ranges `[v, v]` into exact EqualityFilter/SelectorDimFilter.",
+      "conditions": "Runs during Filtration.optimize for every SQL query.",
+      "default": "always",
+      "example": "-- before\nWHERE m1 >= 5 AND m1 <= 5\n-- after\nEqualityFilter(column='m1', matchValue=5)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.case-simplify",
+      "support": "full",
+      "name": "CASE simplification, CaseToCoalesceRule & Case-to-Filter",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/rule/CaseToCoalesceRule.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/rule/DruidAggregateCaseToFilterRule.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:REDUCTION_RULES"
+      ],
+      "summary": "Restores COALESCE from expanded CASE trees, simplifies constant/redundant CASE branches via Calcite RexSimplify, and rewrites conditional CASE inside aggregates into filtered aggregations.",
+      "conditions": "Always active in buildReductionProgram and baseRuleSet.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.cast-simplify",
+      "support": "partial",
+      "name": "Calcite RexSimplify cast elimination",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:REDUCTION_RULES"
+      ],
+      "summary": "Relies on Calcite's RexSimplify to remove redundant identity casts and fold casts on literals; does not perform general unwrap-cast-in-comparison rewrites across arbitrary Druid column types.",
+      "conditions": "Standard Calcite reduction rules during buildReductionProgram.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.cse",
+      "support": "full",
+      "name": "VirtualColumnRegistry expression deduplication (CSE)",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/rel/VirtualColumnRegistry.java:getOrCreateVirtualColumnForExpression"
+      ],
+      "summary": "Deduplicates identical Druid expressions (paired with type hints) into a single shared VirtualColumn within a DruidQuery so filters, dimensions, projections, and aggregators reuse the same computed virtual column.",
+      "conditions": "Applies within a single DruidQuery stage.",
+      "default": "always",
+      "example": "-- before\nSELECT LOWER(dim1), COUNT(*) FROM druid.foo WHERE LOWER(dim1) <> 'x' GROUP BY LOWER(dim1)\n-- after\nSingle virtualColumn v0 = lower(dim1) reused by both filter and dimension",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.arith-simplify",
+      "support": "partial",
+      "name": "Calcite arithmetic folding & FlattenConcatRule",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:REDUCTION_RULES",
+        "sql/src/main/java/org/apache/druid/sql/calcite/rule/FlattenConcatRule.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/filtration/MoveTimeFiltersToIntervals.java"
+      ],
+      "summary": "Folds constant arithmetic via DruidRexExecutor, flattens nested `a || b || c` binary CONCAT chains into a single multi-arg CONCAT via FlattenConcatRule, and extracts time-floor/time-range boundaries into intervals; does not perform general algebraic comparison rearrangement (`x + 1 > 5 => x > 4`).",
+      "conditions": "Always active in buildReductionProgram.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.monotonic",
+      "support": "partial",
+      "name": "Time-floor monotonicity & ScanTimeOrderRewriter",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/filtration/MoveTimeFiltersToIntervals.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/ScanTimeOrderRewriter.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/rel/DruidQuery.java:toTimeseriesQuery"
+      ],
+      "summary": "Recognizes monotonic TIME_FLOOR(__time, ...) expressions to translate GROUP BY TIME_FLOOR(__time, ...) into TimeseriesQuery and to lift time predicates into segment intervals; general user-defined monotonic function reasoning is not implemented.",
+      "conditions": "Specific to __time and TIME_FLOOR / Granularity expressions.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.param-fold",
+      "support": "partial",
+      "name": "Plan-time evaluation of CURRENT_TIMESTAMP and dynamic parameters",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/DruidRexExecutor.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/RelParameterizerShuttle.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/PlannerContext.java"
+      ],
+      "summary": "Binds query-start timestamp (`CURRENT_TIMESTAMP`) and dynamic JDBC/SQL parameters into literals before expression reduction and interval extraction so time filters on `CURRENT_TIMESTAMP - INTERVAL '1' DAY` prune segments; does not maintain cached generic vs custom prepared plans.",
+      "conditions": "Parameters are bound per execution before Hep reduction.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-project",
+      "support": "full",
+      "name": "FilterProjectTransposeRule (bloat-bounded)",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:filterProjectTransposeRule"
+      ],
+      "summary": "Pushes Filter below Project so predicates can merge with table scans and leverage segment bitmap indexes, bounded by `sqlPlannerBloat` (default 1000) to avoid expression explosion.",
+      "conditions": "Bounded by QueryContextParameters.SQL_PLANNER_BLOAT.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-join",
+      "support": "full",
+      "name": "Calcite FilterIntoJoin + native JoinFilterAnalyzer pushdown",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/rule/FilterJoinExcludePushToChildRule.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:FANCY_JOIN_RULES",
+        "processing/src/main/java/org/apache/druid/segment/join/filter/JoinFilterAnalyzer.java:splitFilter"
+      ],
+      "summary": "Uses a two-tier strategy: for sort-merge joins, Calcite's CoreRules.FILTER_INTO_JOIN pushes filters to both join inputs; for broadcast hash joins, FilterJoinExcludePushToChildRule avoids forcing a Broker subquery on the base input, and native JoinFilterAnalyzer splits CNF clauses at execution time to push base-table filters and correlated RHS filters directly onto the base segment's bitmap indexes.",
+      "conditions": "Native pushdown enabled by default via enableJoinFilterPushDown & enableJoinFilterRewrite.",
+      "default": "always",
+      "example": "-- Base-table filter pushed below broadcast hash join by JoinFilterAnalyzer\nSELECT a.dim1, b.val FROM fact a JOIN lookup_dim b ON a.k = b.k\nWHERE a.country = 'US' AND b.tier = 'gold'\n-- Base segment executes: country = 'US' AND k IN (keys_for_gold) via bitmap indexes",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-agg",
+      "support": "full",
+      "name": "FilterAggregateTransposeRule (HAVING to WHERE)",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:BASE_RULES"
+      ],
+      "summary": "Pushes HAVING predicates that reference only GROUP BY keys below the Aggregate into WHERE via Calcite's CoreRules.FILTER_AGGREGATE_TRANSPOSE.",
+      "conditions": "Predicate must reference only grouping columns (and not aggregate results).",
+      "default": "always",
+      "example": "-- before\nSELECT dim1, COUNT(*) FROM druid.foo GROUP BY dim1 HAVING dim1 = 'a'\n-- after\nSELECT dim1, COUNT(*) FROM druid.foo WHERE dim1 = 'a' GROUP BY dim1",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.having-grouping-sets",
+      "support": "partial",
+      "name": "Calcite FilterAggregateTransposeRule on GROUPING SETS",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:BASE_RULES"
+      ],
+      "summary": "CoreRules.FILTER_AGGREGATE_TRANSPOSE only pushes predicates on columns present in the intersection of all grouping sets; predicates on columns absent from some grouping sets remain in HAVING.",
+      "conditions": "Applies when the filtered column is in every grouping set.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-setop",
+      "support": "partial",
+      "name": "Filter pushdown into UnionDataSource / UNION ALL",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/rule/DruidUnionDataSourceRule.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/rule/DruidRules.java"
+      ],
+      "summary": "When UNION ALL of tables is fused into a single Druid UnionDataSource, the outer WHERE filter is attached directly to the UnionDataSource and pushed to every underlying table scan; Calcite's CoreRules.FILTER_SET_OP_TRANSPOSE is not explicitly in BASE_RULES.",
+      "conditions": "Applies to table-level UNION ALL collapsed into UnionDataSource.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-window",
+      "support": "none",
+      "name": "No Filter-below-Window pushdown rule",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java"
+      ],
+      "summary": "Druid does not register a rule to push filters on PARTITION BY keys below Window operators.",
+      "conditions": "",
+      "default": "none",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-scan",
+      "support": "full",
+      "name": "Filter fusion into DruidQuery scan & storage bitmap indexes",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/rule/DruidRules.java:rules",
+        "sql/src/main/java/org/apache/druid/sql/calcite/filtration/MoveTimeFiltersToIntervals.java",
+        "processing/src/main/java/org/apache/druid/segment/QueryableIndexCursorHolder.java"
+      ],
+      "summary": "Fuses WHERE filters into PartialDruidQuery.Stage.WHERE_FILTER, extracts __time predicates into segment intervals, prunes segments via SegmentPruner, and evaluates remaining predicates via segment bitmap indexes and vectorized matchers.",
+      "conditions": "Applies to all native Druid table scans and filtered datasources.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-cte",
+      "support": "full",
+      "name": "Predicate pushdown into inlined non-recursive CTEs / views",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:filterProjectTransposeRule"
+      ],
+      "summary": "Because Calcite inlines non-recursive CTEs and views into the relational tree during SQL-to-Rel conversion, FilterProjectTransposeRule and FilterAggregateTransposeRule push outer predicates directly into CTE bodies.",
+      "conditions": "Applies to all non-recursive WITH CTEs and SQL views.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pullup",
+      "support": "partial",
+      "name": "Filter pull-up out of join / correlate",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:buildDecoupledLogicalOptimizationProgram"
+      ],
+      "summary": "The decoupled logical planner includes JoinExtractFilterRule and FilterCorrelateRule to normalize filters around joins and correlates; classic Volcano planning relies primarily on pushdown.",
+      "conditions": "Active in DRUID_DAG_CONVENTION_RULES (decoupled planner).",
+      "default": "config: plannerStrategy",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.join-derive",
+      "support": "full",
+      "name": "Join RHS-to-LHS filter correlation & redundant IS NOT NULL cleanup",
+      "where": [
+        "processing/src/main/java/org/apache/druid/segment/join/filter/JoinFilterAnalyzer.java:computeJoinFilterPreAnalysis",
+        "processing/src/main/java/org/apache/druid/segment/join/filter/JoinFilterCorrelations.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/rule/FilterJoinExcludePushToChildRule.java"
+      ],
+      "summary": "Derives base-table (LHS) join-key IN/equality filters from RHS filter predicates on lookup/inline/broadcast join tables via JoinFilterCorrelations, and removes redundant IS NOT NULL predicates on inner join keys.",
+      "conditions": "Enabled by default (`enableJoinFilterRewrite=true`, `enableJoinFilterRewriteValueColumnFilters=true`).",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.reorder",
+      "support": "full",
+      "name": "Cost-ordered bitmap index intersection & index-before-matcher staging",
+      "where": [
+        "processing/src/main/java/org/apache/druid/segment/filter/AndFilter.java:makeFilterBundleBuilder",
+        "processing/src/main/java/org/apache/druid/query/filter/FilterBundle.java",
+        "processing/src/main/java/org/apache/druid/segment/index/BitmapColumnIndex.java:estimatedComputeCost"
+      ],
+      "summary": "AndFilter partitions conjuncts into indexable BitmapColumnIndex builders and post-filter ValueMatchers, sorts the index builders by `estimatedComputeCost()`, intersects bitmaps in ascending cost order with short-circuiting on empty bitmaps, and only runs post-filter ValueMatchers on rows surviving the bitmap intersection.",
+      "conditions": "Applies to every AndFilter evaluated against a QueryableIndex segment.",
+      "default": "always",
+      "example": "-- Conjuncts sorted by BitmapColumnIndex.estimatedComputeCost():\n-- 1. EqualityFilter (cost ~1) bitmap lookup\n-- 2. RangeFilter (cost ~rangeSize) bitmap union\n-- 3. Post-filter ValueMatcher only on surviving bitmap rows",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.or-expansion",
+      "support": "partial",
+      "name": "OR-factoring via CNF conversion & OR-of-equalities to IN",
+      "where": [
+        "processing/src/main/java/org/apache/druid/segment/filter/cnf/CalciteCnfHelper.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/filtration/ConvertSelectorsToIns.java",
+        "processing/src/main/java/org/apache/druid/segment/filter/OrFilter.java"
+      ],
+      "summary": "Factors common predicates out of OR via CNF conversion in JoinFilterAnalyzer and merges OR-of-equalities into TypedInFilter; OrFilter natively unions Roaring bitmaps across branches rather than rewriting OR into UNION ALL.",
+      "conditions": "CNF conversion applies during join filter analysis; bitmap union applies to all indexable OrFilters.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.prune",
+      "support": "full",
+      "name": "DruidRelFieldTrimmer & columnar projection pruning",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/DruidRelFieldTrimmer.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:DecorrelateAndTrimFieldsProgram",
+        "sql/src/main/java/org/apache/druid/sql/calcite/rule/ProjectAggregatePruneUnusedCallRule.java"
+      ],
+      "summary": "Trims unused columns throughout the relational tree via DruidRelFieldTrimmer (extended for DruidUnnest/LogicalUnnest), prunes unused aggregate calls via ProjectAggregatePruneUnusedCallRule, and only reads referenced segment columns in QueryableIndexCursorFactory.",
+      "conditions": "Always runs in pre-program and decoupled logical optimization.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.merge",
+      "support": "full",
+      "name": "ProjectMergeRule (bloat-bounded) & ProjectRemoveRule",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:projectMergeRule",
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:ABSTRACT_RELATIONAL_RULES"
+      ],
+      "summary": "Merges adjacent Project operators up to `sqlPlannerBloat` and removes identity projections via CoreRules.PROJECT_REMOVE.",
+      "conditions": "Bounded by QueryContextParameters.SQL_PLANNER_BLOAT (default 1000).",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.late-mat",
+      "support": "full",
+      "name": "Bitmap-driven late column materialization",
+      "where": [
+        "processing/src/main/java/org/apache/druid/segment/QueryableIndexCursorHolder.java",
+        "processing/src/main/java/org/apache/druid/segment/BitmapOffset.java",
+        "processing/src/main/java/org/apache/druid/segment/vector/BitmapVectorOffset.java"
+      ],
+      "summary": "Indexable WHERE filters are evaluated purely against compressed Roaring/Concise bitmaps to produce a BitmapOffset / BitmapVectorOffset; non-filter output and metric columns are only decompressed and read for row IDs that pass the filter.",
+      "conditions": "Automatic for all indexed filters on QueryableIndex segments.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.unused-cte",
+      "support": "full",
+      "name": "Unused CTE and subquery column pruning",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/DruidRelFieldTrimmer.java"
+      ],
+      "summary": "Unreferenced CTEs are dropped during SQL-to-Rel conversion, and unused columns from referenced CTEs or derived tables are pruned by DruidRelFieldTrimmer.",
+      "conditions": "Always active.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.expr-pushdown",
+      "support": "full",
+      "name": "VirtualColumn pushdown & JoinPushExpressions",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:BASE_RULES",
+        "sql/src/main/java/org/apache/druid/sql/calcite/rel/VirtualColumnRegistry.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/rule/DruidRules.java"
+      ],
+      "summary": "Fuses computed expressions into segment-level VirtualColumns (evaluated vectorized on Historicals) and pushes join-key expressions below joins via CoreRules.JOIN_PUSH_EXPRESSIONS.",
+      "conditions": "Always active.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.exists-semijoin",
+      "support": "full",
+      "name": "Calcite SubQueryRemoveRule EXISTS/IN to semi-join",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:buildPreProgram",
+        "sql/src/main/java/org/apache/druid/sql/calcite/rule/DruidJoinRule.java"
+      ],
+      "summary": "Programs.subQuery rewrites EXISTS and IN subqueries into semi-joins (or inner joins on grouped distinct keys), which DruidJoinRule lowers to broadcast hash joins (or sort-merge joins in MSQ).",
+      "conditions": "Subject to subquery row-limit / broadcast constraints in native mode.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.corr-in-lateral",
+      "support": "partial",
+      "name": "Correlated IN decorrelation via RelDecorrelator",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:DecorrelateAndTrimFieldsProgram"
+      ],
+      "summary": "Programs.subQuery + RelDecorrelator attempt to decorrelate correlated IN subqueries into joins; arbitrary correlated subqueries that cannot be decorrelated are rejected at planning time (Druid only supports Correlate for UNNEST).",
+      "conditions": "Succeeds only when RelDecorrelator eliminates the LogicalCorrelate.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.notexists-antijoin",
+      "support": "partial",
+      "name": "NOT EXISTS rewritten to LEFT JOIN + IS NULL",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:buildPreProgram",
+        "sql/src/main/java/org/apache/druid/sql/calcite/rule/DruidJoinRule.java"
+      ],
+      "summary": "Programs.subQuery + RelDecorrelator rewrite decorrelatable NOT EXISTS subqueries into LEFT JOIN with an IS NULL filter on the right side (Druid has no dedicated native anti-join operator).",
+      "conditions": "Requires successful decorrelation.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.notin-antijoin",
+      "support": "partial",
+      "name": "NOT IN subquery rewritten via SubQueryRemoveRule",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:buildPreProgram",
+        "sql/src/main/java/org/apache/druid/sql/calcite/rule/InlineValuesSubQueryRule.java"
+      ],
+      "summary": "Constant `NOT IN (VALUES ...)` is rewritten to `NOT SEARCH(..., Sarg[...])` by InlineValuesSubQueryRule; general `NOT IN (SELECT ...)` is rewritten by Calcite's SubQueryRemoveRule into null-aware aggregate + LEFT JOIN checks.",
+      "conditions": "Subject to subquery materialization limits.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.scalar-decorrelate",
+      "support": "full",
+      "name": "RelDecorrelator correlated scalar/aggregate subquery decorrelation",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:DecorrelateAndTrimFieldsProgram"
+      ],
+      "summary": "Uses Calcite's `RelDecorrelator.decorrelateQuery` in the pre-program to flatten correlated scalar and aggregate subqueries into joins with grouped aggregates (handling count-bug semantics).",
+      "conditions": "Always runs in DecorrelateAndTrimFieldsProgram.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.lateral-decorrelate",
+      "support": "partial",
+      "name": "RelDecorrelator + UNNEST correlate lowering",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:DecorrelateAndTrimFieldsProgram",
+        "sql/src/main/java/org/apache/druid/sql/calcite/rule/DruidCorrelateUnnestRule.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/rule/logical/LogicalUnnestRule.java"
+      ],
+      "summary": "RelDecorrelator flattens decorrelatable LATERAL subqueries, while LogicalCorrelate over UNNEST is lowered directly to Druid's native UnnestDataSource via DruidCorrelateUnnestRule / LogicalUnnestRule; general non-decorrelatable LATERAL joins are unsupported.",
+      "conditions": "UNNEST requires EngineFeature.UNNEST.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.uncorrelated-once",
+      "support": "full",
+      "name": "Subquery single evaluation & inlining on Broker / MSQ broadcast",
+      "where": [
+        "processing/src/main/java/org/apache/druid/query/SubqueryQueryRunner.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/rule/DruidJoinRule.java",
+        "multi-stage-query/src/main/java/org/apache/druid/msq/querykit/BroadcastJoinSegmentMapFnProcessor.java"
+      ],
+      "summary": "Uncorrelated subqueries (e.g. scalar subqueries or join RHS) are executed once on the Broker (or as a dedicated upstream stage in MSQ), materialized as an InlineDataSource / FrameBasedInlineDataSource, and broadcast to Historicals/workers.",
+      "conditions": "Native Broker inlining is bounded by `maxSubqueryRows` and `maxSubqueryBytes`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.cache",
+      "support": "none",
+      "name": "No correlated subquery per-parameter memoization",
+      "where": [],
+      "summary": "Druid requires correlated subqueries to be decorrelated at plan time and does not execute correlated subqueries with runtime parameter caching.",
+      "conditions": "",
+      "default": "none",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.magic-decorrelate",
+      "support": "none",
+      "name": "No magic-set decorrelation",
+      "where": [],
+      "summary": "Druid uses Calcite's standard RelDecorrelator and does not implement magic-set decorrelation.",
+      "conditions": "",
+      "default": "none",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.any-all",
+      "support": "full",
+      "name": "Calcite SubQueryRemoveRule for ANY / SOME / ALL",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:buildPreProgram"
+      ],
+      "summary": "Calcite's Programs.subQuery rewrites quantified `= ANY`, `> ANY`, `> ALL` subqueries into semi-joins or MIN/MAX aggregate joins.",
+      "conditions": "Always runs in buildPreProgram.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.exists-limit",
+      "support": "partial",
+      "name": "SubQueryRemoveRule distinct/existence rewrite",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:buildPreProgram"
+      ],
+      "summary": "Calcite's SubQueryRemoveRule converts EXISTS into an existence aggregate/semi-join without requiring full inner sorting, though Druid's native hash join does not short-circuit an uncorrelated inner subquery scan at the first match.",
+      "conditions": "Standard Calcite subquery removal.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.count-gt-zero-to-exists",
+      "support": "none",
+      "name": "No COUNT(*) > 0 subquery to EXISTS rewrite",
+      "where": [],
+      "summary": "Druid does not rewrite correlated `COUNT(*) > 0` scalar subqueries into EXISTS semi-joins.",
+      "conditions": "",
+      "default": "none",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.view",
+      "support": "full",
+      "name": "View and derived-table flattening via PartialDruidQuery fusion",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/rule/DruidRules.java:DruidQueryRule",
+        "sql/src/main/java/org/apache/druid/sql/calcite/rel/PartialDruidQuery.java"
+      ],
+      "summary": "Calcite expands views and derived tables during SQL-to-Rel conversion, and DruidRules fuses scan + where + project + aggregate + having + sort stages into a single flat PartialDruidQuery wherever possible to avoid Broker-side subqueries.",
+      "conditions": "Fuses whenever stage ordering matches PartialDruidQuery.Stage.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.cte-inline",
+      "support": "full",
+      "name": "Always-inline non-recursive CTEs",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/DruidSqlToRelConverter.java"
+      ],
+      "summary": "Calcite expands WITH CTEs inline into the logical plan tree; Druid does not have a cost-based CTE materialization vs inlining toggle.",
+      "conditions": "Applies to all non-recursive CTEs.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.setop-flatten",
+      "support": "partial",
+      "name": "UnionDataSource flattening & decoupled UNION_MERGE",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/rule/DruidUnionDataSourceRule.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:buildDecoupledLogicalOptimizationProgram"
+      ],
+      "summary": "DruidUnionDataSourceRule flattens UNION ALL of base tables into a single multi-table UnionDataSource; Calcite's CoreRules.UNION_MERGE is omitted in classic Volcano (for planning-time reasons) but enabled in the decoupled logical Hep program.",
+      "conditions": "Full flattening in decoupled planner and for table-level UnionDataSource.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.cte-reuse",
+      "support": "none",
+      "name": "No materialized CTE sharing across multiple references",
+      "where": [],
+      "summary": "Referenced CTEs are expanded inline and executed per reference (though identical segment-level subqueries may hit Druid's segment or result cache).",
+      "conditions": "",
+      "default": "none",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.elim-fk",
+      "support": "none",
+      "name": "No foreign-key inner join elimination",
+      "where": [],
+      "summary": "Druid does not maintain foreign-key constraints and does not eliminate inner joins via FK metadata.",
+      "conditions": "",
+      "default": "none",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.elim-outer-unique",
+      "support": "partial",
+      "name": "Calcite ProjectJoinRemoveRule (sort-merge joins only)",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:FANCY_JOIN_RULES"
+      ],
+      "summary": "CoreRules.PROJECT_JOIN_REMOVE is included in FANCY_JOIN_RULES (enabled when the join algorithm requires subqueries, such as MSQ sort-merge join) and removes a LEFT/RIGHT join when the inner side is provably unique on the join key and unused; omitted for native broadcast joins.",
+      "conditions": "Active only when `JoinAlgorithm.requiresSubquery()` is true and Calcite uniqueness metadata proves inner uniqueness.",
+      "default": "config: sqlJoinAlgorithm=sortMerge",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.elim-self",
+      "support": "none",
+      "name": "No self-join elimination on unique keys",
+      "where": [],
+      "summary": "Druid does not enforce primary/unique key constraints on datasources and does not perform self-join elimination.",
+      "conditions": "",
+      "default": "none",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.outer-to-inner",
+      "support": "full",
+      "name": "Outer join simplification via null-rejecting filters",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/rule/FilterJoinExcludePushToChildRule.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:FANCY_JOIN_RULES"
+      ],
+      "summary": "Both FilterJoinExcludePushToChildRule (for broadcast joins) and CoreRules.FILTER_INTO_JOIN (for sort-merge joins) call Calcite's simplifyJoin to downgrade LEFT/RIGHT/FULL outer joins to INNER joins when a WHERE predicate rejects nulls from the nullable side.",
+      "conditions": "Fires whenever a filter above an outer join is strong (null-rejecting) on the outer side.",
+      "default": "always",
+      "example": "-- before\nSELECT a.dim1, b.val FROM a LEFT JOIN b ON a.k = b.k WHERE b.val = 'x'\n-- after\nSELECT a.dim1, b.val FROM a INNER JOIN b ON a.k = b.k WHERE b.val = 'x'",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.full-to-left",
+      "support": "full",
+      "name": "FULL OUTER join downgrade to LEFT/RIGHT/INNER",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/rule/FilterJoinExcludePushToChildRule.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:FANCY_JOIN_RULES"
+      ],
+      "summary": "FilterJoinExcludePushToChildRule and CoreRules.FILTER_INTO_JOIN downgrade FULL OUTER JOIN to LEFT, RIGHT, or INNER when null-rejecting filters apply to one or both sides.",
+      "conditions": "Always active.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.semi-reduce",
+      "support": "partial",
+      "name": "Right-hand distinct grouping & broadcast key correlation",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:ABSTRACT_RELATIONAL_RULES",
+        "processing/src/main/java/org/apache/druid/segment/join/filter/JoinFilterAnalyzer.java"
+      ],
+      "summary": "Calcite's JOIN_TO_SEMI_JOIN rules are intentionally omitted (comment in CalciteRulesManager explains DruidJoinRule handles them directly as joins), while JoinFilterAnalyzer performs semi-join-like RHS-to-LHS key-set correlation pushdown to base segment bitmaps.",
+      "conditions": "Broadcast join correlation enabled by default.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.empty-prune",
+      "support": "full",
+      "name": "PruneEmptyRules empty-relation propagation",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:ABSTRACT_RULES"
+      ],
+      "summary": "Registers Calcite's full PruneEmptyRules suite (`JOIN_LEFT_INSTANCE`, `JOIN_RIGHT_INSTANCE`, `UNION_INSTANCE`, `PROJECT_INSTANCE`, `FILTER_INSTANCE`, `SORT_INSTANCE`, `AGGREGATE_INSTANCE`, `SORT_FETCH_ZERO_INSTANCE`) to prune empty join/union branches.",
+      "conditions": "Always active in ABSTRACT_RULES.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.cross-to-inner",
+      "support": "full",
+      "name": "Cross join to inner join conversion (high cross-join penalty)",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/rel/CostEstimates.java:COST_JOIN_CROSS",
+        "sql/src/main/java/org/apache/druid/sql/calcite/rule/FilterJoinExcludePushToChildRule.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:FANCY_JOIN_RULES"
+      ],
+      "summary": "Pushes WHERE join predicates into CROSS JOIN conditions to turn them into INNER joins; CostEstimates assigns `COST_JOIN_CROSS = 1e8` (higher than `COST_SUBQUERY = 1e5`) so Volcano strongly prefers pushing join predicates over keeping cross joins.",
+      "conditions": "Always active.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.redundant-distinct",
+      "support": "partial",
+      "name": "Aggregate-join transpose & unique-key distinct removal",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:ABSTRACT_RELATIONAL_RULES"
+      ],
+      "summary": "CoreRules.AGGREGATE_REMOVE drops redundant DISTINCT/GROUP BY when Calcite metadata proves uniqueness, and CoreRules.AGGREGATE_JOIN_TRANSPOSE can push distinct/aggregates below joins.",
+      "conditions": "Limited by lack of primary-key metadata on base Druid tables.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.dp",
+      "support": "none",
+      "name": "No DP join-order enumeration",
+      "where": [],
+      "summary": "Druid does not implement DPsize/DPccp/DPhyp join ordering; join exploration is limited to Calcite Volcano rules.",
+      "conditions": "",
+      "default": "none",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.greedy",
+      "support": "none",
+      "name": "No greedy / LOPT / MultiJoin ordering",
+      "where": [],
+      "summary": "Druid does not register Calcite's JoinToMultiJoinRule / LoptOptimizeJoinRule.",
+      "conditions": "",
+      "default": "none",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.genetic",
+      "support": "none",
+      "name": "No genetic / randomized join ordering",
+      "where": [],
+      "summary": "Druid does not use GEQO or randomized join search.",
+      "conditions": "",
+      "default": "none",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.outer-reorder",
+      "support": "partial",
+      "name": "Limited join commutativity & left push-through (sort-merge only)",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:FANCY_JOIN_RULES"
+      ],
+      "summary": "Includes CoreRules.JOIN_COMMUTE and JoinPushThroughJoinRule.LEFT only in FANCY_JOIN_RULES (sort-merge joins); deliberately omitted for native broadcast joins to prevent putting the large base table on the right (subquery) side.",
+      "conditions": "Active only when `JoinAlgorithm.requiresSubquery()` is true.",
+      "default": "config: sqlJoinAlgorithm=sortMerge",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.bushy",
+      "support": "partial",
+      "name": "Bushy join shapes via Volcano (sort-merge only)",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:FANCY_JOIN_RULES"
+      ],
+      "summary": "When FANCY_JOIN_RULES is enabled (MSQ sort-merge), Volcano can explore alternate join trees via JOIN_COMMUTE and JoinPushThroughJoinRule.LEFT; native broadcast joins enforce left-deep chains rooted at the base table.",
+      "conditions": "Only for join algorithms that require subqueries.",
+      "default": "config: sqlJoinAlgorithm=sortMerge",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.cardinality",
+      "support": "none",
+      "name": "No cardinality-histogram-driven join ordering",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/rel/CostEstimates.java"
+      ],
+      "summary": "Druid's SQL cost model uses fixed heuristic constants/multipliers rather than table histograms or NDV-based cardinality estimates to drive join ordering.",
+      "conditions": "",
+      "default": "none",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.hints",
+      "support": "partial",
+      "name": "SQL query hints (BROADCAST) & join algorithm context",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/DruidHint.java",
+        "processing/src/main/java/org/apache/druid/query/JoinAlgorithm.java"
+      ],
+      "summary": "Supports SQL join hints (e.g. `/*+ BROADCAST(t) */`) and query context `sqlJoinAlgorithm` (`broadcast` vs `sortMerge`) to control join execution strategy, though not arbitrary join-order forcing hints.",
+      "conditions": "Used primarily by MSQ to override sort-merge with broadcast on specific join inputs.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.join-algo",
+      "support": "full",
+      "name": "Broadcast Hash Join, Lookup Join & MSQ Sort-Merge Join",
+      "where": [
+        "processing/src/main/java/org/apache/druid/query/JoinAlgorithm.java",
+        "processing/src/main/java/org/apache/druid/segment/join/HashJoinEngine.java",
+        "processing/src/main/java/org/apache/druid/segment/join/lookup/LookupJoinMatcher.java",
+        "multi-stage-query/src/main/java/org/apache/druid/msq/querykit/common/SortMergeJoinFrameProcessor.java"
+      ],
+      "summary": "Selects between native broadcast hash join (`HashJoinEngine`), zero-copy lookup join (`LookupJoinMatcher`), and MSQ distributed sort-merge join (`SortMergeJoinFrameProcessor`), controlled via `sqlJoinAlgorithm` and `BROADCAST` hints.",
+      "conditions": "Native engine supports broadcast hash/lookup joins; MSQ supports both broadcast and sort-merge.",
+      "default": "config: sqlJoinAlgorithm",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.build-side",
+      "support": "partial",
+      "name": "Right-hand build side convention (base table on left)",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/rule/DruidJoinRule.java",
+        "processing/src/main/java/org/apache/druid/segment/join/HashJoinSegmentCursorFactory.java"
+      ],
+      "summary": "Broadcast hash joins always stream the left (base) segment and build/probe the right-hand Joinable (lookup, inline subquery, or broadcast table); does not dynamically flip build/probe sides by runtime cardinality.",
+      "conditions": "Left input is always probe side in native broadcast hash joins.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.right-semi-join",
+      "support": "none",
+      "name": "No Right Semi Join operator",
+      "where": [],
+      "summary": "Druid does not have a dedicated Right Semi Join physical operator.",
+      "conditions": "",
+      "default": "none",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.runtime-filter",
+      "support": "partial",
+      "name": "JoinFilterAnalyzer RHS-to-LHS key-set correlation pushdown",
+      "where": [
+        "processing/src/main/java/org/apache/druid/segment/join/filter/JoinFilterAnalyzer.java",
+        "processing/src/main/java/org/apache/druid/segment/join/filter/JoinFilterCorrelations.java"
+      ],
+      "summary": "For broadcast/lookup joins where the right-hand side is materialized before scanning base segments, JoinFilterAnalyzer extracts matching RHS join keys and pushes them down as IN/equality filters onto the base segment's bitmap indexes (a form of static/pre-scan sideways information passing), though Druid does not build dynamic Bloom runtime filters across MSQ sort-merge shuffle stages.",
+      "conditions": "Applies to broadcast hash joins and lookup joins with RHS filter predicates.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.partitionwise",
+      "support": "partial",
+      "name": "MSQ hash/range-clustered stage execution",
+      "where": [
+        "multi-stage-query/src/main/java/org/apache/druid/msq/querykit/ShuffleSpecFactories.java",
+        "multi-stage-query/src/main/java/org/apache/druid/msq/querykit/common/SortMergeJoinStageProcessor.java"
+      ],
+      "summary": "MSQ partitions intermediate stages by join/grouping keys via ShuffleSpecFactories for parallel sort-merge joins and partitioned aggregations; native Historical queries do not perform colocated partition-wise joins across base segments.",
+      "conditions": "Available in MSQ engine.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.bka-mrr",
+      "support": "none",
+      "name": "No BKA / MRR / block nested loop join",
+      "where": [],
+      "summary": "Druid executes joins via hash/lookup or sort-merge rather than index nested-loop BKA/MRR.",
+      "conditions": "",
+      "default": "none",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.memoize",
+      "support": "none",
+      "name": "No Memoize parameterized inner-side cache operator",
+      "where": [],
+      "summary": "Druid does not have a parameterized nested-loop Memoize operator.",
+      "conditions": "",
+      "default": "none",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.memoize-antijoin",
+      "support": "none",
+      "name": "No Memoize caching for anti-joins",
+      "where": [],
+      "summary": "Druid does not have a Memoize operator.",
+      "conditions": "",
+      "default": "none",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.parallel",
+      "support": "full",
+      "name": "Per-segment parallel Historical execution + ParallelCombiner + MSQ DAG",
+      "where": [
+        "processing/src/main/java/org/apache/druid/query/ChainedExecutionQueryRunner.java",
+        "processing/src/main/java/org/apache/druid/query/groupby/epinephelinae/ParallelCombiner.java",
+        "processing/src/main/java/org/apache/druid/query/groupby/epinephelinae/GroupByMergingQueryRunner.java",
+        "multi-stage-query/src/main/java/org/apache/druid/msq/querykit/MultiQueryKit.java"
+      ],
+      "summary": "Historicals execute queries in parallel across segments using a prioritized processing thread pool (`ChainedExecutionQueryRunner`), combine intermediate GroupBy results via a parallel tree-merge (`ParallelCombiner`), and MSQ executes multi-stage parallel worker DAGs.",
+      "conditions": "Always active; ParallelCombiner controlled by `druid.processing.numMergeBuffers` and `groupByEnableMultiValueUnnesting` / `numParallelCombineThreads`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.adaptive",
+      "support": "partial",
+      "name": "Runtime TopN algorithm selection & monomorphic bytecode specialization",
+      "where": [
+        "processing/src/main/java/org/apache/druid/query/topn/TopNAlgorithmSelector.java",
+        "processing/src/main/java/org/apache/druid/query/monomorphicprocessing/SpecializationService.java",
+        "processing/src/main/java/org/apache/druid/query/groupby/epinephelinae/SpillingGrouper.java"
+      ],
+      "summary": "Adapts per segment at runtime: switches to two-pass metric-first TopN for high-cardinality wide records, dynamically specializes hot TopN scanner bytecode after 10,000 iterations, and spills GroupBy hash tables to disk on buffer exhaustion; does not re-plan join order mid-query.",
+      "conditions": "Always active per segment.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.vectorize",
+      "support": "full",
+      "name": "Vectorized columnar query engine & ASM bytecode specialization",
+      "where": [
+        "processing/src/main/java/org/apache/druid/segment/vector/VectorCursor.java",
+        "processing/src/main/java/org/apache/druid/query/groupby/epinephelinae/vector/VectorGroupByEngine.java",
+        "processing/src/main/java/org/apache/druid/query/timeseries/TimeseriesQueryEngine.java:processVectorized",
+        "processing/src/main/java/org/apache/druid/query/monomorphicprocessing/SpecializationService.java"
+      ],
+      "summary": "Processes 512-row column batches via `VectorCursor`, `VectorValueMatcher`, `VectorGroupByEngine`, and vectorized `TimeseriesQueryEngine` whenever `CursorHolder#canVectorize()` is true, and uses ASM bytecode generation (`SpecializationService`) to devirtualize hot TopN inner loops.",
+      "conditions": "Enabled by default (`vectorize=true` in QueryContext; `vectorSize=512`).",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.factorized-rows",
+      "support": "none",
+      "name": "No factorized join representation",
+      "where": [],
+      "summary": "Druid materializes flat tuples/vectors out of hash and sort-merge joins rather than factorized trees.",
+      "conditions": "",
+      "default": "none",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.distribution",
+      "support": "full",
+      "name": "Broker/Historical scatter-gather & MSQ ShuffleSpec placement",
+      "where": [
+        "server/src/main/java/org/apache/druid/client/CachingClusteredClient.java",
+        "multi-stage-query/src/main/java/org/apache/druid/msq/querykit/ShuffleSpecFactories.java",
+        "multi-stage-query/src/main/java/org/apache/druid/msq/querykit/DataSourcePlanner.java"
+      ],
+      "summary": "Native queries scatter to Historicals and merge partial results on Brokers without inter-Historical shuffles; MSQ chooses between broadcast, hash/key-range shuffle (`ShuffleSpecFactories`), and single-partition gather per stage.",
+      "conditions": "Always active.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.eager",
+      "support": "partial",
+      "name": "Calcite AggregateJoinTransposeRule",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:ABSTRACT_RELATIONAL_RULES"
+      ],
+      "summary": "Registers Calcite's `CoreRules.AGGREGATE_JOIN_TRANSPOSE` to push partial/eager aggregation below joins when aggregate functions are decomposable.",
+      "conditions": "Subject to Volcano cost comparison (avoiding extra Broker subqueries for broadcast joins).",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.pullup",
+      "support": "full",
+      "name": "AggregatePullUpLookupRule (pull injective LOOKUP above GROUP BY)",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/rule/AggregatePullUpLookupRule.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:buildReductionProgram"
+      ],
+      "summary": "Pulls injective `LOOKUP(dim, 'lookupName')` expressions up above `GROUP BY` so aggregation runs directly on the dictionary-encoded base column and the lookup is evaluated only once per output group.",
+      "conditions": "Requires `pullUpLookup=true` (default) and an injective lookup.",
+      "default": "always",
+      "example": "-- before\nSELECT LOOKUP(dim1, 'iso_codes'), COUNT(*) FROM druid.foo GROUP BY 1\n-- after\nSELECT LOOKUP(dim1, 'iso_codes'), cnt FROM (SELECT dim1, COUNT(*) cnt FROM druid.foo GROUP BY dim1)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.two-phase",
+      "support": "full",
+      "name": "Per-segment / Historical / Broker two-phase (and multi-phase) aggregation",
+      "where": [
+        "processing/src/main/java/org/apache/druid/query/groupby/GroupingEngine.java",
+        "processing/src/main/java/org/apache/druid/query/groupby/epinephelinae/GroupByMergingQueryRunner.java",
+        "processing/src/main/java/org/apache/druid/query/timeseries/TimeseriesQueryQueryToolChest.java",
+        "processing/src/main/java/org/apache/druid/query/topn/TopNQueryQueryToolChest.java"
+      ],
+      "summary": "Every native aggregate query (`GroupBy`, `Timeseries`, `TopN`) executes partial aggregation per segment on Historicals, merges per-Historical results via combining aggregators (`AggregatorFactory#getCombiningFactory`), and performs final merge + post-aggregators on the Broker (or final MSQ stage).",
+      "conditions": "Always active for all native and MSQ aggregations.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-split",
+      "support": "full",
+      "name": "Exact DISTINCT expansion (GROUPING SETS or join) & HLL/Theta approximation",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:baseRuleSet",
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/PlannerConfig.java:isUseApproximateCountDistinct",
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/PlannerConfig.java:isUseGroupingSetForExactDistinct"
+      ],
+      "summary": "By default rewrites `COUNT(DISTINCT x)` to approximate HyperLogLog/DataSketches HLL (`useApproximateCountDistinct=true`). When exact distinct is requested, expands distinct aggregates via `CoreRules.AGGREGATE_EXPAND_DISTINCT_AGGREGATES` (GROUPING SETS / subtotals) or `AGGREGATE_EXPAND_DISTINCT_AGGREGATES_TO_JOIN`.",
+      "conditions": "Controlled by `useApproximateCountDistinct` (default true) and `useGroupingSetForExactDistinct`.",
+      "default": "config: useApproximateCountDistinct",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-reduce",
+      "support": "partial",
+      "name": "AggregateMergeRule & DruidAggregateRemoveRedundancyRule",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/rule/AggregateMergeRule.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/rule/logical/DruidAggregateRemoveRedundancyRule.java"
+      ],
+      "summary": "Merges stacked Aggregates (even across an intervening Project via `AggregateMergeRule.WithProject`) and removes redundant aggregate/project layers via `DruidAggregateRemoveRedundancyRule`, though Druid lacks base-table FD/PK constraints to prune arbitrary functionally dependent grouping keys.",
+      "conditions": "Always active in baseRuleSet.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-elim",
+      "support": "partial",
+      "name": "Calcite AggregateRemoveRule",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:ABSTRACT_RELATIONAL_RULES"
+      ],
+      "summary": "CoreRules.AGGREGATE_REMOVE eliminates a GROUP BY / DISTINCT when Calcite uniqueness metadata proves the input is already unique on the grouping keys (e.g., on top of another GROUP BY or VALUES).",
+      "conditions": "Requires Calcite unique-key metadata.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.minmax-index",
+      "support": "full",
+      "name": "TimeBoundaryQuery via O(1) TimeBoundaryInspector metadata",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/rel/DruidQuery.java:toTimeBoundaryQuery",
+        "processing/src/main/java/org/apache/druid/query/timeboundary/TimeBoundaryQueryRunnerFactory.java:canUseTimeBoundaryInspector",
+        "processing/src/main/java/org/apache/druid/query/timeboundary/TimeBoundaryQueryQueryToolChest.java:filterSegments"
+      ],
+      "summary": "Rewrites `SELECT MIN(__time)` or `SELECT MAX(__time)` into a native `TimeBoundaryQuery`, which prunes all segments except the earliest/latest time-chunk and reads `minTime`/`maxTime` in O(1) from `TimeBoundaryInspector` without scanning rows.",
+      "conditions": "Applies to unfiltered single `MIN(__time)` or `MAX(__time)` queries without virtual columns or offsets.",
+      "default": "always",
+      "example": "-- before\nSELECT MAX(__time) FROM druid.foo\n-- after\nTimeBoundaryQuery(bound='maxTime') -> O(1) TimeBoundaryInspector.getMaxTime() on latest segment",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.reuse",
+      "support": "full",
+      "name": "Duplicate aggregate reuse & ProjectAggregatePruneUnusedCallRule",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/rule/ProjectAggregatePruneUnusedCallRule.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/rel/Grouping.java"
+      ],
+      "summary": "Prunes unused aggregate calls after projections via `ProjectAggregatePruneUnusedCallRule`, and deduplicates identical `AggregatorFactory` definitions when building `Grouping` (e.g. `AVG(x)` sharing `SUM(x)` and `COUNT(x)`).",
+      "conditions": "Always active.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-to-groupby",
+      "support": "full",
+      "name": "SELECT DISTINCT lowered to GroupByQuery with empty aggregators",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/rel/DruidQuery.java:toGroupByQuery"
+      ],
+      "summary": "Calcite converts `SELECT DISTINCT` to an Aggregate with zero agg calls, which Druid lowers to a native `GroupByQuery` (or `TopNQuery` when single-dimension + ORDER BY + LIMIT).",
+      "conditions": "Always active.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.grouping-sets",
+      "support": "full",
+      "name": "Native GroupBy subtotalsSpec for GROUPING SETS / ROLLUP / CUBE",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/rel/Subtotals.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/rel/DruidQuery.java:toGroupByQuery",
+        "processing/src/main/java/org/apache/druid/query/groupby/GroupByQuery.java"
+      ],
+      "summary": "Lowers SQL `GROUPING SETS`, `ROLLUP`, and `CUBE` into a single native `GroupByQuery` with `subtotalsSpec` so the base segments are scanned once and all subtotal combinations are computed in-memory on the Broker from the finest-grained aggregate.",
+      "conditions": "Requires EngineFeature.GROUPING_SETS (default enabled).",
+      "default": "always",
+      "example": "-- Single base scan computes all rollup levels via GroupByQuery.subtotalsSpec:\nSELECT dim1, dim2, COUNT(*) FROM druid.foo GROUP BY ROLLUP(dim1, dim2)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.filter-extract",
+      "support": "full",
+      "name": "DruidAggregateCaseToFilterRule & FilteredAggregatorFactory",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/rule/DruidAggregateCaseToFilterRule.java",
+        "processing/src/main/java/org/apache/druid/query/aggregation/FilteredAggregatorFactory.java"
+      ],
+      "summary": "Rewrites `COUNT/SUM(CASE WHEN cond THEN x ELSE 0/NULL END)` into SQL `FILTER (WHERE cond)` and lowers it to native `FilteredAggregatorFactory` (which supports vectorized filtered aggregation).",
+      "conditions": "Always active; extended SUM-with-0 rewrite controlled by `extendedFilteredSumRewrite`.",
+      "default": "always",
+      "example": "-- before\nSELECT COUNT(CASE WHEN country = 'US' THEN 1 END) FROM druid.foo\n-- after\nSELECT COUNT(*) FILTER (WHERE country = 'US') FROM druid.foo",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.streaming",
+      "support": "full",
+      "name": "StreamingMergeSortedGrouper & ordered Timeseries aggregation",
+      "where": [
+        "processing/src/main/java/org/apache/druid/query/groupby/epinephelinae/StreamingMergeSortedGrouper.java",
+        "processing/src/main/java/org/apache/druid/query/timeseries/TimeseriesQueryEngine.java",
+        "processing/src/main/java/org/apache/druid/query/CursorGranularizer.java"
+      ],
+      "summary": "Uses `StreamingMergeSortedGrouper` for constant-memory streaming merge of pre-sorted GroupBy streams, and `TimeseriesQueryEngine` + `CursorGranularizer` performs streaming time-bucketed aggregation exploiting segments' physical `__time` sort order.",
+      "conditions": "Timeseries always exploits `__time` order; StreamingMergeSortedGrouper used when merging sorted streams.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-reorder",
+      "support": "none",
+      "name": "No automatic GROUP BY key reordering to match ORDER BY",
+      "where": [],
+      "summary": "Druid does not reorder GROUP BY dimensions to match ORDER BY or segment sort order.",
+      "conditions": "",
+      "default": "none",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-reorder",
+      "support": "none",
+      "name": "No SELECT DISTINCT key reordering",
+      "where": [],
+      "summary": "Druid does not reorder DISTINCT keys to eliminate sorting.",
+      "conditions": "",
+      "default": "none",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.const-keys",
+      "support": "full",
+      "name": "AggregatePullUpConstants (remove constant GROUP BY keys)",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:ABSTRACT_RULES"
+      ],
+      "summary": "Registers `CoreRules.AGGREGATE_ANY_PULL_UP_CONSTANTS` to pull constant expressions out of GROUP BY keys into a post-aggregation Project.",
+      "conditions": "Always active in ABSTRACT_RULES.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.elim",
+      "support": "full",
+      "name": "SortRemoveRule & ScanTimeOrderRewriter (__time sort elimination)",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:ABSTRACT_RELATIONAL_RULES",
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/ScanTimeOrderRewriter.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/rel/DruidQuery.java:toScanQuery"
+      ],
+      "summary": "Removes redundant sorts via `CoreRules.SORT_REMOVE`, exploits segments' native `__time` sort order in `ScanQuery` (`order: ascending|descending` without sorting), and supports `ScanTimeOrderRewriter` to treat base tables as naturally ordered by `__time`.",
+      "conditions": "ScanQuery time-ordering is always available; `sqlScanTimeOrder` enables collation-based sort elision.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.limit-pushdown",
+      "support": "full",
+      "name": "GroupBy segment/Historical limit pushdown, Scan limit & SortCollapseRule",
+      "where": [
+        "processing/src/main/java/org/apache/druid/query/groupby/GroupByQuery.java:isApplyLimitPushDown",
+        "processing/src/main/java/org/apache/druid/query/groupby/epinephelinae/LimitedBufferHashGrouper.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/rule/SortCollapseRule.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:BASE_RULES"
+      ],
+      "summary": "Pushes ORDER BY + LIMIT into `GroupByQuery` per-segment/per-Historical `LimitedBufferHashGrouper`, pushes LIMIT into `ScanQuery` and `TimeseriesQuery`, collapses adjacent Sorts via `SortCollapseRule`, and pushes Sort through Project/Union/Join via Calcite transpose rules.",
+      "conditions": "GroupBy limit pushdown enabled by default (`applyLimitPushDown=true`, `applyLimitPushDownToSegment=true`).",
+      "default": "always",
+      "example": "-- GroupBy with ORDER BY + LIMIT pushes a min-max heap into each Historical:\nSELECT dim1, SUM(m1) s FROM druid.foo GROUP BY dim1 ORDER BY s DESC LIMIT 10",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.topn",
+      "support": "full",
+      "name": "Specialized TopNQuery & LimitedBufferHashGrouper min-max heap",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/rel/DruidQuery.java:toTopNQuery",
+        "processing/src/main/java/org/apache/druid/query/topn/PooledTopNAlgorithm.java",
+        "processing/src/main/java/org/apache/druid/query/topn/HeapBasedTopNAlgorithm.java",
+        "processing/src/main/java/org/apache/druid/query/groupby/epinephelinae/LimitedBufferHashGrouper.java"
+      ],
+      "summary": "Rewrites single-dimension `GROUP BY d ORDER BY metric LIMIT k` (k <= topN threshold, default 1000) into Druid's specialized approximate `TopNQuery` (`PooledTopNAlgorithm` / `HeapBasedTopNAlgorithm`), and uses a bounded min-max heap (`ByteBufferMinMaxOffsetHeap`) in `LimitedBufferHashGrouper` for exact multi-dim Top-N GroupBy.",
+      "conditions": "TopNQuery controlled by `useApproximateTopN` (default true) and `maxTopNLimit` (default 1000).",
+      "default": "always",
+      "example": "-- before\nSELECT dim1, SUM(m1) s FROM druid.foo GROUP BY dim1 ORDER BY s DESC LIMIT 10\n-- after\nTopNQuery(dimension='dim1', threshold=10, metric='s')",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.incremental",
+      "support": "none",
+      "name": "No incremental / partial sort on presorted prefix",
+      "where": [],
+      "summary": "Druid does not implement an incremental sort operator on a presorted key prefix.",
+      "conditions": "",
+      "default": "none",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.subquery-drop",
+      "support": "partial",
+      "name": "SortRemoveRule & SortCollapseRule",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/rule/SortCollapseRule.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:ABSTRACT_RELATIONAL_RULES"
+      ],
+      "summary": "Calcite drops non-LIMIT ORDER BY in subqueries during SQL-to-Rel conversion, and `SortCollapseRule` merges stacked Sort+Limit operators.",
+      "conditions": "Always active.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.key-reduce",
+      "support": "full",
+      "name": "SortRemoveConstantKeysRule",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:BASE_RULES"
+      ],
+      "summary": "Registers `CoreRules.SORT_REMOVE_CONSTANT_KEYS`, `EXCHANGE_REMOVE_CONSTANT_KEYS`, and `SORT_EXCHANGE_REMOVE_CONSTANT_KEYS` to drop constant columns from ORDER BY keys.",
+      "conditions": "Always active in BASE_RULES.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.union-distinct",
+      "support": "partial",
+      "name": "UnionToDistinctRule (UNION -> UNION ALL + Aggregate)",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:ABSTRACT_RELATIONAL_RULES"
+      ],
+      "summary": "Rewrites `UNION` (distinct) into `UNION ALL` followed by `Aggregate` (`CoreRules.UNION_TO_DISTINCT`), which allows `AggregateRemoveRule` to drop deduplication if provably unique, though Druid does not detect disjointness between branches.",
+      "conditions": "Always active.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.intersect-except-join",
+      "support": "partial",
+      "name": "IntersectToDistinctRule",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:ABSTRACT_RULES"
+      ],
+      "summary": "Registers `CoreRules.INTERSECT_TO_DISTINCT` to rewrite INTERSECT into UNION ALL + GROUP BY + HAVING; EXCEPT is not rewritten to anti-join.",
+      "conditions": "Always active in ABSTRACT_RULES.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.merge",
+      "support": "partial",
+      "name": "UnionPullUpConstants & DruidUnionDataSourceRule",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:ABSTRACT_RULES",
+        "sql/src/main/java/org/apache/druid/sql/calcite/rule/DruidUnionDataSourceRule.java"
+      ],
+      "summary": "Pulls constant columns out of UNION via `CoreRules.UNION_PULL_UP_CONSTANTS` and merges adjacent table UNION ALLs into `UnionDataSource`; `CoreRules.UNION_MERGE` is enabled in the decoupled logical planner.",
+      "conditions": "Always active.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.agg-pushdown",
+      "support": "full",
+      "name": "UnionDataSource aggregate/limit/filter pushdown & DruidSortUnionRule",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/rule/DruidUnionDataSourceRule.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/rule/DruidSortUnionRule.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:BASE_RULES"
+      ],
+      "summary": "Fusing UNION ALL of tables into a `UnionDataSource` pushes filters, projections, and partial aggregations into every underlying table's segments in a single query; `CoreRules.SORT_UNION_TRANSPOSE` and `DruidSortUnionRule` push limits into UNION ALL branches.",
+      "conditions": "DruidSortUnionRule requires EngineFeature.ALLOW_TOP_LEVEL_UNION_ALL.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.merge",
+      "support": "full",
+      "name": "Calcite ProjectToLogicalProjectAndWindowRule & WindowOperatorQuery grouping",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:ABSTRACT_RULES",
+        "sql/src/main/java/org/apache/druid/sql/calcite/rel/Windowing.java",
+        "multi-stage-query/src/main/java/org/apache/druid/msq/querykit/WindowOperatorQueryKit.java"
+      ],
+      "summary": "Calcite's `CoreRules.PROJECT_TO_LOGICAL_PROJECT_AND_WINDOW` groups window functions sharing identical partition/order specifications into a single `Window` group so they share one sort/partition stage in `WindowOperatorQuery`.",
+      "conditions": "Requires EngineFeature.WINDOW_FUNCTIONS (enabled by default).",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.topn",
+      "support": "none",
+      "name": "No ROW_NUMBER/RANK filter to Top-N operator rewrite",
+      "where": [],
+      "summary": "Druid evaluates `ROW_NUMBER() OVER (...) <= k` as a standard WindowOperatorQuery followed by a filter rather than a specialized Top-N ranking operator.",
+      "conditions": "",
+      "default": "none",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.to-agg",
+      "support": "none",
+      "name": "No window-to-aggregate+join rewrite",
+      "where": [],
+      "summary": "Druid executes window functions directly via WindowOperatorQuery and does not rewrite them into aggregate+join plans.",
+      "conditions": "",
+      "default": "none",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.prune",
+      "support": "full",
+      "name": "Unused window function pruning via DruidRelFieldTrimmer & ProjectWindowTranspose",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:BASE_RULES",
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/DruidRelFieldTrimmer.java"
+      ],
+      "summary": "Registers `CoreRules.PROJECT_WINDOW_TRANSPOSE` and trims unused window outputs in `DruidRelFieldTrimmer`.",
+      "conditions": "Always active when window functions are enabled.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.index-scan",
+      "support": "full",
+      "name": "Per-column bitmap, dictionary range, and R-Tree spatial index selection",
+      "where": [
+        "processing/src/main/java/org/apache/druid/segment/QueryableIndexCursorHolder.java",
+        "processing/src/main/java/org/apache/druid/segment/index/semantic/ValueIndexes.java",
+        "processing/src/main/java/org/apache/druid/segment/index/semantic/LexicographicalRangeIndexes.java",
+        "processing/src/main/java/org/apache/druid/segment/index/semantic/SpatialIndex.java"
+      ],
+      "summary": "Automatically uses per-column inverted bitmap indexes, sorted dictionary range indexes, null-value indexes, and R-Tree spatial indexes (`ImmutableRTree`) whenever a filter supports `BitmapColumnIndex`.",
+      "conditions": "Controlled per filter via FilterTuning (e.g. `useBitmapIndex` and selectivity thresholds).",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.index-only",
+      "support": "partial",
+      "name": "SearchQuery UseIndexesStrategy (index-only dictionary+bitmap evaluation)",
+      "where": [
+        "processing/src/main/java/org/apache/druid/query/search/UseIndexesStrategy.java"
+      ],
+      "summary": "Native `SearchQuery` with `UseIndexesStrategy` evaluates filter + search term matches purely by intersecting dictionary Roaring bitmaps without scanning row data; general SQL queries still scan surviving row IDs for non-indexed columns.",
+      "conditions": "Applies to SearchQuery on dictionary-encoded string columns with bitmap indexes.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.bitmap",
+      "support": "full",
+      "name": "Roaring & Concise compressed bitmap AND/OR/NOT index merging",
+      "where": [
+        "processing/src/main/java/org/apache/druid/segment/filter/AndFilter.java:makeAndBitmapColumnIndex",
+        "processing/src/main/java/org/apache/druid/segment/filter/OrFilter.java",
+        "processing/src/main/java/org/apache/druid/segment/filter/NotFilter.java",
+        "processing/src/main/java/org/apache/druid/segment/data/RoaringBitmapSerdeFactory.java"
+      ],
+      "summary": "Evaluates arbitrary boolean trees of indexed predicates via Roaring (default) or Concise bitmap intersections, unions, and complements before touching any column data.",
+      "conditions": "Always active for indexed columns.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.skip-scan",
+      "support": "none",
+      "name": "No B-tree loose/skip index scan",
+      "where": [],
+      "summary": "Druid segments use inverted bitmaps and sorted dictionaries rather than composite B-trees, so B-tree skip scans do not apply.",
+      "conditions": "",
+      "default": "none",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.icp",
+      "support": "full",
+      "name": "Segment-level FilterBundle (bitmap index + residual ValueMatcher pushdown)",
+      "where": [
+        "processing/src/main/java/org/apache/druid/query/filter/FilterBundle.java",
+        "processing/src/main/java/org/apache/druid/segment/QueryableIndexCursorHolder.java"
+      ],
+      "summary": "Every segment cursor builds a `FilterBundle` combining bitmap index evaluation with residual vectorized/scalar `ValueMatcher` pushdown directly inside the storage scan.",
+      "conditions": "Always active.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.partition-prune",
+      "support": "full",
+      "name": "Time-chunk interval + ShardSpec range/hash/value-set segment pruning",
+      "where": [
+        "server/src/main/java/org/apache/druid/client/CachingClusteredClient.java",
+        "processing/src/main/java/org/apache/druid/query/filter/FilterSegmentPruner.java",
+        "processing/src/main/java/org/apache/druid/timeline/partition/DimensionRangeShardSpec.java:possibleInDomain",
+        "processing/src/main/java/org/apache/druid/timeline/partition/HashBasedNumberedShardSpec.java:possibleInDomain",
+        "processing/src/main/java/org/apache/druid/timeline/partition/DimensionValueSetShardSpec.java:possibleInDomain"
+      ],
+      "summary": "Brokers prune segments in two stages: first by `__time` intervals via `VersionedIntervalTimeline`, then by secondary partitioning (`DimensionRangeShardSpec`, `SingleDimensionShardSpec`, `HashBasedNumberedShardSpec`, `DimensionValueSetShardSpec`) via `SegmentPruner` / `ShardSpec#possibleInDomain`.",
+      "conditions": "Enabled by default (`druid.broker.segment.pruning` / `FilterSegmentPruner`).",
+      "default": "always",
+      "example": "-- Query: WHERE __time >= '2026-01-01' AND __time < '2026-01-02' AND tenant = 'acme'\n-- Broker prunes to 2026-01-01 time chunk AND only shards whose DimensionRangeShardSpec contains 'acme'",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.zonemap",
+      "support": "partial",
+      "name": "Segment-level time boundaries, dictionary min/max & cluster-group pruning",
+      "where": [
+        "processing/src/main/java/org/apache/druid/segment/QueryableIndexTimeBoundaryInspector.java",
+        "processing/src/main/java/org/apache/druid/segment/projections/ClusterGroupQueryPlan.java",
+        "processing/src/main/java/org/apache/druid/timeline/partition/DimensionRangeShardSpec.java"
+      ],
+      "summary": "Prunes entire segments using segment-level time bounds and range shard specs, and prunes intra-segment cluster groups using constant clustering tuples (`ClusterGroupQueryPlan`), though Druid numeric column blocks do not store per-page min/max zone-maps.",
+      "conditions": "Segment-level pruning always active; cluster-group pruning applies to clustered base-table segments.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.sample",
+      "support": "full",
+      "name": "Approximate COUNT(DISTINCT) (HLL/Theta), approximate TopN & DataSketches quantiles",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/PlannerConfig.java:CTX_KEY_USE_APPROXIMATE_COUNT_DISTINCT",
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/PlannerConfig.java:CTX_KEY_USE_APPROXIMATE_TOPN",
+        "extensions-core/datasketches/src/main/java/org/apache/druid/query/aggregation/datasketches/hll/HllSketchAggregatorFactory.java"
+      ],
+      "summary": "Defaults SQL `COUNT(DISTINCT)` to HyperLogLog sketches (`useApproximateCountDistinct=true`) and single-dimension `ORDER BY ... LIMIT` to approximate `TopNQuery` (`useApproximateTopN=true`), plus DataSketches Theta/HLL/KLL/Quantiles aggregators; SQL `TABLESAMPLE` is not supported.",
+      "conditions": "Approximate COUNT DISTINCT and TopN are enabled by default.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.mv-rewrite",
+      "support": "full",
+      "name": "Aggregate Projections (transparent per-segment pre-aggregated rollup matching)",
+      "where": [
+        "processing/src/main/java/org/apache/druid/segment/projections/Projections.java:findMatchingProjection",
+        "processing/src/main/java/org/apache/druid/segment/AggregateProjectionMetadata.java",
+        "processing/src/main/java/org/apache/druid/segment/QueryableIndexCursorFactory.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:BASE_RULES"
+      ],
+      "summary": "Segments can embed multiple pre-aggregated `AggregateProjectionMetadata` projections (at coarser time granularities, dimension subsets, and pre-computed aggregators). At cursor creation time, `Projections.findMatchingProjection` transparently routes matching queries to the smallest valid projection.",
+      "conditions": "Enabled by default (`useProjection` / `noProjections` context flags); Calcite star-table rules are also registered.",
+      "default": "always",
+      "example": "-- Segment stores hourly projection (TIME_FLOOR(__time,'PT1H'), country, SUM(revenue))\n-- Query: SELECT TIME_FLOOR(__time,'P1D'), country, SUM(revenue) FROM sales GROUP BY 1, 2\n-- QueryableIndexCursorFactory transparently scans the hourly projection instead of raw rows",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.subplan-reuse",
+      "support": "none",
+      "name": "No multi-operator common sub-plan reuse",
+      "where": [],
+      "summary": "Druid does not detect and share common relational sub-plans across query branches (only segment/result caching can reuse repeated work).",
+      "conditions": "",
+      "default": "none",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.result-cache",
+      "support": "full",
+      "name": "Two-tier per-segment cache (CachingQueryRunner) & Broker result-level cache",
+      "where": [
+        "server/src/main/java/org/apache/druid/client/CachingQueryRunner.java",
+        "server/src/main/java/org/apache/druid/client/CachingClusteredClient.java",
+        "server/src/main/java/org/apache/druid/query/ResultLevelCachingQueryRunner.java",
+        "processing/src/main/java/org/apache/druid/query/CacheStrategy.java"
+      ],
+      "summary": "Caches partial per-segment query results (`CachingQueryRunner` on Historicals or Brokers using `CacheStrategy` cache keys) and full Broker-merged query results (`ResultLevelCachingQueryRunner` with ETag invalidation across segment timelines).",
+      "conditions": "Configurable via `useCache`, `populateCache`, `useResultLevelCache`, `populateResultLevelCache`.",
+      "default": "config: useCache / useResultLevelCache",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.plan-cache",
+      "support": "none",
+      "name": "No SQL prepared plan cache",
+      "where": [],
+      "summary": "Druid plans each SQL query fresh through Calcite without caching generic/custom physical plans across executions.",
+      "conditions": "",
+      "default": "none",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.partial",
+      "support": "none",
+      "name": "No continuous-engine partial materialization split",
+      "where": [],
+      "summary": "Druid does not split queries between a continuous view maintenance engine and a residual batch query.",
+      "conditions": "",
+      "default": "none",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.semi-naive",
+      "support": "n/a",
+      "name": "Not applicable (no recursive CTEs)",
+      "where": [],
+      "summary": "Apache Druid does not support recursive SQL CTEs (`WITH RECURSIVE`).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.pred-pushdown",
+      "support": "n/a",
+      "name": "Not applicable (no recursive CTEs)",
+      "where": [],
+      "summary": "Apache Druid does not support recursive SQL CTEs.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.magic-sets",
+      "support": "n/a",
+      "name": "Not applicable (no recursive CTEs)",
+      "where": [],
+      "summary": "Apache Druid does not support recursive SQL CTEs.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.reach",
+      "support": "n/a",
+      "name": "Not applicable (no recursive CTEs)",
+      "where": [],
+      "summary": "Apache Druid does not support recursive SQL CTEs.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.direction",
+      "support": "n/a",
+      "name": "Not applicable (no recursive CTEs)",
+      "where": [],
+      "summary": "Apache Druid does not support recursive SQL CTEs.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.unroll",
+      "support": "n/a",
+      "name": "Not applicable (no recursive CTEs)",
+      "where": [],
+      "summary": "Apache Druid does not support recursive SQL CTEs.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.cycle-elide",
+      "support": "n/a",
+      "name": "Not applicable (no recursive CTEs)",
+      "where": [],
+      "summary": "Apache Druid does not support recursive SQL CTEs.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.using-key",
+      "support": "n/a",
+      "name": "Not applicable (no recursive CTEs)",
+      "where": [],
+      "summary": "Apache Druid does not support recursive SQL CTEs.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.late-mat",
+      "support": "n/a",
+      "name": "Not applicable (no recursive CTEs)",
+      "where": [],
+      "summary": "Apache Druid does not support recursive SQL CTEs.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.distinct",
+      "support": "n/a",
+      "name": "Not applicable (no recursive CTEs)",
+      "where": [],
+      "summary": "Apache Druid does not support recursive SQL CTEs.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.anchor",
+      "support": "n/a",
+      "name": "Not applicable (columnar OLAP engine)",
+      "where": [],
+      "summary": "Apache Druid is a columnar analytical database without a property-graph query engine.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.expand-order",
+      "support": "n/a",
+      "name": "Not applicable (columnar OLAP engine)",
+      "where": [],
+      "summary": "Apache Druid does not support graph pattern matching.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.expand-into",
+      "support": "n/a",
+      "name": "Not applicable (columnar OLAP engine)",
+      "where": [],
+      "summary": "Apache Druid does not support graph pattern matching.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.varlength-prune",
+      "support": "n/a",
+      "name": "Not applicable (columnar OLAP engine)",
+      "where": [],
+      "summary": "Apache Druid does not support variable-length graph traversals.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.shortest-path",
+      "support": "n/a",
+      "name": "Not applicable (columnar OLAP engine)",
+      "where": [],
+      "summary": "Apache Druid does not support graph shortest-path queries.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.label-infer",
+      "support": "n/a",
+      "name": "Not applicable (columnar OLAP engine)",
+      "where": [],
+      "summary": "Apache Druid does not have graph node/edge labels.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.rel-uniqueness",
+      "support": "n/a",
+      "name": "Not applicable (columnar OLAP engine)",
+      "where": [],
+      "summary": "Apache Druid does not support graph trail/relationship isomorphism.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.count-store",
+      "support": "n/a",
+      "name": "Not applicable (columnar OLAP engine)",
+      "where": [],
+      "summary": "Apache Druid does not have a graph count store.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.optional-elim",
+      "support": "n/a",
+      "name": "Not applicable (columnar OLAP engine)",
+      "where": [],
+      "summary": "Apache Druid does not support Cypher OPTIONAL MATCH.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.eager",
+      "support": "n/a",
+      "name": "Not applicable (columnar OLAP engine)",
+      "where": [],
+      "summary": "Apache Druid does not support graph read/write Cypher clauses.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.triadic",
+      "support": "n/a",
+      "name": "Not applicable (columnar OLAP engine)",
+      "where": [],
+      "summary": "Apache Druid does not support graph triadic selection.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.filter-into-expand",
+      "support": "n/a",
+      "name": "Not applicable (columnar OLAP engine)",
+      "where": [],
+      "summary": "Apache Druid does not support graph expansions.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.matrix-traverse",
+      "support": "n/a",
+      "name": "Not applicable (columnar OLAP engine)",
+      "where": [],
+      "summary": "Apache Druid does not use GraphBLAS sparse-matrix traversals.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.or-leaf",
+      "support": "n/a",
+      "name": "Not applicable (columnar OLAP engine)",
+      "where": [],
+      "summary": "Apache Druid does not have graph label OR-leaf seeks.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.cartesian-to-join",
+      "support": "n/a",
+      "name": "Not applicable (columnar OLAP engine)",
+      "where": [],
+      "summary": "Apache Druid does not have graph pattern cartesian products.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.ordered",
+      "support": "n/a",
+      "name": "Not applicable (columnar OLAP engine)",
+      "where": [],
+      "summary": "Apache Druid does not have graph-ordered traversals.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.cypher-to-sql",
+      "support": "n/a",
+      "name": "Not applicable (columnar OLAP engine)",
+      "where": [],
+      "summary": "Apache Druid does not compile Cypher to SQL.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.changelog-infer",
+      "support": "n/a",
+      "name": "Not applicable (real-time ingestion + OLAP queries, not continuous SQL)",
+      "where": [],
+      "summary": "Druid ingests streams (Kafka/Kinesis) into queryable segments but executes point-in-time OLAP queries rather than continuous changelog queries.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.upsert-key",
+      "support": "n/a",
+      "name": "Not applicable (not a continuous streaming SQL engine)",
+      "where": [],
+      "summary": "Druid does not run continuous upsert changelog plans.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.minibatch",
+      "support": "n/a",
+      "name": "Not applicable (not a continuous streaming SQL engine)",
+      "where": [],
+      "summary": "Druid does not have continuous mini-batch streaming query operators.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.local-global",
+      "support": "n/a",
+      "name": "Not applicable (not a continuous streaming SQL engine)",
+      "where": [],
+      "summary": "Druid performs batch/interactive two-phase aggregation rather than continuous streaming local-global aggregation.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.split-distinct",
+      "support": "n/a",
+      "name": "Not applicable (not a continuous streaming SQL engine)",
+      "where": [],
+      "summary": "Druid does not run continuous split-distinct streaming operators.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.window-agg",
+      "support": "n/a",
+      "name": "Not applicable (not a continuous streaming SQL engine)",
+      "where": [],
+      "summary": "Druid uses time-granularity ingestion rollup and batch/interactive Timeseries/GroupBy queries rather than continuous window TVF operators.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.window-join",
+      "support": "n/a",
+      "name": "Not applicable (not a continuous streaming SQL engine)",
+      "where": [],
+      "summary": "Druid does not run continuous streaming interval/window joins.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.temporal-join",
+      "support": "n/a",
+      "name": "Not applicable (not a continuous streaming SQL engine)",
+      "where": [],
+      "summary": "Druid supports lookup joins on OLAP queries, not continuous versioned temporal stream joins.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.dedup",
+      "support": "n/a",
+      "name": "Not applicable (not a continuous streaming SQL engine)",
+      "where": [],
+      "summary": "Druid does not have a continuous streaming deduplication operator.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.topn",
+      "support": "n/a",
+      "name": "Not applicable (not a continuous streaming SQL engine)",
+      "where": [],
+      "summary": "Druid's TopN is an interactive columnar OLAP query, not a continuous retract/update streaming Top-N operator.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.watermark-pushdown",
+      "support": "n/a",
+      "name": "Not applicable (not a continuous streaming SQL engine)",
+      "where": [],
+      "summary": "Druid does not use streaming query watermarks.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.state-ttl",
+      "support": "n/a",
+      "name": "Not applicable (not a continuous streaming SQL engine)",
+      "where": [],
+      "summary": "Druid does not maintain continuous streaming operator state TTLs.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.multi-join",
+      "support": "n/a",
+      "name": "Not applicable (not a continuous streaming SQL engine)",
+      "where": [],
+      "summary": "Druid does not run continuous multi-way streaming joins.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.subplan-reuse",
+      "support": "n/a",
+      "name": "Not applicable (not a continuous streaming SQL engine)",
+      "where": [],
+      "summary": "Druid does not execute multi-sink streaming statement sets.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.async-lookup",
+      "support": "n/a",
+      "name": "Not applicable (not a continuous streaming SQL engine)",
+      "where": [],
+      "summary": "Druid caches lookups locally in memory rather than performing async streaming lookup I/O.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.incremental",
+      "support": "n/a",
+      "name": "Not applicable (not a continuous streaming SQL engine)",
+      "where": [],
+      "summary": "Druid performs ingestion-time rollup rather than incremental relational view maintenance.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.histograms",
+      "support": "none",
+      "name": "No optimizer column histograms or MCV stats",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/rel/CostEstimates.java"
+      ],
+      "summary": "Druid does not collect column histograms or MCV lists for SQL query optimization (DataSketches/histogram extensions are query-time aggregators, not planner statistics).",
+      "conditions": "",
+      "default": "none",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.extended-stats",
+      "support": "none",
+      "name": "No multi-column correlated statistics or FDs",
+      "where": [],
+      "summary": "Druid does not maintain multi-column correlation statistics or functional dependency catalogs.",
+      "conditions": "",
+      "default": "none",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.feedback",
+      "support": "none",
+      "name": "No cross-query cardinality feedback",
+      "where": [],
+      "summary": "Druid does not persist or reuse runtime cardinality feedback across queries.",
+      "conditions": "",
+      "default": "none",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.framework",
+      "support": "full",
+      "name": "Multi-phase Calcite Hep + VolcanoPlanner (classic & decoupled DAG)",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:programs",
+        "sql/src/main/java/org/apache/druid/sql/calcite/rel/CostEstimates.java"
+      ],
+      "summary": "Combines Hep pre-programs (subquery removal, decorrelation, field trimming, fixpoint expression reduction) with a cost-based VolcanoPlanner (supporting both classic `DRUID_CONVENTION_RULES` and decoupled `DRUID_DAG_CONVENTION_RULES`), followed by native `Filtration.optimize` and per-segment runtime specialization.",
+      "conditions": "Always active for SQL queries.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.metadata",
+      "support": "partial",
+      "name": "Calcite DefaultRelMetadataProvider (predicates, collation, uniqueness) + segment inspectors",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java",
+        "processing/src/main/java/org/apache/druid/segment/TimeBoundaryInspector.java",
+        "processing/src/main/java/org/apache/druid/segment/RowCountInspector.java"
+      ],
+      "summary": "Uses Calcite's `DefaultRelMetadataProvider` for derived plan properties (predicates, collation, unique keys) during SQL planning, and per-segment runtime inspectors (`TimeBoundaryInspector`, `RowCountInspector`, `TopNOptimizationInspector`, `ColumnCapabilities`) during native execution.",
+      "conditions": "Always active.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.proof",
+      "support": "none",
+      "name": "No machine-checked formal verification of rewrites",
+      "where": [],
+      "summary": "Druid's rewrite rules are verified via unit and Quidem SQL integration tests rather than a proof assistant.",
+      "conditions": "",
+      "default": "none",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.dict-filter",
+      "support": "full",
+      "name": "Dictionary-encoded predicate evaluation directly on dictionary entries & integer IDs",
+      "where": [
+        "processing/src/main/java/org/apache/druid/segment/index/DictionaryScanningBitmapIndex.java",
+        "processing/src/main/java/org/apache/druid/segment/index/DictionaryRangeScanningBitmapIndex.java",
+        "processing/src/main/java/org/apache/druid/segment/index/IndexedUtf8ValueIndexes.java",
+        "processing/src/main/java/org/apache/druid/query/filter/vector/SingleValueStringVectorValueMatcher.java"
+      ],
+      "summary": "Evaluates equality, IN, range, LIKE, regex, and predicate filters directly against a column's sorted dictionary (via O(log D) binary search or scanning D unique entries instead of N rows), producing matching dictionary IDs/bitmaps or an integer-ID BitSet for vectorized matching.",
+      "conditions": "Applies to all dictionary-encoded string and nested-field columns.",
+      "default": "always",
+      "example": "-- Filter `dim1 LIKE 'prod_%'` on 10M-row segment with 500 distinct values:\n-- Binary-searches sorted dictionary for ['prod_', 'prod`'), unions bitmaps for matching IDs",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.dict-agg",
+      "support": "full",
+      "name": "Dictionary-ID grouping in GroupBy, VectorGroupByEngine & TopN",
+      "where": [
+        "processing/src/main/java/org/apache/druid/query/groupby/epinephelinae/BufferArrayGrouper.java",
+        "processing/src/main/java/org/apache/druid/query/groupby/epinephelinae/vector/SingleValueStringGroupByVectorColumnSelector.java",
+        "processing/src/main/java/org/apache/druid/query/topn/PooledTopNAlgorithm.java"
+      ],
+      "summary": "Per-segment `GroupBy` (`VectorGroupByEngine`, `BufferArrayGrouper`) and `TopN` (`PooledTopNAlgorithm`) group and aggregate directly on integer dictionary IDs without decoding strings, resolving dictionary IDs to strings only when emitting the final per-segment result rows.",
+      "conditions": "Applies to single-value and multi-value dictionary-encoded dimensions.",
+      "default": "always",
+      "example": "-- VectorGroupByEngine aggregates on int[] dictIds from SingleValueDimensionVectorSelector\n-- Strings are only looked up via lookupName(dictId) for the surviving group keys",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.global-dict",
+      "support": "partial",
+      "name": "Nested-column segment-wide global dictionary (no cross-segment global dict)",
+      "where": [
+        "processing/src/main/java/org/apache/druid/segment/nested/GlobalDictionaryEncodedFieldColumnWriter.java",
+        "processing/src/main/java/org/apache/druid/segment/nested/CompressedNestedDataComplexColumn.java"
+      ],
+      "summary": "Within a segment, `NestedCommonFormatColumn` shares a segment-wide global dictionary (`GlobalDictionaryEncodedFieldColumnWriter`) across all nested JSON subcolumns (strings, longs, doubles) with per-field local dictionaries mapping into it; however, Druid does not maintain a cross-segment global dictionary across segments.",
+      "conditions": "Automatic for nested JSON / AUTO-typed columns.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.rle-exec",
+      "support": "partial",
+      "name": "Constant-column & ConstantVectorSelectors fast paths (no general RLE execution)",
+      "where": [
+        "processing/src/main/java/org/apache/druid/segment/data/ConstantColumnarInts.java",
+        "processing/src/main/java/org/apache/druid/segment/data/ConstantUtf8Indexed.java",
+        "processing/src/main/java/org/apache/druid/segment/vector/ConstantVectorSelectors.java",
+        "processing/src/main/java/org/apache/druid/segment/projections/ConstantTimeColumn.java"
+      ],
+      "summary": "Provides specialized constant-column readers and `ConstantVectorSelectors` (e.g., for missing columns, constant-time projections, or constant cluster-group columns) that avoid per-row decoding, but Druid does not use general RLE-compressed vector execution.",
+      "conditions": "Used for constant/missing columns and constant-time aggregate projections.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.bitpacked-simd",
+      "support": "partial",
+      "name": "Variable-byte-size bit-packed columnar ints & vectorized selection vectors (no explicit Java SIMD)",
+      "where": [
+        "processing/src/main/java/org/apache/druid/segment/data/CompressedVSizeColumnarIntsSupplier.java",
+        "processing/src/main/java/org/apache/druid/segment/data/DeltaLongEncodingReader.java",
+        "processing/src/main/java/org/apache/druid/query/filter/vector/VectorMatch.java",
+        "processing/src/main/java/org/apache/druid/segment/vector/BitmapVectorOffset.java"
+      ],
+      "summary": "Stores dictionary IDs in variable-byte-size compressed blocks (`CompressedVSizeColumnarIntsSupplier`) and longs with delta/table encoding (`DeltaLongEncodingReader`), and evaluates predicates on 512-row batches using `VectorMatch` selection vectors; relies on JVM C2 auto-vectorization rather than explicit SIMD/Vector API intrinsics.",
+      "conditions": "Vectorized execution enabled by default (`vectorize=true`).",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.late-decode",
+      "support": "full",
+      "name": "Deferred column decoding after bitmap intersection & vectorized selection",
+      "where": [
+        "processing/src/main/java/org/apache/druid/segment/QueryableIndexCursorHolder.java",
+        "processing/src/main/java/org/apache/druid/segment/vector/QueryableIndexVectorColumnSelectorFactory.java",
+        "processing/src/main/java/org/apache/druid/segment/vector/FilteredVectorOffset.java"
+      ],
+      "summary": "Columns are lazily instantiated via `ColumnCache` only when read, bitmap indexes filter rows before any non-indexed column is touched, and `FilteredVectorOffset` passes compact selection vectors so metric/output columns only decode rows matching all filters.",
+      "conditions": "Always active for QueryableIndex segments.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.prewhere-stage",
+      "support": "partial",
+      "name": "Two-stage Bitmap Index + Residual ValueMatcher filtering (cost-ordered)",
+      "where": [
+        "processing/src/main/java/org/apache/druid/segment/filter/AndFilter.java:makeFilterBundleBuilder",
+        "processing/src/main/java/org/apache/druid/query/filter/FilterBundle.java"
+      ],
+      "summary": "Separates AND conjuncts into Stage 1 (bitmap indexes sorted by `estimatedComputeCost()`, intersected with empty-bitmap short-circuiting) and Stage 2 (residual `ValueMatcher`s evaluated only on surviving rows with vector short-circuiting), though it does not dynamically reorder non-indexed columns by measured I/O cost like ClickHouse PREWHERE.",
+      "conditions": "Always active for AndFilter.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.bloom-skip",
+      "support": "partial",
+      "name": "Query-time BloomDimFilter on dictionary/value matchers (not stored block-skipping Bloom indexes)",
+      "where": [
+        "extensions-core/druid-bloom-filter/src/main/java/org/apache/druid/query/filter/BloomDimFilter.java",
+        "extensions-core/druid-bloom-filter/src/main/java/org/apache/druid/query/filter/sql/BloomFilterOperatorConversion.java"
+      ],
+      "summary": "The `druid-bloom-filter` extension allows passing a pre-built BloomKFilter in SQL (`BLOOM_FILTER_TEST`) or native queries, which is evaluated directly against column dictionaries to produce a `BitmapColumnIndex` (or via ValueMatcher); however, Druid segments do not persist per-block Bloom filter indexes for automatic equality skipping.",
+      "conditions": "Requires the `druid-bloom-filter` extension and explicit `BLOOM_FILTER_TEST` / `BloomDimFilter`.",
+      "default": "config: extension druid-bloom-filter",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.bitmap-index",
+      "support": "full",
+      "name": "Roaring & Concise compressed inverted bitmap indexes",
+      "where": [
+        "processing/src/main/java/org/apache/druid/segment/data/RoaringBitmapSerdeFactory.java",
+        "processing/src/main/java/org/apache/druid/segment/data/ConciseBitmapSerdeFactory.java",
+        "processing/src/main/java/org/apache/druid/segment/index/BitmapColumnIndex.java",
+        "processing/src/main/java/org/apache/druid/segment/filter/AndFilter.java:makeAndBitmapColumnIndex"
+      ],
+      "summary": "Every dictionary-encoded string and nested-field column maintains a Roaring (default) or Concise compressed bitmap per distinct value plus a `NullValueIndex`, supporting fast boolean AND/OR/NOT bitmap operations.",
+      "conditions": "Enabled by default for string and auto/nested columns.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.inverted-skip",
+      "support": "full",
+      "name": "Inverted bitmap posting-list filtering for equality, IN, array-contains & null predicates",
+      "where": [
+        "processing/src/main/java/org/apache/druid/segment/index/IndexedUtf8ValueIndexes.java",
+        "processing/src/main/java/org/apache/druid/segment/index/semantic/StringValueSetIndexes.java",
+        "processing/src/main/java/org/apache/druid/segment/index/semantic/ArrayElementIndexes.java",
+        "processing/src/main/java/org/apache/druid/segment/index/semantic/NullValueIndex.java"
+      ],
+      "summary": "Uses per-value inverted Roaring bitmaps for O(log D) equality lookups, sorted-merge IN-list bitmap unions (`StringValueSetIndexes`/`Utf8ValueSetIndexes`), array-element membership (`ArrayElementIndexes`), and `IS NULL` (`NullValueIndex`).",
+      "conditions": "Always active for indexed columns; Druid does not have tokenized full-text Lucene inverted indexes.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.bkd-range-skip",
+      "support": "partial",
+      "name": "R-Tree spatial index (ImmutableRTree) for multi-dimensional numeric/geo ranges",
+      "where": [
+        "processing/src/main/java/org/apache/druid/collections/spatial/ImmutableRTree.java",
+        "processing/src/main/java/org/apache/druid/segment/filter/SpatialFilter.java",
+        "processing/src/main/java/org/apache/druid/segment/index/semantic/SpatialIndex.java"
+      ],
+      "summary": "Supports an immutable R-Tree (`ImmutableRTree`) spatial index for 2D/multi-dimensional bounding-box and radius queries, producing a bitmap of matching rows; scalar numeric columns (`LONG`/`DOUBLE`/`FLOAT`) do not have BKD-tree range indexes (except dictionary-encoded numeric fields inside `NestedCommonFormatColumn`).",
+      "conditions": "Requires configuring a `spatialDimension` at ingestion time.",
+      "default": "config: spatialDimensions",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.fst-prefix-skip",
+      "support": "partial",
+      "name": "Sorted dictionary binary-search prefix & RegexAnalysis narrowing (no FST/N-gram index)",
+      "where": [
+        "processing/src/main/java/org/apache/druid/segment/index/IndexedUtf8LexicographicalRangeIndexes.java",
+        "processing/src/main/java/org/apache/druid/segment/index/RegexAnalysis.java",
+        "processing/src/main/java/org/apache/druid/segment/index/IndexedUtf8RegexMatchIndexes.java",
+        "processing/src/main/java/org/apache/druid/segment/filter/LikeFilter.java"
+      ],
+      "summary": "Accelerates prefix `LIKE 'abc%'` and anchored regex `^abc.*` via binary search on sorted (or front-coded) UTF-8 dictionaries (`IndexedUtf8LexicographicalRangeIndexes`) and `RegexAnalysis`, without building separate FST or N-gram indexes.",
+      "conditions": "Applies to sorted dictionary-encoded string columns.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.page-index-prune",
+      "support": "none",
+      "name": "No per-page / granule min-max zone-map pruning",
+      "where": [],
+      "summary": "Druid's compressed numeric column blocks (64KB LZ4/ZSTD chunks) do not store per-page min/max or null-count headers for page-level skipping (pruning operates at segment, cluster-group, and bitmap-index granularity).",
+      "conditions": "",
+      "default": "none",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.shard-segment-prune",
+      "support": "full",
+      "name": "Broker VersionedIntervalTimeline + SegmentPruner (range, hash, value-set shards)",
+      "where": [
+        "server/src/main/java/org/apache/druid/client/CachingClusteredClient.java",
+        "processing/src/main/java/org/apache/druid/query/filter/FilterSegmentPruner.java",
+        "processing/src/main/java/org/apache/druid/timeline/partition/DimensionRangeShardSpec.java:possibleInDomain",
+        "processing/src/main/java/org/apache/druid/timeline/partition/HashBasedNumberedShardSpec.java:possibleInDomain",
+        "processing/src/main/java/org/apache/druid/timeline/partition/DimensionValueSetShardSpec.java:possibleInDomain"
+      ],
+      "summary": "Brokers prune segments first by `__time` interval using `VersionedIntervalTimeline`, then prune shards within each time chunk using `FilterSegmentPruner` against `DimensionRangeShardSpec`, `SingleDimensionShardSpec`, `HashBasedNumberedShardSpec`, `DimensionValueSetShardSpec`, and `TombstoneShardSpec`, plus `TimeBoundaryQueryQueryToolChest#filterSegments`.",
+      "conditions": "Always active on Brokers and MSQ `InputPruner`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.delete-vector-push",
+      "support": "n/a",
+      "name": "Not applicable (immutable segments with atomic version/tombstone replacement)",
+      "where": [
+        "processing/src/main/java/org/apache/druid/timeline/partition/TombstoneShardSpec.java"
+      ],
+      "summary": "Druid segments are immutable; deletes and updates are performed via atomic segment replacement/compaction and `TombstoneShardSpec` rather than per-row delete-vector bitmaps.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.sort-key-prefix",
+      "support": "full",
+      "name": "Physical __time & clustering sort order for Timeseries, Scan & ClusterGroup pruning",
+      "where": [
+        "processing/src/main/java/org/apache/druid/query/timeseries/TimeseriesQueryEngine.java",
+        "processing/src/main/java/org/apache/druid/query/scan/ScanQueryEngine.java",
+        "processing/src/main/java/org/apache/druid/segment/projections/ClusterGroupQueryPlan.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/ScanTimeOrderRewriter.java"
+      ],
+      "summary": "Segments are physically sorted by `__time` (or user-defined clustering dimensions): `TimeseriesQuery` streams time buckets in physical order, `ScanQuery` streams ascending/descending `__time` without sorting, and clustered segments prune entire constant-key `TableClusterGroupSpec` groups.",
+      "conditions": "Always active.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.rollup-rewrite",
+      "support": "full",
+      "name": "Ingestion-time Rollup & Transparent Aggregate Projections",
+      "where": [
+        "processing/src/main/java/org/apache/druid/segment/incremental/IncrementalIndex.java:isRollup",
+        "processing/src/main/java/org/apache/druid/segment/projections/Projections.java:findMatchingProjection",
+        "processing/src/main/java/org/apache/druid/segment/projections/RollupTableProjectionSchema.java",
+        "processing/src/main/java/org/apache/druid/segment/AggregateProjectionMetadata.java"
+      ],
+      "summary": "Supports both ingestion-time rollup (`IncrementalIndex` pre-aggregating rows by queryGranularity + dimensions) and multiple per-segment `AggregateProjectionMetadata` pre-aggregated projections transparently matched at query time by `Projections.findMatchingProjection`.",
+      "conditions": "Rollup configured at ingestion; projections matched automatically when present in segments.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.star-tree",
+      "support": "none",
+      "name": "No Star-Tree index (uses explicit Aggregate Projections instead)",
+      "where": [],
+      "summary": "Druid does not implement a Star-Tree index structure; pre-aggregated multi-dimensional rollups are instead modeled via explicit `AggregateProjectionSpec` projections.",
+      "conditions": "",
+      "default": "none",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.metadata-agg",
+      "support": "partial",
+      "name": "O(1) TimeBoundaryInspector MIN/MAX(__time) & SegmentMetadata RowCountInspector",
+      "where": [
+        "processing/src/main/java/org/apache/druid/query/timeboundary/TimeBoundaryQueryRunnerFactory.java:canUseTimeBoundaryInspector",
+        "processing/src/main/java/org/apache/druid/segment/QueryableIndexTimeBoundaryInspector.java",
+        "processing/src/main/java/org/apache/druid/segment/RowCountInspector.java"
+      ],
+      "summary": "Evaluates unfiltered `MIN(__time)` and `MAX(__time)` in O(1) from `TimeBoundaryInspector` without scanning rows, and exposes `RowCountInspector#getNumRows()` for `SegmentMetadataQuery`; however, SQL `SELECT COUNT(*)` still runs a vectorized `TimeseriesQuery` batch count (`endRow - startRow`) rather than pure metadata-only return.",
+      "conditions": "TimeBoundaryInspector applies to unfiltered MIN/MAX(__time).",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.topn-early-term",
+      "support": "none",
+      "name": "No Block-Max WAND / score-threshold posting-list pruning",
+      "where": [],
+      "summary": "Druid's TopN aggregates numeric/metric columns across all matching rows (or uses two-pass metric-first TopN) rather than BM25/WAND score-threshold block skipping.",
+      "conditions": "",
+      "default": "none",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.index-sort-early-term",
+      "support": "full",
+      "name": "Time-ordered ScanQuery early termination & segment pruning",
+      "where": [
+        "processing/src/main/java/org/apache/druid/query/scan/ScanQueryEngine.java",
+        "processing/src/main/java/org/apache/druid/query/scan/ScanQueryRunnerFactory.java",
+        "processing/src/main/java/org/apache/druid/query/timeseries/TimeseriesQueryEngine.java"
+      ],
+      "summary": "For `ORDER BY __time [ASC|DESC] LIMIT k`, `ScanQuery` scans segments in ascending/descending time order and terminates immediately once `k` rows have been produced; `TimeseriesQuery` with a `limit` similarly stops scanning buckets once the limit is reached.",
+      "conditions": "Applies to ScanQuery with `order=ascending|descending` + `limit` and TimeseriesQuery with `limit`.",
+      "default": "always",
+      "example": "-- Terminates as soon as 100 rows are emitted from the most recent time-chunk segments:\nSELECT __time, dim1 FROM druid.foo ORDER BY __time DESC LIMIT 100",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.subcolumn-prune",
+      "support": "full",
+      "name": "NestedCommonFormatColumn / JSON typed subcolumn extraction, pruning & per-field bitmaps",
+      "where": [
+        "processing/src/main/java/org/apache/druid/segment/nested/CompressedNestedDataComplexColumn.java",
+        "processing/src/main/java/org/apache/druid/segment/nested/NestedFieldDictionaryEncodedColumn.java",
+        "processing/src/main/java/org/apache/druid/segment/nested/NestedFieldColumnIndexSupplier.java",
+        "processing/src/main/java/org/apache/druid/segment/nested/NestedVectorColumnSelectorFactory.java"
+      ],
+      "summary": "Decomposes JSON / semi-structured columns (`AutoTypeColumnSchema` / `NestedDataColumnSchema`) into separate typed columnar subcolumns (string, long, double, array) with per-field dictionaries and Roaring bitmap indexes, so `JSON_VALUE(payload, '$.a.b')` reads and filters only that subcolumn without decompressing the raw JSON blob.",
+      "conditions": "Automatic for `COMPLEX<json>` / `AUTO` columns.",
+      "default": "always",
+      "example": "-- Only reads subcolumn `$.user.tier` and its Roaring bitmap index (never parses raw JSON):\nSELECT JSON_VALUE(payload, '$.user.tier'), COUNT(*) FROM events\nWHERE JSON_VALUE(payload, '$.user.tier') = 'pro' GROUP BY 1",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.adaptive-cracking",
+      "support": "none",
+      "name": "No adaptive indexing / database cracking",
+      "where": [],
+      "summary": "Druid builds immutable segment indexes upfront at ingestion/compaction time rather than cracking columns adaptively at query time.",
+      "conditions": "",
+      "default": "none",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.colocated-shard",
+      "support": "partial",
+      "name": "MSQ cluster-aligned shuffle avoidance (no native cross-table colocated segment join)",
+      "where": [
+        "multi-stage-query/src/main/java/org/apache/druid/msq/querykit/ShuffleSpecFactories.java"
+      ],
+      "summary": "MSQ stages can preserve key partitioning across stages, and broadcast joins avoid shuffling the base table, but native Historical queries do not perform colocated shard-to-shard joins between two base datasources.",
+      "conditions": "Limited to MSQ stage planning and broadcast joins.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.vector-ann-filter",
+      "support": "none",
+      "name": "No vector ANN index or hybrid ANN pre/post-filtering",
+      "where": [],
+      "summary": "Apache Druid does not have an approximate nearest-neighbor (HNSW/IVF) vector index.",
+      "conditions": "",
+      "default": "none",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.synthetic-source",
+      "support": "n/a",
+      "name": "Not applicable (pure columnar segments without row-store _source blob)",
+      "where": [],
+      "summary": "Druid segments are purely columnar with no document `_source` row blob (except optional raw JSON storage inside `NestedCommonFormatColumn`, which already elides raw JSON via typed subcolumns).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.short-circuit-agg",
+      "support": "partial",
+      "name": "SearchQuery bitmap-cardinality counts & vectorized batch-length COUNT(*)",
+      "where": [
+        "processing/src/main/java/org/apache/druid/query/search/UseIndexesStrategy.java",
+        "processing/src/main/java/org/apache/druid/query/aggregation/CountVectorAggregator.java"
+      ],
+      "summary": "`SearchQuery` (`UseIndexesStrategy`) computes exact term counts directly from Roaring bitmap intersection cardinalities without scanning rows, and `CountVectorAggregator` adds `endRow - startRow` per vector batch without per-row loops; however, `Timeseries`/`GroupBy` `COUNT(*)` does not shortcut directly to `bitmap.size()` without cursor iteration.",
+      "conditions": "Always active.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.io-coalesce",
+      "support": "full",
+      "name": "V10 PartialQueryableIndex coalesced range reads & async CursorPrefetch",
+      "where": [
+        "processing/src/main/java/org/apache/druid/segment/PartialQueryableIndex.java",
+        "processing/src/main/java/org/apache/druid/segment/PartialQueryableIndexCursorFactory.java:prefetch",
+        "processing/src/main/java/org/apache/druid/segment/CursorPrefetch.java"
+      ],
+      "summary": "For V10 partial/on-demand segments, `PartialQueryableIndex` and `PartialQueryableIndexCursorFactory#prefetch` plan only the required column/sub-file/projection files for a `CursorBuildSpec`, coalesce adjacent byte ranges up to a configured gap tolerance (`PartialSegmentFileMapperV10#planParallelFetch`), and asynchronously prefetch them in parallel.",
+      "conditions": "Applies to partial/lazy-loaded V10 segments.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.front-coded-dict",
+      "support": "full",
+      "name": "Front-coded string dictionary compression (FrontCodedIndexed)",
+      "where": [
+        "processing/src/main/java/org/apache/druid/segment/data/FrontCodedIndexed.java",
+        "processing/src/main/java/org/apache/druid/segment/data/FrontCodedIndexedWriter.java",
+        "processing/src/main/java/org/apache/druid/segment/StringColumnFormatSpec.java"
+      ],
+      "summary": "Compresses sorted string dictionaries into buckets (e.g. 4 or 16 entries) storing only the shared prefix length and suffix delta relative to the bucket leader, cutting dictionary footprint and memory pressure while preserving O(log N) binary search over bucket leaders for equality and range index lookups.",
+      "conditions": "Configured via `indexSpec.stringDictionaryEncoding = {type: 'frontCoded', bucketSize: ...}`.",
+      "default": "config: stringDictionaryEncoding=frontCoded",
+      "example": "-- Bucket of 4 sorted URLs:\n-- [0] 'https://example.com/a/1'\n-- [1] (prefix=22, '2'), [2] (prefix=20, 'b/1'), [3] (prefix=22, '2')",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.array-dict-grouper",
+      "support": "full",
+      "name": "Direct array-indexed dictionary grouper (BufferArrayGrouper)",
+      "where": [
+        "processing/src/main/java/org/apache/druid/query/groupby/epinephelinae/BufferArrayGrouper.java",
+        "processing/src/main/java/org/apache/druid/query/groupby/epinephelinae/vector/VectorGroupByEngine.java",
+        "processing/src/main/java/org/apache/druid/query/groupby/epinephelinae/GroupByQueryEngine.java"
+      ],
+      "summary": "Replaces hash-table probing with O(1) direct array indexing keyed by dictionary integer IDs (paired with a used-flag bitset) whenever a per-segment GroupBy groups on a single dictionary-encoded dimension whose cardinality fits in the processing buffer, in both scalar and vectorized paths.",
+      "conditions": "Automatic when grouping by a single dictionary-encoded dimension with known cardinality fitting in the merge/processing buffer.",
+      "default": "always",
+      "example": "-- Single-dim GROUP BY on dictionary-encoded `country` (cardinality 250):\n-- BufferArrayGrouper indexes aggregation slots directly at offset = dictId * recordSize (zero hashing)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.monomorphic-specialize",
+      "support": "full",
+      "name": "Runtime monomorphic ASM bytecode specialization (SpecializationService)",
+      "where": [
+        "processing/src/main/java/org/apache/druid/query/monomorphicprocessing/SpecializationService.java",
+        "processing/src/main/java/org/apache/druid/query/monomorphicprocessing/RuntimeShapeInspector.java",
+        "processing/src/main/java/org/apache/druid/query/topn/Historical1SimpleDoubleAggPooledTopNScannerPrototype.java",
+        "processing/src/main/java/org/apache/druid/query/topn/PooledTopNAlgorithm.java"
+      ],
+      "summary": "Inspects the concrete runtime types (`RuntimeShapeInspector`) of selectors and aggregators inside hot Top-N scanner loops and, once a runtime shape exceeds 10,000 loop iterations, dynamically generates a dedicated specialized class via ASM bytecode remapping so HotSpot C2 compiles monomorphic, devirtualized, inlined machine code.",
+      "conditions": "Enabled by default (`triggerSpecializationIterationsThreshold=10000`, `maxSpecializations=1000`).",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.topn-metric-first",
+      "support": "full",
+      "name": "Two-pass metric-first Top-N aggregation (AggregateTopNMetricFirstAlgorithm)",
+      "where": [
+        "processing/src/main/java/org/apache/druid/query/topn/AggregateTopNMetricFirstAlgorithm.java",
+        "processing/src/main/java/org/apache/druid/query/topn/TopNAlgorithmSelector.java:setAggregateTopNMetricFirst"
+      ],
+      "summary": "For high-cardinality, wide-record Top-N queries (`cardinality > 400,000 && numBytesPerRecord > 100`), executes a two-pass strategy: Pass 1 aggregates only the single ranking metric across all dictionary IDs to find the Top-K IDs, and Pass 2 aggregates all remaining metrics exclusively for those Top-K IDs, drastically reducing memory and CPU.",
+      "conditions": "Automatic via `TopNAlgorithmSelector` when `cardinality > 400000 && numBytesPerRecord > 100` (or forced via `minTopNThreshold` / context).",
+      "default": "always",
+      "example": "-- Query: SELECT user_id, SUM(m1), SUM(m2), ..., SUM(m20) FROM events GROUP BY user_id ORDER BY SUM(m1) DESC LIMIT 10\n-- Pass 1: aggregate only SUM(m1) -> top 10 user_id dict IDs\n-- Pass 2: aggregate SUM(m2)..SUM(m20) only for those 10 dict IDs",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.lookup-reverse-pullup",
+      "support": "full",
+      "name": "Lookup filter reversal (ReverseLookupRule) & injective lookup pull-up (AggregatePullUpLookupRule)",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/rule/ReverseLookupRule.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/rule/AggregatePullUpLookupRule.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/rule/CoalesceLookupRule.java"
+      ],
+      "summary": "Rewrites `LOOKUP(col, 'name') = 'val'` (and `IS NULL`/comparisons) in filters into `col IN (k1, k2, ...)` via reverse lookup so segment bitmap indexes on `col` can be used, and pulls injective `LOOKUP(col, 'name')` above `GROUP BY` so grouping executes on the raw dictionary-encoded column.",
+      "conditions": "Enabled by default (`sqlReverseLookup=true`, `sqlPullUpLookup=true`), bounded by `inSubQueryThreshold`.",
+      "default": "always",
+      "example": "-- before\nSELECT LOOKUP(dim1, 'countries'), COUNT(*) FROM druid.foo\nWHERE LOOKUP(dim1, 'countries') = 'France' GROUP BY 1\n-- after\n-- Filter reversed to `dim1 IN ('FR')` (bitmap index) + LOOKUP pulled above GROUP BY dim1",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.filter-decompose-expr",
+      "support": "full",
+      "name": "Index-exposing expression filter decomposition (Coalesce & Concat)",
+      "where": [
+        "sql/src/main/java/org/apache/druid/sql/calcite/rule/FilterDecomposeCoalesceRule.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/rule/FilterDecomposeConcatRule.java",
+        "sql/src/main/java/org/apache/druid/sql/calcite/planner/CalciteRulesManager.java:buildReductionProgram"
+      ],
+      "summary": "Rewrites expression filters over `COALESCE` (`f(COALESCE(x, y))` => `(x IS NOT NULL AND f(x)) OR (x IS NULL AND f(y))`) and `CONCAT` (`CONCAT(x, '-', y) = 'a-b'` => `x = 'a' AND y = 'b'`) into direct column predicates so segment bitmap indexes can be utilized instead of full-column expression scans.",
+      "conditions": "Always active in `buildReductionProgram` for simple COALESCE and constant-delimited CONCAT predicates.",
+      "default": "always",
+      "example": "-- before\nWHERE CONCAT(region, '-', env) = 'us-prod'\n-- after\nWHERE region = 'us' AND env = 'prod'  -- uses bitmap indexes on both columns",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.cluster-group-prune",
+      "support": "full",
+      "name": "Intra-segment cluster-group pruning & constant folding (ClusterGroupQueryPlan)",
+      "where": [
+        "processing/src/main/java/org/apache/druid/segment/projections/ClusterGroupQueryPlan.java",
+        "processing/src/main/java/org/apache/druid/segment/projections/Projections.java:planClusterGroupQuery",
+        "processing/src/main/java/org/apache/druid/segment/projections/TableClusterGroupSpec.java",
+        "processing/src/main/java/org/apache/druid/segment/QueryableIndexCursorFactory.java"
+      ],
+      "summary": "For clustered base-table segments partitioned into constant-key cluster groups (`TableClusterGroupSpec`), `Projections.planClusterGroupQuery` prunes entire cluster groups whose constant clustering tuple contradicts the query filter and folds clustering-column filter leaves against each surviving group's constant tuple.",
+      "conditions": "Applies automatically to segments with `ClusteredValueGroupsBaseTableSchema`.",
+      "default": "always",
+      "example": "-- Segment stores cluster groups for (tenant='A'), (tenant='B'), (tenant='C')\n-- Query: WHERE tenant = 'B' AND status = 200\n-- Skips groups A & C entirely; folds `tenant = 'B'` to TRUE on group B",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.join-filter-correlate",
+      "support": "full",
+      "name": "Native Join RHS-to-LHS filter correlation pushdown (JoinFilterAnalyzer)",
+      "where": [
+        "processing/src/main/java/org/apache/druid/segment/join/filter/JoinFilterAnalyzer.java:computeJoinFilterPreAnalysis",
+        "processing/src/main/java/org/apache/druid/segment/join/filter/JoinFilterCorrelations.java",
+        "processing/src/main/java/org/apache/druid/segment/join/filter/JoinFilterSplit.java"
+      ],
+      "summary": "Converts post-join filters into CNF before per-segment execution, splits base-table clauses to run directly on the base segment, and correlates right-hand-side (lookup/inline/broadcast) filter clauses into base-table join-key `IN`/equality filters so the base segment's bitmap indexes prune rows before probing the hash join.",
+      "conditions": "Enabled by default (`enableJoinFilterPushDown=true`, `enableJoinFilterRewrite=true`, `enableJoinFilterRewriteValueColumnFilters=true`).",
+      "default": "always",
+      "example": "-- Post-join filter on broadcast table `dim_users.plan = 'enterprise'`\n-- JoinFilterAnalyzer looks up matching user_ids from `dim_users` and pushes\n-- `fact.user_id IN (...)` onto the base fact segment's Roaring bitmap index",
+      "notes": "",
+      "verified": true
+    }
+  ],
+  "new_ids": [
+    {
+      "id": "col.front-coded-dict",
+      "category": "col",
+      "name": "Front-coded string dictionary compression",
+      "description": "Bucketed prefix-compressed sorted string dictionaries preserving O(log N) binary search over bucket leaders for equality and range lookups."
+    },
+    {
+      "id": "col.array-dict-grouper",
+      "category": "col",
+      "name": "Direct array-indexed dictionary grouper",
+      "description": "O(1) array-indexed aggregation keyed directly by dictionary integer IDs (with a used-flag bitset) instead of hash-table probing for low-cardinality single-dimension GROUP BY."
+    },
+    {
+      "id": "col.monomorphic-specialize",
+      "category": "col",
+      "name": "Runtime monomorphic bytecode specialization",
+      "description": "Dynamic ASM bytecode generation specializing hot inner-loop scanner classes to concrete selector/aggregator runtime shapes so the JIT devirtualizes and inlines loops."
+    },
+    {
+      "id": "col.topn-metric-first",
+      "category": "col",
+      "name": "Two-pass metric-first Top-N aggregation",
+      "description": "Splits high-cardinality wide-record Top-N queries into a first pass aggregating only the ranking metric to find Top-K IDs, then a second pass aggregating remaining metrics only for those K IDs."
+    },
+    {
+      "id": "col.lookup-reverse-pullup",
+      "category": "col",
+      "name": "Lookup filter reversal & injective lookup pull-up",
+      "description": "Rewrites LOOKUP filters via reverse dictionary lookup into indexed IN-lists on the base column, and pulls injective LOOKUP calls above GROUP BY to aggregate on raw dictionary codes."
+    },
+    {
+      "id": "col.filter-decompose-expr",
+      "category": "col",
+      "name": "Index-exposing expression filter decomposition",
+      "description": "Decomposes filters over COALESCE and CONCAT into direct column-level predicates so storage bitmap/inverted indexes can be used."
+    },
+    {
+      "id": "col.cluster-group-prune",
+      "category": "col",
+      "name": "Intra-segment cluster-group pruning & constant folding",
+      "description": "Prunes constant-key cluster groups inside a segment whose clustering tuple contradicts the query filter and folds clustering-column predicates per surviving group."
+    },
+    {
+      "id": "col.join-filter-correlate",
+      "category": "col",
+      "name": "Join RHS-to-LHS filter correlation pushdown",
+      "description": "Correlates post-join filter predicates on broadcast/lookup right-hand tables into LHS join-key IN/equality filters pushed onto base-segment bitmap indexes before hash-join probing."
+    }
+  ]
+}

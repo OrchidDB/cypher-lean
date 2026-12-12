@@ -1,0 +1,3253 @@
+{
+  "system": "starrocks",
+  "display": "StarRocks",
+  "kind": [
+    "columnar",
+    "relational"
+  ],
+  "checkout": "~/orchiddb/db-sources/starrocks",
+  "revision": "main @ 80fc516eab",
+  "architecture": "StarRocks uses a **Cascades-style Cost-Based Optimizer (CBO)** implemented in the Java Frontend (`fe/fe-core/src/main/java/com/starrocks/sql/optimizer/`) paired with a **fully vectorized, morsel-driven C++ Pipeline execution engine** and native columnar storage engine in the Backend (`be/src/storage/`, `be/src/exec/`).\n\nQuery optimization in `QueryOptimizer.java` proceeds through five distinct stages:\n1. **MV Text-Match Rewrite** (`TextMatchBasedRewriteRule`): fast AST/text-level matching against asynchronous materialized views before logical rewriting.\n2. **Rule-Based Logical Rewrite (`logicalRuleRewrite`)**: iterative and top-down/bottom-up tree rewrites covering CTE collection/inlining, subquery decorrelation (`Apply` to join/window), predicate pushdown & equivalence derivation (`JoinPredicatePushdown`, `OnPredicateMoveAroundRule`), column & subfield pruning, UK/FK table pruning, synchronous MV / rollup selection (`MaterializedViewRule`), partition/bucket/tablet pruning, eager aggregation pushdown (`PushDownAggregateRule`), meta-scan metadata aggregation, Flat JSON / Iceberg Variant path rewriting, and vector ANN plan rewriting (`RewriteToVectorPlanRule`).\n3. **Cascades Memo Search (`memoOptimize`)**: populates a `Memo` of equivalence `Group`s and `GroupExpression`s, explores join reorderings (exhaustive commutativity/associativity/left-asscom for small joins, adaptive LeftDeep/DP/Greedy `ReorderJoinRule` for larger join graphs), multi-phase/two-phase aggregation splitting, multi-table MV rewriting, physical implementation rules, and top-down property enforcement (`RequiredPropertyDeriver`, `OutputPropertyDeriver`, `ChildOutputPropertyGuarantor`) over distribution (`HASH`, `BROADCAST`, `COLOCATE`, `BUCKET_SHUFFLE`) and ordering properties using `CostModel` and `StatisticsCalculator` (column stats, histograms, MCVs, multi-column stats).\n4. **Physical Tree Rewrite (`physicalRuleRewrite`)**: post-CBO physical passes including `PreAggregateTurnOnRule`, `PhysicalDistributionAggOptRule` (sorted streaming agg), `LowCardinalityRewriteRule` (global dictionary encoding across scans, filters, joins, and aggs), `ApplyMinMaxStatisticRule`, `ScalarOperatorsReuseRule` (CSE), `PredicateReorderRule`, `AddIndexOnlyPredicateRule`, and `GlobalLateMaterializationRewriter` (distributed `FETCH`/`LOOKUP` late materialization).\n5. **Dynamic Rewrite & Feedback (`dynamicRewrite`)**: skew join V2 (`SkewShuffleJoinEliminationRule`) and `ApplyTuningGuideRule` (`PlanTuningAdvisor` runtime feedback). Point-lookup primary-key queries can bypass Cascades entirely via `ShortCircuitOptimizer`.\n\nIn the C++ Backend, `SegmentIterator` executes layered columnar pruning (short-key prefix index, segment/page zone maps, bloom & N-gram bloom filters, Roaring bitmap indexes, CLucene/builtin GIN inverted indexes, TenANN HNSW/IVFPQ vector indexes, primary-key delete vectors, and pushed runtime filters) followed by dictionary-encoded evaluation, SIMD selection-vector filtering, staged predicate late materialization, deferred non-predicate column decoding, adaptive read-ahead (`SegmentPrefetchWindow`), and tablet-level versioned `QueryCache`.",
+  "entries": [
+    {
+      "id": "expr.const-fold",
+      "support": "full",
+      "name": "Constant folding",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/scalar/FoldConstantsRule.java:FoldConstantsRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/ScalarOperatorEvaluator.java:ScalarOperatorEvaluator",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/OptConstFoldRewriter.java:OptConstFoldRewriter"
+      ],
+      "summary": "Evaluates deterministic constant expressions at compile time via FE Java evaluators (`ScalarOperatorFunctions`) and optional BE RPC constant folding.",
+      "conditions": "Fires on deterministic scalar expressions whose inputs are constant literals; skips non-deterministic functions.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM t WHERE d = date_add('2024-01-01', INTERVAL 7 DAY) AND x = 2 + 3;\n-- after\nSELECT * FROM t WHERE d = '2024-01-08' AND x = 5;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.bool-simplify",
+      "support": "full",
+      "name": "Boolean & compound predicate simplification",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/scalar/SimplifiedPredicateRule.java:SimplifiedPredicateRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/scalar/ExtractCommonPredicateRule.java:ExtractCommonPredicateRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/EliminateNegationsRewriter.java:EliminateNegationsRewriter"
+      ],
+      "summary": "Simplifies boolean algebra (`x AND TRUE`, `x OR FALSE`, De Morgan negation pushdown, double negation elimination, common conjunct factoring from OR).",
+      "conditions": "Runs iteratively inside `ScalarOperatorRewriter.DEFAULT_REWRITE_RULES`.",
+      "default": "always",
+      "example": "-- before\nWHERE NOT (a = 1 OR b = 2) AND (c > 0 OR FALSE)\n-- after\nWHERE a != 1 AND b != 2 AND c > 0",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.null-simplify",
+      "support": "full",
+      "name": "Null propagation & IS NULL folding",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/scalar/SimplifiedPredicateRule.java:SimplifiedPredicateRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/scalar/FoldConstantsRule.java:FoldConstantsRule"
+      ],
+      "summary": "Folds `IS NULL` / `IS NOT NULL` on non-nullable columns/constants to FALSE/TRUE and propagates NULL through strict predicates.",
+      "conditions": "Fires when column nullability metadata proves input is NOT NULL or constant NULL.",
+      "default": "always",
+      "example": "-- before (k is NOT NULL)\nWHERE k IS NOT NULL AND k + NULL > 5\n-- after\nWHERE FALSE",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.distinct-from-simplify",
+      "support": "full",
+      "name": "Null-safe equality simplification",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/ConvertToEqualForNullRule.java:ConvertToEqualForNullRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/scalar/SimplifiedPredicateRule.java:SimplifiedPredicateRule"
+      ],
+      "summary": "Simplifies `<=>` (IS NOT DISTINCT FROM) against NULL to `IS NULL` and rewrites `<=>` to plain `=` when inputs are proven non-nullable.",
+      "conditions": "Fires in `ScalarOperatorRewriter` and `ConvertToEqualForNullRule` after predicate pushdown.",
+      "default": "always",
+      "example": "-- before (a, b NOT NULL)\nSELECT * FROM t1 JOIN t2 ON t1.a <=> t2.b WHERE t1.c <=> NULL;\n-- after\nSELECT * FROM t1 JOIN t2 ON t1.a = t2.b WHERE t1.c IS NULL;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.is-bool-simplify",
+      "support": "full",
+      "name": "Boolean predicate normalization",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/scalar/SimplifiedPredicateRule.java:SimplifiedPredicateRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/scalar/NormalizePredicateRule.java:NormalizePredicateRule"
+      ],
+      "summary": "Simplifies boolean comparisons such as `pred = TRUE`, `pred = FALSE`, and `IS TRUE`/`IS FALSE` on boolean columns and expressions.",
+      "conditions": "Fires during scalar operator rewriting.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.coalesce-nonnull",
+      "support": "partial",
+      "name": "COALESCE/IFNULL non-null short-circuiting",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/scalar/FoldConstantsRule.java:FoldConstantsRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/scalar/SimplifiedCaseWhenRule.java:SimplifiedCaseWhenRule"
+      ],
+      "summary": "Short-circuits `COALESCE`/`IFNULL` when an earlier argument is a non-null constant or non-nullable expression, and strips leading NULL literals.",
+      "conditions": "Fires on `coalesce`/`ifnull` calls during constant folding and case simplification.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.or-to-saop",
+      "support": "full",
+      "name": "OR-of-equalities to IN-list",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/ScalarRangePredicateExtractor.java:ScalarRangePredicateExtractor",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/scalar/SimplifiedPredicateRule.java:SimplifiedPredicateRule"
+      ],
+      "summary": "Merges disjunctions of equalities on the same column (`a = 1 OR a = 2 OR a = 3`) into `a IN (1, 2, 3)` for scan pushdown, bitmap/bloom pruning, and vectorized hash lookup.",
+      "conditions": "Fires during predicate simplification and range extraction.",
+      "default": "always",
+      "example": "-- before\nWHERE status = 'A' OR status = 'B' OR status = 'C'\n-- after\nWHERE status IN ('A', 'B', 'C')",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.in-values-to-any",
+      "support": "partial",
+      "name": "IN-list / Large IN to Join",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/LargeInPredicateToJoinRule.java:LargeInPredicateToJoinRule"
+      ],
+      "summary": "StarRocks evaluates `IN (...)` natively as a vectorized hash-set predicate; for very large IN lists (`LargeInPredicateToJoinRule`), rewrites `col IN (c1, ..., cN)` into a semi/anti-join against a `RawValues` table for better planning and broadcast/shuffle execution.",
+      "conditions": "Fires when IN-list size exceeds `large_in_predicate_threshold` (default 100000) and `enable_large_in_predicate` is enabled.",
+      "default": "config: enable_large_in_predicate",
+      "example": "-- before (100k constants)\nSELECT * FROM t WHERE id IN (1, 2, ..., 100000);\n-- after\nSELECT t.* FROM t LEFT SEMI JOIN RawValues(1..100000) v ON t.id = v.c;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.contradiction",
+      "support": "full",
+      "name": "Contradictory predicate to EmptyValues",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/CastToEmptyRule.java:CastToEmptyRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/ScalarRangePredicateExtractor.java:ScalarRangePredicateExtractor",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PruneEmptyScanRule.java:PruneEmptyScanRule"
+      ],
+      "summary": "Detects unsatisfiable range/equality predicates (`x = 1 AND x = 2`, `x > 10 AND x < 5`, `WHERE FALSE`) and replaces the subtree with `LogicalValuesOperator` (empty relation).",
+      "conditions": "Fires during `PUSH_DOWN_PREDICATE_RULES` (`CastToEmptyRule`) and `PRUNE_EMPTY_OPERATOR_RULES`.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM t WHERE a > 10 AND a < 5;\n-- after\nEmptySet (LogicalValuesOperator with 0 rows)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.redundant-pred",
+      "support": "full",
+      "name": "Redundant & implied conjunct elimination",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/ScalarRangePredicateExtractor.java:ScalarRangePredicateExtractor",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/scalar/PruneTediousPredicateRule.java:PruneTediousPredicateRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/scalar/SimplifiedPredicateRule.java:SimplifiedPredicateRule"
+      ],
+      "summary": "Removes duplicate, tautological, and range-implied conjuncts (e.g., `x > 1 AND x > 5` -> `x > 5`, `x = 3 AND x IS NOT NULL` -> `x = 3`).",
+      "conditions": "Fires in `ScalarRangePredicateExtractor` and `PruneTediousPredicateRule`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.transitive-pred",
+      "support": "full",
+      "name": "Equivalence class & transitive predicate closure",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/ScalarEquivalenceExtractor.java:ScalarEquivalenceExtractor",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/JoinPredicatePushdown.java:JoinPredicatePushdown",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/OnPredicateMoveAroundRule.java:OnPredicateMoveAroundRule"
+      ],
+      "summary": "Builds column equivalence classes across join conditions and filters (`a = b AND b = 5 => a = 5`) and propagates predicates across joins and subtrees.",
+      "conditions": "Fires during `PushDownPredicateJoinRule` (`JoinPredicatePushdown`) and `OnPredicateMoveAroundRule`.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM a JOIN b ON a.k = b.k WHERE b.k = 42;\n-- after\nSELECT * FROM (SELECT * FROM a WHERE k = 42) a JOIN (SELECT * FROM b WHERE k = 42) b ON a.k = b.k;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.in-list",
+      "support": "full",
+      "name": "IN-list simplification & Large-IN-to-Join",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/scalar/SimplifiedPredicateRule.java:SimplifiedPredicateRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/LargeInPredicateToJoinRule.java:LargeInPredicateToJoinRule"
+      ],
+      "summary": "Deduplicates IN-list constants, converts single-element `IN (c)` to `= c`, `NOT IN (..., NULL)` to FALSE, and converts huge IN-lists to semi/anti-joins.",
+      "conditions": "Fires during scalar rewrite and `LargeInPredicateToJoinRule`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.like-range",
+      "support": "full",
+      "name": "LIKE prefix/wildcard simplification & consolidation",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/scalar/SimplifiedPredicateRule.java:SimplifiedPredicateRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/scalar/ConsolidateLikesRule.java:ConsolidateLikesRule"
+      ],
+      "summary": "Simplifies `LIKE` without wildcards to `=`, consolidates multiple `LIKE` predicates on the same column (`ConsolidateLikesRule`), and pushes prefix/substring patterns to N-gram bloom and inverted indexes in BE.",
+      "conditions": "Fires in `ScalarOperatorRewriter.DEFAULT_REWRITE_RULES`.",
+      "default": "always",
+      "example": "-- before\nWHERE s LIKE 'abc'\n-- after\nWHERE s = 'abc'",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.range-merge",
+      "support": "full",
+      "name": "Range merging & SARG extraction",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/ScalarRangePredicateExtractor.java:ScalarRangePredicateExtractor",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/RangePredicateInference.java:RangePredicateInference"
+      ],
+      "summary": "Builds Guava `RangeSet`s over conjuncts/disjuncts on the same column to merge overlapping ranges, collapse `BETWEEN`, convert OR-of-equalities to `IN`, and detect empty ranges.",
+      "conditions": "Fires during predicate pushdown and partition/zone-map pruning.",
+      "default": "always",
+      "example": "-- before\nWHERE x >= 1 AND x > 5 AND x <= 10\n-- after\nWHERE x > 5 AND x <= 10",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.case-simplify",
+      "support": "full",
+      "name": "CASE WHEN simplification & inversion",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/tree/SimplifyCaseWhenPredicateRule.java:SimplifyCaseWhenPredicateRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/scalar/SimplifiedCaseWhenRule.java:SimplifiedCaseWhenRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/scalar/InvertedCaseWhen.java:InvertedCaseWhen"
+      ],
+      "summary": "Eliminates unreachable/constant WHEN branches, simplifies `CASE WHEN c THEN TRUE ELSE FALSE END`, and inverts predicates over `CASE WHEN` expressions (`InvertedCaseWhen`) into pushable column predicates.",
+      "conditions": "Fires in `SimplifyCaseWhenPredicateRule` at the end of `logicalRuleRewrite` and in `ScalarOperatorRewriter`.",
+      "default": "always",
+      "example": "-- before\nWHERE (CASE WHEN x > 0 THEN 1 ELSE 0 END) = 1\n-- after\nWHERE x > 0",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.cast-simplify",
+      "support": "full",
+      "name": "Redundant cast removal & comparison cast unwrapping",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/scalar/ReduceCastRule.java:ReduceCastRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/scalar/ImplicitCastRule.java:ImplicitCastRule"
+      ],
+      "summary": "Removes redundant casts (`CAST(CAST(x AS T) AS T)`), eliminates no-op casts, and unwraps `CAST(col AS T) op const` by pushing the cast onto the constant when lossless so indexes/zone maps can be used.",
+      "conditions": "Fires in `ScalarOperatorRewriter.DEFAULT_REWRITE_RULES`.",
+      "default": "always",
+      "example": "-- before (k is INT)\nWHERE CAST(k AS BIGINT) = 100\n-- after\nWHERE k = 100",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.cse",
+      "support": "full",
+      "name": "Common sub-expression elimination & JSON parse sharing",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/tree/exprreuse/ScalarOperatorsReuseRule.java:ScalarOperatorsReuseRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/tree/exprreuse/ShareJsonParseRule.java:ShareJsonParseRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PullUpScanPredicateRule.java:PullUpScanPredicateRule"
+      ],
+      "summary": "Extracts repeated scalar sub-expressions within an operator's projection/predicates into shared `commonSlotMap` slots evaluated once; `ShareJsonParseRule` specifically shares `parse_json` calls.",
+      "conditions": "Fires in `physicalRuleRewrite` (`ShareJsonParseRule` then `ScalarOperatorsReuseRule`).",
+      "default": "always",
+      "example": "-- before\nSELECT a+b, (a+b)*2, (a+b)+10 FROM t;\n-- after\ncommon_expr_0 = a + b; SELECT common_expr_0, common_expr_0*2, common_expr_0+10 FROM t;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.arith-simplify",
+      "support": "full",
+      "name": "Arithmetic & date-column predicate simplification",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/scalar/ArithmeticCommutativeRule.java:ArithmeticCommutativeRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/scalar/SimplifiedDateColumnPredicateRule.java:SimplifiedDateColumnPredicateRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/FunctionPreimage.java:FunctionPreimage"
+      ],
+      "summary": "Rearranges arithmetic comparisons (`col + 1 > 5 => col > 4`), folds associative constants, and rewrites date-function predicates (`date_trunc`/`year`/`date_format`/`to_date`) into direct column range predicates via `FunctionPreimage`.",
+      "conditions": "Fires in `ScalarOperatorRewriter` and partition pruning.",
+      "default": "always",
+      "example": "-- before\nWHERE year(dt) = 2024\n-- after\nWHERE dt >= '2024-01-01' AND dt < '2025-01-01'",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.monotonic",
+      "support": "full",
+      "name": "Monotonic function reasoning for MIN/MAX & partitions",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/RewriteMinMaxByMonotonicFunctionRule.java:RewriteMinMaxByMonotonicFunctionRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/FunctionPreimage.java:FunctionPreimage"
+      ],
+      "summary": "Rewrites `MIN(f(x))` / `MAX(f(x))` to `f(MIN(x))` / `f(MAX(x))` for monotonic functions (e.g., `date_trunc`, `to_date`, `year`) and uses monotonic preimages for partition/range pruning.",
+      "conditions": "Fires in `logicalRuleRewrite` after MV rewrite.",
+      "default": "always",
+      "example": "-- before\nSELECT MAX(date_trunc('day', ts)) FROM t;\n-- after\nSELECT date_trunc('day', MAX(ts)) FROM t;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.param-fold",
+      "support": "partial",
+      "name": "Plan-time constant/time function folding",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/scalar/FoldConstantsRule.java:FoldConstantsRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/SPMOptimizer.java:SPMOptimizer"
+      ],
+      "summary": "Folds stable time functions (`now()`, `current_date()`) at plan time during constant folding; prepared statements use simple parameter substitution and optional SQL Plan Management (`SPMOptimizer`) baselines rather than PostgreSQL-style custom-vs-generic cost comparison.",
+      "conditions": "Stable time functions fold during `FoldConstantsRule`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-project",
+      "support": "full",
+      "name": "Predicate pushdown through projection",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PushDownPredicateProjectRule.java:PushDownPredicateProjectRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PushDownPredicateAIProjectRule.java:PushDownPredicateAIProjectRule"
+      ],
+      "summary": "Substitutes projected column definitions into predicates and pushes filters below `LogicalProjectOperator` (skipping non-deterministic expressions and AI-project boundaries).",
+      "conditions": "Fires iteratively in `RuleSet.PUSH_DOWN_PREDICATE_RULES`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-join",
+      "support": "full",
+      "name": "Outer-join-aware predicate pushdown",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PushDownPredicateJoinRule.java:PushDownPredicateJoinRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PushDownJoinOnClauseRule.java:PushDownJoinOnClauseRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/JoinPredicatePushdown.java:JoinPredicatePushdown"
+      ],
+      "summary": "Pushes WHERE filters and ON-clause predicates into join inputs while respecting INNER/LEFT/RIGHT/FULL/SEMI/ANTI semantics, simplifying outer joins when null-rejecting predicates are present.",
+      "conditions": "Fires iteratively in `RuleSet.PUSH_DOWN_PREDICATE_RULES`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-agg",
+      "support": "full",
+      "name": "HAVING predicate pushdown below aggregation",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PushDownPredicateAggRule.java:PushDownPredicateAggRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PushDownAggFunPredicateRule.java:PushDownAggFunPredicateRule"
+      ],
+      "summary": "Pushes predicates referencing only grouping keys below `LogicalAggregationOperator` (HAVING -> WHERE) and pushes MIN/MAX-style aggregate predicates where valid (`PushDownAggFunPredicateRule`).",
+      "conditions": "Fires in `RuleSet.PUSH_DOWN_PREDICATE_RULES`.",
+      "default": "always",
+      "example": "-- before\nSELECT k, SUM(v) FROM t GROUP BY k HAVING k > 10 AND SUM(v) > 100;\n-- after\nSELECT k, SUM(v) FROM t WHERE k > 10 GROUP BY k HAVING SUM(v) > 100;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.having-grouping-sets",
+      "support": "full",
+      "name": "Predicate pushdown through Repeat / GROUPING SETS",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PushDownPredicateRepeatRule.java:PushDownPredicateRepeatRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PushDownPredicateAggRule.java:PushDownPredicateAggRule"
+      ],
+      "summary": "Pushes eligible HAVING predicates through `LogicalAggregationOperator` and `LogicalRepeatOperator` (GROUPING SETS / ROLLUP / CUBE) when the referenced columns appear in all grouping sets.",
+      "conditions": "Fires in `RuleSet.PUSH_DOWN_PREDICATE_RULES`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-setop",
+      "support": "full",
+      "name": "Predicate pushdown into UNION / INTERSECT / EXCEPT",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PushDownPredicateUnionRule.java:PushDownPredicateUnionRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PushDownPredicateIntersectRule.java:PushDownPredicateIntersectRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PushDownPredicateExceptRule.java:PushDownPredicateExceptRule"
+      ],
+      "summary": "Clones and remaps predicates into every branch of UNION, INTERSECT, and EXCEPT.",
+      "conditions": "Fires in `RuleSet.PUSH_DOWN_PREDICATE_RULES`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-window",
+      "support": "full",
+      "name": "Predicate pushdown below window functions",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PushDownPredicateWindowRule.java:PushDownPredicateWindowRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PushDownPredicateRankingWindowRule.java:PushDownPredicateRankingWindowRule"
+      ],
+      "summary": "Pushes filters on PARTITION BY keys below `LogicalWindowOperator` and pushes ranking-window filters (`row_number() <= K`) into partition Top-N pushdown.",
+      "conditions": "Fires in `RuleSet.PUSH_DOWN_PREDICATE_RULES` and `logicalRuleRewrite`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-scan",
+      "support": "full",
+      "name": "Predicate pushdown into native & external table scans",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PushDownPredicateScanRule.java:PushDownPredicateScanRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PushDownPredicateToExternalTableScanRule.java:PushDownPredicateToExternalTableScanRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/TableScanPredicateExtractor.java:TableScanPredicateExtractor"
+      ],
+      "summary": "Pushes predicates directly into `LogicalOlapScanOperator` (for BE storage index/segment evaluation) and into external lakehouse/JDBC/ES/Hive/Iceberg/Paimon/Hudi/Delta scans.",
+      "conditions": "Fires in `RuleSet.PUSH_DOWN_PREDICATE_RULES`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-cte",
+      "support": "full",
+      "name": "Predicate pushdown into CTE producer",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PushLimitAndFilterToCTEProduceRule.java:PushLimitAndFilterToCTEProduceRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PushDownPredicateCTEAnchor.java:PushDownPredicateCTEAnchor",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PushDownPredicateCTEConsumeRule.java:PushDownPredicateCTEConsumeRule"
+      ],
+      "summary": "Collects predicates across all `CTEConsume` references, forms their disjunction (or pushes directly for single consumer), and pushes the combined filter into `CTEProduce`.",
+      "conditions": "Fires during CTE optimization in `logicalRuleRewrite`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pullup",
+      "support": "partial",
+      "name": "Scan predicate pull-up for expression reuse & move-around",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PullUpScanPredicateRule.java:PullUpScanPredicateRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/OnPredicateMoveAroundRule.java:OnPredicateMoveAroundRule"
+      ],
+      "summary": "Pulls up scan predicates when `enable_scan_predicate_expr_reuse` allows sharing sub-expressions with projection, and moves predicates around joins via `OnPredicateMoveAroundRule`.",
+      "conditions": "`PullUpScanPredicateRule` gated by `enable_scan_predicate_expr_reuse`; `OnPredicateMoveAroundRule` always runs.",
+      "default": "config: enable_scan_predicate_expr_reuse",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.join-derive",
+      "support": "full",
+      "name": "Join predicate derivation, IS NOT NULL & range inference",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/JoinPredicatePushdown.java:JoinPredicatePushdown",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/DeriveRangeJoinPredicateRule.java:DeriveRangeJoinPredicateRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/FineGrainedRangePredicateRule.java:FineGrainedRangePredicateRule"
+      ],
+      "summary": "Derives implied join predicates via equivalence classes, infers `IS NOT NULL` on inner/semi join keys, and derives range predicates across inequality joins (`DeriveRangeJoinPredicateRule`).",
+      "conditions": "Fires in `logicalRuleRewrite`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.reorder",
+      "support": "full",
+      "name": "Selectivity & cost-based predicate reordering",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/tree/PredicateReorderRule.java:PredicateReorderRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/scalar/FilterSelectivityEvaluator.java:FilterSelectivityEvaluator"
+      ],
+      "summary": "Reorders conjunctive predicates on scans and filter operators by estimated selectivity and expression CPU cost so cheap, highly selective predicates execute first.",
+      "conditions": "Fires in `physicalRuleRewrite`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.or-expansion",
+      "support": "full",
+      "name": "OR factoring & OR-to-UNION ALL expansion",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/scalar/ExtractCommonPredicateRule.java:ExtractCommonPredicateRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/SplitScanORToUnionRule.java:SplitScanORToUnionRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/SplitJoinORToUnionRule.java:SplitJoinORToUnionRule"
+      ],
+      "summary": "Factors common conjuncts out of OR (`(a AND b) OR (a AND c) => a AND (b OR c)`), splits scan OR predicates into `UNION ALL` for sort-key/MV index utilization (`SplitScanORToUnionRule`), and splits OR-joins into `UNION ALL` of hash joins (`SplitJoinORToUnionRule`).",
+      "conditions": "OR factoring always runs; `SplitJoinORToUnionRule` and `SplitScanORToUnionRule` are cost/config-controlled.",
+      "default": "always / config: enable_rewrite_or_to_union_all",
+      "example": "-- before\nSELECT * FROM a JOIN b ON a.k1 = b.k1 OR a.k2 = b.k2;\n-- after\nSELECT * FROM a JOIN b ON a.k1 = b.k1 UNION ALL SELECT * FROM a JOIN b ON a.k2 = b.k2 AND NOT (a.k1 <=> b.k1);",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.prune",
+      "support": "full",
+      "name": "Top-down column & subfield pruning",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/RuleSet.java:PRUNE_COLUMNS_RULES",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/tree/prunesubfield/PruneSubfieldRule.java:PruneSubfieldRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/tree/PruneSubfieldsForComplexType.java:PruneSubfieldsForComplexType"
+      ],
+      "summary": "Comprehensive top-down column pruning across all 18 operator types (`PRUNE_COLUMNS_RULES`) plus nested Struct/Map/Array/JSON subfield pruning (`PruneSubfieldRule`, `PruneSubfieldsForComplexType`).",
+      "conditions": "Runs multiple times in `logicalRuleRewrite` and `physicalRuleRewrite`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.merge",
+      "support": "full",
+      "name": "Project merging, elimination & operator fusion",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/MergeTwoProjectRule.java:MergeTwoProjectRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PruneProjectRule.java:PruneProjectRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/MergeProjectWithChildRule.java:MergeProjectWithChildRule"
+      ],
+      "summary": "Merges adjacent projections, removes identity projections, and fuses projections directly into their child operators (`MergeProjectWithChildRule`) to avoid standalone Project nodes.",
+      "conditions": "Fires iteratively in `logicalRuleRewrite`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.late-mat",
+      "support": "full",
+      "name": "Local & distributed Global Late Materialization (GLM)",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/tree/lazymaterialize/GlobalLateMaterializationRewriter.java:GlobalLateMaterializationRewriter",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/DeferProjectAfterTopNRule.java:DeferProjectAfterTopNRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/HoistHeavyCostExprsUponTopnRule.java:HoistHeavyCostExprsUponTopnRule",
+        "be/src/storage/rowset/segment_iterator.cpp:SegmentIterator::_finish_late_materialization"
+      ],
+      "summary": "Supports both storage-level lazy materialization in `SegmentIterator` (read non-predicate columns only for surviving rowids) and distributed Global Late Materialization (`GlobalLateMaterializationRewriter`) injecting `FETCH`/`LOOKUP` operators after TopN/Limit/Join, plus hoisting expensive expressions above TopN.",
+      "conditions": "Storage lazy materialization is always on; GLM is controlled by `enable_global_late_materialization` and cost model.",
+      "default": "always / config: enable_global_late_materialization",
+      "example": "-- before\nSELECT id, wide_col1, wide_col2 FROM t WHERE k = 1 ORDER BY ts DESC LIMIT 10;\n-- after (GLM)\nFetch(wide_col1, wide_col2 by _rowid) -> TopN(ts DESC, 10) -> Scan(id, ts, _rowid WHERE k = 1)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.unused-cte",
+      "support": "full",
+      "name": "Unused CTE & CTE column pruning",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PruneCTEProduceRule.java:PruneCTEProduceRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PruneCTEConsumeColumnsRule.java:PruneCTEConsumeColumnsRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/EliminateConstantCTERule.java:EliminateConstantCTERule"
+      ],
+      "summary": "Drops unreferenced CTE producers, prunes unused CTE output columns across all consumers, and eliminates constant CTEs.",
+      "conditions": "Fires in `logicalRuleRewrite`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.expr-pushdown",
+      "support": "full",
+      "name": "Join ON & ASOF expression pushdown to child projection",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PushDownJoinOnExpressionToChildProject.java:PushDownJoinOnExpressionToChildProject",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PushDownAsofJoinTemporalExpressionToChildProject.java:PushDownAsofJoinTemporalExpressionToChildProject",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/tree/prunesubfield/PushDownSubfieldRule.java:PushDownSubfieldRule"
+      ],
+      "summary": "Pushes expressions computed inside join ON clauses (and ASOF temporal predicates) down into child projections so they are computed once per input row before joining, and pushes subfield accesses down to scans.",
+      "conditions": "Fires in `logicalRuleRewrite`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.exists-semijoin",
+      "support": "full",
+      "name": "EXISTS / IN to LEFT SEMI JOIN",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/ExistentialApply2JoinRule.java:ExistentialApply2JoinRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/QuantifiedApply2JoinRule.java:QuantifiedApply2JoinRule"
+      ],
+      "summary": "Rewrites `EXISTS (SELECT ...)` and `x IN (SELECT ...)` `LogicalApplyOperator` subqueries into `LEFT SEMI JOIN` (or outer join when inside OR/projection).",
+      "conditions": "Fires in `RuleSet.SUBQUERY_REWRITE_TO_JOIN_RULES`.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.k = a.k);\n-- after\nSELECT a.* FROM a LEFT SEMI JOIN b ON a.k = b.k;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.corr-in-lateral",
+      "support": "full",
+      "name": "Correlated IN/ANY subquery pull-up to semi-join",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/QuantifiedApply2JoinRule.java:QuantifiedApply2JoinRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/QuantifiedApply2OuterJoinRule.java:QuantifiedApply2OuterJoinRule"
+      ],
+      "summary": "Extracts correlation predicates from correlated `IN`/`ANY` subqueries and converts them into semi-joins or null-aware outer joins.",
+      "conditions": "Fires in `SUBQUERY_EXTRACT_CORRELATION_PREDICATE_RULES` + `SUBQUERY_REWRITE_TO_JOIN_RULES`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.notexists-antijoin",
+      "support": "full",
+      "name": "NOT EXISTS to LEFT ANTI JOIN",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/ExistentialApply2JoinRule.java:ExistentialApply2JoinRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/ExistentialApply2OuterJoinRule.java:ExistentialApply2OuterJoinRule"
+      ],
+      "summary": "Rewrites `NOT EXISTS (SELECT ...)` into `LEFT ANTI JOIN`.",
+      "conditions": "Fires in `RuleSet.SUBQUERY_REWRITE_TO_JOIN_RULES`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.notin-antijoin",
+      "support": "full",
+      "name": "NOT IN to NULL_AWARE_LEFT_ANTI_JOIN",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/QuantifiedApply2JoinRule.java:QuantifiedApply2JoinRule",
+        "be/src/exec/hash_join_node.cpp"
+      ],
+      "summary": "Rewrites `NOT IN (SELECT ...)` into StarRocks' native `NULL_AWARE_LEFT_ANTI_JOIN` (or plain `LEFT ANTI JOIN` when both sides are proven non-nullable).",
+      "conditions": "Fires in `QuantifiedApply2JoinRule`.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM a WHERE a.k NOT IN (SELECT b.k FROM b);\n-- after\nSELECT a.* FROM a NULL_AWARE_LEFT_ANTI_JOIN b ON a.k = b.k;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.scalar-decorrelate",
+      "support": "full",
+      "name": "Correlated scalar subquery decorrelation (join & window)",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/ScalarApply2JoinRule.java:ScalarApply2JoinRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/ScalarApply2AnalyticRule.java:ScalarApply2AnalyticRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PushDownApplyAggFilterRule.java:PushDownApplyAggFilterRule"
+      ],
+      "summary": "Decorrelates correlated scalar subqueries into `LEFT OUTER JOIN` + `GROUP BY` (count-bug aware with `COALESCE(..., 0)` / `AssertOneRow`), or into a single-pass `Window` function (`ScalarApply2AnalyticRule`) when the subquery reads the same table as the outer query.",
+      "conditions": "Fires in `SUBQUERY_EXTRACT_CORRELATION_PREDICATE_RULES`, `SUBQUERY_REWRITE_TO_WINDOW_RULES`, and `SUBQUERY_REWRITE_TO_JOIN_RULES`.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM t t1 WHERE t1.v > (SELECT AVG(t2.v) FROM t t2 WHERE t2.k = t1.k);\n-- after (ScalarApply2AnalyticRule)\nSELECT * FROM (SELECT *, AVG(v) OVER (PARTITION BY k) avg_v FROM t) s WHERE s.v > s.avg_v;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.lateral-decorrelate",
+      "support": "full",
+      "name": "LATERAL / APPLY & table-function decorrelation",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/MergeApplyWithTableFunction.java:MergeApplyWithTableFunction",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PushDownApplyLeftRule.java:PushDownApplyLeftRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PushDownApplyFilterRule.java:PushDownApplyFilterRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PushDownApplyProjectRule.java:PushDownApplyProjectRule"
+      ],
+      "summary": "Flattens `LogicalApplyOperator` trees by pushing Apply down through left/right projections, filters, and aggregates and merging lateral table functions (`UNNEST`).",
+      "conditions": "Fires in `PUSH_DOWN_SUBQUERY_RULES` and `SUBQUERY_EXTRACT_CORRELATION_PREDICATE_RULES`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.uncorrelated-once",
+      "support": "full",
+      "name": "Uncorrelated scalar subquery broadcast / AssertOneRow",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/ScalarApply2JoinRule.java:ScalarApply2JoinRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/implementation/AssertOneRowImplementationRule.java:AssertOneRowImplementationRule"
+      ],
+      "summary": "Evaluates uncorrelated scalar subqueries once via `AssertOneRow` + broadcast cross-join (and prunes to a constant when possible).",
+      "conditions": "Fires in `ScalarApply2JoinRule`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.cache",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "StarRocks fully decorrelates all supported subqueries into joins/windows and rejects undecorrelated Apply nodes (`ApplyExceptionRule`), so it does not use per-parameter correlated subquery memoization.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.magic-decorrelate",
+      "support": "partial",
+      "name": "Range predicate extraction & semi-join reduction",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/pruner/ExtractRangePredicateFromScalarApplyRule.java:ExtractRangePredicateFromScalarApplyRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/OuterJoinSemiJoinReductionRule.java:OuterJoinSemiJoinReductionRule"
+      ],
+      "summary": "Extracts range predicates from scalar Apply subqueries before decorrelation and supports CTE-based semi-join reduction (`OuterJoinSemiJoinReductionRule`), though not general Neumann-Kemper magic-set decorrelation for arbitrary dependent joins.",
+      "conditions": "Fires in `logicalRuleRewrite`.",
+      "default": "always / config: enable_outer_join_semi_join_reduction",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.any-all",
+      "support": "full",
+      "name": "Quantified ANY/ALL subquery rewrite",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/QuantifiedApply2JoinRule.java:QuantifiedApply2JoinRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/QuantifiedApply2OuterJoinRule.java:QuantifiedApply2OuterJoinRule"
+      ],
+      "summary": "Rewrites `x op ANY (SELECT ...)` and `x op ALL (SELECT ...)` into semi/anti-joins or MIN/MAX/COUNT aggregate joins.",
+      "conditions": "Fires in `RuleSet.SUBQUERY_REWRITE_TO_JOIN_RULES`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.exists-limit",
+      "support": "full",
+      "name": "Strip redundant ORDER BY/LIMIT in EXISTS",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/transformer/SqlToScalarOperatorTranslator.java",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/ExistentialApply2JoinRule.java:ExistentialApply2JoinRule"
+      ],
+      "summary": "Drops meaningless `ORDER BY` inside EXISTS subqueries and stops probe matching on the first hit inside hash semi-join.",
+      "conditions": "Fires during subquery transformation and semi-join execution.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.count-gt-zero-to-exists",
+      "support": "partial",
+      "name": "Scalar COUNT(*) subquery decorrelation",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/ScalarApply2JoinRule.java:ScalarApply2JoinRule"
+      ],
+      "summary": "Decorrelates `(SELECT COUNT(*) FROM ...) > 0` via scalar-apply-to-join (left outer join + group by) rather than a dedicated COUNT(*)>0-to-EXISTS semi-join rule.",
+      "conditions": "Fires in `ScalarApply2JoinRule`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.view",
+      "support": "full",
+      "name": "View & derived-table flattening",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/transformer/RelationTransformer.java:visitSubqueryRelation",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/transformer/RelationTransformer.java:visitView"
+      ],
+      "summary": "Inlines views and derived tables directly into the logical operator tree during AST-to-logical-plan translation so all subsequent RBO/CBO rules optimize across them.",
+      "conditions": "Always applied during `RelationTransformer` (except when preserved temporarily as `LogicalViewScanOperator` for view-based MV rewrite).",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.cte-inline",
+      "support": "full",
+      "name": "Cost-based CTE inline vs materialize",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/InlineOneCTEConsumeRule.java:InlineOneCTEConsumeRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/implementation/CTEConsumeInlineImplementationRule.java:CTEConsumeInlineImplementationRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/implementation/CTEConsumerReuseImplementationRule.java:CTEConsumerReuseImplementationRule"
+      ],
+      "summary": "Always inlines single-reference CTEs (`InlineOneCTEConsumeRule`), and for multi-reference CTEs explores both inline and materialized multicast reuse in Cascades Memo using cost comparison.",
+      "conditions": "Single-use inlined in RBO; multi-use cost-based in Memo (configurable via `cbo_cte_reuse` and `cbo_cte_max_limit`).",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.setop-flatten",
+      "support": "full",
+      "name": "Nested set-op flattening",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/transformer/RelationTransformer.java:visitUnion"
+      ],
+      "summary": "Flattens nested `UNION ALL` / `UNION` / `INTERSECT` chains into a single multi-child set operator during logical plan construction.",
+      "conditions": "Fires during `RelationTransformer`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.cte-reuse",
+      "support": "full",
+      "name": "Multi-consumer CTE multicast reuse",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/ForceCTEReuseRule.java:ForceCTEReuseRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/implementation/CTEConsumerReuseImplementationRule.java:CTEConsumerReuseImplementationRule",
+        "be/src/exec/pipeline/exchange/multi_cast_local_exchange.cpp"
+      ],
+      "summary": "Materializes and multicasts a shared CTE producer (`CTEAnchor` / `CTEProduce` / `CTEConsume`) to multiple consumers via `MultiCastDataStreamSink` when cheaper than re-executing.",
+      "conditions": "Cost-based in Memo; forced when `MATERIALIZED` hint is specified or producer node count exceeds threshold.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.elim-fk",
+      "support": "full",
+      "name": "UK/FK inner join elimination",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PruneUKFKJoinRule.java:PruneUKFKJoinRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/UKFKConstraintsCollector.java:UKFKConstraintsCollector",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/pruner/RboTablePruneRule.java:RboTablePruneRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/pruner/CboTablePruneRule.java:CboTablePruneRule"
+      ],
+      "summary": "Eliminates redundant inner joins against dimension tables using declared `unique_constraints` and `foreign_key_constraints` when only FK-side columns are needed.",
+      "conditions": "Fires in `PRUNE_UKFK_JOIN_RULES`, `RboTablePruneRule`, and `CboTablePruneRule`.",
+      "default": "always / config: enable_rbo_table_prune",
+      "example": "-- before (fact.dim_id FK -> dim.id UK)\nSELECT fact.amount FROM fact JOIN dim ON fact.dim_id = dim.id;\n-- after\nSELECT fact.amount FROM fact WHERE fact.dim_id IS NOT NULL;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.elim-outer-unique",
+      "support": "full",
+      "name": "LEFT JOIN elimination on unique inner side",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/OuterJoinEliminationRule.java:OuterJoinEliminationRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/pruner/UniquenessBasedTablePruneRule.java:UniquenessBasedTablePruneRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/pruner/CboTablePruneRule.java:CboTablePruneRule"
+      ],
+      "summary": "Eliminates `LEFT OUTER JOIN` when the right side is unique on the join keys (via primary/unique key or GROUP BY) and no columns from the right side are referenced above the join.",
+      "conditions": "Fires in `UniquenessBasedTablePruneRule`, `CboTablePruneRule`, and `OuterJoinEliminationRule`.",
+      "default": "always",
+      "example": "-- before (b.id is PRIMARY KEY)\nSELECT a.x FROM a LEFT JOIN b ON a.id = b.id;\n-- after\nSELECT a.x FROM a;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.elim-self",
+      "support": "full",
+      "name": "Self-join elimination on unique key",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/pruner/RboTablePruneRule.java:RboTablePruneRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/pruner/CboTablePruneRule.java:CboTablePruneRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/pruner/CPJoinGardener.java:CPJoinGardener"
+      ],
+      "summary": "Detects and eliminates cardinality-preserving self-joins on Primary Key / Unique Key columns in both RBO (`RboTablePruneRule`) and CBO (`CboTablePruneRule`).",
+      "conditions": "Enabled via `enable_rbo_table_prune` / `enable_cbo_table_prune`.",
+      "default": "config: enable_cbo_table_prune",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.outer-to-inner",
+      "support": "full",
+      "name": "Outer join to inner join via null-rejecting predicates",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/JoinPredicatePushdown.java:JoinPredicatePushdown",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PushDownPredicateJoinRule.java:PushDownPredicateJoinRule"
+      ],
+      "summary": "Converts `LEFT OUTER` / `RIGHT OUTER` joins to `INNER JOIN` when a WHERE predicate rejects NULLs from the nullable side.",
+      "conditions": "Fires in `PushDownPredicateJoinRule`.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM a LEFT JOIN b ON a.id = b.id WHERE b.v > 10;\n-- after\nSELECT * FROM a INNER JOIN b ON a.id = b.id WHERE b.v > 10;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.full-to-left",
+      "support": "full",
+      "name": "FULL OUTER to LEFT/RIGHT/INNER simplification",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/JoinPredicatePushdown.java:JoinPredicatePushdown"
+      ],
+      "summary": "Simplifies `FULL OUTER JOIN` to `LEFT OUTER`, `RIGHT OUTER`, or `INNER JOIN` when null-rejecting predicates exist on one or both sides.",
+      "conditions": "Fires in `JoinPredicatePushdown`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.semi-reduce",
+      "support": "full",
+      "name": "Inner-to-Semi & Outer-Join Semi-Join Reduction",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/InnerToSemiRule.java:InnerToSemiRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/OuterJoinSemiJoinReductionRule.java:OuterJoinSemiJoinReductionRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/tree/SemiJoinDeduplicateRule.java:SemiJoinDeduplicateRule"
+      ],
+      "summary": "Converts `DISTINCT` inner joins to `LEFT SEMI JOIN` (`InnerToSemiRule`), applies CTE-based semi-join reduction before outer joins (`OuterJoinSemiJoinReductionRule`), and pushes DISTINCT below semi-join (`SemiJoinDeduplicateRule`).",
+      "conditions": "Fires in `logicalRuleRewrite`.",
+      "default": "always / config: enable_inner_join_to_semi",
+      "example": "-- before\nSELECT DISTINCT a.k FROM a JOIN b ON a.k = b.k;\n-- after\nSELECT DISTINCT a.k FROM a LEFT SEMI JOIN b ON a.k = b.k;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.empty-prune",
+      "support": "full",
+      "name": "Empty relation propagation across joins & operators",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PruneEmptyJoinRule.java:PruneEmptyJoinRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PruneEmptyDirectRule.java:PruneEmptyDirectRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PruneEmptyUnionRule.java:PruneEmptyUnionRule"
+      ],
+      "summary": "Propagates provably empty inputs (`LogicalValuesOperator` with 0 rows) through INNER/LEFT/RIGHT/FULL/SEMI/ANTI joins, unions, intersects, excepts, and windows.",
+      "conditions": "Fires iteratively in `RuleSet.PRUNE_EMPTY_OPERATOR_RULES`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.cross-to-inner",
+      "support": "full",
+      "name": "Cross join to inner join via predicate pushdown",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/JoinPredicatePushdown.java:JoinPredicatePushdown",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/join/ReorderJoinRule.java:ReorderJoinRule"
+      ],
+      "summary": "Converts `CROSS JOIN` with join predicates in WHERE into `INNER JOIN` with equi-join conditions, and reorders multi-join graphs to eliminate cross joins whenever connected join edges exist.",
+      "conditions": "Fires during `PushDownPredicateJoinRule` and `ReorderJoinRule`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.redundant-distinct",
+      "support": "full",
+      "name": "Join-constant elimination & semi-join deduplication",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/EliminateJoinWithConstantRule.java:EliminateJoinWithConstantRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/tree/SemiJoinDeduplicateRule.java:SemiJoinDeduplicateRule"
+      ],
+      "summary": "Eliminates joins with single-row constant relations and pushes/removes redundant duplicate elimination around semi-joins and unique-key joins.",
+      "conditions": "Fires in `logicalRuleRewrite`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.dp",
+      "support": "full",
+      "name": "Dynamic programming join enumeration",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/join/JoinReorderDP.java:JoinReorderDP",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/join/JoinReorderFactory.java:createJoinReorderAdaptive"
+      ],
+      "summary": "Bottom-up subset DP (`JoinReorderDP`) over `MultiJoinNode` bitmasks (up to `cbo_max_reorder_node_use_dp`, default 10, hard cap 62) enumerating bushy trees.",
+      "conditions": "Used by `ReorderJoinRule` when inner-join count exceeds exhaustive Memo threshold (`cbo_max_reorder_node_use_exhaustive`, default 4).",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.greedy",
+      "support": "full",
+      "name": "Greedy & Left-Deep join ordering",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/join/JoinReorderGreedy.java:JoinReorderGreedy",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/join/JoinReorderLeftDeep.java:JoinReorderLeftDeep",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/join/JoinReorderDrivingTable.java:JoinReorderDrivingTable"
+      ],
+      "summary": "Combines `JoinReorderLeftDeep`, `JoinReorderGreedy`, and `JoinReorderDrivingTable` heuristics for large multi-join graphs where DP is too expensive.",
+      "conditions": "Runs adaptively inside `JoinReorderFactory.createJoinReorderAdaptive`.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.genetic",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "StarRocks uses exhaustive Cascades Memo rules, subset DP, and greedy/left-deep heuristics rather than genetic/randomized search.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.outer-reorder",
+      "support": "full",
+      "name": "Outer & semi join reordering (associativity & left-asscom)",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/JoinAssociativityRule.java:OUTER_JOIN_ASSOCIATIVITY_RULE",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/JoinLeftAsscomRule.java:OUTER_JOIN_LEFT_ASSCOM_RULE",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/JoinCommutativityWithoutInnerRule.java:JoinCommutativityWithoutInnerRule"
+      ],
+      "summary": "Reorders joins across LEFT/RIGHT/SEMI/ANTI joins in Cascades Memo using null-rejecting associativity and left-asscom identities.",
+      "conditions": "Enabled when `enable_outer_join_reorder` is true and join count is within threshold.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.bushy",
+      "support": "full",
+      "name": "Bushy join tree exploration",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/join/JoinReorderDP.java:JoinReorderDP",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/JoinAssociativityRule.java:INNER_JOIN_ASSOCIATIVITY_RULE",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/JoinCommutativityRule.java:JoinCommutativityRule"
+      ],
+      "summary": "Explores bushy join trees both via exhaustive Memo commutativity/associativity (<= 4 joins) and via `JoinReorderDP` bipartition enumeration (<= 10 joins).",
+      "conditions": "Cost-based in Memo and `JoinReorderDP`.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.cardinality",
+      "support": "full",
+      "name": "Statistics-driven cardinality estimation",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/statistics/StatisticsCalculator.java:StatisticsCalculator",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/statistics/JoinKeyContainmentBound.java:JoinKeyContainmentBound",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/statistics/HistogramStatisticsUtils.java:HistogramStatisticsUtils"
+      ],
+      "summary": "Estimates join and filter cardinalities using column row counts, NDV, null fractions, min/max, histograms, MCVs, multi-column stats, and `JoinKeyContainmentBound` when stats are missing.",
+      "conditions": "Drives both `ReorderJoinRule` and Cascades Memo `CostModel`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.hints",
+      "support": "full",
+      "name": "Leading & join-strategy hints",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/join/ReorderJoinRule.java:ReorderJoinRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/RequiredPropertyDeriver.java:RequiredPropertyDeriver"
+      ],
+      "summary": "Supports `/*+ SET_VAR(disable_join_reorder=true) */` and per-join distribution hints (`[broadcast]`, `[shuffle]`, `[colocate]`, `[bucket]`) to pin join order and strategy.",
+      "conditions": "Parsed from SQL join hints and session variables.",
+      "default": "always",
+      "example": "SELECT /*+ SET_VAR(disable_join_reorder=true) */ * FROM a JOIN [broadcast] b ON a.k = b.k;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.join-algo",
+      "support": "full",
+      "name": "Hash Join, NestLoop Join & Merge Join selection",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/implementation/HashJoinImplementationRule.java:HashJoinImplementationRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/implementation/NestLoopJoinImplementationRule.java:NestLoopJoinImplementationRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/implementation/MergeJoinImplementationRule.java:MergeJoinImplementationRule"
+      ],
+      "summary": "Selects vectorized `PhysicalHashJoinOperator` for equi-joins and `PhysicalNestLoopJoinOperator` for cross/non-equi joins (plus experimental `MergeJoinImplementationRule` when `join_implementation_mode='merge'`).",
+      "conditions": "Chosen in Cascades Memo via `RuleSet.addAutoJoinImplementationRule()`.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.build-side",
+      "support": "full",
+      "name": "Cost-based hash join build-side selection",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/JoinCommutativityRule.java:JoinCommutativityRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/cost/HashJoinCostModel.java:HashJoinCostModel"
+      ],
+      "summary": "Swaps join inputs (including INNER, LEFT<->RIGHT OUTER, LEFT<->RIGHT SEMI/ANTI) in Memo so the smaller side becomes the right-hand hash build table.",
+      "conditions": "Cost-based using `HashJoinCostModel` memory + CPU + network costs.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.right-semi-join",
+      "support": "full",
+      "name": "Native Right Semi & Right Anti Join",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/JoinCommutativityRule.java:JoinCommutativityRule",
+        "be/src/exec/hash_join_node.cpp"
+      ],
+      "summary": "Supports `RIGHT_SEMI_JOIN` and `RIGHT_ANTI_JOIN` physically so the smaller outer side can be hashed on the right and probed by the larger inner side.",
+      "conditions": "Explored by `JoinCommutativityRule` and `JoinCommutativityWithoutInnerRule`.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.runtime-filter",
+      "support": "full",
+      "name": "Join, TopN & Agg runtime filters (Bloom/In/MinMax/Bitset)",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/planner/RuntimeFilterDescription.java:RuntimeFilterDescription",
+        "fe/fe-core/src/main/java/com/starrocks/planner/JoinNode.java:JoinNode",
+        "fe/fe-core/src/main/java/com/starrocks/planner/SortNode.java:SortNode",
+        "fe/fe-core/src/main/java/com/starrocks/planner/AggregationNode.java:AggregationNode",
+        "be/src/runtime/runtime_filter.h:RuntimeMembershipFilter",
+        "be/src/storage/rowset/segment_iterator.cpp:SegmentIterator::_try_to_update_ranges_by_runtime_filter"
+      ],
+      "summary": "Builds local and global runtime filters (Split-Block Bloom, IN-list, Min-Max, Bitset, Empty) from Hash Joins, NestLoop Joins, Top-N Sorts, and Aggregations, and pushes them down across exchanges into BE `SegmentIterator` for zone-map pruning and vectorized filtering.",
+      "conditions": "Generated during `PlanFragmentBuilder` and evaluated in BE scan/exchange operators.",
+      "default": "always",
+      "example": "-- HashJoin builds RF on build side (b.k), pushes MinMax+Bloom to Scan(a):\n-- SegmentIterator prunes row groups via zone maps & evaluates RF on dict/flat columns.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.partitionwise",
+      "support": "full",
+      "name": "Colocated & bucket-aligned partition-wise join/agg",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/RequiredPropertyDeriver.java:RequiredPropertyDeriver",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/ChildOutputPropertyGuarantor.java:ChildOutputPropertyGuarantor",
+        "be/src/exec/pipeline/group_execution/group_operator.h"
+      ],
+      "summary": "Executes joins and aggregations locally per bucket without network exchange when tables share a Colocate Group or bucket-shuffle alignment, with per-bucket `group_execution` to reduce peak hash-table memory.",
+      "conditions": "Fires when tables belong to the same colocate group or match bucket hash distribution.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.bka-mrr",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "StarRocks is a vectorized columnar OLAP engine using hash joins and columnar scans rather than B-tree Batched Key Access / Multi-Range Read.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.memoize",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "StarRocks uses vectorized hash joins rather than parameterized nested-loop Memoize caching.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.memoize-antijoin",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No Memoize operator; anti-joins execute via vectorized hash anti-join.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.parallel",
+      "support": "full",
+      "name": "Morsel-driven Pipeline execution & local exchange",
+      "where": [
+        "be/src/exec/pipeline/pipeline_builder_operators.cpp",
+        "be/src/exec/pipeline/scan/scan_operator.h",
+        "be/src/exec/pipeline/exchange/local_exchange_sink_operator.h",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/tree/JoinLocalShuffleRule.java:JoinLocalShuffleRule"
+      ],
+      "summary": "Executes fragments via a morsel-driven multi-threaded Pipeline engine (`PipelineDriver`) with dynamic tablet/chunk morsel scheduling, local hash/passthrough shuffles, and distributed Exchanges.",
+      "conditions": "Always active in BE pipeline engine.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.adaptive",
+      "support": "full",
+      "name": "Adaptive DOP, skew join split & runtime feedback",
+      "where": [
+        "be/src/exec/pipeline/adaptive/collect_stats_context.h",
+        "be/src/exec/pipeline/pipeline_builder_operators.cpp",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/SkewJoinOptimizeRule.java:SkewJoinOptimizeRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/tree/SkewShuffleJoinEliminationRule.java:SkewShuffleJoinEliminationRule",
+        "fe/fe-core/src/main/java/com/starrocks/qe/feedback/PlanTuningAdvisor.java:PlanTuningAdvisor"
+      ],
+      "summary": "Dynamically adjusts pipeline degree of parallelism at runtime (`CollectStatsContext`), splits skewed joins into broadcast + shuffle branches, adaptively switches streaming pre-aggregation to passthrough, and applies `PlanTuningAdvisor` feedback tuning guides across repeated executions.",
+      "conditions": "Adaptive DOP via `enable_pipeline_engine`; skew join via `enable_optimizer_skew_join_optimize_v1/v2`; feedback via `enable_plan_advisor`.",
+      "default": "always / config",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.vectorize",
+      "support": "full",
+      "name": "Native C++ columnar vectorized execution (AVX2/AVX-512/NEON)",
+      "where": [
+        "be/src/column/chunk.h:Chunk",
+        "be/src/column/simd_selector.h",
+        "be/src/column/simd_mulselector.h",
+        "be/src/column/german_string.h"
+      ],
+      "summary": "All BE operators execute natively on columnar `Chunk`s (default 4096 rows) with SIMD-accelerated filtering, selection vectors, bitshuffle decoding, and German-string prefix optimization (no LLVM JIT codegen).",
+      "conditions": "Always active in StarRocks BE.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.factorized-rows",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "StarRocks materializes flat columnar chunks across joins rather than preserving factorized join representations.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.distribution",
+      "support": "full",
+      "name": "Cascades distribution property enforcement & shuffle elimination",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/RequiredPropertyDeriver.java:RequiredPropertyDeriver",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/OutputPropertyDeriver.java:OutputPropertyDeriver",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/ChildOutputPropertyGuarantor.java:ChildOutputPropertyGuarantor",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/tree/PruneShuffleDistributionNodeRule.java:PruneShuffleDistributionNodeRule"
+      ],
+      "summary": "Derives and enforces `HASH`, `BROADCAST`, `COLOCATE`, `BUCKET_SHUFFLE`, and `GATHER` distribution specs in Cascades Memo, choosing minimum-cost exchanges and pruning redundant shuffles.",
+      "conditions": "Always active in Cascades Memo and `physicalRuleRewrite`.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.eager",
+      "support": "full",
+      "name": "Cost-based eager aggregation pushdown below joins & windows",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/tree/PushDownAggregateRule.java:PushDownAggregateRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/tree/PushDownDistinctAggregateRule.java:PushDownDistinctAggregateRule"
+      ],
+      "summary": "Pushes partial/local aggregation or DISTINCT down below joins (and distinct below windows) to drastically reduce join input cardinality before shuffling.",
+      "conditions": "Controlled by `cbo_push_down_aggregate_mode` (-1 off, 0 auto cost-based, 1/2 force) and `cbo_push_down_distinct_below_window`.",
+      "default": "cost-based",
+      "example": "-- before\nSELECT d.cat, SUM(f.amt) FROM fact f JOIN dim d ON f.dim_id = d.id GROUP BY d.cat;\n-- after\nSELECT d.cat, SUM(s) FROM (SELECT dim_id, SUM(amt) s FROM fact GROUP BY dim_id) f JOIN dim d ON f.dim_id = d.id GROUP BY d.cat;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.pullup",
+      "support": "partial",
+      "name": "Aggregate merging & MV-assisted pull-up",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/MergeTwoAggRule.java:MergeTwoAggRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/materialization/rule/AggregateJoinPushDownRule.java:AggregateJoinPushDownRule"
+      ],
+      "summary": "Merges adjacent compatible aggregations (`MergeTwoAggRule`), though general cost-based pull-up of an aggregate above a join is not a standalone rule.",
+      "conditions": "Fires in `logicalRuleRewrite`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.two-phase",
+      "support": "full",
+      "name": "Two-phase & multi-phase (3/4-stage) distributed aggregation",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/SplitTwoPhaseAggRule.java:SplitTwoPhaseAggRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/SplitMultiPhaseAggRule.java:SplitMultiPhaseAggRule"
+      ],
+      "summary": "Splits logical aggregations into 1-phase (when input is already partitioned by group keys), 2-phase (Local -> Global), or 3/4-phase (for COUNT DISTINCT) in Cascades Memo based on cost.",
+      "conditions": "Always explored in Cascades Memo.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-split",
+      "support": "full",
+      "name": "Multi-DISTINCT rewrite & skewed COUNT DISTINCT split",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/RewriteMultiDistinctRule.java:RewriteMultiDistinctRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/GroupByCountDistinctDataSkewEliminateRule.java:GroupByCountDistinctDataSkewEliminateRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/GroupByCountDistinctRewriteRule.java:GroupByCountDistinctRewriteRule"
+      ],
+      "summary": "Rewrites multiple `COUNT(DISTINCT)` into `multi_distinct_count` or CTE-based splits, and eliminates data skew in `GROUP BY k ... COUNT(DISTINCT c)` via 3/4-phase aggregation on `(k, c)`.",
+      "conditions": "Explored in `logicalRuleRewrite` and Cascades Memo.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-reduce",
+      "support": "full",
+      "name": "GROUP BY key pruning via UK/FK & functional dependencies",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PruneGroupByKeysRule.java:PruneGroupByKeysRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PruneUKFKGroupByKeysRule.java:PruneUKFKGroupByKeysRule"
+      ],
+      "summary": "Removes functionally dependent GROUP BY keys when a unique/primary key is already present in the GROUP BY list.",
+      "conditions": "Fires in `RuleSet.PRUNE_COLUMNS_RULES`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-elim",
+      "support": "full",
+      "name": "Eliminate redundant GROUP BY / DISTINCT & agg on Aggregate tables",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/EliminateAggRule.java:EliminateAggRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/EliminateAggFunctionRule.java:EliminateAggFunctionRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/RemoveAggregationFromAggTable.java:RemoveAggregationFromAggTable"
+      ],
+      "summary": "Eliminates GROUP BY / DISTINCT when grouping keys are already unique, drops redundant aggregate functions, and removes SQL aggregation when satisfied by an Aggregate-Key table's storage model.",
+      "conditions": "Fires in `logicalRuleRewrite`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.minmax-index",
+      "support": "full",
+      "name": "Metadata-only COUNT(*)/MIN/MAX via MetaScan & partition stats",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/RewriteSimpleAggToMetaScanRule.java:RewriteSimpleAggToMetaScanRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PushDownAggToMetaScanRule.java:PushDownAggToMetaScanRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/RewriteSimpleAggToHDFSScanRule.java:RewriteSimpleAggToHDFSScanRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/MinMaxOptOnScanRule.java:MinMaxOptOnScanRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PartitionColumnMinMaxRewriteRule.java:PartitionColumnMinMaxRewriteRule"
+      ],
+      "summary": "Answers unfiltered `COUNT(*)`, `MIN(col)`, `MAX(col)`, `NDV`, and partition-column aggregates directly from segment/tablet/Parquet/Iceberg metadata via `MetaScan` without reading data pages.",
+      "conditions": "Fires in `RuleSet.META_SCAN_REWRITE_RULES`.",
+      "default": "always",
+      "example": "-- before\nSELECT COUNT(*), MIN(ts), MAX(ts) FROM olap_tbl;\n-- after\nAggregate -> MetaScan(rows_count, min_ts, max_ts)  -- zero data page I/O",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.reuse",
+      "support": "full",
+      "name": "Duplicate aggregate function merging & unused agg pruning",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/RewriteDuplicateAggregateFnRule.java:RewriteDuplicateAggregateFnRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PruneAggregateColumnsRule.java:PruneAggregateColumnsRule"
+      ],
+      "summary": "Deduplicates identical aggregate calls (e.g., `SUM(x)` referenced multiple times) and prunes unused aggregate outputs.",
+      "conditions": "Fires in `AGGREGATE_REWRITE_RULES` and `PRUNE_COLUMNS_RULES`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-to-groupby",
+      "support": "full",
+      "name": "DISTINCT to GROUP BY conversion",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/transformer/RelationTransformer.java"
+      ],
+      "summary": "Represents `SELECT DISTINCT a, b` as a `LogicalAggregationOperator` with grouping keys `(a, b)` and empty aggregate functions so all aggregation optimizations apply uniformly.",
+      "conditions": "Always applied during logical plan construction.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.grouping-sets",
+      "support": "full",
+      "name": "GROUPING SETS / ROLLUP / CUBE cascade pushdown & CTE rewrite",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PushDownAggregateGroupingSetsRule.java:PushDownAggregateGroupingSetsRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/RewriteGroupingSetsByCTERule.java:RewriteGroupingSetsByCTERule"
+      ],
+      "summary": "Expands GROUPING SETS via `RepeatOperator`, supports cascading pre-aggregation for ROLLUP/prefix-nested sets (`PushDownAggregateGroupingSetsRule`), and optionally rewrites into CTE + UNION ALL (`RewriteGroupingSetsByCTERule`).",
+      "conditions": "Controlled by `cbo_push_down_grouping_set` and `enable_rewrite_groupingsets_to_union_all`.",
+      "default": "config: cbo_push_down_grouping_set",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.filter-extract",
+      "support": "full",
+      "name": "COUNT_IF / FILTER clause & associative SUM rewrites",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/RewriteCountIfFunction.java:RewriteCountIfFunction",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/RewriteSumByAssociativeRule.java:RewriteSumByAssociativeRule"
+      ],
+      "summary": "Rewrites `COUNT_IF(cond)` into `COUNT(IF(cond, 1, NULL))` and factors constants out of `SUM(a * c)` via `RewriteSumByAssociativeRule`.",
+      "conditions": "Fires in `RuleSet.AGGREGATE_REWRITE_RULES`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.streaming",
+      "support": "full",
+      "name": "Sorted streaming aggregation on presorted inputs",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/tree/PhysicalDistributionAggOptRule.java:PhysicalDistributionAggOptRule",
+        "be/src/exec/aggregate/aggregate_blocking_node.cpp",
+        "be/src/exec/aggregate/distinct_blocking_node.cpp"
+      ],
+      "summary": "Switches `PhysicalHashAggregateOperator` to `useSortAgg = true` (sorted streaming aggregation in BE) when the input is already ordered on the grouping keys.",
+      "conditions": "Enabled when `enable_sort_aggregate` is true and input satisfies sort order.",
+      "default": "config: enable_sort_aggregate",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-reorder",
+      "support": "partial",
+      "name": "Sort-order matching for streaming aggregation",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/tree/PhysicalDistributionAggOptRule.java:PhysicalDistributionAggOptRule"
+      ],
+      "summary": "Matches grouping keys against input sort order for sorted streaming aggregation, though StarRocks does not generally reorder hash GROUP BY keys for ORDER BY alignment.",
+      "conditions": "Checked in `PhysicalDistributionAggOptRule`.",
+      "default": "config: enable_sort_aggregate",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-reorder",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "SELECT DISTINCT executes via hash aggregation (or sorted agg when input order already matches) without a dedicated DISTINCT key reordering pass.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.const-keys",
+      "support": "full",
+      "name": "Constant grouping key elimination",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/EliminateGroupByConstantRule.java:EliminateGroupByConstantRule"
+      ],
+      "summary": "Removes constant expressions from `GROUP BY` lists (keeping at most one constant when all keys are constant if needed for empty-input semantics).",
+      "conditions": "Fires in `RuleSet.ELIMINATE_OP_WITH_CONSTANT_RULES`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.elim",
+      "support": "full",
+      "name": "Order property enforcement & redundant sort elimination",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/ChildOutputPropertyGuarantor.java:ChildOutputPropertyGuarantor",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/tree/ExchangeSortToMergeRule.java:ExchangeSortToMergeRule"
+      ],
+      "summary": "Tracks `SortProperty` in Cascades Memo so sorts already satisfied by child order are omitted, and merges Exchange + Sort into a single merging Exchange (`ExchangeSortToMergeRule`).",
+      "conditions": "Always active in Memo and `physicalRuleRewrite`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.limit-pushdown",
+      "support": "full",
+      "name": "LIMIT & Top-N pushdown across project/union/join/CTE/scan",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/RuleSet.java:MERGE_LIMIT_RULES",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PushDownTopNBelowOuterJoinRule.java:PushDownTopNBelowOuterJoinRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PushDownTopNBelowUnionRule.java:PushDownTopNBelowUnionRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/LimitPruneTabletsRule.java:LimitPruneTabletsRule"
+      ],
+      "summary": "Pushes LIMIT and Top-N through projections, unions, outer joins, CTE anchors, and into scans (`LimitPruneTabletsRule` even prunes tablets when unfiltered LIMIT is satisfied by fewer tablets).",
+      "conditions": "Fires in `MERGE_LIMIT_RULES`, `PARTITION_PRUNE_RULES`, and `logicalRuleRewrite`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.topn",
+      "support": "full",
+      "name": "Two-phase Top-N heap sort with dynamic runtime filter",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/MergeLimitWithSortRule.java:MergeLimitWithSortRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/SplitTopNRule.java:SplitTopNRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PushDownTopNToPreAggRule.java:PushDownTopNToPreAggRule",
+        "be/src/exec/chunks_sorter_topn.cpp"
+      ],
+      "summary": "Fuses `ORDER BY + LIMIT` into `LogicalTopNOperator`, splits into Local Top-N + Merging Global Top-N (`SplitTopNRule`), pushes Top-N into pre-aggregation (`PushDownTopNToPreAggRule`), and uses heap-based Top-N sorting in BE with Top-N runtime filters.",
+      "conditions": "Always active.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.incremental",
+      "support": "partial",
+      "name": "Partition-level partial sort & Top-N merge",
+      "where": [
+        "be/src/exec/chunks_sorter_topn.cpp",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/WindowSkewToMergeSortRule.java:WindowSkewToMergeSortRule"
+      ],
+      "summary": "Supports per-partition Top-N sorting and merge-sort on presorted streams, but does not have a general PostgreSQL-style IncrementalSort operator for arbitrary presorted key prefixes.",
+      "conditions": "Used for Top-N and window merge-sort.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.subquery-drop",
+      "support": "full",
+      "name": "Drop meaningless ORDER BY in subqueries/views",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/transformer/RelationTransformer.java"
+      ],
+      "summary": "Strips `ORDER BY` without `LIMIT` inside derived tables, views, and CTEs where SQL does not preserve row order.",
+      "conditions": "Fires during `RelationTransformer`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.key-reduce",
+      "support": "full",
+      "name": "Eliminate sort columns fixed by equality predicates",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/EliminateSortColumnWithEqualityPredicateRule.java:EliminateSortColumnWithEqualityPredicateRule"
+      ],
+      "summary": "Removes `ORDER BY` columns that are constrained to a constant by equality predicates (`WHERE a = 1 ORDER BY a, b => ORDER BY b`).",
+      "conditions": "Fires in `logicalRuleRewrite`.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM t WHERE a = 1 ORDER BY a, b LIMIT 10;\n-- after\nSELECT * FROM t WHERE a = 1 ORDER BY b LIMIT 10;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.union-distinct",
+      "support": "partial",
+      "name": "UNION DISTINCT via Union All + Aggregate",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/transformer/RelationTransformer.java:visitUnion",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/EliminateAggRule.java:EliminateAggRule"
+      ],
+      "summary": "Lowers `UNION DISTINCT` into `UNION ALL` + `LogicalAggregationOperator`, allowing `EliminateAggRule` to drop duplicate elimination if uniqueness is proven, though without general cross-branch disjointness proofs.",
+      "conditions": "Fires during `RelationTransformer` and `EliminateAggRule`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.intersect-except-join",
+      "support": "full",
+      "name": "Native hash INTERSECT/EXCEPT with branch reordering",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/ReorderIntersectRule.java:ReorderIntersectRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/IntersectAddDistinctRule.java:IntersectAddDistinctRule",
+        "be/src/exec/except_node.cpp",
+        "be/src/exec/intersect_node.cpp"
+      ],
+      "summary": "Executes `INTERSECT` and `EXCEPT` via dedicated vectorized hash-set operators (`IntersectNode`, `ExceptNode`), reorders `INTERSECT` branches smallest-first by statistics (`ReorderIntersectRule`), and pushes local DISTINCT into the first branch (`IntersectAddDistinctRule`).",
+      "conditions": "Fires in `RuleSet.INTERSECT_REWRITE_RULES`.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.merge",
+      "support": "full",
+      "name": "Union flattening & constant Union-to-Values",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/UnionToValuesRule.java:UnionToValuesRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PruneEmptyUnionRule.java:PruneEmptyUnionRule"
+      ],
+      "summary": "Flattens nested set operations, collapses `UNION ALL` of constant rows into a single `LogicalValuesOperator` (`UnionToValuesRule`), and prunes empty branches.",
+      "conditions": "Fires in `logicalRuleRewrite`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.agg-pushdown",
+      "support": "full",
+      "name": "Push aggregate, limit & Top-N into UNION branches",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/tree/PushDownNonGroupedAggregateBelowUnion.java:PushDownNonGroupedAggregateBelowUnion",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PushDownLimitUnionRule.java:PushDownLimitUnionRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PushDownTopNBelowUnionRule.java:PushDownTopNBelowUnionRule"
+      ],
+      "summary": "Pushes non-grouped aggregates, LIMITs, and Top-N operators into each branch of `UNION ALL`.",
+      "conditions": "Fires in `logicalRuleRewrite` and `physicalRuleRewrite`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.merge",
+      "support": "full",
+      "name": "Compatible window merging & sort sharing",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/transformer/RelationTransformer.java",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/ChildOutputPropertyGuarantor.java:ChildOutputPropertyGuarantor"
+      ],
+      "summary": "Groups window functions with identical `(PARTITION BY, ORDER BY)` into a single `LogicalWindowOperator` and avoids re-sorting when consecutive windows share compatible ordering properties.",
+      "conditions": "Fires during `RelationTransformer` and Cascades property enforcement.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.topn",
+      "support": "full",
+      "name": "Ranking window filter/limit to PartitionTopN",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PushDownPredicateRankingWindowRule.java:PushDownPredicateRankingWindowRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PushDownLimitRankingWindowRule.java:PushDownLimitRankingWindowRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/SplitTopNAggregateRule.java:SplitTopNAggregateRule"
+      ],
+      "summary": "Pushes `ROW_NUMBER()/RANK()/DENSE_RANK() <= K` filters and outer `LIMIT` down into a `PartitionTopN` operator before the window sort and hash exchange, drastically reducing shuffled rows.",
+      "conditions": "Fires in `logicalRuleRewrite`.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY p ORDER BY ts DESC) rn FROM t) s WHERE rn <= 5;\n-- after\nWindow(rn) -> PartitionTopN(PARTITION BY p ORDER BY ts DESC LIMIT 5) -> Scan(t)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.to-agg",
+      "support": "full",
+      "name": "Scalar subquery to window & distinct-agg-over-window rewrite",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/ScalarApply2AnalyticRule.java:ScalarApply2AnalyticRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/DistinctAggregationOverWindowRule.java:DistinctAggregationOverWindowRule"
+      ],
+      "summary": "Converts self-correlated aggregate subqueries into single-pass window functions (`ScalarApply2AnalyticRule`) and rewrites `DISTINCT` aggregation over windows into null-safe equal joins (`DistinctAggregationOverWindowRule`).",
+      "conditions": "Fires in `logicalRuleRewrite`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.prune",
+      "support": "full",
+      "name": "Unused window function & empty window pruning",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PruneWindowColumnsRule.java:PruneWindowColumnsRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PruneEmptyWindowRule.java:PruneEmptyWindowRule"
+      ],
+      "summary": "Removes unreferenced window functions from `LogicalWindowOperator` and eliminates the entire window operator when no window outputs remain.",
+      "conditions": "Fires in `PRUNE_COLUMNS_RULES` and `logicalRuleRewrite`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.index-scan",
+      "support": "full",
+      "name": "Short-key prefix, PK, bitmap, bloom, inverted & vector index scans",
+      "where": [
+        "be/src/storage/rowset/segment_iterator.cpp:SegmentIterator::_get_row_ranges_by_keys",
+        "be/src/storage/rowset/segment_iterator.cpp:SegmentIterator::_apply_bitmap_index",
+        "be/src/storage/rowset/segment_iterator.cpp:SegmentIterator::_apply_inverted_index",
+        "be/src/storage/rowset/segment_iterator.cpp:SegmentIterator::_get_row_ranges_by_vector_index",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/ShortCircuitOptimizer.java:ShortCircuitOptimizer"
+      ],
+      "summary": "Uses sparse short-key prefix index binary search, Primary Key index point lookups, Roaring bitmap indexes, bloom/ngram-bloom indexes, CLucene/builtin inverted indexes, and TenANN vector indexes to narrow scanned row ranges.",
+      "conditions": "Applied automatically in `SegmentIterator` (and `ShortCircuitOptimizer` for PK point lookups).",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.index-only",
+      "support": "partial",
+      "name": "Index-only predicate & metadata/bitmap count shortcuts",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/tree/AddIndexOnlyPredicateRule.java:AddIndexOnlyPredicateRule",
+        "be/src/storage/rowset/segment_iterator.cpp:SegmentIterator::_apply_inverted_index"
+      ],
+      "summary": "Supports index-only predicates for inverted/vector index scoring (`AddIndexOnlyPredicateRule`) and prunes columns completely answered by inverted/bitmap indexes (`prune_cols_candidate_by_inverted_index`), rather than classic B-tree covering scans.",
+      "conditions": "Fires when inverted/bitmap/vector index fully satisfies a predicate.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.bitmap",
+      "support": "full",
+      "name": "Roaring bitmap index evaluation & boolean intersection/union",
+      "where": [
+        "be/src/storage/rowset/bitmap_index_evaluator.cpp:BitmapIndexEvaluator",
+        "be/src/storage/rowset/bitmap_index_reader.cpp:BitmapIndexReader",
+        "be/src/storage/rowset/segment_iterator.cpp:SegmentIterator::_apply_bitmap_index"
+      ],
+      "summary": "Evaluates equality, IN, range, and IS NULL predicates against per-column Roaring bitmap indexes and intersects/unions resulting `roaring::Roaring` rowid bitmaps before reading data pages.",
+      "conditions": "Fires automatically when a bitmap index exists on a filtered column.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.skip-scan",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "StarRocks uses columnar sparse short-key indexes and zone maps rather than B-tree loose/skip index scans.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.icp",
+      "support": "full",
+      "name": "Storage-engine predicate pushdown & SIMD evaluation",
+      "where": [
+        "be/src/storage/rowset/segment_iterator.cpp:SegmentIterator::_init_column_predicates",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PushDownPredicateScanRule.java:PushDownPredicateScanRule"
+      ],
+      "summary": "Pushes conjunctive and disjunctive predicates into the storage engine (`SegmentIterator`) where they are evaluated directly on dictionary codes or columnar pages before row reconstruction.",
+      "conditions": "Always active for pushed scan predicates.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.partition-prune",
+      "support": "full",
+      "name": "Static & dynamic partition, bucket & tablet pruning",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PartitionPruneRule.java:PartitionPruneRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/DistributionPruneRule.java:DistributionPruneRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/ExternalScanPartitionPruneRule.java:ExternalScanPartitionPruneRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/LimitPruneTabletsRule.java:LimitPruneTabletsRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rewrite/OptOlapPartitionPruner.java:OptOlapPartitionPruner"
+      ],
+      "summary": "Prunes native OLAP partitions (range/list/expression), hash buckets (`DistributionPruneRule`), external lakehouse partitions (Hive/Iceberg/Hudi/Delta/Paimon), and excess tablets under LIMIT; runtime min-max filters further prune segments dynamically.",
+      "conditions": "Fires in `RuleSet.PARTITION_PRUNE_RULES`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.zonemap",
+      "support": "full",
+      "name": "Segment & page-level Min/Max/Null zone-map pruning",
+      "where": [
+        "be/src/storage/rowset/zone_map_index.cpp:ZoneMapIndexReader",
+        "be/src/storage/rowset/segment_iterator.cpp:SegmentIterator::_get_row_ranges_by_zone_map",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/tree/ApplyMinMaxStatisticRule.java:ApplyMinMaxStatisticRule"
+      ],
+      "summary": "Maintains segment-level and page-level zone maps (min, max, has_null, has_not_null) for every column and skips non-matching segments and 64KB data pages for static predicates and pushed runtime filters.",
+      "conditions": "Always active on native OLAP segments and Parquet/ORC row groups/pages.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.sample",
+      "support": "full",
+      "name": "Block & row-level TABLESAMPLE execution",
+      "where": [
+        "be/src/storage/rowset/segment_iterator.cpp:SegmentIterator::_apply_data_sampling",
+        "be/src/storage/rowset/data_sample.cpp"
+      ],
+      "summary": "Supports `TABLESAMPLE` block and row sampling directly inside `SegmentIterator` to skip unsampled row ranges without full decompression.",
+      "conditions": "Fires when query specifies `TABLESAMPLE`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.mv-rewrite",
+      "support": "full",
+      "name": "SPJG async MV rewrite (text, view, RBO & Cascades CBO) + sync rollup",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/MvRewritePreprocessor.java:MvRewritePreprocessor",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/mv/MaterializedViewRule.java:MaterializedViewRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/materialization/rule/TextMatchBasedRewriteRule.java:TextMatchBasedRewriteRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/materialization/rule/AggregateJoinRule.java:AggregateJoinRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/materialization/rule/OnlyJoinRule.java:OnlyJoinRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/materialization/rule/AggregateScanRule.java:AggregateScanRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/materialization/rule/AggregateTimeSeriesRule.java:AggregateTimeSeriesRule"
+      ],
+      "summary": "Industry-leading multi-stage transparent MV rewriting: text-match rewrite, view-based rewrite, single-table RBO rewrite, and full multi-table SPJG (Select-Project-Join-GroupBy) rewrite inside Cascades Memo with partition-level union compensation for partially fresh MVs, nested MVs, and synchronous rollups.",
+      "conditions": "Enabled by default (`enable_materialized_view_rewrite=true`).",
+      "default": "cost-based",
+      "example": "-- Query joins fact+dim with GROUP BY day, cat; MV pre-aggregates fact+dim by hour, cat:\n-- Optimizer rewrites query to roll up MV + union any stale/unmaterialized base partitions.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.subplan-reuse",
+      "support": "full",
+      "name": "CTE multicast reuse & common sub-expression reuse",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/implementation/CTEConsumerReuseImplementationRule.java:CTEConsumerReuseImplementationRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/tree/exprreuse/ScalarOperatorsReuseRule.java:ScalarOperatorsReuseRule"
+      ],
+      "summary": "Reuses multi-reference CTE subplans via `MultiCastDataStreamSink` when cost-beneficial in Cascades Memo, and reuses common scalar sub-expressions within operators.",
+      "conditions": "Cost-based in Memo.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.result-cache",
+      "support": "full",
+      "name": "Per-tablet versioned QueryCache with incremental delta merge",
+      "where": [
+        "be/src/exec/query_cache/cache_operator.cpp:CacheOperator",
+        "be/src/exec/query_cache/cache_operator.h:CacheOperator",
+        "be/src/exec/query_cache/conjugate_operator.h"
+      ],
+      "summary": "Caches per-tablet pre-aggregation results in BE memory keyed by `(plan_digest, tablet_id, version)`; on stale tablets, computes only delta rowsets since `cached_version` and merges them with the cached partial aggregate.",
+      "conditions": "Enabled via `enable_query_cache=true` on eligible single-table or broadcast-join aggregations.",
+      "default": "config: enable_query_cache",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.plan-cache",
+      "support": "partial",
+      "name": "SQL Plan Management (SPM) baselines",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/SPMOptimizer.java:SPMOptimizer"
+      ],
+      "summary": "Supports SQL Plan Management (`SPMOptimizer`) to bind and replay approved query plan baselines across matching SQL templates, rather than automatic prepared-statement plan caching.",
+      "conditions": "Active when SPM baselines are enabled and matched.",
+      "default": "config: enable_spm_rewrite",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.partial",
+      "support": "full",
+      "name": "Partial-refresh MV union compensation",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/materialization/MVCompensationPruneUnionRule.java:MVCompensationPruneUnionRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/QueryOptimizer.java:ruleBasedMaterializedViewRewriteStage2"
+      ],
+      "summary": "Splits a query into a `UNION ALL` reading fresh partitions from a materialized view and stale/unrefreshed partitions from the base table, then re-applies partition pruning and empty-branch elimination.",
+      "conditions": "Fires automatically during MV rewrite when base table partitions have newer versions than the MV.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.semi-naive",
+      "support": "none",
+      "name": "",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/transformer/RelationTransformer.java:visitCTE"
+      ],
+      "summary": "Recursive CTEs are rejected in `RelationTransformer.visitCTE` (`Recursive CTE is not supported`).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.pred-pushdown",
+      "support": "none",
+      "name": "",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/transformer/RelationTransformer.java:visitCTE"
+      ],
+      "summary": "Recursive CTEs are rejected in `RelationTransformer.visitCTE` (`Recursive CTE is not supported`).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.magic-sets",
+      "support": "none",
+      "name": "",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/transformer/RelationTransformer.java:visitCTE"
+      ],
+      "summary": "Recursive CTEs are rejected in `RelationTransformer.visitCTE` (`Recursive CTE is not supported`).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.reach",
+      "support": "none",
+      "name": "",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/transformer/RelationTransformer.java:visitCTE"
+      ],
+      "summary": "Recursive CTEs are rejected in `RelationTransformer.visitCTE` (`Recursive CTE is not supported`).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.direction",
+      "support": "none",
+      "name": "",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/transformer/RelationTransformer.java:visitCTE"
+      ],
+      "summary": "Recursive CTEs are rejected in `RelationTransformer.visitCTE` (`Recursive CTE is not supported`).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.unroll",
+      "support": "none",
+      "name": "",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/transformer/RelationTransformer.java:visitCTE"
+      ],
+      "summary": "Recursive CTEs are rejected in `RelationTransformer.visitCTE` (`Recursive CTE is not supported`).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.cycle-elide",
+      "support": "none",
+      "name": "",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/transformer/RelationTransformer.java:visitCTE"
+      ],
+      "summary": "Recursive CTEs are rejected in `RelationTransformer.visitCTE` (`Recursive CTE is not supported`).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.using-key",
+      "support": "none",
+      "name": "",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/transformer/RelationTransformer.java:visitCTE"
+      ],
+      "summary": "Recursive CTEs are rejected in `RelationTransformer.visitCTE` (`Recursive CTE is not supported`).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.late-mat",
+      "support": "none",
+      "name": "",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/transformer/RelationTransformer.java:visitCTE"
+      ],
+      "summary": "Recursive CTEs are rejected in `RelationTransformer.visitCTE` (`Recursive CTE is not supported`).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.distinct",
+      "support": "none",
+      "name": "",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/transformer/RelationTransformer.java:visitCTE"
+      ],
+      "summary": "Recursive CTEs are rejected in `RelationTransformer.visitCTE` (`Recursive CTE is not supported`).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.anchor",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: StarRocks is a relational/columnar OLAP database without a native property-graph query engine.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.expand-order",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: StarRocks is a relational/columnar OLAP database without a native property-graph query engine.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.expand-into",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: StarRocks is a relational/columnar OLAP database without a native property-graph query engine.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.varlength-prune",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: StarRocks is a relational/columnar OLAP database without a native property-graph query engine.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.shortest-path",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: StarRocks is a relational/columnar OLAP database without a native property-graph query engine.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.label-infer",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: StarRocks is a relational/columnar OLAP database without a native property-graph query engine.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.rel-uniqueness",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: StarRocks is a relational/columnar OLAP database without a native property-graph query engine.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.count-store",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: StarRocks is a relational/columnar OLAP database without a native property-graph query engine.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.optional-elim",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: StarRocks is a relational/columnar OLAP database without a native property-graph query engine.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.eager",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: StarRocks is a relational/columnar OLAP database without a native property-graph query engine.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.triadic",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: StarRocks is a relational/columnar OLAP database without a native property-graph query engine.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.filter-into-expand",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: StarRocks is a relational/columnar OLAP database without a native property-graph query engine.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.matrix-traverse",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: StarRocks is a relational/columnar OLAP database without a native property-graph query engine.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.or-leaf",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: StarRocks is a relational/columnar OLAP database without a native property-graph query engine.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.cartesian-to-join",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: StarRocks is a relational/columnar OLAP database without a native property-graph query engine.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.ordered",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: StarRocks is a relational/columnar OLAP database without a native property-graph query engine.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.cypher-to-sql",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: StarRocks is a relational/columnar OLAP database without a native property-graph query engine.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.changelog-infer",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: StarRocks is a batch/interactive OLAP query engine (not a continuous streaming SQL engine).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.upsert-key",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: StarRocks is a batch/interactive OLAP query engine (not a continuous streaming SQL engine).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.minibatch",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: StarRocks is a batch/interactive OLAP query engine (not a continuous streaming SQL engine).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.local-global",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: StarRocks is a batch/interactive OLAP query engine (not a continuous streaming SQL engine).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.split-distinct",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: StarRocks is a batch/interactive OLAP query engine (not a continuous streaming SQL engine).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.window-agg",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: StarRocks is a batch/interactive OLAP query engine (not a continuous streaming SQL engine).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.window-join",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: StarRocks is a batch/interactive OLAP query engine (not a continuous streaming SQL engine).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.temporal-join",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: StarRocks is a batch/interactive OLAP query engine (not a continuous streaming SQL engine).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.dedup",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: StarRocks is a batch/interactive OLAP query engine (not a continuous streaming SQL engine).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.topn",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: StarRocks is a batch/interactive OLAP query engine (not a continuous streaming SQL engine).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.watermark-pushdown",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: StarRocks is a batch/interactive OLAP query engine (not a continuous streaming SQL engine).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.state-ttl",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: StarRocks is a batch/interactive OLAP query engine (not a continuous streaming SQL engine).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.multi-join",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: StarRocks is a batch/interactive OLAP query engine (not a continuous streaming SQL engine).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.subplan-reuse",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: StarRocks is a batch/interactive OLAP query engine (not a continuous streaming SQL engine).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.async-lookup",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: StarRocks is a batch/interactive OLAP query engine (not a continuous streaming SQL engine).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.incremental",
+      "support": "full",
+      "name": "Incremental View Maintenance (IVM) delta/version rewrite rules",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/RuleSet.java:IVM_DELTA_REWRITE_RULES",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/ivm/IvmRewriter.java:IvmRewriter",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/ivm/IvmDeltaJoinRule.java:IvmDeltaJoinRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/ivm/IvmDeltaAggregateRule.java:IvmDeltaAggregateRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/ivm/IvmDeltaIcebergScanRule.java:IvmDeltaIcebergScanRule"
+      ],
+      "summary": "Implements a unified algebraic IVM delta/version rewrite framework (`IvmDelta*Rule` and `IvmVersion*Rule` over Scan, Filter, Project, Join, Aggregate, Union) to incrementally refresh materialized views from Iceberg/table snapshot deltas.",
+      "conditions": "Fires in `logicalRuleRewrite` when `enable_ivm_refresh` is enabled during MV refresh.",
+      "default": "config: enable_ivm_refresh",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.histograms",
+      "support": "full",
+      "name": "Column stats, equi-height histograms, MCVs & HLL NDV",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/statistics/ColumnStatistic.java:ColumnStatistic",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/statistics/Histogram.java:Histogram",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/statistics/HistogramStatisticsUtils.java:HistogramStatisticsUtils",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/statistics/CachedStatisticStorage.java:CachedStatisticStorage"
+      ],
+      "summary": "Collects and caches per-column row count, NDV (via HLL/sampling), null fraction, average row size, min/max, equi-height histograms, and MCV lists in FE.",
+      "conditions": "Collected automatically or via `ANALYZE TABLE`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.extended-stats",
+      "support": "full",
+      "name": "Multi-column combined statistics & UK/FK constraints",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/statistics/MultiColumnCombinedStatistics.java:MultiColumnCombinedStatistics",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/statistics/MultiColumnCombinedStatsCacheLoader.java:MultiColumnCombinedStatsCacheLoader",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/UKFKConstraintsCollector.java:UKFKConstraintsCollector"
+      ],
+      "summary": "Supports multi-column combined NDV statistics (`CREATE ANALYZE ... (c1, c2)`) to capture column correlations for multi-key GROUP BY and joins, plus UK/FK functional dependency constraints.",
+      "conditions": "Used by `StatisticsCalculator` when multi-column stats are collected.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.feedback",
+      "support": "full",
+      "name": "Runtime Plan Tuning Advisor & feedback guides",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/qe/feedback/PlanTuningAdvisor.java:PlanTuningAdvisor",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/tree/ApplyTuningGuideRule.java:ApplyTuningGuideRule"
+      ],
+      "summary": "Collects runtime operator execution profiles, detects cardinality misestimates or poor join/agg decisions, generates `OperatorTuningGuides`, and applies them automatically on subsequent runs in `dynamicRewrite`.",
+      "conditions": "Controlled by `enable_plan_advisor`.",
+      "default": "config: enable_plan_advisor",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.framework",
+      "support": "full",
+      "name": "Multi-stage RBO + Cascades Memo CBO + Physical/Dynamic Rewrite",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/QueryOptimizer.java:QueryOptimizer",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/Memo.java:Memo",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/cost/CostModel.java:CostModel",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/task/OptimizeGroupTask.java:OptimizeGroupTask"
+      ],
+      "summary": "Full Cascades top-down Memo optimizer with `Group`/`GroupExpression` deduplication, branch-and-bound cost pruning (`CostModel` combining CPU, memory, and network weights), preceded by iterative RBO passes and followed by physical/dynamic tree rewrites.",
+      "conditions": "Default optimizer for all queries (except short-circuit PK point lookups).",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.metadata",
+      "support": "full",
+      "name": "Logical & physical plan properties (uniqueness, distribution, ordering, stats)",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/base/LogicalProperty.java",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/OutputPropertyDeriver.java:OutputPropertyDeriver",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/RequiredPropertyDeriver.java:RequiredPropertyDeriver"
+      ],
+      "summary": "Maintains logical properties (output columns, unique keys, UK/FK constraints, row counts) and physical properties (`DistributionProperty`, `SortProperty`, `CTEProperty`) across Memo groups.",
+      "conditions": "Always active.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.proof",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "StarRocks validates plans structurally via `OptExpressionValidator` and `MVRewriteValidator`, but does not use machine-checked formal proofs.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.dict-filter",
+      "support": "full",
+      "name": "Dictionary-encoded predicate evaluation on codes",
+      "where": [
+        "be/src/storage/rowset/binary_dict_page.cpp:BinaryDictPageDecoder",
+        "be/src/storage/rowset/dictcode_column_iterator.cpp",
+        "be/src/storage/rowset/segment_iterator.cpp:SegmentIterator::_rewrite_predicates"
+      ],
+      "summary": "Evaluates equality, IN, range, LIKE, and runtime-filter predicates directly against per-segment dictionary entries once to produce a matching code bitmap, then filters integer dict codes without decoding strings.",
+      "conditions": "Fires automatically on dictionary-encoded string columns in `SegmentIterator` and Parquet readers.",
+      "default": "always",
+      "example": "-- WHERE city = 'Tokyo' on DICT-encoded page:\n-- Look up 'Tokyo' -> dict_code 42 once; SIMD-compare uint32 codes == 42.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.dict-agg",
+      "support": "full",
+      "name": "Dictionary-encoded GROUP BY & aggregation on integer codes",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/tree/lowcardinality/LowCardinalityRewriteRule.java:LowCardinalityRewriteRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/tree/lowcardinality/DecodeRewriter.java:DecodeRewriter",
+        "be/src/exec/dict_decode_node.cpp"
+      ],
+      "summary": "Executes `GROUP BY`, `COUNT(DISTINCT)`, `MIN`/`MAX` (using order-preserving global dict codes), and string functions directly on 32-bit integer dictionary codes, deferring string decoding to a `DecodeNode` at the top of the plan.",
+      "conditions": "Fires when column cardinality <= 255 and global dictionary is available in `CacheDictManager`.",
+      "default": "always (config: enable_low_cardinality_optimize)",
+      "example": "-- before\nSELECT city, COUNT(*) FROM t GROUP BY city;\n-- after\nDecode(city_dict -> city) -> HashAgg(GROUP BY city_dict) -> Scan(city_dict [INT])",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.global-dict",
+      "support": "full",
+      "name": "End-to-end Low-Cardinality Global Dictionary optimization",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/tree/lowcardinality/LowCardinalityRewriteRule.java:LowCardinalityRewriteRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/tree/lowcardinality/DecodeCollector.java:DecodeCollector",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/tree/lowcardinality/UnionDictionaryManager.java:UnionDictionaryManager",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/statistics/CacheDictManager.java:CacheDictManager",
+        "be/src/column/global_dict/"
+      ],
+      "summary": "Maintains table-wide order-preserving global dictionaries in `CacheDictManager` and rewrites entire physical plans (scans, filters, hash joins, exchanges, aggregations, windows, unions) to operate on 32-bit integer codes until final `DecodeNode`.",
+      "conditions": "Enabled by default (`enable_low_cardinality_optimize=true`, `use_low_cardinality_optimize_v2=true`).",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.rle-exec",
+      "support": "partial",
+      "name": "ConstColumn compressed execution & RLE page decoding",
+      "where": [
+        "be/src/column/const_column.h:ConstColumn",
+        "be/src/storage/rowset/rle_page.h:RlePageDecoder",
+        "be/src/formats/parquet/encoding_rle_boolean.h"
+      ],
+      "summary": "Decodes RLE-encoded storage pages and supports `ConstColumn` (constant-block) execution without materializing flat vectors for constant expressions/partitions, though arbitrary multi-run RLE columns are expanded to flat vectors during scan.",
+      "conditions": "ConstColumn used across expression evaluation; RLE decoded in `RlePageDecoder`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.bitpacked-simd",
+      "support": "full",
+      "name": "SIMD BitShuffle, FOR decoding & selection-vector filtering",
+      "where": [
+        "be/src/storage/rowset/bitshuffle_wrapper.cpp",
+        "be/src/storage/rowset/bitshuffle_page.h:BitShufflePageDecoder",
+        "be/src/storage/rowset/frame_of_reference_page.h:FrameOfReferencePageDecoder",
+        "be/src/column/simd_selector.h",
+        "be/src/column/simd_mulselector.h"
+      ],
+      "summary": "Uses AVX2/SSE2/ARM-NEON BitShuffle and Frame-of-Reference (FOR) page decoders plus SIMD selection-vector evaluation (`SIMD::count_nonzero`, `SIMD_selector`) during columnar predicate filtering.",
+      "conditions": "Always active on supported CPUs.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.late-decode",
+      "support": "full",
+      "name": "Lazy materialization & deferred column decoding",
+      "where": [
+        "be/src/storage/rowset/segment_iterator.cpp:SegmentIterator::_finish_late_materialization",
+        "be/src/formats/parquet/lazy_materialization_context.cpp:LazyMaterializationContext",
+        "be/src/formats/parquet/column_materializer.cpp"
+      ],
+      "summary": "Reads and decodes only predicate columns first in native segments and Parquet row groups, then selectively seeks and decodes non-predicate output columns only for surviving rowids.",
+      "conditions": "Always active when scan has predicates and non-predicate output columns.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.prewhere-stage",
+      "support": "full",
+      "name": "Staged multi-column predicate late materialization",
+      "where": [
+        "be/src/storage/rowset/segment_iterator.cpp:SegmentIterator::_predicate_evaluate_late_materialize",
+        "be/src/storage/rowset/segment_iterator.cpp:SegmentIterator::_evaluate_late_materialize_read_other_columns",
+        "be/src/formats/parquet/column_read_order_ctx.cpp",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/tree/PredicateReorderRule.java:PredicateReorderRule"
+      ],
+      "summary": "Evaluates multiple predicate columns in stages (`PredicateLateMaterializationScanStrategy`): reads the first/most-selective predicate column, filters the selection vector, and only reads/decodes subsequent predicate columns for surviving rows (also in Parquet via `column_read_order_ctx`).",
+      "conditions": "Controlled by `enable_predicate_col_late_materialize` and `PredicateReorderRule`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.bloom-skip",
+      "support": "full",
+      "name": "Block Bloom, N-gram Bloom & Parquet split-block Bloom skipping",
+      "where": [
+        "be/src/storage/rowset/bloom_filter_index_reader.cpp:BloomFilterIndexReader",
+        "be/src/storage/rowset/segment_iterator.cpp:SegmentIterator::_get_row_ranges_by_bloom_filter",
+        "be/src/formats/parquet/parquet_block_split_bloom_filter.cpp:ParquetBlockSplitBloomFilter"
+      ],
+      "summary": "Skips data pages/row groups via per-page Bloom filters for equality/IN predicates, N-gram Bloom filters (`NGRAMBF`) for LIKE/substring predicates, and Parquet Split-Block Bloom filters on external lakehouse tables.",
+      "conditions": "Fires automatically when Bloom or NGRAMBF index is defined on the column (or present in Parquet).",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.bitmap-index",
+      "support": "full",
+      "name": "Roaring bitmap index filtering & boolean intersection",
+      "where": [
+        "be/src/storage/rowset/bitmap_index_evaluator.cpp:BitmapIndexEvaluator",
+        "be/src/storage/rowset/bitmap_index_reader.cpp:BitmapIndexReader",
+        "be/src/storage/rowset/segment_iterator.cpp:SegmentIterator::_apply_bitmap_index"
+      ],
+      "summary": "Evaluates equality, IN, range, and NULL predicates on Roaring bitmap indexes and intersects/unions bitmaps across columns to produce sparse rowid ranges.",
+      "conditions": "Fires automatically when bitmap index exists on filtered columns.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.inverted-skip",
+      "support": "full",
+      "name": "GIN / CLucene & builtin inverted index filtering",
+      "where": [
+        "be/src/storage/index/inverted/clucene/clucene_inverted_reader.h",
+        "be/src/storage/index/inverted/builtin/builtin_inverted_reader.h",
+        "be/src/storage/rowset/segment_iterator.cpp:SegmentIterator::_apply_inverted_index",
+        "be/src/storage/rowset/segment_iterator.cpp:SegmentIterator::_apply_inverted_index_to_or_predicates"
+      ],
+      "summary": "Uses Generalized Inverted Indexes (GIN, backed by CLucene or builtin reader) to answer full-text `MATCH`, equality, IN, LIKE, and OR-subtree predicates via posting-list Roaring bitmaps and erases satisfied predicates from the scan tree.",
+      "conditions": "Fires automatically when a GIN inverted index exists on the column.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.bkd-range-skip",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "StarRocks uses sparse short-key indexes, zone maps, and Roaring bitmap indexes for range pruning rather than BKD/kd-tree range indexes.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.fst-prefix-skip",
+      "support": "full",
+      "name": "N-gram Bloom & GIN inverted index LIKE/prefix/regex acceleration",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/analyzer/IndexAnalyzer.java:checkNgramBloomFilterIndexValid",
+        "be/src/storage/rowset/bloom_filter_index_reader.cpp:BloomFilterIndexReader",
+        "be/src/storage/rowset/segment_iterator.cpp:SegmentIterator::_apply_inverted_index"
+      ],
+      "summary": "Accelerates `LIKE '%substr%'`, prefix, and `ngram_search` predicates using N-gram Bloom Filter (`NGRAMBF`) page skipping and GIN inverted-index ngram/token posting lists.",
+      "conditions": "Fires when `NGRAMBF` or `GIN` index is created on string columns.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.page-index-prune",
+      "support": "full",
+      "name": "64KB page-level ZoneMap & Parquet PageIndex pruning",
+      "where": [
+        "be/src/storage/rowset/zone_map_index.cpp:ZoneMapIndexReader",
+        "be/src/storage/rowset/ordinal_page_index.cpp:OrdinalPageIndex",
+        "be/src/storage/rowset/segment_iterator.cpp:SegmentIterator::_get_row_ranges_by_zone_map",
+        "be/src/formats/parquet/group_reader.cpp"
+      ],
+      "summary": "Prunes individual 64KB column pages in native segments (via `ZoneMapIndexReader` min/max/null flags) and Parquet pages (via ColumnIndex/OffsetIndex) before decompressing page payloads.",
+      "conditions": "Always active.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.shard-segment-prune",
+      "support": "full",
+      "name": "FE partition/tablet pruning & BE segment-level zone-map pruning",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PartitionPruneRule.java:PartitionPruneRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/DistributionPruneRule.java:DistributionPruneRule",
+        "be/src/storage/rowset/segment_iterator.cpp:SegmentIterator::_get_row_ranges_by_zone_map"
+      ],
+      "summary": "FE prunes partitions and hash-bucket tablets before dispatch; BE skips entire segments using segment-level zone maps, short-key ranges, and runtime min-max filters.",
+      "conditions": "Always active.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.delete-vector-push",
+      "support": "full",
+      "name": "Primary-Key delete-vector & Iceberg delete pushdown",
+      "where": [
+        "be/src/storage/rowset/segment_iterator.cpp:SegmentIterator::_apply_del_vector",
+        "be/src/storage/tablet_updates.cpp",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/IcebergEqualityDeleteRewriteRule.java:IcebergEqualityDeleteRewriteRule"
+      ],
+      "summary": "Pushes Primary-Key table Roaring delete vectors (`delvec`) directly into `SegmentIterator` to mask deleted rowids before reading/decoding non-key columns, and handles Iceberg positional/equality deletes.",
+      "conditions": "Always active on Primary Key tables and Iceberg v2 tables.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.sort-key-prefix",
+      "support": "full",
+      "name": "Short-key prefix index range narrowing & sorted scan",
+      "where": [
+        "be/src/storage/rowset/segment_iterator.cpp:SegmentIterator::_get_row_ranges_by_keys",
+        "be/src/storage/rowset/segment_iterator.cpp:SegmentIterator::_lookup_ordinal",
+        "be/src/storage/tablet_reader.cpp",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/tree/PhysicalDistributionAggOptRule.java:PhysicalDistributionAggOptRule"
+      ],
+      "summary": "Binary-searches the sparse short-key index (1 entry per 1024 rows) on sorting-key prefix predicates to narrow scan ranges, and supports order-preserving `sorted_by_keys_per_tablet` scans feeding sorted streaming aggregation.",
+      "conditions": "Always active on OLAP tables with `ORDER BY` / key columns.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.rollup-rewrite",
+      "support": "full",
+      "name": "Transparent synchronous rollup & async MV routing",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/mv/MaterializedViewRule.java:MaterializedViewRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/materialization/rule/AggregateScanRule.java:AggregateScanRule"
+      ],
+      "summary": "Automatically routes aggregate and prefix-filtered queries to the best matching synchronous Rollup index (`MaterializedViewRule`) or asynchronous pre-aggregated Materialized View based on sort-key prefix match and row count.",
+      "conditions": "Enabled by default (`enable_sync_materialized_view_rewrite=true`).",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.star-tree",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "StarRocks uses synchronous Rollups and SPJG Asynchronous Materialized Views rather than Star-Tree indexes.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.metadata-agg",
+      "support": "full",
+      "name": "MetaScan segment/Parquet metadata-only COUNT/MIN/MAX/NDV",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/RewriteSimpleAggToMetaScanRule.java:RewriteSimpleAggToMetaScanRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PushDownAggToMetaScanRule.java:PushDownAggToMetaScanRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PushDownFlatJsonMetaToMetaScanRule.java:PushDownFlatJsonMetaToMetaScanRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/RewriteSimpleAggToHDFSScanRule.java:RewriteSimpleAggToHDFSScanRule"
+      ],
+      "summary": "Evaluates `COUNT(*)`, `COUNT(col)`, `MIN`, `MAX`, `DICT_MERGE`, and Flat-JSON metadata directly from segment/tablet/Parquet/Iceberg footers via `MetaScan` without scanning data pages.",
+      "conditions": "Fires in `RuleSet.META_SCAN_REWRITE_RULES`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.topn-early-term",
+      "support": "full",
+      "name": "Top-N dynamic runtime filter threshold pruning with back-pressure",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/planner/SortNode.java:SortNode",
+        "fe/fe-core/src/main/java/com/starrocks/planner/OlapScanNode.java:OlapScanNode",
+        "be/src/exec/chunks_sorter_topn.cpp",
+        "be/src/storage/rowset/segment_iterator.cpp:SegmentIterator::_try_to_update_ranges_by_runtime_filter"
+      ],
+      "summary": "Continuously tightens a dynamic min/max cutoff from the Top-N heap (`SortNode`) and pushes it down to `SegmentIterator` to prune remaining pages/segments via zone maps and filter rows early, with optional scan I/O back-pressure.",
+      "conditions": "Enabled by default (`enable_topn_runtime_filter=true`).",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.index-sort-early-term",
+      "support": "partial",
+      "name": "Sort-key Top-N cutoff & per-tablet sorted scan",
+      "where": [
+        "be/src/storage/tablet_reader.cpp",
+        "be/src/storage/rowset/segment_iterator.cpp:SegmentIterator::_try_to_update_ranges_by_runtime_filter"
+      ],
+      "summary": "Combines `sorted_by_keys_per_tablet` / sort-key prefix ordering with Top-N runtime filters to prune trailing segments/pages once K rows are found, though without a dedicated Lucene-style single-segment early-stop cursor on unsorted multi-rowset tablets.",
+      "conditions": "Active via Top-N runtime filters and sorted tablet reads.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.subcolumn-prune",
+      "support": "full",
+      "name": "Flat JSON, Iceberg Variant & complex-type subfield pruning",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/tree/JsonPathRewriteRule.java:JsonPathRewriteRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/tree/VariantPathRewriteRule.java:VariantPathRewriteRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/tree/prunesubfield/PruneSubfieldRule.java:PruneSubfieldRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/tree/PruneSubfieldsForComplexType.java:PruneSubfieldsForComplexType",
+        "be/src/column/flat_json/"
+      ],
+      "summary": "Extracts hot JSON paths into native typed subcolumns (Flat JSON) and prunes unused JSON, Iceberg Variant, Struct, Map, and Array subfields down to the storage reader (`ColumnAccessPath`).",
+      "conditions": "Enabled by default (`cbo_prune_subfield=true`, `cbo_prune_json_subfield=true`).",
+      "default": "always",
+      "example": "-- before\nSELECT get_json_int(j, '$.user.age') FROM events WHERE get_json_string(j, '$.type') = 'click';\n-- after\nScan reads only Flat-JSON typed subcolumns j.user.age (INT) and j.type (VARCHAR).",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.adaptive-cracking",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "StarRocks builds declared indexes and automatic Flat JSON subcolumns during ingestion/compaction rather than query-time database cracking or column imprints.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.colocated-shard",
+      "support": "full",
+      "name": "Colocated & bucket-shuffle joins and local aggregation",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/RequiredPropertyDeriver.java:RequiredPropertyDeriver",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/ChildOutputPropertyGuarantor.java:ChildOutputPropertyGuarantor",
+        "be/src/exec/pipeline/group_execution/group_operator.h"
+      ],
+      "summary": "Eliminates network shuffle entirely for joins between tables in the same Colocate Group and for aggregations on bucket keys; uses Bucket Shuffle Join (shuffling only the right side) when the left side is hash-bucketed on join keys.",
+      "conditions": "Chosen automatically by Cascades distribution property enforcement.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.vector-ann-filter",
+      "support": "full",
+      "name": "Hybrid TenANN (HNSW/IVFPQ) vector search with pre/post-filtering & refine",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/RewriteToVectorPlanRule.java:RewriteToVectorPlanRule",
+        "be/src/storage/index/vector/tenann_index_reader.cpp:TenANNIndexReader",
+        "be/src/storage/rowset/segment_iterator.cpp:SegmentIterator::_get_row_ranges_by_vector_index",
+        "be/src/storage/rowset/segment_iterator.cpp:SegmentIterator::_exact_search_over_candidates"
+      ],
+      "summary": "Rewrites `ORDER BY approx_l2_distance/approx_cosine_similarity(...) LIMIT K` into TenANN vector index scans, folds distance range bounds into ANN `range_search`, chooses pre-filtering, in-index filtering, or exact brute-force fallback over selective scalar candidates, and refines quantized distances.",
+      "conditions": "Fires when a vector index (HNSW/IVFPQ) exists on the queried vector column.",
+      "default": "always",
+      "example": "SELECT id FROM docs WHERE category = 'db' ORDER BY approx_l2_distance(emb, [0.1, ...]) LIMIT 10;\n-- RewriteToVectorPlanRule -> VectorScan(TenANN) with pre/post filter on category='db'",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.synthetic-source",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable: StarRocks is natively columnar (no Elasticsearch `_source` JSON row blob to reconstruct).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.short-circuit-agg",
+      "support": "partial",
+      "name": "Bitmap/inverted index row-count & MetaScan shortcuts",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/RewriteSimpleAggToMetaScanRule.java:RewriteSimpleAggToMetaScanRule",
+        "be/src/storage/rowset/segment_iterator.cpp:SegmentIterator::_apply_inverted_index"
+      ],
+      "summary": "Shortcuts unfiltered `COUNT(*)`/`MIN`/`MAX` via `MetaScan` and skips reading data columns fully answered by inverted/bitmap indexes, though without Lucene-style BKD point-count shortcuts for filtered date histograms.",
+      "conditions": "Fires on eligible simple aggregates and inverted-indexed predicates.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.io-coalesce",
+      "support": "full",
+      "name": "Adaptive segment read-ahead & Parquet I/O range coalescing",
+      "where": [
+        "be/src/storage/rowset/segment_prefetch_window.cpp:SegmentPrefetchWindow",
+        "be/src/storage/rowset/read_ahead_budget.cpp:ReadAheadBudget",
+        "be/src/formats/parquet/read_range_planner.cpp:ReadRangePlanner"
+      ],
+      "summary": "Coalesces adjacent active/lazy column byte ranges into merged I/O requests in Parquet (`ReadRangePlanner::should_coalesce_active_lazy`) and performs budgeted async page read-ahead for native/lake segments (`SegmentPrefetchWindow`, `ReadAheadBudget`).",
+      "conditions": "Always active on object-store/lakehouse and native columnar scans.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.tablet-query-cache",
+      "support": "full",
+      "name": "Tablet-level QueryCache with delta merge",
+      "where": [
+        "be/src/exec/query_cache/cache_operator.cpp:CacheOperator",
+        "be/src/exec/query_cache/cache_operator.cpp:CacheOperator::_handle_stale_cache_value"
+      ],
+      "summary": "Caches per-tablet pre-aggregation states in BE memory keyed by `(plan_digest, tablet_id, version)` and incrementally merges only delta rowsets for updated tablets.",
+      "conditions": "Enabled via `enable_query_cache=true` for eligible aggregations.",
+      "default": "config: enable_query_cache",
+      "example": "-- Tablet T1 cached at version 10; current version is 12:\n-- CacheOperator reads cached partial agg (v10) + scans only delta rowsets (v11..v12) and merges.",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.global-late-mat",
+      "support": "full",
+      "name": "Global Late Materialization (GLM)",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/tree/lazymaterialize/GlobalLateMaterializationRewriter.java:GlobalLateMaterializationRewriter",
+        "be/src/exec/fetch_node.cpp",
+        "be/src/exec/pipeline/fetch_sink_operator.h"
+      ],
+      "summary": "Rewrites physical plans with `LIMIT`/`TopN` (including across joins) so scans emit only filter/sort/join columns plus compact row locators, and injects `PhysicalFetchOperator` + `PhysicalLookUpOperator` to fetch wide payload columns only for final surviving rows.",
+      "conditions": "Controlled by `enable_global_late_materialization` and `enable_global_late_materialization_cost_based`.",
+      "default": "config: enable_global_late_materialization",
+      "example": "-- before\nTopN(ts DESC, 20) -> HashJoin -> Scan(all 50 cols)\n-- after\nFetch(45 wide cols via _rowid) -> TopN(ts DESC, 20) -> HashJoin -> Scan(keys, ts, _rowid)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.topn-runtime-filter",
+      "support": "full",
+      "name": "Top-N runtime filter with back-pressure",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/planner/SortNode.java:SortNode",
+        "fe/fe-core/src/main/java/com/starrocks/planner/OlapScanNode.java:OlapScanNode",
+        "be/src/exec/chunks_sorter_topn.cpp",
+        "be/src/storage/rowset/segment_iterator.cpp:SegmentIterator::_try_to_update_ranges_by_runtime_filter"
+      ],
+      "summary": "Continuously broadcasts the Top-N heap's K-th boundary as a dynamic `TOPN_FILTER` to upstream scans, pruning pages via zone maps and optionally applying scan I/O back-pressure.",
+      "conditions": "Enabled by default (`enable_topn_runtime_filter=true`; back-pressure via `enable_topn_filter_back_pressure`).",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.agg-runtime-filter",
+      "support": "full",
+      "name": "Aggregation runtime filter pushdown",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/planner/AggregationNode.java:AggregationNode",
+        "be/src/exec/agg_runtime_filter_builder.cpp"
+      ],
+      "summary": "Builds `AGG_IN_FILTER` and `TOPN_FILTER` runtime filters inside `AggregationNode` and pushes them down to upstream scans/joins.",
+      "conditions": "Fires on eligible limited/selective aggregations.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.pk-short-circuit",
+      "support": "full",
+      "name": "Short-circuit PK point-lookup optimizer",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/ShortCircuitOptimizer.java:ShortCircuitOptimizer",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/RuleSet.java:SHORT_CIRCUIT_SET_RULES"
+      ],
+      "summary": "Detects Primary-Key point/IN-list lookups and runs a minimal RBO rule set (`SHORT_CIRCUIT_SET_RULES`) bypassing Cascades Memo and distributed pipeline setup for sub-millisecond OLTP-style lookups.",
+      "conditions": "Controlled by `enable_short_circuit` on Primary Key tables with rowstore enabled.",
+      "default": "config: enable_short_circuit",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.skew-join-split",
+      "support": "full",
+      "name": "Skew Join Optimization V1/V2",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/SkewJoinOptimizeRule.java:SkewJoinOptimizeRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/tree/SkewShuffleJoinEliminationRule.java:SkewShuffleJoinEliminationRule"
+      ],
+      "summary": "Splits joins with skewed keys (from hints or MCV statistics) into a broadcast join for hot keys plus a shuffle join for cold keys (`UNION ALL`), eliminating straggler tasks.",
+      "conditions": "Controlled by `enable_optimizer_skew_join_optimize_v1` / `v2`.",
+      "default": "config: enable_optimizer_skew_join_optimize_v1",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.window-skew-split",
+      "support": "full",
+      "name": "Window skew split & merge-sort execution",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/SplitWindowSkewToUnionRule.java:SplitWindowSkewToUnionRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/WindowSkewToMergeSortRule.java:WindowSkewToMergeSortRule"
+      ],
+      "summary": "Detects skewed `PARTITION BY` keys in window functions using MCV statistics and either splits hot keys into a dedicated union branch or switches composite keys to merge-sort execution.",
+      "conditions": "Controlled by `enable_split_window_skew_to_union` and `enable_window_skew_merge_sort`.",
+      "default": "config: enable_split_window_skew_to_union",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.adaptive-dop",
+      "support": "full",
+      "name": "Runtime adaptive pipeline DOP",
+      "where": [
+        "be/src/exec/pipeline/adaptive/collect_stats_context.h",
+        "be/src/exec/pipeline/adaptive/collect_stats_sink_operator.h",
+        "be/src/exec/pipeline/pipeline_builder_operators.cpp"
+      ],
+      "summary": "Inserts `CollectStatsSink/Source` at pipeline breaks to observe actual intermediate row/byte counts and dynamically adjust downstream pipeline driver DOP.",
+      "conditions": "Active when adaptive DOP is enabled in pipeline execution.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.agg-table-elim",
+      "support": "full",
+      "name": "Aggregate-Key table pre-agg & agg elimination",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/tree/PreAggregateTurnOnRule.java:PreAggregateTurnOnRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/RemoveAggregationFromAggTable.java:RemoveAggregationFromAggTable"
+      ],
+      "summary": "Turns on storage-level pre-aggregation (`is_preaggregation = true`) in `PhysicalOlapScanOperator` when SQL aggregates match Aggregate-Key table value columns, and removes redundant SQL aggregation when already aggregated.",
+      "conditions": "Always active on Aggregate-Key OLAP tables.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.flat-json-columnar",
+      "support": "full",
+      "name": "Automatic Flat JSON columnarization & rewrite",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/tree/JsonPathRewriteRule.java:JsonPathRewriteRule",
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/transformation/PushDownFlatJsonMetaToMetaScanRule.java:PushDownFlatJsonMetaToMetaScanRule",
+        "be/src/column/flat_json/"
+      ],
+      "summary": "Automatically decomposes hot JSON paths into native typed subcolumns in storage and rewrites `get_json_*` / `->` predicates and projections directly onto those subcolumns (plus `MetaScan` pushdown for flat-JSON metadata).",
+      "conditions": "Active on tables with `flat_json.enable=true`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.streaming-preagg",
+      "support": "full",
+      "name": "Adaptive streaming pre-aggregation",
+      "where": [
+        "be/src/exec/aggregator.cpp",
+        "be/src/exec/pipeline/aggregate/aggregate_streaming_source_operator.cpp",
+        "be/src/exec/pipeline/aggregate/aggregate_distinct_streaming_sink_operator.h"
+      ],
+      "summary": "Dynamically switches Phase-1 local hash pre-aggregation to streaming passthrough when the observed key-reduction ratio is poor, avoiding hash-table thrashing on high-cardinality GROUP BYs.",
+      "conditions": "Default `streaming_preaggregation_mode = auto`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.index-only-predicate",
+      "support": "full",
+      "name": "Index-only predicate injection",
+      "where": [
+        "fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/tree/AddIndexOnlyPredicateRule.java:AddIndexOnlyPredicateRule"
+      ],
+      "summary": "Detects `INDEX_ONLY_FUNCTIONS` in scan projections and attaches an index-only predicate (`index_only_filter = true`) so BE index filtering computes the result once without redundant expression evaluation.",
+      "conditions": "Fires in `physicalRuleRewrite`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    }
+  ],
+  "new_ids": [
+    {
+      "id": "col.tablet-query-cache",
+      "category": "col",
+      "name": "Per-tablet versioned query cache with incremental delta merge",
+      "description": "Caches per-tablet partial aggregation results keyed by (plan_digest, tablet_id, version) and merges only newly ingested delta rowsets when a tablet advances."
+    },
+    {
+      "id": "col.global-late-mat",
+      "category": "col",
+      "name": "Distributed Global Late Materialization (GLM)",
+      "description": "Defers wide payload columns across distributed Top-N, Limit, and Join operators by carrying compact (source_id, rowid) locators and injecting FETCH/LOOKUP operators after row reduction."
+    },
+    {
+      "id": "col.topn-runtime-filter",
+      "category": "col",
+      "name": "Top-N runtime filter with scan I/O back-pressure",
+      "description": "Continuously pushes the current K-th sort key threshold from a Top-N heap down into columnar scans to prune pages/segments via zone maps while throttling scan I/O."
+    },
+    {
+      "id": "col.agg-runtime-filter",
+      "category": "col",
+      "name": "Aggregation runtime IN/Top-N filter pushdown",
+      "description": "Builds dynamic IN or Top-N runtime filters inside AggregationNode and pushes them down to upstream scans and joins."
+    },
+    {
+      "id": "col.pk-short-circuit",
+      "category": "col",
+      "name": "Primary-Key point-lookup short-circuit optimizer",
+      "description": "Bypasses Cascades CBO and distributed pipeline scheduling to execute single-row or small IN-list Primary-Key lookups directly via rowstore/PK-index RPC."
+    },
+    {
+      "id": "col.skew-join-split",
+      "category": "col",
+      "name": "Skew join split (broadcast hot keys + shuffle cold keys)",
+      "description": "Detects skewed join keys from statistics/hints and splits the join into a broadcast join for hot keys unioned with a hash-shuffle join for non-skewed keys."
+    },
+    {
+      "id": "col.window-skew-split",
+      "category": "col",
+      "name": "Window skew split & merge-sort execution",
+      "description": "Mitigates skewed window PARTITION BY keys by splitting hot partitions into a separate union branch or annotating composite keys for merge-sort execution."
+    },
+    {
+      "id": "col.adaptive-dop",
+      "category": "col",
+      "name": "Runtime adaptive pipeline DOP scaling",
+      "description": "Collects actual row/byte statistics at pipeline breaks (`CollectStatsSink/Source`) and dynamically scales downstream pipeline driver parallelism."
+    },
+    {
+      "id": "col.agg-table-elim",
+      "category": "col",
+      "name": "Pre-aggregation turn-on & redundant agg elimination on Aggregate-Key tables",
+      "description": "Eliminates or turns on storage-level pre-aggregation (`PreAggregateTurnOnRule`, `RemoveAggregationFromAggTable`) when SQL queries align with an Aggregate-Key table's storage aggregation."
+    },
+    {
+      "id": "col.flat-json-columnar",
+      "category": "col",
+      "name": "Automatic Flat JSON columnarization & metadata pushdown",
+      "description": "Automatically extracts frequent JSON paths into typed columnar subcolumns during ingestion/compaction and rewrites JSON path expressions and metadata queries directly onto those subcolumns."
+    },
+    {
+      "id": "col.streaming-preagg",
+      "category": "col",
+      "name": "Adaptive streaming pre-aggregation passthrough",
+      "description": "Monitors local hash-table aggregation reduction ratio at runtime and dynamically switches to streaming passthrough when NDV is high to avoid wasted hashing."
+    },
+    {
+      "id": "col.index-only-predicate",
+      "category": "col",
+      "name": "Index-only predicate injection for inverted/vector scoring",
+      "description": "Injects index-only predicates for scoring functions so BE index filtering computes scores once without redundant expression evaluation."
+    }
+  ]
+}

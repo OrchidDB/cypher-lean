@@ -139,6 +139,9 @@ import CypherLean.Materialize.StreamStateOpt
 import CypherLean.Materialize.StreamStatOpt
 import CypherLean.Materialize.StreamWorkloadOpt
 import CypherLean.Materialize.StreamWindowAndAntiOpt
+import CypherLean.Optimize.ColumnarPrewhereRules
+import CypherLean.Optimize.ColumnarAggTopKRules
+import CypherLean.Optimize.ColumnarPlannerRules
 import CypherLean.Optimize.Pipeline
 import CypherLean.Optimize.Hints
 import CypherLean.Proof.EndToEnd

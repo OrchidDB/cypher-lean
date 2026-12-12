@@ -213,3 +213,33 @@ will fold it into this list.
 - `cost.framework` — optimizer framework (Volcano/Cascades memo, rule-based heuristic phases, fixpoint passes)
 - `cost.metadata` — derived plan properties (uniqueness, FDs, row-count, predicates, collation) used by rules
 - `cost.proof` — machine-checked correctness of rewrites (proof assistant / formal verification)
+
+## col — Columnar & search storage optimizations
+- `col.dict-filter` — dictionary-encoded predicate evaluation directly on dictionary entries / codes
+- `col.dict-agg` — dictionary-encoded grouping and aggregation on integer codes before decoding
+- `col.global-dict` — global / low-cardinality dictionary rewrite across scans, filters, joins, and aggregations
+- `col.rle-exec` — RLE / constant-block compressed execution without expanding to flat vectors
+- `col.bitpacked-simd` — SIMD bit-packed / FOR / selection-vector predicate evaluation
+- `col.late-decode` — lazy / deferred column decoding and materialization after filter evaluation
+- `col.prewhere-stage` — staged multi-column filter ordering (PREWHERE) by I/O cost and selectivity
+- `col.bloom-skip` — Bloom / split-block / token-bloom filter block and granule skipping
+- `col.bitmap-index` — Roaring / compressed bitmap index evaluation and boolean intersection
+- `col.inverted-skip` — inverted / posting-list index filtering for equality, IN, and full-text predicates
+- `col.bkd-range-skip` — BKD / kd-tree / range-encoded index block pruning for numeric, date, and geo ranges
+- `col.fst-prefix-skip` — FST / trie / N-gram index acceleration for prefix, wildcard LIKE, and regex predicates
+- `col.page-index-prune` — column page, granule, or micro-partition pruning via min/max, null-count, or sparse mark indexes
+- `col.shard-segment-prune` — coordinator/broker-level shard, time-chunk, and segment metadata pruning
+- `col.delete-vector-push` — delete-bitmap / live-docs tombstone pushdown into columnar and index scans
+- `col.sort-key-prefix` — physical sorting/clustering-key range narrowing and order-preserving scan/aggregation
+- `col.rollup-rewrite` — transparent routing of aggregate queries to ingestion/storage rollups or pre-aggregated projections
+- `col.star-tree` — Star-Tree / multi-dimensional pre-aggregation tree traversal for filtered aggregations
+- `col.metadata-agg` — segment/block metadata-only `COUNT(*)`, `MIN`, `MAX`, and cardinality evaluation
+- `col.topn-early-term` — Top-K / Block-Max WAND and dynamic threshold pruning of blocks and posting lists
+- `col.index-sort-early-term` — index-sorted segment early termination when physical sort order matches `ORDER BY … LIMIT`
+- `col.subcolumn-prune` — semi-structured / JSON / variant typed subcolumn extraction and pruning
+- `col.adaptive-cracking` — adaptive indexing, database cracking, and lightweight column imprints built on demand
+- `col.colocated-shard` — colocated / bucket-aligned shard join and local aggregation without network shuffle
+- `col.vector-ann-filter` — cost/selectivity-based pre-, in-graph, or post-filtering for hybrid ANN vector + columnar search
+- `col.synthetic-source` — columnar doc-values reconstruction (`_source` elision) to avoid row-blob decompression
+- `col.short-circuit-agg` — inverted-index / BKD point-count shortcutting for date histograms, terms, and match-all counts
+- `col.io-coalesce` — columnar I/O range coalescing and async row-group/stripe prefetching

@@ -5507,6 +5507,1202 @@
       ],
       "verified": true,
       "gap": ""
+    },
+    {
+      "id": "expr.sarg-sealing",
+      "support": "full",
+      "name": "Large IN-list / OR-chain SARG sealing & unsealing",
+      "where": [
+        "CypherLean/Optimize/ColumnarPlannerRules.lean:SealedSarg",
+        "CypherLean/Optimize/ColumnarPlannerRules.lean:sealInList",
+        "CypherLean/Optimize/ColumnarPlannerRules.lean:unsealSarg"
+      ],
+      "summary": "Seals large `OR`-chains / `IN`-lists into opaque `SealedSarg` nodes during multi-pass optimization to avoid quadratic expression blowup while preserving exact boolean semantics.",
+      "gap": "",
+      "verified": true,
+      "proof": [
+        "CypherLean/Optimize/ColumnarPlannerRules.lean:sargSealUnseal_sound",
+        "CypherLean/Optimize/ColumnarPlannerRules.lean:sargEval_sound"
+      ],
+      "proved": true,
+      "conditions": "Pure equality `IN`-list / `OR`-chain over a single column.",
+      "default": "always"
+    },
+    {
+      "id": "join.skew-salt",
+      "support": "full",
+      "name": "Salted + replicated skew join rewrite (saltedReplicatedJoin) and hot/cold skewJoinSplit",
+      "where": [
+        "CypherLean/Optimize/StreamSkewSalting.lean:saltedReplicatedJoin",
+        "CypherLean/Optimize/SkewRewrite.lean:skewJoinSplit"
+      ],
+      "summary": "saltedReplicatedJoin salts the skewed left side modulo B, replicates each right row across 0..B-1, and joins on (key, salt) with unconditional exact and bag-equivalence proofs; paired with Statistics-driven skewJoinSplit to isolate heavy-hitter hot keys into a hot/cold UNION ALL.",
+      "conditions": "B >= 1; heavy-hitter keys selected from Statistics (sound unconditionally even if statistics are stale).",
+      "default": "opt-in (skew-rewrite / flink-workload)",
+      "example": "-- before (skewed join on hot key k)\nSELECT * FROM l JOIN r ON l.k = r.k\n-- after (salted left + B-way replicated right)\nSELECT * FROM (SELECT *, MOD(HASH(l.id), B) AS _s FROM l) l\nJOIN (SELECT r.*, s._s FROM r CROSS JOIN UNNEST(SEQUENCE(0, B-1)) AS s(_s)) r\n  ON l.k = r.k AND l._s = r._s",
+      "proved": "full",
+      "proof": [
+        "CypherLean/Optimize/StreamSkewSalting.lean:saltedReplicatedJoin_eq",
+        "CypherLean/Optimize/StreamSkewSalting.lean:saltedReplicatedJoin_perm",
+        "CypherLean/Optimize/SkewRewrite.lean:skewJoinSplit_perm"
+      ],
+      "gap": "",
+      "verified": true
+    },
+    {
+      "id": "phys.dataflow-dag-reorder",
+      "support": "n/a",
+      "name": "Instruction-level dataflow DAG scheduling: delegated to the target engine",
+      "where": [],
+      "summary": "cypher-lean emits declarative SQL / Flink SQL text rather than executing an instruction-level columnar dataflow DAG (like MonetDB MAL); cache-locality instruction reordering and parallel task scheduling belong to the target execution engine.",
+      "verified": true
+    },
+    {
+      "id": "phys.lookup-join",
+      "support": "full",
+      "name": "Batch replicated dimension-table & Flink temporal lookup joins",
+      "where": [
+        "CypherLean/Optimize/ColumnarPlannerRules.lean:batchDimLookupJoin",
+        "CypherLean/Optimize/ColumnarPlannerRules.lean:batchDimLeftLookupJoin",
+        "CypherLean/Materialize/RenderFlink.lean:renderLookupHint"
+      ],
+      "summary": "Replaces equi-joins and left joins against key-unique dimension tables with direct O(1) key-map lookups in batch plans alongside Flink temporal lookup hints.",
+      "conditions": "Dimension table has unique join keys.",
+      "default": "cost-based",
+      "example": "-- emitted Flink SQL with Statistics-sized LOOKUP cache\nSELECT /*+ LOOKUP('table'='d', 'async'='true', 'capacity'='100', 'timeout'='10s') */\n  f.k, d.name FROM fact_preagg f JOIN dim FOR SYSTEM_TIME AS OF f.pt AS d ON f.k = d.id",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/ColumnarPlannerRules.lean:batchDimLookupJoin_sound",
+        "CypherLean/Optimize/ColumnarPlannerRules.lean:batchDimLeftLookupJoin_sound"
+      ],
+      "gap": "",
+      "verified": true
+    },
+    {
+      "id": "phys.dynamic-broadcast-leaf",
+      "support": "n/a",
+      "name": "Runtime leaf-stage broadcast semi-join execution: delegated to the target engine",
+      "where": [],
+      "summary": "Broadcasting a semi-join right side into a storage leaf stage's segment-index filter pipeline is a distributed query-executor mechanism delegated to the target database engine.",
+      "verified": true
+    },
+    {
+      "id": "phys.spool-deadlock-guard",
+      "support": "n/a",
+      "name": "Physical exchange-stage spool deadlock analysis: delegated to the target engine",
+      "where": [],
+      "summary": "cypher-lean shares common sub-plans declaratively via CTEs (merge.cte-reuse) and Flink temporary views (mat.subplan-reuse), and has no physical distributed exchange/spool operators requiring blocking-operator deadlock analysis.",
+      "verified": true
+    },
+    {
+      "id": "agg.topn-pushdown",
+      "support": "full",
+      "name": "Pre-aggregation Top-K group-key pushdown (groupByTopKey / topKeyFilter)",
+      "where": [
+        "CypherLean/Optimize/AggDomainTopK.lean:groupByTopKey",
+        "CypherLean/Optimize/AggDomainTopK.lean:topKeyFilter"
+      ],
+      "summary": "Pushes ORDER BY group_key LIMIT K boundary filtering below aggregation by restricting input rows to the top K distinct group keys before computing aggregates, proved exact under Scalar.OrderLaws.",
+      "conditions": "GROUP BY ks with ORDER BY over projected grouping keys, OFFSET 0, LIMIT n, no DISTINCT, no HAVING.",
+      "default": "always",
+      "example": "-- before\nSELECT k, SUM(v) FROM t GROUP BY k ORDER BY k LIMIT 10\n-- after (restricts input to top-10 distinct keys before aggregation)\nSELECT k, SUM(v) FROM (topKeyFilter k 10 t) GROUP BY k ORDER BY k LIMIT 10",
+      "proved": "full",
+      "proof": [
+        "CypherLean/Optimize/AggDomainTopK.lean:groupByTopKey_sound",
+        "CypherLean/Optimize/AggDomainTopK.lean:topKeyFilter_groupBy_sortBy_take"
+      ],
+      "gap": "",
+      "verified": true
+    },
+    {
+      "id": "agg.auto-approx-rewrite",
+      "support": "full",
+      "name": "Opt-in certified error-bounded approximate sketch rewrite",
+      "where": [
+        "CypherLean/Optimize/ColumnarAggTopKRules.lean:autoApproxRewrite"
+      ],
+      "summary": "Routes high-cardinality aggregates to approximate sketches only when explicitly opted in (`allowApprox = true`) with a certified `|approx - exact| \u2264 \u03b5` error bound; preserves exact evaluation otherwise.",
+      "gap": "",
+      "verified": true,
+      "proof": [
+        "CypherLean/Optimize/ColumnarAggTopKRules.lean:autoApproxRewrite_sound"
+      ],
+      "proved": true,
+      "conditions": "User opt-in flag `allowApprox` and sketch error certificate `\u03b5`.",
+      "default": "config: allowApprox (off by default)"
+    },
+    {
+      "id": "agg.group-trim",
+      "support": "full",
+      "name": "Metric-ordered Top-N group trimming + exact domain top-K",
+      "where": [
+        "CypherLean/Optimize/ColumnarAggTopKRules.lean:groupTrimTopN",
+        "CypherLean/Optimize/AggDomainTopK.lean:groupByTopKey"
+      ],
+      "summary": "Trims intermediate Top-N hash-aggregation tables by finalized ordering metric (`groupTrimTopN`) alongside exact key-domain Top-K pushdown (`groupByTopKey`).",
+      "conditions": "Monotonic/finalized group metric before Top-K merge.",
+      "default": "always",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/ColumnarAggTopKRules.lean:groupTrimTopN_sound",
+        "CypherLean/Optimize/AggDomainTopK.lean:groupByTopKey_sound"
+      ],
+      "gap": "",
+      "verified": true
+    },
+    {
+      "id": "col.dict-filter",
+      "support": "n/a",
+      "name": "Dictionary-code predicate evaluation: delegated to the target storage/execution engine",
+      "where": [],
+      "summary": "cypher-lean emits SQL text; dictionary encoding and evaluating predicates directly on dictionary entries/codes are internal to target columnar engines (DuckDB, ClickHouse, Trino).",
+      "verified": true
+    },
+    {
+      "id": "col.dict-agg",
+      "support": "n/a",
+      "name": "Dictionary-code grouping & aggregation: delegated to the target execution engine",
+      "where": [],
+      "summary": "Grouping and aggregating directly on integer dictionary codes before decoding is a physical columnar operator detail delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.global-dict",
+      "support": "full",
+      "name": "Global / LowCardinality dictionary-code rewrite",
+      "where": [
+        "CypherLean/Optimize/ColumnarPrewhereRules.lean:DictCodec"
+      ],
+      "summary": "Rewrites equality filters, equi-joins, and `GROUP BY` keys to operate directly on injective global dictionary codes (`DictCodec`) before final decoding.",
+      "gap": "",
+      "verified": true,
+      "proof": [
+        "CypherLean/Optimize/ColumnarPrewhereRules.lean:dictEncodeFilter_sound",
+        "CypherLean/Optimize/ColumnarPrewhereRules.lean:dictEncodeJoin_sound",
+        "CypherLean/Optimize/ColumnarPrewhereRules.lean:dictEncodeGroupBy_sound"
+      ],
+      "proved": true,
+      "conditions": "Injective dictionary codec (`decode (encode v) = v`).",
+      "default": "always"
+    },
+    {
+      "id": "col.rle-exec",
+      "support": "n/a",
+      "name": "RLE / constant-block compressed execution: delegated to the target execution engine",
+      "where": [],
+      "summary": "Executing operators directly on RLE or constant-vector compressed blocks without flat expansion is a vectorized execution-engine kernel detail delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.bitpacked-simd",
+      "support": "n/a",
+      "name": "SIMD bit-packed / FOR predicate evaluation: delegated to the target execution engine",
+      "where": [],
+      "summary": "Low-level SIMD predicate evaluation over bit-packed or frame-of-reference columnar blocks is an execution-kernel detail delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.late-decode",
+      "support": "n/a",
+      "name": "Columnar block lazy decoding: delegated to the target storage/execution engine",
+      "where": [],
+      "summary": "Deferring columnar page decompression/decoding inside a scan operator until after filter evaluation is a storage-reader detail delegated to the target engine (SQL-level late materialization is covered by proj.late-mat, rec.late-mat, and col.global-late-mat).",
+      "verified": true
+    },
+    {
+      "id": "col.prewhere-stage",
+      "support": "full",
+      "name": "ClickHouse PREWHERE staged filter splitting & cost ordering",
+      "where": [
+        "CypherLean/Optimize/ColumnarPrewhereRules.lean:clickhousePrewhereSplit",
+        "CypherLean/Optimize/ColumnarPrewhereRules.lean:splitPrewhere",
+        "CypherLean/Sql/Portable.lean:renderPortable"
+      ],
+      "summary": "Splits deterministic, subquery-free single-table ClickHouse filters into `PREWHERE` stages ordered by predicate cost (equality/`IS NULL` \u2192 range \u2192 `strPred` \u2192 general) and emits native `PREWHERE` in `Portable.lean`.",
+      "gap": "",
+      "verified": true,
+      "proof": [
+        "CypherLean/Optimize/ColumnarPrewhereRules.lean:clickhousePrewhereSplit_sound",
+        "CypherLean/Optimize/ColumnarPrewhereRules.lean:clickhousePrewhereSplit_filter_sound",
+        "CypherLean/Optimize/ColumnarPrewhereRules.lean:prewhereMultiStage_sound"
+      ],
+      "proved": true,
+      "conditions": "Single base table in ClickHouse dialect; deterministic subquery-free predicates.",
+      "default": "always (ClickHouse)",
+      "example": "-- before\nSELECT name FROM people WHERE positionUTF8(name, 'a') > 0 AND id = 1;\n-- after (ClickHouse)\nSELECT name FROM people PREWHERE (id = 1) AND (positionUTF8(name, 'a') > 0);"
+    },
+    {
+      "id": "col.bloom-skip",
+      "support": "n/a",
+      "name": "Bloom / token-bloom skipping indexes: delegated to the target storage engine",
+      "where": [],
+      "summary": "Evaluating Bloom or split-block skipping indexes to prune columnar granules/row-groups is a storage-engine scan detail delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.bitmap-index",
+      "support": "n/a",
+      "name": "Roaring / compressed bitmap index evaluation: delegated to the target storage engine",
+      "where": [],
+      "summary": "Compressed bitmap index storage and boolean intersection during scans are storage-engine internals delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.inverted-skip",
+      "support": "n/a",
+      "name": "Inverted / posting-list index filtering: delegated to the target storage engine",
+      "where": [],
+      "summary": "Posting-list traversal for equality, IN, and full-text predicates is a storage-engine scan detail delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.bkd-range-skip",
+      "support": "n/a",
+      "name": "BKD / kd-tree range index pruning: delegated to the target storage engine",
+      "where": [],
+      "summary": "BKD/kd-tree block pruning for numeric, date, and geo ranges is a storage-index mechanism delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.fst-prefix-skip",
+      "support": "n/a",
+      "name": "FST / trie / N-gram index acceleration: delegated to the target storage engine",
+      "where": [],
+      "summary": "FST/trie/N-gram index acceleration for prefix, LIKE, and regex predicates is a storage-engine mechanism delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.page-index-prune",
+      "support": "n/a",
+      "name": "Page / granule / micro-partition min-max pruning: delegated to the target storage engine",
+      "where": [],
+      "summary": "Pruning columnar pages, granules, or Parquet row-groups via min/max, null-count, or sparse mark indexes is performed by the target storage engine at scan time.",
+      "verified": true
+    },
+    {
+      "id": "col.shard-segment-prune",
+      "support": "n/a",
+      "name": "Coordinator/broker shard & segment metadata pruning: delegated to the target engine",
+      "where": [],
+      "summary": "Pruning distributed shards, time-chunks, or segments from coordinator/broker metadata catalogs is a distributed storage-layer concern outside cypher-lean's SQL compiler scope.",
+      "verified": true
+    },
+    {
+      "id": "col.delete-vector-push",
+      "support": "n/a",
+      "name": "Delete-bitmap / tombstone pushdown: delegated to the target storage engine",
+      "where": [],
+      "summary": "Applying delete bitmaps or live-docs tombstones during columnar and index scans is a storage-engine MVCC/compaction detail delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.sort-key-prefix",
+      "support": "full",
+      "name": "Physical sort-key prefix range narrowing & ordered streaming aggregation",
+      "where": [
+        "CypherLean/Optimize/ColumnarPrewhereRules.lean:TableSortKey",
+        "CypherLean/Optimize/ColumnarPrewhereRules.lean:narrowSortedRange",
+        "CypherLean/Optimize/ColumnarPrewhereRules.lean:sortKeyStreamGroupBy",
+        "CypherLean/Optimize/InterestingOrders.lean:OrderFsm"
+      ],
+      "summary": "Combines physical `TableSortKey` declarations with `OrderFsm` to prove both binary-search range narrowing and order-preserving streaming aggregation.",
+      "conditions": "Input relation satisfies `IsSortedBy` on the declared sort-key prefix.",
+      "default": "always",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/ColumnarPrewhereRules.lean:sortKeyPrefixRange_sound",
+        "CypherLean/Optimize/ColumnarPrewhereRules.lean:sortKeyOrderedAgg_sound",
+        "CypherLean/Optimize/InterestingOrders.lean:graphOrderedAgg_sound"
+      ],
+      "gap": "",
+      "verified": true
+    },
+    {
+      "id": "col.rollup-rewrite",
+      "support": "full",
+      "name": "Storage projection & MV rollup routing",
+      "where": [
+        "CypherLean/Optimize/ColumnarPrewhereRules.lean:evalProjectionRollup",
+        "CypherLean/Materialize/MvRewrite.lean:rewriteWithMvs"
+      ],
+      "summary": "Routes coarser `GROUP BY` queries over either materialized views (`MvRewrite`) or storage-level pre-aggregated projections (`evalProjectionRollup`).",
+      "conditions": "Coarser grouping key factors through projection key; monoid aggregate.",
+      "default": "always",
+      "example": "-- MV mv_daily: SELECT day, country, SUM(rev) AS s FROM sales GROUP BY day, country\n-- before\nSELECT country, SUM(rev) FROM sales GROUP BY country\n-- after\nSELECT country, SUM(s) FROM mv_daily GROUP BY country",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/ColumnarPrewhereRules.lean:storageProjectionRollup_sound",
+        "CypherLean/Materialize/MvRewrite.lean:mv_tryRollupMatch_sound"
+      ],
+      "gap": "",
+      "verified": true
+    },
+    {
+      "id": "col.star-tree",
+      "support": "n/a",
+      "name": "Star-Tree pre-aggregation index traversal: delegated to the target storage engine",
+      "where": [],
+      "summary": "Traversing a Pinot Star-Tree multi-dimensional pre-aggregation index is a storage-engine execution mechanism delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.metadata-agg",
+      "support": "full",
+      "name": "Certified segment/partition metadata-only COUNT/MIN/MAX",
+      "where": [
+        "CypherLean/Optimize/ColumnarPrewhereRules.lean:metaCount",
+        "CypherLean/Optimize/ColumnarPrewhereRules.lean:metaMin",
+        "CypherLean/Optimize/ColumnarPrewhereRules.lean:metaMax"
+      ],
+      "summary": "Folds `COUNT(*)`, `MIN`, and `MAX` directly from certified segment/partition headers (`SegmentMeta`) without scanning row data.",
+      "gap": "",
+      "verified": true,
+      "proof": [
+        "CypherLean/Optimize/ColumnarPrewhereRules.lean:metadataCount_sound",
+        "CypherLean/Optimize/ColumnarPrewhereRules.lean:metadataMin_sound",
+        "CypherLean/Optimize/ColumnarPrewhereRules.lean:metadataMax_sound"
+      ],
+      "proved": true,
+      "conditions": "Headers are exact and unfiltered (no active row-level filter or uncompacted delete bitmap).",
+      "default": "always"
+    },
+    {
+      "id": "col.topn-early-term",
+      "support": "full",
+      "name": "Block-Max WAND & dynamic Top-K threshold block pruning",
+      "where": [
+        "CypherLean/Optimize/ColumnarAggTopKRules.lean:topNBlocksPruned",
+        "CypherLean/Optimize/ColumnarAggTopKRules.lean:bufThreshold"
+      ],
+      "summary": "Skips any block whose certified upper score bound falls strictly below the current K-th heap threshold while preserving exact Top-K results.",
+      "gap": "",
+      "verified": true,
+      "proof": [
+        "CypherLean/Optimize/ColumnarAggTopKRules.lean:blockMaxWandPrune_sound",
+        "CypherLean/Optimize/ColumnarAggTopKRules.lean:topnThresholdSkip_sound"
+      ],
+      "proved": true,
+      "conditions": "Valid per-block upper bound `\u2200 r \u2208 b.rows, score r \u2264 b.maxScore`.",
+      "default": "always"
+    },
+    {
+      "id": "col.index-sort-early-term",
+      "support": "n/a",
+      "name": "Index-sorted segment early termination: delegated to the target storage engine",
+      "where": [],
+      "summary": "Stopping a segment scan after K rows when physical on-disk segment sort order matches ORDER BY ... LIMIT K is a storage-reader execution detail delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.subcolumn-prune",
+      "support": "full",
+      "name": "Typed JSON/Map/Variant subcolumn path pruning",
+      "where": [
+        "CypherLean/Optimize/ColumnarPrewhereRules.lean:pruneSubcolumns"
+      ],
+      "summary": "Prunes semi-structured document reads down to only the projected subcolumn paths `P`, proved equivalent to extracting `P` after reading full documents.",
+      "gap": "",
+      "verified": true,
+      "proof": [
+        "CypherLean/Optimize/ColumnarPrewhereRules.lean:subcolumnPrune_sound",
+        "CypherLean/Optimize/ColumnarPrewhereRules.lean:subcolumnPrune_rows_sound"
+      ],
+      "proved": true,
+      "conditions": "Projected path set `P` covers all accessed subfields.",
+      "default": "always"
+    },
+    {
+      "id": "col.adaptive-cracking",
+      "support": "n/a",
+      "name": "Adaptive indexing & database cracking: delegated to the target storage engine",
+      "where": [],
+      "summary": "Building cracked column partitions or column imprints adaptively on demand is an internal physical storage-layout mechanism delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.colocated-shard",
+      "support": "full",
+      "name": "Colocated shard/bucket join & local GROUP BY shuffle elimination",
+      "where": [
+        "CypherLean/Optimize/ColumnarPrewhereRules.lean:ShardKeySpec",
+        "CypherLean/Optimize/ColumnarPrewhereRules.lean:localEquiJoin"
+      ],
+      "summary": "Eliminates network shuffles for equi-joins and `GROUP BY` when `ShardKeySpec` certifies matching shard/bucket partitioning.",
+      "gap": "",
+      "verified": true,
+      "proof": [
+        "CypherLean/Optimize/ColumnarPrewhereRules.lean:colocatedJoin_sound",
+        "CypherLean/Optimize/ColumnarPrewhereRules.lean:colocatedGroupBy_sound"
+      ],
+      "proved": true,
+      "conditions": "Equal shard count and shard-function alignment (`isColocated`).",
+      "default": "always"
+    },
+    {
+      "id": "col.vector-ann-filter",
+      "support": "n/a",
+      "name": "Hybrid ANN vector + columnar filter strategy: no vector ANN operators in SQL IR",
+      "where": [],
+      "summary": "Choosing pre-, in-graph, or post-filtering for HNSW/IVF vector ANN search is a vector-index execution strategy; cypher-lean's SQL IR has no vector ANN operators.",
+      "verified": true
+    },
+    {
+      "id": "col.synthetic-source",
+      "support": "n/a",
+      "name": "Synthetic _source doc-values reconstruction: Elasticsearch storage detail",
+      "where": [],
+      "summary": "Reconstructing _source documents from columnar doc-values to avoid row-blob decompression is an Elasticsearch/Lucene storage-format detail outside cypher-lean's scope.",
+      "verified": true
+    },
+    {
+      "id": "col.short-circuit-agg",
+      "support": "n/a",
+      "name": "Inverted-index / BKD point-count agg shortcutting: delegated to the target engine",
+      "where": [],
+      "summary": "Short-circuiting date histograms, terms, and match-all counts from Lucene inverted-index or BKD point counts is a search-engine aggregator detail delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.io-coalesce",
+      "support": "n/a",
+      "name": "Columnar I/O range coalescing & async prefetch: delegated to the target storage engine",
+      "where": [],
+      "summary": "Coalescing Parquet/ORC/part byte-range reads and asynchronously prefetching row-groups is a storage-I/O layer concern delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.query-condition-cache",
+      "support": "n/a",
+      "name": "Per-granule query condition cache: delegated to the target storage engine",
+      "where": [],
+      "summary": "Memoizing per-granule boolean match bitmaps for deterministic WHERE predicates is a MergeTree storage-reader cache inside ClickHouse, delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.direct-text-index-read",
+      "support": "n/a",
+      "name": "Direct virtual-column read from inverted text index: delegated to the target engine",
+      "where": [],
+      "summary": "Populating a virtual boolean column directly from inverted-index posting lists without reading raw string columns is a storage-scanner mechanism delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.quantized-vector-rescore",
+      "support": "n/a",
+      "name": "Two-stage quantized vector shortlist + lazy rescoring: no vector operators in SQL IR",
+      "where": [],
+      "summary": "Scanning quantized vector codes to form a shortlist and lazily rescoring full-precision vectors is a vector-search execution mechanism outside cypher-lean's SQL IR.",
+      "verified": true
+    },
+    {
+      "id": "col.sparsity-metadata-count",
+      "support": "n/a",
+      "name": "Sparsity-metadata trivial COUNT: delegated to the target storage engine",
+      "where": [],
+      "summary": "Serving COUNT(*) filtered by default/NULL predicates from exact per-column default counts in MergeTree part metadata is a storage-engine detail delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.topn-runtime-filter",
+      "support": "n/a",
+      "name": "Dynamic Top-N runtime filter pushdown: delegated to the target execution engine",
+      "where": [],
+      "summary": "Feeding the running K-th boundary value from PhysicalTopN back into the storage scanner as a dynamic range predicate is a runtime execution feedback loop delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.pk-short-circuit",
+      "support": "n/a",
+      "name": "Short-circuit primary-key RPC lookup: delegated to the target engine",
+      "where": [],
+      "summary": "Bypassing a distributed MPP pipeline via direct coordinator-to-storage-node RPC for row-store primary-key lookups is an execution-engine transport optimization outside cypher-lean's SQL compiler.",
+      "verified": true
+    },
+    {
+      "id": "col.virtual-column-pushdown",
+      "support": "n/a",
+      "name": "Storage-scanner virtual column & score pushdown: delegated to the target engine",
+      "where": [],
+      "summary": "Injecting BM25/vector-distance virtual columns directly inside an OlapScan storage operator is a storage-engine scan detail delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.ann-result-cache",
+      "support": "n/a",
+      "name": "ANN filtered vector search result cache: no vector operators in SQL IR",
+      "where": [],
+      "summary": "Segment-level FAISS ANN result caching keyed by query vector and pre-filter Roaring bitmap hash is a vector-search runtime cache outside cypher-lean's SQL IR.",
+      "verified": true
+    },
+    {
+      "id": "col.front-coded-dict",
+      "support": "n/a",
+      "name": "Front-coded string dictionary compression: delegated to the target storage engine",
+      "where": [],
+      "summary": "Bucketed prefix-compressed sorted string dictionary encoding is an on-disk columnar storage format delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.array-dict-grouper",
+      "support": "n/a",
+      "name": "Direct array-indexed dictionary grouper: delegated to the target execution engine",
+      "where": [],
+      "summary": "O(1) array-indexed aggregation keyed directly by dictionary integer IDs is an execution-engine aggregation kernel delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.monomorphic-specialize",
+      "support": "n/a",
+      "name": "Runtime monomorphic bytecode specialization: delegated to the target execution engine",
+      "where": [],
+      "summary": "Dynamic ASM bytecode specialization of inner scanner loops is a JIT/runtime execution optimization delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.topn-metric-first",
+      "support": "full",
+      "name": "Two-pass metric-first Top-N aggregation",
+      "where": [
+        "CypherLean/Optimize/ColumnarAggTopKRules.lean:topnMetricFirst"
+      ],
+      "summary": "Computes top-K group keys using only the ordering metric in pass 1 and computes secondary aggregates only for the K surviving keys in pass 2.",
+      "gap": "",
+      "verified": true,
+      "proof": [
+        "CypherLean/Optimize/ColumnarAggTopKRules.lean:topnMetricFirst_sound"
+      ],
+      "proved": true,
+      "conditions": "Top-K ordering depends solely on the primary metric.",
+      "default": "always"
+    },
+    {
+      "id": "col.lookup-reverse-pullup",
+      "support": "full",
+      "name": "Injective lookup pull-up above GROUP BY & reverse lookup IN-list",
+      "where": [
+        "CypherLean/Optimize/ColumnarAggTopKRules.lean:lookupPullupGroupBy",
+        "CypherLean/Optimize/ColumnarAggTopKRules.lean:reverseLookupFilter"
+      ],
+      "summary": "Pulls injective dictionary/dimension lookups above `GROUP BY` and reverses `lookup(k) \u2208 S` filters into indexable `k \u2208 reverseLookup(S)` predicates.",
+      "gap": "",
+      "verified": true,
+      "proof": [
+        "CypherLean/Optimize/ColumnarAggTopKRules.lean:lookupPullupGroupBy_sound",
+        "CypherLean/Optimize/ColumnarAggTopKRules.lean:reverseLookupFilter_sound"
+      ],
+      "proved": true,
+      "conditions": "Injective lookup function for `GROUP BY` pull-up; exact preimage set for reverse filter.",
+      "default": "always"
+    },
+    {
+      "id": "col.filter-decompose-expr",
+      "support": "full",
+      "name": "COALESCE, CONCAT, CASE & date-extract filter decomposition",
+      "where": [
+        "CypherLean/Optimize/ColumnarPlannerRules.lean:coalesceOpt",
+        "CypherLean/Optimize/CasePredicateInvert.lean:casePredicateInvert",
+        "CypherLean/Optimize/DateAndGcRewrite.lean:dateExtractToRange"
+      ],
+      "summary": "Decomposes `COALESCE(a, b) = v`, `CONCAT(a, b) = c`, `CASE`, and date-extract predicates into indexable base-column predicates and prefix/suffix bounds.",
+      "conditions": "Pure expressions; exact equivalence for `COALESCE`/`CASE`, sound necessary prefix/suffix bounds for `CONCAT`.",
+      "default": "always",
+      "example": "-- before (opaque CASE blocks index scan & outer-to-inner)\nWHERE (CASE WHEN e.id IS NULL THEN 'missing' WHEN e.status = 'failed' THEN 'rejected' ELSE 'ok' END) = 'rejected'\n-- after (CasePredicateInvert exposes direct column predicates)\nWHERE e.id IS NOT NULL AND e.status = 'failed'",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/ColumnarPlannerRules.lean:filterDecomposeCoalesce_sound",
+        "CypherLean/Optimize/ColumnarPlannerRules.lean:filterDecomposeConcat_sound",
+        "CypherLean/Optimize/CasePredicateInvert.lean:casePredicateInvert_sound"
+      ],
+      "gap": "",
+      "verified": true
+    },
+    {
+      "id": "col.cluster-group-prune",
+      "support": "n/a",
+      "name": "Intra-segment cluster-group pruning: delegated to the target storage engine",
+      "where": [],
+      "summary": "Pruning constant-key cluster groups inside a storage segment and folding clustering-column predicates per group is a storage-scanner detail delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.join-filter-correlate",
+      "support": "full",
+      "name": "RHS-to-LHS join-key IN-list correlation pushdown",
+      "where": [
+        "CypherLean/Optimize/ColumnarPlannerRules.lean:joinFilterCorrelate_sound"
+      ],
+      "summary": "Pushes the projected RHS join-key domain (`lhs.k \u2208 { rhs.k | rhs \u2208 R }`) as a semi-join filter onto the LHS scan before joining `L \u22c8 R`.",
+      "conditions": "Equi-join key equality between `L` and `R`.",
+      "default": "cost-based",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/ColumnarPlannerRules.lean:joinFilterCorrelate_sound"
+      ],
+      "gap": "",
+      "verified": true
+    },
+    {
+      "id": "col.topn-prefilter",
+      "support": "full",
+      "name": "Top-N K-th bound pre-filter pushdown",
+      "where": [
+        "CypherLean/Optimize/ColumnarAggTopKRules.lean:topnPrefilter",
+        "CypherLean/Optimize/AggDomainTopK.lean:groupByTopKey"
+      ],
+      "summary": "Pushes a certified K-th bound pre-filter ahead of full sorting/materialization for non-key `ORDER BY \u2026 LIMIT K` queries.",
+      "conditions": "Certified bound `t` with at least `K` rows satisfying `score \u2265 t`.",
+      "default": "always",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/ColumnarAggTopKRules.lean:topnPrefilter_sound",
+        "CypherLean/Optimize/AggDomainTopK.lean:groupByTopKey_sound"
+      ],
+      "gap": "",
+      "verified": true
+    },
+    {
+      "id": "col.blockloader-expr-pushdown",
+      "support": "n/a",
+      "name": "Expression pushdown into columnar block loader: delegated to the target engine",
+      "where": [],
+      "summary": "Evaluating unary/scalar expressions directly during doc-values block decoding without materializing raw values is a storage-reader kernel detail delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.lucene-bulk-lookup",
+      "support": "n/a",
+      "name": "Direct Lucene terms-dictionary bulk lookup join: delegated to the target search engine",
+      "where": [],
+      "summary": "Probing a Lucene segment terms dictionary in sorted bulk batches for single-keyword lookup joins is a search-engine physical operator outside cypher-lean's SQL compiler.",
+      "verified": true
+    },
+    {
+      "id": "col.tsdb-post-agg-dim-extract",
+      "support": "n/a",
+      "name": "TSDB post-aggregation docId dimension extraction: delegated to the target engine",
+      "where": [],
+      "summary": "Aggregating on (series_id, first_doc_id) and fetching constant-per-series dimension fields from doc-values once per group is a TSDB storage-engine optimization (relational FD GROUP BY key reduction is covered under agg.groupby-reduce).",
+      "verified": true
+    },
+    {
+      "id": "col.min-competitive-topn",
+      "support": "n/a",
+      "name": "Cross-driver min-competitive Top-N bound pushback: delegated to the target engine",
+      "where": [],
+      "summary": "Sharing a global competitive Top-K heap bound across parallel scan drivers into storage/segment readers is a runtime execution coordination mechanism delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.date-trunc-query-tags",
+      "support": "n/a",
+      "name": "DATE_TRUNC to Lucene BKD QueryAndTags rewrite: Elasticsearch/Lucene-specific",
+      "where": [],
+      "summary": "Converting time-bucketed COUNT(*) into per-bucket Lucene BKD range QueryAndTags probes using shard min/max stats is specific to Elasticsearch/Lucene (cypher-lean's SQL date-extract range rewrite is covered under expr.date-extract-range).",
+      "verified": true
+    },
+    {
+      "id": "col.esql-sampled-stats",
+      "support": "full",
+      "name": "Opt-in certified error-bounded sampled aggregation",
+      "where": [
+        "CypherLean/Optimize/ColumnarAggTopKRules.lean:sampledStatsRewrite"
+      ],
+      "summary": "Permits sampled aggregation under an explicit opt-in tolerance bound `\u03b5` while defaulting to exact evaluation when disabled.",
+      "gap": "",
+      "verified": true,
+      "proof": [
+        "CypherLean/Optimize/ColumnarAggTopKRules.lean:sampledStatsRewrite_sound"
+      ],
+      "proved": true,
+      "conditions": "User opt-in flag and certified sampling error bound `\u03b5`.",
+      "default": "config: allowApprox (off by default)"
+    },
+    {
+      "id": "col.index-or-docvalues-choice",
+      "support": "n/a",
+      "name": "Adaptive per-segment index vs doc-values choice: delegated to the target engine",
+      "where": [],
+      "summary": "Deferring per segment between BKD/inverted index traversal and doc-values two-phase verification is a runtime search-engine execution decision delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.agg-breadth-first-pruning",
+      "support": "n/a",
+      "name": "Breadth-first nested bucket Top-K pruning: Elasticsearch bucket-tree specific",
+      "where": [],
+      "summary": "Pruning parent aggregation buckets to Top-K before evaluating nested child sub-aggregations applies to Elasticsearch's nested bucket-aggregation tree model rather than flat SQL GROUP BY.",
+      "verified": true
+    },
+    {
+      "id": "col.striped-ef-token-filter",
+      "support": "n/a",
+      "name": "Striped Elias-Fano partitioned token filters: delegated to the target storage engine",
+      "where": [],
+      "summary": "Transposed Elias-Fano coded token/prefix filter stripes across columnar blocks are a custom storage-format skipping index delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.part-filter-miss-cache",
+      "support": "n/a",
+      "name": "Per-part learned filter miss & sparse row-ID cache: delegated to the target engine",
+      "where": [],
+      "summary": "Caching per-immutable-part block miss bitsets, latest-match timestamps, and sparse matching row-ID lists is a storage-engine runtime cache delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.recent-rows-block",
+      "support": "n/a",
+      "name": "Materialized recent-rows secondary block: delegated to the target storage engine",
+      "where": [],
+      "summary": "Storing a secondary newest-rows block on key-sorted storage parts for head-N queries is a physical storage-layout optimization delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.packed-template-dict",
+      "support": "n/a",
+      "name": "Bit-packed template string dictionary: delegated to the target storage engine",
+      "where": [],
+      "summary": "Encoding structured fixed-length strings with per-position bit-packed template dictionaries and layout-level pattern pruning is an on-disk storage encoding delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.simd-teddy-multipath",
+      "support": "n/a",
+      "name": "AVX2/AVX-512 Teddy SIMD multi-pattern search: delegated to the target engine",
+      "where": [],
+      "summary": "Vectorized Teddy SIMD fingerprinting over contiguous string buffers for multi-word OR searches is a low-level execution kernel delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.json-regex-coalesce",
+      "support": "full",
+      "name": "Single-pass multi-path JSON & multi-capture regex coalescing",
+      "where": [
+        "CypherLean/Optimize/ColumnarPrewhereRules.lean:coalesceMultiExtract"
+      ],
+      "summary": "Coalesces independent sibling JSON path or multi-capture regex extractions over the same column into a single pass.",
+      "gap": "",
+      "verified": true,
+      "proof": [
+        "CypherLean/Optimize/ColumnarPrewhereRules.lean:jsonRegexCoalesce_sound",
+        "CypherLean/Optimize/ColumnarPrewhereRules.lean:jsonRegexCoalesce_pair_sound"
+      ],
+      "proved": true,
+      "conditions": "Pure extraction functions over a shared input column.",
+      "default": "always"
+    },
+    {
+      "id": "col.time-bucket-counts",
+      "support": "n/a",
+      "name": "Per-block UTC time-bucket count footers: delegated to the target storage engine",
+      "where": [],
+      "summary": "Pre-aggregated 1m/1h/1d UTC time-bucket row counts in columnar part footers are a physical storage-format metadata optimization delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.pre-eval-group-rewrite",
+      "support": "full",
+      "name": "Group-before-eval two-phase GROUP BY f(c) rewrite",
+      "where": [
+        "CypherLean/Optimize/ColumnarAggTopKRules.lean:preEvalGroupRewrite"
+      ],
+      "summary": "Rewrites `GROUP BY f(c)` into an inner `GROUP BY c` over raw column values followed by outer rollup on `f(c)`, evaluating `f` once per distinct key.",
+      "gap": "",
+      "verified": true,
+      "proof": [
+        "CypherLean/Optimize/ColumnarAggTopKRules.lean:preEvalGroupRewrite_sound"
+      ],
+      "proved": true,
+      "conditions": "Pure key transform `f` and associative/commutative monoid aggregate.",
+      "default": "always"
+    },
+    {
+      "id": "col.adaptive-scan-ramp",
+      "support": "n/a",
+      "name": "Adaptive exponential block scan ramping: delegated to the target storage engine",
+      "where": [],
+      "summary": "Scaling block-scan batch sizes exponentially or by observed row hit-rate for early-terminating queries is a storage-scanner I/O scheduling heuristic delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.partitioned-valueset-semijoin",
+      "support": "n/a",
+      "name": "Adaptive 64-shard partitioned ValueSet semi-join: delegated to the target engine",
+      "where": [],
+      "summary": "Adaptive build/probe swapping and 64-shard partitioned hash-set semi-join execution to bound memory are runtime operator details delegated to the target engine (logical IN -> semi-join is covered under subq.exists-semijoin).",
+      "verified": true
+    },
+    {
+      "id": "col.strimps",
+      "support": "n/a",
+      "name": "String Imprints (digram bitmask prefilter): delegated to the target storage engine",
+      "where": [],
+      "summary": "Maintaining per-row 64-bit digram bitmask indexes to prefilter LIKE/ILIKE substring queries is a storage-index mechanism delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.order-index",
+      "support": "n/a",
+      "name": "Adaptive Order Index (secondary sorted OID permutation): delegated to the target engine",
+      "where": [],
+      "summary": "Building and reusing a secondary sorted OID permutation array as a side-effect of sorting is an internal MonetDB storage/execution index delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.for-const-fold",
+      "support": "n/a",
+      "name": "FOR-compressed arithmetic & filter folding: delegated to the target execution engine",
+      "where": [],
+      "summary": "Shifting constants by -min_val directly on Frame-of-Reference compressed storage blocks is a columnar execution-engine detail (SQL-level arithmetic rearrangement is covered under expr.arith-simplify).",
+      "verified": true
+    },
+    {
+      "id": "col.dict-join",
+      "support": "n/a",
+      "name": "Dictionary-encoded join & map-op evaluation: delegated to the target execution engine",
+      "where": [],
+      "summary": "Joining two columns directly on integer dictionary codes and pushing map operations onto small dictionaries are columnar execution-engine operators delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.projection-chain",
+      "support": "n/a",
+      "name": "Fused OID projection-chain execution: delegated to the target execution engine",
+      "where": [],
+      "summary": "Fusing chains of positional OID lookups (algebra.projectionpath) is a MonetDB MAL execution-engine operator optimization delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.mitosis-mergetable",
+      "support": "n/a",
+      "name": "Mitosis & Mergetable intra-query horizontal partitioning: delegated to the target engine",
+      "where": [],
+      "summary": "Slicing base BATs horizontally for multi-core partition-wise execution is an internal MonetDB physical execution strategy delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.vkey-join",
+      "support": "n/a",
+      "name": "Shared string-heap offset join (vkeyjoin): delegated to the target execution engine",
+      "where": [],
+      "summary": "Joining string columns sharing a unique variable-width heap by comparing integer heap offsets is a low-level MonetDB execution kernel delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.fk-oid-join-index",
+      "support": "n/a",
+      "name": "Pre-computed foreign-key OID join index: delegated to the target storage engine",
+      "where": [],
+      "summary": "Maintaining persistent OID-valued join-index columns for positional FK-PK fetches is a storage-engine physical index (SQL-level FK join elimination is covered under join.elim-fk).",
+      "verified": true
+    },
+    {
+      "id": "col.candidate-list-algebra",
+      "support": "n/a",
+      "name": "Headless BAT candidate-list algebra: delegated to the target execution engine",
+      "where": [],
+      "summary": "Propagating dense OID ranges, candidate lists, or bitmasks through columnar operators to avoid filtered copies is an execution-engine representation detail delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.bit-sliced-range",
+      "support": "n/a",
+      "name": "Bit-Sliced Range Index (BSI): delegated to the target storage engine",
+      "where": [],
+      "summary": "Evaluating numeric/dictionary-id range predicates via bitwise Roaring operations over bit-sliced indexes is a storage-engine index structure delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.h3-geospatial-index",
+      "support": "n/a",
+      "name": "H3 Hexagonal Geospatial Index filtering: no geospatial operators in SQL IR",
+      "where": [],
+      "summary": "Translating ST_Distance/ST_Within into H3 hex-cell bitmap lookups is a geospatial storage-index mechanism; cypher-lean's SQL IR has no geospatial operators.",
+      "verified": true
+    },
+    {
+      "id": "col.clp-log-compression",
+      "support": "n/a",
+      "name": "CLP log template compression & rewrite: no CLP storage format metadata",
+      "where": [],
+      "summary": "Decomposing log strings into CLP template/variable subcolumns and rewriting log predicates onto them is tied to CLP-encoded columnar storage outside cypher-lean's scope.",
+      "verified": true
+    },
+    {
+      "id": "col.dict-text-index",
+      "support": "n/a",
+      "name": "Dictionary-level full-text index: delegated to the target storage engine",
+      "where": [],
+      "summary": "Indexing unique dictionary values for full-text lookup and delegating docId resolution to inverted/sorted indexes is a storage-engine index design delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.and-restriction-pushdown",
+      "support": "n/a",
+      "name": "Eager & streaming AND restriction pushdown: delegated to the target execution engine",
+      "where": [],
+      "summary": "Pushing matched docId bitmaps or lazy chunks from selective index filters into sibling composite filter operators is a scan-execution mechanism delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.segment-topn-prune",
+      "support": "n/a",
+      "name": "Segment-level min/max Top-N pruning: delegated to the target storage engine",
+      "where": [],
+      "summary": "Pruning whole segments for ORDER BY col LIMIT K using per-segment min/max bounds and matching row lower bounds is a segment-planner/storage mechanism delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.inverted-index-distinct",
+      "support": "n/a",
+      "name": "Dictionary / inverted / JSON index-only DISTINCT: delegated to the target engine",
+      "where": [],
+      "summary": "Answering SELECT DISTINCT directly from column dictionaries, inverted posting lists, or JSON indexes without forward-index scans is a storage-engine operator delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.text-match-merge",
+      "support": "n/a",
+      "name": "Lucene TEXT_MATCH predicate consolidation: no Lucene TEXT_MATCH operator in SQL IR",
+      "where": [],
+      "summary": "Merging multiple Lucene TEXT_MATCH predicates on the same column into a compound Lucene query is specific to Lucene full-text dialects; cypher-lean's SQL IR models standard SQL string predicates (.strPred) rather than TEXT_MATCH.",
+      "verified": true
+    },
+    {
+      "id": "col.term-dict-facet-pushdown",
+      "support": "n/a",
+      "name": "Inverted-index term-dictionary facet & GROUP BY pushdown: delegated to the target engine",
+      "where": [],
+      "summary": "Answering GROUP BY, COUNT, MIN/MAX, UNNEST, and Top-K facets directly from an inverted-index term dictionary is a search-engine execution optimization delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.deferred-search-verify",
+      "support": "n/a",
+      "name": "Two-phase deferred search verification: delegated to the target search engine",
+      "where": [],
+      "summary": "Splitting phrase, wildcard, and geo predicates into a fast index/n-gram/S2 candidate filter plus deferred column-level verification is a search-engine execution strategy delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.fsst-term-dict-filter",
+      "support": "n/a",
+      "name": "FSST-compressed term-dictionary suffix/infix filtering: delegated to the target engine",
+      "where": [],
+      "summary": "Skipping non-matching wildcard/regex terms directly on FSST-compressed term-dictionary blocks is a storage-engine index optimization delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.or-dfa-acceptor-fusion",
+      "support": "n/a",
+      "name": "Disjunctive DFA acceptor fusion over term dictionaries: delegated to the target engine",
+      "where": [],
+      "summary": "Fusing OR-ed regex, wildcard, prefix, and Levenshtein filters into a single combined automaton/FST traversal over a term dictionary is a search-engine runtime optimization delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.count-inclusion-exclusion",
+      "support": "n/a",
+      "name": "Inclusion-exclusion & metadata posting count rewrite: delegated to search-engine term-dict metadata",
+      "where": [],
+      "summary": "Rewriting disjunction/conjunction counts via |A u B| = |A| + |B| - |A n B| relies on O(1) inverted-index term doc-frequencies in a search engine and is delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.tablet-query-cache",
+      "support": "n/a",
+      "name": "Per-tablet versioned query cache with incremental delta merge: delegated to the target engine",
+      "where": [],
+      "summary": "Caching per-tablet partial aggregation results keyed by (plan_digest, tablet_id, version) and merging delta rowsets is a distributed storage-engine cache delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.global-late-mat",
+      "support": "full",
+      "name": "General Top-N, Join & recursive Global Late Materialization",
+      "where": [
+        "CypherLean/Optimize/ColumnarAggTopKRules.lean:globalLateMatTopN",
+        "CypherLean/Optimize/ColumnarAggTopKRules.lean:globalLateMatJoin",
+        "CypherLean/Optimize/LateMaterialize.lean:lateMatTrail"
+      ],
+      "summary": "Carries only `(rowId, key)` through Top-N, equi-joins, and recursive trails and fetches wide payload columns solely for surviving rows.",
+      "conditions": "Stable `fetch(rowId)` mapping back to the base row payload.",
+      "default": "always",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/ColumnarAggTopKRules.lean:globalLateMatTopN_sound",
+        "CypherLean/Optimize/ColumnarAggTopKRules.lean:globalLateMatJoin_sound",
+        "CypherLean/Optimize/LateMaterialize.lean:lateMatTrail_sound"
+      ],
+      "gap": "",
+      "verified": true
+    },
+    {
+      "id": "col.agg-runtime-filter",
+      "support": "n/a",
+      "name": "Aggregation runtime IN/Top-N filter pushdown: delegated to the target execution engine",
+      "where": [],
+      "summary": "Building dynamic IN or Top-N runtime filters inside AggregationNode and pushing them to upstream scans/joins is an execution-engine runtime filter mechanism delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.window-skew-split",
+      "support": "full",
+      "name": "Batch SQL OVER (PARTITION BY) & streaming window skew splitting",
+      "where": [
+        "CypherLean/Optimize/ColumnarAggTopKRules.lean:batchWindowSkewSplit",
+        "CypherLean/Optimize/StreamSkewSalting.lean:saltedWindowTopN"
+      ],
+      "summary": "Splits skewed SQL `OVER (PARTITION BY ...)` windows into salted partial-then-final sub-partitions for both batch SQL and streaming Window Top-N.",
+      "conditions": "Associative, commutative partition aggregate.",
+      "default": "cost-based",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/ColumnarAggTopKRules.lean:batchWindowSkewSplit_sound",
+        "CypherLean/Optimize/StreamSkewSalting.lean:saltedWindowTopN_sound"
+      ],
+      "gap": "",
+      "verified": true
+    },
+    {
+      "id": "col.adaptive-dop",
+      "support": "n/a",
+      "name": "Runtime adaptive pipeline DOP scaling: delegated to the target execution engine",
+      "where": [],
+      "summary": "Collecting live row/byte statistics at pipeline breaks to dynamically scale downstream pipeline driver parallelism is a runtime execution-engine feature delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.agg-table-elim",
+      "support": "full",
+      "name": "AggregatingMergeTree / Aggregate-Key pre-aggregation elimination",
+      "where": [
+        "CypherLean/Optimize/ColumnarPrewhereRules.lean:aggStateMerge",
+        "CypherLean/Optimize/ColumnarPrewhereRules.lean:keyAgg"
+      ],
+      "summary": "Routes monoid aggregates to pre-aggregated `-State`/`-Merge` tables and eliminates redundant re-aggregation over already-collapsed aggregate keys.",
+      "gap": "",
+      "verified": true,
+      "proof": [
+        "CypherLean/Optimize/ColumnarPrewhereRules.lean:aggStateMerge_sound",
+        "CypherLean/Optimize/ColumnarPrewhereRules.lean:aggTableElim_sound"
+      ],
+      "proved": true,
+      "conditions": "Associative, commutative monoid aggregate (`AggMonoid`).",
+      "default": "always"
+    },
+    {
+      "id": "col.streaming-preagg",
+      "support": "n/a",
+      "name": "Adaptive streaming pre-aggregation passthrough: delegated to the target execution engine",
+      "where": [],
+      "summary": "Monitoring local hash-table aggregation reduction ratio at runtime to switch to streaming passthrough on high NDV is an execution-engine adaptive operator delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "col.index-only-predicate",
+      "support": "full",
+      "name": "Sound index-only superset predicate injection",
+      "where": [
+        "CypherLean/Optimize/ColumnarAggTopKRules.lean:indexOnlyPredInject"
+      ],
+      "summary": "Injects an index-evaluable superset predicate ahead of an exact filter to prune non-matching rows before base-column reads.",
+      "gap": "",
+      "verified": true,
+      "proof": [
+        "CypherLean/Optimize/ColumnarAggTopKRules.lean:indexOnlyPredInject_sound"
+      ],
+      "proved": true,
+      "conditions": "Implication `\u2200 r, qPred r = true \u2192 idxPred r = true`.",
+      "default": "always"
+    },
+    {
+      "id": "subq.cost-based-unnest",
+      "support": "full",
+      "name": "Dual-form cost-based correlated vs unnested subquery selection",
+      "where": [
+        "CypherLean/Optimize/ColumnarPlannerRules.lean:chooseUnnestPlan"
+      ],
+      "summary": "Compares the estimated cost of both the correlated and unnested plans and selects the cheaper plan while preserving exact query answers.",
+      "gap": "",
+      "verified": true,
+      "proof": [
+        "CypherLean/Optimize/ColumnarPlannerRules.lean:costBasedUnnest_sound",
+        "CypherLean/Optimize/ColumnarPlannerRules.lean:costBasedUnnest_query_sound"
+      ],
+      "proved": true,
+      "conditions": "Correlated and unnested candidate plans are proved semantically equivalent.",
+      "default": "cost-based"
+    },
+    {
+      "id": "phys.bloom-autoindex",
+      "support": "n/a",
+      "name": "Bloom-filtered ephemeral B-tree auto-indexes: delegated to the target execution engine",
+      "where": [],
+      "summary": "Attaching runtime Bloom filters to ephemeral automatic B-tree indexes and outer-join match sets is an execution-engine runtime optimization delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "access.custom-index-method",
+      "support": "full",
+      "name": "Declarative pattern-matched custom index method registry",
+      "where": [
+        "CypherLean/Optimize/ColumnarPlannerRules.lean:CustomIndexMethod",
+        "CypherLean/Optimize/ColumnarPlannerRules.lean:matchCustomIndex"
+      ],
+      "summary": "Matches query filter/sort patterns against registered custom index methods (FTS, vector, JSON) and substitutes the index scan whenever its soundness contract holds.",
+      "gap": "",
+      "verified": true,
+      "proof": [
+        "CypherLean/Optimize/ColumnarPlannerRules.lean:customIndexMethod_sound"
+      ],
+      "proved": true,
+      "conditions": "Registered index method satisfies `\u2200 r, idxScan r \u2194 baseFilter r`.",
+      "default": "cost-based"
+    },
+    {
+      "id": "access.deferred-seek",
+      "support": "n/a",
+      "name": "Deferred table B-tree seek (DeferredSeek): delegated to the target storage engine",
+      "where": [],
+      "summary": "Deferring main-table B-tree cursor seeks from a secondary index rowid until non-indexed columns are read is a low-level B-tree storage-engine instruction delegated to the target engine.",
+      "verified": true
+    },
+    {
+      "id": "rec.ordered-queue",
+      "support": "n/a",
+      "name": "Ordered priority-queue recursive CTE executor: delegated to the target execution engine",
+      "where": [],
+      "summary": "Using an ephemeral ordered B-tree as the recursive CTE working queue for ordered expansion and early LIMIT termination is a runtime executor mechanism (cypher-lean emits declarative WITH RECURSIVE SQL; shortest-path keyed BFS is covered under rec.using-key and graph.shortest-path).",
+      "verified": true
+    },
+    {
+      "id": "stream.vdbe-compiled-ivm",
+      "support": "full",
+      "name": "Embedded single-transaction Z-set IVM & retractable MIN/MAX",
+      "where": [
+        "CypherLean/Optimize/ColumnarPlannerRules.lean:zsetApplyDelta",
+        "CypherLean/Materialize/DbspDelta.lean:dbspStep",
+        "CypherLean/Materialize/DbspGeneralized.lean:krelStep"
+      ],
+      "summary": "Proves single-transaction Z-set delta maintenance (filter/project/sum) and auxiliary value-multiset retractable `MIN`/`MAX` alongside Flink/Feldera DBSP IVM.",
+      "conditions": "Z-set linear/retractable view operators.",
+      "default": "always",
+      "proved": true,
+      "proof": [
+        "CypherLean/Optimize/ColumnarPlannerRules.lean:embeddedZSetIvm_sound",
+        "CypherLean/Optimize/ColumnarPlannerRules.lean:retractableMinMax_sound"
+      ],
+      "gap": "",
+      "verified": true
+    },
+    {
+      "id": "col.fts-mvcc-segments",
+      "support": "n/a",
+      "name": "MVCC-aware immutable FTS segments & shared byte cache: delegated to the target storage engine",
+      "where": [],
+      "summary": "Storing immutable Tantivy FTS segments in MVCC backing storage with document-identity tombstones and a shared LRU byte cache is a storage-engine internal mechanism delegated to the target engine.",
+      "verified": true
     }
   ],
   "new_ids": [

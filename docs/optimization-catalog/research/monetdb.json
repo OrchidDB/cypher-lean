@@ -1,0 +1,3144 @@
+{
+  "system": "monetdb",
+  "display": "MonetDB",
+  "kind": [
+    "columnar",
+    "relational"
+  ],
+  "checkout": "~/orchiddb/db-sources/monetdb",
+  "revision": "default @ 1adc73f884",
+  "architecture": "MonetDB uses a distinctive **three-tier compilation and optimization architecture** spanning a relational SQL optimizer, a physical/pipelined rewriter, a MAL (MonetDB Assembly Language) algebraic optimizer pipeline, and an adaptive columnar storage/execution kernel (GDK).\n\n1. **SQL Relational Optimizer (`sql/server/rel_optimizer.c`, `rel_optimize_*.c`, `rel_unnest.c`, `rel_statistics.c`)**: After SQL-to-relational translation and general Neumann-Kemper-style subquery unnesting (`rel_unnest.c:rel_unnest`), the relational optimizer executes a fixpoint cycle (`rel_optimizer.c:rel_optimizer_one`, up to 20 iterations) over `pre_sql_optimizers` (24 modular passes covering expression simplification, math folding, projection pushdown/merging, predicate splitting/pushdown/merging, outer-join simplification, FK join elimination, semijoin/antijoin rewriting, heuristic join ordering, dead-code elimination, Top-N/sample pushdown, CTE reference deduplication, and MergeTable partition pruning). A single-pass `post_sql_optimizers` phase then handles remote/replica table rewriting, propagates min/max/NDV/count/uniqueness statistics (`rel_statistics.c:rel_get_statistics`), re-runs statistics-guided join ordering (`rel_join_order2`), converts eligible joins to semi-joins (`rel_joins`), and runs `final_optimization_loop` (selectivity-based predicate reordering and cost-scored `GROUP BY` key reordering).\n\n2. **Physical Rewrite & Pipelined Execution (`sql/backends/monet5/rel_physical.c`, `rel_bin.c`)**: Before MAL code generation, `rel_physical` performs physical rewrites (`rel_add_orderby`, `rel_avg_rewrite`, `rel_push_down_topn`, `rel_rewrite_vss` for vector similarity Top-N) and chooses between MonetDB's classic operator-at-a-time BAT execution (`rel_partition`) and an opt-in push-based pipelined engine (`pipeline_mode`, using open-addressing hash joins `do_oahash_join`, bushy join ordering `order_joins_bushy`, and `rel_pipeline`).\n\n3. **MAL Optimizer Pipeline (`monetdb5/optimizer/opt_fastpath.c`, `opt_*.c`)**: Relational plans compile into MAL programs operating on headless Binary Association Tables (BATs). `OPTdefaultpipeImplementation` runs a deterministic sequence of MAL-to-MAL passes: function inlining, multiplex remapping, cost annotation, coercion cleanup, alias removal, constant evaluation (`opt_evaluate`), empty-table propagation (`opt_emptybind`), dead-code elimination, select pushdown into candidate lists (`opt_pushselect`), Frame-of-Reference (`opt_for`) and dictionary (`opt_dict`) compressed execution rewrites, horizontal table partitioning (`opt_mitosis`) and partition-wise operator rewriting (`opt_mergetable`), common-term elimination (`opt_commonTerms`), fused OID projection paths (`opt_projectionpath`), incremental `mat.pack` unrolling (`opt_matpack`), locality-aware DAG reordering (`opt_reorder`), multi-threaded dataflow scheduling (`opt_dataflow`), and eager BAT garbage collection (`opt_garbageCollector`).\n\n4. **GDK Columnar Storage & Adaptive Indexing (`gdk/`)**: Base columns are stored as contiguous memory-mapped BATs with headless dense OIDs and pervasive candidate lists (`gdk_cand.c`: dense ranges, OID lists, negative delete-exception lists `BATnegcands`, and bitmasks `BATmaskedcands`) providing universal late materialization. GDK dynamically chooses execution algorithms at runtime using BAT metadata (`tsorted`, `trevsorted`, `tkey`, `tnonil`, `tminpos`/`tmaxpos`), builds persistent hash indexes (`gdk_hash.c`) and Order Indexes (`gdk_orderidx.c`, also created adaptively during `BATsort`) on demand, and accelerates string `LIKE` and spatial queries via String Imprints (`gdk_strimps.c`) and R-trees (`gdk_rtree.c`).",
+  "entries": [
+    {
+      "id": "expr.const-fold",
+      "support": "full",
+      "name": "Constant folding & MAL evaluation",
+      "where": [
+        "sql/server/rel_optimize_exps.c:rel_simplify_predicates",
+        "monetdb5/optimizer/opt_evaluate.c:OPTevaluateImplementation"
+      ],
+      "summary": "Folds constant comparisons and CASE expressions in the SQL relational optimizer and evaluates all-constant MAL instructions at plan time via `OPTevaluateImplementation`.",
+      "conditions": "Fires when `value_based_opt` is enabled (SQL) and for deterministic side-effect-free MAL instructions with constant arguments.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM t WHERE 1 = 1 AND a > 2 + 3;\n-- after (SQL + MAL evaluate)\nSELECT * FROM t WHERE a > 5;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.bool-simplify",
+      "support": "full",
+      "name": "Boolean algebra & negation simplification",
+      "where": [
+        "sql/server/rel_rewriter.c:exps_simplify_exp",
+        "sql/server/rel_rewriter.c:rewrite_simplify_exp",
+        "sql/server/rel_optimize_exps.c:simplify_not",
+        "sql/server/rel_optimize_exps.c:simplify_not_over_equality_exp"
+      ],
+      "summary": "Simplifies `TRUE AND x -> x`, `FALSE AND x -> FALSE`, `TRUE OR x -> TRUE`, `FALSE OR x -> x`, `x AND x -> x`, double negation `NOT(NOT(x)) -> x`, and pushes `NOT` into comparison anti-flags.",
+      "conditions": "Runs during `optimize_exps` and `optimize_select_and_joins_bottomup`.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM t WHERE NOT (NOT (a = 5)) AND TRUE;\n-- after\nSELECT * FROM t WHERE a = 5;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.null-simplify",
+      "support": "full",
+      "name": "NULL / IS NULL folding via NOT NULL metadata",
+      "where": [
+        "sql/server/rel_optimize_exps.c:simplify_isnull_isnotnull_equals_bool",
+        "sql/server/rel_optimize_exps.c:rel_simplify_predicates"
+      ],
+      "summary": "Folds `IS NULL` / `IS NOT NULL` to `FALSE`/`TRUE` when `exp_is_not_null(ie)` or `!has_nil(ie)` holds, and propagates NULL through non-semantic comparisons.",
+      "conditions": "Fires when column/expression has NOT NULL constraint or provably non-null metadata (`has_nil == 0`).",
+      "default": "always",
+      "example": "-- before (col a is NOT NULL)\nSELECT * FROM t WHERE a IS NULL;\n-- after\n-- empty relation (folded to FALSE)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.distinct-from-simplify",
+      "support": "partial",
+      "name": "NULL-semantics comparison simplification",
+      "where": [
+        "sql/server/rel_optimize_exps.c:simplify_isnull_isnotnull_equals_bool",
+        "sql/server/rel_optimize_exps.c:rel_simplify_predicates"
+      ],
+      "summary": "Represents `IS [NOT] DISTINCT FROM` via `cmp_equal` with the `semantics` flag; simplifies `x IS [NOT] DISTINCT FROM NULL` on constant/non-null inputs, though general `IS DISTINCT FROM` to `=` stripping on arbitrary non-null pairs is limited.",
+      "conditions": "Fires when one operand is NULL or constant in `rel_simplify_predicates`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.is-bool-simplify",
+      "support": "full",
+      "name": "Boolean equality & IS TRUE/FALSE simplification",
+      "where": [
+        "sql/server/rel_optimize_exps.c:simplify_not_over_equality_exp",
+        "sql/server/rel_rewriter.c:rewrite_simplify_exp"
+      ],
+      "summary": "Rewrites `(x = y) = TRUE/FALSE`, `(x IN (...)) = TRUE/FALSE`, and `isnull/isnotnull(x) = TRUE/FALSE` directly to plain comparisons or their anti-flag negations.",
+      "conditions": "Fires in `optimize_exps` when comparing boolean expressions against literal TRUE/FALSE.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM t WHERE (a = 1) = FALSE;\n-- after\nSELECT * FROM t WHERE a <> 1;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.coalesce-nonnull",
+      "support": "partial",
+      "name": "CASE/COALESCE constant & null-check simplification",
+      "where": [
+        "sql/server/rel_optimize_exps.c:rel_simplify_predicates",
+        "sql/server/rel_unnest.c:rewrite_ifthenelse"
+      ],
+      "summary": "Simplifies `COALESCE` lowered to `ifthenelse(isnull(x), y, x)` via `simplify_isnull_isnotnull_equals_bool` and `ifthenelse(false, y, x) -> x` when `x` is provably NOT NULL.",
+      "conditions": "Fires when `COALESCE` is lowered to `ifthenelse` and `exp_is_not_null` folds the `isnull` guard.",
+      "default": "always",
+      "example": "-- before (a is NOT NULL)\nSELECT COALESCE(a, 0) FROM t;\n-- after (ifthenelse(isnull(a), 0, a) -> ifthenelse(false, 0, a) -> a)\nSELECT a FROM t;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.or-to-saop",
+      "support": "full",
+      "name": "OR-of-equalities to IN-list rewrite",
+      "where": [
+        "sql/server/rel_optimize_sel.c:merge_ors",
+        "sql/server/rel_optimize_sel.c:exp_or2in",
+        "sql/server/rel_optimize_sel.c:detect_col_cmp_eqs",
+        "sql/server/rel_optimize_sel.c:detect_multicol_cmp_eqs"
+      ],
+      "summary": "Detects chains of `OR`-ed equality predicates on single or multiple columns (`a = 1 OR a = 2 OR a = 3`) and collapses them into `cmp_in` (`a IN (1, 2, 3)`), enabling hash/set-based selection.",
+      "conditions": "Fires in `rel_merge_select_rse` during `optimize_select_and_joins_bottomup`.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM t WHERE a = 1 OR a = 2 OR a = 3;\n-- after\nSELECT * FROM t WHERE a IN (1, 2, 3);",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.in-values-to-any",
+      "support": "partial",
+      "name": "IN-list flattening & VALUES handling",
+      "where": [
+        "sql/server/rel_unnest.c:flatten_values",
+        "sql/server/rel_unnest.c:exp_in_compare"
+      ],
+      "summary": "Flattens `VALUES` tables and rewrites `IN (SELECT ...)` into semi-joins or `cmp_in` lists, though MonetDB uses `cmp_in` / semi-join rather than PostgreSQL-style `= ANY(ARRAY[...])`.",
+      "conditions": "Fires during subquery unnesting (`rel_unnest`).",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.contradiction",
+      "support": "full",
+      "name": "Unsatisfiable predicate & empty-relation folding",
+      "where": [
+        "sql/server/rel_rewriter.c:rewrite_simplify",
+        "sql/server/rel_optimize_sel.c:exp_merge_range",
+        "monetdb5/optimizer/opt_emptybind.c:OPTemptybindImplementation"
+      ],
+      "summary": "Detects contradictory ranges (`x > 5 AND x < 3`) in `exp_merge_range` and replaces `SELECT`/`INNER JOIN` with a provably `FALSE` predicate by a zero-row dummy relation in `rewrite_simplify`; `opt_emptybind` further propagates empty BATs across MAL.",
+      "conditions": "Fires when `value_based_opt` is enabled and predicates reduce to `FALSE` or empty range.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM t WHERE a > 10 AND a < 5;\n-- after\n-- empty dummy project (0 rows, base table scan eliminated)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.redundant-pred",
+      "support": "full",
+      "name": "Duplicate & implied predicate elimination",
+      "where": [
+        "sql/server/rel_rewriter.c:exps_simplify_exp",
+        "sql/server/rel_optimize_sel.c:exp_merge_range",
+        "sql/server/rel_optimize_sel.c:cleanup_equal_exps"
+      ],
+      "summary": "Eliminates duplicate conjuncts/disjuncts (`x AND x -> x`), subsumed range bounds (`x > 1 AND x > 3 -> x > 3`), and redundant equality predicates via `cleanup_equal_exps`.",
+      "conditions": "Fires during `optimize_select_and_joins_bottomup`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.transitive-pred",
+      "support": "partial",
+      "name": "Join equality transitivity & range propagation",
+      "where": [
+        "sql/server/rel_optimize_join.c:transitivity_rule",
+        "sql/server/rel_optimize_sel.c:rel_push_select_down",
+        "sql/server/rel_optimize_proj.c:rel_use_equality_exps"
+      ],
+      "summary": "Propagates column equalities across joins (`a = b AND b = 5 => a = 5`) during `rel_push_select_down` and substitutes equal expressions in `rel_use_equality_exps`; explicit join-key transitivity closure (`a=b AND b=c => a=c`) runs in `transitivity_rule` when `pipeline_mode` is enabled.",
+      "conditions": "`rel_push_select_down` always runs; `transitivity_rule` is gated on `pipeline_mode`.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM a JOIN b ON a.id = b.id WHERE a.id = 42;\n-- after\nSELECT * FROM a JOIN b ON a.id = b.id WHERE a.id = 42 AND b.id = 42;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.in-list",
+      "support": "full",
+      "name": "IN-list merging, negation, and BAT lookup",
+      "where": [
+        "sql/server/rel_optimize_sel.c:exp_or2in",
+        "sql/server/rel_optimize_sel.c:merge_notequal",
+        "sql/server/rel_optimize_sel.c:merge_ors",
+        "sql/backends/monet5/rel_bin.c:exp_bin"
+      ],
+      "summary": "Merges multiple `<>` predicates into `NOT IN`, merges `OR` chains into `IN`, and compiles `cmp_in` into `algebra.intersect`/`algebra.difference` or BAT semi-join lookups in GDK.",
+      "conditions": "Fires in `optimize_select_and_joins_bottomup` and MAL codegen.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.like-range",
+      "support": "partial",
+      "name": "LIKE without wildcards to equality",
+      "where": [
+        "sql/server/rel_optimize_exps.c:rel_simplify_predicates"
+      ],
+      "summary": "Rewrites case-sensitive `LIKE` patterns containing no `%` or `_` wildcards (and empty escape) into exact `=`/`<>` comparisons; does not rewrite prefix `LIKE 'abc%'` into range bounds (instead relies on String Imprints at GDK level).",
+      "conditions": "Fires in `rel_simplify_predicates` when pattern is a constant string without `%`/`_` and case-sensitive.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM t WHERE name LIKE 'Alice';\n-- after\nSELECT * FROM t WHERE name = 'Alice';",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.range-merge",
+      "support": "full",
+      "name": "Range predicate merging & BETWEEN synthesis",
+      "where": [
+        "sql/server/rel_optimize_sel.c:exp_merge_range",
+        "sql/server/rel_optimize_exps.c:rel_merge_project_rse",
+        "sql/server/rel_optimize_sel.c:rel_merge_select_rse"
+      ],
+      "summary": "Tightens overlapping range bounds (`x > 1 AND x > 3 -> x > 3`), detects empty ranges, and merges paired lower/upper bounds (`x >= 1 AND x <= 10`) into a single 3-operand range comparison (`exp_compare2` / `algebra.select(col, s, 1, 10, true, true, ...)`).",
+      "conditions": "Fires in `optimize_select_and_joins_bottomup` and `optimize_exps`.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM t WHERE x >= 10 AND x > 5 AND x <= 20;\n-- after\nSELECT * FROM t WHERE x BETWEEN 10 AND 20; -- single GDK BATselect",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.case-simplify",
+      "support": "full",
+      "name": "CASE / ifthenelse constant folding",
+      "where": [
+        "sql/server/rel_optimize_exps.c:rel_simplify_predicates"
+      ],
+      "summary": "Folds `ifthenelse(TRUE, x, y) -> x`, `ifthenelse(FALSE/NULL, x, y) -> y`, and constant `CASE x WHEN y THEN a ELSE b` branches.",
+      "conditions": "Fires in `optimize_exps` when `value_based_opt` is enabled.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.cast-simplify",
+      "support": "full",
+      "name": "Cast reduction, decimal scale reduction & MAL coercion cleanup",
+      "where": [
+        "sql/server/rel_optimize_proj.c:rel_project_reduce_casts",
+        "sql/server/rel_optimize_exps.c:reduce_scale",
+        "sql/server/rel_optimize_exps.c:rel_simplify_predicates",
+        "monetdb5/optimizer/opt_coercion.c:OPTcoercionImplementation"
+      ],
+      "summary": "Removes redundant casts in projections (`rel_project_reduce_casts`), unwraps decimal upcasts in comparisons via `reduce_scale`/`scale_down`, and eliminates redundant cast chains in MAL (`opt_coercion`).",
+      "conditions": "Runs in `project_reduce_casts`, `optimize_exps`, and MAL `opt_coercion`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.cse",
+      "support": "full",
+      "name": "Common sub-expression elimination (SQL & MAL)",
+      "where": [
+        "sql/server/rel_optimize_proj.c:rel_project_cse",
+        "sql/server/rel_optimize_proj.c:rel_groupby_cse",
+        "sql/server/rel_optimize_sel.c:rel_select_cse",
+        "monetdb5/optimizer/opt_commonTerms.c:OPTcommonTermsImplementation"
+      ],
+      "summary": "Performs CSE within projections (`rel_project_cse`), group-bys (`rel_groupby_cse`), and selections (`rel_select_cse`), plus whole-plan MAL instruction CSE via `opt_commonTerms`.",
+      "conditions": "Runs in `optimize_projections`, `optimize_select_and_joins_bottomup`, and MAL `opt_commonTerms` (skipped for recursive plans).",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.arith-simplify",
+      "support": "full",
+      "name": "Algebraic math simplification",
+      "where": [
+        "sql/server/rel_optimize_exps.c:exp_simplify_math",
+        "sql/server/rel_optimize_exps.c:simplify_add",
+        "sql/server/rel_optimize_exps.c:simplify_sub",
+        "sql/server/rel_optimize_exps.c:simplify_mul",
+        "sql/server/rel_optimize_exps.c:simplify_div",
+        "sql/server/rel_optimize_exps.c:simplify_power",
+        "sql/server/rel_optimize_exps.c:simplify_neg"
+      ],
+      "summary": "Applies arithmetic identities (`x+0`, `x-0`, `x-x`, `x*1`, `x*0`, `x/1`, `power(x,1)`, `-(-x)`, constant folding of nested `+`/`-`/`*`/`/`).",
+      "conditions": "Runs on cycle 0 in `simplify_math` when `value_based_opt` is enabled.",
+      "default": "always",
+      "example": "-- before\nSELECT (a + 0) * 1 - (b - b) FROM t;\n-- after\nSELECT a FROM t;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.monotonic",
+      "support": "partial",
+      "name": "Min/max range propagation through monotonic functions",
+      "where": [
+        "sql/server/rel_statistics_functions.c:sql_add_propagate_statistics",
+        "sql/server/rel_statistics.c:rel_propagate_statistics"
+      ],
+      "summary": "Propagates `PROP_MIN`/`PROP_MAX` bounds through monotonic arithmetic and date/time interval functions (`+`, `-`, `date_add_msec_interval`, `addmonths`, etc.) to enable downstream range pruning and cardinality estimation.",
+      "conditions": "Runs during `get_statistics` in `post_sql_optimizers`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.param-fold",
+      "support": "partial",
+      "name": "Prepared statement parameter handling & MAL constant folding",
+      "where": [
+        "sql/server/sql_qc.c:qc_find",
+        "monetdb5/optimizer/opt_evaluate.c:OPTevaluateImplementation"
+      ],
+      "summary": "Prepared statements are compiled once as generic plans with `value_based_opt = 0` in the query cache (`sql_qc.c`) without custom per-parameter re-planning; non-prepared literal queries fold constants via `value_based_opt = 1` and `opt_evaluate`.",
+      "conditions": "Generic plans for `PREPARE`; constant folding for ad-hoc queries.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-project",
+      "support": "full",
+      "name": "Select pushdown through projections",
+      "where": [
+        "sql/server/rel_optimize_sel.c:rel_push_select_down"
+      ],
+      "summary": "Pushes filter predicates below `op_project` by remapping column references through projection expressions, avoiding evaluating filters after unnecessary projections.",
+      "conditions": "Fires when projection is not referenced multiple times and expressions are side-effect-free.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-join",
+      "support": "full",
+      "name": "Select pushdown into join inputs & outer-join awareness",
+      "where": [
+        "sql/server/rel_optimize_sel.c:rel_push_select_down",
+        "sql/server/rel_optimize_sel.c:rel_push_join_exps_down"
+      ],
+      "summary": "Pushes predicates from `op_select` and `op_join` down to left/right join inputs, respecting outer-join null-supplying sides, semi-joins, and anti-joins.",
+      "conditions": "Runs in both `optimize_select_and_joins_bottomup` and `optimize_select_and_joins_topdown`.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM a JOIN b ON a.id = b.id WHERE a.x > 10 AND b.y = 5;\n-- after\nSELECT * FROM (SELECT * FROM a WHERE x > 10) a JOIN (SELECT * FROM b WHERE y = 5) b ON a.id = b.id;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-agg",
+      "support": "full",
+      "name": "HAVING-to-WHERE pushdown on grouping keys",
+      "where": [
+        "sql/server/rel_optimize_sel.c:rel_push_select_down"
+      ],
+      "summary": "Pushes `HAVING` predicates referencing only grouping-key columns below `op_groupby` into `WHERE` so non-matching groups are filtered before aggregation.",
+      "conditions": "Fires when predicate expressions depend solely on grouping columns (`rel->r`) and not aggregate results.",
+      "default": "always",
+      "example": "-- before\nSELECT dept, COUNT(*) FROM emp GROUP BY dept HAVING dept = 'Eng';\n-- after\nSELECT dept, COUNT(*) FROM emp WHERE dept = 'Eng' GROUP BY dept;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.having-grouping-sets",
+      "support": "partial",
+      "name": "HAVING pushdown after GROUPING SETS expansion",
+      "where": [
+        "sql/server/rel_select.c:rel_groupings",
+        "sql/server/rel_optimize_sel.c:rel_push_select_down"
+      ],
+      "summary": "Expands `GROUPING SETS`/`ROLLUP`/`CUBE` into an n-ary `op_munion` of `op_groupby` branches, after which `rel_push_select_down` pushes eligible `HAVING` filters into each union branch and below its `op_groupby`.",
+      "conditions": "Fires indirectly after `op_munion` expansion of grouping sets.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-setop",
+      "support": "full",
+      "name": "Select pushdown into UNION / INTERSECT / EXCEPT",
+      "where": [
+        "sql/server/rel_optimize_sel.c:rel_push_select_down"
+      ],
+      "summary": "Pushes predicates below `op_munion`, `op_inter`, and `op_except` into each non-recursive branch.",
+      "conditions": "Skips recursive `op_munion` (`!is_recursive(r)`).",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-window",
+      "support": "full",
+      "name": "Select pushdown below window functions on PARTITION BY keys",
+      "where": [
+        "sql/server/rel_optimize_sel.c:get_partition_by_key_columns",
+        "sql/server/rel_optimize_sel.c:filter_column_in_partition_by_columns",
+        "sql/server/rel_optimize_sel.c:rel_push_select_down"
+      ],
+      "summary": "Pushes filters referencing only the common `PARTITION BY` columns of all window/rank expressions below the window projection.",
+      "conditions": "Fires when every window function in the projection shares the filtered partition key.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM (SELECT dept, ROW_NUMBER() OVER (PARTITION BY dept ORDER BY sal DESC) rn FROM emp) t WHERE dept = 10;\n-- after\n-- filter dept = 10 pushed below ROW_NUMBER() OVER (...)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-scan",
+      "support": "full",
+      "name": "MAL select pushdown into storage scans & file loaders",
+      "where": [
+        "monetdb5/optimizer/opt_pushselect.c:OPTpushselectImplementation",
+        "sql/server/rel_optimize_others.c:rel_push_select_into_loader_"
+      ],
+      "summary": "At MAL level, `opt_pushselect` pushes `algebra.select` directly onto `sql.bind` / `sql.delta` base column scans with candidate lists (including delete-vector filtering); at SQL level, `rel_push_select_into_loader_` pushes filters into external file/table loaders.",
+      "conditions": "Always runs in `default_pipe` and `push_topn_and_sample_down`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-cte",
+      "support": "partial",
+      "name": "Predicate pushdown into inlined/non-shared CTEs & views",
+      "where": [
+        "sql/server/rel_optimize_sel.c:rel_push_select_down"
+      ],
+      "summary": "Views and single-reference CTEs are merged into the relational tree and receive pushed predicates; multi-reference shared CTEs (`rel_is_ref(r)`) block predicate pushdown unless duplicated.",
+      "conditions": "Fires when CTE/view has `refcnt == 1`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pullup",
+      "support": "full",
+      "name": "Select pull-up for join reordering & post-stats optimization",
+      "where": [
+        "sql/server/rel_statistics.c:rel_push_select_up",
+        "sql/server/rel_optimize_join.c:remove_blocking_selects",
+        "sql/server/rel_unnest.c:djoin_push_up_select"
+      ],
+      "summary": "Pulls selections up past dependent joins during unnesting (`djoin_push_up_select`), removes blocking selects to expose multi-way joins (`remove_blocking_selects`), and runs `rel_push_select_up` in `final_optimization_loop`.",
+      "conditions": "Runs during unnesting, join ordering, and `final_optimization_loop`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.join-derive",
+      "support": "full",
+      "name": "Cross-join filter derivation & IS NOT NULL inference",
+      "where": [
+        "sql/server/rel_optimize_sel.c:rel_push_select_down",
+        "sql/server/rel_optimize_join.c:transitivity_rule"
+      ],
+      "summary": "Derives predicates across equi-join keys (duplicating single-table filters to the joined column via `try_duplicate_select` / equality propagation) and infers `IS NOT NULL` on non-semantic equi-join columns.",
+      "conditions": "Runs in `rel_push_select_down`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.reorder",
+      "support": "full",
+      "name": "Cost/selectivity-based predicate reordering",
+      "where": [
+        "sql/server/rel_statistics.c:rel_select_order",
+        "sql/server/rel_statistics.c:score_se",
+        "sql/server/rel_statistics.c:score_se_base"
+      ],
+      "summary": "Scores conjunctive predicates in `op_select` by operator type (equality, range, `IN`, `LIKE`), uniqueness, sortedness, hash index presence, column width, and statistics, sorting the cheapest/most selective filters first.",
+      "conditions": "Runs in `final_optimization_loop` after `get_statistics`.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM t WHERE notes LIKE '%foo%' AND id = 42;\n-- after (reordered by score_se)\n-- evaluates id = 42 (unique/equality) first, then LIKE on resulting candidate list",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.or-expansion",
+      "support": "full",
+      "name": "OR common-factor extraction (CSE across disjuncts)",
+      "where": [
+        "sql/server/rel_optimize_sel.c:exps_cse_dis",
+        "sql/server/rel_optimize_sel.c:merge_ors"
+      ],
+      "summary": "Extracts common conjuncts across `OR` branches (`(a AND b) OR (a AND c) => a AND (b OR c)`) in `exps_cse_dis`, enabling the factored predicate `a` to be pushed down independently.",
+      "conditions": "Fires in `rel_merge_select_rse` during `optimize_select_and_joins_bottomup`.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM t WHERE (a = 1 AND b = 2) OR (a = 1 AND c = 3);\n-- after\nSELECT * FROM t WHERE a = 1 AND (b = 2 OR c = 3);",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.prune",
+      "support": "full",
+      "name": "Column pruning & dead-code elimination",
+      "where": [
+        "sql/server/rel_optimize_others.c:rel_dce",
+        "sql/server/rel_optimize_others.c:rel_mark_used",
+        "sql/server/rel_optimize_others.c:rel_remove_unused",
+        "monetdb5/optimizer/opt_deadcode.c:OPTdeadcodeImplementation"
+      ],
+      "summary": "Marks only referenced expressions top-down (`rel_mark_used`) and strips unreferenced columns from base tables, projections, joins, and group-bys (`rel_remove_unused`), complemented by MAL dead-code elimination.",
+      "conditions": "Runs in every optimization cycle (`dce`) and three times in MAL `default_pipe`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.merge",
+      "support": "full",
+      "name": "Adjacent projection merging & identity removal",
+      "where": [
+        "sql/server/rel_optimize_proj.c:rel_merge_projects",
+        "sql/server/rel_optimize_proj.c:rel_push_project_up"
+      ],
+      "summary": "Merges stacked `op_project` nodes unless doing so duplicates expensive expressions (`exps_share_expensive_exp`), and removes trivial rename/identity projections.",
+      "conditions": "Runs in `merge_projects` and `push_project_up`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.late-mat",
+      "support": "full",
+      "name": "Universal candidate-list late materialization",
+      "where": [
+        "gdk/gdk_cand.c:canditer_init",
+        "monetdb5/optimizer/opt_pushselect.c:OPTpushselectImplementation",
+        "monetdb5/optimizer/opt_projectionpath.c:OPTprojectionpathImplementation",
+        "sql/server/rel_optimize_proj.c:rel_push_project_up"
+      ],
+      "summary": "MonetDB's headless BAT algebra natively implements late materialization: selections, joins, and Top-N pass compact OID candidate lists, and non-filter payload columns are only fetched via `algebra.projection`/`projectionpath` after all filters, joins, and limits.",
+      "conditions": "Intrinsic to MonetDB's BAT/MAL execution model; reinforced by `push_project_up` and `opt_pushselect`.",
+      "default": "always",
+      "example": "-- MAL sketch: filter on col_a produces candidate list C1; col_b fetched only for C1\nC1 := algebra.select(col_a, cand, 10, 20, true, true, false);\nX2 := algebra.projection(C1, col_b);",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.unused-cte",
+      "support": "full",
+      "name": "Unused CTE & dead subplan elimination",
+      "where": [
+        "sql/server/rel_optimize_others.c:rel_dce_refs",
+        "sql/server/rel_optimize_others.c:rel_dce"
+      ],
+      "summary": "Tracks reference counts and used expressions across shared CTE relations (`rel_dce_refs`), dropping unused CTE outputs and unreferenced CTE definitions.",
+      "conditions": "Runs during `dce` in the relational optimization loop.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.expr-pushdown",
+      "support": "full",
+      "name": "Expression & function pushdown below joins",
+      "where": [
+        "sql/server/rel_optimize_proj.c:rel_push_project_down",
+        "sql/server/rel_optimize_sel.c:rel_push_func_and_select_down",
+        "sql/server/rel_optimize_sel.c:push_func_into_join"
+      ],
+      "summary": "Pushes projections (`rel_push_project_down`) and single-side function evaluations (`push_func_into_join`) below joins so expressions are computed on the smaller/appropriate input side.",
+      "conditions": "Runs in `push_project_down` and `push_func_and_select_down`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.exists-semijoin",
+      "support": "full",
+      "name": "EXISTS / IN to semi-join unnesting",
+      "where": [
+        "sql/server/rel_unnest.c:rewrite_exists",
+        "sql/server/rel_unnest.c:rewrite_join2semi",
+        "sql/server/rel_unnest.c:exp_in_compare"
+      ],
+      "summary": "Rewrites `EXISTS (SELECT ...)` and `x IN (SELECT ...)` subqueries (both correlated and uncorrelated) into `op_semi` semi-joins.",
+      "conditions": "Runs during `rel_unnest` before relational optimization.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.id = a.id);\n-- after\n-- semijoin(a, b, a.id = b.id)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.corr-in-lateral",
+      "support": "full",
+      "name": "Correlated IN/ANY unnesting via dependent join",
+      "where": [
+        "sql/server/rel_unnest.c:rel_djoin_elim",
+        "sql/server/rel_unnest.c:exp_in_compare",
+        "sql/server/rel_unnest.c:unnest"
+      ],
+      "summary": "Lowers correlated `IN`/`ANY` subqueries to dependent joins (`op_semi`/`op_join` with free variables) and flattens them via general Neumann-Kemper unnesting (`rel_djoin_elim`).",
+      "conditions": "Runs in `rel_unnest`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.notexists-antijoin",
+      "support": "full",
+      "name": "NOT EXISTS to anti-join unnesting",
+      "where": [
+        "sql/server/rel_unnest.c:rewrite_exists"
+      ],
+      "summary": "Rewrites `NOT EXISTS (SELECT ...)` into `op_anti` anti-join.",
+      "conditions": "Runs during `rel_unnest`.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.id = a.id);\n-- after\n-- antijoin(a, b, a.id = b.id)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.notin-antijoin",
+      "support": "full",
+      "name": "NOT IN to null-aware anti-join / mark-join",
+      "where": [
+        "sql/server/rel_unnest.c:exp_in_compare",
+        "gdk/gdk_join.c:BATmarkjoin",
+        "gdk/gdk_join.c:leftjoin"
+      ],
+      "summary": "Rewrites `NOT IN (SELECT ...)` into `op_anti` (when null-safe) or null-aware `mark_join` (`BATmarkjoin` / `not_in=true` in `gdk_join.c`) preserving SQL 3-valued NULL semantics.",
+      "conditions": "Runs in `rel_unnest`; GDK executes `not_in` directly in `leftjoin` / `BATmarkjoin`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.scalar-decorrelate",
+      "support": "full",
+      "name": "Correlated scalar & aggregate subquery decorrelation (count-bug aware)",
+      "where": [
+        "sql/server/rel_unnest.c:rel_djoin_elim",
+        "sql/server/rel_unnest.c:rewrite_fix_count",
+        "sql/server/rel_unnest.c:unnest"
+      ],
+      "summary": "Decorrelates arbitrary correlated scalar and aggregate subqueries into `LEFT JOIN` + `GROUP BY` with explicit count-bug compensation (`rewrite_fix_count` converts NULL counts on empty groups to 0).",
+      "conditions": "Runs in `rel_unnest` for all correlated scalar subqueries.",
+      "default": "always",
+      "example": "-- before\nSELECT a.id, (SELECT COUNT(*) FROM b WHERE b.aid = a.id) FROM a;\n-- after\n-- leftjoin(a, groupby(b, [aid], [count(*)])) with coalesce(cnt, 0)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.lateral-decorrelate",
+      "support": "full",
+      "name": "General Neumann-Kemper dependent-join / LATERAL decorrelation",
+      "where": [
+        "sql/server/rel_unnest.c:rel_djoin_elim",
+        "sql/server/rel_unnest.c:rel_collect_non_trivial_dependent_joins",
+        "sql/server/rel_unnest.c:unnest"
+      ],
+      "summary": "Implements full Neumann-Kemper general unnesting: deduplicates outer free variables (`D`), pushes dependent joins down through selections, projections, joins, group-bys, and set-ops until eliminated.",
+      "conditions": "Always runs in `rel_unnest`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.uncorrelated-once",
+      "support": "full",
+      "name": "Uncorrelated subquery hoisting & single evaluation",
+      "where": [
+        "sql/server/rel_unnest.c:rel_simple_djoin_elim",
+        "sql/server/rel_optimize_others.c:rel_dedup_refs"
+      ],
+      "summary": "Detects subqueries with no outer free variables (`!rel_has_freevar`) and converts them into uncorrelated cross/semi joins or single-evaluation shared relations.",
+      "conditions": "Runs in `rel_unnest`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.cache",
+      "support": "none",
+      "name": "No per-parameter runtime correlated subquery cache",
+      "where": [],
+      "summary": "MonetDB eliminates correlated subqueries at compile time via general unnesting (`rel_unnest.c`) rather than caching correlated subquery results per parameter at runtime.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.magic-decorrelate",
+      "support": "full",
+      "name": "Magic-set distinct-outer-domain pushdown in unnesting",
+      "where": [
+        "sql/server/rel_unnest.c:rel_djoin_elim",
+        "sql/server/rel_unnest.c:add_outers"
+      ],
+      "summary": "During general dependent-join elimination (`rel_djoin_elim`), extracts the distinct projection of outer correlation variables (`D = DISTINCT(freevars)`) and joins it into the inner subquery\u2014equivalent to magic-set decorrelation.",
+      "conditions": "Runs for non-trivial dependent joins in `rel_unnest`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.any-all",
+      "support": "full",
+      "name": "ANY / ALL quantified comparison unnesting",
+      "where": [
+        "sql/server/rel_unnest.c:rewrite_compare_exps",
+        "sql/server/rel_unnest.c:exp_in_compare"
+      ],
+      "summary": "Rewrites `x op ANY (SELECT ...)` and `x op ALL (SELECT ...)` into semi-joins, anti-joins, or `MIN`/`MAX` aggregate joins depending on operator and nullability.",
+      "conditions": "Runs in `rel_unnest`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.exists-limit",
+      "support": "partial",
+      "name": "Strip redundant projections/distinct inside EXISTS",
+      "where": [
+        "sql/server/rel_unnest.c:rewrite_exists",
+        "sql/server/rel_optimize_sel.c:rel_optimize_semi_and_anti"
+      ],
+      "summary": "Converts `EXISTS` to `op_semi` (which short-circuits at first match in `gdk_join.c:leftjoin` with `semi=true`) and strips unused columns from the inner branch via `rel_dce`.",
+      "conditions": "Runs in `rel_unnest`, `dce`, and GDK `BATsemijoin`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.count-gt-zero-to-exists",
+      "support": "partial",
+      "name": "COUNT(*) > 0 rewrite in physical optimizer",
+      "where": [
+        "sql/backends/monet5/rel_physical.c:rel_count_gt_zero",
+        "sql/server/rel_optimize_sel.c:rel_select_leftgroup_2_semi"
+      ],
+      "summary": "`rel_select_leftgroup_2_semi` converts `LEFT JOIN` + `GROUP BY` + `HAVING COUNT(*) > 0` patterns into semi-joins; `rel_physical.c:rel_count_gt_zero` handles group count guards in pipeline mode.",
+      "conditions": "Fires in `optimize_select_and_joins_topdown` (`rel_select_leftgroup_2_semi`).",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.view",
+      "support": "full",
+      "name": "View & derived-table merging",
+      "where": [
+        "sql/server/rel_select.c:rel_named_table_function",
+        "sql/server/rel_optimize_proj.c:rel_merge_projects"
+      ],
+      "summary": "Views are expanded inline into the relational algebra tree during SQL-to-rel binding, and derived tables are merged directly with outer projections and selections.",
+      "conditions": "Always expanded during binding and simplified in `rel_optimizer`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.cte-inline",
+      "support": "partial",
+      "name": "CTE reference sharing vs inlining",
+      "where": [
+        "sql/server/rel_select.c:rel_with_query",
+        "sql/server/rel_optimize_others.c:rel_dedup_refs"
+      ],
+      "summary": "Non-recursive CTEs referenced once are naturally inlined; multi-reference CTEs are represented as shared `sql_rel` DAG nodes (`refcnt > 1`) and materialized once in MAL unless rewritten.",
+      "conditions": "Ref-count driven; no explicit `MATERIALIZED`/`NOT MATERIALIZED` cost heuristic.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.setop-flatten",
+      "support": "full",
+      "name": "Nested UNION / munion flattening",
+      "where": [
+        "sql/server/rel_optimize_proj.c:rel_merge_munion",
+        "sql/server/rel_optimize_proj.c:rel_merge_unions"
+      ],
+      "summary": "Flattens nested binary and n-ary `UNION ALL` (`op_munion`) trees into a single flat n-ary `op_munion` node.",
+      "conditions": "Runs in `optimize_unions_bottomup` and `optimize_unions_topdown`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.cte-reuse",
+      "support": "full",
+      "name": "Shared DAG evaluation of multi-reference CTEs",
+      "where": [
+        "sql/backends/monet5/rel_bin.c:refs_find_rel",
+        "sql/server/rel_optimize_others.c:rel_dedup_refs"
+      ],
+      "summary": "Multi-reference CTEs share a single `sql_rel` pointer (`rel->ref.refcnt > 1`), and `rel_bin.c` caches the generated MAL statements in `refs` (`refs_find_rel`) so the CTE executes once and its BATs are reused.",
+      "conditions": "Automatic whenever a CTE is referenced more than once.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.elim-fk",
+      "support": "full",
+      "name": "Foreign-key join elimination (projection & COUNT)",
+      "where": [
+        "sql/server/rel_optimize_sel.c:rel_simplify_fk_joins",
+        "sql/server/rel_optimize_sel.c:rel_simplify_project_fk_join",
+        "sql/server/rel_optimize_sel.c:rel_simplify_count_fk_join"
+      ],
+      "summary": "Eliminates an inner join on a non-null foreign key to a primary key when no columns from the PK table are needed (in `SELECT` projections or `COUNT(*)` / `GROUP BY` queries).",
+      "conditions": "Fires when join uses a declared FK\u2013PK constraint (`PROP_JOINIDX`), FK column is NOT NULL, and PK table has no extra filters or projected columns.",
+      "default": "always",
+      "example": "-- before (orders.cust_id NOT NULL REFERENCES customers.id)\nSELECT COUNT(*) FROM orders JOIN customers ON orders.cust_id = customers.id;\n-- after\nSELECT COUNT(*) FROM orders;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.elim-outer-unique",
+      "support": "partial",
+      "name": "Redundant outer join removal",
+      "where": [
+        "sql/server/rel_optimize_sel.c:rel_remove_redundant_join",
+        "sql/server/rel_optimize_sel.c:rel_simplify_project_fk_join"
+      ],
+      "summary": "Removes redundant left/outer joins when inner side is unused and guaranteed unique (e.g., via PK/unique key or self-join on unique key).",
+      "conditions": "Fires in `remove_redundant_join` and `rel_simplify_fk_joins`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.elim-self",
+      "support": "full",
+      "name": "Self-join elimination on unique/key columns",
+      "where": [
+        "sql/server/rel_optimize_sel.c:rel_remove_redundant_join",
+        "sql/server/rel_optimize_sel.c:rel_remove_redundant_join_"
+      ],
+      "summary": "Detects inner or left self-joins of the same base table on equal unique/primary-key columns and eliminates the redundant table scan and join.",
+      "conditions": "Fires in `remove_redundant_join` when both sides reference the same table and join on unique key(s).",
+      "default": "always",
+      "example": "-- before (id is PRIMARY KEY)\nSELECT a.x, b.y FROM t a JOIN t b ON a.id = b.id;\n-- after\nSELECT t.x, t.y FROM t;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.outer-to-inner",
+      "support": "full",
+      "name": "Outer join to inner join via null-rejecting predicates",
+      "where": [
+        "sql/server/rel_optimize_sel.c:rel_out2inner",
+        "sql/server/rel_optimize_sel.c:rel_outer2inner",
+        "sql/server/rel_optimize_sel.c:out2inner"
+      ],
+      "summary": "Converts `LEFT`/`RIGHT`/`FULL OUTER` joins to `INNER` (or `FULL` to `LEFT`/`RIGHT`) when an upper `SELECT` or `JOIN` predicate rejects NULLs from the nullable side.",
+      "conditions": "Runs in `optimize_joins`.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM a LEFT JOIN b ON a.id = b.id WHERE b.val > 10;\n-- after\nSELECT * FROM a INNER JOIN b ON a.id = b.id WHERE b.val > 10;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.full-to-left",
+      "support": "full",
+      "name": "FULL OUTER join to LEFT/RIGHT/INNER simplification",
+      "where": [
+        "sql/server/rel_optimize_sel.c:rel_outer2inner",
+        "sql/server/rel_optimize_sel.c:out2inner"
+      ],
+      "summary": "Downgrades `FULL OUTER JOIN` to `LEFT OUTER JOIN` if the left side is null-rejected, to `RIGHT OUTER JOIN` if the right side is null-rejected, or to `INNER JOIN` if both sides are null-rejected.",
+      "conditions": "Runs in `optimize_joins`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.semi-reduce",
+      "support": "full",
+      "name": "Inner join to semi-join reduction & semi-join pushdown",
+      "where": [
+        "sql/server/rel_optimize_sel.c:rel_join2semijoin",
+        "sql/server/rel_optimize_sel.c:rel_rewrite_semijoin",
+        "sql/server/rel_optimize_sel.c:rel_push_semijoin_down_or_up"
+      ],
+      "summary": "Rewrites `JOIN` to `SEMI JOIN` when only existence from the right side is required (e.g., under `DISTINCT` or when right key is unique and unused), simplifies `semijoin(A, join(A, B)) -> semijoin(A, B)`, and pushes semi-joins down through joins.",
+      "conditions": "Runs in `optimize_semi_and_anti` and post-ordering `joins` pass.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.empty-prune",
+      "support": "full",
+      "name": "Empty-relation propagation in SQL & MAL",
+      "where": [
+        "sql/server/rel_rewriter.c:rewrite_simplify",
+        "monetdb5/optimizer/opt_emptybind.c:OPTemptybindImplementation"
+      ],
+      "summary": "Eliminates inner joins with a provably `FALSE` condition at the SQL level (`rewrite_simplify`), and `opt_emptybind` propagates empty persistent BATs through projections, selects, joins, and aggregations in MAL.",
+      "conditions": "Runs in `optimize_select_and_joins_bottomup` and MAL `opt_emptybind`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.cross-to-inner",
+      "support": "full",
+      "name": "Cartesian product to inner join via predicate pushdown",
+      "where": [
+        "sql/server/rel_optimize_sel.c:rel_push_select_down",
+        "sql/server/rel_optimize_join.c:order_joins"
+      ],
+      "summary": "Pushes join predicates from `WHERE` down into `op_join` with empty `exps` (cross-products), turning them into equi/theta inner joins prior to join ordering.",
+      "conditions": "Runs in `optimize_select_and_joins_bottomup` and `join_order`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.redundant-distinct",
+      "support": "full",
+      "name": "Uniqueness-aware DISTINCT elimination around joins",
+      "where": [
+        "sql/server/rel_optimize_proj.c:rel_distinct_project2groupby",
+        "sql/server/rel_optimize_sel.c:rel_join2semijoin",
+        "sql/server/rel_statistics.c:rel_groupby_order"
+      ],
+      "summary": "Propagates column uniqueness (`PROP_HASHCOL`, `e->unique`, `tkey`) across joins and removes redundant `DISTINCT` / `GROUP BY` when output keys are already unique.",
+      "conditions": "Runs in `distinct_project2groupby` and `final_optimization_loop`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.dp",
+      "support": "none",
+      "name": "No dynamic programming join enumeration",
+      "where": [
+        "sql/server/rel_optimize_join.c:order_joins",
+        "sql/server/rel_optimize_join.c:order_joins_bushy"
+      ],
+      "summary": "MonetDB uses greedy join ordering (`order_joins` and `order_joins_bushy`) rather than DPsize/DPccp/DPhyp exhaustive dynamic programming.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.greedy",
+      "support": "full",
+      "name": "Two-phase greedy join ordering (heuristic + stats-based)",
+      "where": [
+        "sql/server/rel_optimize_join.c:order_joins",
+        "sql/server/rel_optimize_join.c:order_join_expressions",
+        "sql/server/rel_optimize_join.c:rel_join_order",
+        "sql/server/rel_optimize_join.c:rel_join_order2"
+      ],
+      "summary": "Flattens inner-join subtrees into relation and predicate lists, scores predicates by selectivity/uniqueness/FK/row-count (`order_join_expressions`), and greedily builds the join tree\u2014first heuristically (`join_order`) and again after gathering table statistics (`join_order2`).",
+      "conditions": "Runs in `pre_sql_optimizers` (`join_order`) and `post_sql_optimizers` (`join_order2`).",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.genetic",
+      "support": "none",
+      "name": "No genetic/randomized join search",
+      "where": [],
+      "summary": "MonetDB's greedy join orderer scales directly to large join counts (with a list fallback above 64 relations in `order_joins`) without a genetic search fallback.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.outer-reorder",
+      "support": "partial",
+      "name": "Join pushdown through outer joins & semi-join reordering",
+      "where": [
+        "sql/server/rel_optimize_sel.c:rel_push_join_down_outer",
+        "sql/server/rel_optimize_sel.c:rel_push_semijoin_down_or_up"
+      ],
+      "summary": "Pushes inner joins below outer joins (`rel_push_join_down_outer`) and reorders semi-joins across inner joins (`rel_push_semijoin_down_or_up`), though full general outer-join associativity enumeration is not performed.",
+      "conditions": "Runs in `optimize_joins` and `optimize_semi_and_anti`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.bushy",
+      "support": "partial",
+      "name": "Greedy bushy join ordering in pipeline mode",
+      "where": [
+        "sql/server/rel_optimize_join.c:order_joins_bushy",
+        "sql/server/rel_optimize_join.c:reorder_join"
+      ],
+      "summary": "`order_joins_bushy` greedily picks the lowest-cost join pair among all active relations to construct bushy join trees; enabled when `pipeline_mode` is active (classic mode uses left-deep `order_joins`).",
+      "conditions": "Gated on `MT_thread_get_qry_ctx()->pipeline_mode`.",
+      "default": "config: pipeline_mode (off by default)",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.cardinality",
+      "support": "full",
+      "name": "Statistics-driven cardinality estimation for join ordering",
+      "where": [
+        "sql/server/rel_statistics.c:rel_get_statistics",
+        "sql/server/rel_optimize_join.c:rel_estimate",
+        "sql/server/rel_optimize_join.c:rel_join_order2"
+      ],
+      "summary": "Uses table row counts (`PROP_COUNT`), distinct counts (`PROP_NUNIQUES` via HLL sketches / `ANALYZE`), min/max ranges, PK/FK constraints, and selectivity propagation to estimate intermediate sizes and guide `join_order2`.",
+      "conditions": "Runs in `post_sql_optimizers` (`get_statistics` -> `join_order2`).",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.hints",
+      "support": "none",
+      "name": "No SQL join-order optimizer hints",
+      "where": [],
+      "summary": "MonetDB does not support SQL inline join-order hints (such as `LEADING`/`STRAIGHT_JOIN`); users can only toggle global optimizer flags or MAL pipelines.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.join-algo",
+      "support": "full",
+      "name": "Dynamic runtime join algorithm selection in GDK",
+      "where": [
+        "gdk/gdk_join.c:leftjoin",
+        "gdk/gdk_join.c:BATjoin",
+        "gdk/gdk_join.c:mergejoin",
+        "gdk/gdk_join.c:hashjoin",
+        "gdk/gdk_join.c:selectjoin",
+        "gdk/gdk_join.c:fetchjoin",
+        "gdk/gdk_join.c:bitmaskjoin",
+        "gdk/gdk_join.c:vkeyjoin",
+        "gdk/gdk_join.c:BATbandjoin",
+        "gdk/gdk_join.c:BATrangejoin"
+      ],
+      "summary": "GDK dynamically selects among hash join, merge join (on sorted/revsorted/dense BATs), select join (1-row/constant left), fetch join (dense OID left + sorted right), bitmask join (dense semi/anti), shared-vheap `vkeyjoin`, band join, range join, and theta join at execution time.",
+      "conditions": "Chosen dynamically per BAT invocation based on sortedness, density, existing hash indexes, and `joincost()`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.build-side",
+      "support": "full",
+      "name": "Cost-based dynamic hash build-side swapping",
+      "where": [
+        "gdk/gdk_join.c:leftjoin",
+        "gdk/gdk_join.c:joincost",
+        "sql/backends/monet5/rel_physical.c:rel_buildhash"
+      ],
+      "summary": "In `gdk_join.c:leftjoin`, compares `rcost = joincost(ri, ...)` against `lcost = joincost(li, ...) + sort_cost` and dynamically swaps build/probe sides when hashing the left side is cheaper; in `pipeline_mode`, `rel_physical.c` chooses the smaller side for `op_buildhash`.",
+      "conditions": "Always active in GDK `leftjoin` (when `nil_on_miss`, `only_misses`, `not_in` are false).",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.right-semi-join",
+      "support": "full",
+      "name": "Dynamic Right Semi Join via swapped hash build",
+      "where": [
+        "gdk/gdk_join.c:leftjoin"
+      ],
+      "summary": "When `semi=true` and `lcost < rcost`, `gdk_join.c:leftjoin` deduplicates the right side (`BATunique` if not already unique), builds the hash table on the left (outer) side, probes with the right (inner) side, and sorts the resulting OIDs.",
+      "conditions": "Fires automatically in `gdk_join.c:leftjoin` when hashing the outer side is cheaper.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.runtime-filter",
+      "support": "partial",
+      "name": "Min/max range pruning on joins & candidate-list propagation",
+      "where": [
+        "gdk/gdk_join.c:leftjoin",
+        "gdk/gdk_select.c:BATselect"
+      ],
+      "summary": "Uses BAT min/max metadata to short-circuit non-overlapping joins/selections and propagates candidate lists, but does not push dynamic Bloom filters from hash-join build tables down to probe-side scans.",
+      "conditions": "Min/max short-circuiting is automatic when BAT min/max properties are present.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.partitionwise",
+      "support": "full",
+      "name": "Partition-wise joins & aggregations via Mitosis/Mergetable & MergeTables",
+      "where": [
+        "monetdb5/optimizer/opt_mitosis.c:OPTmitosisImplementation",
+        "monetdb5/optimizer/opt_mergetable.c:OPTmergetableImplementation",
+        "sql/server/rel_optimize_proj.c:rel_push_join_down_munion"
+      ],
+      "summary": "Pushes joins and aggregations into `op_munion` (MergeTable) partitions in SQL (`rel_push_join_down_munion`, `rel_push_aggr_down`) and executes slice-partitioned selects, joins, and two-phase group-bys across Mitosis slices in `opt_mergetable`.",
+      "conditions": "Runs automatically in `default_pipe` (Mitosis/Mergetable) and for MergeTables.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.bka-mrr",
+      "support": "none",
+      "name": "No BKA / MRR disk-index batching",
+      "where": [],
+      "summary": "MonetDB operates on memory-mapped columnar BATs using sequential scans, hash tables, and OID projection chains rather than B-tree index nested-loop BKA/MRR.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.memoize",
+      "support": "none",
+      "name": "No Memoize operator",
+      "where": [],
+      "summary": "MonetDB does not use nested-loop parameterized inner caching (Memoize); joins use vectorized/BAT hash or merge algorithms.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.memoize-antijoin",
+      "support": "none",
+      "name": "No Memoize for anti-joins",
+      "where": [],
+      "summary": "Anti-joins execute via GDK `BATdiff`/`leftjoin(only_misses=true)` or `bitmaskjoin`, not parameterized Memoize.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.parallel",
+      "support": "full",
+      "name": "Mitosis + Dataflow multi-threaded execution & pipelined parallelism",
+      "where": [
+        "monetdb5/optimizer/opt_mitosis.c:OPTmitosisImplementation",
+        "monetdb5/optimizer/opt_dataflow.c:OPTdataflowImplementation",
+        "sql/backends/monet5/bin_partition_by_slice.c"
+      ],
+      "summary": "Automatically slices large tables into up to 128 horizontal partitions (`opt_mitosis`) and executes independent MAL instructions concurrently on a worker thread pool via `language.dataflow()` (`opt_dataflow`); `pipeline_mode` adds partitioned push-based pipelines.",
+      "conditions": "Enabled by default in `default_pipe` for tables >= `MIN_PART_SIZE` (100,000 rows).",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.adaptive",
+      "support": "partial",
+      "name": "Runtime BAT-property-driven operator selection & adaptive indexing",
+      "where": [
+        "gdk/gdk_join.c:leftjoin",
+        "gdk/gdk_select.c:BATselect",
+        "gdk/gdk_group.c:BATgroup_internal",
+        "gdk/gdk_batop.c:BATsort"
+      ],
+      "summary": "Every GDK operator (`BATselect`, `BATjoin`, `BATgroup`, `BATsort`) inspects live runtime BAT properties (actual cardinalities, sortedness, uniqueness, existing hash/order indexes) to pick the best algorithm and builds hash/order indexes on demand; does not re-plan SQL join order mid-query.",
+      "conditions": "Always active at the GDK execution layer.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.vectorize",
+      "support": "partial",
+      "name": "Column-at-a-time tight-loop BAT kernels (no JIT codegen)",
+      "where": [
+        "gdk/gdk_calc.c",
+        "gdk/gdk_select.c",
+        "gdk/gdk_aggr.c",
+        "sql/backends/monet5/rel_physical.c:rel_pipeline"
+      ],
+      "summary": "Executes type-specialized tight C loops over contiguous column arrays (classic BAT-at-a-time or opt-in pipelined `pipeline_mode` chunks); does not perform LLVM/JIT query compilation.",
+      "conditions": "Intrinsic to GDK; `pipeline_mode` is opt-in.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.factorized-rows",
+      "support": "none",
+      "name": "No factorized join representation",
+      "where": [],
+      "summary": "Join outputs are represented as aligned OID pairs `(r1, r2)` referencing left/right BATs (late materialization) rather than factorized tree-structured tuples.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.distribution",
+      "support": "partial",
+      "name": "Remote & replica table pushdown",
+      "where": [
+        "sql/server/rel_distribute.c:rel_rewrite_remote",
+        "sql/server/rel_distribute.c:rel_rewrite_replica",
+        "monetdb5/optimizer/opt_remoteQueries.c:OPTremoteQueriesImplementation"
+      ],
+      "summary": "Pushes selections, projections, aggregations, and co-located joins onto `REMOTE TABLE` nodes (`rel_rewrite_remote`) and selects local/available replicas for `REPLICA TABLE` (`rel_rewrite_replica`).",
+      "conditions": "Runs in `post_sql_optimizers` when remote or replica tables are present.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.eager",
+      "support": "full",
+      "name": "Eager group-by & count pushdown below joins",
+      "where": [
+        "sql/server/rel_optimize_proj.c:rel_push_groupby_down",
+        "sql/server/rel_optimize_proj.c:rel_push_count_down",
+        "sql/server/rel_optimize_proj.c:gen_push_groupby_down"
+      ],
+      "summary": "Pushes `GROUP BY` and `COUNT` aggregations below inner/outer joins when grouping keys and aggregate arguments originate from one join side, reducing join input cardinality.",
+      "conditions": "Runs in `optimize_projections`.",
+      "default": "always",
+      "example": "-- before\nSELECT b.k, SUM(a.v) FROM a JOIN b ON a.bid = b.id GROUP BY b.k;\n-- after\n-- partial groupby(a, [bid], [sum(v)]) pushed below join with b",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.pullup",
+      "support": "partial",
+      "name": "Group-join fusion (`rel_groupjoin`)",
+      "where": [
+        "sql/server/rel_optimize_proj.c:rel_groupjoin",
+        "sql/server/rel_optimize_proj.c:rel_gengroupjoin"
+      ],
+      "summary": "Combines certain left-join + aggregation patterns into a fused `groupjoin` operator (`rel_groupjoin`), though general arbitrary aggregate pull-up above joins is not performed.",
+      "conditions": "Runs in `optimize_projections` when `value_based_opt` is enabled.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.two-phase",
+      "support": "full",
+      "name": "Two-phase local/global aggregation across partitions & MergeTables",
+      "where": [
+        "sql/server/rel_optimize_proj.c:rel_push_aggr_down",
+        "sql/server/rel_optimize_proj.c:rel_push_aggr_down_n_arry",
+        "monetdb5/optimizer/opt_mergetable.c:mat_group_aggr"
+      ],
+      "summary": "Splits `SUM`, `COUNT`, `MIN`, `MAX` into per-partition partial aggregates and a global final aggregate both across `op_munion` MergeTables (`rel_push_aggr_down`) and across Mitosis slices (`opt_mergetable`).",
+      "conditions": "Runs in `optimize_projections` (classic mode) and `opt_mergetable`.",
+      "default": "always",
+      "example": "-- before (on MergeTable / Mitosis slices p1..pn)\nSELECT k, SUM(v), COUNT(*) FROM mt GROUP BY k;\n-- after\n-- per-slice partial SUM/COUNT -> mat.pack -> global SUM(partial_sum), SUM(partial_cnt)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-split",
+      "support": "full",
+      "name": "DISTINCT aggregate splitting & unique-column DISTINCT removal",
+      "where": [
+        "sql/server/rel_optimize_proj.c:rel_groupby_distinct",
+        "sql/server/rel_optimize_proj.c:rel_groupby_distinct2",
+        "sql/server/rel_optimize_proj.c:rel_distinct_aggregate_on_unique_values"
+      ],
+      "summary": "Rewrites `SELECT agg(DISTINCT x) ... GROUP BY g` into a two-stage `GROUP BY g, x` followed by `GROUP BY g` (`rel_groupby_distinct`), and drops `DISTINCT` when the input column is already unique (`rel_distinct_aggregate_on_unique_values`).",
+      "conditions": "Runs in `optimize_projections`.",
+      "default": "always",
+      "example": "-- before\nSELECT dept, COUNT(DISTINCT emp_id) FROM sales GROUP BY dept;\n-- after\nSELECT dept, COUNT(emp_id) FROM (SELECT dept, emp_id FROM sales GROUP BY dept, emp_id) t GROUP BY dept;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-reduce",
+      "support": "full",
+      "name": "Redundant GROUP BY key removal via functional dependencies & keys",
+      "where": [
+        "sql/server/rel_optimize_proj.c:rel_reduce_groupby_exps",
+        "sql/server/rel_optimize_proj.c:rel_simplify_groupby_columns"
+      ],
+      "summary": "Removes grouping keys functionally determined by a primary/unique key in the `GROUP BY` list (`rel_reduce_groupby_exps`) and simplifies duplicate/constant grouping columns (`rel_simplify_groupby_columns`).",
+      "conditions": "Runs in `optimize_projections`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-elim",
+      "support": "full",
+      "name": "Eliminate GROUP BY / DISTINCT on already-unique inputs",
+      "where": [
+        "sql/server/rel_statistics.c:rel_groupby_order",
+        "gdk/gdk_group.c:BATgroup_internal"
+      ],
+      "summary": "Converts a `GROUP BY` with no aggregates on unique columns directly into a plain `op_project` (`rel_groupby_order`); at runtime, `BATgroup_internal` short-circuits unique inputs (`bi.key`) in O(1) via `BATdense`.",
+      "conditions": "Runs in `final_optimization_loop` and GDK `BATgroup_internal`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.minmax-index",
+      "support": "full",
+      "name": "O(1) COUNT(*) from storage & O(1) MIN/MAX from BAT metadata/order",
+      "where": [
+        "sql/server/rel_optimize_proj.c:rel_basecount",
+        "sql/server/rel_optimize_proj.c:rel_simplify_count",
+        "gdk/gdk_aggr.c:BATmin_skipnil",
+        "gdk/gdk_aggr.c:BATmax_skipnil"
+      ],
+      "summary": "`rel_basecount` rewrites `SELECT COUNT(*) FROM t` into a direct `cnt(t)` storage metadata lookup; `BATmin_skipnil`/`BATmax_skipnil` return in O(1) when `tminpos`/`tmaxpos` is cached or when the BAT is sorted/revsorted.",
+      "conditions": "Fires for unfiltered base-table `COUNT(*)` (`value_based_opt`) and any `MIN`/`MAX` with BAT metadata.",
+      "default": "always",
+      "example": "-- before\nSELECT COUNT(*) FROM big_table;\n-- after (rel_basecount)\n-- direct storage count_col() metadata lookup (no column scan)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.reuse",
+      "support": "full",
+      "name": "Duplicate aggregate merging & unused aggregate pruning",
+      "where": [
+        "sql/server/rel_optimize_proj.c:rel_groupby_cse",
+        "sql/server/rel_optimize_others.c:rel_dce",
+        "sql/server/rel_optimize_proj.c:rel_remove_const_aggr"
+      ],
+      "summary": "Deduplicates identical aggregate expressions within `op_groupby` (`rel_groupby_cse`), folds constant aggregates (`rel_remove_const_aggr`), and strips unused aggregates in `rel_dce`.",
+      "conditions": "Runs in `optimize_projections` and `dce`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-to-groupby",
+      "support": "full",
+      "name": "SELECT DISTINCT to GROUP BY conversion",
+      "where": [
+        "sql/server/rel_optimize_proj.c:rel_distinct_project2groupby",
+        "sql/server/rel_optimize_proj.c:rel_distinct_project2groupby_"
+      ],
+      "summary": "Converts `SELECT DISTINCT cols` (and `UNION` distinct) into `op_groupby` over `cols` so it benefits from grouping optimizations, key reduction, and key reordering.",
+      "conditions": "Runs in `distinct_project2groupby`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.grouping-sets",
+      "support": "full",
+      "name": "GROUPING SETS / ROLLUP / CUBE expansion",
+      "where": [
+        "sql/server/rel_select.c:rel_groupings"
+      ],
+      "summary": "Expands `GROUPING SETS`, `ROLLUP`, and `CUBE` into an n-ary `op_munion` of `op_groupby` relations over a shared input reference (`refcnt > 1`), allowing the base input to be scanned once.",
+      "conditions": "Runs during SQL-to-rel translation in `rel_select.c`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.filter-extract",
+      "support": "partial",
+      "name": "Aggregate FILTER clause lowering",
+      "where": [
+        "sql/server/rel_select.c:rel_aggr",
+        "sql/backends/monet5/rel_bin.c:exp_bin"
+      ],
+      "summary": "Lowers SQL `agg(x) FILTER (WHERE cond)` by passing a filtered candidate list or conditional expression into the aggregate; does not automatically merge multiple filtered aggregates into a single conditional pass beyond shared input scans.",
+      "conditions": "Supported natively in SQL parser/binder and MAL codegen.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.streaming",
+      "support": "full",
+      "name": "Sorted/streaming linear-scan grouping in GDK",
+      "where": [
+        "gdk/gdk_group.c:BATgroup_internal"
+      ],
+      "summary": "When the grouping column BAT is already sorted or reverse-sorted (`bi.sorted || bi.revsorted`), `BATgroup_internal` performs a single linear streaming pass comparing adjacent values without building a hash table.",
+      "conditions": "Automatically triggered at runtime in `gdk_group.c` whenever input BAT is ordered.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-reorder",
+      "support": "full",
+      "name": "Cost/property-based GROUP BY key reordering",
+      "where": [
+        "sql/server/rel_statistics.c:rel_groupby_order",
+        "sql/server/rel_statistics.c:score_gbe"
+      ],
+      "summary": "Reorders multi-column `GROUP BY` keys by a heuristic score prioritizing constants (+1000), unique columns (+700), sorted columns (+500), hash-indexed columns (+200), and narrower types/shorter strings so earlier `group.group` steps minimize work for `group.subgroup`.",
+      "conditions": "Runs in `final_optimization_loop` for `GROUP BY` with > 1 key.",
+      "default": "always",
+      "example": "-- before\nSELECT long_str, int_pk_prefix FROM t GROUP BY long_str, int_pk_prefix;\n-- after (score_gbe)\n-- groups by int_pk_prefix first (narrow/sorted/high-score), then subgroup on long_str",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-reorder",
+      "support": "full",
+      "name": "SELECT DISTINCT key reordering via GROUP BY conversion",
+      "where": [
+        "sql/server/rel_optimize_proj.c:rel_distinct_project2groupby",
+        "sql/server/rel_statistics.c:rel_groupby_order"
+      ],
+      "summary": "Because `SELECT DISTINCT` is rewritten to `op_groupby` (`rel_distinct_project2groupby`), its keys are automatically reordered by `rel_groupby_order` to group on cheapest/sorted/unique columns first.",
+      "conditions": "Runs via `distinct_project2groupby` + `final_optimization_loop`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.const-keys",
+      "support": "full",
+      "name": "Constant grouping key & constant aggregate removal",
+      "where": [
+        "sql/server/rel_optimize_proj.c:rel_simplify_groupby_columns",
+        "sql/server/rel_optimize_proj.c:rel_remove_const_aggr"
+      ],
+      "summary": "Removes constant expressions from `GROUP BY` key lists (`rel_simplify_groupby_columns`) and simplifies aggregates over constants (`rel_remove_const_aggr`, `rel_simplify_sum`).",
+      "conditions": "Runs in `optimize_projections`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.elim",
+      "support": "full",
+      "name": "Sort elimination via BAT sortedness & Order Index reuse",
+      "where": [
+        "gdk/gdk_batop.c:BATsort",
+        "gdk/gdk_orderidx.c:BATcheckorderidx"
+      ],
+      "summary": "`BATsort` checks `BATtordered(b)` / `BATtrevordered(b)` to return immediately in O(1) when already sorted, and reuses an existing `torderidx` (Order Index) in O(N) memcpy instead of re-sorting.",
+      "conditions": "Automatic at runtime in `gdk_batop.c:BATsort`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.limit-pushdown",
+      "support": "full",
+      "name": "Top-N / LIMIT / OFFSET & SAMPLE pushdown",
+      "where": [
+        "sql/server/rel_optimize_others.c:rel_push_topn_and_sample_down_",
+        "sql/backends/monet5/rel_physical.c:rel_push_down_topn"
+      ],
+      "summary": "Pushes `op_topn` (LIMIT/OFFSET) and `op_sample` through projections, `UNION ALL` (`op_munion`), outer joins (onto the preserved side), and safe window functions (`topn_safe_analytic_exp`).",
+      "conditions": "Runs in `push_topn_and_sample_down` and `rel_physical`.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM (SELECT * FROM a UNION ALL SELECT * FROM b) u LIMIT 10;\n-- after\nSELECT * FROM ((SELECT * FROM a LIMIT 10) UNION ALL (SELECT * FROM b LIMIT 10)) u LIMIT 10;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.topn",
+      "support": "full",
+      "name": "ORDER BY + LIMIT to heap-based First-N operator",
+      "where": [
+        "gdk/gdk_firstn.c:BATfirstn",
+        "gdk/gdk_firstn.c:BATgroupedfirstn",
+        "sql/backends/monet5/rel_bin.c:sub_topn",
+        "monetdb5/optimizer/opt_mergetable.c:mat_topn"
+      ],
+      "summary": "Compiles `ORDER BY ... LIMIT N` into `algebra.firstn` (`gdk_firstn.c`), using an O(M log N) binary heap without sorting the entire column, supporting multi-column tie groups (`BATfirstn_grouped_with_groups`) and parallel partition-wise Top-N in `opt_mergetable`.",
+      "conditions": "Fires whenever `op_topn` sits atop an ordered `op_project`.",
+      "default": "always",
+      "example": "-- before\nSELECT a, b FROM t ORDER BY a DESC LIMIT 10;\n-- after (MAL)\n-- algebra.firstn(col_a, cand, nil, 10, false, ...) -> O(N log 10) heap",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.incremental",
+      "support": "partial",
+      "name": "Sub-sort on pre-grouped/ordered prefix",
+      "where": [
+        "gdk/gdk_batop.c:BATsort",
+        "gdk/gdk_firstn.c:BATfirstn_grouped_with_groups"
+      ],
+      "summary": "Multi-column `ORDER BY a, b` sorts column `a` producing group IDs `g` and then calls `BATsort(b, order, g)` which only sorts within each tie group of `a` (and `BATfirstn` refines ties only for the top-N groups).",
+      "conditions": "Always used for multi-key `ORDER BY` and `ORDER BY ... LIMIT`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.subquery-drop",
+      "support": "full",
+      "name": "Drop ineffective ORDER BY in subqueries & derived tables",
+      "where": [
+        "sql/server/rel_optimize_proj.c:rel_push_project_up_",
+        "sql/server/rel_optimize_others.c:rel_dce"
+      ],
+      "summary": "Strips `r` (ORDER BY expressions) from inner `op_project` nodes when not paired with `op_topn`/`op_sample` and when upper operators do not preserve or observe order.",
+      "conditions": "Runs during relational optimization.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.key-reduce",
+      "support": "partial",
+      "name": "Constant & duplicate sort-key elimination",
+      "where": [
+        "sql/server/rel_optimize_proj.c:rel_project_cse",
+        "gdk/gdk_batop.c:BATsort"
+      ],
+      "summary": "Eliminates duplicate sort expressions and skips sorting on constant/1-value BATs (`bi.sorted && bi.revsorted`) or unique prefix groups (`g->tkey`) in `BATsort`.",
+      "conditions": "Runs in SQL projection optimization and GDK `BATsort`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.union-distinct",
+      "support": "partial",
+      "name": "UNION distinct to GROUP BY + uniqueness elimination",
+      "where": [
+        "sql/server/rel_optimize_proj.c:rel_distinct_project2groupby_",
+        "sql/server/rel_statistics.c:rel_groupby_order"
+      ],
+      "summary": "Rewrites `UNION` (`op_munion` with `need_distinct`) to `op_groupby` over `UNION ALL`; does not statically prove disjointness of arbitrary union branches to skip dedup unless input is already marked unique.",
+      "conditions": "Runs in `distinct_project2groupby`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.intersect-except-join",
+      "support": "full",
+      "name": "INTERSECT / EXCEPT execution via semi/anti-join & GDK set ops",
+      "where": [
+        "sql/backends/monet5/rel_bin.c:rel2bin_inter",
+        "sql/backends/monet5/rel_bin.c:rel2bin_except",
+        "gdk/gdk_join.c:BATintersect",
+        "gdk/gdk_join.c:BATdiff"
+      ],
+      "summary": "Compiles `INTERSECT` and `EXCEPT` into hash/merge semi-join (`BATintersect`) and anti-join (`BATdiff`) operations in GDK.",
+      "conditions": "Always used for `INTERSECT` and `EXCEPT`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.merge",
+      "support": "full",
+      "name": "Adjacent set-op merging & common filter/projection pushdown",
+      "where": [
+        "sql/server/rel_optimize_proj.c:rel_merge_munion",
+        "sql/server/rel_optimize_proj.c:rel_merge_unions",
+        "sql/server/rel_optimize_proj.c:rel_push_project_down_union"
+      ],
+      "summary": "Merges nested `op_munion` nodes into flat n-ary unions and pushes projections and joins through `op_munion` branches (`rel_push_project_down_union`, `rel_push_join_down_munion`).",
+      "conditions": "Runs in `optimize_unions_bottomup` and `optimize_unions_topdown`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.agg-pushdown",
+      "support": "full",
+      "name": "Aggregate, limit, and projection pushdown into UNION branches",
+      "where": [
+        "sql/server/rel_optimize_proj.c:rel_push_aggr_down_n_arry",
+        "sql/server/rel_optimize_proj.c:rel_push_project_down_union",
+        "sql/server/rel_optimize_others.c:rel_push_topn_and_sample_down_"
+      ],
+      "summary": "Pushes partial aggregations (`rel_push_aggr_down_n_arry`), projections (`rel_push_project_down_union`), and `LIMIT` (`rel_push_topn_and_sample_down_`) into every branch of `op_munion`.",
+      "conditions": "Runs in `optimize_projections`, `optimize_unions_topdown`, and `push_topn_and_sample_down`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.merge",
+      "support": "partial",
+      "name": "Shared partition/order grouping via MAL CSE",
+      "where": [
+        "monetdb5/optimizer/opt_commonTerms.c:OPTcommonTermsImplementation",
+        "sql/server/rel_select.c:rel_rankop"
+      ],
+      "summary": "Identical window `PARTITION BY` / `ORDER BY` sorting and grouping sub-expressions are automatically merged at the MAL layer by `opt_commonTerms` so multiple window functions with the same spec share one sort/partition pass.",
+      "conditions": "Automatic via `opt_commonTerms` when window specs match.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.topn",
+      "support": "none",
+      "name": "No ROW_NUMBER/RANK filter to Top-N dedup rewrite",
+      "where": [
+        "sql/server/rel_optimize_sel.c:rel_push_select_down"
+      ],
+      "summary": "MonetDB pushes `PARTITION BY` filters below window functions, but does not rewrite `WHERE ROW_NUMBER() OVER (...) <= k` into a partitioned heap Top-N operator.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.to-agg",
+      "support": "none",
+      "name": "No window-to-aggregate+join rewrite",
+      "where": [],
+      "summary": "Window functions are executed directly by GDK's analytic operators (`gdk/gdk_analytic_func.c`, `gdk_analytic_bounds.c`) without rewriting to aggregate+join.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.prune",
+      "support": "full",
+      "name": "Unused window function pruning",
+      "where": [
+        "sql/server/rel_optimize_others.c:rel_dce",
+        "sql/server/rel_optimize_others.c:rel_remove_unused"
+      ],
+      "summary": "Dead-code elimination (`rel_dce`) removes unreferenced window/rank expressions from `op_project` nodes.",
+      "conditions": "Runs in `dce`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.index-scan",
+      "support": "full",
+      "name": "On-demand hash index, Order Index, String Imprint & R-tree selection",
+      "where": [
+        "gdk/gdk_select.c:BATselect",
+        "gdk/gdk_select.c:hashselect",
+        "gdk/gdk_orderidx.c:BATorderidx",
+        "gdk/gdk_strimps.c:STRMPfilter",
+        "gdk/gdk_rtree.c:RTREEsearch",
+        "sql/server/rel_optimize_sel.c:rel_use_index"
+      ],
+      "summary": "GDK `BATselect` automatically chooses binary search (on sorted BATs or `OrderIdx`), on-demand persistent hash index lookup (`hashselect`), String Imprints (`STRMPfilter` for `LIKE`), or R-tree (`RTREEsearch` for spatial predicates); SQL `rel_use_index` rewrites multi-column hash-indexed lookups.",
+      "conditions": "Automatic in GDK based on BAT properties and index availability.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.index-only",
+      "support": "partial",
+      "name": "Columnar storage inherently avoids fetching unreferenced columns",
+      "where": [
+        "sql/server/rel_optimize_others.c:rel_dce"
+      ],
+      "summary": "Because MonetDB is a pure column store (each column is an independent BAT), queries only ever read referenced columns\u2014achieving index-only-like I/O savings natively, though without B-tree covering indexes.",
+      "conditions": "Intrinsic to columnar BAT storage.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.bitmap",
+      "support": "full",
+      "name": "Candidate-list & bitmask intersection/union/difference",
+      "where": [
+        "gdk/gdk_cand.c:BATintersectcand",
+        "gdk/gdk_cand.c:BATmergecand",
+        "gdk/gdk_cand.c:BATdiffcand",
+        "gdk/gdk_cand.c:BATmaskedcands"
+      ],
+      "summary": "Combines multiple index/scan results via sorted OID candidate-list and bitmask intersection (`BATintersectcand`), union (`BATmergecand`), and difference (`BATdiffcand`).",
+      "conditions": "Used whenever conjunctive/disjunctive predicates produce candidate lists.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.skip-scan",
+      "support": "none",
+      "name": "No B-tree loose/skip index scan",
+      "where": [],
+      "summary": "MonetDB does not use composite B-tree indexes, so B-tree skip-scan does not apply.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.icp",
+      "support": "full",
+      "name": "Storage-level predicate & candidate-list pushdown",
+      "where": [
+        "monetdb5/optimizer/opt_pushselect.c:OPTpushselectImplementation",
+        "gdk/gdk_select.c:BATselect"
+      ],
+      "summary": "`opt_pushselect` pushes `algebra.select` directly onto `sql.bind` / `sql.delta` base BATs so predicates evaluate directly on contiguous storage heaps with candidate-list filtering.",
+      "conditions": "Always runs in `default_pipe`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.partition-prune",
+      "support": "full",
+      "name": "Static range/list/min-max MergeTable partition pruning",
+      "where": [
+        "sql/server/rel_optimizer.c:merge_table_prune_and_unionize",
+        "sql/server/rel_optimizer.c:rel_merge_table_rewrite_"
+      ],
+      "summary": "Prunes `MERGE TABLE` partitions using declared `RANGE` bounds, `VALUES` lists, NULL-only flags, empty-table checks, and read-only column storage min/max ranges (`sql_trans_ranges`).",
+      "conditions": "Runs in `merge_table_rewrite` for `MERGE TABLE` queries with constant/range/IN predicates.",
+      "default": "always",
+      "example": "-- before (sales partitioned by RANGE ON year: p2023, p2024, p2025)\nSELECT * FROM sales WHERE year = 2025;\n-- after (merge_table_prune_and_unionize)\nSELECT * FROM p2025 WHERE year = 2025; -- p2023, p2024 pruned",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.zonemap",
+      "support": "full",
+      "name": "BAT-level & partition-level min/max pruning",
+      "where": [
+        "gdk/gdk_select.c:BATselect",
+        "sql/server/rel_optimizer.c:merge_table_prune_and_unionize",
+        "sql/server/rel_statistics.c:sql_column_get_statistics"
+      ],
+      "summary": "GDK `BATselect` checks `BATrange()` against each BAT's `tminpos`/`tmaxpos` to short-circuit out-of-range scans (`nothing, out of range`) or fully contained scans (`everything, nonil`) in O(1); `merge_table_prune_and_unionize` also prunes read-only partitions using storage min/max.",
+      "conditions": "Automatic when `tminpos`/`tmaxpos` or `ANALYZE` statistics exist.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.sample",
+      "support": "full",
+      "name": "TABLESAMPLE pushdown & GDK random sampling",
+      "where": [
+        "sql/server/rel_optimize_others.c:rel_push_topn_and_sample_down_",
+        "gdk/gdk_sample.c:BATsample"
+      ],
+      "summary": "Pushes `op_sample` (`SAMPLE n` / percentage) down through projections and outer joins and executes uniform random sampling directly on OID candidate lists via `BATsample`.",
+      "conditions": "Runs in `push_topn_and_sample_down`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.mv-rewrite",
+      "support": "none",
+      "name": "No automatic materialized view query rewriting",
+      "where": [],
+      "summary": "MonetDB does not support automatic query rewriting against materialized views or summary tables.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.subplan-reuse",
+      "support": "full",
+      "name": "MAL common-term elimination & shared CTE subplan reuse",
+      "where": [
+        "monetdb5/optimizer/opt_commonTerms.c:OPTcommonTermsImplementation",
+        "sql/backends/monet5/rel_bin.c:refs_find_rel",
+        "sql/server/rel_optimize_others.c:rel_dedup_refs"
+      ],
+      "summary": "`opt_commonTerms` detects and reuses identical MAL instructions (scans, selects, joins, group-bys) across the entire query plan; `refs_find_rel` reuses shared SQL CTE subplans.",
+      "conditions": "Always runs in `default_pipe` (except recursive plans).",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.result-cache",
+      "support": "none",
+      "name": "No query result cache",
+      "where": [],
+      "summary": "MonetDB caches compiled MAL plans in `sql_qc.c` (query cache) rather than caching query result sets (the historical Recycler module was removed in earlier versions).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.plan-cache",
+      "support": "full",
+      "name": "Compiled MAL plan cache (`sql_qc`)",
+      "where": [
+        "sql/server/sql_qc.c:qc_find",
+        "sql/server/sql_qc.c:qc_insert"
+      ],
+      "summary": "Caches compiled and optimized MAL plans per session for prepared statements and parameterized queries, invalidating on schema/transaction changes (`qc_restart`).",
+      "conditions": "Always active for `PREPARE`/`EXEC` and parameterized queries.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.partial",
+      "support": "none",
+      "name": "No continuous/batch partial materialization",
+      "where": [],
+      "summary": "Batch-only analytical engine; does not split queries between a continuous streaming engine and residual batch queries.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.semi-naive",
+      "support": "full",
+      "name": "Semi-naive delta evaluation of WITH RECURSIVE",
+      "where": [
+        "sql/backends/monet5/rel_bin.c:rel2bin_recursive_munion"
+      ],
+      "summary": "Evaluates `WITH RECURSIVE` queries using a MAL `barrier` loop (`rel2bin_recursive_munion`) that feeds only the newly produced delta rows into the next iteration until the delta is empty.",
+      "conditions": "Always used for `WITH RECURSIVE` queries (uses `recursive_pipe`).",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.pred-pushdown",
+      "support": "none",
+      "name": "No predicate pushdown into recursive CTEs",
+      "where": [
+        "sql/server/rel_optimize_sel.c:rel_push_select_down"
+      ],
+      "summary": "`rel_push_select_down` explicitly guards against pushing predicates into recursive unions (`!is_recursive(r)`).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.magic-sets",
+      "support": "none",
+      "name": "No magic-sets rewriting for recursive CTEs",
+      "where": [],
+      "summary": "MonetDB does not apply magic-sets seeding to recursive CTEs.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.reach",
+      "support": "none",
+      "name": "No reachability-specific rewrite",
+      "where": [],
+      "summary": "Recursive CTEs are evaluated via generic semi-naive relational fixpoint without reachability-specific rewrites.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.direction",
+      "support": "none",
+      "name": "No bidirectional recursion planning",
+      "where": [],
+      "summary": "Recursive CTEs always evaluate forward from the base-case anchor.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.unroll",
+      "support": "none",
+      "name": "No bounded recursion unrolling",
+      "where": [],
+      "summary": "Recursive CTEs always compile to a MAL fixpoint loop.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.cycle-elide",
+      "support": "none",
+      "name": "No cycle-detection elision",
+      "where": [],
+      "summary": "MonetDB does not implement SQL `CYCLE` clause elision analysis.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.using-key",
+      "support": "none",
+      "name": "No USING KEY / aggregated recursion",
+      "where": [],
+      "summary": "MonetDB does not support `USING KEY` keyed recursive CTEs.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.late-mat",
+      "support": "partial",
+      "name": "Late materialization inside recursive iterations via BATs",
+      "where": [
+        "sql/backends/monet5/rel_bin.c:rel2bin_recursive_munion"
+      ],
+      "summary": "Columnar BAT candidate lists are used inside each iteration, though recursive CTEs do not automatically split payload columns out of the fixpoint state.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.distinct",
+      "support": "partial",
+      "name": "UNION deduplication in recursive fixpoint",
+      "where": [
+        "sql/backends/monet5/rel_bin.c:rel2bin_recursive_munion"
+      ],
+      "summary": "Supports `UNION` (set-deduplicated) vs `UNION ALL` in `WITH RECURSIVE`, deduplicating delta against accumulated results when `need_distinct` is set, without automatically upgrading `UNION ALL` when outer `DISTINCT` is present.",
+      "conditions": "Applies when `UNION` (distinct) is written in the recursive CTE.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.anchor",
+      "support": "n/a",
+      "name": "N/A (relational columnar engine)",
+      "where": [],
+      "summary": "Not applicable \u2014 MonetDB is a relational columnar database without a native property-graph pattern planner.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.expand-order",
+      "support": "n/a",
+      "name": "N/A (relational columnar engine)",
+      "where": [],
+      "summary": "Not applicable \u2014 no native graph traversal planner.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.expand-into",
+      "support": "n/a",
+      "name": "N/A (relational columnar engine)",
+      "where": [],
+      "summary": "Not applicable \u2014 no native graph pattern matching.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.varlength-prune",
+      "support": "n/a",
+      "name": "N/A (relational columnar engine)",
+      "where": [],
+      "summary": "Not applicable \u2014 no native variable-length graph path operator.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.shortest-path",
+      "support": "n/a",
+      "name": "N/A (relational columnar engine)",
+      "where": [],
+      "summary": "Not applicable \u2014 no native shortest-path graph operator.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.label-infer",
+      "support": "n/a",
+      "name": "N/A (relational columnar engine)",
+      "where": [],
+      "summary": "Not applicable \u2014 no property-graph label schema.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.rel-uniqueness",
+      "support": "n/a",
+      "name": "N/A (relational columnar engine)",
+      "where": [],
+      "summary": "Not applicable \u2014 no graph trail/edge-isomorphism planner.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.count-store",
+      "support": "n/a",
+      "name": "N/A (relational columnar engine)",
+      "where": [],
+      "summary": "Not applicable \u2014 no graph label/relationship count store.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.optional-elim",
+      "support": "n/a",
+      "name": "N/A (relational columnar engine)",
+      "where": [],
+      "summary": "Not applicable \u2014 no Cypher OPTIONAL MATCH planner.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.eager",
+      "support": "n/a",
+      "name": "N/A (relational columnar engine)",
+      "where": [],
+      "summary": "Not applicable \u2014 no Cypher graph mutation eagerness analyzer.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.triadic",
+      "support": "n/a",
+      "name": "N/A (relational columnar engine)",
+      "where": [],
+      "summary": "Not applicable \u2014 no triadic graph closure operator.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.filter-into-expand",
+      "support": "n/a",
+      "name": "N/A (relational columnar engine)",
+      "where": [],
+      "summary": "Not applicable \u2014 no graph expand operator.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.matrix-traverse",
+      "support": "n/a",
+      "name": "N/A (relational columnar engine)",
+      "where": [],
+      "summary": "Not applicable \u2014 no GraphBLAS sparse-matrix graph traversal.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.or-leaf",
+      "support": "n/a",
+      "name": "N/A (relational columnar engine)",
+      "where": [],
+      "summary": "Not applicable \u2014 no graph label-OR index union planner.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.cartesian-to-join",
+      "support": "n/a",
+      "name": "N/A (relational columnar engine)",
+      "where": [],
+      "summary": "Not applicable \u2014 relational cartesian-to-join is covered under `join.cross-to-inner`.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.ordered",
+      "support": "n/a",
+      "name": "N/A (relational columnar engine)",
+      "where": [],
+      "summary": "Not applicable \u2014 no graph-pattern ordered traversal planner.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.cypher-to-sql",
+      "support": "n/a",
+      "name": "N/A (relational columnar engine)",
+      "where": [],
+      "summary": "Not applicable \u2014 no Cypher-to-SQL compiler.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.changelog-infer",
+      "support": "n/a",
+      "name": "N/A (batch columnar engine)",
+      "where": [],
+      "summary": "Not applicable \u2014 MonetDB is a batch analytical engine without continuous changelog streams.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.upsert-key",
+      "support": "n/a",
+      "name": "N/A (batch columnar engine)",
+      "where": [],
+      "summary": "Not applicable \u2014 no streaming upsert-key / ChangelogNormalize operator.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.minibatch",
+      "support": "n/a",
+      "name": "N/A (batch columnar engine)",
+      "where": [],
+      "summary": "Not applicable \u2014 no streaming mini-batch aggregation.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.local-global",
+      "support": "n/a",
+      "name": "N/A (batch columnar engine)",
+      "where": [],
+      "summary": "Not applicable \u2014 batch two-phase aggregation is covered under `agg.two-phase`.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.split-distinct",
+      "support": "n/a",
+      "name": "N/A (batch columnar engine)",
+      "where": [],
+      "summary": "Not applicable \u2014 batch distinct splitting is covered under `agg.distinct-split`.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.window-agg",
+      "support": "n/a",
+      "name": "N/A (batch columnar engine)",
+      "where": [],
+      "summary": "Not applicable \u2014 no streaming tumble/hop/session window TVFs.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.window-join",
+      "support": "n/a",
+      "name": "N/A (batch columnar engine)",
+      "where": [],
+      "summary": "Not applicable \u2014 no streaming interval/window join.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.temporal-join",
+      "support": "n/a",
+      "name": "N/A (batch columnar engine)",
+      "where": [],
+      "summary": "Not applicable \u2014 no streaming temporal/lookup join.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.dedup",
+      "support": "n/a",
+      "name": "N/A (batch columnar engine)",
+      "where": [],
+      "summary": "Not applicable \u2014 no continuous streaming deduplication.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.topn",
+      "support": "n/a",
+      "name": "N/A (batch columnar engine)",
+      "where": [],
+      "summary": "Not applicable \u2014 batch Top-N is covered under `sort.topn`.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.watermark-pushdown",
+      "support": "n/a",
+      "name": "N/A (batch columnar engine)",
+      "where": [],
+      "summary": "Not applicable \u2014 no event-time watermarks.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.state-ttl",
+      "support": "n/a",
+      "name": "N/A (batch columnar engine)",
+      "where": [],
+      "summary": "Not applicable \u2014 no continuous operator state TTL.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.multi-join",
+      "support": "n/a",
+      "name": "N/A (batch columnar engine)",
+      "where": [],
+      "summary": "Not applicable \u2014 no continuous multi-way delta join.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.subplan-reuse",
+      "support": "n/a",
+      "name": "N/A (batch columnar engine)",
+      "where": [],
+      "summary": "Not applicable \u2014 batch subplan reuse is covered under `mat.subplan-reuse`.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.async-lookup",
+      "support": "n/a",
+      "name": "N/A (batch columnar engine)",
+      "where": [],
+      "summary": "Not applicable \u2014 no async streaming lookup join.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.incremental",
+      "support": "n/a",
+      "name": "N/A (batch columnar engine)",
+      "where": [],
+      "summary": "Not applicable \u2014 no continuous incremental view maintenance.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.histograms",
+      "support": "partial",
+      "name": "Column min/max, NDV (HLL sketch), null-count & sortedness stats",
+      "where": [
+        "sql/backends/monet5/sql_statistics.c:sql_analyze",
+        "gdk/gdk_sketch.c:bat_sketch",
+        "sql/server/rel_statistics.c:sql_column_get_statistics"
+      ],
+      "summary": "Collects per-column `count`, `minval`, `maxval`, `nils`, `sorted`, `revsorted`, `unique`, and approximate NDV (`distinct`) using Otmar Ertl's HyperLogLog sketch (`gdk_sketch.c`); does not maintain equi-depth histograms or MCV lists.",
+      "conditions": "Populated via `ANALYZE` (`sys.statistics`) and live BAT properties.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.extended-stats",
+      "support": "none",
+      "name": "No multi-column correlated statistics",
+      "where": [],
+      "summary": "Statistics in `sys.statistics` are strictly single-column; multi-column functional dependencies are only inferred from declared PK/UNIQUE constraints.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.feedback",
+      "support": "none",
+      "name": "No cross-query cardinality feedback loop",
+      "where": [],
+      "summary": "Runtime BAT properties (sortedness, uniqueness, min/max, hash/order indexes) persist on columns, but actual operator cardinalities are not fed back into SQL plan estimation.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.framework",
+      "support": "full",
+      "name": "Fixpoint relational rewriter + MAL optimizer pipeline",
+      "where": [
+        "sql/server/rel_optimizer.c:rel_optimizer_one",
+        "sql/server/rel_optimizer.c:pre_sql_optimizers",
+        "sql/server/rel_optimizer.c:post_sql_optimizers",
+        "monetdb5/optimizer/opt_fastpath.c:OPTdefaultpipeImplementation"
+      ],
+      "summary": "Combines a two-stage SQL relational optimizer (a 24-pass fixpoint cycle up to 20 iterations followed by a 7-pass statistics-aware post-loop) with a configurable 20+ pass MAL algebraic optimizer pipeline and runtime GDK algorithm dispatch.",
+      "conditions": "Always active; individual SQL passes and MAL pipelines are configurable.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.metadata",
+      "support": "full",
+      "name": "Propagated relational & BAT properties",
+      "where": [
+        "sql/server/rel_statistics.c:rel_get_statistics",
+        "sql/server/rel_prop.h",
+        "gdk/gdk.h"
+      ],
+      "summary": "Tracks and propagates `PROP_COUNT`, `PROP_MIN`, `PROP_MAX`, `PROP_NUNIQUES`, `PROP_HASHCOL`, `PROP_HASHIDX`, `PROP_JOINIDX`, `PROP_REMOTE`, nullability (`has_nil`), and uniqueness (`e->unique`) across SQL plans, plus live BAT properties (`tsorted`, `trevsorted`, `tkey`, `tnonil`, `tminpos`, `tmaxpos`) in GDK.",
+      "conditions": "Always maintained across SQL and GDK layers.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.proof",
+      "support": "none",
+      "name": "No formal verification of optimizer rewrites",
+      "where": [],
+      "summary": "Optimizer rewrites are verified by regression tests and MAL type/flow checkers (`chkTypes`, `chkFlow`) rather than a proof assistant.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.dict-filter",
+      "support": "full",
+      "name": "Dictionary-encoded predicate evaluation (`opt_dict` + `dict.select`/`thetaselect`)",
+      "where": [
+        "monetdb5/optimizer/opt_dict.c:OPTdictImplementation",
+        "sql/backends/monet5/dict.c:DICTselect",
+        "sql/backends/monet5/dict.c:DICTthetaselect"
+      ],
+      "summary": "`opt_dict` intercepts `algebra.select`/`thetaselect` over `dict.decompress(o, u)` and rewrites them into `dict.select`/`dict.thetaselect` (or `select(u)` + `dict.convert` + `algebra.intersect`), evaluating the predicate on the small dictionary `u` and filtering integer codes `o` without decompressing.",
+      "conditions": "Runs automatically in `default_pipe` for columns compressed with `sys.dict_compress`.",
+      "default": "always",
+      "example": "-- MAL before\nX1 := dict.decompress(o, u);\nC1 := algebra.thetaselect(X1, cand, 'NL', '==');\n-- MAL after (opt_dict)\nC1 := dict.thetaselect(o, cand, u, 'NL', '==');",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.dict-agg",
+      "support": "full",
+      "name": "Dictionary-encoded grouping on integer codes",
+      "where": [
+        "monetdb5/optimizer/opt_dict.c:OPTdictImplementation",
+        "sql/backends/monet5/dict.c:DICTrenumber"
+      ],
+      "summary": "`opt_dict` rewrites `group.group[done]` and `group.subgroup[done]` on dictionary-compressed columns to group directly on the narrow integer code BAT `o` (`bte`/`sht`/`int`), renumbering via `dict.compress`+`dict.renumber` if an earlier map op made the dictionary non-unique.",
+      "conditions": "Runs in `default_pipe` for dictionary-compressed grouping keys.",
+      "default": "always",
+      "example": "-- MAL before\nX1 := dict.decompress(o, u);\n(g, e, h) := group.group(X1);\n-- MAL after (opt_dict)\n(g, e, h) := group.group(o);",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.global-dict",
+      "support": "partial",
+      "name": "Column-level persistent dictionary compression across scans, filters, joins & group-bys",
+      "where": [
+        "sql/backends/monet5/dict.c:DICTcompress_col",
+        "monetdb5/optimizer/opt_dict.c:OPTdictImplementation"
+      ],
+      "summary": "Supports persistent per-column dictionary compression (`CALL sys.dict_compress(schema, table, col)`) kept compressed across projections, selects, map ops, joins, and group-bys; does not automatically build cross-table global dictionaries.",
+      "conditions": "Requires explicit `sys.dict_compress` on the column; `opt_dict` runs automatically.",
+      "default": "config: explicit sys.dict_compress()",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.rle-exec",
+      "support": "partial",
+      "name": "Constant-BAT & dense-OID compressed execution (no general RLE blocks)",
+      "where": [
+        "gdk/gdk_batop.c:BATconstant",
+        "gdk/gdk_bat.c:BATdense",
+        "gdk/gdk_select.c:BATselect",
+        "gdk/gdk_group.c:BATgroup_internal"
+      ],
+      "summary": "Represents constant columns (`BATconstant`, `bi.sorted && bi.revsorted`) and dense OID sequences (`TYPE_void` / `BATdense`) in O(1) space and executes selects/joins/groups on them in O(1), but does not store general run-length-encoded (RLE) data blocks.",
+      "conditions": "Automatic for dense OIDs and single-value BATs.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.bitpacked-simd",
+      "support": "partial",
+      "name": "Frame-of-Reference (FOR) narrow-width execution (no SIMD bit-packing)",
+      "where": [
+        "monetdb5/optimizer/opt_for.c:OPTforImplementation",
+        "sql/backends/monet5/for.c:FORcompress_col"
+      ],
+      "summary": "Supports persistent Frame-of-Reference compression (`sys.for_compress`) storing offsets in narrow `bte`/`sht` arrays and executing `thetaselect` and constant `+`/`-` directly on the compressed representation, though without sub-byte SIMD bit-packing.",
+      "conditions": "Requires explicit `sys.for_compress`; `opt_for` runs automatically in `default_pipe`.",
+      "default": "config: explicit sys.for_compress()",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.late-decode",
+      "support": "full",
+      "name": "Deferred dictionary & FOR decompression past filters, projections & slices",
+      "where": [
+        "monetdb5/optimizer/opt_dict.c:OPTdictImplementation",
+        "monetdb5/optimizer/opt_for.c:OPTforImplementation"
+      ],
+      "summary": "Both `opt_dict` and `opt_for` strip initial `decompress` calls and push decompression lazily past `algebra.projection`, `algebra.subslice`, `algebra.select`, `group.group`, and `algebra.join`, only decoding the final surviving rows.",
+      "conditions": "Always runs in `default_pipe` whenever compressed columns are queried.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.prewhere-stage",
+      "support": "full",
+      "name": "Selectivity-ordered staged columnar filter evaluation",
+      "where": [
+        "sql/server/rel_statistics.c:rel_select_order",
+        "sql/server/rel_statistics.c:score_se",
+        "monetdb5/optimizer/opt_pushselect.c:OPTpushselectImplementation"
+      ],
+      "summary": "Because MonetDB reads one column per `algebra.select` and passes the resulting OID candidate list to the next column's `algebra.select`, `rel_select_order` orders conjunctive filters by cost/selectivity/width\u2014achieving ClickHouse-style PREWHERE staged filtering natively across all filter columns.",
+      "conditions": "Runs automatically in `final_optimization_loop` + MAL `opt_pushselect`.",
+      "default": "always",
+      "example": "-- Stage 1: cheap selective int filter -> small candidate list C1\nC1 := algebra.select(col_status, cand, 1, 1, true, true, false);\n-- Stage 2: expensive string filter only touches rows in C1\nC2 := batalgebra.like(col_body, C1, '%error%', '', false);",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.bloom-skip",
+      "support": "none",
+      "name": "No Bloom-filter block skipping",
+      "where": [],
+      "summary": "MonetDB does not maintain Bloom or split-block Bloom filters on storage blocks (using String Imprints for string `LIKE` and hash/order indexes for equality/range instead).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.bitmap-index",
+      "support": "partial",
+      "name": "Bitmask candidate lists (`BATmaskedcands`) for dense selections",
+      "where": [
+        "gdk/gdk_cand.c:BATmaskedcands",
+        "gdk/gdk_join.c:bitmaskjoin"
+      ],
+      "summary": "Uses in-memory bitmask candidate lists (`cand_mask` / `BATmaskedcands`) and `bitmaskjoin` for fast semi/anti-joins and candidate operations, but does not maintain persistent Roaring bitmap secondary indexes on disk.",
+      "conditions": "Automatic in GDK for eligible candidate/join operations.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.inverted-skip",
+      "support": "none",
+      "name": "No inverted / posting-list full-text index",
+      "where": [],
+      "summary": "MonetDB does not maintain inverted posting-list indexes for equality or full-text search (using hash indexes for equality and String Imprints for `LIKE`).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.bkd-range-skip",
+      "support": "partial",
+      "name": "R-tree spatial index for geometric range/bounding-box predicates",
+      "where": [
+        "gdk/gdk_rtree.c:BATrtree",
+        "gdk/gdk_rtree.c:RTREEsearch"
+      ],
+      "summary": "Provides a persistent R-tree spatial index (`gdk_rtree.c`) for bounding-box/geometric predicates; numeric/date range queries use sorted binary search or `OrderIdx` rather than a BKD tree.",
+      "conditions": "Used for spatial columns with an R-tree index.",
+      "default": "config: geom/rtree index",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.fst-prefix-skip",
+      "support": "partial",
+      "name": "String Imprints (`gdk_strimps.c`) for LIKE/wildcard acceleration",
+      "where": [
+        "gdk/gdk_strimps.c:STRMPcreate",
+        "gdk/gdk_strimps.c:STRMPfilter"
+      ],
+      "summary": "Instead of an FST/trie, MonetDB accelerates arbitrary `%substring%`, prefix, and wildcard `LIKE`/`ILIKE` queries using String Imprints\u2014a 64-bit digram bitmask per row encoding the presence of 63 informative character pairs.",
+      "conditions": "Used when a String Imprint exists on the string column.",
+      "default": "config: CREATE IMPRINTS INDEX / STRMPcreate",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.page-index-prune",
+      "support": "partial",
+      "name": "BAT-level & partition-level min/max pruning (no per-page zone maps)",
+      "where": [
+        "gdk/gdk_select.c:BATselect",
+        "sql/server/rel_optimizer.c:merge_table_prune_and_unionize"
+      ],
+      "summary": "Maintains whole-BAT `tminpos`/`tmaxpos` and `tnonil` metadata for O(1) scan short-circuiting and MergeTable partition pruning; note that MonetDB's historical 64-bin numeric Column Imprints (`gdk_imprints.c`) were removed prior to this revision.",
+      "conditions": "Automatic when `tminpos`/`tmaxpos` is known on a BAT.",
+      "default": "always",
+      "example": "",
+      "notes": "Verified: gdk_imprints.c is not present in this checkout (only gdk_strimps.c for String Imprints remains).",
+      "verified": true
+    },
+    {
+      "id": "col.shard-segment-prune",
+      "support": "full",
+      "name": "MergeTable & remote-partition metadata pruning",
+      "where": [
+        "sql/server/rel_optimizer.c:merge_table_prune_and_unionize",
+        "sql/server/rel_distribute.c:rel_rewrite_remote"
+      ],
+      "summary": "Prunes local and remote `MERGE TABLE` member partitions at compile time using declared `RANGE`/`VALUES` bounds, NULL-only flags, empty-partition checks, and read-only storage min/max ranges.",
+      "conditions": "Runs in `merge_table_rewrite` before remote query distribution.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.delete-vector-push",
+      "support": "full",
+      "name": "Negative candidate-list (delete-vector) pushdown into scans",
+      "where": [
+        "gdk/gdk_cand.c:BATnegcands",
+        "monetdb5/optimizer/opt_pushselect.c:OPTpushselectImplementation",
+        "sql/backends/monet5/rel_bin.c:rel2bin_basetable"
+      ],
+      "summary": "Deleted row OIDs (MVCC tombstones) are represented as a compact negative candidate list (`BATnegcands` / `cand_except`) and pushed directly into `algebra.select`, `BATjoin`, `BATgroup`, and `BATproject`, skipping deleted rows without rewriting base BATs.",
+      "conditions": "Always active for tables with deleted rows.",
+      "default": "always",
+      "example": "-- MAL sketch: sql.tid returns candidate list with deleted OIDs excluded via BATnegcands\nC0 := sql.tid(X_0, \"sys\", \"t\");\nC1 := algebra.select(col_a, C0, 10, 20, true, true, false);",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.sort-key-prefix",
+      "support": "full",
+      "name": "Sorted-BAT binary search, merge join & streaming grouping",
+      "where": [
+        "gdk/gdk_select.c:BATselect",
+        "gdk/gdk_join.c:mergejoin",
+        "gdk/gdk_group.c:BATgroup_internal",
+        "gdk/gdk_orderidx.c:BATorderidx"
+      ],
+      "summary": "Exploits physical BAT sort order (`tsorted`/`trevsorted`) and Order Indexes (`torderidx`) for O(log N) binary-search range narrowing in `BATselect`, O(N) merge joins in `gdk_join.c`, O(N) streaming grouping in `gdk_group.c`, and O(1) `MIN`/`MAX`.",
+      "conditions": "Automatically tracked on every BAT and exploited at runtime.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.rollup-rewrite",
+      "support": "none",
+      "name": "No transparent rollup / pre-aggregated projection routing",
+      "where": [],
+      "summary": "MonetDB does not maintain ingestion-time rollup tables or transparently route aggregate queries to pre-aggregated projections.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.star-tree",
+      "support": "none",
+      "name": "No Star-Tree multi-dimensional pre-aggregation index",
+      "where": [],
+      "summary": "MonetDB does not implement Star-Tree indexes.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.metadata-agg",
+      "support": "full",
+      "name": "Metadata-only COUNT(*), MIN, and MAX evaluation",
+      "where": [
+        "sql/server/rel_optimize_proj.c:rel_basecount",
+        "gdk/gdk_aggr.c:BATmin_skipnil",
+        "gdk/gdk_aggr.c:BATmax_skipnil"
+      ],
+      "summary": "Evaluates unfiltered `COUNT(*)` directly from storage row counts (`rel_basecount`) and `MIN`/`MAX` in O(1) from BAT `tminpos`/`tmaxpos` or sorted endpoints without scanning column data.",
+      "conditions": "Always active when `value_based_opt` is on and BAT metadata is available.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.topn-early-term",
+      "support": "partial",
+      "name": "Heap-based Top-N & vector similarity Top-N rewrite (no Block-Max WAND)",
+      "where": [
+        "gdk/gdk_firstn.c:BATfirstn",
+        "sql/backends/monet5/rel_physical.c:rel_rewrite_vss"
+      ],
+      "summary": "Uses O(N log K) heap-based `BATfirstn` (and `rel_rewrite_vss` for `vss.topn_*` vector similarity Top-N), but does not implement inverted-list Block-Max WAND early termination.",
+      "conditions": "Automatic for `ORDER BY ... LIMIT K`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.index-sort-early-term",
+      "support": "full",
+      "name": "O(1) sorted-BAT Top-N / slice early termination",
+      "where": [
+        "gdk/gdk_firstn.c:BATfirstn",
+        "gdk/gdk_batop.c:BATsort"
+      ],
+      "summary": "When the `ORDER BY` BAT is already sorted (or reverse-sorted) in the requested direction, `BATfirstn` slices the first `N` candidates in O(1)/O(N) without scanning the remaining rows.",
+      "conditions": "Automatic in `gdk_firstn.c` when `bi.sorted` / `bi.revsorted` matches sort direction.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.subcolumn-prune",
+      "support": "none",
+      "name": "No typed JSON/variant subcolumn shredding",
+      "where": [],
+      "summary": "JSON values are stored as text/JSON strings without automatic typed subcolumn extraction or subcolumn pruning.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.adaptive-cracking",
+      "support": "full",
+      "name": "Adaptive Order Index, on-demand hash index & String Imprints",
+      "where": [
+        "gdk/gdk_batop.c:BATsort",
+        "gdk/gdk_orderidx.c:BATorderidx",
+        "gdk/gdk_hash.c:BAThash",
+        "gdk/gdk_strimps.c:STRMPcreate"
+      ],
+      "summary": "MonetDB pioneered adaptive indexing: `BATsort` automatically constructs and attaches a persistent Order Index (`torderidx`) as a side-effect of sorting; `BATselect`/`BATjoin` lazily build and persist hash indexes (`gdk_hash.c`) on demand when `joincost()` justifies it; String Imprints (`gdk_strimps.c`) provide lightweight on-demand string prefiltering.",
+      "conditions": "Hash indexes and Order Indexes are built adaptively on persistent BATs during query execution.",
+      "default": "always",
+      "example": "-- First ORDER BY x on persistent table T: BATsort builds torderidx as side effect\nSELECT * FROM t ORDER BY x;\n-- Subsequent range query reuses torderidx via binary search in BATselect\nSELECT * FROM t WHERE x BETWEEN 100 AND 200;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.colocated-shard",
+      "support": "partial",
+      "name": "Partition-wise MergeTable & remote co-located join/agg pushdown",
+      "where": [
+        "sql/server/rel_optimize_proj.c:rel_push_join_down_munion",
+        "sql/server/rel_optimize_proj.c:rel_push_aggr_down",
+        "sql/server/rel_distribute.c:rel_rewrite_remote"
+      ],
+      "summary": "Pushes joins and aggregations into aligned MergeTable partitions (`rel_push_join_down_munion`, `rel_push_aggr_down`) and co-located remote servers (`rel_rewrite_remote`) when partition schemes match.",
+      "conditions": "Fires when both join sides are aligned MergeTables/remote tables on the same server.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.vector-ann-filter",
+      "support": "partial",
+      "name": "Vector similarity search Top-N rewrite (`rel_rewrite_vss`)",
+      "where": [
+        "sql/backends/monet5/rel_physical.c:rel_rewrite_vss"
+      ],
+      "summary": "`rel_rewrite_vss` recognizes `ORDER BY vss.<dist>(...) LIMIT k` patterns and attaches the distance expression to `op_topn` to dispatch specialized `vss.topn_*` operators; does not yet implement cost-based pre/in-graph/post-filtering selection.",
+      "conditions": "Fires in `rel_physical` when `op_topn` orders by a single `vss` module function.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.synthetic-source",
+      "support": "n/a",
+      "name": "N/A (pure columnar store \u2014 no row-blob _source)",
+      "where": [],
+      "summary": "MonetDB stores every column as an independent BAT without a row-oriented `_source` document blob; tuple reconstruction happens only at result serialization via OID projections.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.short-circuit-agg",
+      "support": "partial",
+      "name": "BAT-metadata & histogram-extent count shortcutting",
+      "where": [
+        "gdk/gdk_group.c:BATgroup_internal",
+        "sql/server/rel_optimize_proj.c:rel_basecount"
+      ],
+      "summary": "Short-circuits `COUNT(*)` via `rel_basecount` and produces per-group counts directly as the `histo` output BAT of `BATgroup_internal` (avoiding a separate count pass), though without inverted-index/BKD point-count shortcutting.",
+      "conditions": "Automatic for `COUNT(*)` and grouped counts.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.io-coalesce",
+      "support": "partial",
+      "name": "Memory-mapped BAT sequential/dontneed I/O advice (`madvise`/`posix_fadvise`)",
+      "where": [
+        "gdk/gdk_posix.c:posix_madvise",
+        "gdk/gdk_posix.c:MT_msync",
+        "gdk/gdk_storage.c"
+      ],
+      "summary": "Uses OS virtual-memory mapping (`mmap`) for BAT heaps with `madvise`/`posix_fadvise` hints (`MADV_SEQUENTIAL`, `MADV_WILLNEED`, `MADV_DONTNEED`) so the OS kernel coalesces sequential columnar reads and evicts cold pages, rather than an application-level async I/O coalescer.",
+      "conditions": "Automatic for memory-mapped persistent BATs.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.strimps",
+      "support": "full",
+      "name": "String Imprints (64-bit digram bitmask prefilter for LIKE/ILIKE)",
+      "where": [
+        "gdk/gdk_strimps.c:STRMPcreate",
+        "gdk/gdk_strimps.c:STRMPfilter",
+        "gdk/gdk_strimps.c:BAThasstrimps"
+      ],
+      "summary": "Builds a compact 64-bit bitmask per string row encoding the presence of 63 corpus-selected character pairs (digrams); `STRMPfilter` computes the query pattern's bitmask and eliminates non-matching strings with a single bitwise AND before running full LIKE matching.",
+      "conditions": "Fires automatically on `LIKE`/`ILIKE` predicates when a String Imprint exists on the column.",
+      "default": "config: CREATE IMPRINTS INDEX / STRMPcreate",
+      "example": "-- Prefilter LIKE '%pattern%' using 64-bit bitmask per row\n-- bitmask(row) & bitmask(pattern) == bitmask(pattern) -> candidate\nSELECT * FROM logs WHERE msg LIKE '%timeout%';",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.order-index",
+      "support": "full",
+      "name": "Adaptive Order Index (`torderidx`)",
+      "where": [
+        "gdk/gdk_orderidx.c:BATorderidx",
+        "gdk/gdk_orderidx.c:GDKmergeidx",
+        "gdk/gdk_batop.c:BATsort",
+        "gdk/gdk_select.c:BATselect",
+        "sql/backends/monet5/sql_orderidx.c:sql_createorderindex"
+      ],
+      "summary": "Maintains a secondary sorted OID permutation array (`torderidx`) created either via `CREATE ORDERED INDEX` or adaptively as a free side-effect of `BATsort` on persistent BATs, accelerating subsequent range `BATselect` via binary search and `BATsort` via O(N) copy.",
+      "conditions": "Created adaptively on `BATsort` of persistent BATs or explicitly via `CREATE ORDERED INDEX`.",
+      "default": "always",
+      "example": "-- Explicit or adaptive creation during ORDER BY:\nCREATE ORDERED INDEX idx_x ON t(x);\n-- Subsequent range query uses binary search on torderidx:\nSELECT * FROM t WHERE x BETWEEN 10 AND 50;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.for-const-fold",
+      "support": "full",
+      "name": "Frame-of-Reference (FOR) compressed arithmetic & filter pushdown",
+      "where": [
+        "monetdb5/optimizer/opt_for.c:OPTforImplementation",
+        "sql/backends/monet5/for.c:FORcompress_col",
+        "sql/backends/monet5/for.c:FORdecompress_"
+      ],
+      "summary": "Keeps FOR-compressed integer columns (`o` in `bte`/`sht` + scalar `min_val`) compressed across `projection`/`subslice`, rewrites `thetaselect(col, val)` to `thetaselect(o, val - min_val)`, and folds constant `col + c` / `col - c` into `min_val +/- c` in O(1) time without touching column data.",
+      "conditions": "Runs automatically in `default_pipe` for columns compressed with `sys.for_compress`.",
+      "default": "always",
+      "example": "-- MAL before\nX1 := for.decompress(o, min_val);\nX2 := batcalc.+(X1, 10);\n-- MAL after (opt_for: O(1) metadata update!)\nV1 := calc.+(min_val, 10);\nX2 := for.decompress(o, V1);",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.dict-join",
+      "support": "full",
+      "name": "Dictionary-encoded join & scalar-map evaluation",
+      "where": [
+        "monetdb5/optimizer/opt_dict.c:OPTdictImplementation",
+        "sql/backends/monet5/dict.c:DICTjoin"
+      ],
+      "summary": "Joins two dictionary-compressed columns directly on integer codes (`algebra.join(o1, o2)` when dictionaries match, or `dict.join(o1, u1, o2, u2)` across distinct dictionaries), and pushes scalar-vector map ops (`batcalc.<op>(const, col)`) onto the small dictionary `u` instead of decompressing `col`.",
+      "conditions": "Runs automatically in `default_pipe` for dictionary-compressed columns.",
+      "default": "always",
+      "example": "-- MAL before\nX1 := dict.decompress(o1, u); X2 := dict.decompress(o2, u);\n(r1, r2) := algebra.join(X1, X2, c1, c2, false, nil);\n-- MAL after (opt_dict: join directly on integer codes)\n(r1, r2) := algebra.join(o1, o2, c1, c2, false, nil);",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.projection-chain",
+      "support": "full",
+      "name": "Fused multi-hop OID projection-chain execution",
+      "where": [
+        "monetdb5/optimizer/opt_projectionpath.c:OPTprojectionpathImplementation",
+        "gdk/gdk_project.c:BATprojectchain"
+      ],
+      "summary": "Collapses nested positional OID lookups `algebra.projection(c1, algebra.projection(c2, col))` into a single `algebra.projectionpath(c1, c2, col)` executed by `BATprojectchain` in one pass without materializing intermediate OID arrays.",
+      "conditions": "Always runs in `default_pipe`.",
+      "default": "always",
+      "example": "-- MAL before\nX1 := algebra.projection(C1, C2);\nX2 := algebra.projection(X1, col);\n-- MAL after (opt_projectionpath)\nX2 := algebra.projectionpath(C1, C2, col);",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.mitosis-mergetable",
+      "support": "full",
+      "name": "Mitosis & Mergetable horizontal BAT partitioning",
+      "where": [
+        "monetdb5/optimizer/opt_mitosis.c:OPTmitosisImplementation",
+        "monetdb5/optimizer/opt_mergetable.c:OPTmergetableImplementation",
+        "monetdb5/optimizer/opt_matpack.c:OPTmatpackImplementation"
+      ],
+      "summary": "`opt_mitosis` slices large persistent BATs (`>= MIN_PART_SIZE` 100k rows, up to `MAXSLICES` 128) into horizontal pieces; `opt_mergetable` pushes selects, joins, two-phase group-bys, and Top-N onto each slice; `opt_matpack` unrolls `mat.pack` incrementally to release intermediates early.",
+      "conditions": "Always runs in `default_pipe` (disabled in `no_mitosis_pipe` / `sequential_pipe`).",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.vkey-join",
+      "support": "full",
+      "name": "Shared unique string-heap offset join (`vkeyjoin`)",
+      "where": [
+        "gdk/gdk_join.c:vkeyjoin",
+        "gdk/gdk_join.c:leftjoin"
+      ],
+      "summary": "When two string BATs share the same underlying unique variable-width heap (`li->vh->parentid == ri->vh->parentid` with `tvkey`), `gdk_join.c` dispatches `vkeyjoin`, comparing compact integer heap offsets directly without hashing or comparing string bytes.",
+      "conditions": "Automatically triggered at runtime in `gdk_join.c:leftjoin`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.fk-oid-join-index",
+      "support": "full",
+      "name": "Pre-computed foreign-key OID join index",
+      "where": [
+        "sql/server/rel_optimize_join.c:rel_join_use_fk",
+        "sql/server/rel_optimize_join.c:find_fk",
+        "sql/server/rel_optimize_sel.c:rel_use_index"
+      ],
+      "summary": "Stores pre-computed OID-valued join-index columns for declared foreign keys (`PROP_JOINIDX`) and rewrites FK\u2013PK equi-joins into direct positional OID lookups (`oid = tid`), avoiding runtime hash-table construction.",
+      "conditions": "Fires automatically in `optimize_joins_topdown` and `optimize_select_and_joins_topdown` when FK constraints exist.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.dataflow-dag-reorder",
+      "support": "full",
+      "name": "MAL dataflow DAG locality reordering & parallel scheduling",
+      "where": [
+        "monetdb5/optimizer/opt_reorder.c:OPTreorderImplementation",
+        "monetdb5/optimizer/opt_dataflow.c:OPTdataflowImplementation",
+        "monetdb5/optimizer/opt_garbageCollector.c:OPTgarbageCollectorImplementation"
+      ],
+      "summary": "`opt_reorder` topologically reorders post-mitosis MAL instructions by partition affinity to maximize L1/L2 cache locality; `opt_dataflow` wraps independent DAG instructions in `language.dataflow()` for multi-threaded execution; `opt_garbageCollector` frees intermediate BATs immediately at last use.",
+      "conditions": "Always runs in `default_pipe`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.candidate-list-algebra",
+      "support": "full",
+      "name": "Headless BAT candidate-list algebra",
+      "where": [
+        "gdk/gdk_cand.c:canditer_init",
+        "gdk/gdk_cand.c:BATnegcands",
+        "gdk/gdk_cand.c:BATmaskedcands",
+        "monetdb5/optimizer/opt_candidates.c:OPTcandidatesImplementation"
+      ],
+      "summary": "Represents filtered row subsets compactly as dense OID ranges (`cand_dense`), explicit OID lists (`cand_materialized`), negative delete-exception lists (`cand_except`), or bitmasks (`cand_mask`), threaded uniformly through all GDK operators (`select`, `join`, `group`, `aggr`, `calc`, `project`).",
+      "conditions": "Intrinsic to MonetDB's GDK execution engine.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    }
+  ],
+  "new_ids": [
+    {
+      "id": "col.strimps",
+      "category": "col",
+      "name": "String Imprints (digram bitmask prefilter)",
+      "description": "Lightweight 64-bit bitmask index per string row encoding the presence of 63 informative character pairs to prefilter LIKE/ILIKE substring queries."
+    },
+    {
+      "id": "col.order-index",
+      "category": "col",
+      "name": "Adaptive Order Index (secondary sorted OID permutation)",
+      "description": "Secondary sorted OID array built explicitly or adaptively as a side-effect of sorting, reused by subsequent range selections and sorts without reordering the base column."
+    },
+    {
+      "id": "col.for-const-fold",
+      "category": "col",
+      "name": "Frame-of-Reference (FOR) compressed arithmetic & filter folding",
+      "description": "Pushes theta-select predicates onto narrow FOR-compressed columns by shifting constants by -min_val, and folds constant +/- arithmetic into min_val in O(1) without touching column data."
+    },
+    {
+      "id": "col.dict-join",
+      "category": "col",
+      "name": "Dictionary-encoded join & map-op evaluation",
+      "description": "Executes joins directly on integer dictionary codes (same or distinct dictionaries) and pushes scalar-vector map operations onto the small dictionary instead of decompressing the column."
+    },
+    {
+      "id": "col.projection-chain",
+      "category": "col",
+      "name": "Fused OID projection-chain execution",
+      "description": "Fuses chains of positional OID lookups algebra.projection(a, projection(b, c)) into a single multi-hop projectionpath executed in one cache-friendly pass."
+    },
+    {
+      "id": "col.mitosis-mergetable",
+      "category": "col",
+      "name": "Mitosis & Mergetable intra-query horizontal partitioning",
+      "description": "Splits large base BATs into horizontal slices at the IR level and rewrites selects, joins, group-bys, and Top-N to run partition-wise for multi-core parallelism."
+    },
+    {
+      "id": "col.vkey-join",
+      "category": "col",
+      "name": "Shared string-heap offset join (vkeyjoin)",
+      "description": "Joins two string columns sharing a unique variable-width heap (vheap) by comparing compact integer heap offsets directly instead of dereferencing strings."
+    },
+    {
+      "id": "col.fk-oid-join-index",
+      "category": "col",
+      "name": "Pre-computed foreign-key OID join index",
+      "description": "Maintains persistent OID-valued join-index columns for foreign-key constraints and rewrites FK-PK joins into direct positional OID fetches."
+    },
+    {
+      "id": "phys.dataflow-dag-reorder",
+      "category": "phys",
+      "name": "Dataflow DAG locality reordering & parallel scheduling",
+      "description": "Topologically reorders IR instruction DAGs after horizontal partitioning to maximize cache locality and minimize intermediate lifetimes, then wraps independent tasks in dataflow blocks."
+    },
+    {
+      "id": "col.candidate-list-algebra",
+      "category": "col",
+      "name": "Headless BAT candidate-list algebra",
+      "description": "Represents active row sets as dense ranges, OID lists, negative delete-exception lists, or bitmasks propagated through all columnar operators to avoid materializing filtered copies."
+    }
+  ]
+}

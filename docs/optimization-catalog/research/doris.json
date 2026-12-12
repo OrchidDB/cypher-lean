@@ -1,0 +1,3218 @@
+{
+  "system": "doris",
+  "display": "Apache Doris",
+  "kind": [
+    "columnar",
+    "relational"
+  ],
+  "checkout": "~/orchiddb/db-sources/doris",
+  "revision": "master @ c224f1fb43",
+  "architecture": "Apache Doris uses **Nereids**, a modern Cascades-based query optimizer implemented in the Frontend (`fe/fe-core/src/main/java/org/apache/doris/nereids/`), paired with a C++ vectorized pipeline execution engine and columnar SegmentV2 storage engine in the Backend (`be/src/exec/`, `be/src/storage/`).\n\nPlanning proceeds through four explicit phases orchestrated by `NereidsPlanner.java`:\n1. **Analysis (`Analyzer.java`)**: Binds relations, slots, functions, CTEs, subqueries (to `LogicalApply`), and runs `CompressedMaterialize` (short-string integer encoding) and `AddInitMaterializationHook`.\n2. **Logical Rewrite (`Rewriter.java`)**: Topic-grouped top-down, bottom-up, and custom rule batches covering expression normalization/optimization (`ExpressionNormalizationAndOptimization`), subquery unnesting (`CorrelateApplyToUnCorrelateApply`, `ApplyToJoin`, `AggScalarSubQueryToWindowFunction`), predicate inference and pushdown (`InferPredicates`, `RuleSet.PUSH_DOWN_FILTERS`), column/variant/nested-column pruning (`ColumnPruning`, `VariantSubPathPruning`, `NestedColumnPruning`), UK/FK join elimination, eager aggregation, limit/Top-N/window pushdown, partition/tablet pruning, and short-circuit point query detection.\n3. **Cost-Based Optimization (`Optimizer.java`)**: Populates the Cascades `Memo`, derives column statistics (`StatsCalculator.java` + History-Based Optimizer `HboStatsCalculator.java`), optionally runs **DPHyp** hypergraph join ordering (`jobs/joinorder/hypergraph/` and `hypergraphv2/`) when continuous join count exceeds `max_table_count_use_cascades_join_reorder`, and runs `OptimizeGroupJob` with Cascades exploration (join reordering, OR expansion, unified synchronous rollup & asynchronous MTMV rewriting via `MaterializedView*Rule`) and physical implementation (`RuleSet.IMPLEMENTATION_RULES`, distribution/order enforcement via `RequestPropertyDeriver` and `ChildrenPropertiesRegulator`).\n4. **Physical Post-Processing (`PlanPostProcessors.java`)**: Runs visitor passes over the winning physical plan for monotonic-function pruning, shuffle-key pruning, Top-N lazy materialization (two-phase RowID fetch), common sub-expression elimination (`CommonSubExpressionOpt`), Top-N pushdown to aggregation (`PushTopnToAgg`), dynamic Top-N runtime filters (`TopNScanOpt`), and hash/cross/set runtime filter generation and pruning (`RuntimeFilterGenerator`, `RuntimeFilterPruner`).\n\nOn the Backend, `SegmentIterator` (`be/src/storage/segment/segment_iterator.cpp`) executes a multi-stage columnar scan pipeline: short-key/primary-key index range narrowing, zone-map (segment, page, and expression-level) pruning, Bloom & N-gram Bloom filter skipping, CLucene and native SNII inverted/BKD-tree index evaluation with Roaring bitmaps and Block-Max WAND BM25 Top-K, FAISS ANN vector search with Roaring `IDSelector` pre-filtering and result caching, MoW delete-bitmap pushdown, granule-level `ConditionCache`, dictionary-code predicate evaluation, SIMD selection-vector filtering, and two-stage lazy column materialization.",
+  "entries": [
+    {
+      "id": "expr.const-fold",
+      "support": "full",
+      "name": "Constant Folding (FE + BE)",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/rules/FoldConstantRule.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/rules/FoldConstantRuleOnFE.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/rules/FoldConstantRuleOnBE.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/analysis/FoldConstantForSqlCache.java"
+      ],
+      "summary": "Evaluates deterministic constant expressions during rewrite on FE (Java) and falls back to BE RPC evaluation for C++ functions not implemented in FE.",
+      "conditions": "Deterministic expressions with constant inputs; BE folding controlled by enable_fold_constant_by_be.",
+      "default": "always (FE); config: enable_fold_constant_by_be (BE, on by default)",
+      "example": "-- before\nSELECT * FROM t WHERE d > date_add('2024-01-01', INTERVAL 7 DAY);\n-- after\nSELECT * FROM t WHERE d > '2024-01-08';",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.bool-simplify",
+      "support": "full",
+      "name": "Boolean & Compound Predicate Simplification",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/rules/SimplifyNotExprRule.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/rules/SimplifyConflictCompound.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/rules/ExtractCommonFactorRule.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/rules/SimplifyEqualBooleanLiteral.java"
+      ],
+      "summary": "Normalizes NOT (De Morgan, double negation, comparison inversion), folds boolean literal equalities, extracts common factors from disjunctions, and simplifies conflicting compounds.",
+      "conditions": "Applied in ExpressionNormalization and ExpressionOptimization.",
+      "default": "always",
+      "example": "-- before\nWHERE NOT (a > 5) AND (b = TRUE)\n-- after\nWHERE a <= 5 AND b",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.null-simplify",
+      "support": "full",
+      "name": "Nullability & Conditional Null Simplification",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/rules/CondReplaceNullWithFalse.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/EliminateNotNull.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/AdjustNullable.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/rules/SimplifyConditionalFunction.java"
+      ],
+      "summary": "Replaces NULL in boolean filter contexts with FALSE, eliminates redundant IS NOT NULL on non-nullable slots, and simplifies null-dependent conditionals after AdjustNullable.",
+      "conditions": "Tracks slot nullability bottom-up via AdjustNullable and NullableDependentExpressionRewrite.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.distinct-from-simplify",
+      "support": "full",
+      "name": "Null-Safe Equal (`<=>`) Simplification",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/rules/NullSafeEqualToEqual.java"
+      ],
+      "summary": "Rewrites null-safe equality (`a <=> NULL` to `a IS NULL`, `a <=> b` to `a = b` when both sides are non-nullable or in filter contexts where one side is non-null literal).",
+      "conditions": "Fires in ExpressionOptimization.",
+      "default": "always",
+      "example": "-- before\nWHERE a <=> NULL OR (not_null_col <=> 10)\n-- after\nWHERE a IS NULL OR (not_null_col = 10)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.is-bool-simplify",
+      "support": "full",
+      "name": "Boolean Literal Comparison Simplification",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/rules/SimplifyEqualBooleanLiteral.java"
+      ],
+      "summary": "Simplifies `expr = TRUE`, `expr = FALSE`, and boolean comparisons against TRUE/FALSE literals into plain boolean or negated expressions.",
+      "conditions": "Operand is boolean type; respects nullability.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.coalesce-nonnull",
+      "support": "full",
+      "name": "Conditional Function Simplification (COALESCE/NVL/IFNULL)",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/rules/SimplifyConditionalFunction.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/NullableDependentExpressionRewrite.java"
+      ],
+      "summary": "Short-circuits `COALESCE`/`IFNULL`/`NVL` by dropping arguments after the first non-nullable argument and removing leading NULL arguments.",
+      "conditions": "Runs in NullableDependentExpressionRewrite after AdjustNullable fixes exact nullability.",
+      "default": "always",
+      "example": "-- before\nSELECT COALESCE(NULL, not_null_a, b) FROM t;\n-- after\nSELECT not_null_a FROM t;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.or-to-saop",
+      "support": "full",
+      "name": "OR-of-Equalities to IN Predicate",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/rules/OrToIn.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/InferInPredicateFromOr.java"
+      ],
+      "summary": "Converts disjunctions of equalities on the same column (`a = 1 OR a = 2 OR a = 3`) into `a IN (1, 2, 3)` and infers IN predicates from complex OR trees.",
+      "conditions": "Multiple OR branches share the same slot with constant equality/IN predicates.",
+      "default": "always",
+      "example": "-- before\nWHERE k = 1 OR k = 2 OR k = 3\n-- after\nWHERE k IN (1, 2, 3)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.in-values-to-any",
+      "support": "partial",
+      "name": "IN Subquery / Values Normalization",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/batch/ApplyToJoin.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/InApplyToJoin.java"
+      ],
+      "summary": "Rewrites `IN (SELECT ...)` and inline `VALUES` tables to `LogicalUnion`/`LogicalOneRowRelation` and converts `IN` subqueries to left semi-joins rather than array ANY.",
+      "conditions": "Handled via subquery unnesting and inline-table lowering.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.contradiction",
+      "support": "full",
+      "name": "Contradiction Detection & Empty Relation Pruning",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/rules/SimplifyRange.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/rules/SimplifyConflictCompound.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/EliminateFilter.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/EliminateEmptyRelation.java"
+      ],
+      "summary": "Detects unsatisfiable range or boolean predicates (`a > 5 AND a < 3`, `a = 1 AND a != 1`, `WHERE FALSE`) and folds the filter into `LogicalEmptyRelation`.",
+      "conditions": "Runs in ExpressionOptimization followed by EliminateFilter and EliminateEmptyRelation.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM t WHERE x > 10 AND x < 5;\n-- after\nLogicalEmptyRelation",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.redundant-pred",
+      "support": "full",
+      "name": "Duplicate & Implied Conjunct Elimination",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/rules/DistinctPredicatesRule.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/rules/SimplifyRange.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/EliminateDedupJoinCondition.java"
+      ],
+      "summary": "Deduplicates identical conjuncts/disjuncts, drops subsumed range bounds (`x > 1 AND x > 5` -> `x > 5`), and removes duplicate join conditions.",
+      "conditions": "Fires in ExpressionOptimization and join rewrite.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.transitive-pred",
+      "support": "full",
+      "name": "Predicate Inference & Constant Propagation",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/InferPredicates.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/ConstantPropagation.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PullUpPredicates.java"
+      ],
+      "summary": "Computes equivalence classes across join equalities and filters, propagates constants (`a = b AND b = 5 => a = 5`), and derives transitive range/comparison predicates.",
+      "conditions": "Fires twice in Rewriter (before and after outer-join elimination) using PullUpPredicates.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM a JOIN b ON a.id = b.id WHERE a.id = 42;\n-- after\n-- also pushes b.id = 42 into scan(b)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.in-list",
+      "support": "full",
+      "name": "IN-List Deduplication, Simplification & Conversion",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/rules/InPredicateDedup.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/rules/InPredicateExtractNonConstant.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/rules/InPredicateToEqualToRule.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/rules/SimplifyInPredicate.java"
+      ],
+      "summary": "Deduplicates IN-list literals, extracts non-constant items to OR, converts single-element IN to `=`, and simplifies IN predicates against casts/types; BE executes large IN lists via hash set (`InListPredicateBase`).",
+      "conditions": "Always enabled in ExpressionNormalization/Optimization.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.like-range",
+      "support": "partial",
+      "name": "LIKE to Equality & N-gram/Inverted Pushdown",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/rules/LikeToEqualRewrite.java",
+        "be/src/storage/predicate/like_column_predicate.cpp"
+      ],
+      "summary": "Rewrites wildcard-free `LIKE 'abc'` to `= 'abc'`; prefix/substring `LIKE` predicates are pushed to BE `LikeColumnPredicate` and accelerated by N-gram Bloom filters or inverted indexes rather than rewritten to range inequalities in FE.",
+      "conditions": "No unescaped `%` or `_` for equality rewrite.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.range-merge",
+      "support": "full",
+      "name": "Range Inference, Merging & Min/Max Derivation",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/rules/SimplifyRange.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/rules/RangeInference.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/rules/AddMinMax.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/rules/BetweenToEqual.java"
+      ],
+      "summary": "Merges overlapping/disjoint range intervals across AND/OR/IN into canonical `ValueDesc`/`RangeValue` forms, folds `x BETWEEN c AND c` to `x = c`, and derives bounding min/max ranges from OR/IN via `AddMinMax` for pushdown.",
+      "conditions": "SimplifyRange runs in ExpressionOptimization; AddMinMax runs at initial normalization.",
+      "default": "always",
+      "example": "-- before\nWHERE (a > 1 AND a < 10) AND a >= 5\n-- after\nWHERE a >= 5 AND a < 10",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.case-simplify",
+      "support": "full",
+      "name": "CASE WHEN & IF Simplification",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/rules/CaseWhenToIf.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/rules/CaseWhenToCompoundPredicate.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/rules/NestedCaseWhenCondToLiteral.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/rules/PushIntoCaseWhenBranch.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/EliminateAggCaseWhen.java"
+      ],
+      "summary": "Converts single-branch CASE to IF, rewrites boolean CASE to AND/OR compounds, simplifies nested CASE conditions, pushes outer operations into CASE branches, and simplifies CASE inside aggregates.",
+      "conditions": "Runs in ExpressionOptimization and EliminateAggCaseWhen.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.cast-simplify",
+      "support": "full",
+      "name": "Cast Simplification & Comparison Cast Unwrapping",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/rules/SimplifyCastRule.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/rules/SimplifyComparisonPredicate.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/rules/ConvertAggStateCast.java"
+      ],
+      "summary": "Removes redundant casts (`CAST(x AS T)` when `x` is already `T`), unwraps widening casts around columns in comparisons by narrowing/adjusting the constant literal, and simplifies date/decimal comparisons.",
+      "conditions": "Preserves exact overflow/rounding semantics.",
+      "default": "always",
+      "example": "-- before\nWHERE CAST(int_col AS BIGINT) = 100\n-- after\nWHERE int_col = 100",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.cse",
+      "support": "full",
+      "name": "Common Sub-Expression Elimination (Physical Post-Processor)",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/processor/post/CommonSubExpressionOpt.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/processor/post/CommonSubExpressionCollector.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/processor/post/ProjectAggregateExpressionsForCse.java"
+      ],
+      "summary": "Identifies repeated expressions within `PhysicalProject`, `PhysicalFilter`, and `PhysicalHashAggregate` (including aggregate argument CSE via `ProjectAggregateExpressionsForCse`) and factors them into intermediate projections computed once.",
+      "conditions": "Controlled by enable_common_expr_pushdown / enable_aggregate_cse.",
+      "default": "always (Project/Filter); config: enable_aggregate_cse",
+      "example": "-- before\nSELECT (a+b)*2, (a+b)+1 FROM t;\n-- after\n-- computes _cse = a+b once, then _cse*2, _cse+1",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.arith-simplify",
+      "support": "full",
+      "name": "Arithmetic & Date-Arithmetic Simplification",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/rules/SimplifyArithmeticRule.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/rules/SimplifyArithmeticComparisonRule.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/rules/DateFunctionRewrite.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/rules/SimplifyTimeFieldFromUnixtime.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/rules/MergeDateTrunc.java"
+      ],
+      "summary": "Folds/reassociates arithmetic constants, rearranges comparisons (`a + 1 > 5 => a > 4`), rewrites date comparisons (`date_trunc`, `year(d) = 2024` -> range), and merges nested `date_trunc`.",
+      "conditions": "Checks integer/decimal overflow safety before rearranging.",
+      "default": "always",
+      "example": "-- before\nWHERE a + 1 > 5 AND date_add(dt, INTERVAL 1 DAY) > '2024-01-02'\n-- after\nWHERE a > 4 AND dt > '2024-01-01'",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.monotonic",
+      "support": "full",
+      "name": "Monotonic Function Range Pruning Predicates",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/processor/post/AddMonotonicFunctionPruningPredicates.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/trees/expressions/functions/Monotonic.java"
+      ],
+      "summary": "For predicates over monotonic functions (e.g., `date_trunc`, `substr`, `from_unixtime`, `to_date`), derives monotonic bounding predicates on the underlying column for zone-map and partition pruning.",
+      "conditions": "Function implements `Monotonic` interface and predicate is a comparison/range.",
+      "default": "always",
+      "example": "-- before\nWHERE date_trunc(ts, 'day') >= '2024-05-01'\n-- after\n-- derives ts >= '2024-05-01 00:00:00' for pruning",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.param-fold",
+      "support": "full",
+      "name": "Plan-Time Parameter & Stable Function Folding",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/rules/FoldConstantRuleOnFE.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/analysis/FoldConstantForSqlCache.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/trees/plans/commands/ExecuteCommand.java"
+      ],
+      "summary": "Folds non-deterministic-per-query-but-stable functions (`now()`, `current_date()`) at plan time (with SQL-cache awareness in `FoldConstantForSqlCache`) and binds prepared-statement placeholders in `ExecuteCommand`.",
+      "conditions": "Prepared statements substitute parameter values before short-circuit execution or planning.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-project",
+      "support": "full",
+      "name": "Filter Pushdown Through Project",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PushDownFilterThroughProject.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/processor/post/PushDownFilterThroughProject.java"
+      ],
+      "summary": "Pushes `LogicalFilter` below `LogicalProject` (substituting projected aliases) and also runs as a physical post-processor.",
+      "conditions": "Skips non-deterministic/volatile expressions.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-join",
+      "support": "full",
+      "name": "Outer-Join-Aware Filter Pushdown",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PushDownFilterThroughJoin.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PushDownJoinOtherCondition.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PushFilterInsideJoin.java"
+      ],
+      "summary": "Pushes filter conjuncts and non-equi join conditions down into the appropriate join children respecting INNER, LEFT/RIGHT/FULL OUTER, SEMI, and ANTI join semantics.",
+      "conditions": "Runs iteratively in `RuleSet.PUSH_DOWN_FILTERS`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-agg",
+      "support": "full",
+      "name": "HAVING Pushdown Below Aggregation",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PushDownFilterThroughAggregation.java"
+      ],
+      "summary": "Pushes predicates referencing only grouping keys (and not aggregate outputs) below `LogicalAggregate` into `WHERE`.",
+      "conditions": "Predicate slots are a subset of group-by slots.",
+      "default": "always",
+      "example": "-- before\nSELECT k, COUNT(*) FROM t GROUP BY k HAVING k > 10;\n-- after\nSELECT k, COUNT(*) FROM t WHERE k > 10 GROUP BY k;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.having-grouping-sets",
+      "support": "full",
+      "name": "Filter Pushdown Through REPEAT (GROUPING SETS)",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PushDownFilterThroughRepeat.java"
+      ],
+      "summary": "Pushes predicates on columns present in all grouping sets (common grouping keys) below `LogicalRepeat` so fewer rows are replicated.",
+      "conditions": "Predicate references only slots common to every grouping set in `LogicalRepeat`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-setop",
+      "support": "full",
+      "name": "Filter Pushdown Into Set Operations",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PushDownFilterThroughSetOperation.java"
+      ],
+      "summary": "Pushes filters into every branch of `UNION`, `INTERSECT`, and `EXCEPT`, remapping output slots to each child's output.",
+      "conditions": "Always safe for UNION/INTERSECT/EXCEPT.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-window",
+      "support": "full",
+      "name": "Filter Pushdown Through Window & PartitionTopN",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PushDownFilterThroughWindow.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PushDownFilterThroughPartitionTopN.java"
+      ],
+      "summary": "Pushes predicates on `PARTITION BY` keys below `LogicalWindow` and `LogicalPartitionTopN`.",
+      "conditions": "Predicate slots are a subset of the window's partition keys.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-scan",
+      "support": "full",
+      "name": "Filter Pushdown Into OlapScan & External Connectors",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PushDownFilterIntoSchemaScan.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/glue/translator/PhysicalPlanTranslator.java",
+        "be/src/exec/scan/olap_scanner.cpp",
+        "be/src/storage/segment/segment_iterator.cpp"
+      ],
+      "summary": "Pushes scan-level conjuncts into `PhysicalOlapScan` (converted to BE `ColumnPredicate`s and pushed-down `VExprContext`s for zone-map, index, and storage filtering) as well as JDBC, ES, Hive/Iceberg/Paimon file scans, and schema scans.",
+      "conditions": "Supported column predicates become native `ColumnPredicate`s; complex expressions run as pushed-down `VExpr`s inside `SegmentIterator`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-cte",
+      "support": "full",
+      "name": "Filter Pushdown Into CTE Producer",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/CollectFilterAboveConsumer.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/RewriteCteChildren.java"
+      ],
+      "summary": "Collects filters above all `LogicalCTEConsumer` instances and pushes their disjunction (or common conjuncts) down into the shared `LogicalCTEProducer`.",
+      "conditions": "When all consumers have filters, their OR-combined predicate is pushed into the producer.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pullup",
+      "support": "full",
+      "name": "Predicate Pull-Up for Inference & Subquery Unnesting",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PullUpPredicates.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/batch/CorrelateApplyToUnCorrelateApply.java"
+      ],
+      "summary": "Pulls up predicates from scans, filters, joins, aggregates, and unions to feed `InferPredicates` and pulls correlated filters out of `LogicalApply` during decorrelation.",
+      "conditions": "Used by InferPredicates and subquery unnesting.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.join-derive",
+      "support": "full",
+      "name": "Join Predicate & NOT NULL Inference",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/InferPredicates.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/InferJoinNotNull.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/InferFilterNotNull.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/InferAggNotNull.java"
+      ],
+      "summary": "Derives `IS NOT NULL` filters on equi-join keys and strict filter columns, and infers cross-table predicates via join equivalence classes.",
+      "conditions": "Runs before and after filter pushdown and outer-join elimination.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.reorder",
+      "support": "partial",
+      "name": "Staged Storage Predicate Evaluation (Index -> ColumnPredicate -> VExpr)",
+      "where": [
+        "be/src/storage/segment/segment_iterator.cpp:_get_row_ranges_by_column_conditions",
+        "be/src/storage/segment/segment_iterator.cpp:_next_batch_internal"
+      ],
+      "summary": "Orders storage evaluation by cost tier: short-key/PK index -> zone map -> Bloom/inverted/BKD index -> native `ColumnPredicate`s -> general `VExpr` conjuncts, but does not dynamically reorder arbitrary SQL conjuncts by runtime selectivity feedback.",
+      "conditions": "Native column predicates run before general expressions and before lazy non-predicate column reads.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.or-expansion",
+      "support": "full",
+      "name": "Cost-Based OR Expansion & Common Factor Extraction",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/OrExpansion.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/rules/ExtractCommonFactorRule.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/ExtractSingleTableExpressionFromDisjunction.java"
+      ],
+      "summary": "Extracts common conjuncts `(a AND b) OR (a AND c) => a AND (b OR c)`, extracts single-table predicates from join disjunctions, and cost-based `OrExpansion` rewrites OR join/filter conditions into `UNION ALL` with anti-duplication.",
+      "conditions": "OrExpansion is cost-based and controlled by `enable_or_expansion`.",
+      "default": "config: enable_or_expansion",
+      "example": "-- before\nSELECT * FROM a JOIN b ON a.k1 = b.k1 OR a.k2 = b.k2;\n-- after\nSELECT * FROM a JOIN b ON a.k1 = b.k1\nUNION ALL\nSELECT * FROM a JOIN b ON a.k2 = b.k2 AND NOT(a.k1 <=> b.k1);",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.prune",
+      "support": "full",
+      "name": "Column Pruning & Nested/Variant Subcolumn Pruning",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/ColumnPruning.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/NestedColumnPruning.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/VariantSubPathPruning.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/CollectCteConsumerOutput.java"
+      ],
+      "summary": "Prunes unused columns top-down across all operators including CTE producers, struct/map/array nested fields (`NestedColumnPruning`), and Variant/JSON subpaths (`VariantSubPathPruning`).",
+      "conditions": "Runs multiple times in Rewriter before and after subpath pushdown.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.merge",
+      "support": "full",
+      "name": "Project Merging & Unnecessary Project Elimination",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/MergeProjectable.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/exploration/MergeProjectsCBO.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/EliminateUnnecessaryProject.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/processor/post/MergeProjectPostProcessor.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/processor/post/RemoveUselessProjectPostProcessor.java"
+      ],
+      "summary": "Merges consecutive projections (including in CBO memo via `MergeProjectsCBO`) and removes identity/pass-through projections in both logical and physical phases.",
+      "conditions": "Preserves volatile expressions via `AddProjectForVolatileExpression`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.late-mat",
+      "support": "full",
+      "name": "Two-Phase Top-N Lazy Materialization (RowID Fetch)",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/processor/post/materialize/LazyMaterializeTopN.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/processor/post/materialize/LazySlotPruning.java",
+        "be/src/exec/rowid_fetcher.cpp",
+        "be/src/exec/operator/materialization_opertor.cpp"
+      ],
+      "summary": "Rewrites `TopN(ORDER BY ... LIMIT K)` over wide scans (and joins/searches) into a two-phase plan: phase 1 scans only filter/sort columns + `__DORIS_GLOBAL_ROWID_COL__`, sorts top K, and phase 2 (`PhysicalLazyMaterialize` / `RowIdFetcher`) fetches remaining wide columns by RowID via RPC.",
+      "conditions": "Enabled when `limit <= topn_lazy_materialization_threshold` (or `enable_two_phase_read_opt`).",
+      "default": "config: topn_lazy_materialization_threshold (default 1024)",
+      "example": "-- before\nSELECT id, big_col1, big_col2 FROM t ORDER BY score DESC LIMIT 10;\n-- after\nMaterialize(big_col1, big_col2 by rowid) <- TopN(10) <- Scan(id, score, __rowid__)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.unused-cte",
+      "support": "full",
+      "name": "Unused CTE & CTE Output Pruning",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/CTEInline.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/CollectCteConsumerOutput.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/EliminateEmptyRelation.java"
+      ],
+      "summary": "Drops unreferenced CTEs and prunes unused columns from `LogicalCTEProducer` based on the union of columns required by all `LogicalCTEConsumer`s.",
+      "conditions": "Runs during CTE rewrite.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.expr-pushdown",
+      "support": "full",
+      "name": "Expression & Project Pushdown Below Join/Union/Limit/Scan",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PushDownProject.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PushDownExpressionsInHashCondition.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PushProjectThroughUnion.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PushDownProjectThroughLimit.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PushDownVirtualColumnsIntoOlapScan.java"
+      ],
+      "summary": "Pushes projections and hash-join key expressions below joins, unions, limits, windows, and pushes virtual column expressions directly into `OlapScan`.",
+      "conditions": "Skips non-deterministic expressions.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.exists-semijoin",
+      "support": "full",
+      "name": "EXISTS / IN to Left Semi-Join",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/ExistsApplyToJoin.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/InApplyToJoin.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/batch/ApplyToJoin.java"
+      ],
+      "summary": "Transforms `EXISTS` and `IN` `LogicalApply` nodes into `LEFT_SEMI_JOIN` (or `NULL_AWARE_LEFT_SEMI_JOIN` / `MARK_JOIN` when inside disjunctions or projections).",
+      "conditions": "Runs after `CorrelateApplyToUnCorrelateApply`.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM a WHERE EXISTS (SELECT 1 FROM b WHERE a.id = b.id);\n-- after\nSELECT a.* FROM a LEFT SEMI JOIN b ON a.id = b.id;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.corr-in-lateral",
+      "support": "full",
+      "name": "Correlated IN Subquery Unnesting",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/batch/CorrelateApplyToUnCorrelateApply.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/InApplyToJoin.java"
+      ],
+      "summary": "Pulls correlated predicates out of `IN` subqueries (`UnCorrelateApplyFilter`, `UnCorrelateApplyProjectFilter`, `UnCorrelateApplyAggregateFilter`) and converts `LogicalApply` to a semi-join or mark-join.",
+      "conditions": "Supports correlated filters, projections, and aggregates inside IN subqueries.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.notexists-antijoin",
+      "support": "full",
+      "name": "NOT EXISTS to Left Anti-Join",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/ExistsApplyToJoin.java"
+      ],
+      "summary": "Converts `NOT EXISTS` `LogicalApply` into `LEFT_ANTI_JOIN`.",
+      "conditions": "Runs in `ApplyToJoin` batch.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.notin-antijoin",
+      "support": "full",
+      "name": "NOT IN to Null-Aware Left Anti-Join (with Non-Null Simplification)",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/InApplyToJoin.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/EliminateNullAwareLeftAntiJoin.java"
+      ],
+      "summary": "Converts `NOT IN (SELECT ...)` to `NULL_AWARE_LEFT_ANTI_JOIN` for exact SQL three-valued NULL semantics, then `EliminateNullAwareLeftAntiJoin` downgrades it to standard `LEFT_ANTI_JOIN` whenever inputs are provably non-nullable.",
+      "conditions": "Null-aware anti-join is natively supported by BE `HashJoinProbeOperator`.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM a WHERE a.k NOT IN (SELECT b.k FROM b);\n-- after\n-- NULL_AWARE_LEFT_ANTI_JOIN (downgraded to LEFT_ANTI_JOIN if a.k, b.k NOT NULL)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.scalar-decorrelate",
+      "support": "full",
+      "name": "Correlated Scalar Subquery Decorrelation (Count-Bug Aware + Window Rewrite)",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/ScalarApplyToJoin.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/AggScalarSubQueryToWindowFunction.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/batch/CorrelateApplyToUnCorrelateApply.java"
+      ],
+      "summary": "Decorrelates correlated scalar/aggregate subqueries to `LEFT_OUTER_JOIN` + `GROUP BY` (handling the COUNT-bug by rewriting `COUNT` over null-padded rows) and rewrites same-table aggregate scalar subqueries into a single-pass window function (`AggScalarSubQueryToWindowFunction`).",
+      "conditions": "Same-table scalar agg subquery to window avoids self-join entirely (e.g., TPC-H Q2/Q17).",
+      "default": "always",
+      "example": "-- before (TPC-H Q17 style)\nSELECT * FROM l WHERE l.qty < (SELECT 0.2*AVG(qty) FROM l l2 WHERE l2.partkey = l.partkey);\n-- after\n-- single scan of l with AVG(qty) OVER (PARTITION BY partkey)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.lateral-decorrelate",
+      "support": "partial",
+      "name": "Apply / Dependent-Join Flattening & Unnest Pushdown",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/batch/CorrelateApplyToUnCorrelateApply.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PushDownUnnestInProject.java"
+      ],
+      "summary": "Flattens correlated `LogicalApply` trees via pull-up rules and lowers `LATERAL VIEW` / `UNNEST` table-generating functions (`LogicalGenerate`), though general arbitrary SQL `LATERAL (SELECT ...)` joins have limited decorrelation compared to full Neumann-Kemper general unnesting.",
+      "conditions": "Covers standard correlated filters, projects, and aggregates under Apply.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.uncorrelated-once",
+      "support": "full",
+      "name": "Uncorrelated Subquery to Cross/Scalar Join with AssertNumRows",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/ScalarApplyToJoin.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/EliminateAssertNumRows.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PushDownJoinOnAssertNumRows.java"
+      ],
+      "summary": "Converts uncorrelated scalar subqueries into a single-row broadcast join guarded by `LogicalAssertNumRows(<=1)` (eliminated when provably returning 1 row, e.g. global aggregate), so the subquery executes once and is broadcast.",
+      "conditions": "Always applied for uncorrelated scalar/IN/EXISTS subqueries.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.cache",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Doris does not memoize correlated subquery results per outer parameter value; correlated subqueries are unnested into joins or window functions.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.magic-decorrelate",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Doris uses predicate pull-up (`CorrelateApplyToUnCorrelateApply`) and runtime filters rather than magic-set distinct-key pushdown into subqueries.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.any-all",
+      "support": "full",
+      "name": "Quantified Comparison (ANY/ALL/SOME) Rewrite",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/InApplyToJoin.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/batch/ApplyToJoin.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/analysis/SubqueryToApply.java"
+      ],
+      "summary": "Lowers `= ANY` to IN/semi-join, `<> ALL` to NOT IN/null-aware anti-join, and `< ANY` / `> ALL` quantified comparisons via `LogicalApply` to aggregate MIN/MAX or nested-loop semi/anti joins.",
+      "conditions": "Handled during SubqueryToApply and ApplyToJoin.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.exists-limit",
+      "support": "full",
+      "name": "Eliminate Sort/Limit Under Apply (EXISTS)",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/batch/EliminateUselessPlanUnderApply.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/EliminateSortUnderSubqueryOrView.java"
+      ],
+      "summary": "Strips redundant `ORDER BY` and `LIMIT` (when `limit > 0` without offset) inside `EXISTS`/`IN` subqueries; semi-join hash probe stops at first match.",
+      "conditions": "Runs in `Subquery unnesting` topic.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.count-gt-zero-to-exists",
+      "support": "partial",
+      "name": "Scalar Aggregate Subquery Simplification",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/ScalarApplyToJoin.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/EliminateAggregate.java"
+      ],
+      "summary": "Handles correlated `COUNT(*) > 0` scalar subqueries via general scalar decorrelation to outer join + group-by rather than a dedicated `COUNT(*) > 0 -> EXISTS` semi-join rule.",
+      "conditions": "Decorrelates correctly with count-bug handling, but does not short-circuit to semi-join.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.view",
+      "support": "full",
+      "name": "View & Derived-Table Inlining / Flattening",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/InlineLogicalView.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/analysis/LogicalSubQueryAliasToLogicalProject.java"
+      ],
+      "summary": "Inlines `LogicalView` after privilege checking and converts `LogicalSubQueryAlias` to `LogicalProject`, allowing full cross-boundary optimization.",
+      "conditions": "Always applied during Rewriter.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.cte-inline",
+      "support": "full",
+      "name": "Cost-Based & Heuristic CTE Inlining vs Materialization",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/CTEInline.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/CTEInliner.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/jobs/executor/Optimizer.java:generateCTEInlineAlternative"
+      ],
+      "summary": "Inlines single-reference CTEs heuristically (`CTEInline`) and in `Optimizer.generateCTEInlineAlternative` generates a filter-pushed-down inlined CTE plan as an alternative in the Cascades Memo so CBO compares materialized vs inlined costs.",
+      "conditions": "Controlled by `cte_inline_mode` and `inline_cte_referenced_threshold`.",
+      "default": "cost-based (config: cte_inline_mode)",
+      "example": "-- CBO compares:\n-- 1) Materialized CTE (MultiCastDataStreamSink -> 2 consumers)\n-- 2) Inlined CTE with consumer-specific filters pushed into each copy",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.setop-flatten",
+      "support": "full",
+      "name": "Flatten Nested Set Operations",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/MergeSetOperations.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/MergeSetOperationsExcept.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/MergeOneRowRelationIntoUnion.java"
+      ],
+      "summary": "Flattens nested `UNION`/`INTERSECT`/`EXCEPT` trees with compatible qualifiers into multi-child set operations and merges `LogicalOneRowRelation` branches directly into `LogicalUnion` constant lists.",
+      "conditions": "Always enabled in Set operation optimization topic.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.cte-reuse",
+      "support": "full",
+      "name": "Shared Materialized CTE Execution (MultiCastDataStream)",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PullUpCteAnchor.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/implementation/LogicalCTEProducerToPhysicalCTEProducer.java",
+        "be/src/exec/operator/multi_cast_data_stream_sink.cpp",
+        "be/src/exec/operator/multi_cast_data_stream_source.cpp"
+      ],
+      "summary": "Materializes a multi-consumer CTE once in `PhysicalCTEProducer` and streams its batches to all `PhysicalCTEConsumer` pipelines via BE `MultiCastDataStreamSink`/`Source`.",
+      "conditions": "Used when CBO selects materialized CTE over inlined CTE.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.elim-fk",
+      "support": "full",
+      "name": "Inner Join Elimination via Foreign Key",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/EliminateJoinByFK.java"
+      ],
+      "summary": "Eliminates an inner join to a parent/dimension table when a declared foreign-key constraint guarantees every child row matches exactly one parent row and no non-key parent columns are referenced.",
+      "conditions": "Requires declared PRIMARY KEY / UNIQUE + FOREIGN KEY constraints on the tables.",
+      "default": "always",
+      "example": "-- before (orders.cust_id FK -> customer.id)\nSELECT o.order_id FROM orders o JOIN customer c ON o.cust_id = c.id;\n-- after\nSELECT o.order_id FROM orders o WHERE o.cust_id IS NOT NULL;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.elim-outer-unique",
+      "support": "full",
+      "name": "Left Outer Join Elimination via Unique Key",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/EliminateJoinByUnique.java"
+      ],
+      "summary": "Eliminates a `LEFT OUTER JOIN` when the inner (right) side is provably unique on the equi-join keys (via UK/PK/GROUP BY/DISTINCT functional dependencies) and none of its columns are used above the join.",
+      "conditions": "Uses `DataTrait` / `FuncDeps` uniqueness tracking.",
+      "default": "always",
+      "example": "-- before (b.id is UNIQUE)\nSELECT a.* FROM a LEFT JOIN b ON a.id = b.id;\n-- after\nSELECT a.* FROM a;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.elim-self",
+      "support": "partial",
+      "name": "Self-Join Elimination (Only via Outer/FK Rules)",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/EliminateJoinByUnique.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/AggScalarSubQueryToWindowFunction.java"
+      ],
+      "summary": "Eliminates redundant self-joins when structured as an outer join on a unique key or a correlated scalar aggregate subquery (`AggScalarSubQueryToWindowFunction`), but does not have a dedicated general inner self-join elimination rule.",
+      "conditions": "Applies to left-join-on-unique or scalar-agg-subquery patterns.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.outer-to-inner",
+      "support": "full",
+      "name": "Outer Join Simplification via Null-Rejecting Predicates",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/EliminateOuterJoin.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/ConvertOuterJoinToAntiJoin.java"
+      ],
+      "summary": "Converts `LEFT`/`RIGHT`/`FULL OUTER JOIN` to `INNER JOIN` (or `LEFT`/`RIGHT` to `ANTI JOIN` when filtering `right.key IS NULL`) when a predicate above the join rejects NULLs from the nullable side.",
+      "conditions": "Runs iteratively inside `RuleSet.PUSH_DOWN_FILTERS`.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM a LEFT JOIN b ON a.id = b.id WHERE b.val > 10;\n-- after\nSELECT * FROM a INNER JOIN b ON a.id = b.id WHERE b.val > 10;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.full-to-left",
+      "support": "full",
+      "name": "FULL OUTER to LEFT/RIGHT/INNER Join Conversion",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/EliminateOuterJoin.java"
+      ],
+      "summary": "Downgrades `FULL OUTER JOIN` to `LEFT OUTER JOIN`, `RIGHT OUTER JOIN`, or `INNER JOIN` when null-rejecting predicates apply to one or both sides.",
+      "conditions": "Uses `ExpressionUtils.canEvaluateToNull` / null-rejection check.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.semi-reduce",
+      "support": "full",
+      "name": "Semi-Join Reduction & Pushdown",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/TransposeSemiJoinLogicalJoin.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/TransposeSemiJoinAgg.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/EliminateSemiJoin.java"
+      ],
+      "summary": "Transposes semi-joins below inner/outer joins and aggregations to reduce intermediate row counts early, and eliminates redundant semi-joins.",
+      "conditions": "Runs in both RBO rewrite and Cascades exploration (`LogicalJoinSemiJoinTransposeProject`, `TransposeAggSemiJoinProject`).",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.empty-prune",
+      "support": "full",
+      "name": "Empty-Relation Propagation Across Joins & Operators",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/EliminateEmptyRelation.java"
+      ],
+      "summary": "Propagates `LogicalEmptyRelation` through INNER/OUTER/SEMI/ANTI joins, filters, projects, aggregates, sorts, Top-N, unions, intersections, and excepts.",
+      "conditions": "Handles outer-join preservation of non-empty side.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.cross-to-inner",
+      "support": "full",
+      "name": "Cross Join to Inner Join Conversion",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/ConvertInnerOrCrossJoin.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/FindHashConditionForJoin.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/ExtractFilterFromCrossJoin.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/ReorderJoin.java"
+      ],
+      "summary": "Extracts join predicates from filters above cross joins, identifies equi-join hash conditions, and converts `CROSS JOIN` into `INNER JOIN` (reordering multi-way joins to avoid Cartesian products).",
+      "conditions": "Runs in Rewrite join topic.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.redundant-distinct",
+      "support": "full",
+      "name": "Uniqueness-Based DISTINCT / Group-By Reasoning Around Joins",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/EliminateGroupBy.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/EliminateGroupByKey.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/properties/DataTrait.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/properties/FuncDeps.java"
+      ],
+      "summary": "Propagates uniqueness and functional dependencies (`DataTrait` / `FuncDeps`) through joins to eliminate redundant `DISTINCT` / `GROUP BY` or drop functionally determined grouping keys.",
+      "conditions": "Tracks unique keys and uniform (constant) columns across operators.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.dp",
+      "support": "full",
+      "name": "DPHyp Hypergraph Dynamic Programming & Cascades Memo DP",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/jobs/joinorder/JoinOrderJob.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/jobs/joinorder/hypergraph/SubgraphEnumerator.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/jobs/joinorder/hypergraph/HyperGraph.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/jobs/joinorder/hypergraph/GraphSimplifier.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/jobs/joinorder/hypergraphv2/"
+      ],
+      "summary": "Uses Cascades top-down Memo DP for small join graphs (<= `max_table_count_use_cascades_join_reorder`, default 10) and switches to **DPHyp** hypergraph enumeration (supporting up to 64 joins, with `GraphSimplifier` when join count is large) for larger join graphs.",
+      "conditions": "Enabled by default; switches automatically based on `continuousJoinNum > maxTableCount` or `enable_dphyp_optimizer`.",
+      "default": "cost-based (always)",
+      "example": "-- <= 10 tables: Cascades Memo (Zig-Zag / Bushy rules)\n-- 11..64 tables: DPHyp hypergraph DP with GraphSimplifier",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.greedy",
+      "support": "partial",
+      "name": "Heuristic Initial Join Reordering & Hypergraph Simplification",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/ReorderJoin.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/jobs/joinorder/hypergraph/GraphSimplifier.java"
+      ],
+      "summary": "Runs a heuristic multi-join reorder (`ReorderJoin`) to eliminate avoidable cross joins before CBO, and uses greedy `GraphSimplifier` to restrict hypergraph search space when join counts are high.",
+      "conditions": "Always runs before Memo construction.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.genetic",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Doris does not use genetic/randomized join ordering; it uses Cascades Memo DP for <=10 tables and DPHyp with GraphSimplifier for up to 64 tables.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.outer-reorder",
+      "support": "full",
+      "name": "Outer / Semi / Anti Join Reordering (CD-C Conflict Rules & LAsscom/Assoc)",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/jobs/joinorder/hypergraph/ConflictRulesMaker.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/exploration/join/OuterJoinLAsscomProject.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/exploration/join/OuterJoinAssocProject.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/exploration/join/LogicalJoinSemiJoinTransposeProject.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/exploration/join/SemiJoinSemiJoinTransposeProject.java"
+      ],
+      "summary": "Reorders joins across outer, semi, and anti joins using both Cascades algebraic rules (LAsscom, Assoc, Semi-Join Transpose) and Moerkotte-Neumann CD-C conflict rules in DPHyp.",
+      "conditions": "Checks null-rejection and predicate-dependency conditions for semantic equivalence.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.bushy",
+      "support": "full",
+      "name": "Bushy Join Tree Exploration",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/RuleSet.java:BUSHY_TREE_JOIN_REORDER",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/exploration/join/JoinExchangeBothProject.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/exploration/join/InnerJoinLeftAssociateProject.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/exploration/join/InnerJoinRightAssociateProject.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/jobs/joinorder/hypergraph/SubgraphEnumerator.java"
+      ],
+      "summary": "Explores bushy join trees in both Cascades (via `BUSHY_TREE_JOIN_REORDER` rules) and DPHyp hypergraph enumeration.",
+      "conditions": "Controlled by `disable_join_reorder` and table count thresholds.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.cardinality",
+      "support": "full",
+      "name": "Cardinality & Cost-Driven Join Ordering",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/stats/StatsCalculator.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/stats/JoinEstimation.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/stats/FilterEstimation.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/cost/CostModel.java"
+      ],
+      "summary": "Drives join order and distribution selection using column statistics (row count, NDV, min/max, null count, histograms) and HBO historical row counts.",
+      "conditions": "Falls back to left-zig-zag join reorder when column stats are unknown.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.hints",
+      "support": "full",
+      "name": "Join Order & Distribution Hints (`LEADING`, `ORDERED`, `SHUFFLE`, `BROADCAST`)",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/properties/SelectHintLeading.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/properties/SelectHintOrdered.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/analysis/LeadingJoin.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/hint/DistributeHint.java"
+      ],
+      "summary": "Supports `/*+ LEADING(a b c) */`, `/*+ ORDERED */`, and join-level `[SHUFFLE]` / `[BROADCAST]` hints to fix join order and distribution.",
+      "conditions": "LEADING hint disables automatic join reordering for the hinted subtree.",
+      "default": "always (when hint specified)",
+      "example": "SELECT /*+ LEADING(orders {customer nation}) */ * FROM orders JOIN customer ...",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.join-algo",
+      "support": "partial",
+      "name": "Physical Join Algorithm Selection (Hash Join vs Nested Loop Join)",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/implementation/LogicalJoinToHashJoin.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/implementation/LogicalJoinToNestedLoopJoin.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/util/JoinUtils.java"
+      ],
+      "summary": "Chooses `PhysicalHashJoin` whenever equi-join hash conditions exist and `PhysicalNestedLoopJoin` for cross joins or non-equi joins. Does not implement Sort-Merge Join or Index-Nested-Loop Join.",
+      "conditions": "Hash join for equi-joins; nested-loop join for non-equi/cross joins.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.build-side",
+      "support": "full",
+      "name": "Cost-Based Hash Join Build Side Selection",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/exploration/join/JoinCommute.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/cost/CostModel.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/properties/ChildrenPropertiesRegulator.java"
+      ],
+      "summary": "Uses `JoinCommute` in Cascades/DPHyp and `CostModel` (penalizing build-side row count/width) to place the smaller relation on the right (build) side of `PhysicalHashJoin`.",
+      "conditions": "Respects join type commutativity (e.g., LEFT <-> RIGHT OUTER, LEFT <-> RIGHT SEMI/ANTI).",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.right-semi-join",
+      "support": "full",
+      "name": "Right Semi Join & Right Anti Join",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/trees/plans/JoinType.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/exploration/join/JoinCommute.java",
+        "be/src/exec/operator/hashjoin_probe_operator.cpp"
+      ],
+      "summary": "Supports `RIGHT_SEMI_JOIN`, `RIGHT_ANTI_JOIN`, `NULL_AWARE_RIGHT_ANTI_JOIN`, and `RIGHT_OUTER_JOIN` so the smaller outer side can be hashed while the larger inner side probes.",
+      "conditions": "Generated by `JoinCommute` when cost model favors building on the outer side.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.runtime-filter",
+      "support": "full",
+      "name": "Runtime Filters (Bloom, IN, Min/Max, IN_OR_BLOOM, Bitmap)",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/processor/post/RuntimeFilterGenerator.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/processor/post/RuntimeFilterPushDownVisitor.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/processor/post/RuntimeFilterPruner.java",
+        "be/src/exec/runtime_filter/runtime_filter_producer.cpp",
+        "be/src/exec/runtime_filter/runtime_filter_consumer.cpp"
+      ],
+      "summary": "Generates hash-join, cross-join, and set-op runtime filters (IN, BLOOM_FILTER, MIN_MAX, IN_OR_BLOOM_FILTER, BITMAP_FILTER), pushes them through joins/aggs/unions/CTEs down to `SegmentIterator` and external scans, and prunes ineffective filters via `RuntimeFilterPruner`.",
+      "conditions": "Supports local and global merge across BEs; adaptive `IN_OR_BLOOM_FILTER` switches from IN to Bloom if build side exceeds `runtime_filter_max_in_num`.",
+      "default": "config: runtime_filter_mode (default GLOBAL)",
+      "example": "-- Build side (small dim table) builds IN/BLOOM/MIN_MAX RF\n-- Probe side OlapScan prunes partitions, segments, zone maps, and rows",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.partitionwise",
+      "support": "full",
+      "name": "Colocated / Bucket-Shuffle Join & Local Aggregation",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/properties/DistributionSpecHash.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/properties/ChildrenPropertiesRegulator.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/properties/RequestPropertyDeriver.java"
+      ],
+      "summary": "Detects bucket-aligned tables (same table, colocated group, or matching hash distribution) to execute bucket-shuffle joins, colocate joins, and single-phase local aggregations without network repartitioning.",
+      "conditions": "Controlled by `enable_colocate_plan` and `enable_bucket_shuffle_join`.",
+      "default": "cost-based (on by default)",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.bka-mrr",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Doris is a columnar MPP engine without B-tree secondary-index Batched Key Access or Multi-Range Read.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.memoize",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Doris does not implement a parameterized inner-side Memoize operator for nested-loop joins.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.memoize-antijoin",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Doris does not implement Memoize caching for anti-joins.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.parallel",
+      "support": "full",
+      "name": "PipelineX Morsel-Driven Parallel Execution",
+      "where": [
+        "be/src/exec/pipeline/pipeline_fragment_context.cpp",
+        "be/src/exec/pipeline/pipeline_task.cpp",
+        "be/src/exec/exchange/local_exchange_sink_operator.cpp",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/trees/plans/distribute/"
+      ],
+      "summary": "Executes queries as parallel PipelineX DAGs across BE nodes and local CPU cores with local exchange (passthrough, hash-shuffle, adaptive passthrough, broadcast) and scanner thread pools.",
+      "conditions": "Parallelism controlled by `parallel_pipeline_task_num`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.adaptive",
+      "support": "partial",
+      "name": "Adaptive Runtime Filter Conversion, Skew Salting & Streaming Pre-Agg",
+      "where": [
+        "be/src/exec/runtime_filter/runtime_filter_wrapper.cpp",
+        "be/src/exec/operator/streaming_aggregation_operator.cpp",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/SaltJoin.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/SkewJoin.java"
+      ],
+      "summary": "Adapts at runtime by converting `IN_OR_BLOOM` runtime filters based on actual build size, dynamically bypassing local streaming pre-aggregation when reduction ratio is poor (`streaming_agg`), and supporting skew-salted joins (`SaltJoin`) and HBO feedback across queries; does not dynamically switch join algorithms mid-query.",
+      "conditions": "Streaming pre-agg bypass triggers automatically on low reduction ratio.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.vectorize",
+      "support": "full",
+      "name": "Pure Vectorized SIMD Execution Engine",
+      "where": [
+        "be/src/core/column/column_vector.cpp",
+        "be/src/core/column/columns_common.cpp",
+        "be/src/exec/operator/operator.cpp"
+      ],
+      "summary": "All BE execution operators and expressions operate on columnar `Block` batches (default 4096 rows) with SSE2/AVX2/NEON SIMD kernels for filtering, hashing, and aggregation; no LLVM JIT codegen.",
+      "conditions": "Vectorized execution is the sole execution engine in Doris.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.factorized-rows",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Doris materializes flat columnar `Block`s after joins rather than preserving factorized/unflattened row representations.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.distribution",
+      "support": "full",
+      "name": "Cascades Distribution Property Enforcement & Shuffle Key Pruning",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/properties/RequestPropertyDeriver.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/properties/ChildOutputPropertyDeriver.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/properties/ChildrenPropertiesRegulator.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/properties/EnforceMissingPropertiesHelper.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/processor/post/ShuffleKeyPruner.java"
+      ],
+      "summary": "Cost-based enforcement of Hash, Broadcast (Replicated), Gather, Bucket-Shuffle, and Colocate distributions in Cascades, plus `ShuffleKeyPruner` to drop functionally redundant shuffle keys.",
+      "conditions": "Compares broadcast vs hash-shuffle vs bucket-shuffle costs in Memo.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.eager",
+      "support": "full",
+      "name": "Eager Aggregation Pushdown Below Join",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/eageraggregation/PushDownAggregation.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/eageraggregation/ReorderJoinBeforeEagerAgg.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PushDownAggThroughJoinOnPkFk.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/exploration/EagerCount.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/exploration/EagerGroupBy.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/exploration/EagerGroupByCount.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/exploration/EagerSplit.java"
+      ],
+      "summary": "Pushes partial or full aggregation (`SUM`, `COUNT`, `MIN`, `MAX`) below joins both deterministically on PK/FK (`PushDownAggThroughJoinOnPkFk`) and via eager-aggregation rewrite/exploration rules (`PushDownAggregation`, `EagerGroupBy`, `EagerCount`, `EagerSplit`).",
+      "conditions": "Controlled by `enable_agg_pushdown` / `enable_eager_agg`.",
+      "default": "config: enable_agg_pushdown",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.pullup",
+      "support": "partial",
+      "name": "Aggregate Pushdown / Pull-up Across Union & Semi-Join",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/exploration/TransposeAggSemiJoinProject.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/TransposeSemiJoinAgg.java"
+      ],
+      "summary": "Transposes `LogicalAggregate` and `LEFT_SEMI_JOIN` so semi-join filtering can happen before or after aggregation depending on cost, though general aggregate pull-up above inner joins is not performed.",
+      "conditions": "Semi-join key must be a subset of grouping keys.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.two-phase",
+      "support": "full",
+      "name": "Multi-Phase (1/2/3/4-Stage) Distributed Aggregation",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/implementation/AggregateStrategies.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/implementation/SplitAggWithoutDistinct.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/implementation/SplitAggMultiPhase.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/implementation/SplitAggMultiPhaseWithoutGbyKey.java"
+      ],
+      "summary": "Explores 1-phase (colocated), 2-phase (local -> shuffle -> global), 3-phase, and 4-phase distributed aggregation plans in Cascades and selects the lowest-cost strategy based on NDV and distribution.",
+      "conditions": "Runs as Cascades implementation rules.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-split",
+      "support": "full",
+      "name": "Distinct Aggregate Splitting & Skew Strategy Selection",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/DistinctAggStrategySelector.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/DistinctAggregateRewriter.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/CountDistinctRewrite.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/implementation/AggregateStrategies.java:twoPhaseAggregateWithDistinct",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/implementation/SplitAggMultiPhase.java"
+      ],
+      "summary": "Expands single and multi-DISTINCT aggregates into 2/3/4-phase plans (including skew-mitigating partial-final split on distinct keys, `GROUPING SETS`/CTE split for multi-distinct, and `AGG_SKEW_REWRITE`).",
+      "conditions": "Selects between multi-distinct-count, CTE/repeat expansion, and 3/4-phase distinct split based on NDV and skew hints.",
+      "default": "cost-based",
+      "example": "-- before\nSELECT k, COUNT(DISTINCT a), COUNT(DISTINCT b) FROM t GROUP BY k;\n-- after\n-- 3/4-phase split or Repeat-based distinct expansion",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-reduce",
+      "support": "full",
+      "name": "Functional Dependency & Uniform Group-By Key Elimination",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/EliminateGroupByKey.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/EliminateGroupByKeyByUniform.java"
+      ],
+      "summary": "Removes functionally determined keys from `GROUP BY` using `FuncDeps` (e.g., `GROUP BY pk, non_pk` -> `GROUP BY pk`) and removes uniform/constant grouping keys.",
+      "conditions": "Uses `DataTrait` functional dependency and uniform-value tracking.",
+      "default": "always",
+      "example": "-- before (id is PK)\nSELECT id, name, SUM(v) FROM t GROUP BY id, name;\n-- after\nSELECT id, any_value(name), SUM(v) FROM t GROUP BY id;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-elim",
+      "support": "full",
+      "name": "Eliminate Redundant GROUP BY / DISTINCT",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/EliminateGroupBy.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/EliminateAggregate.java"
+      ],
+      "summary": "Removes `GROUP BY` / `DISTINCT` entirely when grouping keys are already unique on the child relation (via PK/UK/prior GROUP BY) and converts single-row aggregates to scalar expressions.",
+      "conditions": "Requires child `DataTrait.isUnique(groupByKeys)`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.minmax-index",
+      "support": "full",
+      "name": "Storage-Layer Metadata & Index COUNT/MIN/MAX",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/implementation/AggregateStrategies.java",
+        "be/src/storage/segment/count_on_index_fastpath.h",
+        "be/src/storage/segment/segment_iterator.cpp:_emit_count_shortcut_batch"
+      ],
+      "summary": "Pushes `COUNT(*)`, `COUNT(col)`, `MIN(col)`, and `MAX(col)` directly to `PhysicalStorageLayerAggregate` (`PUSH_AGG_OP`: `COUNT`, `MINMAX`, `COUNT_ON_INDEX`) to answer from segment row counts, zone-map min/max, or inverted-index bitmaps without scanning data pages.",
+      "conditions": "Applies to Duplicate/Unique-MoW/Agg tables (and Parquet/ORC file scans via `STORAGE_LAYER_AGGREGATE_*_FOR_FILE_SCAN`).",
+      "default": "always",
+      "example": "-- before\nSELECT COUNT(*), MIN(ts), MAX(ts) FROM events;\n-- after\nPhysicalStorageLayerAggregate(MINMAX/COUNT) -> PhysicalOlapScan",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.reuse",
+      "support": "full",
+      "name": "Aggregate Deduplication, Merging & Unused Aggregate Pruning",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/MergeAggregate.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/MergePercentileToArray.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/ColumnPruning.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/processor/post/ProjectAggregateExpressionsForCse.java"
+      ],
+      "summary": "Deduplicates identical aggregate calls within an `Aggregate`, merges consecutive compatible `LogicalAggregate` nodes, merges multiple `percentile` calls on the same column into `percentile_array`, and prunes unused aggregates.",
+      "conditions": "Always enabled in Rewriter.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-to-groupby",
+      "support": "full",
+      "name": "SELECT DISTINCT to LogicalAggregate Conversion",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/analysis/ProjectWithDistinctToAggregate.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/BuildAggForUnion.java"
+      ],
+      "summary": "Converts `SELECT DISTINCT` projections and `UNION DISTINCT` into `LogicalAggregate` with empty aggregate functions so all aggregation optimizations (multi-phase, key elimination, limit pushdown) apply uniformly.",
+      "conditions": "Runs during Analysis and Set operation optimization.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.grouping-sets",
+      "support": "full",
+      "name": "GROUPING SETS / ROLLUP / CUBE Expansion & Pre-Aggregation",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/DecomposeRepeatWithPreAggregation.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PushDownFilterThroughRepeat.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/implementation/LogicalRepeatToPhysicalRepeat.java"
+      ],
+      "summary": "Expands `GROUPING SETS`/`ROLLUP`/`CUBE` into `LogicalRepeat` + `LogicalAggregate`, pushes common filters below `Repeat`, and decomposes `Repeat` with pre-aggregation (`DecomposeRepeatWithPreAggregation`) when beneficial.",
+      "conditions": "Always enabled; pre-aggregation decomposition reduces row multiplication.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.filter-extract",
+      "support": "partial",
+      "name": "Aggregate FILTER / Conditional Aggregation Rewrite",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/EliminateAggCaseWhen.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/analysis/ExpressionAnalyzer.java"
+      ],
+      "summary": "Lowers `agg(x) FILTER (WHERE cond)` to `agg(IF(cond, x, NULL))` (or `count_if`/`sum_if`) and simplifies `CASE WHEN` inside aggregates via `EliminateAggCaseWhen`.",
+      "conditions": "Handled in analyzer and EliminateAggCaseWhen.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.streaming",
+      "support": "partial",
+      "name": "Adaptive Streaming Pre-Aggregation (Hash-Based, Not Sort-Ordered)",
+      "where": [
+        "be/src/exec/operator/streaming_aggregation_operator.cpp",
+        "be/src/exec/operator/distinct_streaming_aggregation_operator.cpp"
+      ],
+      "summary": "Uses `StreamingAggregationOperator` and `DistinctStreamingAggregationOperator` for local pre-aggregation that streams rows directly downstream when hash-table reduction ratio is poor, but does not implement sort-ordered streaming aggregation exploiting input sort order.",
+      "conditions": "Used automatically for local phase of 2-phase hash aggregation.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-reorder",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Doris uses hash-based aggregation (`PhysicalHashAggregate`) and does not reorder `GROUP BY` keys to match `ORDER BY` or input sort order.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-reorder",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Doris lowers `SELECT DISTINCT` to hash aggregation and does not reorder distinct keys to avoid sorting.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.const-keys",
+      "support": "full",
+      "name": "Eliminate Constant & Uniform GROUP BY / DISTINCT Keys",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/EliminateGroupByKeyByUniform.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/RuleType.java:ELIMINATE_GROUP_BY_CONSTANT",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/RuleType.java:ELIMINATE_DISTINCT_CONSTANT"
+      ],
+      "summary": "Removes constant expressions and uniform (single-valued) slots from `GROUP BY` and `DISTINCT` key lists.",
+      "conditions": "Always enabled in Rewriter.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.elim",
+      "support": "full",
+      "name": "Redundant Sort Elimination & Order Property Satisfaction",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/EliminateSort.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/properties/OrderSpec.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/properties/RequestPropertyDeriver.java"
+      ],
+      "summary": "Eliminates redundant `LogicalSort` nodes (e.g. sort under aggregate without limit, duplicate sorts) and avoids enforcing physical sort when child `OrderSpec` already satisfies required order.",
+      "conditions": "Runs in Rewriter and Cascades property enforcement.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.limit-pushdown",
+      "support": "full",
+      "name": "LIMIT & Top-N Pushdown Through Join/Union/Window/CTE",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PushDownLimit.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PushDownLimitDistinctThroughJoin.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PushDownLimitDistinctThroughUnion.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PushDownTopNThroughJoin.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PushDownTopNThroughUnion.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PushDownTopNThroughWindow.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/CollectLimitAboveConsumer.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/SplitLimit.java"
+      ],
+      "summary": "Splits global `LIMIT` into local+global limits and pushes `LIMIT`, `LIMIT DISTINCT`, `TopN`, and `TopN DISTINCT` through outer/cross joins, unions, windows, and CTE consumers.",
+      "conditions": "Respects join type (outer side of LEFT/RIGHT join) and preserves exact offset/limit.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.topn",
+      "support": "full",
+      "name": "ORDER BY + LIMIT to Two-Phase PhysicalTopN Heap Sort",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/LimitSortToTopN.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/MergeTopNs.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/implementation/LogicalTopNToPhysicalTopN.java",
+        "be/src/exec/sort/heap_sorter.cpp"
+      ],
+      "summary": "Fuses `LogicalLimit` over `LogicalSort` into `LogicalTopN`, lowers to two-phase local/global `PhysicalTopN` executed by BE `HeapSorter` (plus dynamic Top-N runtime filter pushdown via `TopNScanOpt`).",
+      "conditions": "Always enabled when `LIMIT` sits above `ORDER BY`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.incremental",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Doris does not implement incremental/partial sort on a presorted prefix of `ORDER BY` keys; it sorts the full key list or uses `PartitionSort` per partition.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.subquery-drop",
+      "support": "full",
+      "name": "Drop Useless ORDER BY in Subqueries and Views",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/EliminateSortUnderSubqueryOrView.java"
+      ],
+      "summary": "Removes `ORDER BY` without `LIMIT` inside derived tables, subqueries, and views where ordering has no semantic effect.",
+      "conditions": "Always enabled in Plan Normalization.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.key-reduce",
+      "support": "full",
+      "name": "Remove Constant & Redundant ORDER BY Keys",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/EliminateOrderByConstant.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/EliminateOrderByKey.java"
+      ],
+      "summary": "Removes constant expressions, duplicate keys, and functionally determined trailing keys from `ORDER BY` lists.",
+      "conditions": "Uses `DataTrait` / `FuncDeps`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.union-distinct",
+      "support": "full",
+      "name": "UNION DISTINCT to UNION ALL / Aggregate Optimization",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/InferSetOperatorDistinct.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/BuildAggForUnion.java"
+      ],
+      "summary": "Converts `UNION DISTINCT` into `LogicalAggregate` over `UNION ALL` (enabling distributed multi-phase dedup and aggregate pushdown) and infers distinctness across set operations.",
+      "conditions": "Runs in Set operation optimization topic.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.intersect-except-join",
+      "support": "partial",
+      "name": "INTERSECT / EXCEPT to Join Rewrite (When Spilling) + Intersect Reordering",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/RewriteSetOperationToJoinWhenSpill.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/exploration/IntersectReorder.java"
+      ],
+      "summary": "Normally executes `INTERSECT` and `EXCEPT` via dedicated hash set-op operators (`PhysicalIntersect`/`PhysicalExcept`) with cost-based `IntersectReorder`, and rewrites them to semi/anti joins when spill-to-disk is enabled.",
+      "conditions": "Join rewrite triggers when `enable_spill` is enabled.",
+      "default": "config: enable_spill",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.merge",
+      "support": "full",
+      "name": "Merge Adjacent Set Operations & Pull-Up Join From UNION ALL",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/MergeSetOperations.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/MergeSetOperationsExcept.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PullUpJoinFromUnionAll.java"
+      ],
+      "summary": "Merges consecutive `UNION`/`INTERSECT`/`EXCEPT` nodes, merges constant `OneRowRelation`s into `UNION`, and can pull common joins out of `UNION ALL` branches.",
+      "conditions": "Always enabled in Rewriter.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.agg-pushdown",
+      "support": "full",
+      "name": "Push COUNT, Project, Filter, Limit, TopN Into UNION Branches",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PushCountIntoUnionAll.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PushProjectThroughUnion.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PushProjectIntoUnion.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PushDownLimit.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PushDownTopNThroughUnion.java"
+      ],
+      "summary": "Pushes `COUNT(*)` / `COUNT(col)` (`PushCountIntoUnionAll`), projections, filters, limits, and Top-N operators into each branch of `UNION ALL`.",
+      "conditions": "Always enabled in Rewriter.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.merge",
+      "support": "full",
+      "name": "Window Function Normalization & Sort Sharing",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/ExtractAndNormalizeWindowExpression.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/DistinctWindowExpression.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/implementation/LogicalWindowToPhysicalWindow.java"
+      ],
+      "summary": "Normalizes window specifications, deduplicates identical window expressions, and groups windows sharing the same `(PARTITION BY, ORDER BY)` into a single `PhysicalWindow` so they share one partition/sort pass.",
+      "conditions": "Always enabled in Window analysis topic.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.topn",
+      "support": "full",
+      "name": "Window Ranking Filter to PhysicalPartitionTopN",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/CreatePartitionTopNFromWindow.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/implementation/LogicalPartitionTopNToPhysicalPartitionTopN.java",
+        "be/src/exec/operator/partition_sort_sink_operator.cpp"
+      ],
+      "summary": "Rewrites `ROW_NUMBER()`/`RANK()`/`DENSE_RANK() <= K` filters over `LogicalWindow` into a two-phase `PhysicalPartitionTopN` operator that maintains a bounded per-partition heap before the global shuffle and window.",
+      "conditions": "Fires when filter bounds the ranking function to a constant `<= K`.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY p ORDER BY v DESC) rn FROM t) s WHERE rn <= 5;\n-- after\n-- inserts Local PartitionTopN(5) before Exchange + Window",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.to-agg",
+      "support": "partial",
+      "name": "Aggregate Scalar Subquery to Window Function",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/AggScalarSubQueryToWindowFunction.java"
+      ],
+      "summary": "Rewrites correlated aggregate scalar subqueries over the same base table into a single-scan `LogicalWindow`, avoiding a self-join; does not rewrite arbitrary window functions into aggregate+join.",
+      "conditions": "Same table and compatible predicates between outer and inner query.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.prune",
+      "support": "full",
+      "name": "Unused Window Expression Pruning & Simplification",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/SimplifyWindowExpression.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/ColumnPruning.java"
+      ],
+      "summary": "Prunes unreferenced window functions via `ColumnPruning` and simplifies trivial window expressions (`SimplifyWindowExpression`).",
+      "conditions": "Always enabled in Rewriter.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.index-scan",
+      "support": "full",
+      "name": "Short-Key, Primary-Key, Inverted, BKD & ANN Index Scans",
+      "where": [
+        "be/src/storage/index/short_key_index.cpp",
+        "be/src/storage/index/primary_key_index.cpp",
+        "be/src/storage/index/inverted/inverted_index_reader.cpp",
+        "be/src/storage/index/ann/ann_index_reader.cpp",
+        "be/src/storage/segment/segment_iterator.cpp"
+      ],
+      "summary": "Combines sparse short-key prefix index seeks, Unique-MoW primary-key index lookups, CLucene/SNII inverted & BKD-tree indexes, and FAISS ANN vector indexes inside `SegmentIterator`.",
+      "conditions": "Automatically selected per segment based on available indexes and pushed predicates.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.index-only",
+      "support": "partial",
+      "name": "Index-Only COUNT(*) & Virtual Column Match/Score/Distance Reads",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/implementation/AggregateStrategies.java",
+        "be/src/storage/segment/count_on_index_fastpath.h",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PushDownMatchProjectionAsVirtualColumn.java"
+      ],
+      "summary": "Answers `COUNT(*)` directly from inverted-index bitmaps without reading data pages (`COUNT_ON_INDEX`), and reads BM25 scores / vector distances from indexes as virtual columns without reading raw text/vector columns; does not do general B-tree covering scans.",
+      "conditions": "Applies when all predicates are satisfied by inverted indexes (and no delete predicates interfere).",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.bitmap",
+      "support": "full",
+      "name": "Roaring Bitmap Index Intersection & Union",
+      "where": [
+        "be/src/storage/index/inverted/query/engine/intersection.cpp",
+        "be/src/storage/index/inverted/query/exec/roaring_docid_sink.h",
+        "be/src/storage/segment/segment_iterator.cpp:_apply_inverted_index"
+      ],
+      "summary": "Evaluates multiple inverted-index and BKD-tree predicates per segment as compressed `roaring::Roaring` row-ID bitmaps and combines them via boolean AND/OR/AND-NOT before touching column data.",
+      "conditions": "Used whenever multiple columns have inverted/BKD indexes.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.skip-scan",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Doris uses sparse short-key prefix indexes and columnar zone maps/inverted indexes rather than B-tree loose/skip index scans.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.icp",
+      "support": "full",
+      "name": "Storage-Layer Predicate Pushdown (ColumnPredicate & VExpr)",
+      "where": [
+        "be/src/storage/predicate/column_predicate.h",
+        "be/src/storage/segment/segment_iterator.cpp:_next_batch_internal"
+      ],
+      "summary": "Pushes both simple predicates (`ColumnPredicate`: `=`, `<`, `IN`, `IS NULL`, `LIKE`, Bloom) and compound `VExpr` predicates directly into `SegmentIterator` to filter rows before materializing non-predicate columns.",
+      "conditions": "Always enabled for `OlapScan`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.partition-prune",
+      "support": "full",
+      "name": "Static & Dynamic Runtime Partition and Tablet Pruning",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PruneOlapScanPartition.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PruneOlapScanTablet.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PruneEmptyPartition.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PruneFileScanPartition.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/processor/post/PrunePartitionPredicate.java",
+        "be/src/exec/runtime_filter/runtime_filter_partition_pruner.cpp",
+        "be/src/exec/runtime_filter/runtime_filter_bucket_pruner.cpp"
+      ],
+      "summary": "Performs compile-time range/list partition pruning and hash-bucket tablet pruning in FE (plus `PrunePartitionPredicate` to drop redundant partition predicates), and dynamic runtime-filter partition & bucket pruning in BE.",
+      "conditions": "Supports multi-column range/list partitions and external Hive/Iceberg/Paimon partitions.",
+      "default": "always",
+      "example": "-- static: WHERE dt BETWEEN '2024-01-01' AND '2024-01-07' prunes partitions in FE\n-- dynamic: join RF prunes partitions/buckets at runtime in BE",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.zonemap",
+      "support": "full",
+      "name": "Segment, Page & Expression Zone-Map Pruning",
+      "where": [
+        "be/src/storage/index/zone_map/zone_map_index.cpp",
+        "be/src/storage/segment/segment_iterator.cpp:_get_row_ranges_from_conditions",
+        "be/src/storage/segment/segment_iterator.cpp:_apply_expr_zonemap_to_row_ranges"
+      ],
+      "summary": "Prunes entire segments and individual column data pages using min/max/has_null/has_positive_inf zone-map metadata, including expression-level zone-map evaluation (`_apply_expr_zonemap_to_row_ranges`) and Parquet/ORC row-group/page stats.",
+      "conditions": "Automatically maintained for all key and value columns in SegmentV2.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.sample",
+      "support": "full",
+      "name": "Table Sample & Approximate Aggregation Functions",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/trees/plans/logical/LogicalOlapScan.java",
+        "be/src/exec/scan/olap_scanner.cpp",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/rules/MedianConvert.java"
+      ],
+      "summary": "Supports `TABLESAMPLE(n PERCENT | n ROWS)` at tablet/row level on `OlapScan` and approximate functions (`approx_count_distinct` / HLL, `percentile_approx` / T-Digest).",
+      "conditions": "Explicit SQL `TABLESAMPLE` or approximate aggregate functions.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.mv-rewrite",
+      "support": "full",
+      "name": "Unified Cost-Based Async MTMV & Sync MV/Rollup Rewriting",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/exploration/mv/AbstractMaterializedViewRule.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/exploration/mv/HyperGraphComparator.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/exploration/mv/InitMaterializationContextHook.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/exploration/mv/SyncMaterializationContext.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/exploration/mv/AsyncMaterializationContext.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/exploration/mv/PartitionCompensator.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/RuleSet.java:MATERIALIZED_VIEW_IN_CBO_RULES"
+      ],
+      "summary": "Transparently rewrites SPJG, aggregate-rollup, window, limit, and Top-N queries against both asynchronous MTMVs and synchronous MVs/rollups inside Cascades CBO using `HyperGraphComparator`, equivalence-class/predicate compensation, and partition-level freshness compensation (`PartitionCompensator` unions fresh MV partitions with base table for stale partitions).",
+      "conditions": "Supports transparent partial-partition rewrite and cost comparison against base-table plans.",
+      "default": "cost-based (config: enable_materialized_view_rewrite, on by default)",
+      "example": "-- Query joins orders + lineitem with SUM(price) GROUP BY month\n-- Cascades compares base join vs MTMV scan (+ union of fresh base partitions if partially stale)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.subplan-reuse",
+      "support": "partial",
+      "name": "CTE Multi-Consumer Subplan Reuse (Single Query)",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/implementation/LogicalCTEProducerToPhysicalCTEProducer.java",
+        "be/src/exec/operator/multi_cast_data_stream_sink.cpp"
+      ],
+      "summary": "Reuses explicitly written CTE subplans across multiple consumers via `MultiCastDataStreamSink`, and shares common expressions within an operator (`CommonSubExpressionOpt`), but does not automatically discover arbitrary duplicate subtrees across unrelated query branches or across multiple queries.",
+      "conditions": "Applies to named CTEs referenced multiple times.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.result-cache",
+      "support": "full",
+      "name": "SQL Result Cache & Partition-Level Query Cache",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/SqlCacheContext.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/trees/plans/physical/PhysicalSqlCache.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/analysis/FoldConstantForSqlCache.java",
+        "fe/fe-core/src/main/java/org/apache/doris/qe/cache/SqlCache.java",
+        "fe/fe-core/src/main/java/org/apache/doris/qe/cache/CacheAnalyzer.java"
+      ],
+      "summary": "Caches final query results in FE/BE keyed by normalized SQL + table/partition versions (`OlapTableSqlCacheVersion`) and supports partition-level partial result caching where only updated partitions are recomputed.",
+      "conditions": "Controlled by `enable_sql_cache` and `enable_partition_cache`.",
+      "default": "config: enable_sql_cache",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.plan-cache",
+      "support": "partial",
+      "name": "Prepared Statement Cache for Short-Circuit Point Queries",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/qe/PreparedStatementContext.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/trees/plans/commands/PrepareCommand.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/trees/plans/commands/ExecuteCommand.java"
+      ],
+      "summary": "Caches parsed/bound prepared statements and short-circuit `PointQueryExecutor` descriptors per session for MySQL binary-protocol `PREPARE`/`EXECUTE`, avoiding re-parsing and re-planning on point lookups; general analytical queries are re-planned per execution.",
+      "conditions": "Full plan reuse applies to short-circuit point queries.",
+      "default": "always (for PREPARE/EXECUTE)",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.partial",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Doris does not split a query between a continuous streaming materialization engine and a residual batch query (though `PartitionCompensator` does partition-level union between an async MTMV and base table).",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.semi-naive",
+      "support": "full",
+      "name": "Semi-Naive Iterative Evaluation of Recursive CTEs",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/implementation/LogicalRecursiveUnionToPhysicalRecursiveUnion.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/implementation/LogicalRecursiveUnionProducerToPhysicalRecursiveUnionProducer.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/implementation/LogicalRecursiveUnionAnchorToPhysicalRecursiveUnionAnchor.java",
+        "be/src/exec/operator/rec_cte_source_operator.cpp",
+        "be/src/exec/pipeline/pipeline_fragment_context.cpp"
+      ],
+      "summary": "Supports SQL `WITH RECURSIVE` via `PhysicalRecursiveUnion` and BE `RecCTESourceOperator`, executing the anchor term once and iteratively evaluating the recursive term over each iteration's working-table delta until fixpoint.",
+      "conditions": "Supports `UNION ALL` and `UNION DISTINCT` recursive CTEs.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.pred-pushdown",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Doris does not push outer predicates inside the recursive step of a `WITH RECURSIVE` CTE.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.magic-sets",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Doris does not perform magic-sets rewriting for recursive CTEs.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.reach",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Doris does not have a dedicated reachability closure rewrite for recursive CTEs.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.direction",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Doris evaluates recursive CTEs strictly in the user-specified forward direction.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.unroll",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Doris does not unroll bounded-depth recursive CTEs into static joins/unions.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.cycle-elide",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Doris does not elide cycle detection via schema/DAG analysis.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.using-key",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Doris does not support `USING KEY` keyed/aggregated recursion.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.late-mat",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Doris does not perform key-only late materialization out of recursive CTEs.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.distinct",
+      "support": "partial",
+      "name": "Recursive UNION DISTINCT Deduplication",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/implementation/LogicalRecursiveUnionToPhysicalRecursiveUnion.java",
+        "be/src/exec/operator/rec_cte_source_operator.cpp"
+      ],
+      "summary": "Deduplicates rows across iterations when `UNION` (distinct) is specified in the recursive CTE, preventing infinite loops on cyclic graphs, but does not automatically infer deduplication for `UNION ALL` when an outer `DISTINCT` is present.",
+      "conditions": "Triggered by `UNION` (vs `UNION ALL`) in recursive CTE definition.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.anchor",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Apache Doris is a relational/columnar OLAP engine without a native property-graph pattern planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.expand-order",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable; Doris has no graph pattern expansion planner.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.expand-into",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable; Doris has no graph Expand(Into) operator.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.varlength-prune",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable; Doris has no variable-length path expansion operator.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.shortest-path",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable; Doris has no native shortest-path graph operator.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.label-infer",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable; Doris has no property-graph label schema.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.rel-uniqueness",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable; Doris has no graph trail/relationship-isomorphism checks.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.count-store",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable; Doris has no graph count store (table row counts are covered under `col.metadata-agg`).",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.optional-elim",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable; Doris has no `OPTIONAL MATCH` (relational outer join elimination is under `join.elim-outer-unique`).",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.eager",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable; Doris has no Cypher read/write eagerness analysis.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.triadic",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable; Doris has no triadic graph selection operator.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.filter-into-expand",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable; Doris has no graph expand operator.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.matrix-traverse",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable; Doris has no GraphBLAS / sparse-matrix graph traversal.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.or-leaf",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable; Doris has no graph label-seek union.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.cartesian-to-join",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable; relational cross-to-inner join is covered under `join.cross-to-inner`.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.ordered",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable; relational order properties are covered under `sort.elim`.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.cypher-to-sql",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable; Doris does not compile Cypher.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.changelog-infer",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Apache Doris is a batch/interactive OLAP engine without continuous streaming changelog-mode inference (though MTMV IVM tracks insert/delete deltas for incremental refresh).",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.upsert-key",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable; Doris is not a continuous streaming SQL engine.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.minibatch",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable; Doris executes batch/interactive vectorized pipelines (ingestion uses Group Commit micro-batching).",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.local-global",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable; batch multi-phase aggregation is covered under `agg.two-phase`.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.split-distinct",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable; batch distinct splitting is covered under `agg.distinct-split`.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.window-agg",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable; Doris does not execute streaming TVF tumbling/hopping/session window aggregations.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.window-join",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable; Doris has no streaming interval/window join.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.temporal-join",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable; Doris has no streaming versioned temporal join.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.dedup",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable; batch `ROW_NUMBER` dedup is covered under `win.topn`.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.topn",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable; batch Top-N is covered under `sort.topn`.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.watermark-pushdown",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable; Doris has no streaming watermarks.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.state-ttl",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable; Doris has no continuous streaming operator state TTL.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.multi-join",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable; Doris has no continuous streaming multi-way delta join.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.subplan-reuse",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable; batch CTE reuse is covered under `mat.subplan-reuse`.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.async-lookup",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Not applicable; Doris has no streaming async lookup join.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.incremental",
+      "support": "full",
+      "name": "Incremental View Maintenance (IVM) Delta Rewriting for MTMVs",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/mtmv/ivm/IvmDeltaRewriter.java",
+        "fe/fe-core/src/main/java/org/apache/doris/mtmv/ivm/IvmJoinDeltaHandler.java",
+        "fe/fe-core/src/main/java/org/apache/doris/mtmv/ivm/IvmAggDeltaHandler.java",
+        "fe/fe-core/src/main/java/org/apache/doris/mtmv/ivm/IvmLinearDeltaHandler.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/NormalizeOlapTableStreamScan.java"
+      ],
+      "summary": "Rewrites async materialized view (MTMV) refresh plans into algebraic delta queries over base-table changelogs/streams (`LogicalOlapTableStreamScan`), handling linear filters/projects, joins (`IvmJoinDeltaHandler`), and aggregations (`IvmAggDeltaHandler`) incrementally.",
+      "conditions": "Applies to MTMVs configured for incremental refresh whose query plans pass `IvmNormalize*MTMV` checks.",
+      "default": "config: MTMV REFRESH AUTO/INCREMENTAL",
+      "example": "-- Base table T receives delta dT\n-- IVM rewrites MV = AGG(T JOIN S) into delta merge over dT JOIN S",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.histograms",
+      "support": "full",
+      "name": "Column Statistics (NDV/HLL, Min/Max, Nulls, Sampled & Equi-Height Histograms)",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/statistics/model/ColumnStatistic.java",
+        "fe/fe-core/src/main/java/org/apache/doris/statistics/model/Histogram.java",
+        "fe/fe-core/src/main/java/org/apache/doris/statistics/model/Bucket.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/stats/FilterEstimation.java"
+      ],
+      "summary": "Collects per-column and per-partition statistics (row count, NDV via HLL, min/max, null count, avg size) via automatic/manual `ANALYZE` (full or sampled) plus equi-height `Histogram` buckets with MCV-like `preSum`/`count`/`ndv` per bucket.",
+      "conditions": "Automatic background stats collection enabled by default; histograms collected via `ANALYZE TABLE ... UPDATE HISTOGRAM`.",
+      "default": "always (basic stats); opt-in (histograms)",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.extended-stats",
+      "support": "partial",
+      "name": "Functional Dependencies & Unique/FK Constraints (No Multi-Column Histograms)",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/properties/FuncDeps.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/properties/DataTrait.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/stats/JoinEstimation.java"
+      ],
+      "summary": "Tracks functional dependencies, uniqueness, and declared PK/UK/FK constraints for cardinality and rewrite decisions, and applies correlation damping in `FilterEstimation`, but does not collect multi-column joint histograms or MCV lists.",
+      "conditions": "Constraints are declared via `ALTER TABLE ADD CONSTRAINT`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.feedback",
+      "support": "full",
+      "name": "History-Based Optimizer (HBO) Runtime Plan Statistics Feedback",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/stats/HboPlanStatisticsManager.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/stats/HboStatsCalculator.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/stats/HboStatisticsStore.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/stats/HboStructFreshness.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/CollectPredicateOnScan.java"
+      ],
+      "summary": "Records actual execution row counts and plan signatures (`GroupStructInfo`, `ShapeKeyWriter`) from completed queries into `HboStatisticsStore` and feeds them back into `HboStatsCalculator` on subsequent compilations (with freshness checks against table modifications).",
+      "conditions": "Controlled by `enable_hbo_plan_statistics` / HBO session variables.",
+      "default": "config: HBO statistics",
+      "example": "-- Run 1: BE reports actual operator output row counts to FE HboPlanStatisticsManager\n-- Run 2: HboStatsCalculator overrides inaccurate estimates for matching plan subtrees",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.framework",
+      "support": "full",
+      "name": "Nereids Cascades Framework + DPHyp + RBO Fixpoint Topics",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/NereidsPlanner.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/jobs/executor/Rewriter.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/jobs/executor/Optimizer.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/memo/Memo.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/cost/CostModel.java"
+      ],
+      "summary": "Combines a staged RBO rewriter (`Rewriter`) with a full Cascades Memo (`OptimizeGroupJob`, top-down branch-and-bound pruning, property enforcement), DPHyp hypergraph join enumerator, and visitor-based physical post-processors.",
+      "conditions": "Default and sole planner in Doris 3.x / master.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.metadata",
+      "support": "full",
+      "name": "Derived Logical & Physical Properties (DataTrait, FuncDeps, Order, Distribution)",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/properties/LogicalProperties.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/properties/PhysicalProperties.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/properties/DataTrait.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/properties/FuncDeps.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/properties/OrderSpec.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/properties/DistributionSpec.java"
+      ],
+      "summary": "Derives and caches logical properties (output slots, nullability, uniqueness, uniform values, functional dependencies via `DataTrait`/`FuncDeps`) and physical properties (`DistributionSpec`, `OrderSpec`) on every plan/Memo group.",
+      "conditions": "Used throughout RBO rewrites, MV matching, and Cascades enforcement.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.proof",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Doris does not use a proof assistant or machine-checked formal verification for Nereids rewrite rules.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.dict-filter",
+      "support": "full",
+      "name": "Dictionary-Encoded Predicate Evaluation on Integer Codes",
+      "where": [
+        "be/src/core/column/column_dictionary.h",
+        "be/src/storage/segment/binary_dict_page.h",
+        "be/src/storage/predicate/block_column_predicate.cpp",
+        "be/src/storage/predicate/comparison_predicate.h",
+        "be/src/storage/predicate/in_list_predicate.h",
+        "be/src/storage/predicate/bloom_filter_predicate.h"
+      ],
+      "summary": "Evaluates equality, range, `IN`, `LIKE`, and Bloom-filter predicates directly against segment-level `BinaryDictPage` dictionary entries (`evaluate_and(dict_words, dict_num)`) and filters integer dictionary codes (`ColumnDictI32`) without decoding strings first.",
+      "conditions": "Fires automatically on dictionary-encoded `CHAR`/`VARCHAR`/`STRING` columns in SegmentV2.",
+      "default": "always",
+      "example": "-- Segment dict: {'US'->0, 'UK'->1, 'DE'->2}\n-- WHERE country = 'UK' evaluates against dict once -> compares int32 code == 1",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.dict-agg",
+      "support": "partial",
+      "name": "Compressed-Materialize Integer Grouping (No Segment-Local Dict-Code Aggregation)",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/analysis/CompressedMaterialize.java",
+        "be/src/storage/segment/segment_iterator.cpp:_convert_column_to_expected_type"
+      ],
+      "summary": "Converts `ColumnDictI32` back to `ColumnString` at the output of `SegmentIterator` before aggregation, so segment-local dictionary codes are not directly grouped on; however, FE `CompressedMaterialize` packs short strings (<15 bytes) into `SMALLINT`/`INT`/`BIGINT`/`LARGEINT` so hash aggregation and sorting run on integer keys.",
+      "conditions": "Short string columns with declared length < 15 use `encode_as_*` / `decode_as_varchar`.",
+      "default": "config: enable_compress_materialize (on by default)",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.global-dict",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Doris uses per-segment local dictionaries (`BinaryDictPage` / `ColumnDictI32`) and FE short-string integer encoding (`CompressedMaterialize`), rather than a table-wide low-cardinality global dictionary rewrite across scans, joins, and aggregations.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.rle-exec",
+      "support": "partial",
+      "name": "RLE Storage Decoding & ColumnConst Execution",
+      "where": [
+        "be/src/storage/segment/rle_page.h",
+        "be/src/core/column/column_const.h"
+      ],
+      "summary": "Stores and decodes RLE-encoded pages (`RlePageDecoder`) and executes constant columns without expansion via `ColumnConst`, but decodes RLE storage pages into flat `ColumnVector` batches in `SegmentIterator` rather than executing downstream operators directly on RLE runs.",
+      "conditions": "`ColumnConst` avoids materializing repeated constants in expressions.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.bitpacked-simd",
+      "support": "full",
+      "name": "SIMD Bitshuffle/FOR Decoding & Selection-Vector Filtering",
+      "where": [
+        "be/src/storage/segment/bitshuffle_page.h",
+        "be/src/storage/segment/bitshuffle_wrapper.h",
+        "be/src/storage/segment/frame_of_reference_page.h",
+        "be/src/core/column/column_vector.cpp",
+        "be/src/core/column/columns_common.cpp"
+      ],
+      "summary": "Uses AVX2/SSE2 bitshuffle (`BitshufflePageDecoder`) and Frame-of-Reference (`FrameOfReferencePageDecoder`) decoding, plus SSE2/AVX2/NEON SIMD bitmask filtering (`simd::bytes_mask_to_bits_mask`, `simd::iterate_through_bits_mask`) and `uint16_t* sel` selection-vector evaluation in `ColumnPredicate`.",
+      "conditions": "Compiled with CPU-specific SIMD dispatch (AVX2/SSE2/NEON).",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.late-decode",
+      "support": "full",
+      "name": "Two-Stage Lazy Column Materialization in SegmentIterator",
+      "where": [
+        "be/src/storage/segment/segment_iterator.cpp:_vec_init_lazy_materialization",
+        "be/src/storage/segment/segment_iterator.cpp:_read_columns_by_rowids",
+        "be/src/storage/segment/segment_iterator.cpp:_read_lazy_pruned_columns"
+      ],
+      "summary": "Splits scan columns into predicate columns and non-predicate payload columns: reads and evaluates predicate columns first to produce surviving `sel_rowid_idx`, and only seeks/decodes non-predicate columns for the surviving row IDs (skipping entire batches/pages if 0 rows survive).",
+      "conditions": "Enabled by default (`enable_lazy_materialization`) whenever predicates exist alongside non-predicate projected columns.",
+      "default": "always",
+      "example": "-- SELECT col_a, wide_b, wide_c FROM t WHERE col_a = 42;\n-- Stage 1: read & filter col_a -> surviving rowids\n-- Stage 2: read wide_b, wide_c ONLY at surviving rowids",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.prewhere-stage",
+      "support": "partial",
+      "name": "Staged Predicate Column Evaluation Before Payload Columns",
+      "where": [
+        "be/src/storage/segment/segment_iterator.cpp:_vec_init_lazy_materialization",
+        "be/src/storage/segment/segment_iterator.cpp:_next_batch_internal"
+      ],
+      "summary": "Separates native `ColumnPredicate` columns (stage 1) from general `VExpr` columns (stage 2) and non-predicate payload columns (stage 3) inside `SegmentIterator`, similar to PREWHERE, though it does not dynamically reorder multiple `PREWHERE` stages by per-column I/O cost and runtime selectivity.",
+      "conditions": "Automatic for pushed-down `ColumnPredicate`s and `VExpr`s.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.bloom-skip",
+      "support": "full",
+      "name": "Split-Block Bloom Filter & N-gram Bloom Filter Page Skipping",
+      "where": [
+        "be/src/storage/index/bloom_filter/block_split_bloom_filter.cpp",
+        "be/src/storage/index/bloom_filter/bloom_filter_index_reader.cpp",
+        "be/src/storage/index/bloom_filter/ngram_bloom_filter.cpp",
+        "be/src/storage/segment/segment_iterator.cpp:_get_row_ranges_from_conditions"
+      ],
+      "summary": "Uses Parquet-style `BlockSplitBloomFilter` per data page to skip pages on `=` / `IN` / runtime-filter predicates, and `NGramBloomFilter` (`NGRAM_BF` index) to skip pages on `LIKE '%substr%'` substring predicates.",
+      "conditions": "Applies to columns with `bloom_filter_columns` or `INDEX ... USING NGRAM_BF`.",
+      "default": "always (when index exists)",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.bitmap-index",
+      "support": "full",
+      "name": "Roaring Bitmap Filtering & Boolean Combination",
+      "where": [
+        "be/src/storage/index/inverted/query/engine/intersection.cpp",
+        "be/src/storage/index/inverted/query/exec/roaring_docid_sink.h",
+        "be/src/storage/segment/segment_iterator.cpp:_apply_inverted_index"
+      ],
+      "summary": "Represents all inverted-index, BKD-tree, ANN, and delete-vector row-ID sets as compressed `roaring::Roaring` bitmaps and intersects/unions them directly in bitmap form before reading column data.",
+      "conditions": "Legacy standalone `BITMAP` index was superseded by unified inverted indexes producing Roaring bitmaps.",
+      "default": "always (when inverted/BKD index exists)",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.inverted-skip",
+      "support": "full",
+      "name": "CLucene & Native SNII Inverted Index Filtering",
+      "where": [
+        "be/src/storage/index/inverted/inverted_index_reader.cpp",
+        "be/src/storage/index/inverted/clucene/clucene_index_reader.cpp",
+        "be/src/storage/index/inverted/snii/snii_index_reader.cpp",
+        "be/src/storage/segment/segment_iterator.cpp:_apply_inverted_index"
+      ],
+      "summary": "Evaluates equality (`=`), `IN`, `MATCH_ANY`/`MATCH_ALL`/`MATCH_PHRASE`, and full-text `SEARCH` predicates via CLucene and native SNII posting lists, producing exact Roaring row-ID bitmaps and eliminating the need to re-evaluate the predicate on column data.",
+      "conditions": "Supports both tokenized full-text and untokenized string/numeric inverted indexes.",
+      "default": "always (when inverted index exists)",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.bkd-range-skip",
+      "support": "full",
+      "name": "BKD-Tree Range Index Pruning (CLucene & Native SNII)",
+      "where": [
+        "be/src/storage/index/bkd_field_encoding.cpp",
+        "be/src/storage/index/inverted/snii/snii_bkd_index_reader.cpp",
+        "be/src/storage/index/inverted/snii/snii_bkd_query.cpp",
+        "be/src/storage/index/inverted/clucene/clucene_index_reader.cpp"
+      ],
+      "summary": "Uses BKD-trees (both CLucene and native SNII implementations) to evaluate numeric, date, and IP range/equality/IN predicates directly to exact Roaring row-ID bitmaps without scanning data pages.",
+      "conditions": "Built automatically for numeric/date/IP columns with an `INVERTED` index.",
+      "default": "always (when inverted index exists on numeric/date/IP column)",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.fst-prefix-skip",
+      "support": "full",
+      "name": "FST Term Dictionary & N-gram Bloom Filter for Prefix/Wildcard/Regex",
+      "where": [
+        "be/src/storage/index/bloom_filter/ngram_bloom_filter.cpp",
+        "be/src/storage/index/inverted/clucene/clucene_index_reader.cpp",
+        "be/src/storage/index/inverted/snii/snii_index_reader.cpp",
+        "be/src/storage/index/inverted/query/engine/expand_query/expand_weight.cpp"
+      ],
+      "summary": "Accelerates prefix, wildcard, and regexp queries via CLucene/SNII inverted-index term-dictionary prefix/automaton expansion (`ExpandWeight`) and accelerates arbitrary `LIKE '%sub%'` via `NGramBloomFilter`.",
+      "conditions": "Applies when inverted index or `NGRAM_BF` index is defined on string column.",
+      "default": "always (when index exists)",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.page-index-prune",
+      "support": "full",
+      "name": "Page-Level Zone-Map & Ordinal Page Index Pruning",
+      "where": [
+        "be/src/storage/index/zone_map/zone_map_index.cpp",
+        "be/src/storage/index/ordinal_page_index.cpp",
+        "be/src/storage/segment/segment_iterator.cpp:_get_row_ranges_from_conditions",
+        "be/src/storage/predicate/block_column_predicate.cpp"
+      ],
+      "summary": "Prunes individual column data pages (typically 64KB) using per-page ZoneMap min/max/null-count statistics and seeks directly to surviving page ordinals via `OrdinalPageIndex`; also supports Parquet PageIndex pruning.",
+      "conditions": "ZoneMap and OrdinalPageIndex are maintained automatically on every SegmentV2 column.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.shard-segment-prune",
+      "support": "full",
+      "name": "FE Partition/Tablet Pruning & BE Segment-Level Zone-Map/Key Pruning",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PruneOlapScanPartition.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PruneOlapScanTablet.java",
+        "be/src/storage/rowset/beta_rowset_reader.cpp",
+        "be/src/storage/segment/segment.cpp"
+      ],
+      "summary": "Prunes partitions and hash-bucket tablets at the FE coordinator before dispatching scan ranges, and prunes whole rowsets/segments in BE via segment-level key bounds and segment zone maps before opening column readers.",
+      "conditions": "Works for both static predicates and dynamic runtime filters.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.delete-vector-push",
+      "support": "full",
+      "name": "MoW Roaring Delete-Bitmap & Delete-Predicate Pushdown",
+      "where": [
+        "be/src/storage/delete/delete_handler.cpp",
+        "be/src/storage/delete/delete_bitmap_calculator.cpp",
+        "be/src/storage/segment/segment_iterator.cpp:_init_impl"
+      ],
+      "summary": "Pushes Merge-on-Write (MoW) Unique-Key `DeleteBitmap` (Roaring bitmap of deleted/overwritten row IDs) directly into `SegmentIterator`'s initial `row_bitmap` before any column I/O or index intersection, and pushes delete-condition predicates (`DeleteHandler`) into segment/page pruning.",
+      "conditions": "MoW delete bitmaps apply to Unique Key tables with `enable_unique_key_merge_on_write = true`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.sort-key-prefix",
+      "support": "full",
+      "name": "Short-Key Prefix Index Range Narrowing & Ordered Scan",
+      "where": [
+        "be/src/storage/index/short_key_index.cpp",
+        "be/src/storage/segment/segment_iterator.cpp:_get_row_ranges_by_keys",
+        "be/src/storage/segment/segment_iterator.cpp:_lookup_ordinal_from_sk_index"
+      ],
+      "summary": "Narrows scan row ranges using the sparse 1024-row-granule `ShortKeyIndex` built on the table's sort key prefix (first 36 bytes / key columns) via binary search, and supports forward/reverse ordered scans along the sort key.",
+      "conditions": "Triggered by equality, IN, or range predicates on a prefix of the table's `DUPLICATE`/`AGGREGATE`/`UNIQUE` key.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.rollup-rewrite",
+      "support": "full",
+      "name": "Transparent Rollup & Synchronous Materialized View Routing",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/exploration/mv/SyncMaterializationContext.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/exploration/mv/InitMaterializationContextHook.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/exploration/mv/AbstractMaterializedViewAggregateRule.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/exploration/mv/AbstractMaterializedViewScanRule.java"
+      ],
+      "summary": "Transparently routes aggregate and scan queries to pre-aggregated ingestion-time Rollups and synchronous Materialized Views inside Nereids Cascades CBO (`SyncMaterializationContext`), selecting the cheapest matching rollup index based on sort-key prefix match and row width.",
+      "conditions": "Works on Aggregate-Key tables and Duplicate-Key tables with Rollups / Sync MVs.",
+      "default": "cost-based (always)",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.star-tree",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Doris uses multi-rollup / synchronous & asynchronous MVs (`col.rollup-rewrite`, `mat.mv-rewrite`) rather than a Star-Tree index structure.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.metadata-agg",
+      "support": "full",
+      "name": "Segment/Footer Metadata-Only COUNT(*), MIN, MAX",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/implementation/AggregateStrategies.java",
+        "be/src/storage/segment/segment.cpp",
+        "be/src/storage/segment/segment_iterator.cpp"
+      ],
+      "summary": "Answers `COUNT(*)`, `MIN(col)`, and `MAX(col)` directly from segment footers, row counts, and zone-map metadata via `PhysicalStorageLayerAggregate` (`PUSH_AGG_OP`: `COUNT`, `MINMAX`) without reading data pages; also supports Parquet/ORC file footer metadata aggregation.",
+      "conditions": "Requires no row-level filters (or partition-only filters) and no uncompacted delete predicates.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.topn-early-term",
+      "support": "full",
+      "name": "Block-Max WAND Full-Text Top-K & Dynamic Top-N Runtime Filter Pruning",
+      "where": [
+        "be/src/storage/index/inverted/query/engine/wand/block_wand.h:block_wand",
+        "be/src/storage/index/inverted/query/scoring/bm25_similarity.cpp",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PushDownScoreTopNIntoOlapScan.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/processor/post/TopNScanOpt.java",
+        "be/src/storage/segment/segment_iterator.cpp:_update_topn_runtime_filter_ranges"
+      ],
+      "summary": "Implements **Block-Max WAND** (`block_wand.h`) for BM25 full-text `ORDER BY score() DESC LIMIT K` posting-list early termination (`PushDownScoreTopNIntoOlapScan`), plus dynamic Top-N runtime filter threshold pruning (`TopNScanOpt`) for general columnar `ORDER BY col LIMIT K`.",
+      "conditions": "Block-Max WAND fires on full-text `score()` Top-N queries; Top-N runtime filter fires on general `PhysicalTopN`.",
+      "default": "always",
+      "example": "-- Full-text Top-K with Block-Max WAND:\nSELECT id, score() AS s FROM docs WHERE content MATCH_ANY 'doris columnar' ORDER BY s DESC LIMIT 10;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.index-sort-early-term",
+      "support": "full",
+      "name": "Sort-Key Ordered Segment Early Termination (`read_orderby_key_limit`)",
+      "where": [
+        "be/src/storage/segment/segment_iterator.cpp:_apply_read_limit_to_selected_rows",
+        "be/src/storage/segment/segment_iterator.cpp:_next_batch_internal",
+        "be/src/exec/scan/olap_scanner.cpp"
+      ],
+      "summary": "When `ORDER BY` matches the table's physical sort key (forward or reverse via `read_orderby_key_reverse`), scans each segment in key order and terminates early once `limit + offset` rows have been read per segment.",
+      "conditions": "Requires `ORDER BY` prefix to match the table's sort-key prefix on Duplicate/Unique-MoW tables.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.subcolumn-prune",
+      "support": "full",
+      "name": "Variant / Semi-Structured Typed Subcolumn Extraction & Pruning",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/VariantSubPathPruning.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/NestedColumnPruning.java",
+        "be/src/storage/segment/variant/variant_column_reader.cpp",
+        "be/src/storage/segment/variant/variant_column_writer_impl.cpp",
+        "be/src/storage/segment/variant/hierarchical_data_iterator.cpp"
+      ],
+      "summary": "Automatically shreds `VARIANT` (semi-structured JSON) columns into typed physical columnar subcolumns on write, and `VariantSubPathPruning` pushes accessed subpaths (e.g. `v['a']['b']`) into `OlapScan` so `VariantColumnReader` reads only the referenced typed subcolumns and their indexes.",
+      "conditions": "Supports dynamic schema evolution, sparse subcolumn fallback, and inverted indexes on extracted subcolumns.",
+      "default": "always",
+      "example": "-- before\nSELECT CAST(v['user']['id'] AS BIGINT) FROM logs WHERE CAST(v['status'] AS INT) = 200;\n-- after\n-- VariantSubPathPruning reads only physical subcolumns v.user.id and v.status",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.adaptive-cracking",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Doris builds indexes (short-key, zone-map, Bloom, inverted, BKD, ANN) eagerly at write/compaction time rather than via on-demand database cracking or column imprints.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.colocated-shard",
+      "support": "full",
+      "name": "Colocated Group & Bucket-Shuffle Join / Local Aggregation",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/properties/DistributionSpecHash.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/properties/ChildrenPropertiesRegulator.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/trees/plans/distribute/"
+      ],
+      "summary": "Tables sharing a `colocate_with` group (identical bucket count, hash columns, and BE replica placement) execute joins and grouped aggregations locally per bucket without any network shuffle.",
+      "conditions": "Enabled by default (`enable_colocate_plan = true`).",
+      "default": "cost-based (on by default)",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.vector-ann-filter",
+      "support": "full",
+      "name": "FAISS ANN Vector Search with Roaring IDSelector Pre-Filtering & Brute-Force Fallback",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PushDownVectorTopNIntoOlapScan.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PushDownVectorTopNIntoFileScan.java",
+        "be/src/storage/index/ann/faiss_ann_index.cpp:IDSelectorRoaring",
+        "be/src/storage/index/ann/ann_topn_runtime.cpp",
+        "be/src/storage/index/ann/ann_range_search_runtime.cpp",
+        "be/src/storage/segment/segment_iterator.cpp:_apply_ann_topn_predicate"
+      ],
+      "summary": "Pushes vector similarity Top-N (`l2_distance_approximate`, `inner_product_approximate`) and range predicates into `OlapScan`/`FileScan`, evaluates scalar/inverted-index predicates first into a Roaring bitmap, passes `IDSelectorRoaring` directly into FAISS HNSW/IVF graph/list traversal for filtered ANN search, and falls back to brute-force scan when index selectivity or constraints warrant it.",
+      "conditions": "Supports HNSW and IVF-PQ/Flat indexes via FAISS, plus `AnnIndexResultCache`.",
+      "default": "always (when ANN index exists)",
+      "example": "-- Hybrid filtered vector Top-K:\nSELECT id FROM items WHERE category = 'books'\nORDER BY l2_distance_approximate(emb, [0.1, 0.2, ...]) LIMIT 10;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.synthetic-source",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Doris is natively columnar (all columns are stored separately by default, with an optional row-store only for point queries) and has no Elasticsearch-style `_source` blob to elide.",
+      "conditions": "",
+      "default": "",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.short-circuit-agg",
+      "support": "full",
+      "name": "Inverted-Index & BKD Point-Count Shortcutting (`COUNT_ON_INDEX`)",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/implementation/AggregateStrategies.java",
+        "be/src/storage/segment/count_on_index_fastpath.h",
+        "be/src/storage/segment/segment_iterator.cpp:_emit_count_shortcut_batch"
+      ],
+      "summary": "Shortcuts `SELECT COUNT(*) FROM t WHERE <indexed_preds>` by computing the exact cardinality of the intersected Roaring bitmap from inverted/BKD indexes (`COUNT_ON_INDEX`) without reading any column data pages.",
+      "conditions": "Requires all WHERE predicates to be fully evaluated by inverted/BKD indexes and no uncompacted delete predicates.",
+      "default": "always",
+      "example": "-- before\nSELECT COUNT(*) FROM logs WHERE msg MATCH_ALL 'error timeout' AND code = 500;\n-- after\n-- COUNT_ON_INDEX returns roaring_bitmap.cardinality() directly",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.io-coalesce",
+      "support": "full",
+      "name": "Columnar I/O Range Coalescing, Async Read-Ahead & Segment Prefetching",
+      "where": [
+        "be/src/io/fs/file_range_coalescer.cpp",
+        "be/src/io/fs/file_range_read_scheduler.cpp",
+        "be/src/io/fs/buffered_reader.cpp",
+        "be/src/storage/segment/column_read_ahead.cpp",
+        "be/src/storage/segment/segment_prefetcher.cpp",
+        "be/src/io/cache/block_file_cache.cpp"
+      ],
+      "summary": "Coalesces nearby columnar page/stripe reads into larger contiguous I/O requests (`FileRangeCoalescer`, `BufferedFileStreamReader`), schedules async column read-ahead (`ColumnReadAhead`, `SegmentPrefetcher`), and serves remote object-storage blocks through a local NVMe/SSD `BlockFileCache` with hole-filling.",
+      "conditions": "Applies to both native SegmentV2 and external Parquet/ORC files on S3/HDFS.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.condition-cache",
+      "support": "full",
+      "name": "Segment Granule Condition Cache",
+      "where": [
+        "be/src/storage/segment/condition_cache.h:ConditionCache",
+        "be/src/storage/segment/condition_cache.cpp",
+        "be/src/storage/segment/segment_iterator.cpp"
+      ],
+      "summary": "Caches per-2048-row-granule boolean survival bitmaps in an LRU `ConditionCache` keyed by `(rowset_id, segment_id, predicate_digest)`; on cache hit, subsequent queries with the same predicate skip empty granules without reading or evaluating any columns.",
+      "conditions": "Controlled by `enable_condition_cache`; works across both native OlapScan and external file splits (`ConditionCacheSplitContext`).",
+      "default": "config: enable_condition_cache",
+      "example": "-- Query 1 (MISS): evaluates WHERE status = 'ERR', caches 1 bit per 2048-row granule\n-- Query 2 (HIT): skips all 0-bit granules without column I/O",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.compressed-materialize",
+      "support": "full",
+      "name": "Compressed Materialization of Short String Keys",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/analysis/CompressedMaterialize.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PushDownEncodeSlot.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/DecoupleEncodeDecode.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/SimplifyEncodeDecode.java"
+      ],
+      "summary": "Rewrites `GROUP BY`, `ORDER BY`, and `REPEAT` over short `CHAR`/`VARCHAR` columns (max length < 15 bytes) to pack the string bytes into fixed-width `SMALLINT`/`INT`/`BIGINT`/`LARGEINT` via `encode_as_*` and unpack via `decode_as_varchar`, speeding up hashing, comparisons, and memory footprint.",
+      "conditions": "Applies when declared string length < 15 (excluding Variant columns) and `enable_compress_materialize = true`.",
+      "default": "config: enable_compress_materialize (on by default)",
+      "example": "-- before\nSELECT shipmode, COUNT(*) FROM lineitem GROUP BY shipmode;\n-- after\nSELECT decode_as_varchar(encode_as_bigint(shipmode)), COUNT(*) FROM lineitem GROUP BY encode_as_bigint(shipmode);",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.topn-runtime-filter",
+      "support": "full",
+      "name": "Dynamic Top-N Runtime Filter Pushdown",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/processor/post/TopNScanOpt.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/processor/post/TopnFilterPushDownVisitor.java",
+        "be/src/runtime/runtime_predicate.h",
+        "be/src/storage/segment/segment_iterator.cpp:_update_topn_runtime_filter_ranges"
+      ],
+      "summary": "Feeds the running K-th boundary value from `PhysicalTopN` back to `SegmentIterator` as a tightening dynamic `RuntimePredicate` (`col <= kth_val` or `col >= kth_val`), dynamically pruning remaining segments, zone-map pages, and rows as the Top-N heap converges.",
+      "conditions": "Applies to `PhysicalTopN` (local sort phase) on comparable scalar types.",
+      "default": "always (config: topn_opt_limit_threshold)",
+      "example": "-- SELECT * FROM events ORDER BY ts DESC LIMIT 100;\n-- Once heap has 100 rows with min ts = T_100, pushes ts >= T_100 into SegmentIterator zone maps",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.short-circuit-point-query",
+      "support": "full",
+      "name": "Short-Circuit Point Query on Row-Store / Primary Key",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/LogicalResultSinkToShortCircuitPointQuery.java",
+        "fe/fe-core/src/main/java/org/apache/doris/qe/PointQueryExecutor.java",
+        "be/src/storage/index/primary_key_index.cpp"
+      ],
+      "summary": "Detects single-key or small IN-list point lookups on Unique Key MoW tables with `store_row_column = true`, bypasses the distributed MPP pipeline, and dispatches a direct RPC lookup to the owning BE tablet using the primary-key index and row-store.",
+      "conditions": "Requires Unique Key MoW table with row-store enabled and equality/IN predicate on full primary key.",
+      "default": "config: enable_short_circuit_query_access_column_store / store_row_column",
+      "example": "-- SELECT * FROM user_profile WHERE user_id = 12345;\n-- Bypasses MPP coordinator/fragments -> direct FE-to-BE PointQueryExecutor RPC",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.virtual-column-pushdown",
+      "support": "full",
+      "name": "Virtual Column & Full-Text Match Projection Pushdown",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PushDownVirtualColumnsIntoOlapScan.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/PushDownMatchProjectionAsVirtualColumn.java",
+        "be/src/storage/segment/virtual_column_iterator.cpp",
+        "be/src/storage/segment/segment_iterator.cpp:_materialization_of_virtual_column"
+      ],
+      "summary": "Pushes computed expressions (such as full-text `MATCH_*` boolean results, BM25 `score()`, and ANN vector distances) into `OlapScan` as virtual columns backed by `VirtualColumnIterator`, avoiding re-reading raw text/vector columns or re-evaluating expressions above the scan.",
+      "conditions": "Fires automatically in Rewriter after subpath pushdown.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.ann-result-cache",
+      "support": "full",
+      "name": "ANN Filtered Vector Search Result Cache",
+      "where": [
+        "be/src/storage/index/ann/ann_index_result_cache/ann_index_result_cache.cpp",
+        "be/src/storage/index/ann/ann_index_result_cache/ann_index_result_cache.h"
+      ],
+      "summary": "Caches segment-level FAISS ANN Top-N and range search results (distances + matching Roaring bitmap) in an LRU cache keyed by query vector, search parameters, and an XXH3 hash of the pre-filter Roaring bitmap.",
+      "conditions": "Avoids repeated HNSW/IVF graph traversal on repeated hybrid vector queries over unchanged segments.",
+      "default": "always (when ANN index cache is enabled)",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.skew-salt",
+      "support": "full",
+      "name": "Skew Join Salting & Runtime Skew Rewrite",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/SaltJoin.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/SkewJoin.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/hint/JoinSkewInfo.java"
+      ],
+      "summary": "Mitigates hash-join data skew by salting skewed join keys on one side and replicating matching rows across salt buckets on the other side, guided by skew hints (`JoinSkewInfo`).",
+      "conditions": "Triggered by join skew hints / skew metadata.",
+      "default": "config: hint / skew rewrite",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.topn-pushdown",
+      "support": "full",
+      "name": "Top-N Boundary Pushdown Into Hash Aggregation",
+      "where": [
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/processor/post/PushTopnToAgg.java",
+        "fe/fe-core/src/main/java/org/apache/doris/nereids/rules/rewrite/LimitAggToTopNAgg.java"
+      ],
+      "summary": "Pushes `ORDER BY group_key LIMIT K` (`TopnPushInfo`) directly into both local and global `PhysicalHashAggregate` nodes when order keys match grouping keys, allowing hash aggregation to bound and emit only the Top-K groups.",
+      "conditions": "Applies to `TopN -> [Project] -> HashAggregate` where `orderKeys` is a 1-to-1 match with `groupByExpressions`.",
+      "default": "config: push_topn_to_agg (or limit <= topn_opt_limit_threshold)",
+      "example": "-- before\nSELECT o_clerk, COUNT(*) FROM orders GROUP BY o_clerk ORDER BY o_clerk LIMIT 10;\n-- after\n-- Local & Global HashAgg bound output to smallest 10 o_clerk keys",
+      "notes": "",
+      "verified": true
+    }
+  ],
+  "new_ids": [
+    {
+      "id": "col.condition-cache",
+      "category": "col",
+      "name": "Segment granule condition cache",
+      "description": "LRU-caches per-granule (2048-row) boolean survival bitmaps keyed by (rowset, segment, predicate digest) so repeated predicates skip empty granules without column I/O."
+    },
+    {
+      "id": "col.compressed-materialize",
+      "category": "col",
+      "name": "Compressed materialization of short strings",
+      "description": "Packs short CHAR/VARCHAR keys (<15 bytes) into fixed-width integers (SMALLINT/INT/BIGINT/LARGEINT) for hash aggregation, sorting, and REPEAT."
+    },
+    {
+      "id": "col.topn-runtime-filter",
+      "category": "col",
+      "name": "Dynamic Top-N runtime filter pushdown",
+      "description": "Feeds the running K-th boundary value from PhysicalTopN back to the storage scanner as a tightening dynamic range predicate that prunes segments and zone-map pages."
+    },
+    {
+      "id": "col.short-circuit-point-query",
+      "category": "col",
+      "name": "Short-circuit point query on row-store / primary key",
+      "description": "Bypasses the distributed MPP pipeline for primary-key point lookups on row-store-enabled Unique Key MoW tables via direct FE-to-BE RPC."
+    },
+    {
+      "id": "col.virtual-column-pushdown",
+      "category": "col",
+      "name": "Virtual column & index-score/match projection pushdown",
+      "description": "Pushes full-text MATCH predicates, BM25 scores, and vector distances into OlapScan as virtual columns populated directly from index results without reading raw columns."
+    },
+    {
+      "id": "col.ann-result-cache",
+      "category": "col",
+      "name": "ANN filtered vector search result cache",
+      "description": "Caches segment-level FAISS ANN Top-N and range search results keyed by query vector, parameters, and XXH3 hash of the pre-filter Roaring bitmap."
+    },
+    {
+      "id": "join.skew-salt",
+      "category": "join",
+      "name": "Skew join salting rewrite",
+      "description": "Salts skewed join keys and replicates matching rows across salt buckets on the opposite side to eliminate hash-join stragglers."
+    },
+    {
+      "id": "agg.topn-pushdown",
+      "category": "agg",
+      "name": "Top-N boundary pushdown into hash aggregation",
+      "description": "Pushes ORDER BY group_key LIMIT K boundary info into local and global hash aggregations so groups outside the Top-K boundary are pruned early."
+    }
+  ]
+}

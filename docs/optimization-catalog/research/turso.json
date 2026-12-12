@@ -1,0 +1,2884 @@
+{
+  "system": "turso",
+  "display": "Turso",
+  "kind": [
+    "relational",
+    "streaming",
+    "search"
+  ],
+  "checkout": "~/orchiddb/db-sources/turso",
+  "revision": "main @ e8d1c14ada",
+  "architecture": "Turso Database (formerly Limbo) is a SQLite-compatible embedded relational engine written in Rust with a bytecode virtual machine (VDBE), asynchronous I/O (`io_uring`, IOCP), experimental MVCC, Tantivy-backed full-text search, sparse vector custom index methods, and VDBE-compiled DBSP incremental view maintenance (IVM).\n\n**Optimizer pipeline (`core/translate/optimizer/`):** Unlike a Volcano/Cascades memo framework, Turso uses a structured multi-pass heuristic + cost-based pipeline centered on `optimize_plan` / `optimize_select_plan` (`core/translate/optimizer/mod.rs`). Queries with correlated subqueries are planned in *both* their original correlated form and their unnested join form (`optimize_correlated_select_plan`, `unnest.rs`), sharing child subquery plans via `SubqueryPlanCache`, and the lower-cost form wins. Each form then runs redundant `DISTINCT` elimination (`distinct_is_redundant`), `MATCH` \u2192 `fts_match` rewriting, `EXISTS` `LIMIT 1` injection, OR-term factoring and implied `IN`-filter derivation (`lift_common_subexpressions.rs:rewrite_or_terms`), constant condition elimination (`eliminate_constant_conditions`), simple `COUNT(*)` / `MIN`/`MAX` fast-path detection (`detect_simple_aggregate`), outer-to-inner join simplification (`where_term_rejects_null_row`), expression/partial index registration, transitive equality-class construction (`constraints.rs:add_implied_column_equalities`), constraint extraction, and join ordering.\n\n**Join ordering, physical operators & cost model:** For \u2264 12 tables, `join.rs` runs bottom-up dynamic programming (`compute_best_join_order_with_context`) retaining the best plan per `(table_mask, final_table)` plus an order-preserving alternative (`best_ordered_plan`) to avoid downstream `GROUP BY` / `ORDER BY` sorts; queries with > 12 tables fall back to an O(n\u00b2) greedy search (`compute_greedy_join_order`). Both enforce a connected-component rule to avoid premature cross joins. Beyond SQLite's nested-loop + automatic-index repertoire, Turso's `access_method.rs` and `multi_index.rs` cost and select **Grace Hash Joins** (Inner, Left Outer, Full Outer, with disk spilling and probe-side Bloom filters), **Multi-Index Scans** (both OR-by-union via RowSet deduplication and AND-by-intersection), **IN-list index seeks**, **ephemeral indexes with Bloom filters**, and **declarative SQL pattern-matched custom index methods** (Tantivy FTS, sparse vector IVF). Cost estimation (`cost.rs`, `cost_params.rs`) uses `sqlite_stat1` statistics from `ANALYZE` (with configurable JSON-tunable `CostModelParams` fallbacks) and a Poisson model for outer-join match/unmatched row estimation.\n\n**Incremental View Maintenance (`core/incremental/`):** Experimental `CREATE MATERIALIZED VIEW` lowers defining `SELECT` queries (joins, outer joins, semi/anti joins, `GROUP BY`, `MIN`/`MAX`/`SUM`/`COUNT`/`AVG`, `DISTINCT`, `UNION`/`INTERSECT`/`EXCEPT`) into a DBSP-style Z-set operator DAG (`dag.rs`) and compiles maintenance directly into VDBE bytecode (`vdbe_maintenance/plan.rs`) that executes atomically inside the same transaction as source writes.",
+  "entries": [
+    {
+      "id": "expr.const-fold",
+      "support": "partial",
+      "name": "Constant predicate evaluation & constant hoisting",
+      "where": [
+        "core/translate/optimizer/mod.rs:eliminate_constant_conditions",
+        "core/translate/optimizer/mod.rs:Optimizable::check_always_true_or_false",
+        "core/translate/expr/translator.rs:translate_expr"
+      ],
+      "summary": "Evaluates constant boolean/literal WHERE/ON predicates to always-true/always-false at plan time and hoists deterministic constant expressions into `Insn::Once` blocks so they execute once per query instead of per row.",
+      "conditions": "Handles numeric/string literals, unary NOT/Negative, empty IN-lists, and AND/OR combinations in `check_always_true_or_false`. Does not fold arbitrary deterministic scalar function calls or arithmetic at AST level before codegen (see FIXME(pg-const-fold)).",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM t WHERE 1 AND (a = 5);\n-- after (1 marked consumed; constant rhs hoisted via Insn::Once)\nSELECT * FROM t WHERE a = 5;",
+      "notes": "Matches SQLite's `sqlite3ExprCodeRunJustOnce` hoisting strategy rather than general AST constant folding.",
+      "verified": true
+    },
+    {
+      "id": "expr.bool-simplify",
+      "support": "partial",
+      "name": "Boolean constant folding & OR-branch factoring/absorption",
+      "where": [
+        "core/translate/optimizer/mod.rs:Optimizable::check_always_true_or_false",
+        "core/translate/optimizer/lift_common_subexpressions.rs:rewrite_or_terms"
+      ],
+      "summary": "Simplifies AND/OR with constant true/false operands, factors shared conjuncts out of OR branches (`(a AND b) OR (a AND c)` \u2192 `a AND (b OR c)`), and applies absorption (`(a AND b) OR a` \u2192 `a`).",
+      "conditions": "Applied to top-level WHERE/ON terms before constraint extraction. Does not perform general De Morgan pushdown or arbitrary CNF/DNF conversion.",
+      "default": "always",
+      "example": "-- before\nWHERE (a = 1 AND b = 2) OR (a = 1 AND c = 3)\n-- after\nWHERE a = 1 AND (b = 2 OR c = 3)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.null-simplify",
+      "support": "partial",
+      "name": "Non-nullability propagation for COUNT and outer joins",
+      "where": [
+        "core/translate/optimizer/mod.rs:Optimizable::is_nonnull",
+        "core/translate/optimizer/mod.rs:where_term_rejects_null_row",
+        "core/translate/optimizer/constraints.rs:expr_implies_not_null"
+      ],
+      "summary": "Proves non-nullability of columns/expressions from NOT NULL schema constraints and rowid aliases to optimize `COUNT(col)` into `COUNT(*)` and prove partial-index `IS NOT NULL` predicates, plus detects null-rejecting predicates to simplify outer joins.",
+      "conditions": "Conservative structural check in `is_nonnull`; does not generally fold `col IS NULL` to `FALSE` across arbitrary WHERE expressions.",
+      "default": "always",
+      "example": "-- t.a is NOT NULL:\nSELECT COUNT(a) FROM t;\n-- uses SimpleAggregate::Count (Insn::Count fast path)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.distinct-from-simplify",
+      "support": "none",
+      "name": "",
+      "where": [
+        "core/translate/optimizer/constraints.rs:estimate_constraint_selectivity"
+      ],
+      "summary": "Does not rewrite `IS [NOT] DISTINCT FROM` / `IS` into `=`/`<>` on non-nullable inputs, though `constraints.rs` treats `a IS <nonnull>` as an equality index constraint.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.is-bool-simplify",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No dedicated rewrite folding `IS [NOT] TRUE/FALSE/UNKNOWN` to plain boolean expressions.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.coalesce-nonnull",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No compile-time short-circuiting of `COALESCE(...)` via non-nullable argument analysis.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.or-to-saop",
+      "support": "full",
+      "name": "Implied IN-filter derivation from OR branches",
+      "where": [
+        "core/translate/optimizer/lift_common_subexpressions.rs:in_filters_implied_by_or_branches"
+      ],
+      "summary": "Derives implied `col IN (v1, v2, ...)` index filters from `OR` disjunctions of equality/conjunction branches (e.g. `(a.x = 1 AND b.y = 2) OR (a.x = 2 AND b.y = 1)` adds `a.x IN (1, 2)` and `b.y IN (1, 2)` when indexed).",
+      "conditions": "Every OR branch must constrain the candidate column to a copyable literal equality; when multiple columns on the same table qualify, emits one filter only if a single column leads an index.",
+      "default": "always",
+      "example": "-- before\nWHERE (a.x = 1 AND b.y = 2) OR (a.x = 2 AND b.y = 1)\n-- after (keeps original OR, adds implied indexable filters)\nWHERE a.x IN (1, 2) AND b.y IN (1, 2) AND ((a.x = 1 AND b.y = 2) OR ...)",
+      "notes": "Comparable to SQLite's `exprAnalyzeOrTerm` in `whereexpr.c`; preserves original `WhereTermOrigin` so RIGHT/FULL joins remain safe.",
+      "verified": true
+    },
+    {
+      "id": "expr.in-values-to-any",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No `IN (VALUES ...)` to `= ANY(ARRAY[...])` rewrite; `IN (SELECT/VALUES)` is materialized into an ephemeral B-tree index for probing.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.contradiction",
+      "support": "partial",
+      "name": "Constant false condition elimination",
+      "where": [
+        "core/translate/optimizer/mod.rs:eliminate_constant_conditions"
+      ],
+      "summary": "Detects provably always-false WHERE/inner-ON predicates (e.g. `WHERE 0`, `WHERE FALSE`, `WHERE x IN ()`, `WHERE 1 AND 0`) and short-circuits the entire query to return zero rows without opening table loops.",
+      "conditions": "Conservative around outer-join ON clauses and inner-ON clauses to the left of RIGHT/FULL joins; does not detect algebraic contradictions like `x = 1 AND x = 2`.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM t WHERE 0 AND t.x = 5;\n-- after\n-- plan.contains_constant_false_condition = true (0 rows, cost 0.0)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.redundant-pred",
+      "support": "partial",
+      "name": "OR-branch absorption & partial-index predicate consumption",
+      "where": [
+        "core/translate/optimizer/lift_common_subexpressions.rs:rewrite_or_terms",
+        "core/translate/optimizer/mod.rs:mark_partial_index_predicate_terms_consumed"
+      ],
+      "summary": "Eliminates redundant OR branches via absorption (`(a AND b) OR a` \u2192 `a`), deduplicates derived `IN` filters, and marks WHERE terms already guaranteed by a chosen partial index's predicate as consumed.",
+      "conditions": "Does not perform general implication-based conjunct deduplication (e.g. `x > 5 AND x > 3`).",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.transitive-pred",
+      "support": "partial",
+      "name": "Star-shaped equality classes for inner-join columns",
+      "where": [
+        "core/translate/optimizer/constraints.rs:add_implied_column_equalities"
+      ],
+      "summary": "Builds union-find equivalence classes over plain column equalities in inner joins (`a.x = b.x AND b.x = c.x` \u21d2 `a.x = c.x`) using a star shape from one class representative to avoid quadratic link explosion.",
+      "conditions": "Plain column-to-column inner-join equalities only (excludes anti-joined tables, outer-join ON terms, and column-to-constant propagation); requires matching affinity and built-in collation (`BINARY`, `NOCASE`, `RTRIM`). Inferred terms are marked `consumed: true` (used for access path selection while original terms verify rows).",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM a JOIN b ON a.x = b.x JOIN c ON b.x = c.x;\n-- after (inferred access-path term added)\n-- equivalence class {a.x, b.x, c.x} adds implied a.x = c.x",
+      "notes": "Explicitly documented in `core/translate/optimizer/OPTIMIZER.md`.",
+      "verified": true
+    },
+    {
+      "id": "expr.in-list",
+      "support": "full",
+      "name": "IN-list index seek & ephemeral B-tree index",
+      "where": [
+        "core/translate/optimizer/access_method.rs:AccessMethodParams::InSeek",
+        "core/translate/main_loop/in_seek.rs",
+        "core/translate/expr/condition.rs:translate_in_list"
+      ],
+      "summary": "Rewrites `col IN (v1, v2, ...)` and `col IN (SELECT ...)` into either an IN-driven B-tree index seek (`Search::InSeek`, including inside multi-index OR branches) or a binary-searched ephemeral B-tree index (`InListEphemeral`) instead of linear scanning.",
+      "conditions": "Cost-based selection between `InSeek` (when leading index column matches) and residual `InList` evaluation; handles SQLite NULL semantics for `NOT IN`.",
+      "default": "cost-based",
+      "example": "-- query\nSELECT * FROM t WHERE a IN (1, 5, 9);\n-- plan: Search::InSeek iterating sorted deduplicated IN values against idx_t_a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.like-range",
+      "support": "none",
+      "name": "",
+      "where": [
+        "core/translate/optimizer/constraints.rs:estimate_selectivity"
+      ],
+      "summary": "No LIKE/GLOB prefix-to-range index seek rewrite; `ConstraintOperator::Like` is used only for selectivity estimation (`sel_like = 0.2`), not B-tree range bounds.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "Unlike SQLite's `isLikeOrGlob` range optimization, Turso does not yet convert `col LIKE 'abc%'` into range bounds.",
+      "verified": true
+    },
+    {
+      "id": "expr.range-merge",
+      "support": "partial",
+      "name": "BETWEEN expansion & multi-bound index seek range merging",
+      "where": [
+        "core/translate/planner.rs:rewrite_between_exprs",
+        "core/translate/optimizer/constraints.rs:fill_usable_constraints_for_lhs_mask",
+        "core/translate/optimizer/mod.rs:build_seek_def_from_constraints"
+      ],
+      "summary": "Rewrites `x BETWEEN lo AND hi` into `x >= lo AND x <= hi`, extracts lower/upper range bounds per index column into `RangeConstraintRef`, and applies `closed_range_selectivity_factor` when both bounds are present.",
+      "conditions": "Combines lower and upper bounds on an indexed column into a single B-tree range seek; does not tighten redundant bounds (`x > 1 AND x > 3` \u2192 `x > 3`) at AST level.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.case-simplify",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No compile-time CASE / COALESCE / NULLIF simplification or lifting pass.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.cast-simplify",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No cast removal or unwrap-cast-in-comparison optimization.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.cse",
+      "support": "partial",
+      "name": "OR-branch CSE lifting & register-cached aggregate/column expressions",
+      "where": [
+        "core/translate/optimizer/lift_common_subexpressions.rs:rewrite_or_terms",
+        "core/translate/order_by.rs:order_by_deduplicate_result_columns",
+        "core/translate/select.rs:emit_simple_count"
+      ],
+      "summary": "Lifts identical conjuncts out of OR branches (`rewrite_or_terms`), deduplicates identical ORDER BY and SELECT result expressions before sorter insertion, and caches bound aggregate/expression registers via `Resolver::expr_to_reg_cache`.",
+      "conditions": "Does not perform general DAG-level scalar subexpression elimination across arbitrary expressions.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.arith-simplify",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No algebraic arithmetic simplification or comparison rearrangement (`x + 1 > 5` \u21d2 `x > 4`).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.monotonic",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No monotonic-function order-preservation or range-propagation reasoning.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.param-fold",
+      "support": "partial",
+      "name": "Statement-constant & stable-function hoisting (`Insn::Once`)",
+      "where": [
+        "core/translate/optimizer/mod.rs:Optimizable::is_constant",
+        "core/translate/expr/translator.rs:translate_expr"
+      ],
+      "summary": "Treats bound parameters (`Expr::Parameter`), deterministic expressions, date/time functions, and non-volatile dialect `TypedCall` functions as statement-constant and hoists their evaluation into `Insn::Once` blocks.",
+      "conditions": "Skipped when `NoConstantOptReason` applies (e.g. inside ephemeral IN-list build loops or mutable register contexts). Does not generate custom vs generic parameter-specialized plans.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-project",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No general predicate pushdown from an outer query into a derived table / FROM-clause subquery.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "Turso does not yet implement SQLite's `pushDownWhereTerms` or subquery flattening into outer joins.",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-join",
+      "support": "full",
+      "name": "Early per-loop filter placement & join-origin tracking",
+      "where": [
+        "core/translate/planner.rs:determine_where_to_eval_term",
+        "core/translate/optimizer/join.rs:ready_where_work"
+      ],
+      "summary": "Places each `WHERE` and `ON` conjunct at the earliest loop in the chosen join order where all its referenced tables are available, respecting outer-join `WhereTermOrigin` boundaries so outer-join filters never prematurely discard NULL-padded rows.",
+      "conditions": "Tracks `WhereTermOrigin` (Where vs On(table_id, JoinOrigin)) and `TableMask` for every predicate.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-agg",
+      "support": "full",
+      "name": "HAVING-to-WHERE pushdown for GROUP BY terms",
+      "where": [
+        "core/translate/select.rs:move_group_by_only_having_terms_to_where",
+        "core/translate/select.rs:is_constant_or_group_by"
+      ],
+      "summary": "Moves `HAVING` conjuncts that reference only constants and `BINARY`-collated `GROUP BY` expressions into the `WHERE` clause so rows are filtered before grouping and can drive index seeks.",
+      "conditions": "Excludes literal-false terms (`0`, `FALSE`, `x IN ()`) and non-BINARY collated GROUP BY keys to preserve exact SQLite semantics.",
+      "default": "always",
+      "example": "-- before\nSELECT k, COUNT(*) FROM t GROUP BY k HAVING k = 5 AND COUNT(*) > 1;\n-- after\nSELECT k, COUNT(*) FROM t WHERE k = 5 GROUP BY k HAVING COUNT(*) > 1;",
+      "notes": "Matches SQLite's `havingToWhere()`.",
+      "verified": true
+    },
+    {
+      "id": "pred.having-grouping-sets",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Turso does not support `GROUPING SETS` / `ROLLUP` / `CUBE`.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-setop",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Does not push outer `WHERE` predicates into `UNION` / `INTERSECT` / `EXCEPT` compound arms.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-window",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Does not push outer predicates on `PARTITION BY` keys below window subqueries.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-scan",
+      "support": "full",
+      "name": "B-tree, Virtual Table (`xBestIndex`), and Custom Index Method pushdown",
+      "where": [
+        "core/translate/optimizer/constraints.rs:convert_to_vtab_constraint",
+        "core/translate/optimizer/mod.rs:collect_index_method_candidates",
+        "core/translate/optimizer/mod.rs:plan_index_method_predicate"
+      ],
+      "summary": "Pushes predicates into B-tree index seeks, SQLite-compatible virtual tables (`best_index` / `filter`), and custom index methods (Tantivy FTS `fts_match`, sparse vector IVF) via SQL pattern matching.",
+      "conditions": "Cost-based selection during join search or single-table custom index fast path.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-cte",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Does not push outer predicates into non-recursive CTEs or views.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pullup",
+      "support": "partial",
+      "name": "Correlated predicate pull-up during subquery unnesting",
+      "where": [
+        "core/translate/optimizer/unnest.rs:rewrite_as_semi_or_anti_join"
+      ],
+      "summary": "Pulls correlation predicates out of `EXISTS`, `NOT EXISTS`, `IN`, and scalar aggregate subqueries into outer join `ON` / `WHERE` clauses during unnesting.",
+      "conditions": "Requires inner WHERE terms to be error-safe (`!expression_can_fail_on_input`) so join skipping cannot hide runtime errors.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.join-derive",
+      "support": "partial",
+      "name": "Transitive join-key derivation via equality classes",
+      "where": [
+        "core/translate/optimizer/constraints.rs:add_implied_column_equalities"
+      ],
+      "summary": "Derives transitive join equalities across inner-joined tables (`a.x = b.x AND b.x = c.x` \u21d2 `a.x = c.x`) to unlock alternative join orders and index/hash-join paths.",
+      "conditions": "Plain column equalities with matching affinity and built-in collation in inner joins; does not infer `IS NOT NULL` predicates.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.reorder",
+      "support": "partial",
+      "name": "Join-order-driven predicate placement & cost-weighted WHERE evaluation",
+      "where": [
+        "core/translate/planner.rs:determine_where_to_eval_term",
+        "core/translate/optimizer/cost.rs:where_expr_steps"
+      ],
+      "summary": "Evaluates predicates as early as their referenced tables are bound and accounts for per-term expression complexity (`where_expr_steps`) in the cost model, but does not reorder sibling residual conjuncts at the same loop level by selectivity/cost.",
+      "conditions": "Placement is per-loop; no adaptive runtime filter reordering.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.or-expansion",
+      "support": "full",
+      "name": "Multi-index OR-by-union & OR-branch factoring",
+      "where": [
+        "core/translate/optimizer/multi_index.rs",
+        "core/translate/optimizer/lift_common_subexpressions.rs:rewrite_or_terms"
+      ],
+      "summary": "Factors shared AND conjuncts out of OR expressions (`(a AND b) OR (a AND c)` \u2192 `a AND (b OR c)`) and executes indexed OR disjunctions as a multi-index union scan (`SetOperation::Union`) with `RowSet` rowid deduplication.",
+      "conditions": "Multi-index OR-by-union requires every disjunct branch to produce an index seek or IN-seek and beat a single-index/table scan in the cost model.",
+      "default": "cost-based",
+      "example": "-- before\nSELECT * FROM t WHERE a = 1 OR b = 2;\n-- after (cost-based MultiIndexScan Union)\n-- Seek idx_a (a=1) -> RowSetAdd; Seek idx_b (b=2) -> RowSetAdd; RowSetRead -> SeekRowid t",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.prune",
+      "support": "partial",
+      "name": "Column usage masks & join-group column pruning",
+      "where": [
+        "core/translate/plan.rs:JoinedTable::col_used_mask",
+        "core/translate/subquery.rs:keep_used_join_group_columns",
+        "core/translate/main_loop/hash.rs"
+      ],
+      "summary": "Tracks exact referenced columns per table via `col_used_mask` (propagating outer-query references from subqueries) to enable covering-index scans, minimal hash-join build payloads, and pruning of unused columns in parenthesized join-group subqueries.",
+      "conditions": "Does not generally prune unused `SELECT` list columns from arbitrary user-written derived tables or CTEs.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.merge",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No relational projection-merging pass (Turso does not flatten derived tables/views into outer queries).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.late-mat",
+      "support": "partial",
+      "name": "Deferred table seek (`DeferredSeek`) & multi-index rowid-first fetches",
+      "where": [
+        "core/translate/main_loop/open.rs",
+        "core/translate/main_loop/multi_index.rs"
+      ],
+      "summary": "Uses `Insn::DeferredSeek` so secondary-index scans delay seeking the main table B-tree until a non-indexed column is actually read, and multi-index union/intersection scans collect/deduplicate rowids in a `RowSet` before fetching table rows.",
+      "conditions": "Row-oriented B-tree storage; applies to index scans with residual index-only filters and multi-index scans.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.unused-cte",
+      "support": "partial",
+      "name": "Unreferenced CTE elision",
+      "where": [
+        "core/translate/expand.rs:plan_cte"
+      ],
+      "summary": "CTEs are only expanded and planned when referenced in a `FROM` clause, so unreferenced `WITH` CTEs are never executed.",
+      "conditions": "Applies to unreferenced CTEs; does not prune unused output columns from referenced CTEs.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.expr-pushdown",
+      "support": "partial",
+      "name": "Expression-index column substitution",
+      "where": [
+        "core/translate/optimizer/mod.rs:register_index_expression_usages_for_plan",
+        "core/translate/expression_index.rs"
+      ],
+      "summary": "Matches query expressions in `SELECT`, `WHERE`, `GROUP BY`, and `ORDER BY` against expression-index definitions so precomputed indexed expressions are read directly from the index instead of recomputed.",
+      "conditions": "Requires an expression index matching the normalized AST expression.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.exists-semijoin",
+      "support": "full",
+      "name": "Cost-based EXISTS / positive IN to semi-join unnesting",
+      "where": [
+        "core/translate/optimizer/unnest.rs:try_rewrite_exists",
+        "core/translate/optimizer/unnest.rs:try_rewrite_in",
+        "core/translate/optimizer/unnest.rs:rewrite_as_semi_or_anti_join",
+        "core/translate/optimizer/mod.rs:optimize_correlated_select_plan"
+      ],
+      "summary": "Rewrites correlated `EXISTS` and direct positive `IN (SELECT ...)` subqueries into semi-joins, plans both correlated and unnested forms, and picks the lower-cost plan.",
+      "conditions": "Inner query has no RIGHT/FULL outer join in outer query, no error-prone inner WHERE terms that join skipping could hide, and total joined tables stay within `MAX_JOINED_TABLES`.",
+      "default": "cost-based",
+      "example": "-- before\nSELECT * FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.k = a.k);\n-- after (if cheaper than correlated execution)\nSELECT a.* FROM a SEMI JOIN b ON b.k = a.k;",
+      "notes": "A major advance over SQLite, which never unnests correlated `EXISTS` into a semi-join.",
+      "verified": true
+    },
+    {
+      "id": "subq.corr-in-lateral",
+      "support": "partial",
+      "name": "Correlated IN unnesting to semi-join",
+      "where": [
+        "core/translate/optimizer/unnest.rs:try_rewrite_in"
+      ],
+      "summary": "Pulls correlated positive `IN (SELECT ...)` subqueries up into a semi-join with an extra equality predicate, rather than a generic `LATERAL` semi-join.",
+      "conditions": "Direct positive `IN` in top-level `WHERE` (not under `OR` or `NOT`).",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.notexists-antijoin",
+      "support": "full",
+      "name": "Cost-based NOT EXISTS to anti-join unnesting",
+      "where": [
+        "core/translate/optimizer/unnest.rs:try_rewrite_exists",
+        "core/translate/optimizer/unnest.rs:rewrite_as_semi_or_anti_join"
+      ],
+      "summary": "Rewrites correlated `NOT EXISTS (SELECT ...)` subqueries into anti-joins, comparing estimated cost against the original correlated form.",
+      "conditions": "Same safety preconditions as `EXISTS` unnesting (error-safe inner WHERE, no outer RIGHT/FULL join).",
+      "default": "cost-based",
+      "example": "-- before\nSELECT * FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.k = a.k);\n-- after (cost-based)\nSELECT a.* FROM a ANTI JOIN b ON b.k = a.k;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.notin-antijoin",
+      "support": "none",
+      "name": "",
+      "where": [
+        "core/translate/optimizer/unnest.rs"
+      ],
+      "summary": "Explicitly keeps `NOT IN (SELECT ...)` as a subquery because of SQL three-valued NULL semantics (documented in `unnest.rs` header).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.scalar-decorrelate",
+      "support": "full",
+      "name": "Dual-strategy correlated scalar aggregate unnesting (group-first & join-first)",
+      "where": [
+        "core/translate/optimizer/unnest.rs:try_rewrite_single_value_aggregate",
+        "core/translate/optimizer/unnest.rs:rewrite_aggregate_as_join_then_group",
+        "core/translate/optimizer/unnest.rs:result_on_empty_input"
+      ],
+      "summary": "Unnests correlated scalar aggregate subqueries via **group-first** (`LEFT JOIN (SELECT agg(v), key FROM inner GROUP BY key)`) when safe on unused keys, or **join-first** (`LEFT JOIN inner GROUP BY outer.rowid HAVING ... FILTER (WHERE inner.rowid IS NOT NULL)`) when group-first could trigger errors on unused keys (e.g. `sum` overflow or invalid JSON). Handles the count-bug via `COALESCE(..., 0)` / `FILTER (WHERE i.rowid IS NOT NULL)` and deduplicates identical correlated subqueries (`same_query`).",
+      "conditions": "Cost-based comparison against correlated execution. Group-first supports `avg`, `count`, `min`, `max`, `total`; join-first handles direct WHERE comparisons on single B-tree rowid tables when group-first is unsafe.",
+      "default": "cost-based",
+      "example": "-- before\nSELECT * FROM o WHERE o.val < (SELECT avg(i.val) FROM i WHERE i.k = o.k);\n-- after (group-first)\nSELECT o.* FROM o LEFT JOIN (SELECT avg(val) AS a, k FROM i GROUP BY k) i ON i.k = o.k\nWHERE o.val < i.a;",
+      "notes": "Significantly more advanced than SQLite; also feeds directly into Turso's IVM engine so materialized views support correlated scalar aggregate subqueries.",
+      "verified": true
+    },
+    {
+      "id": "subq.lateral-decorrelate",
+      "support": "none",
+      "name": "",
+      "where": [
+        "core/translate/expand.rs:prepare_lateral_subquery_plan"
+      ],
+      "summary": "Supports `LATERAL` subqueries in `FROM` (`expand.rs:prepare_lateral_subquery_plan`), but executes them as correlated nested loops without generic dependent-join flattening.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.uncorrelated-once",
+      "support": "full",
+      "name": "Evaluate uncorrelated non-FROM subqueries once (`Insn::Once`)",
+      "where": [
+        "core/translate/subquery.rs",
+        "core/translate/optimizer/mod.rs:optimize_subqueries"
+      ],
+      "summary": "Evaluates uncorrelated scalar, `EXISTS`, and `IN (SELECT ...)` subqueries once before the main query loop (guarded by `Insn::Once`), storing results in registers or an ephemeral B-tree index.",
+      "conditions": "Subquery has `correlated == false`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.cache",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No runtime per-parameter memoization cache for correlated subquery results (correlated subqueries either unnest via `unnest.rs` or re-execute per outer row).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.magic-decorrelate",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No magic-set decorrelation pushing distinct outer keys into general subqueries (though join-first aggregate unnesting avoids computing aggregates for unused keys).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.any-all",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No quantified `ANY`/`ALL` subquery to `MIN`/`MAX` or semi-join rewrite (SQLite syntax does not support `= ANY (SELECT ...)` / `> ALL (SELECT ...)`).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.exists-limit",
+      "support": "partial",
+      "name": "Inject `LIMIT 1` into EXISTS subqueries",
+      "where": [
+        "core/translate/optimizer/mod.rs:simplify_select_plan_form"
+      ],
+      "summary": "Injects `LIMIT 1` into un-unnested `EXISTS` / `NOT EXISTS` subqueries that lack an explicit `LIMIT` so execution stops at the first matching row.",
+      "conditions": "Applied after unnesting so the unnester sees any user-written `LIMIT`. Does not strip `ORDER BY` or `DISTINCT` inside `EXISTS`.",
+      "default": "always",
+      "example": "-- before\nWHERE EXISTS (SELECT x FROM t WHERE t.a = o.a)\n-- after (if kept correlated)\nWHERE EXISTS (SELECT x FROM t WHERE t.a = o.a LIMIT 1)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.count-gt-zero-to-exists",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No rewrite converting `(SELECT COUNT(*) FROM ...) > 0` into `EXISTS`.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.view",
+      "support": "none",
+      "name": "",
+      "where": [
+        "core/translate/expand.rs:parse_view_table",
+        "core/translate/subquery.rs:sqlite_never_flattens_from_clause_subquery"
+      ],
+      "summary": "Views and derived tables are expanded as `FromClauseSubquery` nodes executed via coroutines or materialized ephemeral tables/indexes; Turso does not flatten them into the outer query's `FROM` list.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "`sqlite_never_flattens_from_clause_subquery` models SQLite's flattening restrictions only to decide coroutine vs materialization semantics, not to merge the subquery.",
+      "verified": true
+    },
+    {
+      "id": "merge.cte-inline",
+      "support": "partial",
+      "name": "CTE coroutine vs materialization selection (`MATERIALIZED` / `NOT MATERIALIZED`)",
+      "where": [
+        "core/translate/expand.rs:plan_cte",
+        "core/translate/subquery.rs:pre_materialize_multi_ref_ctes",
+        "core/translate/subquery.rs:coroutine_would_rerun_for_outer_rows"
+      ],
+      "summary": "Single-reference CTEs stream via coroutines (unless `AS MATERIALIZED` or placed in an inner join loop where a coroutine would re-execute per outer row, or when an ephemeral index seek is chosen); multi-reference CTEs are pre-materialized once into a shared ephemeral table.",
+      "conditions": "Respects SQLite `AS MATERIALIZED` / `AS NOT MATERIALIZED` hints; does not inline CTE ASTs into the outer query's join graph.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.setop-flatten",
+      "support": "partial",
+      "name": "Linear compound SELECT chain representation",
+      "where": [
+        "core/translate/select.rs:prepare_compound_select_plan",
+        "core/translate/compound_select.rs:emit_compound_select"
+      ],
+      "summary": "Parses chained `UNION` / `UNION ALL` / `INTERSECT` / `EXCEPT` queries into a flat `left: Vec<(SelectPlan, CompoundOperator)>` + `right_most` chain, sharing a single deduplication index across consecutive `UNION` arms when possible.",
+      "conditions": "Applies to top-level compound chains; does not flatten nested parenthesized `FROM (SELECT ... UNION SELECT ...)` subqueries.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.cte-reuse",
+      "support": "full",
+      "name": "Pre-materialized multi-reference CTE sharing",
+      "where": [
+        "core/translate/subquery.rs:pre_materialize_multi_ref_ctes",
+        "core/translate/subquery.rs:pre_materialize_multi_ref_ctes_in_tables"
+      ],
+      "summary": "Pre-materializes non-recursive CTEs referenced multiple times into a single ephemeral table registered on `ProgramBuilder` (`register_materialized_cte` / `get_materialized_cte`) and reuses that cursor across all references.",
+      "conditions": "Applies to multi-reference CTEs (unless `NOT MATERIALIZED` is specified).",
+      "default": "always",
+      "example": "WITH c AS (SELECT * FROM t WHERE x > 10)\nSELECT * FROM c a JOIN c b ON a.id = b.id;\n-- c is materialized once and read by both a and b",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.elim-fk",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No foreign-key-based inner join elimination.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.elim-outer-unique",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No unused-table `LEFT JOIN` elimination based on inner-side uniqueness.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.elim-self",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No self-join elimination on unique keys.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.outer-to-inner",
+      "support": "full",
+      "name": "Null-rejecting predicate outer-to-inner join simplification",
+      "where": [
+        "core/translate/optimizer/mod.rs:find_table_access_plan",
+        "core/translate/optimizer/mod.rs:where_term_rejects_null_row",
+        "core/translate/optimizer/mod.rs:change_join_origin_to_inner"
+      ],
+      "summary": "Converts `LEFT JOIN` \u2192 `INNER JOIN` and `RIGHT JOIN` \u2192 `INNER JOIN` when a `WHERE` (or eligible non-outer `ON`) predicate provably rejects NULL-padded rows from the nullable side, unlocking join reordering and index seeks.",
+      "conditions": "Single left-to-right pass matching SQLite (`tag-select-0220`); converts `WhereTermOrigin` of the simplified join's ON terms to inner.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM t1 LEFT JOIN t2 ON t1.id = t2.id WHERE t2.x = 5;\n-- after\nSELECT * FROM t1 INNER JOIN t2 ON t1.id = t2.id WHERE t2.x = 5;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.full-to-left",
+      "support": "full",
+      "name": "FULL OUTER JOIN simplification to LEFT / RIGHT / INNER",
+      "where": [
+        "core/translate/optimizer/mod.rs:find_table_access_plan",
+        "core/translate/optimizer/mod.rs:where_term_rejects_null_row"
+      ],
+      "summary": "Simplifies `FULL OUTER JOIN` to `RIGHT JOIN` when a `WHERE` predicate rejects NULLs on the right table, to `LEFT JOIN` when a `WHERE` predicate rejects NULLs on the left table, or to `INNER JOIN` when both sides reject NULLs.",
+      "conditions": "Evaluated in the same left-to-right pass as `join.outer-to-inner`.",
+      "default": "always",
+      "example": "-- before\nSELECT * FROM t1 FULL JOIN t2 ON t1.id = t2.id WHERE t1.x = 5;\n-- after\nSELECT * FROM t1 LEFT JOIN t2 ON t1.id = t2.id WHERE t1.x = 5;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.semi-reduce",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No rewrite converting an ordinary inner join into a semi-join when only existence is needed (semi-joins arise from `EXISTS`/`IN` unnesting).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.empty-prune",
+      "support": "partial",
+      "name": "Whole-query empty short-circuit on impossible WHERE",
+      "where": [
+        "core/translate/optimizer/mod.rs:eliminate_constant_conditions"
+      ],
+      "summary": "Short-circuits an entire `SelectPlan` to 0 rows when an always-false `WHERE` or non-outer `ON` predicate is detected, but does not propagate emptiness bottom-up through arbitrary join/union subtrees.",
+      "conditions": "Skipped for outer-join `ON` clauses and inner `ON` clauses to the left of RIGHT/FULL joins.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.cross-to-inner",
+      "support": "partial",
+      "name": "Connected-component join ordering over comma/WHERE joins",
+      "where": [
+        "core/translate/optimizer/join.rs:table_connections",
+        "core/translate/optimizer/join.rs:has_connected_legal_candidate"
+      ],
+      "summary": "Treats comma-separated `FROM a, b WHERE a.x = b.x` as connected inner joins for DP/greedy ordering and hash/index joins, while explicitly honoring SQLite's `CROSS JOIN` syntax as a join-order barrier.",
+      "conditions": "Explicit `CROSS JOIN` fixes join order (`JoinInfo::is_ordering_constrained`) per SQLite convention.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.redundant-distinct",
+      "support": "partial",
+      "name": "Single-table unique-key DISTINCT elimination",
+      "where": [
+        "core/translate/optimizer/mod.rs:distinct_is_redundant"
+      ],
+      "summary": "Eliminates `SELECT DISTINCT` or single-aggregate `DISTINCT` when querying a single B-tree table and the distinct expressions contain the rowid, a rowid alias, or all `NOT NULL` columns of a non-partial `UNIQUE` index with matching collations.",
+      "conditions": "Restricted to single-table queries (`joined_tables().len() == 1`); does not propagate uniqueness across multi-table joins.",
+      "default": "always",
+      "example": "-- id is INTEGER PRIMARY KEY (rowid alias):\nSELECT DISTINCT id, name FROM users;\n-- DISTINCT removed (plan.distinctness = NonDistinct)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.dp",
+      "support": "full",
+      "name": "Bottom-up DP join ordering (`(table_mask, final_table)` memo)",
+      "where": [
+        "core/translate/optimizer/join.rs:compute_best_join_order_with_context",
+        "core/translate/optimizer/OPTIMIZER.md"
+      ],
+      "summary": "Enumerates left-deep join orders via subset dynamic programming for queries with \u2264 12 tables, keeping the best plan per `(table_mask, final_table)` to preserve hash-join build/probe alternatives, plus tracking a separate `best_ordered_plan` when an `OrderTarget` can eliminate sorting.",
+      "conditions": "Used for \u2264 12 joined tables; enforces connected-component completion before allowing cross joins (`has_connected_legal_candidate`).",
+      "default": "always",
+      "example": "",
+      "notes": "Differs from SQLite's beam-search (`wherePathSolver`, N-best per size) by using exact subset DP up to 12 tables and explicitly preserving final-table diversity for hash joins.",
+      "verified": true
+    },
+    {
+      "id": "order.greedy",
+      "support": "full",
+      "name": "Connected-component O(n\u00b2) greedy join ordering",
+      "where": [
+        "core/translate/optimizer/join.rs:compute_greedy_join_order",
+        "core/translate/optimizer/join.rs:find_best_starting_table"
+      ],
+      "summary": "Falls back to an O(n\u00b2) greedy join-order search for queries with > 12 tables, selecting the starting table via indexed-seek benefit scoring and enforcing the same connected-component rule as DP.",
+      "conditions": "Triggered automatically when `joined_tables.len() > 12`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.genetic",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No genetic or randomized join-order search; uses DP (\u2264 12 tables) and greedy (> 12 tables).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.outer-reorder",
+      "support": "partial",
+      "name": "Ordering constraints for outer/semi/anti joins",
+      "where": [
+        "core/translate/optimizer/join.rs:required_lhs_by_table",
+        "core/translate/optimizer/join.rs:can_add_table_to_prefix"
+      ],
+      "summary": "Computes `required_lhs_by_table` masks to enforce legal join-order boundaries around `LEFT`/`RIGHT`/`FULL` outer joins, semi-joins, anti-joins, and `CROSS JOIN`, allowing free reordering of inner-joined tables within each segment while preventing illegal reordering across outer-join barriers.",
+      "conditions": "Does not apply general outer-join associativity identities to reorder across outer joins unless simplified to inner joins first.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.bushy",
+      "support": "none",
+      "name": "",
+      "where": [
+        "core/translate/optimizer/join.rs:compute_best_join_order_with_context"
+      ],
+      "summary": "Enumerates left-deep join trees only (subqueries/materialized CTEs form separate plans, but join search itself does not explore bushy trees).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.cardinality",
+      "support": "full",
+      "name": "`sqlite_stat1` & Poisson outer-join cardinality estimation",
+      "where": [
+        "core/translate/optimizer/cost.rs:estimate_rows_per_seek",
+        "core/translate/optimizer/cost.rs:estimate_rows_from_analyze_stats",
+        "core/translate/optimizer/join.rs:rows_after_join",
+        "core/translate/optimizer/OPTIMIZER.md"
+      ],
+      "summary": "Drives join ordering and access-path selection with per-table row counts and index prefix fanout from `sqlite_stat1` (`ANALYZE`), fixed fallback selectivities (`CostModelParams`), compound lookup constant-filter adjustment, and a Poisson model for outer-join matched vs unmatched row counts.",
+      "conditions": "Uses `sqlite_stat1` when `ANALYZE` has been run; otherwise falls back to 1,000,000 rows per table and tunable `CostModelParams`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.hints",
+      "support": "full",
+      "name": "SQLite `CROSS JOIN`, `INDEXED BY`, and `NOT INDEXED` hints",
+      "where": [
+        "core/translate/optimizer/mod.rs:enforce_indexed_by_hints",
+        "core/translate/optimizer/join.rs:required_lhs_by_table"
+      ],
+      "summary": "Honors `CROSS JOIN` as a fixed join-order constraint and enforces `INDEXED BY <idx>` / `NOT INDEXED` table-access hints (after outer-join simplification settles so forced partial indexes can be proven).",
+      "conditions": "Fails with a parse/plan error if an `INDEXED BY` index cannot be used (e.g. unprovable partial index).",
+      "default": "always",
+      "example": "SELECT * FROM a CROSS JOIN b INDEXED BY idx_b_k WHERE a.k = b.k;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.join-algo",
+      "support": "full",
+      "name": "Nested-loop, Index-nested-loop, Automatic-index, and Grace Hash Join",
+      "where": [
+        "core/translate/optimizer/access_method.rs:try_hash_join_access_method",
+        "core/translate/optimizer/access_method.rs:estimate_hash_join_cost",
+        "core/translate/main_loop/hash.rs"
+      ],
+      "summary": "Cost-based selection among nested-loop scan, B-tree index nested-loop seek, ephemeral/automatic B-tree index join, and memory-budgeted **Grace Hash Join** (supporting Inner, Left Outer, and Full Outer joins with partition spilling to disk).",
+      "conditions": "Hash join requires hashable equality predicates (supports expression keys) and is skipped when the probe side already has a selective B-tree seek or exceeds `MAX_MATERIALIZED_BUILD_ROWS` (200k) for filtered materialized builds. No merge join.",
+      "default": "cost-based",
+      "example": "-- unindexed equi-join\nSELECT * FROM orders o JOIN lineitem l ON o.id = l.order_id;\n-- chosen: HashJoin (build orders, probe lineitem, optional bloom filter & grace spill)",
+      "notes": "A flagship optimization over SQLite, which has no hash join (only nested-loop and ephemeral B-tree auto-indexes).",
+      "verified": true
+    },
+    {
+      "id": "phys.build-side",
+      "support": "full",
+      "name": "DP-driven hash-join build/probe side selection",
+      "where": [
+        "core/translate/optimizer/join.rs:join_lhs_and_rhs",
+        "core/translate/optimizer/access_method.rs:try_hash_join_access_method"
+      ],
+      "summary": "Retains plans per `(table_mask, final_table)` in DP so both `(A build, B probe)` and `(B build, A probe)` orientations are costed, including build-input materialization cost when the build side has prior filters.",
+      "conditions": "Applies to inner and full outer hash joins; left outer hash joins respect outer-join build/probe semantics.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.right-semi-join",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Does not implement a Right Semi Join operator (hashing outer side and probing with inner side).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.runtime-filter",
+      "support": "full",
+      "name": "Probe-side Bloom filters for Hash Joins, Ephemeral Indexes, and Outer Joins",
+      "where": [
+        "core/vdbe/bloom_filter.rs:BloomFilter",
+        "core/translate/optimizer/join.rs:join_lhs_and_rhs",
+        "core/translate/main_loop/hash.rs",
+        "core/translate/main_loop/seek.rs:emit_start_bound",
+        "core/translate/main_loop/open.rs"
+      ],
+      "summary": "Builds `fastbloom`-backed runtime Bloom filters (with numeric equivalence canonicalization so `10` and `10.0` hash identically) on hash-join build tables when the probe side is significantly larger than the build side, on ephemeral/automatic B-tree indexes, and on RIGHT/FULL outer-join matched-row sets.",
+      "conditions": "Disabled for `FULL OUTER` hash joins (unmatched probe rows must still be emitted) and NULL-matching seeks.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "Distinctive Turso feature beyond SQLite; protects against false negatives for SQLite integer/float equality (`10 == 10.0`) and NaN canonicalization.",
+      "verified": true
+    },
+    {
+      "id": "phys.partitionwise",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Turso has no table partitioning, so partition-wise joins/aggregates do not apply.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.bka-mrr",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No batched key access (BKA) or multi-range read (MRR) operator.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.memoize",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No parameterized inner-side `Memoize` cache operator.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.memoize-antijoin",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No `Memoize` caching for anti-joins.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.parallel",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Single-threaded VDBE query execution per statement (concurrency is via async I/O and MVCC across transactions, not intra-query parallel operators).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.adaptive",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No runtime plan re-optimization or adaptive join switching (though Grace Hash Join dynamically switches from in-memory to partitioned disk spilling when `mem_budget` is exceeded).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.vectorize",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Tuple-at-a-time bytecode interpreter (VDBE); no vectorized batch execution or JIT codegen.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.factorized-rows",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No factorized row representation.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.distribution",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Single-node embedded database; no distributed shuffle/exchange operators.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.eager",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No eager partial aggregation pushdown below joins (except when unnesting a correlated scalar aggregate subquery into a group-first `LEFT JOIN`).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.pullup",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No aggregate pull-up above joins.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.two-phase",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No two-phase local/global aggregation (single-node execution).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-split",
+      "support": "none",
+      "name": "",
+      "where": [
+        "core/translate/optimizer/mod.rs:mark_distinct_ordered"
+      ],
+      "summary": "No skew-splitting of DISTINCT aggregates; `COUNT/SUM(DISTINCT x)` uses per-group ephemeral hash/B-tree deduplication or ordered streaming when input already groups equal keys (`mark_distinct_ordered`).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-reduce",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No functional-dependency-based reduction of redundant `GROUP BY` keys.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-elim",
+      "support": "partial",
+      "name": "Unique-key DISTINCT elimination",
+      "where": [
+        "core/translate/optimizer/mod.rs:distinct_is_redundant"
+      ],
+      "summary": "Eliminates redundant `SELECT DISTINCT` (and single-aggregate `DISTINCT`) when a single B-tree table's rowid or non-null `UNIQUE` index is covered, but does not eliminate `GROUP BY` when input is already unique.",
+      "conditions": "Single B-tree table only.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.minmax-index",
+      "support": "full",
+      "name": "Simple `COUNT(*)` (`Insn::Count`) & `MIN`/`MAX` index extremum fast path",
+      "where": [
+        "core/translate/optimizer/mod.rs:detect_simple_aggregate",
+        "core/translate/optimizer/order.rs:simple_aggregate_order_target",
+        "core/translate/select.rs:emit_simple_count"
+      ],
+      "summary": "Executes unfiltered single-table `COUNT(*)` (and `COUNT(nonnull_col)`) via `Insn::Count` directly on the B-tree (preferring the smallest covering index), and executes `MIN(x)` / `MAX(x)` (including safe wrappers like `COALESCE(MIN(x), 0)`) via a single ordered index seek stopping at the first qualifying non-NULL row.",
+      "conditions": "Single table, single aggregate, no `GROUP BY`, no `FILTER`, no row-level security filter; `MIN`/`MAX` supports `WHERE` clauses when the chosen access path satisfies `OrderTargetPurpose::Extremum`.",
+      "default": "always",
+      "example": "-- before\nSELECT COALESCE(MAX(price), 0) FROM items WHERE category = 'books';\n-- after: backward seek on idx(category, price) -> stop at first row",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.reuse",
+      "support": "partial",
+      "name": "Duplicate aggregate deduplication",
+      "where": [
+        "core/translate/planner.rs:add_aggregate_if_not_exists"
+      ],
+      "summary": "Deduplicates structurally identical aggregate calls within the same `SELECT` (e.g. `SUM(x)` referenced in both `SELECT` and `HAVING`) so each distinct aggregate is accumulated only once.",
+      "conditions": "Exact AST equivalence (`exprs_are_equivalent`) including `DISTINCT` and `FILTER`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-to-groupby",
+      "support": "none",
+      "name": "",
+      "where": [
+        "core/translate/optimizer/mod.rs:mark_distinct_ordered"
+      ],
+      "summary": "Does not convert `SELECT DISTINCT` into `GROUP BY` (handles `DISTINCT` via an ephemeral index or ordered-stream neighbor comparison when `plan_groups_equal_keys` holds).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.grouping-sets",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Turso does not support `GROUPING SETS`, `ROLLUP`, or `CUBE`.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.filter-extract",
+      "support": "partial",
+      "name": "Aggregate `FILTER (WHERE ...)` evaluation & IVM support",
+      "where": [
+        "core/translate/aggregation.rs",
+        "core/translate/group_by.rs",
+        "core/incremental/vdbe_maintenance/aggregate.rs"
+      ],
+      "summary": "Natively evaluates `FILTER (WHERE ...)` per aggregate by branching around the accumulator step (and maintains filtered aggregates incrementally in DBSP IVM), without rewriting into `CASE` expressions.",
+      "conditions": "Supported for grouped, scalar, window, and IVM aggregates.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.streaming",
+      "support": "full",
+      "name": "Sort-elided streaming `GROUP BY` aggregation",
+      "where": [
+        "core/translate/optimizer/order.rs:compute_order_target",
+        "core/translate/group_by.rs"
+      ],
+      "summary": "Eliminates the `GROUP BY` sorter (`group_by.sort_elided = true`) and streams groups directly from the join/index scan whenever the chosen access plan satisfies the `OrderTarget` for `GROUP BY`.",
+      "conditions": "Cost-based in DP join search (compares `best_plan + sort_cost` vs `best_ordered_plan`).",
+      "default": "cost-based",
+      "example": "-- with index on (dept):\nSELECT dept, SUM(sal) FROM emp GROUP BY dept;\n-- scans idx_emp_dept in order, sort_elided = true (no SorterOpen)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-reorder",
+      "support": "full",
+      "name": "Reorder `GROUP BY` keys to match `ORDER BY`",
+      "where": [
+        "core/translate/optimizer/order.rs:compute_order_target"
+      ],
+      "summary": "When `GROUP BY` contains all `ORDER BY` expressions, reorders `group_by.exprs` to place `ORDER BY` keys first with matching `ASC`/`DESC` and `NULLS` ordering, then clears `ORDER BY` completely (`EliminatesSortBy::GroupByAndOrder`).",
+      "conditions": "All `ORDER BY` expressions must appear in `GROUP BY`.",
+      "default": "always",
+      "example": "-- before\nSELECT a, b, COUNT(*) FROM t GROUP BY a, b ORDER BY b DESC, a ASC;\n-- after\n-- GROUP BY reordered to (b DESC, a ASC); ORDER BY cleared (single sort or index scan)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-reorder",
+      "support": "partial",
+      "name": "Order-aware `DISTINCT` / `DISTINCT ON` sort elision",
+      "where": [
+        "core/translate/optimizer/mod.rs:mark_distinct_ordered",
+        "core/translate/optimizer/mod.rs:keep_distinct_on_if_order_by_was_removed",
+        "core/translate/optimizer/order.rs:plan_groups_equal_keys"
+      ],
+      "summary": "Checks whether the chosen plan already groups equal `DISTINCT` keys in any order (`plan_groups_equal_keys`, order-independent) so `DISTINCT` can run via O(1) neighbor comparison instead of an ephemeral B-tree, and converts `DISTINCT ON` to `DistinctOnRowsInOrder` when `ORDER BY` is elided.",
+      "conditions": "Does not reorder `SELECT DISTINCT` keys solely to match an index when no `ORDER BY` is present, but detects when any permutation of the distinct keys is already grouped by the scan order.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.const-keys",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No pass removing constant expressions from `GROUP BY` keys.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.elim",
+      "support": "full",
+      "name": "Interesting-order sort elimination via index/subquery order",
+      "where": [
+        "core/translate/optimizer/order.rs:plan_satisfies_order_target",
+        "core/translate/optimizer/order.rs:btree_access_order_consumed",
+        "core/translate/optimizer/order.rs:subquery_intrinsic_order_consumed",
+        "core/translate/optimizer/order.rs:skip_fixed_order_terms"
+      ],
+      "summary": "Eliminates `ORDER BY` and/or `GROUP BY` sorters when forward or backward B-tree/index/rowid/subquery scans satisfy the `OrderTarget`, skipping sort columns already fixed by equality constraints (`col = const`).",
+      "conditions": "Cost-based comparison in `join.rs` between unsorted best plan + sort cost vs `best_ordered_plan`.",
+      "default": "cost-based",
+      "example": "-- index on (a, b):\nSELECT * FROM t WHERE a = 10 ORDER BY b DESC;\n-- backward seek on idx(a, b) with a=10; ORDER BY eliminated",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.limit-pushdown",
+      "support": "partial",
+      "name": "LIMIT pushdown into FTS/vector custom index methods & EXISTS",
+      "where": [
+        "core/translate/optimizer/mod.rs:try_match_index_method_pattern",
+        "core/translate/optimizer/mod.rs:simplify_select_plan_form"
+      ],
+      "summary": "Pushes `LIMIT`/`OFFSET` into pattern-matched custom index methods (Tantivy FTS `TopDocs`, sparse vector IVF) and injects `LIMIT 1` into `EXISTS` subqueries; does not push `LIMIT` through `UNION ALL` or outer joins.",
+      "conditions": "Custom index method pattern must cover the entire `WHERE` clause before `ORDER BY`/`LIMIT` pushdown is allowed.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.topn",
+      "support": "full",
+      "name": "Bounded Top-N ephemeral-B-tree heap sort",
+      "where": [
+        "core/translate/order_by.rs:EmitOrderBy::init"
+      ],
+      "summary": "Replaces a full external sort with a bounded Top-N ephemeral B-tree (`use_heap_sort`) that retains at most `LIMIT + OFFSET` rows when `ORDER BY` is combined with `LIMIT`.",
+      "conditions": "Enabled when `!has_distinct && !has_group_by && has_limit && !has_explicit_nulls`.",
+      "default": "always",
+      "example": "SELECT * FROM logs ORDER BY ts DESC LIMIT 10;\n-- uses bounded heap_sort ephemeral index of size <= 10 instead of full Sorter",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.incremental",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No incremental / partial sort on a presorted prefix of `ORDER BY` keys.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.subquery-drop",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Does not drop `ORDER BY` inside derived tables/subqueries without `LIMIT`.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.key-reduce",
+      "support": "partial",
+      "name": "Equality-fixed sort key skipping & duplicate ORDER BY deduplication",
+      "where": [
+        "core/translate/optimizer/order.rs:skip_fixed_order_terms",
+        "core/translate/order_by.rs:order_by_deduplicate_result_columns"
+      ],
+      "summary": "Skips `ORDER BY` keys fixed by equality predicates (`column_fixed_by_equality`) when checking index order satisfaction and deduplicates redundant result/sort columns before sorter insertion.",
+      "conditions": "Does not strip constant expressions or FD-implied trailing keys from the `ORDER BY` list itself when a sort is still needed.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.union-distinct",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Does not convert `UNION` into `UNION ALL` using disjointness or uniqueness proofs.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.intersect-except-join",
+      "support": "none",
+      "name": "",
+      "where": [
+        "core/translate/compound_select.rs:read_intersect_rows"
+      ],
+      "summary": "Implements `UNION`, `INTERSECT`, and `EXCEPT` via ephemeral B-tree deduplication/collection indexes (`compound_select.rs`) rather than rewriting into semi/anti-joins.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.merge",
+      "support": "partial",
+      "name": "Shared deduplication index across compound arms",
+      "where": [
+        "core/translate/compound_select.rs:destination_index_for_dedupe"
+      ],
+      "summary": "Shares a single ephemeral deduplication B-tree across chained `UNION` / `EXCEPT` arms rather than deduplicating each binary operator separately, but does not pull common filters/projections out of branches.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.agg-pushdown",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Does not push aggregates, limits, or projections into `UNION` branches.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.merge",
+      "support": "partial",
+      "name": "Named/identical window normalization & streaming/inverse frame execution",
+      "where": [
+        "core/translate/window.rs:plan_windows",
+        "core/translate/window.rs:split_window_layer",
+        "core/translate/window.rs:emit_function_inverse",
+        "core/translate/window.rs:window_cache_frame"
+      ],
+      "summary": "Groups window functions sharing the same `Window` specification into a single subquery/sort layer (and reuses the inner query's index order via `OrderTarget` to eliminate window sorts), plus uses incremental inverse functions (`emit_function_inverse`) and streaming frame caching (`window_cache_frame`) for sliding frames.",
+      "conditions": "Distinct window specs are layered as nested subqueries in declaration order (no cross-window sort-prefix sharing across different `PARTITION BY`/`ORDER BY` specs).",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.topn",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No `ROW_NUMBER()` / `RANK()` filter to Top-N / dedup operator rewrite.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.to-agg",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No window-to-aggregate+join rewrite.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.prune",
+      "support": "partial",
+      "name": "Unused named `WINDOW` clause pruning",
+      "where": [
+        "core/translate/window.rs:plan_windows"
+      ],
+      "summary": "Drops named `WINDOW w AS (...)` definitions that are not referenced by any window function (`windows.retain(|w| !w.functions.is_empty())`).",
+      "conditions": "Does not prune window function calls whose output is unused by an enclosing query.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.index-scan",
+      "support": "full",
+      "name": "B-tree index seek/range/backward scan, partial & expression indexes",
+      "where": [
+        "core/translate/optimizer/access_method.rs",
+        "core/translate/optimizer/constraints.rs",
+        "core/translate/expression_index.rs"
+      ],
+      "summary": "Cost-based selection of rowid seeks, composite B-tree index prefix seeks (equality + trailing range), forward/backward index scans, partial indexes (when `WHERE` implies the index predicate), expression indexes, and ephemeral automatic indexes.",
+      "conditions": "Uses `sqlite_stat1` prefix fanout when available.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.index-only",
+      "support": "full",
+      "name": "Covering (index-only) scan",
+      "where": [
+        "core/translate/plan.rs:JoinedTable::utilizes_covering_index",
+        "core/translate/expr/translator.rs",
+        "core/translate/optimizer/cost.rs:estimate_index_cost"
+      ],
+      "summary": "Avoids opening or seeking the main table B-tree whenever all columns in `col_used_mask` (plus rowid or indexed expressions) are present in the selected index, and reflects the saved table-lookup I/O in `estimate_index_cost`.",
+      "conditions": "All referenced columns (including expression-index matches) must be covered by the index.",
+      "default": "cost-based",
+      "example": "-- index idx(a, b):\nSELECT a, b FROM t WHERE a = 42;\n-- EXPLAIN QUERY PLAN: SEARCH t USING COVERING INDEX idx (a=?)",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.bitmap",
+      "support": "full",
+      "name": "Multi-index union (OR) and intersection (AND) scans",
+      "where": [
+        "core/translate/optimizer/multi_index.rs",
+        "core/translate/main_loop/multi_index.rs"
+      ],
+      "summary": "Combines multiple secondary index probes on the same table via `RowSet` rowid union (`WHERE a = 1 OR b = 2`, including `IN`-seek branches) or `RowSet` rowid intersection (`WHERE a = 1 AND b = 2`) before fetching table rows.",
+      "conditions": "Cost-based; requires each branch to be a selective index seek and total multi-index cost (branch seeks + RowSet dedup/intersect + table fetches) to beat single-index or table scans.",
+      "default": "cost-based",
+      "example": "-- indexes on t(a) and t(b):\nSELECT * FROM t WHERE a = 1 AND b = 2;\n-- MultiIndexScan(SetOperation::Intersection) intersects rowids from idx_a and idx_b",
+      "notes": "Goes beyond SQLite, which supports multi-index OR-by-union but does NOT support multi-index AND-by-intersection.",
+      "verified": true
+    },
+    {
+      "id": "access.skip-scan",
+      "support": "none",
+      "name": "",
+      "where": [
+        "core/translate/optimizer/constraints.rs:fill_usable_constraints_for_lhs_mask"
+      ],
+      "summary": "No index skip-scan (loose index scan) for skipping low-cardinality leading columns of a composite index (`constraints.rs` terminates usable index columns at the first gap).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "SQLite implements skip-scan when `sqlite_stat1` shows low cardinality on leading columns; Turso does not yet.",
+      "verified": true
+    },
+    {
+      "id": "access.icp",
+      "support": "partial",
+      "name": "Index-level residual filter evaluation before `DeferredSeek`",
+      "where": [
+        "core/translate/main_loop/open.rs",
+        "core/translate/main_loop/conditions.rs"
+      ],
+      "summary": "Evaluates residual predicates referencing only indexed columns directly on the index cursor before `Insn::DeferredSeek` fetches the table row.",
+      "conditions": "Applies when non-seek residual predicates touch only columns available in the index.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.partition-prune",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Turso does not support partitioned tables.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.zonemap",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Row-oriented B-tree storage without zone-maps or min/max page-range metadata pruning.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.sample",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No `TABLESAMPLE` or approximate query execution.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.mv-rewrite",
+      "support": "none",
+      "name": "",
+      "where": [
+        "core/translate/view.rs:translate_create_materialized_view"
+      ],
+      "summary": "Supports incrementally maintained materialized views (`CREATE MATERIALIZED VIEW`), but queries must reference the view explicitly \u2014 no transparent query rewriting against materialized views.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.subplan-reuse",
+      "support": "partial",
+      "name": "Multi-ref CTE sharing & identical correlated-subquery reuse",
+      "where": [
+        "core/translate/subquery.rs:pre_materialize_multi_ref_ctes",
+        "core/translate/optimizer/unnest.rs:rewrite_correlated_subqueries",
+        "core/translate/optimizer/mod.rs:SubqueryPlanCache"
+      ],
+      "summary": "Reuses a single materialized ephemeral table for multi-reference CTEs, deduplicates identical unnested correlated scalar aggregate subqueries (`same_query` \u2192 `aggregate_replacements`), and caches child subquery plans during dual-form unnesting (`SubqueryPlanCache`).",
+      "conditions": "No general arbitrary common sub-plan detection across unrelated subtrees.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.result-cache",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No query result cache.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.plan-cache",
+      "support": "partial",
+      "name": "Prepared VDBE `Statement` reuse with automatic schema-cookie reprepare",
+      "where": [
+        "core/statement.rs"
+      ],
+      "summary": "Prepared `Statement` objects retain compiled VDBE bytecode (`PreparedProgram`) across repeated executions with different bound parameters, automatically repreparing when `SchemaUpdated` is detected.",
+      "conditions": "Explicit prepared statements; no automatic SQL-text-keyed plan cache or custom-vs-generic parameter plan switching.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.partial",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Materialized views are fully maintained via DBSP IVM rather than split into partially materialized continuous + residual queries.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.semi-naive",
+      "support": "full",
+      "name": "Work-queue semi-naive recursive CTE evaluation",
+      "where": [
+        "core/translate/recursive_cte.rs:emit_recursive_cte"
+      ],
+      "summary": "Evaluates recursive CTEs (`WITH RECURSIVE`) using a semi-naive delta work-queue (`RecursiveCteQueue::Fifo` or `Ordered`), dequeuing one newly produced row at a time into a single-row pseudo-table (`RecursiveCteInput`) and executing the recursive term only on that delta row.",
+      "conditions": "Supports both `UNION` (with deduplication) and `UNION ALL`.",
+      "default": "always",
+      "example": "WITH RECURSIVE cnt(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM cnt WHERE x < 10)\nSELECT x FROM cnt;\n-- FIFO ephemeral queue feeds one delta row per step",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.pred-pushdown",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Does not push outer `WHERE` predicates into recursive CTE base/recursive terms.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.magic-sets",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No magic-sets rewriting for recursive CTEs.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.reach",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No dedicated reachability rewrite beyond `UNION` row deduplication.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.direction",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No forward vs backward / bidirectional recursion direction selection.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.unroll",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No bounded-depth recursion unrolling.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.cycle-elide",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No cycle-detection elision (uses `seen_rows_cursor_id` strictly for `UNION` deduplication, not `UNION ALL`).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.using-key",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No `USING KEY` keyed/aggregated recursion syntax or state bounding.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.late-mat",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Enqueues full result rows in the recursive work queue (no key-only late materialization).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.distinct",
+      "support": "partial",
+      "name": "Incremental `UNION` seen-rows deduplication",
+      "where": [
+        "core/translate/recursive_cte.rs:open_recursive_cte_cursors"
+      ],
+      "summary": "For `UNION` recursive CTEs, maintains an ephemeral `seen_rows_cursor_id` B-tree to suppress duplicate rows before enqueueing them into the work queue (preventing redundant expansion and cycles).",
+      "conditions": "Triggered by `UNION` (not `UNION ALL`); does not infer deduplication from an outer `SELECT DISTINCT`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.anchor",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Turso is a relational/IVM/search SQL engine without a native property-graph query planner.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.expand-order",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Turso is a relational/IVM/search SQL engine without a native property-graph query planner.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.expand-into",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Turso is a relational/IVM/search SQL engine without a native property-graph query planner.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.varlength-prune",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Turso is a relational/IVM/search SQL engine without a native property-graph query planner.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.shortest-path",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Turso is a relational/IVM/search SQL engine without a native property-graph query planner.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.label-infer",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Turso is a relational/IVM/search SQL engine without a native property-graph query planner.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.rel-uniqueness",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Turso is a relational/IVM/search SQL engine without a native property-graph query planner.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.count-store",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Turso is a relational/IVM/search SQL engine without a native property-graph query planner.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.optional-elim",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Turso is a relational/IVM/search SQL engine without a native property-graph query planner.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.eager",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Turso is a relational/IVM/search SQL engine without a native property-graph query planner.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.triadic",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Turso is a relational/IVM/search SQL engine without a native property-graph query planner.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.filter-into-expand",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Turso is a relational/IVM/search SQL engine without a native property-graph query planner.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.matrix-traverse",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Turso is a relational/IVM/search SQL engine without a native property-graph query planner.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.or-leaf",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Turso is a relational/IVM/search SQL engine without a native property-graph query planner.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.cartesian-to-join",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Turso is a relational/IVM/search SQL engine without a native property-graph query planner.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.ordered",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Turso is a relational/IVM/search SQL engine without a native property-graph query planner.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.cypher-to-sql",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Turso is a relational/IVM/search SQL engine without a native property-graph query planner.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.changelog-infer",
+      "support": "partial",
+      "name": "Z-set signed-weight delta streams (`+w` / `-w`)",
+      "where": [
+        "core/incremental/dag.rs",
+        "core/incremental/vdbe_maintenance/consolidate.rs:consolidate_delta"
+      ],
+      "summary": "Models every IVM operator edge as a DBSP Z-set delta stream carrying row identity and signed integer multiplicity weight (`+1` insert, `-1` delete), consolidating cancelling deltas (`consolidate_delta`) before stateful operators.",
+      "conditions": "Applies to experimental `CREATE MATERIALIZED VIEW` maintenance DAGs.",
+      "default": "config: experimental views",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.upsert-key",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No upsert-key derivation or ChangelogNormalize elision; IVM uses Z-set weights and B-tree arrangements keyed by row/group identity.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.minibatch",
+      "support": "partial",
+      "name": "Per-transaction batched delta maintenance & consolidation",
+      "where": [
+        "core/incremental/view.rs",
+        "core/incremental/vdbe_maintenance/consolidate.rs:consolidate_delta"
+      ],
+      "summary": "Accumulates source table changes in a transaction-local change log (spilling via async I/O when large) and consolidates/applies net deltas to dependent materialized views in topological dependency order on commit or read-your-own-writes.",
+      "conditions": "Applies to materialized view maintenance.",
+      "default": "config: experimental views",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.local-global",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Single-node VDBE IVM; no distributed local-global streaming aggregation.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.split-distinct",
+      "support": "none",
+      "name": "",
+      "where": [
+        "core/incremental/vdbe_maintenance/plan.rs:tracks_distinct_values"
+      ],
+      "summary": "No skewed `COUNT DISTINCT` partial-final split; IVM tracks distinct aggregate values via per-group value-multiset B-trees (`tracks_distinct_values`).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.window-agg",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No streaming time-window TVF (`TUMBLE`/`HOP`/`SESSION`) aggregation; window functions are rejected in materialized views.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.window-join",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No streaming interval/window join conversion.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.temporal-join",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No temporal/versioned stream join.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.dedup",
+      "support": "partial",
+      "name": "Incremental `SELECT DISTINCT` & set-operation multiplicity tracking",
+      "where": [
+        "core/incremental/vdbe_maintenance/set_op.rs",
+        "core/incremental/vdbe_maintenance/members.rs"
+      ],
+      "summary": "Incrementally maintains `SELECT DISTINCT`, `UNION`, `INTERSECT`, and `EXCEPT` in materialized views using persistent exact-value member counts (handling collation/numeric equivalence classes deterministically), but no `ROW_NUMBER` keep-first/last dedup operator.",
+      "conditions": "Applies to experimental materialized views.",
+      "default": "config: experimental views",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.topn",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No streaming Top-N (`ORDER BY` and `LIMIT` are rejected in materialized view definitions per `IVM_COMPAT.md`).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.watermark-pushdown",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No event-time watermarks.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.state-ttl",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No state TTL expiration; IVM maintains exact persistent B-tree state for views.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.multi-join",
+      "support": "partial",
+      "name": "Delta-join over base-table B-tree arrangements & outer-join decomposition",
+      "where": [
+        "core/incremental/dag.rs:JoinKind",
+        "core/incremental/vdbe_maintenance/join.rs:JoinContract"
+      ],
+      "summary": "Maintains binary and multi-way joins incrementally by probing each input's delta against the other input's post-state B-tree arrangement (`\u0394A \u22c8 B_post + A_pre \u22c8 \u0394B`), and decomposes `LEFT`/`RIGHT`/`FULL OUTER JOIN` into `(A \u22c8 B) \u222a_all pad(A \u25b7 B)` compositions of inner and anti-join nodes.",
+      "conditions": "Binary join tree (not a single N-way multi-join operator); supports inner, left, right, full, semi, and anti joins.",
+      "default": "config: experimental views",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.subplan-reuse",
+      "support": "partial",
+      "name": "Chained materialized-view dependency DAG",
+      "where": [
+        "core/incremental/view.rs"
+      ],
+      "summary": "Materialized views can read from other materialized views and are maintained in topological dependency order, though multiple references to a CTE inside one view currently duplicate maintenance work.",
+      "conditions": "Applies to materialized view chains.",
+      "default": "config: experimental views",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.async-lookup",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No external async lookup join operator (local B-tree probes run through Turso's native async I/O loop).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.incremental",
+      "support": "full",
+      "name": "DBSP Z-set incremental view maintenance compiled to VDBE bytecode",
+      "where": [
+        "core/incremental/dag.rs",
+        "core/incremental/vdbe_maintenance/plan.rs",
+        "core/incremental/vdbe_maintenance/aggregate.rs",
+        "core/incremental/vdbe_maintenance/join.rs",
+        "core/incremental/vdbe_maintenance/set_op.rs"
+      ],
+      "summary": "Compiles materialized views into a DBSP operator DAG (scan, filter, project, inner/semi/anti/outer joins, `GROUP BY` with `COUNT`/`SUM`/`AVG`/`MIN`/`MAX`/`DISTINCT`/`FILTER`, `UNION`/`INTERSECT`/`EXCEPT`) lowered directly to VDBE bytecode that maintains view results transactionally on `INSERT`/`UPDATE`/`DELETE`.",
+      "conditions": "Requires experimental views feature; deterministic expressions only, no `ORDER BY`/`LIMIT`/windows/recursive CTEs.",
+      "default": "config: experimental views",
+      "example": "CREATE MATERIALIZED VIEW dept_stats AS\n  SELECT dept, COUNT(*) AS n, MIN(sal) AS min_sal FROM emp GROUP BY dept;\n-- INSERT/DELETE on emp runs compiled VDBE delta circuit updating dept_stats in-tx",
+      "notes": "Handles non-invertible `MIN`/`MAX` retractions via persistent value-multiset B-trees and deterministic representative selection across collation/numeric equivalence classes.",
+      "verified": true
+    },
+    {
+      "id": "cost.histograms",
+      "support": "partial",
+      "name": "`sqlite_stat1` table row counts & index prefix NDV/fanout",
+      "where": [
+        "core/translate/analyze.rs",
+        "core/stats.rs",
+        "core/translate/optimizer/cost.rs:estimate_rows_from_analyze_stats"
+      ],
+      "summary": "Collects and loads `sqlite_stat1` statistics (table row count and average rows per distinct prefix for each index column) via `ANALYZE`, but does not collect histograms (`sqlite_stat4`), MCV lists, or HLL sketches.",
+      "conditions": "Populated by running `ANALYZE`; falls back to `CostModelParams` defaults otherwise.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.extended-stats",
+      "support": "partial",
+      "name": "Composite index prefix correlation via `sqlite_stat1`",
+      "where": [
+        "core/translate/optimizer/cost.rs:estimate_rows_from_analyze_stats"
+      ],
+      "summary": "Captures multi-column prefix distinctness for composite indexes via `sqlite_stat1` (`avg_rows_per_distinct_prefix[k]`), but has no standalone multi-column extended statistics or functional dependency catalogs.",
+      "conditions": "Requires a composite index and `ANALYZE`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.feedback",
+      "support": "none",
+      "name": "",
+      "where": [
+        "core/vdbe/metrics.rs",
+        "core/translate/optimizer/cost_params.rs"
+      ],
+      "summary": "No runtime cardinality feedback loop (exposes detailed statement execution metrics via `core/vdbe/metrics.rs` and `EXPLAIN QUERY PLAN FORMAT=JSON` for offline cost-parameter tuning via `TURSO_OPTIMIZER_PARAMS`).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.framework",
+      "support": "full",
+      "name": "Multi-pass heuristic + dual-form unnesting + subset DP/greedy cost framework",
+      "where": [
+        "core/translate/optimizer/mod.rs:optimize_select_plan",
+        "core/translate/optimizer/join.rs:compute_best_join_order_with_context",
+        "core/translate/optimizer/cost_params.rs:CostModelParams"
+      ],
+      "summary": "Combines deterministic pre-passes (distinct elimination, OR factoring, constant elimination, outer-to-inner simplification, equality classes), cost-based dual-form correlated subquery unnesting, and subset DP (\u2264 12 tables) / greedy (> 12 tables) join & access-path search with JSON-tunable `CostModelParams`.",
+      "conditions": "Always active for all `SELECT`, `UPDATE`, `DELETE`, compound, and recursive CTE plans.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.metadata",
+      "support": "partial",
+      "name": "Derived expression nullability, affinity, collation, uniqueness & order properties",
+      "where": [
+        "core/translate/expr_context.rs",
+        "core/translate/optimizer/order.rs",
+        "core/translate/optimizer/mod.rs:Optimizable"
+      ],
+      "summary": "Derives expression nullability (`is_nonnull`), constancy (`is_constant`), SQLite affinity and collation (`ExprContext`), single-table uniqueness (`is_unique_point_lookup`, `distinct_is_redundant`), and intrinsic scan/subquery ordering (`OrderTarget`, `plan_groups_equal_keys`).",
+      "conditions": "No general functional-dependency propagation across arbitrary joins.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.proof",
+      "support": "none",
+      "name": "",
+      "where": [
+        "tlaplus/"
+      ],
+      "summary": "No machine-checked proof of SQL rewrite rules (note: `tlaplus/` contains TLA+ specs for transaction/multiprocess concurrency and `sorter.rs` has spec hooks, not optimizer rewrite proofs).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.dict-filter",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Row-oriented B-tree storage; no dictionary-encoded columnar filter pushdown.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.dict-agg",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No dictionary-encoded columnar aggregation.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.global-dict",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No global dictionary encoding.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.rle-exec",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No RLE compressed vector execution.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.bitpacked-simd",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No SIMD bit-packed columnar predicate evaluation (note: Tantivy FTS uses bit-packed postings internally for full-text search).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.late-decode",
+      "support": "partial",
+      "name": "Lazy column extraction & `DeferredSeek` on B-tree records",
+      "where": [
+        "core/translate/main_loop/open.rs",
+        "core/vdbe/execute.rs"
+      ],
+      "summary": "Delays B-tree table row lookup (`DeferredSeek`) until non-indexed columns are needed and decodes individual record fields on demand (`Insn::Column`), though storage is row-oriented rather than columnar.",
+      "conditions": "",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.prewhere-stage",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No columnar PREWHERE staged filter reordering.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.bloom-skip",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No storage-level Bloom filter block/granule skipping (Turso uses runtime Bloom filters on hash joins and ephemeral indexes, see `phys.runtime-filter`).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.bitmap-index",
+      "support": "partial",
+      "name": "RowSet rowid intersection/union for multi-index scans",
+      "where": [
+        "core/translate/optimizer/multi_index.rs",
+        "core/vdbe/rowset.rs"
+      ],
+      "summary": "No persistent Roaring bitmap indexes, but `MultiIndexScan` intersects and unions rowid sets via `RowSet` across multiple B-tree indexes.",
+      "conditions": "",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.inverted-skip",
+      "support": "full",
+      "name": "Tantivy FTS inverted-index posting lists & sparse-vector inverted index",
+      "where": [
+        "core/index_method/fts/mod.rs",
+        "core/index_method/toy_vector_sparse_ivf.rs",
+        "core/translate/optimizer/mod.rs:transform_match_to_fts_match"
+      ],
+      "summary": "Accelerates `MATCH` / `fts_match(...)` / `fts_score(...)` queries via Tantivy inverted-index posting lists stored in MVCC-aware immutable segments, and accelerates sparse-vector Jaccard similarity via a B-tree-backed inverted index (`toy_vector_sparse_ivf`).",
+      "conditions": "Requires `CREATE INDEX ... USING fts (...)` (feature `fts`, non-wasm) or `USING toy_vector_sparse_ivf (...)`.",
+      "default": "cost-based",
+      "example": "CREATE INDEX idx_docs_fts ON docs USING fts (title, body);\nSELECT id, fts_score(title, body, 'rust database') AS s\nFROM docs WHERE docs MATCH 'rust database' ORDER BY s DESC LIMIT 10;",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.bkd-range-skip",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No BKD / kd-tree range index.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.fst-prefix-skip",
+      "support": "partial",
+      "name": "Tantivy FST term dictionary for FTS queries",
+      "where": [
+        "core/index_method/fts/mod.rs"
+      ],
+      "summary": "Tantivy FTS segments use Tantivy's FST term dictionary for fast term/prefix lookup in full-text queries, but SQL `LIKE` / `REGEXP` predicates on ordinary columns do not use an FST index.",
+      "conditions": "Applies only to Tantivy FTS indexes.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.page-index-prune",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No columnar page-index / min-max granule pruning.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.shard-segment-prune",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Single-node embedded engine; no distributed shard/segment metadata pruning.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.delete-vector-push",
+      "support": "full",
+      "name": "Tantivy FTS per-segment alive-bitset tombstone filtering",
+      "where": [
+        "core/index_method/fts/mod.rs",
+        "core/index_method/fts/format.rs:alive_bitset_bytes"
+      ],
+      "summary": "Stores FTS deletes as non-conflicting document-identity tombstones in backing storage and materializes per-segment alive bitsets (`alive_bitset_bytes`) pushed directly into Tantivy segment readers/scorers so deleted documents are skipped during posting traversal.",
+      "conditions": "Always active for Tantivy FTS indexes.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.sort-key-prefix",
+      "support": "partial",
+      "name": "Rowid & composite B-tree leading-prefix range narrowing",
+      "where": [
+        "core/translate/optimizer/constraints.rs:fill_usable_constraints_for_lhs_mask",
+        "core/translate/optimizer/order.rs:btree_access_order_consumed"
+      ],
+      "summary": "Narrows B-tree rowid and composite-index scans via contiguous leading-prefix equality + range bounds and exploits physical B-tree order to elide `ORDER BY` / `GROUP BY` sorts.",
+      "conditions": "Row-oriented B-tree rather than columnar sorting-key blocks.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.rollup-rewrite",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No transparent aggregate rollup rewriting (materialized views must be queried explicitly).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.star-tree",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No Star-Tree pre-aggregation index.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.metadata-agg",
+      "support": "partial",
+      "name": "B-tree leaf-count `Insn::Count` fast path",
+      "where": [
+        "core/translate/optimizer/mod.rs:detect_simple_aggregate",
+        "core/translate/select.rs:emit_simple_count"
+      ],
+      "summary": "Evaluates unfiltered `SELECT COUNT(*)` and `COUNT(nonnull_col)` via `Insn::Count` counting B-tree leaf cell headers without decoding row payloads (and evaluates `MIN`/`MAX` via a single B-tree extremum seek).",
+      "conditions": "Single B-tree table without `WHERE`/`GROUP BY`/RLS.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.topn-early-term",
+      "support": "full",
+      "name": "Tantivy `TopDocs` Block-Max WAND & streaming unordered `MATCH`",
+      "where": [
+        "core/index_method/fts/mod.rs"
+      ],
+      "summary": "Pushes `ORDER BY fts_score(...) DESC LIMIT k` into Tantivy's `TopDocs` collector (which performs Block-Max WAND dynamic threshold pruning and bounded top-K heap maintenance), while unordered `fts_match` queries stream directly from per-segment Tantivy scorers in O(1) memory.",
+      "conditions": "Triggered when the query matches an FTS `ORDER BY score DESC LIMIT ?` pattern with no uncovered residual WHERE terms.",
+      "default": "cost-based",
+      "example": "SELECT fts_score(body, 'turso') AS s FROM docs\nORDER BY s DESC LIMIT 10;\n-- Matched by FTS pattern 0 -> Tantivy TopDocs(10) with Block-Max WAND",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.index-sort-early-term",
+      "support": "partial",
+      "name": "Ordered B-tree scan early stop on `LIMIT`",
+      "where": [
+        "core/translate/optimizer/order.rs:compute_order_target",
+        "core/translate/result_row.rs:emit_result_row_and_limit"
+      ],
+      "summary": "When a B-tree index satisfies `ORDER BY`, eliminates the sorter and stops scanning as soon as `LIMIT + OFFSET` rows are emitted.",
+      "conditions": "Applies to B-tree scans when sort is eliminated; not columnar segment-level early termination.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.subcolumn-prune",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No JSON/variant typed subcolumn extraction or columnar pruning (JSON is stored as text/JSONB blobs).",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.adaptive-cracking",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No adaptive database cracking or column imprints.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.colocated-shard",
+      "support": "n/a",
+      "name": "",
+      "where": [],
+      "summary": "Single-node embedded engine; no distributed colocated shards.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.vector-ann-filter",
+      "support": "partial",
+      "name": "Sparse vector IVF custom index method (exact/inverted Top-K)",
+      "where": [
+        "core/index_method/toy_vector_sparse_ivf.rs",
+        "core/translate/optimizer/mod.rs:collect_index_method_candidates"
+      ],
+      "summary": "Supports cost-based pattern matching for sparse-vector Jaccard Top-K queries (`ORDER BY vector_distance_jaccard(embedding, ?) LIMIT ?`) via an inverted index over sparse components; skips `ORDER BY`/`LIMIT` pushdown when uncovered `WHERE` filters are present (no hybrid ANN pre-/in-graph filter cost model yet).",
+      "conditions": "Requires `USING toy_vector_sparse_ivf`; dense vector operations (`core/vector/operations/`) currently execute as full-scan distance functions.",
+      "default": "cost-based",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.synthetic-source",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "Row-oriented B-tree storage; no `_source` elision / columnar doc-values reconstruction.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.short-circuit-agg",
+      "support": "none",
+      "name": "",
+      "where": [],
+      "summary": "No inverted-index or BKD point-count shortcutting for filtered aggregations.",
+      "conditions": "",
+      "default": "n/a",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.io-coalesce",
+      "support": "partial",
+      "name": "Async `io_uring` / IOCP completion-based I/O with vectored writes & fixed buffers",
+      "where": [
+        "core/io/io_uring.rs",
+        "core/io/win_iocp.rs"
+      ],
+      "summary": "Executes database page I/O asynchronously via `io_uring` (with `ReadFixed`/`WriteFixed` registered buffers, `Writev` vectored writes, and batched SQE submission) and Windows IOCP, though without columnar stripe/row-group range coalescing.",
+      "conditions": "Linux `io_uring` or Windows IOCP backend.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.cost-based-unnest",
+      "support": "full",
+      "name": "Cost-based dual-form correlated subquery unnesting",
+      "where": [
+        "core/translate/optimizer/mod.rs:optimize_correlated_select_plan",
+        "core/translate/optimizer/mod.rs:SubqueryPlanCache",
+        "core/translate/optimizer/unnest.rs:rewrite_correlated_subqueries"
+      ],
+      "summary": "Plans queries containing correlated `EXISTS`, `NOT EXISTS`, positive `IN`, or scalar aggregate subqueries in both their original correlated form and their unnested join form (with `cost_limit` pruning and `SubqueryPlanCache` reuse), keeping whichever has lower estimated cost.",
+      "conditions": "Uses group-first unnesting when safe on unused keys and join-first (`GROUP BY outer.rowid HAVING ... FILTER (WHERE inner.rowid IS NOT NULL)`) when group-first could trigger runtime errors on unused keys.",
+      "default": "cost-based",
+      "example": "-- Original vs unnested form both planned; lower estimated_cost wins:\nSELECT o.id FROM outer_t o\nWHERE o.lim > (SELECT sum(i.v) FROM inner_t i WHERE i.k = o.k);\n-- Join-first safe rewrite:\nSELECT o.id FROM outer_t o LEFT JOIN inner_t i ON i.k = o.k\nGROUP BY o.rowid HAVING o.lim > sum(i.v) FILTER (WHERE i.rowid IS NOT NULL);",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.custom-index-method",
+      "support": "full",
+      "name": "Declarative SQL pattern-matched custom index methods",
+      "where": [
+        "core/index_method/mod.rs:IndexMethodAttachment",
+        "core/translate/optimizer/mod.rs:try_match_index_method_pattern",
+        "core/translate/optimizer/mod.rs:collect_index_method_candidates"
+      ],
+      "summary": "Custom index methods declare parameterized SQL `SELECT` templates (covering `WHERE`, `ORDER BY`, `LIMIT`, `OFFSET`, and synthetic covered result columns like `fts_score(...)`); the optimizer matches these patterns, captures arguments, asks the index cursor for a cost estimate (`estimate_cost`), and competes them inside DP join ordering.",
+      "conditions": "Single-table fast path or multi-table DP join candidate (skipped when `GROUP BY` or `INDEXED BY` is specified).",
+      "default": "cost-based",
+      "example": "-- Index method pattern registered by FTS:\nSELECT fts_score(title, body, ?1) AS score FROM docs\nWHERE fts_match(title, body, ?1) ORDER BY score DESC LIMIT ?2",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.deferred-seek",
+      "support": "full",
+      "name": "Deferred table B-tree seek (`Insn::DeferredSeek`)",
+      "where": [
+        "core/translate/main_loop/open.rs",
+        "core/vdbe/insn.rs:Insn::DeferredSeek"
+      ],
+      "summary": "Emits `Insn::DeferredSeek` after a secondary-index seek so the main table B-tree is only positioned when a subsequent instruction actually reads a non-indexed column, avoiding unnecessary table probes when index-covered predicates reject the row.",
+      "conditions": "Non-covering secondary index scans on B-tree tables.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.vdbe-compiled-ivm",
+      "support": "full",
+      "name": "VDBE-compiled DBSP incremental view maintenance",
+      "where": [
+        "core/incremental/dag.rs:OpNode",
+        "core/incremental/vdbe_maintenance/plan.rs",
+        "core/incremental/vdbe_maintenance/join.rs",
+        "core/incremental/vdbe_maintenance/aggregate.rs"
+      ],
+      "summary": "Compiles a materialized view's defining `SELECT` into a DBSP Z-set operator DAG and emits native VDBE bytecode (`vdbe_maintenance`) that maintains the view atomically inside the same transaction as source DML, reusing Turso's regular expression translator, collations, and async I/O.",
+      "conditions": "Experimental materialized views (`--experimental-views`); supports inner/outer/semi/anti joins, `GROUP BY`, `MIN`/`MAX` value multisets, `DISTINCT`, and `UNION`/`INTERSECT`/`EXCEPT`.",
+      "default": "config: experimental views",
+      "example": "-- A LEFT JOIN B lowered in DBSP DAG to:\n-- (A INNER JOIN B) UNION ALL pad(A ANTI JOIN B)\n-- compiled directly to transactional VDBE bytecode",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.bloom-autoindex",
+      "support": "full",
+      "name": "Bloom-filtered ephemeral/automatic indexes & outer-join match sets",
+      "where": [
+        "core/vdbe/bloom_filter.rs:BloomFilter",
+        "core/translate/main_loop/seek.rs:emit_start_bound",
+        "core/translate/main_loop/open.rs"
+      ],
+      "summary": "Attaches `fastbloom` Bloom filters to ephemeral/automatic B-tree indexes and RIGHT/FULL outer-join matched-row sets so non-matching keys skip B-tree seeks in O(1), with canonicalized hashing preserving SQLite integer/float equality (`10 == 10.0`).",
+      "conditions": "Enabled for non-NULL-matching ephemeral index seeks and unmatched-right-row tracking.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.ordered-queue",
+      "support": "full",
+      "name": "Ordered priority-queue recursive CTE execution",
+      "where": [
+        "core/translate/recursive_cte.rs:open_recursive_cte_cursors",
+        "core/translate/select.rs:resolve_recursive_cte_queue_order"
+      ],
+      "summary": "When a recursive CTE specifies an `ORDER BY`, uses an ephemeral B-tree index ordered by the sort keys (`RecursiveCteQueue::Ordered`) as the working queue instead of a FIFO table, expanding rows in priority order and allowing early `LIMIT` termination.",
+      "conditions": "Triggered when `resolve_recursive_cte_queue_order` produces an ordered queue key.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.fts-mvcc-segments",
+      "support": "full",
+      "name": "MVCC-aware immutable FTS segments with tombstones & shared byte cache",
+      "where": [
+        "core/index_method/fts/mod.rs:SegmentByteCache",
+        "core/index_method/fts/mod.rs:searcher_key",
+        "core/index_method/mod.rs:IndexMethodMvccSupport"
+      ],
+      "summary": "Persists Tantivy FTS segments as 512 KiB chunked rows in MVCC-aware backing storage and records deletes as document-identity tombstones (so concurrent `BEGIN CONCURRENT` transactions never conflict on FTS appends/deletes), backed by a cross-connection LRU `SegmentByteCache` and `SearcherKey`-keyed searcher cache.",
+      "conditions": "Requires `fts` feature (non-wasm) and `CREATE INDEX ... USING fts (...)`.",
+      "default": "always",
+      "example": "",
+      "notes": "",
+      "verified": true
+    }
+  ],
+  "new_ids": [
+    {
+      "id": "subq.cost-based-unnest",
+      "category": "subq",
+      "name": "Cost-based dual-form correlated subquery unnesting",
+      "description": "Plans correlated subqueries in both their original correlated form and unnested join form (with group-first and error-safe join-first scalar aggregate strategies), sharing child plans via a cache and picking the lower-cost form."
+    },
+    {
+      "id": "access.custom-index-method",
+      "category": "access",
+      "name": "Declarative SQL pattern-matched custom index methods",
+      "description": "Custom index methods (e.g. Tantivy FTS, sparse vector IVF) register parameterized SQL SELECT patterns (with WHERE, ORDER BY, LIMIT, and covered result columns) that the optimizer matches and costs directly inside the DP join search."
+    },
+    {
+      "id": "access.deferred-seek",
+      "category": "access",
+      "name": "Deferred table B-tree seek (`DeferredSeek`)",
+      "description": "Defers seeking the main table B-tree from a secondary index rowid until a non-indexed column is actually accessed, avoiding table probes when index-level residual filters reject the row."
+    },
+    {
+      "id": "stream.vdbe-compiled-ivm",
+      "category": "stream",
+      "name": "VDBE-compiled DBSP incremental view maintenance",
+      "description": "Lowers materialized view SQL into a DBSP Z-set operator DAG (decomposing outer joins into inner + anti-join compositions and tracking MIN/MAX via value-multiset B-trees) and compiles maintenance directly to transactional VDBE bytecode."
+    },
+    {
+      "id": "phys.bloom-autoindex",
+      "category": "phys",
+      "name": "Bloom-filtered ephemeral/automatic indexes & outer-join match sets",
+      "description": "Attaches runtime Bloom filters (with SQLite integer/float numeric equivalence) to ephemeral automatic B-tree indexes and RIGHT/FULL outer-join matched-row sets to short-circuit non-matching B-tree seeks."
+    },
+    {
+      "id": "rec.ordered-queue",
+      "category": "rec",
+      "name": "Ordered priority-queue recursive CTE execution",
+      "description": "Uses an ephemeral B-tree ordered by `ORDER BY` keys as the recursive CTE working queue (`RecursiveCteQueue::Ordered`) instead of a FIFO queue, enabling ordered expansion and early `LIMIT` termination."
+    },
+    {
+      "id": "col.fts-mvcc-segments",
+      "category": "col",
+      "name": "MVCC-aware immutable FTS segments with non-conflicting tombstones & shared byte cache",
+      "description": "Stores Tantivy immutable FTS segments as chunked rows in MVCC-aware backing storage with document-identity tombstones (allowing concurrent `BEGIN CONCURRENT` writes without write-write conflicts) and a shared LRU segment-byte and searcher cache."
+    }
+  ]
+}

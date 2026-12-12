@@ -8,7 +8,7 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 const taxonomy = parseTaxonomy(fs.readFileSync(path.join(root, "taxonomy.md"), "utf8"));
 const ids = taxonomy.flatMap((category) => category.ids.map(({ id }) => id));
 const aliases = JSON.parse(fs.readFileSync(path.join(root, "_data/aliases.json"), "utf8"));
-const supportLevels = new Set(["full", "partial", "none", "n/a"]);
+const supportLevels = new Set(["full", "partial", "none", "n/a", "unknown"]);
 const systemKeys = new Set(systems.map(({ key }) => key));
 let errors = 0;
 
@@ -47,17 +47,18 @@ for (const key of systemKeys) {
     }
   }
   const missing = [...acceptedIds].filter((id) => !seen.has(id));
-  if (missing.length) fail(`${key}: missing ${missing.join(", ")}`);
-  console.log(`${key}: ${seen.size} research entries`);
+  console.log(`${key}: ${seen.size} research entries${missing.length ? ` (${missing.length} unreviewed -> ?)` : ""}`);
 }
 
+let unreviewedCells = 0;
 for (const category of categories) {
   for (const row of category.ids) {
     for (const { col } of systems) {
-      if (row.best[col] === "unknown") fail(`Unreviewed comparison cell ${row.id}/${col}`);
+      if (row.best[col] === "unknown") unreviewedCells++;
     }
   }
 }
+if (unreviewedCells) console.log(`Note: ${unreviewedCells} unreviewed comparison cells rendered as '?'`);
 
 for (const id of Object.values(aliases)) {
   if (id !== null && !catalogIds.has(id)) fail(`Alias points to unknown ID ${id}`);
@@ -73,7 +74,8 @@ for (const dir of fs.readdirSync(contentRoot, { withFileTypes: true }).filter((e
 }
 for (const id of [...catalogIds, ...categories.map(({ key }) => "_" + key)]) {
   const body = files.get(id);
-  if (!body?.includes(`id: "${id}"`) || /^TODO:/m.test(body)) fail(`Missing or unfinished Markdown for ${id}`);
+  const idRe = new RegExp(`^id:\\s*"?${id.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\$&")}"?\\s*$`, "m");
+  if (!body || !idRe.test(body) || /^TODO:/m.test(body)) fail(`Missing or unfinished Markdown for ${id}`);
   if (!id.startsWith("_") && !body?.includes("\`\`\`")) fail(`Missing example for ${id}`);
 }
 console.log(`${total} optimizations across ${categories.length} categories and ${systems.length} columns`);

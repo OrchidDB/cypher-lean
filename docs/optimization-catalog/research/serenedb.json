@@ -1,0 +1,2939 @@
+{
+  "system": "serenedb",
+  "display": "SereneDB",
+  "kind": [
+    "columnar",
+    "search",
+    "relational"
+  ],
+  "checkout": "~/orchiddb/db-sources/serenedb",
+  "revision": "main @ 01d50ae82e",
+  "architecture": "SereneDB is a real-time search-analytics database that unifies an embedded, heavily extended **DuckDB** SQL planner/optimizer/vectorized execution engine (`iresearch/optimizer/`, `iresearch/planner/`, `iresearch/execution/`) with **IResearch** (`iresearch/index/`, `iresearch/formats/`, `iresearch/search/`), a C++ inverted-index, columnar storage, and vector-search engine, exposed over the PostgreSQL wire protocol (`server/network/pg/`) and Elasticsearch HTTP API (`server/network/http/es/`).\n\nOptimization operates across three tightly integrated layers:\n\n1. **Logical SQL Optimization & Anchored Search Extensions (`iresearch/optimizer/optimizer.cpp`, `server/connector/optimizer/`)**:\n   - Before logical planning, `Optimizer::OptimizeStatement` runs `RemotePushdownOptimizer` for attached remote catalogs (PostgreSQL, ClickHouse, etc.).\n   - `Optimizer::RunBuiltInOptimizers` executes 40+ ordered heuristic and cost-based passes: a 41-rule fixpoint `ExpressionRewriter`, `CTEInlining`, `AggregateFunctionRewriter`, `FilterPullup`, `FilterPushdown`, `FilterStatisticsOptimizer`, `CTEFilterPusher`, `RegexRangeFilter`, `InClauseRewriter`, `Deliminator`, `GroupingSetsOptimizer`, `MultiStageAggregateRewriter`, `EmptyResultPullup`, `WindowSelfJoinOptimizer`, `ProjectionPullup`, `OuterJoinSimplification`, `JoinOrderOptimizer` (DPccp with GOO greedy fallback), `AggregateReuseOptimizer`, `PartialAggregatePushdown` (one-sided and Yan & Larson double-eager), `JoinElimination`, `RemoveRedundantOrderKeys`, `UnnestRewriter`, `RemoveUnusedColumns`, `RemoveDuplicateGroups`, `CommonSubExpressionOptimizer`, `ColumnLifetimeAnalyzer`, `BuildProbeSideOptimizer`, `CommonSubplanOptimizer`, `LimitPushdown`, `RowGroupPruner`, `SamplingPushdown`, `TopN`, `LateMaterialization`, `StatisticsPropagator`, `ProjectionPlacementOptimizer`, `TopNWindowElimination`, `CommonAggregateOptimizer`, `ExpressionHeuristics`, `PartitionedExecution`, `JoinFilterPushdownOptimizer`, `RowNumberRewriter`, `TypePushdown`, and `ScalarFnPushdown`.\n   - SereneDB registers anchored `OptimizerExtension` hooks (`Before`/`After` `FILTER_PUSHDOWN` and `pre_optimize_function`): `PrepareSearchRewrites` (`server/connector/functions/ts_query.cpp`) folds `TSQUERY` trees and guards scored predicates from score-altering rewrites; `RewriteSearchCallsToColumnRefs` and `FinishSearchScans` (`server/connector/optimizer/iresearch_plan.cpp`) lower BM25/TF-IDF/vector-similarity scorers, Top-K limits, ANN range predicates, and complex filters into IResearch `ScanBindData`; and `ts_dict_plan.cpp` pushes `GROUP BY` / `COUNT` / `MIN` / `MAX` / `UNNEST` / Top-K facet queries directly onto inverted-index term-dictionary scans.\n\n2. **IResearch Search-Filter Optimizer (`iresearch/search/filters/filter_optimizer.cpp`)**:\n   - Runs an 18-rule fixpoint rewriter over IResearch filter trees: boolean flattening, term normalization, min-should-match reduction, degenerate range pruning, boolean absorption/dedup, OR-to-DFA acceptor fusion (`InitOrAcceptorFusion`), AND range merging, Levenshtein-prefix fusion, phrase/wildcard/regex/n-gram lowering, S2 geo planning (`PlanGeoFilters`), and two-phase deferral (`deferral.cpp`) of expensive phrase/wildcard/geo checks to column verification.\n\n3. **Cost-Based Search & Columnar Scan Execution (`server/connector/scan/`, `iresearch/formats/`, `iresearch/search/`)**:\n   - Specialized scan pipelines select between metadata/inclusion-exclusion `RunCountScan` (`scan_count.cpp`), term-dictionary facet scans (`scan_tsdict.cpp`), multi-worker Block-Max WAND/MaxScore Top-K (`scan_topk.cpp`, `iresearch/search/top/pruned_disjunction.hpp`) with a shared atomic k-th score threshold, cost-routed HNSW/IVF quantized ANN search (`scan_ann.cpp`, `iresearch/search/ann/make_ivf.cpp:IvfRouteOf`) with bound-pruned prefetched exact rescoring (`RescoreWhileReachable`), and columnar scans with dictionary/FSST/ALP/bitpacking/RLE/Roaring codecs, shredded `VARIANT` subcolumns, and adaptive row-group-pruned extent read-ahead (`scan_ahead.cpp`).",
+  "entries": [
+    {
+      "id": "expr.const-fold",
+      "support": "full",
+      "name": "ConstantFoldingRule & TSQueryFoldVisitor",
+      "where": [
+        "iresearch/optimizer/rule/constant_folding.cpp:ConstantFoldingRule",
+        "server/connector/functions/ts_query.cpp:PrepareSearchRewrites"
+      ],
+      "summary": "Folds deterministic constant expressions during ExpressionRewriter and folds constant TSQUERY search subtrees in the pre-optimize search hook.",
+      "conditions": "Applies to non-volatile expressions with constant children; skips guarded scored predicates.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT * FROM logs WHERE ts > TIMESTAMP '2026-01-01' + INTERVAL 1 DAY;\n-- after\nSELECT * FROM logs WHERE ts > TIMESTAMP '2026-01-02 00:00:00';"
+    },
+    {
+      "id": "expr.bool-simplify",
+      "support": "full",
+      "name": "ConjunctionSimplificationRule, DistributivityRule, NotConjunctionSimplificationRule & IResearch boolean rules",
+      "where": [
+        "iresearch/optimizer/rule/conjunction_simplification.cpp:ConjunctionSimplificationRule",
+        "iresearch/optimizer/rule/distributivity.cpp:DistributivityRule",
+        "iresearch/optimizer/rule/not_conjunction_simplification.cpp:NotConjunctionSimplificationRule",
+        "iresearch/optimizer/rule/not_comparison_simplification.cpp:NotComparisonSimplificationRule",
+        "iresearch/search/filters/boolean_rules.cpp:InitBooleanAbsorb"
+      ],
+      "summary": "Simplifies boolean algebra (TRUE/FALSE identities, De Morgan's laws, distributivity/factoring, NOT comparison inversion) in SQL and flattens/absorbs/deduplicates boolean trees in IResearch search filters.",
+      "conditions": "Respects RewriteGuard::SCORED so BM25/TF-IDF scoring semantics are preserved.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nWHERE NOT (a = 1 OR b = 2) AND TRUE\n-- after\nWHERE a <> 1 AND b <> 2"
+    },
+    {
+      "id": "expr.null-simplify",
+      "support": "full",
+      "name": "ConstantOrNullSimplification & StatisticsPropagator null pruning",
+      "where": [
+        "iresearch/optimizer/constant_or_null_simplification.cpp:ConstantOrNullSimplification",
+        "iresearch/optimizer/statistics_propagator.cpp:StatisticsPropagator",
+        "iresearch/search/filters/boolean_rules.cpp:InitBooleanNullMarker"
+      ],
+      "summary": "Propagates NULLs through strict functions, folds IS [NOT] NULL using propagated NOT NULL statistics, and simplifies IResearch null-marker filters.",
+      "conditions": "Fires when column statistics prove CanHaveNull() == false or CanHaveNoNull() == false.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before (col has NOT NULL stats)\nSELECT * FROM t WHERE col IS NOT NULL AND col = 5;\n-- after\nSELECT * FROM t WHERE col = 5;"
+    },
+    {
+      "id": "expr.distinct-from-simplify",
+      "support": "full",
+      "name": "EqualOrNullSimplification & StatisticsPropagator",
+      "where": [
+        "iresearch/optimizer/rule/equal_or_null_simplification.cpp:EqualOrNullSimplification",
+        "iresearch/optimizer/statistics/expression/propagate_comparison.cpp:PropagateExpression"
+      ],
+      "summary": "Rewrites (a = b OR (a IS NULL AND b IS NULL)) to IS NOT DISTINCT FROM, and simplifies IS [NOT] DISTINCT FROM to =/<> or IS [NOT] NULL when inputs are non-nullable or NULL.",
+      "conditions": "Fires in ExpressionRewriter and StatisticsPropagator when nullability stats are known.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before (a, b NOT NULL)\nWHERE a IS NOT DISTINCT FROM b\n-- after\nWHERE a = b"
+    },
+    {
+      "id": "expr.is-bool-simplify",
+      "support": "full",
+      "name": "ComparisonSimplificationRule & ConstantOrNullSimplification",
+      "where": [
+        "iresearch/optimizer/rule/comparison_simplification.cpp:ComparisonSimplificationRule",
+        "iresearch/optimizer/constant_or_null_simplification.cpp:ConstantOrNullSimplification"
+      ],
+      "summary": "Simplifies boolean comparisons and IS [NOT] TRUE/FALSE/UNKNOWN expressions when operands are constant or non-nullable.",
+      "conditions": "Fires in ExpressionRewriter and StatisticsPropagator.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.coalesce-nonnull",
+      "support": "full",
+      "name": "StatisticsPropagator COALESCE/operator propagation",
+      "where": [
+        "iresearch/optimizer/statistics/expression/propagate_operator.cpp:PropagateExpression"
+      ],
+      "summary": "Short-circuits COALESCE() arguments once a provably non-null argument is encountered, dropping subsequent arguments.",
+      "conditions": "Requires propagated BaseStatistics with CanHaveNull() == false on an earlier COALESCE argument.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before (a is NOT NULL)\nSELECT COALESCE(a, b, 0) FROM t;\n-- after\nSELECT a FROM t;"
+    },
+    {
+      "id": "expr.or-to-saop",
+      "support": "full",
+      "name": "InClauseSimplificationRule & FilterCombiner OR-to-IN",
+      "where": [
+        "iresearch/optimizer/rule/in_clause_simplification_rule.cpp:InClauseSimplificationRule",
+        "iresearch/optimizer/filter_combiner.cpp:FilterCombiner",
+        "iresearch/search/filters/boolean_rules.cpp:InitBooleanNormalizeTerms"
+      ],
+      "summary": "Merges disjunctions of equalities on the same column into IN (...) lists in SQL and normalizes OR-of-terms into MultiTermQuery in IResearch.",
+      "conditions": "Applies when all OR branches test equality on the same column against constants.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nWHERE status = 'ok' OR status = 'warn' OR status = 'err'\n-- after\nWHERE status IN ('ok', 'warn', 'err')"
+    },
+    {
+      "id": "expr.in-values-to-any",
+      "support": "partial",
+      "name": "InClauseRewriter",
+      "where": [
+        "iresearch/optimizer/in_clause_rewriter.cpp:InClauseRewriter"
+      ],
+      "summary": "Rewrites large constant IN (...) lists into a MARK/SEMI join over a ColumnDataCollection (VALUES) rather than converting IN (VALUES ...) into = ANY(ARRAY[...]).",
+      "conditions": "Triggers when IN-list size exceeds threshold (default 6 elements) in InClauseRewriter.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.contradiction",
+      "support": "full",
+      "name": "FilterCombiner & EmptyResultPullup & IResearch degenerate range rules",
+      "where": [
+        "iresearch/optimizer/filter_combiner.cpp:FilterCombiner",
+        "iresearch/optimizer/empty_result_pullup.cpp:EmptyResultPullup",
+        "iresearch/search/filters/range_rules.cpp:InitRangeDegenerate"
+      ],
+      "summary": "Detects unsatisfiable predicates (e.g. x = 1 AND x = 2, x > 10 AND x < 5, WHERE FALSE) via equivalence sets and range bounds, collapsing the subtree to LogicalEmptyResult or EmptyQuery.",
+      "conditions": "Fires during FilterPushdown/FilterCombiner, StatisticsPropagator, and IResearch filter optimization.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT * FROM t WHERE x > 10 AND x < 5;\n-- after\nLogicalEmptyResult"
+    },
+    {
+      "id": "expr.redundant-pred",
+      "support": "full",
+      "name": "FilterCombiner, StatisticsPropagator & InitBooleanDedup",
+      "where": [
+        "iresearch/optimizer/filter_combiner.cpp:FilterCombiner",
+        "iresearch/optimizer/statistics_propagator.cpp:StatisticsPropagator",
+        "iresearch/search/filters/boolean_rules.cpp:InitBooleanDedup"
+      ],
+      "summary": "Eliminates duplicate and implied conjuncts (e.g. x > 5 AND x > 3 \u2192 x > 5) in both SQL FilterCombiner and IResearch boolean filter optimization.",
+      "conditions": "Fires in FilterPushdown, StatisticsPropagator, and IResearch FilterOptimizer.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.transitive-pred",
+      "support": "full",
+      "name": "FilterCombiner equivalence sets",
+      "where": [
+        "iresearch/optimizer/filter_combiner.cpp:FilterCombiner::AddBoundComparisonFilter"
+      ],
+      "summary": "Maintains equivalence classes of equal expressions in FilterCombiner to propagate constant and range bounds transitively (a = b AND b = 5 \u21d2 a = 5).",
+      "conditions": "Fires during FilterPushdown across inner joins and filters.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT * FROM a JOIN b ON a.id = b.id WHERE b.id = 42;\n-- after\n-- Filter a.id = 42 pushed into scan of a"
+    },
+    {
+      "id": "expr.in-list",
+      "support": "full",
+      "name": "InClauseSimplificationRule, InClauseRewriter & ContainsToInClauseRule",
+      "where": [
+        "iresearch/optimizer/rule/in_clause_simplification_rule.cpp:InClauseSimplificationRule",
+        "iresearch/optimizer/in_clause_rewriter.cpp:InClauseRewriter",
+        "iresearch/optimizer/rule/contains_to_in_clause.cpp:ContainsToInClauseRule",
+        "iresearch/execution/expression_executor/execute_operator.cpp:Execute"
+      ],
+      "summary": "Simplifies 1-element IN to =, rewrites list_contains(const_list, col) to IN, converts large constant IN lists to hash MARK/SEMI joins, and uses hash-set lookup for medium IN lists.",
+      "conditions": "Large constant IN lists become hash joins; medium lists use hash set in ExpressionExecutor.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nWHERE list_contains(['a','b','c'], kind)\n-- after\nWHERE kind IN ('a', 'b', 'c')"
+    },
+    {
+      "id": "expr.like-range",
+      "support": "full",
+      "name": "LikeOptimizationRule, RegexOptimizationRule, RegexRangeFilter & IResearch lowering",
+      "where": [
+        "iresearch/optimizer/rule/like_optimizations.cpp:LikeOptimizationRule",
+        "iresearch/optimizer/rule/regex_optimizations.cpp:RegexOptimizationRule",
+        "iresearch/optimizer/regex_range_filter.cpp:RegexRangeFilter",
+        "iresearch/optimizer/rule/string_prefix.cpp:StringPrefixRule",
+        "iresearch/search/filters/lowering_rules.cpp:InitWildcardSimplify"
+      ],
+      "summary": "Converts LIKE/regexp patterns to equality, prefix/suffix/contains checks, or lexicographic range filters (RegexRangeFilter), and simplifies wildcard/regexp filters in IResearch.",
+      "conditions": "Applies to constant patterns without complex backreferences; respects collation.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nWHERE path LIKE '/api/v1/%'\n-- after\nWHERE prefix(path, '/api/v1/')  -- and range/prefix index seek in IResearch"
+    },
+    {
+      "id": "expr.range-merge",
+      "support": "full",
+      "name": "FilterCombiner & IResearch InitAndRangeMerge",
+      "where": [
+        "iresearch/optimizer/filter_combiner.cpp:FilterCombiner",
+        "iresearch/search/filters/range_rules.cpp:InitAndRangeMerge"
+      ],
+      "summary": "Tightens and merges overlapping numeric/string/date range bounds in SQL FilterCombiner and intersects AND-ed IResearch RangeFilter / GranularRangeFilter clauses into a single tight range.",
+      "conditions": "Applies to conjunctive comparisons on the same column or field.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nWHERE latency >= 10 AND latency >= 50 AND latency < 200\n-- after\nWHERE latency >= 50 AND latency < 200"
+    },
+    {
+      "id": "expr.case-simplify",
+      "support": "full",
+      "name": "CaseSimplificationRule & LeastGreatestSimplificationRule",
+      "where": [
+        "iresearch/optimizer/rule/case_simplification.cpp:CaseSimplificationRule",
+        "iresearch/optimizer/rule/least_greatest_simplification.cpp:LeastGreatestSimplificationRule"
+      ],
+      "summary": "Simplifies CASE expressions with constant conditions, identical branches, or tautological WHEN clauses, and folds LEAST/GREATEST with constants.",
+      "conditions": "Fires in ExpressionRewriter.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.cast-simplify",
+      "support": "full",
+      "name": "ComparisonSimplificationRule, TimeStampComparison & EnumComparisonRule",
+      "where": [
+        "iresearch/optimizer/rule/comparison_simplification.cpp:ComparisonSimplificationRule",
+        "iresearch/optimizer/rule/timestamp_comparison.cpp:TimeStampComparison",
+        "iresearch/optimizer/rule/enum_comparison.cpp:EnumComparisonRule",
+        "iresearch/optimizer/rule/date_part_simplification.cpp:DatePartSimplificationRule",
+        "iresearch/optimizer/rule/date_trunc_simplification.cpp:DateTruncSimplificationRule"
+      ],
+      "summary": "Unwraps casts in comparisons against constants (pushing the cast to the constant or converting DATE/TIMESTAMP/ENUM comparisons to direct native range checks).",
+      "conditions": "Requires lossless or exact range-preserving cast semantics.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nWHERE date_trunc('day', ts) = TIMESTAMP '2026-05-01 00:00:00'\n-- after\nWHERE ts >= TIMESTAMP '2026-05-01 00:00:00' AND ts < TIMESTAMP '2026-05-02 00:00:00'"
+    },
+    {
+      "id": "expr.cse",
+      "support": "full",
+      "name": "CommonSubExpressionOptimizer",
+      "where": [
+        "iresearch/optimizer/cse_optimizer.cpp:CommonSubExpressionOptimizer"
+      ],
+      "summary": "Extracts repeated deterministic subexpressions within projections, filters, and aggregates so each subexpression is evaluated once per chunk.",
+      "conditions": "Runs after duplicate-group removal and unused-column pruning; skips volatile expressions.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.arith-simplify",
+      "support": "full",
+      "name": "ArithmeticSimplificationRule, MoveConstantsRule & MoveUnaryMinusRule",
+      "where": [
+        "iresearch/optimizer/rule/arithmetic_simplification.cpp:ArithmeticSimplificationRule",
+        "iresearch/optimizer/rule/move_constants.cpp:MoveConstantsRule",
+        "iresearch/optimizer/rule/move_constants.cpp:MoveUnaryMinusRule"
+      ],
+      "summary": "Eliminates arithmetic identities (x + 0, x * 1, x * 0) and isolates column references in comparisons (x + 1 > 5 \u21d2 x > 4, -x < 3 \u21d2 x > -3) to unlock scan/index pushdown.",
+      "conditions": "Guards against integer overflow and floating-point NaN/Inf edge cases.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nWHERE price + 10 > 100\n-- after\nWHERE price > 90"
+    },
+    {
+      "id": "expr.monotonic",
+      "support": "full",
+      "name": "MonotonePredicateRule & MonotonePreimageRule",
+      "where": [
+        "iresearch/optimizer/rule/monotone_predicate.cpp:MonotonePredicateRule",
+        "iresearch/optimizer/rule/monotone_preimage.cpp:MonotonePreimageRule"
+      ],
+      "summary": "Rewrites comparisons on monotonic functions (e.g. date_trunc, epoch, casts, arithmetic transforms) into equivalent preimage range predicates on the underlying column.",
+      "conditions": "Fires in ExpressionRewriter when the function is proven monotone and preimage bounds exist.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nWHERE epoch(ts) >= 1700000000\n-- after\nWHERE ts >= to_timestamp(1700000000)"
+    },
+    {
+      "id": "expr.param-fold",
+      "support": "full",
+      "name": "SubstituteParameters & PreparedStatement rebind/caching",
+      "where": [
+        "server/connector/optimizer/iresearch_plan.cpp:SubstituteParameters",
+        "iresearch/optimizer/optimizer.cpp:Optimizer::TrackDataVersions",
+        "server/query/prepared_cache.h:PreparedCache"
+      ],
+      "summary": "Substitutes bound parameter values during search-plan claiming so parameterized queries unlock index/ANN/Top-K pushdown, and tracks layout/version invalidation for prepared statements.",
+      "conditions": "Parameterized search scans rebind/substitute parameters at execute time when values affect index selection.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-project",
+      "support": "full",
+      "name": "FilterPushdown::PushdownProjection",
+      "where": [
+        "iresearch/optimizer/pushdown/pushdown_projection.cpp:FilterPushdown::PushdownProjection"
+      ],
+      "summary": "Pushes filter predicates through LogicalProjection by substituting projected expressions, including rewriting computed expressions when enabled.",
+      "conditions": "Blocks pushdown across volatile expressions or expressions that could throw if evaluated before another guard.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-join",
+      "support": "full",
+      "name": "FilterPushdown join rules (inner, left, outer, semi/anti, mark, single, cross)",
+      "where": [
+        "iresearch/optimizer/pushdown/pushdown_inner_join.cpp:FilterPushdown::PushdownInnerJoin",
+        "iresearch/optimizer/pushdown/pushdown_left_join.cpp:FilterPushdown::PushdownLeftJoin",
+        "iresearch/optimizer/pushdown/pushdown_outer_join.cpp:FilterPushdown::PushdownOuterJoin",
+        "iresearch/optimizer/pushdown/pushdown_semi_anti_join.cpp:FilterPushdown::PushdownSemiAntiJoin",
+        "iresearch/optimizer/pushdown/pushdown_mark_join.cpp:FilterPushdown::PushdownMarkJoin",
+        "iresearch/optimizer/pushdown/pushdown_cross_product.cpp:FilterPushdown::PushdownCrossProduct"
+      ],
+      "summary": "Pushes predicates into join inputs and join conditions with full outer/semi/anti/mark/single-join awareness, converting cross products into comparison joins.",
+      "conditions": "Preserves outer-join NULL-padding semantics; null-rejecting predicates enable OuterJoinSimplification.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-agg",
+      "support": "full",
+      "name": "FilterPushdown::PushdownAggregate",
+      "where": [
+        "iresearch/optimizer/pushdown/pushdown_aggregate.cpp:FilterPushdown::PushdownAggregate",
+        "iresearch/optimizer/pushdown/pushdown_distinct.cpp:FilterPushdown::PushdownDistinct"
+      ],
+      "summary": "Pushes HAVING predicates referencing only grouping keys (and filters above DISTINCT) below the LogicalAggregate into WHERE.",
+      "conditions": "Requires single grouping set (or keys present in all grouping sets) and no aggregate function references.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT service, count(*) FROM logs GROUP BY service HAVING service = 'auth';\n-- after\nSELECT service, count(*) FROM logs WHERE service = 'auth' GROUP BY service;"
+    },
+    {
+      "id": "pred.having-grouping-sets",
+      "support": "partial",
+      "name": "FilterPushdown::PushdownAggregate (common grouping keys)",
+      "where": [
+        "iresearch/optimizer/pushdown/pushdown_aggregate.cpp:FilterPushdown::PushdownAggregate"
+      ],
+      "summary": "Pushes HAVING filters below GROUPING SETS only when the referenced grouping columns appear in every grouping set (not NULL-padded by rollup/cube).",
+      "conditions": "Skips columns absent from any grouping set.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-setop",
+      "support": "full",
+      "name": "FilterPushdown::PushdownSetOperation",
+      "where": [
+        "iresearch/optimizer/pushdown/pushdown_set_operation.cpp:FilterPushdown::PushdownSetOperation"
+      ],
+      "summary": "Pushes predicates into all branches of UNION, INTERSECT, and EXCEPT by remapping column bindings to each branch's output.",
+      "conditions": "Always applies for deterministic predicates above set operations.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-window",
+      "support": "full",
+      "name": "FilterPushdown::PushdownWindow",
+      "where": [
+        "iresearch/optimizer/pushdown/pushdown_window.cpp:FilterPushdown::PushdownWindow"
+      ],
+      "summary": "Pushes predicates referencing only columns common to every window expression's PARTITION BY clause below LogicalWindow.",
+      "conditions": "Predicate must reference only shared PARTITION BY columns across all windows in the operator.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT * FROM (SELECT tenant, row_number() OVER (PARTITION BY tenant ORDER BY ts) rn FROM logs) WHERE tenant = 'acme';\n-- after\n-- Filter tenant = 'acme' pushed below LogicalWindow"
+    },
+    {
+      "id": "pred.pushdown-scan",
+      "support": "full",
+      "name": "FilterPushdown::PushdownGet & IResearchPushdownComplexFilter",
+      "where": [
+        "iresearch/optimizer/pushdown/pushdown_get.cpp:FilterPushdown::PushdownGet",
+        "server/connector/optimizer/iresearch_plan.cpp:IResearchPushdownComplexFilter",
+        "server/connector/optimizer/ts_dict_plan.cpp:ClaimTsDictFilter",
+        "server/connector/scan/scan_pushdown.cpp"
+      ],
+      "summary": "Pushes simple TableFilters into columnar scans (IResearch, Parquet, Iceberg, Arrow) and pushes complex full-text (`@@`), vector/ANN, geo, regex, and columnar expressions into IResearch ScanBindData.",
+      "conditions": "Supports both index-backed filters and column-evaluated filters with deferred verification.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- SQL\nSELECT id, bm25(tableoid) FROM docs WHERE body @@ 'distributed search' AND status = 200;\n-- Plan: IResearchScan(index_filter=(body:'distributed' AND body:'search' AND status:200), scorer=BM25)"
+    },
+    {
+      "id": "pred.pushdown-cte",
+      "support": "full",
+      "name": "CTEFilterPusher & CTEJoinFilterPusher",
+      "where": [
+        "iresearch/optimizer/cte_filter_pusher.cpp:CTEFilterPusher",
+        "iresearch/optimizer/cte_join_filter_pusher.cpp:CTEJoinFilterPusher",
+        "iresearch/optimizer/cte_join_filter_collector.cpp:CTEJoinFilterCollector"
+      ],
+      "summary": "Derives common predicates across all references to a materialized CTE (disjoining per-reference filters or intersecting shared ones) and pushes them into the CTE definition.",
+      "conditions": "Runs on non-recursive materialized CTEs; skips CTEs containing DML.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pullup",
+      "support": "full",
+      "name": "FilterPullup",
+      "where": [
+        "iresearch/optimizer/filter_pullup.cpp:FilterPullup",
+        "iresearch/optimizer/pullup/pullup_filter.cpp",
+        "iresearch/optimizer/pullup/pullup_projection.cpp",
+        "iresearch/optimizer/pullup/pullup_set_operation.cpp"
+      ],
+      "summary": "Pulls filters up through projections, joins, and set operations before FilterPushdown to maximize cross-join predicate inference and equivalence propagation.",
+      "conditions": "Runs immediately before FilterPushdown in Optimizer::RunBuiltInOptimizers.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.join-derive",
+      "support": "full",
+      "name": "FilterCombiner equivalence propagation & JoinDependentFilterRule",
+      "where": [
+        "iresearch/optimizer/filter_combiner.cpp:FilterCombiner",
+        "iresearch/optimizer/rule/join_dependent_filter.cpp:JoinDependentFilterRule",
+        "iresearch/optimizer/pushdown/pushdown_inner_join.cpp:FilterPushdown::PushdownInnerJoin"
+      ],
+      "summary": "Derives implied filters across equi-join keys via equivalence classes, extracts single-side filters from multi-table disjunctions (JoinDependentFilterRule), and infers IS NOT NULL on inner-join keys.",
+      "conditions": "Fires during ExpressionRewriter and FilterPushdown.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.reorder",
+      "support": "full",
+      "name": "ExpressionHeuristics & AdaptiveFilter",
+      "where": [
+        "iresearch/optimizer/expression_heuristics.cpp:ExpressionHeuristics",
+        "iresearch/planner/table_filter_state.cpp:AdaptiveFilter",
+        "server/connector/scan/col_filter_share.cpp:EstimateShare"
+      ],
+      "summary": "Orders filter conjuncts statically by expression cost heuristics (`ExpressionHeuristics`), adapts scan-filter evaluation order at runtime via `AdaptiveFilter`, and estimates columnar filter selectivity (`col_filter_share.cpp`).",
+      "conditions": "Static reordering runs in REORDER_FILTER; AdaptiveFilter periodically re-sorts conjuncts by observed selectivity/cost.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.or-expansion",
+      "support": "partial",
+      "name": "PredicateFactoringRule & DistributivityRule",
+      "where": [
+        "iresearch/optimizer/rule/predicate_factoring.cpp:PredicateFactoringRule",
+        "iresearch/optimizer/rule/distributivity.cpp:DistributivityRule"
+      ],
+      "summary": "Factors common conjuncts out of OR expressions ((a AND b) OR (a AND c) \u21d2 a AND (b OR c)) so `a` can be pushed down; does not rewrite arbitrary OR joins into UNION ALL.",
+      "conditions": "Fires in ExpressionRewriter.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nWHERE (tenant = 1 AND level = 'ERR') OR (tenant = 1 AND latency > 500)\n-- after\nWHERE tenant = 1 AND (level = 'ERR' OR latency > 500)"
+    },
+    {
+      "id": "proj.prune",
+      "support": "full",
+      "name": "RemoveUnusedColumns & ColumnLifetimeAnalyzer",
+      "where": [
+        "iresearch/optimizer/remove_unused_columns.cpp:RemoveUnusedColumns",
+        "iresearch/optimizer/column_lifetime_analyzer.cpp:ColumnLifetimeAnalyzer"
+      ],
+      "summary": "Prunes unreferenced columns top-down through all operators and table scans (including IResearch columnar readers and Parquet/Iceberg), and inserts projection maps to drop columns as soon as their lifetime ends.",
+      "conditions": "Runs twice if StatisticsPropagator eliminates filter/join expressions referencing otherwise-unused columns.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.merge",
+      "support": "full",
+      "name": "ProjectionPullup & RemoveUnusedColumns",
+      "where": [
+        "iresearch/optimizer/projection_pullup.cpp:ProjectionPullup",
+        "iresearch/optimizer/remove_unused_columns.cpp:RemoveUnusedColumns"
+      ],
+      "summary": "Pulls projections above joins/filters to merge adjacent LogicalProjections and eliminates identity projections.",
+      "conditions": "Runs before JoinOrderOptimizer and during column pruning.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.late-mat",
+      "support": "full",
+      "name": "LateMaterialization & Top-K / ANN scan PlanFetch",
+      "where": [
+        "iresearch/optimizer/late_materialization.cpp:LateMaterialization",
+        "server/connector/scan/scan_topk.cpp:PlanFetch",
+        "server/connector/scan/scan_ann.cpp:Merge",
+        "server/connector/scan/scan_lookup.cpp"
+      ],
+      "summary": "Rewrites Top-N, LIMIT, and semi-join queries into rowid-only scans plus a PhysicalLookupJoin (`LateMaterialization`), and in IResearch Top-K/ANN scans fetches non-filter payload columns only for the final surviving top-K hits.",
+      "conditions": "Fires when row limit is small relative to table size and the scan supports rowid lookup.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- SQL\nSELECT body, payload FROM docs WHERE body @@ 'rust' ORDER BY bm25(tableoid) DESC LIMIT 10;\n-- Plan: Top-K Block-Max WAND collects top 10 doc_ids -> PlanFetch decodes body, payload for 10 rows only"
+    },
+    {
+      "id": "proj.unused-cte",
+      "support": "full",
+      "name": "RemoveUnusedColumns & CTEInlining",
+      "where": [
+        "iresearch/optimizer/remove_unused_columns.cpp:RemoveUnusedColumns",
+        "iresearch/optimizer/cte_inlining.cpp:CTEInlining"
+      ],
+      "summary": "Drops unreferenced CTEs and prunes unused output columns from materialized CTEs.",
+      "conditions": "Fires automatically during CTEInlining and RemoveUnusedColumns.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "proj.expr-pushdown",
+      "support": "full",
+      "name": "ProjectionPlacementOptimizer, ScalarFnPushdown & TypePushdown",
+      "where": [
+        "iresearch/optimizer/projection_placement.cpp:ProjectionPlacementOptimizer",
+        "iresearch/optimizer/scalar_fn_pushdown.cpp:ScalarFnPushdown",
+        "iresearch/optimizer/type_pushdown.cpp:TypePushdown"
+      ],
+      "summary": "Places computed projections below or above joins/filters based on propagated cardinality/statistics, and pushes casts and unary scalar functions directly into file/columnar readers.",
+      "conditions": "ProjectionPlacementOptimizer runs after StatisticsPropagator; TypePushdown and ScalarFnPushdown run at end of optimization.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.exists-semijoin",
+      "support": "full",
+      "name": "SubqueryPlanner & FilterPushdown::CheckMarkToSemi",
+      "where": [
+        "iresearch/planner/subquery/flatten_dependent_join.cpp:FlattenDependentJoins",
+        "iresearch/optimizer/filter_pushdown.cpp:FilterPushdown::CheckMarkToSemi"
+      ],
+      "summary": "Lowers EXISTS and IN subqueries to MARK joins during binding/flattening and upgrades MARK joins to SEMI joins when the mark result is only used as a top-level filter.",
+      "conditions": "Applies to both correlated and uncorrelated EXISTS/IN predicates.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT * FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.a_id = a.id);\n-- after\nSELECT a.* FROM a SEMI JOIN b ON b.a_id = a.id;"
+    },
+    {
+      "id": "subq.corr-in-lateral",
+      "support": "full",
+      "name": "FlattenDependentJoins (general unnesting)",
+      "where": [
+        "iresearch/planner/subquery/flatten_dependent_join.cpp:FlattenDependentJoins",
+        "iresearch/optimizer/deliminator.cpp:Deliminator"
+      ],
+      "summary": "Flattens correlated IN/ANY subqueries via Neumann & Kemper general unnesting (DelimJoin + DelimGet), then eliminates redundant DelimJoins into plain SEMI/MARK joins.",
+      "conditions": "Handles arbitrary correlation depth and nesting.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.notexists-antijoin",
+      "support": "full",
+      "name": "FilterPushdown::CheckMarkToSemi (NOT MARK -> ANTI)",
+      "where": [
+        "iresearch/optimizer/filter_pushdown.cpp:FilterPushdown::CheckMarkToSemi"
+      ],
+      "summary": "Converts negated EXISTS subqueries (NOT mark) into ANTI joins.",
+      "conditions": "Fires when a MARK join output is negated in a conjunctive filter.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.notin-antijoin",
+      "support": "full",
+      "name": "FilterPushdown::CheckMarkToSemi & Null-aware ANTI/MARK join",
+      "where": [
+        "iresearch/optimizer/filter_pushdown.cpp:FilterPushdown::CheckMarkToSemi",
+        "iresearch/execution/operator/join/physical_hash_join.cpp"
+      ],
+      "summary": "Lowers NOT IN (SELECT ...) to a MARK join (with SQL three-valued NULL semantics) or an ANTI join when non-nullability is proven.",
+      "conditions": "Upgrades to plain ANTI join when StatisticsPropagator/nullability proves no NULLs.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.scalar-decorrelate",
+      "support": "full",
+      "name": "FlattenDependentJoins (count-bug aware)",
+      "where": [
+        "iresearch/planner/subquery/flatten_dependent_join.cpp:FlattenDependentJoins",
+        "iresearch/planner/subquery/rewrite_correlated_expressions.cpp"
+      ],
+      "summary": "Decorrelates correlated scalar and aggregate subqueries into LEFT/SINGLE DelimJoins + grouped aggregates, preserving empty-group defaults (e.g. COUNT(*) -> 0) to avoid the count bug.",
+      "conditions": "Always applied during planning; Deliminator removes unnecessary DelimGets afterwards.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.lateral-decorrelate",
+      "support": "full",
+      "name": "FlattenDependentJoins & UnnestRewriter",
+      "where": [
+        "iresearch/planner/subquery/flatten_dependent_join.cpp:FlattenDependentJoins",
+        "iresearch/optimizer/unnest_rewriter.cpp:UnnestRewriter"
+      ],
+      "summary": "Flattens LATERAL joins and arbitrary dependent joins using Neumann & Kemper general unnesting, and rewrites UNNEST inside DelimJoins into direct projections.",
+      "conditions": "Handles correlated LATERAL derived tables, table functions, and UNNEST.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.uncorrelated-once",
+      "support": "full",
+      "name": "SubqueryPlanner uncorrelated SINGLE/CROSS join",
+      "where": [
+        "iresearch/planner/subquery/flatten_dependent_join.cpp"
+      ],
+      "summary": "Evaluates uncorrelated scalar/EXISTS subqueries once as the build side of a SINGLE/MARK/CROSS join rather than per outer row.",
+      "conditions": "Always applied when HasCorrelatedExpressions returns false.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.cache",
+      "support": "none",
+      "name": "No per-parameter correlated subquery memoize cache",
+      "where": [],
+      "summary": "Correlated subqueries are decorrelated into hash/delim joins rather than evaluated with a runtime per-parameter cache.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.magic-decorrelate",
+      "support": "full",
+      "name": "DelimJoin / DelimGet (duplicate-eliminated outer keys)",
+      "where": [
+        "iresearch/planner/subquery/flatten_dependent_join.cpp:FlattenDependentJoins",
+        "iresearch/execution/operator/join/physical_left_delim_join.cpp:PhysicalLeftDelimJoin",
+        "iresearch/execution/operator/join/physical_right_delim_join.cpp:PhysicalRightDelimJoin",
+        "iresearch/optimizer/deliminator.cpp:Deliminator"
+      ],
+      "summary": "Pushes the deduplicated set of outer correlation keys (DelimGet) into the inner subquery side (magic-set / Neumann-Kemper unnesting), then removes redundant DelimJoins in Deliminator.",
+      "conditions": "Always used when correlation cannot be directly turned into a simple equi-join.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.any-all",
+      "support": "full",
+      "name": "SubqueryPlanner ANY/ALL -> MARK/SEMI/ANTI join",
+      "where": [
+        "iresearch/planner/subquery/flatten_dependent_join.cpp:FlattenDependentJoins",
+        "iresearch/optimizer/filter_pushdown.cpp:FilterPushdown::CheckMarkToSemi"
+      ],
+      "summary": "Rewrites quantified comparisons (= ANY, <> ALL, > ANY, <= ALL) into MARK/SEMI/ANTI joins with comparison predicates.",
+      "conditions": "Always applied during subquery planning.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.exists-limit",
+      "support": "full",
+      "name": "SubqueryBinder EXISTS stripping & SEMI/MARK early exit",
+      "where": [
+        "iresearch/planner/binder/expression/bind_subquery_expression.cpp"
+      ],
+      "summary": "Strips unnecessary ORDER BY / projections inside EXISTS subqueries during binding and stops probing on first match in SEMI/MARK hash joins.",
+      "conditions": "Applies to EXISTS subqueries without LIMIT/OFFSET that alter emptiness.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.count-gt-zero-to-exists",
+      "support": "none",
+      "name": "Not rewritten to EXISTS semi-join",
+      "where": [],
+      "summary": "Does not rewrite (SELECT COUNT(*) FROM ...) > 0 directly into an EXISTS semi-join; decorrelates as a grouped aggregate join instead.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.view",
+      "support": "full",
+      "name": "Binder subquery/view flattening",
+      "where": [
+        "iresearch/planner/binder/tableref/bind_subqueryref.cpp",
+        "iresearch/planner/binder/tableref/bind_basetableref.cpp"
+      ],
+      "summary": "Expands SQL views and derived tables directly into the logical operator tree during binding so filters, projections, and joins optimize across them seamlessly.",
+      "conditions": "Secure views preserve their security barrier via LogicalSecureView::AnalyzeStatistics.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.cte-inline",
+      "support": "full",
+      "name": "CTEInlining",
+      "where": [
+        "iresearch/optimizer/cte_inlining.cpp:CTEInlining"
+      ],
+      "summary": "Inlines non-recursive CTEs referenced once (or small/cheap CTEs) instead of materializing them, while preserving explicit MATERIALIZED hints and multi-reference materialization.",
+      "conditions": "Runs twice in Optimizer::RunBuiltInOptimizers (before filter pushdown and after aggregate rewrites).",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.setop-flatten",
+      "support": "partial",
+      "name": "SetOperation flattening in binder/optimizer",
+      "where": [
+        "iresearch/planner/binder/query_node/bind_setop_node.cpp"
+      ],
+      "summary": "Flattens compatible binary set-operation trees during binding and pushes filters/limits/projections through nested UNIONs, though UNION ALL remains binary LogicalSetOperation nodes.",
+      "conditions": "Applies during set-op binding and pushdown.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.cte-reuse",
+      "support": "full",
+      "name": "LogicalMaterializedCTE & CommonSubplanOptimizer",
+      "where": [
+        "iresearch/execution/physical_plan/plan_cte.cpp:CreatePlan",
+        "iresearch/optimizer/common_subplan_optimizer.cpp:CommonSubplanOptimizer"
+      ],
+      "summary": "Materializes multi-reference CTEs once into a shared ColumnDataCollection and automatically converts duplicate subplans into shared materialized CTEs.",
+      "conditions": "Default for multi-reference CTEs unless NOT MATERIALIZED or inlined by CTEInlining.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.elim-fk",
+      "support": "partial",
+      "name": "JoinElimination (distinct/unique group elimination)",
+      "where": [
+        "iresearch/optimizer/join_elimination.cpp:JoinElimination"
+      ],
+      "summary": "Eliminates redundant joins when the joined side is proven unique/distinct on the join keys and its columns are unused, though foreign-key catalog constraints are not separately exploited for inner-join removal.",
+      "conditions": "Fires in JoinElimination when uniqueness is established from plan operators.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.elim-outer-unique",
+      "support": "full",
+      "name": "JoinElimination",
+      "where": [
+        "iresearch/optimizer/join_elimination.cpp:JoinElimination"
+      ],
+      "summary": "Eliminates LEFT/RIGHT OUTER joins (and converts SEMI joins) when the non-preserved side produces at most one matching row per key (e.g. DISTINCT/GROUP BY on join keys) and none of its columns are referenced.",
+      "conditions": "Runs after JoinOrderOptimizer and PartialAggregatePushdown.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT a.* FROM a LEFT JOIN (SELECT DISTINCT id FROM b) b ON a.id = b.id;\n-- after\nSELECT a.* FROM a;"
+    },
+    {
+      "id": "join.elim-self",
+      "support": "partial",
+      "name": "WindowSelfJoinOptimizer (window-to-self-join) & JoinElimination",
+      "where": [
+        "iresearch/optimizer/join_elimination.cpp:JoinElimination"
+      ],
+      "summary": "Eliminates self-joins when covered by JoinElimination's uniqueness/unused-column rules, but has no dedicated PK-based self-join folding pass.",
+      "conditions": "Requires unused inner columns and proven uniqueness.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.outer-to-inner",
+      "support": "full",
+      "name": "OuterJoinSimplification & FilterPushdown::PushdownLeftJoin",
+      "where": [
+        "iresearch/optimizer/outer_join_simplification.cpp:OuterJoinSimplification",
+        "iresearch/optimizer/pushdown/pushdown_left_join.cpp:FilterPushdown::PushdownLeftJoin"
+      ],
+      "summary": "Converts LEFT/RIGHT OUTER joins to INNER joins whenever a null-rejecting predicate above the join filters out NULL-extended rows.",
+      "conditions": "Fires in both FilterPushdown and the dedicated OuterJoinSimplification pass.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT * FROM a LEFT JOIN b ON a.id = b.id WHERE b.status = 'active';\n-- after\nSELECT * FROM a INNER JOIN b ON a.id = b.id WHERE b.status = 'active';"
+    },
+    {
+      "id": "join.full-to-left",
+      "support": "full",
+      "name": "OuterJoinSimplification",
+      "where": [
+        "iresearch/optimizer/outer_join_simplification.cpp:OuterJoinSimplification"
+      ],
+      "summary": "Simplifies FULL OUTER joins to LEFT OUTER, RIGHT OUTER, or INNER joins when NULL-extended rows from one or both sides are rejected by upper predicates.",
+      "conditions": "Runs right before JoinOrderOptimizer so simplified joins participate in join reordering.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT * FROM a FULL OUTER JOIN b ON a.id = b.id WHERE a.id IS NOT NULL;\n-- after\nSELECT * FROM a LEFT JOIN b ON a.id = b.id WHERE a.id IS NOT NULL;"
+    },
+    {
+      "id": "join.semi-reduce",
+      "support": "full",
+      "name": "FilterPushdown::CheckMarkToSemi & JoinElimination",
+      "where": [
+        "iresearch/optimizer/filter_pushdown.cpp:FilterPushdown::CheckMarkToSemi",
+        "iresearch/optimizer/join_elimination.cpp:JoinElimination"
+      ],
+      "summary": "Converts MARK joins to SEMI joins and simplifies INNER joins to SEMI joins when the inner side is unique/deduplicated and none of its columns are needed.",
+      "conditions": "Fires during FilterPushdown and JoinElimination.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.empty-prune",
+      "support": "full",
+      "name": "EmptyResultPullup",
+      "where": [
+        "iresearch/optimizer/empty_result_pullup.cpp:EmptyResultPullup"
+      ],
+      "summary": "Propagates LogicalEmptyResult upward through inner/semi/right joins, projections, filters, sorts, limits, and unions; simplifies outer joins with an empty non-preserved side to NULL-padded projections.",
+      "conditions": "Runs after CTEInlining and FilterPushdown/FilterCombiner.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.cross-to-inner",
+      "support": "full",
+      "name": "FilterPushdown::PushdownCrossProduct & JoinOrderOptimizer",
+      "where": [
+        "iresearch/optimizer/pushdown/pushdown_cross_product.cpp:FilterPushdown::PushdownCrossProduct",
+        "iresearch/optimizer/join_order/join_order_optimizer.cpp:JoinOrderOptimizer"
+      ],
+      "summary": "Converts cross products with join predicates into LogicalComparisonJoin during FilterPushdown and JoinOrderOptimizer.",
+      "conditions": "Always applied when equality or comparison predicates link both sides.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.redundant-distinct",
+      "support": "partial",
+      "name": "RemoveDuplicateGroups & JoinElimination",
+      "where": [
+        "iresearch/optimizer/remove_duplicate_groups.cpp:RemoveDuplicateGroups",
+        "iresearch/optimizer/join_elimination.cpp:JoinElimination"
+      ],
+      "summary": "Eliminates duplicate grouping expressions and leverages DISTINCT subplans to eliminate joins, though general functional-dependency-based DISTINCT elimination across arbitrary joins is limited.",
+      "conditions": "Fires in RemoveDuplicateGroups and JoinElimination.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.dp",
+      "support": "full",
+      "name": "PlanEnumerator::SolveJoinOrderExactly (DPccp / hypergraph)",
+      "where": [
+        "iresearch/optimizer/join_order/plan_enumerator.cpp:PlanEnumerator::SolveJoinOrderExactly",
+        "iresearch/optimizer/join_order/plan_enumerator.cpp:PlanEnumerator::EmitCSG",
+        "iresearch/optimizer/join_order/query_graph.cpp:QueryGraphEdges"
+      ],
+      "summary": "Enumerates connected subgraph-complement pairs (DPccp / DPhyp hypergraph DP) to find the optimal join order under the cardinality-based cost model.",
+      "conditions": "Default for join graphs below `approximate_join_order_threshold` (or until DP budget is exceeded).",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.greedy",
+      "support": "full",
+      "name": "PlanEnumerator::SolveJoinOrderApproximately (GOO)",
+      "where": [
+        "iresearch/optimizer/join_order/plan_enumerator.cpp:PlanEnumerator::SolveJoinOrderApproximately"
+      ],
+      "summary": "Falls back to Greedy Operator Ordering (GOO) when the join graph exceeds `approximate_join_order_threshold` or DPccp exceeds its subgraph-pair budget.",
+      "conditions": "Triggered automatically for large join counts.",
+      "default": "cost-based",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.genetic",
+      "support": "none",
+      "name": "No genetic/randomized join enumerator",
+      "where": [],
+      "summary": "Uses DPccp with deterministic GOO greedy fallback rather than randomized or genetic search.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.outer-reorder",
+      "support": "full",
+      "name": "QueryGraphManager hyperedges (Moerkotte & Neumann)",
+      "where": [
+        "iresearch/optimizer/join_order/query_graph_manager.cpp:QueryGraphManager",
+        "iresearch/optimizer/join_order/plan_enumerator.cpp:PlanEnumerator::SolveJoinOrderExactly"
+      ],
+      "summary": "Models non-inner joins (LEFT/RIGHT/FULL/SEMI/ANTI/MARK) as conflict-rule hyperedges in the join hypergraph, enabling valid reordering across outer and semi/anti joins.",
+      "conditions": "Enforces TES/SES hyperedge validity during DPccp and GOO.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.bushy",
+      "support": "full",
+      "name": "PlanEnumerator bushy tree exploration",
+      "where": [
+        "iresearch/optimizer/join_order/plan_enumerator.cpp:PlanEnumerator::EmitCSG"
+      ],
+      "summary": "Explores full bushy join trees via DPccp connected-subgraph-complement enumeration.",
+      "conditions": "Explored whenever exact DPccp runs.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.cardinality",
+      "support": "full",
+      "name": "CardinalityEstimator & CostModel",
+      "where": [
+        "iresearch/optimizer/join_order/cardinality_estimator.cpp:CardinalityEstimator",
+        "iresearch/optimizer/join_order/cost_model.cpp:CostModel",
+        "server/connector/scan/scan_stats.cpp"
+      ],
+      "summary": "Estimates base table and join cardinalities using HLL distinct-count statistics, IResearch segment live-doc/term-count statistics, and filter selectivity estimates to drive join ordering.",
+      "conditions": "Uses distinct_count from storage/IResearch stats with heuristic fallback when stats are absent.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.hints",
+      "support": "none",
+      "name": "No SQL join-order hints",
+      "where": [],
+      "summary": "Does not support SQL join-order hints (e.g. LEADING/ORDERED); join ordering can only be globally disabled via `disabled_optimizers`.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.join-algo",
+      "support": "full",
+      "name": "PhysicalPlanGenerator::CreatePlan (Hash, PerfectHash, IEJoin, Range, PiecewiseMerge, ASOF, BlockwiseNL, NestedLoop, Lookup)",
+      "where": [
+        "iresearch/execution/physical_plan/plan_comparison_join.cpp:PhysicalPlanGenerator::CreatePlan",
+        "iresearch/execution/operator/join/physical_hash_join.cpp",
+        "iresearch/execution/operator/join/perfect_hash_join_executor.cpp:PerfectHashJoinExecutor",
+        "iresearch/execution/operator/join/physical_iejoin.cpp:PhysicalIEJoin",
+        "iresearch/execution/operator/join/physical_piecewise_merge_join.cpp:PhysicalPiecewiseMergeJoin",
+        "iresearch/execution/operator/join/physical_asof_join.cpp:PhysicalAsofJoin",
+        "iresearch/execution/operator/join/physical_lookup_join.cpp:PhysicalLookupJoin"
+      ],
+      "summary": "Selects among Hash Join, Perfect Hash Join (dense integer build keys), IEJoin (two+ range inequalities), Piecewise Merge Join (single inequality), Range Join, ASOF Join, Lookup Join (late materialization), and Blockwise/Nested-Loop Join.",
+      "conditions": "Algorithm choice is driven by join predicate shape, key range statistics, and operator type.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.build-side",
+      "support": "full",
+      "name": "BuildProbeSideOptimizer",
+      "where": [
+        "iresearch/optimizer/build_probe_side_optimizer.cpp:BuildProbeSideOptimizer"
+      ],
+      "summary": "Selects hash-join build vs probe side based on cardinality and post-ColumnLifetimeAnalyzer payload width (bytes per row), flipping join inputs and join types (e.g. LEFT \u2194 RIGHT, SEMI \u2194 RIGHT_SEMI) to hash the smaller side.",
+      "conditions": "Runs after ColumnLifetimeAnalyzer so pruned payload widths are accurate.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.right-semi-join",
+      "support": "full",
+      "name": "BuildProbeSideOptimizer RIGHT_SEMI / RIGHT_ANTI",
+      "where": [
+        "iresearch/optimizer/build_probe_side_optimizer.cpp:BuildProbeSideOptimizer",
+        "iresearch/execution/operator/join/physical_hash_join.cpp"
+      ],
+      "summary": "Supports RIGHT_SEMI and RIGHT_ANTI hash joins so the smaller outer side can be hashed while probing with the larger inner side.",
+      "conditions": "Selected by BuildProbeSideOptimizer when left side is smaller than right side.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.runtime-filter",
+      "support": "full",
+      "name": "JoinFilterPushdownOptimizer (Dynamic Min/Max, IN-list, Bloom & Prefix-Range Filters)",
+      "where": [
+        "iresearch/optimizer/join_filter_pushdown_optimizer.cpp:JoinFilterPushdownOptimizer",
+        "iresearch/execution/operator/join/physical_hash_join.cpp:JoinFilterPushdownInfo::CanUseBloomFilter",
+        "iresearch/execution/operator/join/physical_hash_join.cpp:JoinFilterPushdownInfo::PushInFilter",
+        "iresearch/optimizer/runtime_filter_cast.cpp"
+      ],
+      "summary": "Pushes dynamic min/max, IN-list, prefix-range, and Bloom filters built during hash-join build phase down into probe-side scans (including IResearch columnar/dictionary scans and Parquet row-group pruning).",
+      "conditions": "Runs after JoinOrderOptimizer and BuildProbeSideOptimizer; supports cast-wrapped join keys via runtime_filter_cast.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- SQL\nSELECT f.* FROM fact f JOIN dim d ON f.dim_id = d.id WHERE d.region = 'eu';\n-- Plan: HashJoin(build=dim) pushes DynamicMinMax + BloomFilter(f.dim_id) into fact scan"
+    },
+    {
+      "id": "phys.partitionwise",
+      "support": "partial",
+      "name": "PartitionedExecution & PhysicalPartitionedAggregate",
+      "where": [
+        "iresearch/optimizer/partitioned_execution.cpp:PartitionedExecution",
+        "iresearch/execution/operator/aggregate/physical_partitioned_aggregate.cpp:PhysicalPartitionedAggregate"
+      ],
+      "summary": "Splits eligible pipelines into partitioned executions and supports radix-partitioned parallel hash joins and aggregates, though not catalog-declared partition-wise join planning.",
+      "conditions": "Runs in OptimizerType::PARTITIONED_EXECUTION.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.bka-mrr",
+      "support": "partial",
+      "name": "PhysicalLookupJoin & PlanFetch batched rowid gather",
+      "where": [
+        "iresearch/execution/operator/join/physical_lookup_join.cpp:PhysicalLookupJoin",
+        "server/connector/scan/scan_topk.cpp:PlanFetch",
+        "server/connector/scan/scan_lookup.cpp"
+      ],
+      "summary": "Batches and sorts rowid lookups by segment/doc-id address in PhysicalLookupJoin and IResearch Top-K/ANN PlanFetch to convert random lookups into sequential columnar gathers.",
+      "conditions": "Used for late materialization and Top-K/ANN payload fetching.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.memoize",
+      "support": "none",
+      "name": "No Memoize nested-loop cache operator",
+      "where": [],
+      "summary": "Uses hash/perfect-hash/delim joins rather than a parameterized inner-side Memoize cache.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.memoize-antijoin",
+      "support": "none",
+      "name": "No Memoize anti-join cache",
+      "where": [],
+      "summary": "Anti-joins execute via hash/right-anti joins rather than Memoize caching.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.parallel",
+      "support": "full",
+      "name": "Morsel-driven pipeline parallelism & parallel IResearch segment/unit workers",
+      "where": [
+        "iresearch/parallel/pipeline_executor.cpp:PipelineExecutor",
+        "iresearch/parallel/task_scheduler.cpp:TaskScheduler",
+        "server/connector/scan/scan_topk.cpp",
+        "server/connector/scan/scan_ann.cpp"
+      ],
+      "summary": "Executes all SQL pipelines and IResearch search/columnar/ANN scans with morsel-driven multi-threaded parallelism, parallel hash build/probe, parallel aggregation, and parallel Top-K with shared atomic score thresholds.",
+      "conditions": "Enabled by default across configured worker threads.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.adaptive",
+      "support": "partial",
+      "name": "AdaptiveFilter, dynamic runtime filters & adaptive PrunedDisjunction windowing",
+      "where": [
+        "iresearch/planner/table_filter_state.cpp:AdaptiveFilter",
+        "iresearch/search/top/pruned_disjunction.hpp:PrunedDisjunction",
+        "server/connector/scan/scan_ahead.cpp"
+      ],
+      "summary": "Adapts scan-filter order at runtime (`AdaptiveFilter`), dynamically switches between essential-clause pruning and exhaustive window scoring in `PrunedDisjunction`, and adapts read-ahead budget in `scan_ahead.cpp`; does not re-plan join order mid-query.",
+      "conditions": "Active automatically during scan execution.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.vectorize",
+      "support": "full",
+      "name": "Vectorized DataChunk execution + SIMD kernels (AVX2/AVX-512/NEON)",
+      "where": [
+        "iresearch/execution/expression_executor.cpp:ExpressionExecutor",
+        "iresearch/formats/posting/block_kernels.hpp",
+        "iresearch/formats/row_lexer_avx512.cpp",
+        "iresearch/utils/simd.hpp"
+      ],
+      "summary": "Executes all SQL expressions, joins, aggregates, and IResearch posting/columnar/vector distance kernels in vectorized batches (2048-row DataChunks) with hand-tuned SIMD kernels (no LLVM JIT codegen).",
+      "conditions": "Always active.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.factorized-rows",
+      "support": "none",
+      "name": "No factorized join representation",
+      "where": [],
+      "summary": "Operators exchange flat/dictionary/constant columnar DataChunks rather than factorized join trees.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.distribution",
+      "support": "none",
+      "name": "Single-node execution (no distributed shuffle planner)",
+      "where": [],
+      "summary": "Single-node shared-memory execution engine; remote tables use SQL pushdown (`RemotePushdownOptimizer`) rather than distributed shuffle/broadcast exchange planning.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.eager",
+      "support": "full",
+      "name": "PartialAggregatePushdown (one-sided & Yan-Larson double-eager)",
+      "where": [
+        "iresearch/optimizer/partial_aggregate_pushdown.cpp:PartialAggregatePushdown::TryPushdownAggregate",
+        "iresearch/optimizer/partial_aggregate_pushdown.cpp:PartialAggregatePushdown::TryDoubleEagerPushdown",
+        "iresearch/optimizer/partial_aggregate_pushdown.cpp:PartialAggregatePushdown::TryOwnerOuterCountPushdown"
+      ],
+      "summary": "Pushes partial aggregate states (SUM/COUNT/MIN/MAX) below joins on one side, or on BOTH sides (Yan & Larson double-eager group-by-count), and pushes counts onto the non-preserved side of LEFT/RIGHT outer joins.",
+      "conditions": "Fires when GROUP BY aligns with join/dimension keys and cardinality estimates show reduction.",
+      "default": "cost-based",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT d.region, SUM(f.amount) FROM fact f JOIN dim d ON f.dim_id = d.id GROUP BY d.region;\n-- after\nSELECT d.region, SUM(p.s) FROM (SELECT dim_id, SUM(amount) s FROM fact GROUP BY dim_id) p JOIN dim d ON p.dim_id = d.id GROUP BY d.region;"
+    },
+    {
+      "id": "agg.pullup",
+      "support": "none",
+      "name": "No aggregate pull-up above join",
+      "where": [],
+      "summary": "Does not pull aggregates above joins; focuses on eager partial pushdown and aggregate reuse.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.two-phase",
+      "support": "full",
+      "name": "Thread-local Sink + Radix-Partitioned Combine/Finalize & MultiStageAggregateRewriter",
+      "where": [
+        "iresearch/execution/operator/aggregate/physical_hash_aggregate.cpp:PhysicalHashAggregate",
+        "iresearch/optimizer/multi_stage_aggregate_rewriter.cpp:MultiStageAggregateRewriter"
+      ],
+      "summary": "Executes parallel hash/perfect-hash aggregations in two phases (thread-local partial hash tables combined into radix-partitioned global states) and rewrites multi-stage aggregates logically.",
+      "conditions": "Always active for parallel aggregations.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-split",
+      "support": "full",
+      "name": "MultiStageAggregateRewriter & DistinctAggregateData",
+      "where": [
+        "iresearch/optimizer/multi_stage_aggregate_rewriter.cpp:MultiStageAggregateRewriter",
+        "iresearch/execution/operator/aggregate/distinct_aggregate_data.cpp:DistinctAggregateData"
+      ],
+      "summary": "Rewrites DISTINCT aggregates via multi-stage CTE-shared plans when enabled (`DISTINCT_AGGREGATE_REWRITE`) and uses parallel partitioned per-aggregate distinct hash tables.",
+      "conditions": "Controlled by OptimizerType::DISTINCT_AGGREGATE_REWRITE (enabled by default).",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-reduce",
+      "support": "full",
+      "name": "RemoveDuplicateGroups",
+      "where": [
+        "iresearch/optimizer/remove_duplicate_groups.cpp:RemoveDuplicateGroups"
+      ],
+      "summary": "Removes duplicate grouping expressions from GROUP BY lists and rewrites references to the canonical group key.",
+      "conditions": "Runs in OptimizerType::DUPLICATE_GROUPS.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-elim",
+      "support": "partial",
+      "name": "DistinctAggregateOptimizer & RemoveDuplicateGroups",
+      "where": [
+        "iresearch/optimizer/rule/distinct_aggregate_optimizer.cpp:DistinctAggregateOptimizer",
+        "iresearch/optimizer/remove_duplicate_groups.cpp:RemoveDuplicateGroups"
+      ],
+      "summary": "Strips redundant DISTINCT inside idempotent aggregates (MIN(DISTINCT x) \u2192 MIN(x), MAX(DISTINCT x) \u2192 MAX(x)) and removes duplicate groups, but does not eliminate an entire GROUP BY via catalog primary-key uniqueness.",
+      "conditions": "Fires in ExpressionRewriter.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.minmax-index",
+      "support": "full",
+      "name": "RowGroupPruner, TsDict MinMaxTermsIterator & RunCountScan metadata count",
+      "where": [
+        "iresearch/optimizer/row_group_pruner.cpp:RowGroupPruner",
+        "server/connector/scan/scan_tsdict.cpp:MinMaxTermsIterator",
+        "server/connector/optimizer/ts_dict_plan.cpp:IsMinMaxColumnAgg",
+        "server/connector/scan/scan_count.cpp:RunCountScan",
+        "iresearch/optimizer/statistics/operator/propagate_aggregate.cpp"
+      ],
+      "summary": "Answers MIN/MAX directly from IResearch term-dictionary first/last terms (`MinMaxTermsIterator`) or row-group min/max statistics (`RowGroupPruner`, `StatisticsPropagator`), and answers COUNT(*) from segment `LiveDocs()` metadata.",
+      "conditions": "Fires for unfiltered or index-filtered COUNT(*) and MIN/MAX on indexed or statistics-bearing columns.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- SQL\nSELECT MIN(ts), MAX(ts), COUNT(*) FROM logs;\n-- Plan: Reads segment metadata LiveDocs() and term-dictionary min/max bounds without scanning rows"
+    },
+    {
+      "id": "agg.reuse",
+      "support": "full",
+      "name": "CommonAggregateOptimizer & AggregateReuseOptimizer",
+      "where": [
+        "iresearch/optimizer/common_aggregate_optimizer.cpp:CommonAggregateOptimizer",
+        "iresearch/optimizer/aggregate_reuse.cpp:AggregateReuseOptimizer",
+        "iresearch/optimizer/materialized_aggregate_reuse.cpp",
+        "iresearch/optimizer/aggregate_function_rewriter.cpp:AggregateFunctionRewriter"
+      ],
+      "summary": "Deduplicates identical aggregate calls within an operator (`CommonAggregateOptimizer`), rewrites AVG(x) \u2192 SUM(x)/COUNT(x) to share SUM/COUNT (`AggregateFunctionRewriter`), and reuses grouped aggregate results already computed by SEMI joins or materialized CTEs (`AggregateReuseOptimizer`).",
+      "conditions": "Runs in AGGREGATE_FUNCTION_REWRITER, AGGREGATE_REUSE, and COMMON_AGGREGATE.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT SUM(x), AVG(x), COUNT(x) FROM t;\n-- after\n-- Computes SUM(x) and COUNT(x) once; AVG(x) = SUM(x) / COUNT(x)"
+    },
+    {
+      "id": "agg.distinct-to-groupby",
+      "support": "full",
+      "name": "DistinctToGroupBy in Planner/LogicalDistinct",
+      "where": [
+        "iresearch/execution/physical_plan/plan_distinct.cpp:PhysicalPlanGenerator::CreatePlan",
+        "iresearch/execution/operator/aggregate/physical_limited_distinct.cpp:PhysicalLimitedDistinct"
+      ],
+      "summary": "Lowers SELECT DISTINCT to a hash/perfect-hash aggregate without aggregate payloads, or to `PhysicalLimitedDistinct` when combined with LIMIT for early termination.",
+      "conditions": "Always applied during physical planning.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.grouping-sets",
+      "support": "full",
+      "name": "GroupingSetsOptimizer",
+      "where": [
+        "iresearch/optimizer/grouping_sets_optimizer.cpp:GroupingSetsOptimizer"
+      ],
+      "summary": "Expands and optimizes GROUPING SETS, ROLLUP, and CUBE into explicit multi-branch aggregate plans sharing inputs via materialized CTEs or combined hash passes.",
+      "conditions": "Mandatory lowering runs before optimization; full optimization runs in GROUPING_SETS.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.filter-extract",
+      "support": "partial",
+      "name": "LogicalAggregate FILTER clause execution & TsDictFacetPushdown",
+      "where": [
+        "iresearch/execution/operator/aggregate/grouped_aggregate_data.cpp",
+        "server/connector/optimizer/ts_dict_plan.cpp:TsDictFacetPushdown"
+      ],
+      "summary": "Evaluates FILTER (WHERE ...) clauses inline via selection vectors inside hash aggregation and pushes eligible filtered facet aggregates into IResearch term-dictionary scans.",
+      "conditions": "Always active for aggregate FILTER clauses.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.streaming",
+      "support": "partial",
+      "name": "PhysicalPerfectHashAggregate & ordered TsDict scan",
+      "where": [
+        "iresearch/execution/operator/aggregate/physical_perfecthash_aggregate.cpp:PhysicalPerfectHashAggregate",
+        "server/connector/scan/scan_tsdict.cpp"
+      ],
+      "summary": "Uses direct array-indexed `PhysicalPerfectHashAggregate` when group keys have tight integer min/max bounds and streams ordered term groups from IResearch term dictionaries, though general sort-based streaming GROUP BY is not used.",
+      "conditions": "PerfectHashAggregate fires when key domain size fits threshold from StatisticsPropagator.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-reorder",
+      "support": "none",
+      "name": "No GROUP BY key reordering for sort order",
+      "where": [],
+      "summary": "Uses hash/perfect-hash aggregation which is insensitive to GROUP BY key order.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-reorder",
+      "support": "none",
+      "name": "No SELECT DISTINCT key reordering for sort order",
+      "where": [],
+      "summary": "Uses hash-based distinct execution rather than sort-based distinct.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.const-keys",
+      "support": "full",
+      "name": "StatisticsPropagator & RemoveDuplicateGroups",
+      "where": [
+        "iresearch/optimizer/statistics/operator/propagate_aggregate.cpp:StatisticsPropagator::PropagateStatistics",
+        "iresearch/optimizer/remove_duplicate_groups.cpp:RemoveDuplicateGroups"
+      ],
+      "summary": "Eliminates constant grouping keys proven by constant folding or propagated min==max statistics.",
+      "conditions": "Fires during StatisticsPropagator.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.elim",
+      "support": "partial",
+      "name": "OrderedAggregateOptimizer & RemoveRedundantOrderKeys & RowGroupPruner",
+      "where": [
+        "iresearch/optimizer/rule/ordered_aggregate_optimizer.cpp:OrderedAggregateOptimizer",
+        "iresearch/optimizer/remove_redundant_order_keys.cpp:RemoveRedundantOrderKeys",
+        "iresearch/optimizer/row_group_pruner.cpp:RowGroupPruner"
+      ],
+      "summary": "Drops ORDER BY inside order-insensitive aggregates (SUM/COUNT/MIN/MAX), eliminates redundant order keys, and prunes/reorders row groups when data is already ordered, though general interesting-order sort elimination across joins is not implemented.",
+      "conditions": "Fires in ExpressionRewriter, REDUNDANT_ORDER_KEYS, and ROW_GROUP_PRUNER.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.limit-pushdown",
+      "support": "full",
+      "name": "LimitPushdown & LimitTsDictEnumerations & IResearch Top-K pushdown",
+      "where": [
+        "iresearch/optimizer/limit_pushdown.cpp:LimitPushdown",
+        "server/connector/optimizer/ts_dict_plan.cpp:LimitTsDictEnumerations",
+        "server/connector/optimizer/iresearch_plan.cpp"
+      ],
+      "summary": "Pushes LIMIT/OFFSET through projections, unions, outer joins, and into IResearch search/ANN/term-dictionary scans.",
+      "conditions": "Runs in LIMIT_PUSHDOWN and IResearch optimizer hooks.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.topn",
+      "support": "full",
+      "name": "TopN optimizer & IResearch Block-Max WAND / ANN Top-K pushdown",
+      "where": [
+        "iresearch/optimizer/topn_optimizer.cpp:TopN",
+        "iresearch/execution/physical_plan/plan_top_n.cpp",
+        "server/connector/optimizer/iresearch_plan.cpp",
+        "server/connector/scan/scan_topk.cpp"
+      ],
+      "summary": "Combines ORDER BY + LIMIT into a heap-based PhysicalTopN operator, and pushes score-ordered ORDER BY bm25()/vector_distance() LIMIT k directly into IResearch Block-Max WAND/MaxScore or ANN Top-K scans.",
+      "conditions": "Fires whenever LogicalLimit sits over LogicalOrder (or through simple projections).",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT id, bm25(tableoid) AS s FROM docs WHERE body @@ 'search' ORDER BY s DESC LIMIT 10;\n-- after\nIResearchTopKScan(scorer=BM25, limit=10, block_max_prune=true)"
+    },
+    {
+      "id": "sort.incremental",
+      "support": "none",
+      "name": "No incremental sort operator",
+      "where": [],
+      "summary": "Does not have a partial/incremental sort operator on a presorted key prefix.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.subquery-drop",
+      "support": "full",
+      "name": "OrderedAggregateOptimizer & RemoveUnusedColumns / subquery ORDER BY drop",
+      "where": [
+        "iresearch/optimizer/rule/ordered_aggregate_optimizer.cpp:OrderedAggregateOptimizer",
+        "iresearch/optimizer/remove_redundant_order_keys.cpp:RemoveRedundantOrderKeys"
+      ],
+      "summary": "Drops order-by modifiers on order-insensitive aggregates and eliminates redundant sort keys; preserves subquery ORDER BY only when coupled with LIMIT/OFFSET or order-sensitive operators.",
+      "conditions": "Fires during ExpressionRewriter and REDUNDANT_ORDER_KEYS.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.key-reduce",
+      "support": "full",
+      "name": "RemoveRedundantOrderKeys",
+      "where": [
+        "iresearch/optimizer/remove_redundant_order_keys.cpp:RemoveRedundantOrderKeys"
+      ],
+      "summary": "Removes duplicate, constant, and redundant keys from ORDER BY clauses.",
+      "conditions": "Runs in OptimizerType::REDUNDANT_ORDER_KEYS.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.union-distinct",
+      "support": "partial",
+      "name": "EmptyResultPullup & StatisticsPropagator",
+      "where": [
+        "iresearch/optimizer/empty_result_pullup.cpp:EmptyResultPullup"
+      ],
+      "summary": "Simplifies UNION with an empty branch, but does not convert UNION to UNION ALL based on disjoint branch range proofs.",
+      "conditions": "Fires when one branch proves empty.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.intersect-except-join",
+      "support": "full",
+      "name": "PhysicalPlanGenerator::CreatePlan (INTERSECT/EXCEPT -> SEMI/ANTI)",
+      "where": [
+        "iresearch/execution/physical_plan/plan_set_operation.cpp:PhysicalPlanGenerator::CreatePlan"
+      ],
+      "summary": "Lowers INTERSECT / INTERSECT ALL and EXCEPT / EXCEPT ALL to hash-based SEMI/ANTI or grouped-count operators.",
+      "conditions": "Always applied during physical plan generation.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.merge",
+      "support": "partial",
+      "name": "FilterPullup::PullupSetOperation & FilterPushdown::PushdownSetOperation",
+      "where": [
+        "iresearch/optimizer/pullup/pullup_set_operation.cpp:FilterPullup::PullupSetOperation",
+        "iresearch/optimizer/pushdown/pushdown_set_operation.cpp:FilterPushdown::PushdownSetOperation"
+      ],
+      "summary": "Pulls common filters out of set-operation branches and pushes upper filters/projections/limits into branches.",
+      "conditions": "Runs in FilterPullup and FilterPushdown.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.agg-pushdown",
+      "support": "partial",
+      "name": "LimitPushdown & FilterPushdown & RemoveUnusedColumns through SetOp",
+      "where": [
+        "iresearch/optimizer/limit_pushdown.cpp:LimitPushdown",
+        "iresearch/optimizer/remove_unused_columns.cpp:RemoveUnusedColumns"
+      ],
+      "summary": "Pushes LIMIT, filters, and column pruning into UNION ALL branches, though does not push general GROUP BY aggregates below UNION ALL.",
+      "conditions": "Runs in LIMIT_PUSHDOWN and UNUSED_COLUMNS.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.merge",
+      "support": "full",
+      "name": "PhysicalWindow partition/order sharing & PhysicalStreamingWindow",
+      "where": [
+        "iresearch/execution/operator/aggregate/physical_window.cpp:PhysicalWindow",
+        "iresearch/execution/operator/aggregate/physical_streaming_window.cpp:PhysicalStreamingWindow",
+        "iresearch/execution/physical_plan/plan_window.cpp:PhysicalPlanGenerator::CreatePlan"
+      ],
+      "summary": "Groups window functions with compatible PARTITION BY / ORDER BY specifications to share hash-partitioning and sorting, and uses `PhysicalStreamingWindow` for unpartitioned/unordered windows (e.g. ROW_NUMBER() OVER()).",
+      "conditions": "Always applied in PhysicalPlanGenerator::CreatePlan for LogicalWindow.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.topn",
+      "support": "full",
+      "name": "TopNWindowElimination & RowNumberRewriter",
+      "where": [
+        "iresearch/optimizer/topn_window_elimination.cpp:TopNWindowElimination",
+        "iresearch/optimizer/row_number_rewriter.cpp:RowNumberRewriter"
+      ],
+      "summary": "Rewrites `ROW_NUMBER()/RANK()/DENSE_RANK() OVER (PARTITION BY p ORDER BY o) <= k` into a grouped Top-N aggregate (`arg_min`/`arg_max` or `min_by`/`max_by`) eliminating the full window sort, and rewrites `ROW_NUMBER() OVER ()` to a virtual row-number column.",
+      "conditions": "Fires in TOP_N_WINDOW_ELIMINATION and ROW_NUMBER_REWRITER.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT * FROM (SELECT *, row_number() OVER (PARTITION BY dept ORDER BY salary DESC) rn FROM emp) WHERE rn <= 3;\n-- after\n-- Rewritten to grouped Top-3 aggregate without full partition sort"
+    },
+    {
+      "id": "win.to-agg",
+      "support": "full",
+      "name": "WindowSelfJoinOptimizer & TopNWindowElimination",
+      "where": [
+        "iresearch/optimizer/window_self_join.cpp:WindowSelfJoinOptimizer",
+        "iresearch/optimizer/topn_window_elimination.cpp:TopNWindowElimination"
+      ],
+      "summary": "Rewrites eligible unframed partitioned aggregate windows (e.g. `SUM(x) OVER (PARTITION BY k)`) into a grouped aggregate + hash join (`WindowSelfJoinOptimizer`), and rewrites Top-N windows to aggregates.",
+      "conditions": "Fires in WINDOW_SELF_JOIN when cardinality/grouping makes hash-agg + join cheaper than window sorting.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.prune",
+      "support": "full",
+      "name": "RemoveUnusedColumns & DistinctWindowedOptimizer",
+      "where": [
+        "iresearch/optimizer/remove_unused_columns.cpp:RemoveUnusedColumns",
+        "iresearch/optimizer/rule/distinct_aggregate_optimizer.cpp:DistinctWindowedOptimizer"
+      ],
+      "summary": "Removes unused window expressions (and entire LogicalWindow operators if all outputs are unused) and simplifies redundant DISTINCT inside idempotent windowed aggregates.",
+      "conditions": "Fires in UNUSED_COLUMNS and EXPRESSION_REWRITER.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.index-scan",
+      "support": "full",
+      "name": "IResearch inverted index, HNSW/IVF vector index, S2 geo index & ART index",
+      "where": [
+        "server/connector/optimizer/iresearch_plan.cpp:IResearchPushdownComplexFilter",
+        "iresearch/search/queries/term_query.cpp",
+        "iresearch/search/queries/hnsw_query.cpp",
+        "iresearch/search/ann/make_ivf.cpp"
+      ],
+      "summary": "Uses IResearch inverted indexes (term, prefix, wildcard, regex, phrase, n-gram, granular numeric/date range), HNSW/IVF vector indexes, and S2 geo indexes as first-class access paths for SQL predicates.",
+      "conditions": "Chosen automatically when a table has an IResearch search index covering the predicate column.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.index-only",
+      "support": "full",
+      "name": "TsDict term-dictionary scan & RunCountScan",
+      "where": [
+        "server/connector/optimizer/ts_dict_plan.cpp:PushdownTsDictAggregates",
+        "server/connector/scan/scan_tsdict.cpp",
+        "server/connector/scan/scan_count.cpp:RunCountScan"
+      ],
+      "summary": "Answers COUNT(*), MIN/MAX, and GROUP BY facet queries directly from inverted-index term dictionaries and posting lists without touching columnar row storage.",
+      "conditions": "Fires when all requested columns/aggregates can be served from the inverted index.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.bitmap",
+      "support": "full",
+      "name": "IResearch boolean bitset/window intersection & Roaring validity/delete bitmaps",
+      "where": [
+        "iresearch/search/lead/bitset_docs.hpp",
+        "iresearch/search/lead/boolean_window.hpp",
+        "iresearch/search/count/boolean_bitset.hpp",
+        "iresearch/formats/column/codecs/validity/roaring.cpp"
+      ],
+      "summary": "Combines multiple inverted-index posting lists via 2048-doc SIMD bitset windows (`boolean_window.hpp`) and lazy bitsets (`bitset_docs.hpp`) for fast AND/OR/NOT index intersection and union.",
+      "conditions": "Always active for multi-clause boolean search queries.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.skip-scan",
+      "support": "partial",
+      "name": "IResearch posting-list block skip / seek & term-dict skip",
+      "where": [
+        "iresearch/formats/posting/block_index.hpp",
+        "iresearch/formats/index/term_dict_block_filter.hpp:SuffixFilter::SkipRejected"
+      ],
+      "summary": "Skips posting blocks using block-index metadata during conjunction seeks and skips rejected term-dictionary entries in bulk; does not implement B-tree loose/skip index scans.",
+      "conditions": "Active during IResearch posting intersection and dictionary scans.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.icp",
+      "support": "full",
+      "name": "IResearch pushed columnar TableFilters & two-phase deferred verification",
+      "where": [
+        "server/connector/scan/col_filter_verify.cpp",
+        "server/connector/scan/deferred_check.cpp",
+        "iresearch/index/table_filter_iterator.cpp"
+      ],
+      "summary": "Evaluates non-indexed columnar predicates and deferred phrase/wildcard/geo verifications inside the scan/index loop (`TableFilter::Narrow`) before emitting rows to upper SQL operators.",
+      "conditions": "Always active for pushed filters.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.partition-prune",
+      "support": "full",
+      "name": "Iceberg/Parquet/Hive partition pruning & multi-file pruning",
+      "where": [
+        "iresearch/iceberg/planning/",
+        "iresearch/common/multi_file/multi_file_reader.cpp"
+      ],
+      "summary": "Prunes Hive-partitioned Parquet/CSV/JSON files and Apache Iceberg manifest/data files using static and dynamic join filters pushed into the multi-file reader.",
+      "conditions": "Applies to external Parquet/Iceberg/multi-file tables.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.zonemap",
+      "support": "full",
+      "name": "Column segment/row-group min/max pruning & RowGroupPruner",
+      "where": [
+        "server/connector/scan/scan_stats.cpp",
+        "server/connector/scan/col_filter_verify.cpp:ClassifySegmentColFilters",
+        "iresearch/optimizer/row_group_pruner.cpp:RowGroupPruner",
+        "iresearch/parquet/parquet_statistics.cpp"
+      ],
+      "summary": "Prunes IResearch segments, row groups, and Parquet row groups using per-block/row-group min/max and null-count zone maps, and reorders/prunes row groups for LIMIT and MIN/MAX queries.",
+      "conditions": "Always active for numeric, date/timestamp, and string filters.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.sample",
+      "support": "full",
+      "name": "SamplingPushdown & IResearch scan sampling",
+      "where": [
+        "iresearch/optimizer/sampling_pushdown.cpp:SamplingPushdown",
+        "server/connector/scan/scan_function.cpp"
+      ],
+      "summary": "Pushes TABLESAMPLE (Bernoulli / System / Reservoir) directly into table scans including IResearch scans.",
+      "conditions": "Runs in OptimizerType::SAMPLING_PUSHDOWN.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.mv-rewrite",
+      "support": "none",
+      "name": "No automatic materialized-view query rewriting",
+      "where": [],
+      "summary": "Does not perform transparent lattice/MV query rewriting over user queries.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.subplan-reuse",
+      "support": "full",
+      "name": "CommonSubplanOptimizer & AggregateReuseOptimizer",
+      "where": [
+        "iresearch/optimizer/common_subplan_optimizer.cpp:CommonSubplanOptimizer",
+        "iresearch/optimizer/aggregate_reuse.cpp:AggregateReuseOptimizer"
+      ],
+      "summary": "Detects identical logical subplans within a query and factors them into a shared LogicalMaterializedCTE so the subplan is scanned/computed once.",
+      "conditions": "Runs in COMMON_SUBPLAN (skipped if query contains DML CTEs).",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.result-cache",
+      "support": "none",
+      "name": "No query result cache",
+      "where": [],
+      "summary": "Does not cache final SQL query results; caches decoded dictionaries, external file blocks (`ExternalFileCache`), and prepared statements instead.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.plan-cache",
+      "support": "full",
+      "name": "PreparedCache & version-tracked PreparedStatementData",
+      "where": [
+        "server/query/prepared_cache.h:PreparedCache",
+        "iresearch/optimizer/optimizer.cpp:Optimizer::TrackDataVersions"
+      ],
+      "summary": "Caches prepared statements in an LRU `PreparedCache` and tracks catalog/layout versions (`layout_dependent`, `point_reads_only`) to rebind only when underlying table layouts or versions change.",
+      "conditions": "Active for PostgreSQL extended-protocol prepared statements.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.partial",
+      "support": "none",
+      "name": "No continuous/batch partial materialization",
+      "where": [],
+      "summary": "Batch/real-time query engine without a continuous-stream partial materializer.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.semi-naive",
+      "support": "full",
+      "name": "PhysicalRecursiveCTE working-table delta evaluation",
+      "where": [
+        "iresearch/execution/physical_plan/plan_recursive_cte.cpp:PhysicalPlanGenerator::CreatePlan",
+        "iresearch/execution/operator/set/physical_recursive_cte_runtime.cpp"
+      ],
+      "summary": "Evaluates WITH RECURSIVE CTEs using semi-naive delta iteration over a working_table, feeding only newly discovered rows into the next iteration.",
+      "conditions": "Always used for WITH RECURSIVE.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.pred-pushdown",
+      "support": "partial",
+      "name": "FilterPushdown on recursive CTE base/outer",
+      "where": [
+        "iresearch/optimizer/filter_pushdown.cpp"
+      ],
+      "summary": "Pushes predicates onto the outer consumer of a recursive CTE; does not generally rewrite recursive-step predicates via magic sets.",
+      "conditions": "Applies to outer filters.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.magic-sets",
+      "support": "none",
+      "name": "No magic-set rewriting for recursive CTEs",
+      "where": [],
+      "summary": "Does not seed recursive CTEs automatically from outer equality filters via magic-set rewriting.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.reach",
+      "support": "partial",
+      "name": "WITH RECURSIVE UNION deduplication & USING KEY",
+      "where": [
+        "iresearch/execution/physical_plan/plan_recursive_cte.cpp"
+      ],
+      "summary": "Supports UNION deduplication and USING KEY keyed recursion to prevent re-visiting already-reached nodes, though does not automatically rewrite UNION ALL reachability queries.",
+      "conditions": "Requires UNION or explicit USING KEY syntax.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.direction",
+      "support": "none",
+      "name": "No bidirectional or reversed recursion planning",
+      "where": [],
+      "summary": "Evaluates recursive CTEs strictly in the user-written forward direction.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.unroll",
+      "support": "none",
+      "name": "No bounded-depth recursion unrolling",
+      "where": [],
+      "summary": "Does not unroll bounded-depth recursive CTEs into fixed join/union chains.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.cycle-elide",
+      "support": "none",
+      "name": "No automatic cycle-check elision",
+      "where": [],
+      "summary": "Cycle avoidance relies on UNION deduplication or explicit USING KEY; no static DAG analysis to elide cycle checks.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.using-key",
+      "support": "full",
+      "name": "WITH RECURSIVE ... USING KEY & PhysicalRecursiveCTEKeyJoin",
+      "where": [
+        "iresearch/execution/physical_plan/plan_recursive_cte.cpp:PhysicalPlanGenerator::CreatePlan",
+        "iresearch/execution/physical_plan/plan_comparison_join.cpp:MatchRecursiveStateKey",
+        "iresearch/execution/operator/join/physical_recursive_cte_key_join.hpp:PhysicalRecursiveCTEKeyJoin"
+      ],
+      "summary": "Supports `WITH RECURSIVE ... USING KEY (...)` keyed/updating recursion and optimizes joins against the `RECURRING` state table into direct hash-table probes (`PhysicalRecursiveCTEKeyJoin`).",
+      "conditions": "Triggered by SQL `USING KEY` syntax.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- SQL\nWITH RECURSIVE dist(node, d) USING KEY (node) AS (\n  SELECT 1, 0 UNION SELECT e.dst, r.d + 1 FROM dist r JOIN edges e ON e.src = r.node\n) SELECT * FROM dist;"
+    },
+    {
+      "id": "rec.late-mat",
+      "support": "none",
+      "name": "No recursive-CTE late materialization",
+      "where": [],
+      "summary": "Carries all projected recursive CTE columns through iterations.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.distinct",
+      "support": "partial",
+      "name": "UNION deduplication in PhysicalRecursiveCTE",
+      "where": [
+        "iresearch/execution/physical_plan/plan_recursive_cte.cpp"
+      ],
+      "summary": "Deduplicates working-table rows when `UNION` (not `UNION ALL`) is specified, but does not automatically infer deduplication from an outer DISTINCT.",
+      "conditions": "Applies to `WITH RECURSIVE ... UNION`.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.anchor",
+      "support": "n/a",
+      "name": "Not applicable (no graph-pattern planner)",
+      "where": [],
+      "summary": "SereneDB is a relational, columnar, and search-analytics engine without a graph-pattern query planner.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.expand-order",
+      "support": "n/a",
+      "name": "Not applicable (no graph-pattern planner)",
+      "where": [],
+      "summary": "SereneDB is a relational, columnar, and search-analytics engine without a graph-pattern query planner.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.expand-into",
+      "support": "n/a",
+      "name": "Not applicable (no graph-pattern planner)",
+      "where": [],
+      "summary": "SereneDB is a relational, columnar, and search-analytics engine without a graph-pattern query planner.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.varlength-prune",
+      "support": "n/a",
+      "name": "Not applicable (no graph-pattern planner)",
+      "where": [],
+      "summary": "SereneDB is a relational, columnar, and search-analytics engine without a graph-pattern query planner.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.shortest-path",
+      "support": "n/a",
+      "name": "Not applicable (no graph-pattern planner)",
+      "where": [],
+      "summary": "SereneDB is a relational, columnar, and search-analytics engine without a graph-pattern query planner.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.label-infer",
+      "support": "n/a",
+      "name": "Not applicable (no graph-pattern planner)",
+      "where": [],
+      "summary": "SereneDB is a relational, columnar, and search-analytics engine without a graph-pattern query planner.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.rel-uniqueness",
+      "support": "n/a",
+      "name": "Not applicable (no graph-pattern planner)",
+      "where": [],
+      "summary": "SereneDB is a relational, columnar, and search-analytics engine without a graph-pattern query planner.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.count-store",
+      "support": "n/a",
+      "name": "Not applicable (no graph-pattern planner)",
+      "where": [],
+      "summary": "SereneDB is a relational, columnar, and search-analytics engine without a graph-pattern query planner.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.optional-elim",
+      "support": "n/a",
+      "name": "Not applicable (no graph-pattern planner)",
+      "where": [],
+      "summary": "SereneDB is a relational, columnar, and search-analytics engine without a graph-pattern query planner.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.eager",
+      "support": "n/a",
+      "name": "Not applicable (no graph-pattern planner)",
+      "where": [],
+      "summary": "SereneDB is a relational, columnar, and search-analytics engine without a graph-pattern query planner.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.triadic",
+      "support": "n/a",
+      "name": "Not applicable (no graph-pattern planner)",
+      "where": [],
+      "summary": "SereneDB is a relational, columnar, and search-analytics engine without a graph-pattern query planner.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.filter-into-expand",
+      "support": "n/a",
+      "name": "Not applicable (no graph-pattern planner)",
+      "where": [],
+      "summary": "SereneDB is a relational, columnar, and search-analytics engine without a graph-pattern query planner.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.matrix-traverse",
+      "support": "n/a",
+      "name": "Not applicable (no graph-pattern planner)",
+      "where": [],
+      "summary": "SereneDB is a relational, columnar, and search-analytics engine without a graph-pattern query planner.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.or-leaf",
+      "support": "n/a",
+      "name": "Not applicable (no graph-pattern planner)",
+      "where": [],
+      "summary": "SereneDB is a relational, columnar, and search-analytics engine without a graph-pattern query planner.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.cartesian-to-join",
+      "support": "n/a",
+      "name": "Not applicable (no graph-pattern planner)",
+      "where": [],
+      "summary": "SereneDB is a relational, columnar, and search-analytics engine without a graph-pattern query planner.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.ordered",
+      "support": "n/a",
+      "name": "Not applicable (no graph-pattern planner)",
+      "where": [],
+      "summary": "SereneDB is a relational, columnar, and search-analytics engine without a graph-pattern query planner.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.cypher-to-sql",
+      "support": "n/a",
+      "name": "Not applicable (no graph-pattern planner)",
+      "where": [],
+      "summary": "SereneDB is a relational, columnar, and search-analytics engine without a graph-pattern query planner.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.changelog-infer",
+      "support": "n/a",
+      "name": "Not applicable (batch / real-time OLAP & search engine)",
+      "where": [],
+      "summary": "SereneDB executes point-in-time SQL and search queries rather than continuous streaming changelog pipelines.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.upsert-key",
+      "support": "n/a",
+      "name": "Not applicable (batch / real-time OLAP & search engine)",
+      "where": [],
+      "summary": "SereneDB executes point-in-time SQL and search queries rather than continuous streaming changelog pipelines.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.minibatch",
+      "support": "n/a",
+      "name": "Not applicable (batch / real-time OLAP & search engine)",
+      "where": [],
+      "summary": "SereneDB executes point-in-time SQL and search queries rather than continuous streaming changelog pipelines.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.local-global",
+      "support": "n/a",
+      "name": "Not applicable (batch / real-time OLAP & search engine)",
+      "where": [],
+      "summary": "SereneDB executes point-in-time SQL and search queries rather than continuous streaming changelog pipelines.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.split-distinct",
+      "support": "n/a",
+      "name": "Not applicable (batch / real-time OLAP & search engine)",
+      "where": [],
+      "summary": "SereneDB executes point-in-time SQL and search queries rather than continuous streaming changelog pipelines.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.window-agg",
+      "support": "n/a",
+      "name": "Not applicable (batch / real-time OLAP & search engine)",
+      "where": [],
+      "summary": "SereneDB executes point-in-time SQL and search queries rather than continuous streaming changelog pipelines.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.window-join",
+      "support": "n/a",
+      "name": "Not applicable (batch / real-time OLAP & search engine)",
+      "where": [],
+      "summary": "SereneDB executes point-in-time SQL and search queries rather than continuous streaming changelog pipelines.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.temporal-join",
+      "support": "n/a",
+      "name": "Not applicable (batch / real-time OLAP & search engine)",
+      "where": [],
+      "summary": "SereneDB executes point-in-time SQL and search queries rather than continuous streaming changelog pipelines.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.dedup",
+      "support": "n/a",
+      "name": "Not applicable (batch / real-time OLAP & search engine)",
+      "where": [],
+      "summary": "SereneDB executes point-in-time SQL and search queries rather than continuous streaming changelog pipelines.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.topn",
+      "support": "n/a",
+      "name": "Not applicable (batch / real-time OLAP & search engine)",
+      "where": [],
+      "summary": "SereneDB executes point-in-time SQL and search queries rather than continuous streaming changelog pipelines.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.watermark-pushdown",
+      "support": "n/a",
+      "name": "Not applicable (batch / real-time OLAP & search engine)",
+      "where": [],
+      "summary": "SereneDB executes point-in-time SQL and search queries rather than continuous streaming changelog pipelines.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.state-ttl",
+      "support": "n/a",
+      "name": "Not applicable (batch / real-time OLAP & search engine)",
+      "where": [],
+      "summary": "SereneDB executes point-in-time SQL and search queries rather than continuous streaming changelog pipelines.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.multi-join",
+      "support": "n/a",
+      "name": "Not applicable (batch / real-time OLAP & search engine)",
+      "where": [],
+      "summary": "SereneDB executes point-in-time SQL and search queries rather than continuous streaming changelog pipelines.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.subplan-reuse",
+      "support": "n/a",
+      "name": "Not applicable (batch / real-time OLAP & search engine)",
+      "where": [],
+      "summary": "SereneDB executes point-in-time SQL and search queries rather than continuous streaming changelog pipelines.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.async-lookup",
+      "support": "n/a",
+      "name": "Not applicable (batch / real-time OLAP & search engine)",
+      "where": [],
+      "summary": "SereneDB executes point-in-time SQL and search queries rather than continuous streaming changelog pipelines.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.incremental",
+      "support": "n/a",
+      "name": "Not applicable (batch / real-time OLAP & search engine)",
+      "where": [],
+      "summary": "SereneDB executes point-in-time SQL and search queries rather than continuous streaming changelog pipelines.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.histograms",
+      "support": "partial",
+      "name": "DistinctStatistics (HLL), Numeric/String/Variant/Geo min-max stats & IResearch segment stats",
+      "where": [
+        "iresearch/storage/statistics/distinct_statistics.hpp:DistinctStatistics",
+        "iresearch/storage/statistics/numeric_stats.hpp",
+        "iresearch/storage/statistics/string_stats.hpp",
+        "iresearch/storage/statistics/variant_stats.hpp",
+        "server/connector/scan/scan_stats.cpp"
+      ],
+      "summary": "Maintains HyperLogLog distinct-count sketches (`DistinctStatistics`), exact/approximate per-segment/row-group min/max and nullability stats, and IResearch term-frequency/live-doc statistics; does not build equi-depth/MCV histograms.",
+      "conditions": "Collected automatically during ingestion/compaction and propagated via StatisticsPropagator.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.extended-stats",
+      "support": "none",
+      "name": "No multi-column correlated statistics",
+      "where": [],
+      "summary": "Does not maintain multi-column NDV, MCV, or functional-dependency extended statistics.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.feedback",
+      "support": "none",
+      "name": "No cross-query cardinality feedback",
+      "where": [],
+      "summary": "Does not persist runtime cardinality feedback across queries (only within-scan AdaptiveFilter reordering).",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.framework",
+      "support": "full",
+      "name": "Multi-pass Logical Optimizer + Anchored Extensions + DPccp Join Order + Fixpoint IR Filter Optimizer",
+      "where": [
+        "iresearch/optimizer/optimizer.cpp:Optimizer::RunBuiltInOptimizers",
+        "iresearch/optimizer/optimizer_extension.hpp:OptimizerExtension",
+        "iresearch/optimizer/join_order/plan_enumerator.cpp:PlanEnumerator",
+        "iresearch/search/filters/filter_optimizer.cpp:InitOptimizeRules"
+      ],
+      "summary": "Combines an ordered 40+ pass logical optimizer (with anchored Before/After search extensions), a 41-rule fixpoint ExpressionRewriter, DPccp/GOO cost-based join enumeration, and an 18-rule fixpoint IResearch search-filter optimizer.",
+      "conditions": "Every built-in pass can be individually toggled via `disabled_optimizers`.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.metadata",
+      "support": "full",
+      "name": "StatisticsPropagator, BaseStatistics & PlanIndex",
+      "where": [
+        "iresearch/optimizer/statistics_propagator.cpp:StatisticsPropagator",
+        "server/connector/optimizer/plan_index.cpp:PlanIndex"
+      ],
+      "summary": "Propagates column min/max, nullability, string length/ASCII, variant shredding, and distinct-count statistics bottom-up through all logical operators, and tracks null-padding and scan-column provenance via `PlanIndex`.",
+      "conditions": "Runs in STATISTICS_PROPAGATION and drives filter elimination, overflow checks, perfect-hash agg, and compressed materialization.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.proof",
+      "support": "none",
+      "name": "No machine-checked formal verification",
+      "where": [],
+      "summary": "Relies on runtime `LogicalPlanVerifier::Verify` after every optimizer pass and sqllogictest suites rather than a proof assistant.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.dict-filter",
+      "support": "full",
+      "name": "DictionaryScan::Filter (direct dictionary-entry predicate evaluation)",
+      "where": [
+        "iresearch/formats/column/codecs/text/dictionary_scan.tpp:DictionaryScan::Filter",
+        "iresearch/formats/column/codecs/text/dictionary_scan.tpp:FilterVerdicts",
+        "iresearch/formats/column/codecs/dictionary_cache.hpp"
+      ],
+      "summary": "Evaluates pushed static and dynamic TableFilters directly on decoded dictionary entries (`FilterEveryEntry` / lazy entry filtering), building a code verdict bitmask to filter rows on integer codes without materializing strings.",
+      "conditions": "Active for dictionary-encoded string columns in IResearch columnar storage and Parquet dictionary pages.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- SQL\nSELECT count(*) FROM logs WHERE service = 'payments' AND env IN ('prod', 'staging');\n-- DictionaryScan evaluates predicate once per unique dictionary entry, then tests integer codes"
+    },
+    {
+      "id": "col.dict-agg",
+      "support": "partial",
+      "name": "DictionaryVector preservation & TsDict term-dictionary aggregation",
+      "where": [
+        "iresearch/formats/column/codecs/text/dictionary_scan.tpp:DictionaryScan",
+        "server/connector/scan/scan_tsdict.cpp"
+      ],
+      "summary": "Preserves `DictionaryVector` encodings out of columnar scans and aggregates directly over inverted-index term dictionaries (`scan_tsdict.cpp`), though DuckDB's general `PhysicalHashAggregate` hashes unified vectors rather than grouping purely on dictionary codes.",
+      "conditions": "Full code-level avoidance on indexed fields via TsDict; DictionaryVector preserved through projections/filters.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.global-dict",
+      "support": "none",
+      "name": "No cross-segment global dictionary rewrite",
+      "where": [],
+      "summary": "Dictionaries are segment/block-local (`segment_dictionary.cpp`) and cached per segment (`dictionary_cache.hpp`); there is no table-wide global dictionary rewrite across joins and aggregations.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.rle-exec",
+      "support": "full",
+      "name": "Constant/Sequence/Dictionary vectors & RLE/Runs numeric codec",
+      "where": [
+        "iresearch/formats/column/codecs/constant.cpp",
+        "iresearch/formats/column/codecs/numeric/runs.hpp",
+        "iresearch/formats/column/codecs/numeric/numeric_layout.hpp",
+        "iresearch/common/vector_operations/boolean_operators.cpp"
+      ],
+      "summary": "Executes expressions over `CONSTANT_VECTOR`, `DICTIONARY_VECTOR`, and `SEQUENCE_VECTOR` without flattening, and decodes/filters RLE-bitpacked numeric runs (`runs.hpp`, `constant.cpp`) directly in IResearch columnar scans.",
+      "conditions": "Always active across vectorized execution and IResearch column codecs.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.bitpacked-simd",
+      "support": "full",
+      "name": "SIMD bitpacking/ALP/FOR numeric & posting codecs + selection-vector filtering",
+      "where": [
+        "iresearch/formats/column/codecs/numeric/bitpacking_blocks.hpp",
+        "iresearch/formats/column/codecs/numeric/alp.cpp",
+        "iresearch/formats/column/codecs/numeric/alprd.cpp",
+        "iresearch/formats/column/codecs/numeric/numeric_kernels.hpp",
+        "iresearch/formats/posting/block_kernels.hpp",
+        "iresearch/formats/posting/block_encode.hpp"
+      ],
+      "summary": "Uses SIMD bitpacking, frame-of-reference, delta-bitpacking, ALP/ALPRD floating-point codecs, and AVX2/NEON posting-list block kernels with selection-vector predicate evaluation.",
+      "conditions": "Auto-selected per column block by `iresearch/formats/column/codecs/auto.cpp`.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.late-decode",
+      "support": "full",
+      "name": "LateMaterialization, staged column filter decode & Top-K/ANN PlanFetch",
+      "where": [
+        "iresearch/optimizer/late_materialization.cpp:LateMaterialization",
+        "server/connector/scan/col_filter_verify.cpp",
+        "server/connector/scan/scan_topk.cpp:PlanFetch",
+        "server/connector/scan/scan_ann.cpp:Merge"
+      ],
+      "summary": "Defers decoding and materialization of non-filter payload columns until after index intersections, columnar filters, deferred checks, and Top-K/ANN ranking select the surviving doc IDs.",
+      "conditions": "Always active in IResearch scans and via LateMaterialization for LIMIT/Top-N/semi-join plans.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.prewhere-stage",
+      "support": "full",
+      "name": "Staged index -> columnar filter -> deferred check pipeline with selectivity ordering",
+      "where": [
+        "server/connector/scan/col_filter_verify.cpp",
+        "server/connector/scan/col_filter_share.cpp:EstimateShare",
+        "server/connector/scan/deferred_check.cpp:AddDeferredChecks",
+        "iresearch/planner/table_filter_state.cpp:AdaptiveFilter"
+      ],
+      "summary": "Stages multi-column filtering like ClickHouse PREWHERE: evaluates inverted-index filters first, then non-throwing columnar filters ordered by selectivity/AdaptiveFilter, then deferred phrase/wildcard/geo column checks, and only decodes remaining projected columns for surviving rows.",
+      "conditions": "Always active in IResearch scan plans.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.bloom-skip",
+      "support": "partial",
+      "name": "Parquet split-block Bloom filters & dynamic hash-join Bloom filters",
+      "where": [
+        "iresearch/parquet/parquet_statistics.hpp:ParquetBloomFilter",
+        "iresearch/parquet/parquet_statistics.cpp:BloomFilterExcludes",
+        "iresearch/execution/operator/join/physical_hash_join.cpp:JoinFilterPushdownInfo::CanUseBloomFilter"
+      ],
+      "summary": "Supports split-block Bloom filter row-group skipping on Parquet files and dynamic runtime Bloom filters pushed from hash joins into scans; native IResearch segments rely on inverted indexes and term dictionaries rather than per-granule Bloom filters.",
+      "conditions": "Always active for Parquet files with Bloom filters and selective hash joins.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.bitmap-index",
+      "support": "full",
+      "name": "Roaring bitmap validity/delete masks & SIMD 2048-doc posting bitset windows",
+      "where": [
+        "iresearch/formats/column/codecs/validity/roaring.cpp",
+        "server/connector/file_manifest.h",
+        "iresearch/search/lead/boolean_window.hpp",
+        "iresearch/search/count/boolean_bitset.hpp"
+      ],
+      "summary": "Uses Roaring bitmaps for sparse validity columns and manifest row-deletion sets, and intersects/unions inverted-index posting lists via SIMD bitset windows (`boolean_window.hpp`, `boolean_bitset.hpp`).",
+      "conditions": "Always active.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.inverted-skip",
+      "support": "full",
+      "name": "IResearch inverted index (equality, IN, full-text, phrase, range, BM25)",
+      "where": [
+        "server/connector/optimizer/iresearch_plan.cpp:IResearchPushdownComplexFilter",
+        "iresearch/search/queries/term_query.cpp",
+        "iresearch/search/queries/multiterm_query.cpp",
+        "iresearch/search/queries/boolean_query.cpp"
+      ],
+      "summary": "Uses IResearch posting lists with block skip indexes for equality, IN-lists, full-text (`@@`), phrase, and boolean queries, skipping non-matching doc-id blocks in O(log B).",
+      "conditions": "Active whenever a column is indexed in an IResearch search index.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.bkd-range-skip",
+      "support": "partial",
+      "name": "GranularRangeFilter (multi-precision trie terms) & S2 geo index",
+      "where": [
+        "iresearch/search/filters/granular_range_filter.cpp:GranularRangeFilter",
+        "iresearch/search/filters/geo_filter.cpp:GeoFilter",
+        "iresearch/search/filters/range_rules.cpp:InitGranularRangeDegenerate"
+      ],
+      "summary": "Accelerates numeric, date, and geo range queries using multi-precision trie-encoded granular terms (`GranularRangeFilter`) and S2 spatial cell covering (`GeoFilter`) inside the inverted index rather than a separate BKD kd-tree structure.",
+      "conditions": "Active for indexed numeric/timestamp/geo columns.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.fst-prefix-skip",
+      "support": "full",
+      "name": "FST/Block term dictionary, DFA/automaton traversal, wildcard n-grams & FSST suffix filter",
+      "where": [
+        "iresearch/formats/index/term_dict_index.cpp",
+        "iresearch/formats/index/term_dict_block_filter.hpp:SuffixFilter",
+        "iresearch/search/filters/prefix_filter.cpp:PrefixFilter",
+        "iresearch/search/filters/wildcard_ngram_filter.cpp:WildcardNGramFilter",
+        "iresearch/search/filters/automaton_filter.cpp:AutomatonFilter"
+      ],
+      "summary": "Accelerates prefix, wildcard LIKE, regex, and fuzzy Levenshtein predicates via indexed term-dictionary prefix seeks, DFA/FST automaton traversal, n-gram candidate filtering, and FSST-compressed suffix/infix skipping.",
+      "conditions": "Active for indexed VARCHAR/text columns.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.page-index-prune",
+      "support": "full",
+      "name": "Segment/row-group min/max & null-count pruning + Parquet column/offset page index",
+      "where": [
+        "server/connector/scan/col_filter_verify.cpp:ClassifySegmentColFilters",
+        "server/connector/scan/scan_ahead.cpp:DeclareUnits",
+        "iresearch/optimizer/row_group_pruner.cpp:RowGroupPruner",
+        "iresearch/parquet/parquet_reader.cpp"
+      ],
+      "summary": "Prunes IResearch segments and row groups before I/O using per-block min/max and null-count statistics (`ClassifySegmentColFilters`, `DeclareUnits`), and prunes DuckDB/Parquet row groups and pages via zone maps.",
+      "conditions": "Always active.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.shard-segment-prune",
+      "support": "full",
+      "name": "Segment-level filter classification & Iceberg/multi-file pruning",
+      "where": [
+        "server/connector/scan/scan_function.cpp:ClassifySegmentColFilters",
+        "server/connector/scan/scan_ahead.cpp",
+        "iresearch/iceberg/planning/"
+      ],
+      "summary": "Eliminates entire IResearch segments whose segment-level column statistics or term dictionaries prove no rows can match, and prunes remote Iceberg/Parquet files at planning/scan-init time.",
+      "conditions": "Always active.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.delete-vector-push",
+      "support": "full",
+      "name": "DocumentMask / LiveDocs / Roaring delete-bitmap pushdown",
+      "where": [
+        "iresearch/index/document_mask.cpp",
+        "iresearch/index/docs_mask/",
+        "server/connector/scan/scan_colscan.cpp",
+        "server/connector/file_manifest.h"
+      ],
+      "summary": "Pushes segment-level delete bitmasks (`MakeGenericDocsMask` / `LiveDocs`) and Roaring delete bitmaps directly into inverted-index iterators, Top-K collectors, count plans, and columnar scans.",
+      "conditions": "Always active when segments contain deleted or updated rows.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.sort-key-prefix",
+      "support": "partial",
+      "name": "RowGroupPruner & sorted-segment order exploitation",
+      "where": [
+        "iresearch/optimizer/row_group_pruner.cpp:RowGroupPruner",
+        "server/search/key_spec.h"
+      ],
+      "summary": "Exploits physically ordered row groups to prune and early-terminate LIMIT / ORDER BY LIMIT / MIN / MAX queries (`RowGroupPruner`), though does not perform general merge-sort-free streaming GROUP BY on sort-key prefixes.",
+      "conditions": "Active when row-group min/max ranges are non-overlapping/ordered.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.rollup-rewrite",
+      "support": "none",
+      "name": "No transparent ingestion rollup rewriting",
+      "where": [],
+      "summary": "Does not maintain or transparently route queries to pre-aggregated ingestion rollup tables.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.star-tree",
+      "support": "none",
+      "name": "No Star-Tree pre-aggregation index",
+      "where": [],
+      "summary": "Does not build or traverse Star-Tree multi-dimensional pre-aggregation indexes.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.metadata-agg",
+      "support": "full",
+      "name": "RunCountScan LiveDocs() & TsDict MinMaxTermsIterator & StatisticsPropagator",
+      "where": [
+        "server/connector/scan/scan_count.cpp:RunCountScan",
+        "server/connector/scan/scan_tsdict.cpp:MinMaxTermsIterator",
+        "iresearch/optimizer/statistics/operator/propagate_aggregate.cpp"
+      ],
+      "summary": "Evaluates COUNT(*) directly from segment `LiveDocs()` metadata, MIN/MAX from term-dictionary endpoints or exact segment min/max stats, and single-valued multi-term counts from term doc-frequencies.",
+      "conditions": "Fires when segment/index metadata is exact and no unindexed residual filters remain.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.topn-early-term",
+      "support": "full",
+      "name": "Block-Max WAND / MaxScore PrunedDisjunction, PrunedConjunction, PrunedPhrase & shared atomic k-th score",
+      "where": [
+        "iresearch/search/top/pruned_disjunction.hpp:PrunedDisjunction",
+        "iresearch/search/top/pruned_conjunction.hpp:PrunedConjunction",
+        "iresearch/search/top/pruned_phrase.hpp:PrunedPhrase",
+        "iresearch/search/top/pruned_req_opt.hpp:PrunedReqOpt",
+        "iresearch/formats/posting/score_bound_writer.hpp",
+        "server/connector/scan/scan_topk.cpp:CollectUnit"
+      ],
+      "summary": "Stores per-block impact/score upper bounds (`score_bound_writer.hpp`) and executes Block-Max MaxScore/WAND dynamic pruning across disjunctions, conjunctions, req+opt, and phrases, sharing an atomic `global_kth_score` across parallel workers to skip non-competitive blocks and segments.",
+      "conditions": "Fires for score-ordered `ORDER BY bm25(...)/tfidf(...) DESC LIMIT k` queries.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- SQL\nSELECT id, bm25(tableoid) s FROM docs WHERE body @@ 'database OR search OR vector' ORDER BY s DESC LIMIT 20;\n-- Plan: Parallel PrunedDisjunction with Block-Max bounds + shared atomic global_kth_score"
+    },
+    {
+      "id": "col.index-sort-early-term",
+      "support": "partial",
+      "name": "RowGroupPruner & LimitTsDictEnumerations",
+      "where": [
+        "iresearch/optimizer/row_group_pruner.cpp:RowGroupPruner",
+        "server/connector/optimizer/ts_dict_plan.cpp:LimitTsDictEnumerations"
+      ],
+      "summary": "Early-terminates row-group scans when row-group min/max order matches `ORDER BY ... LIMIT` (`RowGroupPruner`) and bounds term-dictionary enumerations (`LimitTsDictEnumerations`), though IResearch segments are not generally early-terminated on arbitrary secondary index sort orders.",
+      "conditions": "Applies when row-group bounds are ordered or term-dict enumeration is limited.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.subcolumn-prune",
+      "support": "full",
+      "name": "VariantColumnReader (shredded VARIANT/JSON typed subcolumns) & struct column pruning",
+      "where": [
+        "iresearch/formats/column/variant_column_reader.hpp:VariantColumnReader",
+        "iresearch/formats/column/variant_column_reader.cpp",
+        "iresearch/storage/statistics/variant_stats.hpp"
+      ],
+      "summary": "Shreds semi-structured VARIANT/JSON columns into typed columnar subcolumns per row group (`CachedUniformShreddedLeaf`, `ShreddedLeafScan`) and prunes unreferenced struct/variant paths so queries read only the accessed typed leaf subcolumn.",
+      "conditions": "Active automatically for VARIANT and STRUCT columns.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- SQL\nSELECT payload.http.status::INT FROM otel_logs WHERE payload.http.method = 'POST';\n-- Plan: VariantColumnReader::ShreddedLeafScan reads only typed leaf subcolumns"
+    },
+    {
+      "id": "col.adaptive-cracking",
+      "support": "none",
+      "name": "No database cracking / column imprints",
+      "where": [],
+      "summary": "Does not perform query-driven database cracking or build column imprints on demand.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.colocated-shard",
+      "support": "none",
+      "name": "Single-node engine (no distributed shard colocation)",
+      "where": [],
+      "summary": "Single-node execution engine; no distributed shard-colocation join planner.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.vector-ann-filter",
+      "support": "full",
+      "name": "Cost-based IVF/HNSW pre-filter vs in-index/post-column filter routing",
+      "where": [
+        "iresearch/search/ann/make_ivf.cpp:IvfRouteOf",
+        "iresearch/search/ann/route.hpp:RouteOf",
+        "iresearch/search/ann/make_hnsw.cpp:HnswQuery::PlanAnn",
+        "iresearch/search/queries/hnsw_query.cpp:RunSearch"
+      ],
+      "summary": "Models `ProbeCost` (posting-list fold vs candidate probe) against `ColumnChecks * kColumnCheckCost` using `ShareOf` selectivity estimates to dynamically choose between inverted-index pre-filtering, in-graph filtered HNSW traversal, and post-ANN column verification.",
+      "conditions": "Active for filtered vector similarity / hybrid search queries.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- SQL\nSELECT id FROM items WHERE category = 'books' AND price < 50 ORDER BY vec <=> $q LIMIT 10;\n-- Plan: IvfRouteOf/HnswQuery chooses pre-filter bitset vs post-column check by selectivity"
+    },
+    {
+      "id": "col.synthetic-source",
+      "support": "full",
+      "name": "Columnar-native storage (no _source row blob)",
+      "where": [
+        "iresearch/formats/column/column_reader.cpp",
+        "server/network/http/es/"
+      ],
+      "summary": "Stores every field natively in typed columnar segments (with shredded VARIANT subcolumns) rather than a compressed `_source` JSON blob, reconstructing JSON/ES responses directly from only the projected columns.",
+      "conditions": "Always active; native architectural property of SereneDB.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.short-circuit-agg",
+      "support": "full",
+      "name": "TsDictFacetPushdown, RunCountScan & MakeTermsSum",
+      "where": [
+        "server/connector/optimizer/ts_dict_plan.cpp:TsDictFacetPushdown",
+        "server/connector/scan/scan_tsdict.cpp",
+        "iresearch/search/count/make.cpp:Family::Make"
+      ],
+      "summary": "Short-circuits `COUNT(*)`, multi-term counts (`MakeTermsSum`), `MIN`/`MAX`, and `GROUP BY col` term-count/facet aggregations directly from inverted-index term dictionaries and segment live-doc counts without scanning documents.",
+      "conditions": "Active for single-valued indexed columns when filters are index-evaluable.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- SQL\nSELECT level, COUNT(*) FROM logs GROUP BY level ORDER BY COUNT(*) DESC LIMIT 10;\n-- Plan: TsDictFacetPushdown reads doc-frequencies per term directly from IResearch term dictionary"
+    },
+    {
+      "id": "col.io-coalesce",
+      "support": "full",
+      "name": "ScanAhead adaptive extent read-ahead & ExternalFileCache / ReadAheadWindow",
+      "where": [
+        "server/connector/scan/scan_ahead.cpp:DeclareUnits",
+        "iresearch/storage/external_file_cache/external_file_cache.cpp",
+        "iresearch/storage/external_file_cache/read_ahead_window.hpp",
+        "iresearch/formats/column/column_reader.cpp"
+      ],
+      "summary": "Collects column block extents across surviving (non-pruned) row groups and asynchronously prefetches/coalesces remote and local I/O ranges via `ExternalFileCache` and `ReadAheadWindow` up to an adaptive byte budget.",
+      "conditions": "Always active for local and zero-ETL remote (S3/HTTPFS/Azure) scans.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.term-dict-facet-pushdown",
+      "support": "full",
+      "name": "TsDictFacetPushdown, InjectTsDictGroupBy, CollapseTsDictUnnest & LimitTsDictEnumerations",
+      "where": [
+        "server/connector/optimizer/ts_dict_plan.cpp:PushdownTsDictAggregates",
+        "server/connector/optimizer/ts_dict_plan.cpp:CollapseTsDictUnnest",
+        "server/connector/optimizer/ts_dict_plan.cpp:LimitTsDictEnumerations",
+        "server/connector/scan/scan_tsdict.cpp:TsDictLocalState"
+      ],
+      "summary": "Rewrites `GROUP BY`, `COUNT`, `MIN`/`MAX`, `UNNEST(tokenized/array_col)`, and Top-K facet queries onto IResearch term-dictionary scans (`CountMode::Meta`, `CountMode::Masked`, `CountMode::Where`), avoiding full column scans and hash aggregation.",
+      "conditions": "Fires when grouping/aggregating on an indexed column and filters can be represented as an index mask or bitset.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT tag, COUNT(*) FROM docs, UNNEST(tags) AS t(tag) WHERE status = 200 GROUP BY tag ORDER BY 2 DESC LIMIT 10;\n-- after\n-- CollapseTsDictUnnest + TsDictFacetPushdown enumerates term dictionary with status=200 bitset"
+    },
+    {
+      "id": "col.deferred-search-verify",
+      "support": "full",
+      "name": "Two-Phase Deferred Search Verification (Phrase / Wildcard / Geo)",
+      "where": [
+        "iresearch/search/filters/deferral.cpp",
+        "server/connector/scan/deferred_check.cpp:MakeChecks",
+        "server/connector/scan/phrase_check.cpp:MakePhraseCheck",
+        "server/connector/scan/wildcard_check.cpp:MakeWildcardCheck",
+        "server/connector/scan/geo_check.cpp:MakeGeoCheck"
+      ],
+      "summary": "Splits expensive phrase, wildcard, and geo/geo-distance predicates into a fast index/n-gram/S2 candidate filter plus a deferred column-level verification (`AddDeferredChecks`) executed only on candidate rows surviving cheaper index and column filters.",
+      "conditions": "Fires automatically during IResearch filter optimization when column storage is available for the field.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- SQL\nSELECT id FROM logs WHERE msg LIKE '%timeout%retry%' AND service = 'gateway';\n-- Plan: Index intersects service='gateway' + n-gram candidates -> MakeWildcardCheck verifies column only on survivors"
+    },
+    {
+      "id": "col.fsst-term-dict-filter",
+      "support": "full",
+      "name": "FSST-Compressed Term-Dictionary Suffix/Infix Filter",
+      "where": [
+        "iresearch/formats/index/term_dict_block_filter.hpp:SuffixFilter::Rejects",
+        "iresearch/formats/index/term_dict_block_filter.hpp:SuffixFilter::SkipRejected"
+      ],
+      "summary": "Evaluates required suffix and infix literal filters for wildcard and regex queries directly on FSST-compressed term-dictionary blocks (`SuffixCodes`, `SkipWhile`), skipping non-matching terms without decompressing keys.",
+      "conditions": "Active for regex/wildcard queries with extractable suffix or infix literals over FSST-compressed term blocks.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.or-dfa-acceptor-fusion",
+      "support": "full",
+      "name": "OR-to-DFA Acceptor Fusion & Levenshtein-Prefix Fusion",
+      "where": [
+        "iresearch/search/filters/filter_optimizer.cpp:InitOrAcceptorFusion",
+        "iresearch/search/filters/filter_optimizer.cpp:InitLevenshteinPrefixFusion",
+        "iresearch/search/filters/levenshtein_prefix_rules.cpp"
+      ],
+      "summary": "Fuses multiple OR-ed regex, wildcard, prefix, term, or Levenshtein filters on the same field into a single combined DFA/automaton acceptor so the term dictionary is traversed once instead of once per branch.",
+      "conditions": "Runs during IResearch FilterOptimizer fixpoint pass.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nWHERE path ~ '^/api/v1/.*' OR path ~ '^/api/v2/.*' OR path LIKE '/health%'\n-- after\n-- Single fused AutomatonFilter over the `path` term dictionary"
+    },
+    {
+      "id": "col.quantized-ann-rescore-early-term",
+      "support": "full",
+      "name": "Quantized ANN (RaBitQ/BQ/OSQ/Panorama/PQ/TQ) + Bound-Pruned Prefetched Exact Rescore",
+      "where": [
+        "server/connector/scan/scan_ann.cpp:RescoreWhileReachable",
+        "iresearch/formats/ivf/quantizers/rabitq.cpp",
+        "iresearch/formats/ivf/quantizers/bq.cpp",
+        "iresearch/formats/ivf/quantizers/osq.cpp",
+        "iresearch/formats/ivf/quantizers/panorama.cpp",
+        "iresearch/formats/ivf/quantizers/pq.cpp",
+        "iresearch/formats/ivf/quantizers/tq.cpp"
+      ],
+      "summary": "Executes quantized IVF/HNSW search carrying score upper-bound spreads, then rescores exact raw vectors in descending upper-bound order with pipelined two-stage software prefetching (`kAhead=8`, `kNear=2`) and early termination once upper bounds drop below the atomic global `rescore_bar`.",
+      "conditions": "Active for quantized ANN Top-K queries with rescoring enabled.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- SQL\nSELECT id FROM embeddings ORDER BY vec <=> $q LIMIT 10;\n-- Plan: IVF-RaBitQ collects candidates with upper bounds -> RescoreWhileReachable prefetches & stops once bound < global rescore_bar"
+    },
+    {
+      "id": "col.count-inclusion-exclusion",
+      "support": "full",
+      "name": "Inclusion-Exclusion & Single-Valued Term-Sum Count Rewrite",
+      "where": [
+        "iresearch/search/count/make.cpp:PlanTerms",
+        "iresearch/search/count/make.cpp:Family::Make",
+        "iresearch/search/count/make_subtract_disjunction.cpp:MakeSubtractDisjunction",
+        "iresearch/search/count/make_subtract_conjunction.cpp"
+      ],
+      "summary": "Accelerates `COUNT(*)` over dense disjunctions/conjunctions via inclusion-exclusion (`|A \u222a B| = |A| + |B| - |A \u2229 B|`) and sums term document frequencies directly (`MakeTermsSum`) for single-valued fields without deletions.",
+      "conditions": "Fires in `irs::count::MakeRoot` when no residual column filter is active.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.compressed-materialization",
+      "support": "full",
+      "name": "CompressedMaterialization",
+      "where": [
+        "iresearch/optimizer/compressed_materialization.cpp:CompressedMaterialization"
+      ],
+      "summary": "Uses propagated min/max statistics to compress wide integer and string columns (via transparent range downcasts or internal compression functions) before blocking operators (hash joins, aggregates, sorts, distincts), decompressing only surviving outputs.",
+      "conditions": "Runs during StatisticsPropagator / optimization when column domain fits a narrower width.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.scalar-type-scan-pushdown",
+      "support": "full",
+      "name": "TypePushdown & ScalarFnPushdown",
+      "where": [
+        "iresearch/optimizer/type_pushdown.cpp:TypePushdown",
+        "iresearch/optimizer/scalar_fn_pushdown.cpp:ScalarFnPushdown"
+      ],
+      "summary": "Pushes `CAST(col)` and unary scalar functions (such as `strlen(str)`) from `SELECT` lists directly into columnar/file readers so decoding and transformation fuse in a single pass.",
+      "conditions": "Fires when a column is only referenced through a single cast or supported unary scalar function.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSELECT strlen(msg) FROM logs;\n-- after\n-- ScalarFnPushdown pushes strlen() directly into the columnar reader"
+    }
+  ],
+  "new_ids": [
+    {
+      "id": "col.term-dict-facet-pushdown",
+      "category": "col",
+      "name": "Inverted-index term-dictionary facet & GROUP BY pushdown",
+      "description": "Answers GROUP BY, COUNT, MIN/MAX, UNNEST, and Top-K facet queries directly from the inverted-index term dictionary without scanning rows or decoding column payloads."
+    },
+    {
+      "id": "col.deferred-search-verify",
+      "category": "col",
+      "name": "Two-phase deferred search verification",
+      "description": "Splits expensive phrase, wildcard, and geo predicates into a fast index/n-gram/S2 candidate filter plus a deferred column-level verification executed only on surviving candidates."
+    },
+    {
+      "id": "col.fsst-term-dict-filter",
+      "category": "col",
+      "name": "FSST-compressed term-dictionary suffix/infix filtering",
+      "description": "Rejects and skips non-matching wildcard/regex suffix and infix terms directly on FSST-compressed term-dictionary blocks without decompressing keys."
+    },
+    {
+      "id": "col.or-dfa-acceptor-fusion",
+      "category": "col",
+      "name": "Disjunctive multi-term/regex/wildcard DFA acceptor fusion",
+      "description": "Fuses OR-ed regex, wildcard, prefix, and Levenshtein filters on the same field into a single combined automaton/FST traversal over the term dictionary."
+    },
+    {
+      "id": "col.quantized-ann-rescore-early-term",
+      "category": "col",
+      "name": "Bound-pruned prefetched exact rescoring for quantized ANN",
+      "description": "Combines quantized IVF/HNSW vector search (RaBitQ, BQ, OSQ, Panorama, PQ, TQ) with error-spread upper bounds, atomic global threshold pruning, and pipelined software-prefetched exact rescoring."
+    },
+    {
+      "id": "col.count-inclusion-exclusion",
+      "category": "col",
+      "name": "Inclusion-exclusion and metadata posting count rewrite",
+      "description": "Rewrites dense disjunction/conjunction counts using |A \u222a B| = |A| + |B| - |A \u2229 B| and sums single-valued term doc-frequencies directly from the term dictionary."
+    },
+    {
+      "id": "col.compressed-materialization",
+      "category": "col",
+      "name": "Statistics-driven compressed materialization",
+      "description": "Compresses wide integer and string columns via range-based downcasts or opaque compression functions before hash joins, aggregates, and sorts to shrink memory footprint."
+    },
+    {
+      "id": "col.scalar-type-scan-pushdown",
+      "category": "col",
+      "name": "Projection cast and unary scalar function scan pushdown",
+      "description": "Pushes SELECT-list casts (e.g. col::BIGINT) and unary scalar functions (e.g. strlen(str)) directly into columnar and file readers."
+    }
+  ]
+}

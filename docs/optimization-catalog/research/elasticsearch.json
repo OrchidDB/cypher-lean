@@ -1,0 +1,3511 @@
+{
+  "system": "elasticsearch",
+  "display": "Elasticsearch",
+  "kind": [
+    "columnar",
+    "search"
+  ],
+  "checkout": "~/orchiddb/db-sources/elasticsearch-9.6",
+  "revision": "v8.19.26 @ c4a373185f / v9.6.0 @ 652adcbb4f",
+  "architecture": "Elasticsearch executes queries through three complementary optimization stacks over Apache Lucene's columnar/inverted storage engine: (1) **Core Search & Aggregation DSL** (`server/src/main/java/org/elasticsearch/search/`), which performs shard pre-filtering (`CanMatchPreFilterSearchPhase`), query rewriting (`QueryBuilder.rewrite` / `BoolQueryBuilder.doRewrite`), Lucene segment-level index/doc-values/BKD/FST/HNSW execution, Block-Max WAND early termination, index-sorted early termination, and aggregation short-circuiting (`FilterByFilterAggregator`, `MergedPointRangeQuery`, `GlobalOrdinalsStringTermsAggregator`); (2) **ES|QL** (`x-pack/plugin/esql/`), a modern multi-stage rule-based optimizer and vectorized block-execution engine (`x-pack/plugin/esql/compute/`); and (3) **ES SQL** (`x-pack/plugin/sql/optimizer/Optimizer.java`), a legacy rule-based logical optimizer translating SQL to Search DSL.\n\nES|QL uses a multi-tier, fixpoint `ParameterizedRuleExecutor` architecture with zero cost-based join enumeration (it has no DP/Cascades memo):\n1. **Coordinator Pre-Optimization** (`LogicalPlanPreOptimizer`, new in 9.6): async rewrites like `FoldInferenceFunctions` and `WarnNullMisuse`.\n2. **Coordinator Logical Optimization** (`LogicalPlanOptimizer`): fixed-order `Substitutions` (once), fixpoint `Operator Optimization` loop (constant folding, boolean/null/comparison simplification, predicate/limit/projection/eval pushdown, kNN prefilter pushdown, fork/merge/union-all pushdown, join pruning), `Select Slices`, `Skip Compute` (`SkipQueryOnLimitZero`, `AddTopNPreFilterToAggregate`), and `Clean Up` (`ReplaceLimitAndSortAsTopN`).\n3. **Coordinator Physical Optimization** (`PhysicalPlanOptimizer`): `ProjectAwayColumns`, `ReplaceSampledStatsBySampleAndStats`, and `InsertPartialWindowAggregates` (9.6).\n4. **Data-Node Local Logical Optimization** (`LocalLogicalPlanOptimizer`): leverages per-shard `SearchStats` (index mappings, min/max bounds, empty-field detection) to run `ReplaceFieldWithConstantOrNull`, `InferIsNotNull`, `InferNonNullAggConstraint`, `ReplaceDateTruncBucketWithRoundTo`, then re-runs `operators()`, `selectSlices()`, and `cleanup()`.\n5. **Data-Node Local Physical Optimization** (`LocalPhysicalPlanOptimizer` and `LookupPhysicalPlanOptimizer` in 9.6): fixpoint `Push to ES` (`PushFiltersToSource`, `PushTopNToSource`, `PushLimitToSource`, `PushStatsToSource`, `PushSampleToSource`, plus external Parquet/ORC/Iceberg pushdowns in 9.6), `ReplaceRoundToWithQueryAndTags` + `PushCountQueryAndTagsToSource`, and single-pass deferred `Field extraction` (`PushExpressionsToFieldLoad`, `ExtractDimensionFieldsAfterAggregation`, `InsertFieldExtraction`, `InsertExternalFieldExtraction`).\n\n**8.19 vs 9.6 evolution:** ES|QL expanded from 89 optimizer files in 8.19 to 164 in 9.6. Major 9.6 additions include `LOOKUP JOIN` with `LookupLogicalOptimizer`/`LookupPhysicalPlanOptimizer` and `LuceneBulkLookup`, `FORK`/`MERGE`/`UNION ALL` pushdown rules, `ExternalRelation` support for Parquet/ORC/Iceberg with `SplitFilterClassifier` zone-map metadata-only aggregates and `CoalescedRangeReader`/`PrefetchedPageReadStore`, `AddTopNPreFilterToAggregate`, `PushExpressionsToFieldLoad` (compute during doc-values loading), `ExtractDimensionFieldsAfterAggregation` (TSDB late dimension extraction), `LuceneMinCompetitiveTimestampTopN` (cross-driver Top-K bound sharing), `PushDownConjunctionsToKnnPrefilters`/`PushLimitToKnn`, `SelectSlicesFromFilter`, `ConstantMethodResultSpecializer`, `IndexMode.LOGSDB_COLUMNAR` with `SourceFieldMapper.Mode.COLUMNAR_STORED`, and vector search upgrades (`ACORN` HNSW filter heuristic, `POST_FILTER_SELECTIVITY_THRESHOLD` hybrid pre/post-filtering, `HNSW_EARLY_TERMINATION`, and `DiskBBQ` IVF).",
+  "entries": [
+    {
+      "id": "expr.const-fold",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "ConstantFolding / FoldInferenceFunctions",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/ConstantFolding.java:ConstantFolding",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PropagateEvalFoldables.java:PropagateEvalFoldables",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/preoptimizer/FoldInferenceFunctions.java:FoldInferenceFunctions",
+        "x-pack/plugin/sql/src/main/java/org/elasticsearch/xpack/sql/optimizer/Optimizer.java:ReplaceFoldableAttributes"
+      ],
+      "summary": "Folds deterministic foldable expressions (arithmetic, string, date, type conversions) at compile time in ES|QL and ES SQL; 9.6 adds async pre-optimization folding for inference functions.",
+      "conditions": "Applies to foldable expressions whose inputs are literals or folded attributes; non-deterministic functions are excluded.",
+      "default": "always",
+      "notes": "9.6 adds LogicalPlanPreOptimizer with FoldInferenceFunctions.",
+      "verified": true,
+      "example": "-- before (ES|QL)\nFROM logs | WHERE latency > 10 * 100 | EVAL x = 1 + 2\n-- after\nFROM logs | WHERE latency > 1000 | EVAL x = 3"
+    },
+    {
+      "id": "expr.bool-simplify",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "BooleanSimplification / BooleanFunctionEqualsElimination / BoolQueryBuilder.doRewrite",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/BooleanSimplification.java:BooleanSimplification",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/BooleanFunctionEqualsElimination.java:BooleanFunctionEqualsElimination",
+        "server/src/main/java/org/elasticsearch/index/query/BoolQueryBuilder.java:doRewrite"
+      ],
+      "summary": "Simplifies boolean algebra (x AND true, x OR false, double negation, De Morgan's laws, x == true -> x) in ES|QL and simplifies redundant/match-all/match-none clauses in core Search DSL BoolQueryBuilder.doRewrite.",
+      "conditions": "Applied in fixpoint operator optimization loop in ES|QL and during QueryBuilder.rewrite in Search DSL.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before (ES|QL)\nWHERE NOT (a == true AND NOT (b > 5)) AND true\n-- after\nWHERE (NOT a OR b > 5)"
+    },
+    {
+      "id": "expr.null-simplify",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "FoldNull / PropagateNullable / InferIsNotNull / InferNonNullAggConstraint",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/FoldNull.java:FoldNull",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PropagateNullable.java:PropagateNullable",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/local/InferIsNotNull.java:InferIsNotNull",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/local/InferNonNullAggConstraint.java:InferNonNullAggConstraint",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/local/ReplaceFieldWithConstantOrNull.java:ReplaceFieldWithConstantOrNull"
+      ],
+      "summary": "Folds null-propagating expressions, propagates nullability metadata, infers IS NOT NULL from shard SearchStats (all docs have field) or strict filters, and replaces absent shard fields with NULL literals.",
+      "conditions": "Local rules (InferIsNotNull, ReplaceFieldWithConstantOrNull) fire on data nodes using shard SearchStats.",
+      "default": "always",
+      "notes": "Both 8.19 and 9.6; 9.6 adds ReplaceEmptyStringWithNull and IgnoreNullMetrics for TSDB.",
+      "verified": true,
+      "example": "-- before (on shard where field `foo` is absent)\nWHERE foo == \"bar\" OR baz == 1\n-- after (FoldNull + ReplaceFieldWithConstantOrNull)\nWHERE baz == 1"
+    },
+    {
+      "id": "expr.distinct-from-simplify",
+      "support": {
+        "8.19": "none",
+        "9.6": "none"
+      },
+      "name": "Not supported",
+      "where": [],
+      "summary": "ES|QL does not have SQL IS [NOT] DISTINCT FROM syntax (uses == / != with NULL-propagating semantics and COALESCE).",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.is-bool-simplify",
+      "support": {
+        "8.19": "partial",
+        "9.6": "partial"
+      },
+      "name": "BooleanFunctionEqualsElimination",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/BooleanFunctionEqualsElimination.java:BooleanFunctionEqualsElimination",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/BooleanSimplification.java:BooleanSimplification"
+      ],
+      "summary": "Eliminates comparisons of boolean expressions with true/false (e.g., `bool_expr == true` -> `bool_expr`, `bool_expr == false` -> `NOT bool_expr`); ES|QL has no SQL `IS [NOT] UNKNOWN` syntax.",
+      "conditions": "Applies to boolean-typed expressions in ES|QL.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nWHERE (status == 200) == true\n-- after\nWHERE status == 200"
+    },
+    {
+      "id": "expr.coalesce-nonnull",
+      "support": {
+        "8.19": "partial",
+        "9.6": "partial"
+      },
+      "name": "FoldNull / SubstituteFillNull / SimplifyConditional",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/FoldNull.java:FoldNull",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/SubstituteFillNull.java:SubstituteFillNull",
+        "x-pack/plugin/sql/src/main/java/org/elasticsearch/xpack/sql/optimizer/Optimizer.java:SimplifyConditional"
+      ],
+      "summary": "Folds COALESCE/conditional expressions when arguments are known literals/nulls; 9.6 adds SubstituteFillNull to lower FILLNULL commands and WarnUnfillableFillNull.",
+      "conditions": "Constant-null and literal short-circuiting; does not perform general non-nullability constraint pruning across arbitrary non-literal expressions.",
+      "default": "always",
+      "notes": "SubstituteFillNull added in 9.6.",
+      "verified": true,
+      "example": "-- before\nEVAL x = COALESCE(NULL, 42, a)\n-- after\nEVAL x = 42"
+    },
+    {
+      "id": "expr.or-to-saop",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "CombineDisjunctions / CombineDisjunctionsToIn",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/CombineDisjunctions.java:CombineDisjunctions",
+        "x-pack/plugin/sql/src/main/java/org/elasticsearch/xpack/sql/optimizer/Optimizer.java:CombineDisjunctionsToIn"
+      ],
+      "summary": "Rewrites OR-of-equalities on the same attribute (`x == 1 OR x == 2 OR x == 3`) into `x IN (1, 2, 3)` so it pushes down as a single Lucene `TermsQuery`.",
+      "conditions": "Requires disjunctions of equality predicates on the same expression with foldable literals.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before (ES|QL)\nWHERE host == \"a\" OR host == \"b\" OR host == \"c\"\n-- after\nWHERE host IN (\"a\", \"b\", \"c\")"
+    },
+    {
+      "id": "expr.in-values-to-any",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "Neither ES|QL nor ES SQL supports SQL `IN (VALUES ...)` table value constructors.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "expr.contradiction",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "CombineBinaryComparisons / PropagateEmptyRelation / PruneFilters",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/CombineBinaryComparisons.java:CombineBinaryComparisons",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PropagateEmptyRelation.java:PropagateEmptyRelation",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/local/LocalPropagateEmptyRelation.java:LocalPropagateEmptyRelation",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PruneFilters.java:PruneFilters",
+        "server/src/main/java/org/elasticsearch/index/query/BoolQueryBuilder.java:doRewrite"
+      ],
+      "summary": "Detects contradictory comparisons (`x > 5 AND x < 3`, `x == 1 AND x == 2`) and `WHERE false`, folding them to `false` and replacing the subtree with an empty `LocalRelation` (or `MatchNoneQueryBuilder` in Search DSL).",
+      "conditions": "Runs globally in LogicalPlanOptimizer and per-shard in LocalLogicalPlanOptimizer.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nFROM logs | WHERE code > 500 AND code < 400\n-- after\nLocalRelation (empty, 0 rows)"
+    },
+    {
+      "id": "expr.redundant-pred",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "CombineBinaryComparisons / BooleanSimplification / CombineDisjunctions",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/CombineBinaryComparisons.java:CombineBinaryComparisons",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/BooleanSimplification.java:BooleanSimplification",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/CombineDisjunctions.java:CombineDisjunctions"
+      ],
+      "summary": "Eliminates duplicate and subsumed conjuncts/disjuncts (e.g., `x > 1 AND x > 5` -> `x > 5`, `a AND a` -> `a`).",
+      "conditions": "Applies within conjunctions and disjunctions in ES|QL.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nWHERE latency > 10 AND latency > 50\n-- after\nWHERE latency > 50"
+    },
+    {
+      "id": "expr.transitive-pred",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "PropagateEquals",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PropagateEquals.java:PropagateEquals"
+      ],
+      "summary": "Propagates attribute-to-literal equalities (`a == 5`) into other conjuncts and downstream expressions, enabling constant folding, contradiction detection, and tighter range pushdowns.",
+      "conditions": "Runs before CombineBinaryComparisons in LogicalPlanOptimizer.operators().",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nWHERE a == 5 AND b > a + 1\n-- after\nWHERE a == 5 AND b > 6"
+    },
+    {
+      "id": "expr.in-list",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "SplitInWithFoldableValue / CombineDisjunctions / TermsQueryBuilder",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/SplitInWithFoldableValue.java:SplitInWithFoldableValue",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/CombineDisjunctions.java:CombineDisjunctions",
+        "server/src/main/java/org/elasticsearch/index/query/TermsQueryBuilder.java:doToQuery"
+      ],
+      "summary": "Simplifies `IN` lists (constant-folding, splitting foldable values, single-element `IN` -> `==`), merges `OR` equalities into `IN`, and executes `IN` in Lucene via `TermsQuery`/`TermInSetQuery` or specialized vectorized `InLongEvaluator`/`InIntEvaluator`.",
+      "conditions": "Applies to ES|QL `IN (...)` and Search DSL `terms` queries.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nWHERE status IN (200)\n-- after\nWHERE status == 200  (Lucene TermQuery)"
+    },
+    {
+      "id": "expr.like-range",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "ReplaceRegexMatch / ReplaceDeferredRegex / ReplaceStringCasingWithInsensitiveEquals / WildcardQueryBuilder",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/ReplaceRegexMatch.java:ReplaceRegexMatch",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/ReplaceDeferredRegex.java:ReplaceDeferredRegex",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/ReplaceStringCasingWithInsensitiveEquals.java:ReplaceStringCasingWithInsensitiveEquals",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/ReplaceStringCasingWithInsensitiveRegexMatch.java:ReplaceStringCasingWithInsensitiveRegexMatch",
+        "server/src/main/java/org/elasticsearch/index/query/WildcardQueryBuilder.java:doRewrite"
+      ],
+      "summary": "Rewrites `LIKE`/`RLIKE`/regex patterns to simpler prefix/equality/wildcard Lucene queries, rewrites `TO_LOWER(x) == 'abc'` to case-insensitive equals/regex pushable to Lucene, and simplifies wildcard patterns in Search DSL.",
+      "conditions": "ReplaceDeferredRegex added in 9.6; ReplaceStringCasingWithInsensitiveRegexMatch runs locally on data nodes.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nWHERE TO_LOWER(host) == \"web-01\"\n-- after\nWHERE host == \"web-01\" [case_insensitive] (pushed to Lucene)"
+    },
+    {
+      "id": "expr.range-merge",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "CombineBinaryComparisons / CombineDisjunctions / MergedPointRangeQuery",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/CombineBinaryComparisons.java:CombineBinaryComparisons",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/CombineDisjunctions.java:CombineDisjunctions",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/LiteralsOnTheRight.java:LiteralsOnTheRight",
+        "server/src/main/java/org/elasticsearch/search/aggregations/bucket/filter/MergedPointRangeQuery.java:MergedPointRangeQuery"
+      ],
+      "summary": "Normalizes comparisons (`LiteralsOnTheRight`), merges overlapping/adjacent range predicates (`x >= 1 AND x < 10`) into single `Range` predicates for Lucene BKD queries, and merges overlapping `PointRangeQuery`s in aggregations via `MergedPointRangeQuery`.",
+      "conditions": "Applies to numeric, date, IP, and keyword range comparisons.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nWHERE 10 <= x AND x < 50 AND x >= 20\n-- after\nWHERE x >= 20 AND x < 50 (single Lucene RangeQuery)"
+    },
+    {
+      "id": "expr.case-simplify",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "PartiallyFoldCase / SimplifyCase",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PartiallyFoldCase.java:PartiallyFoldCase",
+        "x-pack/plugin/sql/src/main/java/org/elasticsearch/xpack/sql/optimizer/Optimizer.java:SimplifyCase"
+      ],
+      "summary": "Partially folds `CASE` expressions by pruning unreachable `WHEN false` branches, short-circuiting at `WHEN true`, and collapsing `CASE` when all remaining branches return the same constant.",
+      "conditions": "Applies to ES|QL `CASE(...)` and ES SQL `CASE WHEN ...`.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nEVAL tier = CASE(false, \"low\", true, \"high\", \"other\")\n-- after\nEVAL tier = \"high\""
+    },
+    {
+      "id": "expr.cast-simplify",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "ReplaceTrivialTypeConversions / PruneCast",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/ReplaceTrivialTypeConversions.java:ReplaceTrivialTypeConversions",
+        "x-pack/plugin/sql/src/main/java/org/elasticsearch/xpack/sql/optimizer/Optimizer.java:PruneCast"
+      ],
+      "summary": "Eliminates redundant or identity type conversions (`TO_LONG(long_field)` -> `long_field`) both before and after surrogate expression substitution.",
+      "conditions": "Runs twice in LogicalPlanOptimizer.substitutions() (before and after SubstituteSurrogateExpressions).",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nEVAL x = TO_LONG(bytes)  -- bytes is already LONG\n-- after\nEVAL x = bytes"
+    },
+    {
+      "id": "expr.cse",
+      "support": {
+        "8.19": "partial",
+        "9.6": "partial"
+      },
+      "name": "DeduplicateAggs / PushExpressionsToFieldLoad",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/DeduplicateAggs.java:DeduplicateAggs",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/local/PushExpressionsToFieldLoad.java:PushExpressionsToFieldLoad"
+      ],
+      "summary": "Deduplicates identical aggregate expressions (`DeduplicateAggs`) and reuses block-loader-pushed scalar expressions across `EVAL`s (`PushExpressionsToFieldLoad` in 9.6), but has no general scalar CSE pass across arbitrary expressions.",
+      "conditions": "DeduplicateAggs runs after ConstantFolding; PushExpressionsToFieldLoad deduplicates pushed field-load expressions in 9.6.",
+      "default": "always",
+      "notes": "PushExpressionsToFieldLoad added in 9.6.",
+      "verified": true,
+      "example": "-- before (9.6)\nEVAL l1 = LENGTH(msg), l2 = LENGTH(msg)\n-- after\nFieldExtract($$msg$LENGTH$$) -> reused for both l1 and l2"
+    },
+    {
+      "id": "expr.arith-simplify",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "SimplifyComparisonsArithmetics / RewriteDateFunctionComparisons / RewriteSumOfExpressionPlusConstant",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/SimplifyComparisonsArithmetics.java:SimplifyComparisonsArithmetics",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/RewriteDateFunctionComparisons.java:RewriteDateFunctionComparisons",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/RewriteSumOfExpressionPlusConstant.java:RewriteSumOfExpressionPlusConstant"
+      ],
+      "summary": "Rearranges arithmetic in comparisons (`x + 1 > 5` -> `x > 4`) to enable Lucene index pushdown; 9.6 adds `RewriteDateFunctionComparisons` (inverts `DATE_TRUNC` / monotonic `DATE_EXTRACT` into raw field ranges) and `RewriteSumOfExpressionPlusConstant` (`SUM(x + c)` -> `SUM(x) + c * COUNT(x)`).",
+      "conditions": "Requires overflow-safe/type-compatible arithmetic or monotonic date functions.",
+      "default": "always",
+      "notes": "RewriteDateFunctionComparisons and RewriteSumOfExpressionPlusConstant are new in 9.6.",
+      "verified": true,
+      "example": "-- before (9.6)\nWHERE DATE_TRUNC(1 day, @timestamp) >= \"2025-01-02T00:00:00Z\"\n-- after\nWHERE @timestamp >= \"2025-01-02T00:00:00Z\""
+    },
+    {
+      "id": "expr.monotonic",
+      "support": {
+        "8.19": "partial",
+        "9.6": "full"
+      },
+      "name": "RewriteDateFunctionComparisons / ReplaceDateTruncBucketWithRoundTo",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/RewriteDateFunctionComparisons.java:RewriteDateFunctionComparisons",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/local/ReplaceDateTruncBucketWithRoundTo.java:ReplaceDateTruncBucketWithRoundTo"
+      ],
+      "summary": "8.19 had limited date-rounding pushdown; 9.6 explicitly exploits monotonicity of `DATE_TRUNC` and `DATE_EXTRACT` in `RewriteDateFunctionComparisons` to rewrite comparisons into pushable field-vs-literal inequalities, and converts `DATE_TRUNC` buckets to `ROUND_TO`.",
+      "conditions": "Applies to monotonic date truncation/extraction functions against literals.",
+      "default": "always",
+      "notes": "Upgraded from partial (8.19) to full (9.6) with RewriteDateFunctionComparisons and ReplaceDateTruncBucketWithRoundTo.",
+      "verified": true,
+      "example": "-- before (9.6)\nWHERE DATE_EXTRACT(\"year\", @timestamp) == 2025\n-- after\nWHERE @timestamp >= \"2025-01-01T00:00:00Z\" AND @timestamp < \"2026-01-01T00:00:00Z\""
+    },
+    {
+      "id": "expr.param-fold",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "ConstantFolding (NOW() / query params) / FoldInferenceFunctions",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/ConstantFolding.java:ConstantFolding",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/preoptimizer/FoldInferenceFunctions.java:FoldInferenceFunctions"
+      ],
+      "summary": "Folds query parameters (`?param`) and stable time functions (`NOW()`) once per query during logical optimization using `FoldContext` timestamp; 9.6 also folds inference functions before optimization.",
+      "conditions": "ES|QL compiles plans per request (no generic prepared-statement plan cache).",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nWHERE @timestamp > NOW() - 1 hour\n-- after\nWHERE @timestamp > \"2026-12-12T16:00:00Z\""
+    },
+    {
+      "id": "pred.pushdown-project",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "PushDownAndCombineFilters / PushDownEval",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PushDownAndCombineFilters.java:PushDownAndCombineFilters",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PushDownEval.java:PushDownEval"
+      ],
+      "summary": "Pushes `Filter` predicates past `Project`, `Eval`, `Rename`, `Drop`, `Keep`, `OrderBy`, `Enrich`, `Dissect`, `Grok`, and combines adjacent filters into a single conjunction.",
+      "conditions": "Pushes any conjunct whose referenced attributes are available below the projection/eval.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nFROM logs | EVAL y = a + 1 | KEEP a, y | WHERE a > 10\n-- after\nFROM logs | WHERE a > 10 | EVAL y = a + 1 | KEEP a, y"
+    },
+    {
+      "id": "pred.pushdown-join",
+      "support": {
+        "8.19": "partial",
+        "9.6": "full"
+      },
+      "name": "PushDownAndCombineFilters / PushDownFilterIntoInlineJoinAggregate / LookupPruneFilters",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PushDownAndCombineFilters.java:PushDownAndCombineFilters",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PushDownFilterIntoInlineJoinAggregate.java:PushDownFilterIntoInlineJoinAggregate",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/local/LookupPruneFilters.java:LookupPruneFilters",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PushDownEnrich.java:PushDownEnrich"
+      ],
+      "summary": "8.19 pushed filters past `ENRICH` and `LOOKUP` (experimental) left joins; 9.6 expands join filter pushdown to `LOOKUP JOIN` (including `LookupPruneFilters` on the lookup node) and `INLINE STATS` (`PushDownFilterIntoInlineJoinAggregate`).",
+      "conditions": "Left-side predicates push past left outer lookup/enrich joins; right-side predicates can narrow or prune lookup queries.",
+      "default": "always",
+      "notes": "9.6 adds PushDownFilterIntoInlineJoinAggregate and LookupPruneFilters.",
+      "verified": true,
+      "example": "-- before (9.6)\nFROM logs | LOOKUP JOIN hosts ON host.id | WHERE status == 500\n-- after\nFROM logs | WHERE status == 500 | LOOKUP JOIN hosts ON host.id"
+    },
+    {
+      "id": "pred.pushdown-agg",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "PushDownAndCombineFilters (filter past Aggregate)",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PushDownAndCombineFilters.java:PushDownAndCombineFilters"
+      ],
+      "summary": "Pushes filters referencing only grouping keys below `Aggregate` (`STATS ... BY k | WHERE k == 'us'` -> `WHERE k == 'us' | STATS ... BY k`), turning post-aggregation filters into pre-aggregation Lucene filters.",
+      "conditions": "Conjuncts must reference only attributes present in the aggregate's grouping keys.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nFROM logs | STATS c = COUNT(*) BY region | WHERE region == \"us-east\"\n-- after\nFROM logs | WHERE region == \"us-east\" | STATS c = COUNT(*) BY region"
+    },
+    {
+      "id": "pred.having-grouping-sets",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "Neither ES|QL nor ES SQL supports `GROUPING SETS` / `ROLLUP` / `CUBE`.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-setop",
+      "support": {
+        "8.19": "none",
+        "9.6": "full"
+      },
+      "name": "PushDownFilterAndLimitIntoUnionAll / PushDownFiltersIntoFork",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PushDownFilterAndLimitIntoUnionAll.java:PushDownFilterAndLimitIntoUnionAll",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PushDownFiltersIntoFork.java:PushDownFiltersIntoFork"
+      ],
+      "summary": "Not applicable in 8.19 (no `UNION ALL`/`FORK`); in 9.6, `PushDownFilterAndLimitIntoUnionAll` pushes filters into every `UnionAll` branch and `PushDownFiltersIntoFork` pushes post-merge filters down into `FORK` branches.",
+      "conditions": "Requires `UnionAll` or `Fork`/`MergePlan` nodes (added in 9.6).",
+      "default": "always",
+      "notes": "Added in 9.6.",
+      "verified": true,
+      "example": "-- before (9.6)\nFORK [FROM idx1] [FROM idx2] | WHERE env == \"prod\"\n-- after\nFORK [FROM idx1 | WHERE env == \"prod\"] [FROM idx2 | WHERE env == \"prod\"]"
+    },
+    {
+      "id": "pred.pushdown-window",
+      "support": {
+        "8.19": "none",
+        "9.6": "partial"
+      },
+      "name": "ApplyWindowFilter / InsertPartialWindowAggregates",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/ApplyWindowFilter.java:ApplyWindowFilter",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/InsertPartialWindowAggregates.java:InsertPartialWindowAggregates"
+      ],
+      "summary": "ES|QL 9.6 supports time-series rolling window aggregations (`TimeSeriesAggregate`) with `WindowFilter` pushdown for partial-bucket windows; general SQL `OVER (PARTITION BY ...)` window functions are not supported.",
+      "conditions": "Applies to time-series windowed aggregations in 9.6.",
+      "default": "always",
+      "notes": "Time-series windowing added in 9.6.",
+      "verified": true
+    },
+    {
+      "id": "pred.pushdown-scan",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "PushFiltersToSource / LucenePushdownPredicates",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/local/PushFiltersToSource.java:PushFiltersToSource",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/local/LucenePushdownPredicates.java:LucenePushdownPredicates"
+      ],
+      "summary": "Translates ES|QL `FilterExec` predicates into Lucene `QueryBuilder`s (`Term`, `Terms`, `Range`, `Prefix`, `Wildcard`, `Regexp`, `Exists`, `Match`, `GeoBoundingBox`, `Knn`, etc.) and pushes them into `EsQueryExec` or external Parquet/ORC/Iceberg sources (9.6).",
+      "conditions": "Splits conjunctions into pushable (index-backed) and residual compute-engine filters.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before (local physical plan)\nFilterExec(status >= 400 AND LENGTH(url) > 20) -> EsQueryExec(match_all)\n-- after\nFilterExec(LENGTH(url) > 20) -> EsQueryExec(range(status >= 400))"
+    },
+    {
+      "id": "pred.pushdown-cte",
+      "support": {
+        "8.19": "none",
+        "9.6": "none"
+      },
+      "name": "Not supported",
+      "where": [],
+      "summary": "ES|QL is pipeline-based without general SQL CTEs (`WITH`); `NamedSubquery` in 9.6 is used internally for `FORK`/subqueries rather than user CTEs.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.pullup",
+      "support": {
+        "8.19": "partial",
+        "9.6": "partial"
+      },
+      "name": "ExtractAggregateCommonFilter",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/ExtractAggregateCommonFilter.java:ExtractAggregateCommonFilter"
+      ],
+      "summary": "Pulls a filter shared by all filtered aggregates in a `STATS` operator (`STATS COUNT(*) WHERE a > 1, SUM(x) WHERE a > 1`) up/below into a single `Filter` node so it can be pushed to Lucene.",
+      "conditions": "Fires when all aggregate functions in an `Aggregate` share a common filter predicate.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nFROM logs | STATS c = COUNT(*) WHERE env == \"prod\", s = SUM(bytes) WHERE env == \"prod\"\n-- after\nFROM logs | WHERE env == \"prod\" | STATS c = COUNT(*), s = SUM(bytes)"
+    },
+    {
+      "id": "pred.join-derive",
+      "support": {
+        "8.19": "partial",
+        "9.6": "partial"
+      },
+      "name": "PruneLeftJoinOnNullMatchingField / InferIsNotNull",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/local/PruneLeftJoinOnNullMatchingField.java:PruneLeftJoinOnNullMatchingField",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/local/InferIsNotNull.java:InferIsNotNull"
+      ],
+      "summary": "Infers `IS NOT NULL` constraints and prunes left lookup/enrich joins when the left matching key is provably null on a shard, but does not perform general multi-way join equivalence-class filter derivation.",
+      "conditions": "Applies to ES|QL `ENRICH` and `LOOKUP JOIN`.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "pred.reorder",
+      "support": {
+        "8.19": "partial",
+        "9.6": "partial"
+      },
+      "name": "Lucene ConjunctionDISI / TwoPhaseIterator cost ordering",
+      "where": [
+        "server/src/main/java/org/elasticsearch/index/query/BoolQueryBuilder.java:doToQuery"
+      ],
+      "summary": "In Lucene query execution (underlying Search DSL and ES|QL pushed filters), `ConjunctionDISI` leads with the lowest-cost `DocIdSetIterator` and orders `TwoPhaseIterator` approximations by `matchCost()`; ES|QL compute `FilterOperator` evaluates residual conjuncts in plan order.",
+      "conditions": "Automatic inside Lucene `BooleanWeight` / `ConjunctionDISI` for pushed filters.",
+      "default": "always",
+      "notes": "Lucene's two-phase iterator matchCost drives runtime predicate ordering.",
+      "verified": true
+    },
+    {
+      "id": "pred.or-expansion",
+      "support": {
+        "8.19": "partial",
+        "9.6": "partial"
+      },
+      "name": "BooleanSimplification / CombineDisjunctions",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/BooleanSimplification.java:BooleanSimplification",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/CombineDisjunctions.java:CombineDisjunctions"
+      ],
+      "summary": "Factors common predicates out of disjunctions (`(a AND b) OR (a AND c)` -> `a AND (b OR c)`) and merges same-column ORs to `IN`; does not expand arbitrary ORs to `UNION ALL`.",
+      "conditions": "Applies during ES|QL `BooleanSimplification`.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nWHERE (env == \"prod\" AND status == 500) OR (env == \"prod\" AND status == 503)\n-- after\nWHERE env == \"prod\" AND status IN (500, 503)"
+    },
+    {
+      "id": "proj.prune",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "PruneColumns / ProjectAwayColumns",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PruneColumns.java:PruneColumns",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/ProjectAwayColumns.java:ProjectAwayColumns"
+      ],
+      "summary": "Prunes unreferenced columns top-down across logical operators (`PruneColumns`) and across coordinator/data-node exchange boundaries (`ProjectAwayColumns`), ensuring only required doc-values fields are loaded from Lucene.",
+      "conditions": "Applies globally and locally in ES|QL; Search DSL uses `_source` filtering and `fields`.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nFROM logs | KEEP host, status, msg | STATS COUNT(*) BY status\n-- after\nFROM logs [extract only: status] | STATS COUNT(*) BY status"
+    },
+    {
+      "id": "proj.merge",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "CombineProjections / CombineEvals / HoistProjects / ReplaceAliasingEvalWithProject",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/CombineProjections.java:CombineProjections",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/CombineEvals.java:CombineEvals",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/HoistProjects.java:HoistProjects",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/ReplaceAliasingEvalWithProject.java:ReplaceAliasingEvalWithProject",
+        "x-pack/plugin/sql/src/main/java/org/elasticsearch/xpack/sql/optimizer/Optimizer.java:CombineProjections"
+      ],
+      "summary": "Merges adjacent `Project` and `Eval` nodes, drops identity projections, converts pure-aliasing `EVAL x = y` into `Project`, and (in 9.6) hoists `Project` nodes via `HoistProjects` to expose pushdown patterns.",
+      "conditions": "Runs in the fixpoint operator optimization loop.",
+      "default": "always",
+      "notes": "HoistProjects added in 9.6.",
+      "verified": true
+    },
+    {
+      "id": "proj.late-mat",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "InsertFieldExtraction / InsertExternalFieldExtraction / ExtractDimensionFieldsAfterAggregation",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/local/InsertFieldExtraction.java:InsertFieldExtraction",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/local/InsertExternalFieldExtraction.java:InsertExternalFieldExtraction",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/local/ExtractDimensionFieldsAfterAggregation.java:ExtractDimensionFieldsAfterAggregation",
+        "server/src/main/java/org/elasticsearch/search/fetch/FetchPhase.java:execute"
+      ],
+      "summary": "Core Search DSL fetches `_source`/stored fields only for the top-K surviving hits in `FetchPhase`. ES|QL carries only `_doc` IDs through `FilterExec`/`TopNExec`/`LimitExec` and inserts `FieldExtractExec` right before each column is first needed (`InsertFieldExtraction`), plus 9.6 adds `InsertExternalFieldExtraction` for Parquet/ORC and `ExtractDimensionFieldsAfterAggregation` for TSDB.",
+      "conditions": "Always enabled in both Search DSL (query-then-fetch) and ES|QL (`LocalPhysicalPlanOptimizer`).",
+      "default": "always",
+      "notes": "9.6 adds InsertExternalFieldExtraction and ExtractDimensionFieldsAfterAggregation.",
+      "verified": true,
+      "example": "-- ES|QL local physical plan\nFieldExtractExec(msg, host) -> TopNExec(@timestamp DESC, 10) -> FieldExtractExec(@timestamp) -> EsQueryExec(_doc)"
+    },
+    {
+      "id": "proj.unused-cte",
+      "support": {
+        "8.19": "none",
+        "9.6": "partial"
+      },
+      "name": "PruneEmptyMergeBranches / PruneColumns",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PruneEmptyMergeBranches.java:PruneEmptyMergeBranches",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PruneColumns.java:PruneColumns"
+      ],
+      "summary": "ES|QL has no SQL `WITH` CTEs, but 9.6 prunes empty/unused `FORK`/`MERGE` branches (`PruneEmptyMergeBranches`) and drops unused columns across subplans.",
+      "conditions": "Applies to `MergePlan` in 9.6.",
+      "default": "always",
+      "notes": "PruneEmptyMergeBranches added in 9.6.",
+      "verified": true
+    },
+    {
+      "id": "proj.expr-pushdown",
+      "support": {
+        "8.19": "partial",
+        "9.6": "full"
+      },
+      "name": "PushDownEval / PushDownCompoundOutputEval / PushExpressionsToFieldLoad",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PushDownEval.java:PushDownEval",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PushDownCompoundOutputEval.java:PushDownCompoundOutputEval",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/local/PushExpressionsToFieldLoad.java:PushExpressionsToFieldLoad"
+      ],
+      "summary": "Pushes `Eval` expressions down past operators when beneficial (`PushDownEval`), and in 9.6 pushes eligible scalar expressions like `LENGTH(msg)` directly into `FieldExtractExec` block loaders (`PushExpressionsToFieldLoad`) and handles compound-output evals.",
+      "conditions": "PushExpressionsToFieldLoad requires a single `EsQueryExec` lineage and a `BlockLoaderExpression`.",
+      "default": "always",
+      "notes": "PushExpressionsToFieldLoad and PushDownCompoundOutputEval added in 9.6.",
+      "verified": true,
+      "example": "-- before (9.6)\nFROM logs | EVAL len = LENGTH(message) | STATS AVG(len)\n-- after\nFieldExtractExec($$message$LENGTH$$) -> AggregateExec(AVG)"
+    },
+    {
+      "id": "subq.exists-semijoin",
+      "support": {
+        "8.19": "none",
+        "9.6": "none"
+      },
+      "name": "Not supported",
+      "where": [],
+      "summary": "Neither ES|QL nor ES SQL supports correlated/uncorrelated `EXISTS (SELECT ...)` subqueries.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.corr-in-lateral",
+      "support": {
+        "8.19": "none",
+        "9.6": "none"
+      },
+      "name": "Not supported",
+      "where": [],
+      "summary": "No correlated `IN` subquery to `LATERAL` semi-join rewrite.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.notexists-antijoin",
+      "support": {
+        "8.19": "none",
+        "9.6": "none"
+      },
+      "name": "Not supported",
+      "where": [],
+      "summary": "No `NOT EXISTS` subquery support.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.notin-antijoin",
+      "support": {
+        "8.19": "none",
+        "9.6": "none"
+      },
+      "name": "Not supported",
+      "where": [],
+      "summary": "No `NOT IN (SELECT ...)` subquery support.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.scalar-decorrelate",
+      "support": {
+        "8.19": "none",
+        "9.6": "partial"
+      },
+      "name": "InlineStats (INLINE STATS -> InlineJoin + Aggregate)",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PushDownFilterIntoInlineJoinAggregate.java:PushDownFilterIntoInlineJoinAggregate",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PropagateInlineEvals.java:PropagateInlineEvals"
+      ],
+      "summary": "ES|QL does not support general SQL correlated scalar subqueries, but supports `INLINE STATS` (computing group aggregates and joining them back to each row) with `PushDownFilterIntoInlineJoinAggregate` and `HoistOrderByBeforeInlineJoin` in 9.6.",
+      "conditions": "Applies to ES|QL `INLINE STATS`.",
+      "default": "always",
+      "notes": "9.6 adds PushDownFilterIntoInlineJoinAggregate, HoistOrderByBeforeInlineJoin, and PruneInlineJoinOnEmptyRightSide.",
+      "verified": true,
+      "example": "-- ES|QL INLINE STATS\nFROM logs | INLINE STATS avg_lat = AVG(latency) BY host | WHERE latency > avg_lat"
+    },
+    {
+      "id": "subq.lateral-decorrelate",
+      "support": {
+        "8.19": "none",
+        "9.6": "none"
+      },
+      "name": "Not supported",
+      "where": [],
+      "summary": "No SQL `LATERAL` / `APPLY` subquery decorrelation.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.uncorrelated-once",
+      "support": {
+        "8.19": "none",
+        "9.6": "none"
+      },
+      "name": "Not supported",
+      "where": [],
+      "summary": "No SQL uncorrelated subquery init-plan.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.cache",
+      "support": {
+        "8.19": "none",
+        "9.6": "none"
+      },
+      "name": "Not supported",
+      "where": [],
+      "summary": "No correlated subquery result memoization.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.magic-decorrelate",
+      "support": {
+        "8.19": "none",
+        "9.6": "none"
+      },
+      "name": "Not supported",
+      "where": [],
+      "summary": "No magic-set subquery decorrelation.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.any-all",
+      "support": {
+        "8.19": "none",
+        "9.6": "none"
+      },
+      "name": "Not supported",
+      "where": [],
+      "summary": "No SQL quantified `ANY`/`ALL` subquery rewrites.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.exists-limit",
+      "support": {
+        "8.19": "none",
+        "9.6": "none"
+      },
+      "name": "Not supported",
+      "where": [],
+      "summary": "No `EXISTS` subquery support.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "subq.count-gt-zero-to-exists",
+      "support": {
+        "8.19": "none",
+        "9.6": "none"
+      },
+      "name": "Not supported",
+      "where": [],
+      "summary": "No `COUNT(*) > 0` subquery to `EXISTS` rewrite.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.view",
+      "support": {
+        "8.19": "partial",
+        "9.6": "partial"
+      },
+      "name": "ES SQL derived-table / subselect flattening & ES|QL pipeline composition",
+      "where": [
+        "x-pack/plugin/sql/src/main/java/org/elasticsearch/xpack/sql/optimizer/Optimizer.java:CombineProjections"
+      ],
+      "summary": "ES SQL flattens simple derived-table projections/filters where supported; ES|QL is natively a flat pipeline (with `FORK`/`MERGE` in 9.6) without SQL `CREATE VIEW`.",
+      "conditions": "Limited to supported ES SQL subselect patterns.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.cte-inline",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "Neither ES|QL nor ES SQL supports SQL `WITH` CTEs.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "merge.setop-flatten",
+      "support": {
+        "8.19": "none",
+        "9.6": "partial"
+      },
+      "name": "AlignMergeBranches / PruneEmptyMergeBranches",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/AlignMergeBranches.java:AlignMergeBranches",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PruneEmptyMergeBranches.java:PruneEmptyMergeBranches"
+      ],
+      "summary": "In 9.6, `AlignMergeBranches` aligns branch schemas for `MergePlan`/`FORK` and `PruneEmptyMergeBranches` collapses single-branch or empty merges.",
+      "conditions": "Applies to ES|QL 9.6 `FORK`/`MERGE` plans.",
+      "default": "always",
+      "notes": "Added in 9.6.",
+      "verified": true
+    },
+    {
+      "id": "merge.cte-reuse",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "No SQL `WITH` CTE materialization/reuse.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.elim-fk",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "Elasticsearch has no foreign-key constraints.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.elim-outer-unique",
+      "support": {
+        "8.19": "partial",
+        "9.6": "partial"
+      },
+      "name": "PruneLeftJoinOnNullMatchingField / PruneInlineJoinOnEmptyRightSide",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/local/PruneLeftJoinOnNullMatchingField.java:PruneLeftJoinOnNullMatchingField",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/PruneInlineJoinOnEmptyRightSide.java:PruneInlineJoinOnEmptyRightSide"
+      ],
+      "summary": "Eliminates a `LOOKUP JOIN` / `ENRICH` left join when the left matching field is provably NULL on a shard (`PruneLeftJoinOnNullMatchingField`), and eliminates `InlineJoin` when the right side is empty (`PruneInlineJoinOnEmptyRightSide` in 9.6); no general uniqueness-based left join removal.",
+      "conditions": "Fires locally on data nodes via shard SearchStats or when right-side plan folds to empty.",
+      "default": "always",
+      "notes": "PruneInlineJoinOnEmptyRightSide added in 9.6.",
+      "verified": true
+    },
+    {
+      "id": "join.elim-self",
+      "support": {
+        "8.19": "none",
+        "9.6": "none"
+      },
+      "name": "Not supported",
+      "where": [],
+      "summary": "No self-join elimination (ES|QL only supports `LOOKUP JOIN`, `ENRICH`, and `INLINE STATS` joins, not general relational self-joins).",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.outer-to-inner",
+      "support": {
+        "8.19": "none",
+        "9.6": "none"
+      },
+      "name": "Not supported",
+      "where": [],
+      "summary": "ES|QL `LOOKUP JOIN` and `ENRICH` are always left outer joins; no outer-to-inner join conversion.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.full-to-left",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "No `FULL OUTER JOIN` in ES|QL or ES SQL.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.semi-reduce",
+      "support": {
+        "8.19": "none",
+        "9.6": "none"
+      },
+      "name": "Not supported",
+      "where": [],
+      "summary": "No general join-to-semijoin reduction.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.empty-prune",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "PropagateEmptyRelation / LocalPropagateEmptyRelation / PruneInlineJoinOnEmptyRightSide / PruneEmptyMergeBranches",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PropagateEmptyRelation.java:PropagateEmptyRelation",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/local/LocalPropagateEmptyRelation.java:LocalPropagateEmptyRelation",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/PruneInlineJoinOnEmptyRightSide.java:PruneInlineJoinOnEmptyRightSide",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PruneEmptyMergeBranches.java:PruneEmptyMergeBranches"
+      ],
+      "summary": "Propagates empty relations through joins (`LOOKUP JOIN`, `ENRICH`, `InlineJoin`), filters, projects, sorts, limits, and (in 9.6) `FORK`/`MERGE` branches to short-circuit execution without scanning.",
+      "conditions": "Runs globally and per-shard (using shard mappings/SearchStats).",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nFROM logs | WHERE false | LOOKUP JOIN hosts ON host.id\n-- after\nLocalRelation (empty)"
+    },
+    {
+      "id": "join.cross-to-inner",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "Neither ES|QL nor ES SQL supports general Cartesian cross joins.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "join.redundant-distinct",
+      "support": {
+        "8.19": "none",
+        "9.6": "none"
+      },
+      "name": "Not supported",
+      "where": [],
+      "summary": "No uniqueness-based DISTINCT elimination around joins.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.dp",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "Elasticsearch has no general multi-way relational join optimizer (no DP join enumeration).",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.greedy",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "No multi-way join ordering; ES|QL `LOOKUP JOIN` / `ENRICH` execute in pipeline order.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.genetic",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "No genetic/randomized join ordering.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.outer-reorder",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "No outer-join associativity reordering.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.bushy",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "No bushy join tree enumeration.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.cardinality",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "No cardinality-based join order selection.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "order.hints",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "No join-order hints (pipeline order is explicit).",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.join-algo",
+      "support": {
+        "8.19": "partial",
+        "9.6": "partial"
+      },
+      "name": "LookupJoinExec / LuceneBulkLookup / EnrichExec / InlineJoin",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/local/LuceneBulkLookup.java:LuceneBulkLookup",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/LookupPhysicalPlanOptimizer.java:LookupPhysicalPlanOptimizer"
+      ],
+      "summary": "ES|QL chooses between `Enrich` (index-backed enrich lookup), `LookupJoin` (batched Lucene query lookup or `LuceneBulkLookup` direct keyword terms lookup in 9.6), and `InlineJoin` (hash join for `INLINE STATS`), rather than general hash/merge/NLJ costing.",
+      "conditions": "LuceneBulkLookup fires in 9.6 for single-keyword equality `LOOKUP JOIN` without extra filters.",
+      "default": "always",
+      "notes": "9.6 adds LookupPhysicalPlanOptimizer and LuceneBulkLookup.",
+      "verified": true,
+      "example": "-- ES|QL 9.6 LookupPhysicalPlanOptimizer\nParameterizedQueryExec(ON host == host) -> BulkLookupMvFilterExec + LuceneBulkLookup"
+    },
+    {
+      "id": "phys.build-side",
+      "support": {
+        "8.19": "none",
+        "9.6": "none"
+      },
+      "name": "Not supported",
+      "where": [],
+      "summary": "No cost-based hash join build-side swapping (`LOOKUP JOIN` always probes the lookup index from the left stream).",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.right-semi-join",
+      "support": {
+        "8.19": "none",
+        "9.6": "none"
+      },
+      "name": "Not supported",
+      "where": [],
+      "summary": "No Right Semi Join operator.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.runtime-filter",
+      "support": {
+        "8.19": "none",
+        "9.6": "partial"
+      },
+      "name": "AddTopNPreFilterToAggregate / LuceneMinCompetitiveTimestampTopN",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/AddTopNPreFilterToAggregate.java:AddTopNPreFilterToAggregate",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/planner/LuceneMinCompetitiveTimestampTopN.java:LuceneMinCompetitiveTimestampTopN"
+      ],
+      "summary": "No join Bloom runtime filters, but 9.6 introduces dynamic runtime threshold pushdown: `LuceneMinCompetitiveTimestampTopN` feeds the global Top-K competitive timestamp bound back into `LuceneSourceOperator`, and `AddTopNPreFilterToAggregate` dynamically filters rows before `Aggregate`.",
+      "conditions": "Applies to `SORT @timestamp DESC | LIMIT N` and `STATS ... BY k | SORT k | LIMIT N` in 9.6.",
+      "default": "always",
+      "notes": "Added in 9.6.",
+      "verified": true
+    },
+    {
+      "id": "phys.partitionwise",
+      "support": {
+        "8.19": "partial",
+        "9.6": "partial"
+      },
+      "name": "Shard-local ES|QL FragmentExec / TSDB _tsid routing",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/planner/ExchangeLayout.java:ExchangeLayout",
+        "server/src/main/java/org/elasticsearch/index/IndexMode.java:TIME_SERIES"
+      ],
+      "summary": "ES|QL pushes partial aggregation, filtering, and Top-N into shard-local `FragmentExec`s; TSDB indices route all documents for a time-series (`_tsid`) to the same shard, enabling shard-local time-series aggregation without cross-shard series shuffling.",
+      "conditions": "Shard-local execution is automatic for all ES|QL queries; TSDB routing applies to `index.mode=time_series`.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.bka-mrr",
+      "support": {
+        "8.19": "partial",
+        "9.6": "full"
+      },
+      "name": "Batched LookupJoin / LuceneBulkLookup / Enrich batching",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/local/LuceneBulkLookup.java:LuceneBulkLookup",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/LookupPhysicalPlanOptimizer.java:LookupPhysicalPlanOptimizer"
+      ],
+      "summary": "Batches lookup keys per `Page` (block) in `ENRICH` (8.19/9.6) and `LOOKUP JOIN` (9.6), executing either batched Lucene queries or `LuceneBulkLookup` sorted terms-dict lookups instead of row-by-row probes.",
+      "conditions": "Always used for `ENRICH` and `LOOKUP JOIN`.",
+      "default": "always",
+      "notes": "9.6 adds full LookupJoin batching and LuceneBulkLookup.",
+      "verified": true
+    },
+    {
+      "id": "phys.memoize",
+      "support": {
+        "8.19": "none",
+        "9.6": "none"
+      },
+      "name": "Not supported",
+      "where": [],
+      "summary": "No per-operator parameterized inner-side `Memoize` cache (relies on page-level batching and Lucene/OS caches).",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.memoize-antijoin",
+      "support": {
+        "8.19": "none",
+        "9.6": "none"
+      },
+      "name": "Not supported",
+      "where": [],
+      "summary": "No Memoize caching for anti-joins.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.parallel",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "Multi-shard distributed search / ES|QL DriverScheduler + ExchangeExec / Concurrent Segment Search",
+      "where": [
+        "x-pack/plugin/esql/compute/src/main/java/org/elasticsearch/compute/operator/DriverScheduler.java:DriverScheduler",
+        "x-pack/plugin/esql/compute/src/main/java/org/elasticsearch/compute/operator/exchange/ExchangeSourceOperator.java:ExchangeSourceOperator",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/planner/PlanConcurrencyCalculator.java:PlanConcurrencyCalculator",
+        "server/src/main/java/org/elasticsearch/search/SearchService.java:SearchService"
+      ],
+      "summary": "Distributes queries across all shards in parallel, executes intra-shard concurrent segment search (enabled by default in 8.19/9.6), and runs ES|QL pipelines via morsel/page-driven multi-driver `DriverScheduler` with `LocalExchange` and remote `ExchangeExec`.",
+      "conditions": "Automatic across shards and segments; concurrency tuned by `PlanConcurrencyCalculator`.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.adaptive",
+      "support": {
+        "8.19": "partial",
+        "9.6": "partial"
+      },
+      "name": "IndexOrDocValuesQuery / PostFilterKnnQuery / Adaptive shard routing",
+      "where": [
+        "server/src/main/java/org/elasticsearch/index/mapper/vectors/DenseVectorFieldMapper.java:POST_FILTER_SELECTIVITY_THRESHOLD",
+        "server/src/main/java/org/elasticsearch/index/mapper/DateFieldMapper.java:DateFieldMapper"
+      ],
+      "summary": "No general mid-query plan re-optimization, but Lucene `IndexOrDocValuesQuery` adaptively picks index vs. doc-values per segment, and 9.6 `PostFilterKnnQuery` adaptively switches between pre-filter and post-filter (with retry) based on filter selectivity.",
+      "conditions": "Per-segment adaptive execution in Lucene and kNN.",
+      "default": "always",
+      "notes": "PostFilterKnnQuery selectivity threshold added in 9.6.",
+      "verified": true
+    },
+    {
+      "id": "phys.vectorize",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "ES|QL Vectorized Block/Page Engine + Generated Evaluators + ConstantMethodResultSpecializer",
+      "where": [
+        "x-pack/plugin/esql/compute/src/main/java/org/elasticsearch/compute/data/Page.java:Page",
+        "x-pack/plugin/esql/compute/src/main/java/org/elasticsearch/compute/data/Block.java:Block",
+        "x-pack/plugin/esql/compute/src/main/java/org/elasticsearch/compute/operator/ConstantMethodResultSpecializer.java:ConstantMethodResultSpecializer"
+      ],
+      "summary": "ES|QL executes operators over columnar `Page`s of typed `Block`s (`LongArrayBlock`, `DoubleArrayBlock`, `BytesRefArrayBlock`, `OrdinalBytesRefBlock`, `ArrowBufBlock`) with code-generated primitive evaluators; 9.6 adds `ConstantMethodResultSpecializer` for runtime bytecode specialization.",
+      "conditions": "Always used for ES|QL compute pipelines.",
+      "default": "always",
+      "notes": "ConstantMethodResultSpecializer and ArrowBufBlocks added in 9.6.",
+      "verified": true
+    },
+    {
+      "id": "phys.factorized-rows",
+      "support": {
+        "8.19": "none",
+        "9.6": "none"
+      },
+      "name": "Not supported",
+      "where": [],
+      "summary": "No factorized join output representation.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "phys.distribution",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "ExchangeLayout / DefaultLayout / LocalExchange / ExchangeExec",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/planner/ExchangeLayout.java:ExchangeLayout",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/planner/DefaultLayout.java:DefaultLayout",
+        "x-pack/plugin/esql/compute/src/main/java/org/elasticsearch/compute/operator/exchange/LocalExchange.java:LocalExchange",
+        "x-pack/plugin/esql/compute/src/main/java/org/elasticsearch/compute/operator/exchange/BatchSortedExchangeSource.java:BatchSortedExchangeSource"
+      ],
+      "summary": "Places `ExchangeExec` / `FragmentExec` boundaries to push maximum work to data nodes before shipping compact intermediate states (partial aggregates, Top-N hits, pruned columns) to the coordinator; 9.6 adds `BatchSortedExchangeSource` for sorted merge exchanges.",
+      "conditions": "Planned by `ExchangeLayout` during logical-to-physical mapping.",
+      "default": "always",
+      "notes": "BatchSortedExchangeSource added in 9.6.",
+      "verified": true
+    },
+    {
+      "id": "agg.eager",
+      "support": {
+        "8.19": "none",
+        "9.6": "none"
+      },
+      "name": "Not supported",
+      "where": [],
+      "summary": "No eager aggregate pushdown below general joins (ES|QL `LOOKUP JOIN`/`ENRICH` run in pipeline order; `STATS` before `LOOKUP JOIN` is written explicitly).",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.pullup",
+      "support": {
+        "8.19": "none",
+        "9.6": "none"
+      },
+      "name": "Not supported",
+      "where": [],
+      "summary": "No aggregate pull-up above joins.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.two-phase",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "Two-Phase (INITIAL / INTERMEDIATE / FINAL) Distributed Aggregation",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/planner/AggregateMapper.java:AggregateMapper",
+        "x-pack/plugin/esql/compute/src/main/java/org/elasticsearch/compute/operator/AggregationOperator.java:AggregationOperator",
+        "server/src/main/java/org/elasticsearch/search/aggregations/Aggregator.java:Aggregator"
+      ],
+      "summary": "Both Search DSL aggregations (shard-level reduce -> coordinator final reduce) and ES|QL `STATS` (`AggregatorMode.INITIAL` on data nodes -> `INTERMEDIATE` -> `FINAL` on coordinator) execute two-phase/three-phase partial-final aggregation.",
+      "conditions": "Automatic for all distributed aggregations and ES|QL `STATS`.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- ES|QL distributed plan\nAggregateExec[FINAL] -> ExchangeExec -> FragmentExec(AggregateExec[INITIAL] -> EsQueryExec)"
+    },
+    {
+      "id": "agg.distinct-split",
+      "support": {
+        "8.19": "none",
+        "9.6": "none"
+      },
+      "name": "Not supported",
+      "where": [],
+      "summary": "ES|QL `COUNT_DISTINCT` uses HyperLogLog++ (`HyperLogLogPlusPlus`) sketches merged across shards rather than partial-final distinct-key skew splitting.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-reduce",
+      "support": {
+        "8.19": "none",
+        "9.6": "partial"
+      },
+      "name": "PruneRedundantAggregateGroupings",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PruneRedundantAggregateGroupings.java:PruneRedundantAggregateGroupings",
+        "x-pack/plugin/sql/src/main/java/org/elasticsearch/xpack/sql/optimizer/Optimizer.java:PruneDuplicatesInGroupBy"
+      ],
+      "summary": "Removes duplicate and redundant grouping expressions in `STATS ... BY` (9.6 `PruneRedundantAggregateGroupings`) and ES SQL (`PruneDuplicatesInGroupBy`); no general SQL primary-key FD reduction.",
+      "conditions": "PruneRedundantAggregateGroupings added in 9.6.",
+      "default": "always",
+      "notes": "PruneRedundantAggregateGroupings added in 9.6.",
+      "verified": true,
+      "example": "-- before (9.6)\nSTATS COUNT(*) BY host, host\n-- after\nSTATS COUNT(*) BY host"
+    },
+    {
+      "id": "agg.groupby-elim",
+      "support": {
+        "8.19": "none",
+        "9.6": "none"
+      },
+      "name": "Not supported",
+      "where": [],
+      "summary": "No uniqueness-based full `GROUP BY` elimination.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.minmax-index",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "MinAggregator / MaxAggregator (BKD PointValues) + PushStatsToSource + ParquetCountOnlyIterator",
+      "where": [
+        "server/src/main/java/org/elasticsearch/search/aggregations/metrics/MinAggregator.java:getLeafCollector",
+        "server/src/main/java/org/elasticsearch/search/aggregations/metrics/MaxAggregator.java:getLeafCollector",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/local/PushStatsToSource.java:PushStatsToSource",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/local/PushStatsToExternalSource.java:PushStatsToExternalSource"
+      ],
+      "summary": "Core Search DSL `min`/`max` aggregators read `PointValues.getMinPackedValue()`/`getMaxPackedValue()` directly from Lucene's BKD tree when there are no deletions and the query is `match_all`; ES|QL pushes `COUNT(*)`/`COUNT(field)` into `EsStatsQueryExec` (`PushStatsToSource`) and pushes `COUNT`/`MIN`/`MAX` into Parquet/ORC metadata in 9.6 (`PushStatsToExternalSource`).",
+      "conditions": "BKD min/max requires single-valued numeric/date field, match_all query, and no deleted docs (or intersects live docs).",
+      "default": "always",
+      "notes": "9.6 adds PushStatsToExternalSource and ExternalSourceAggregatePushdown for Parquet/ORC/Iceberg.",
+      "verified": true,
+      "example": "-- ES|QL\nFROM logs | STATS c = COUNT(*)\n-- physical plan\nEsStatsQueryExec[COUNT]  (reads Lucene segment numDocs, 0 doc-values scanned)"
+    },
+    {
+      "id": "agg.reuse",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "DeduplicateAggs / ReplaceAggsWithStats / ReplaceAggsWithExtendedStats",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/DeduplicateAggs.java:DeduplicateAggs",
+        "x-pack/plugin/sql/src/main/java/org/elasticsearch/xpack/sql/optimizer/Optimizer.java:ReplaceAggsWithStats",
+        "x-pack/plugin/sql/src/main/java/org/elasticsearch/xpack/sql/optimizer/Optimizer.java:ReplaceAggsWithExtendedStats"
+      ],
+      "summary": "ES|QL `DeduplicateAggs` merges semantically identical aggregate calls (after constant folding); ES SQL merges `MIN`/`MAX`/`SUM`/`AVG`/`COUNT` on the same field into a single Elasticsearch `stats` or `extended_stats` aggregation.",
+      "conditions": "Runs in fixpoint loop after `ConstantFolding`.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before (ES|QL)\nSTATS a = COUNT_DISTINCT(user, 9+1), b = COUNT_DISTINCT(user, 10)\n-- after\nSingle COUNT_DISTINCT(user, 10) computed once"
+    },
+    {
+      "id": "agg.distinct-to-groupby",
+      "support": {
+        "8.19": "partial",
+        "9.6": "partial"
+      },
+      "name": "Dedup / DistinctByOperator / ES SQL DISTINCT -> composite/terms agg",
+      "where": [
+        "x-pack/plugin/esql/compute/src/main/java/org/elasticsearch/compute/operator/DistinctByOperator.java:DistinctByOperator",
+        "x-pack/plugin/sql/src/main/java/org/elasticsearch/xpack/sql/optimizer/Optimizer.java:Optimizer"
+      ],
+      "summary": "ES SQL translates `SELECT DISTINCT` into `terms`/`composite` aggregations; ES|QL 9.6 adds `DEDUP` (`DistinctByOperator`) rather than SQL `SELECT DISTINCT`.",
+      "conditions": "Applies to ES SQL `DISTINCT` and ES|QL 9.6 `DEDUP`.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.grouping-sets",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "Neither ES|QL nor ES SQL supports `GROUPING SETS` / `ROLLUP` / `CUBE`.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.filter-extract",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "SubstituteFilteredExpression / ExtractAggregateCommonFilter / ReplaceStatsFilteredOrNullAggWithEval",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/SubstituteFilteredExpression.java:SubstituteFilteredExpression",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/ExtractAggregateCommonFilter.java:ExtractAggregateCommonFilter",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/ReplaceStatsFilteredOrNullAggWithEval.java:ReplaceStatsFilteredOrNullAggWithEval"
+      ],
+      "summary": "Lowers ES|QL `STATS agg(x) WHERE cond` filtered aggregates, extracts a common filter shared by all aggregates into a pre-aggregation `Filter` (`ExtractAggregateCommonFilter`), and folds filtered aggregates with always-false/null filters to literals (`ReplaceStatsFilteredOrNullAggWithEval`).",
+      "conditions": "Applies to ES|QL filtered `STATS` expressions.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nSTATS errors = COUNT(*) WHERE status >= 500, total = COUNT(*)\n-- after\nConditional per-aggregate filter evaluated in single pass"
+    },
+    {
+      "id": "agg.streaming",
+      "support": {
+        "8.19": "partial",
+        "9.6": "partial"
+      },
+      "name": "CompositeAggregator / TimeSeriesAggregateExec",
+      "where": [
+        "server/src/main/java/org/elasticsearch/search/aggregations/bucket/composite/CompositeAggregator.java:CompositeAggregator",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/local/ExtractDimensionFieldsAfterAggregation.java:ExtractDimensionFieldsAfterAggregation"
+      ],
+      "summary": "Search DSL `composite` aggregation exploits index sort order for early termination when sort order matches; ES|QL 9.6 `TimeSeriesAggregateExec` exploits TSDB `_tsid` + `@timestamp` index sorting for streaming per-series aggregation.",
+      "conditions": "Requires matching index sort order (or `index.mode=time_series`).",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.groupby-reorder",
+      "support": {
+        "8.19": "none",
+        "9.6": "none"
+      },
+      "name": "Not supported",
+      "where": [],
+      "summary": "No automatic `GROUP BY` key reordering to match `ORDER BY` or index sort order.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.distinct-reorder",
+      "support": {
+        "8.19": "none",
+        "9.6": "none"
+      },
+      "name": "Not supported",
+      "where": [],
+      "summary": "No `SELECT DISTINCT` key reordering.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "agg.const-keys",
+      "support": {
+        "8.19": "partial",
+        "9.6": "full"
+      },
+      "name": "PruneRedundantAggregateGroupings / PruneLiteralsInGroupBy / ReplaceFieldWithConstantOrNull",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PruneRedundantAggregateGroupings.java:PruneRedundantAggregateGroupings",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/local/ReplaceFieldWithConstantOrNull.java:ReplaceFieldWithConstantOrNull",
+        "x-pack/plugin/sql/src/main/java/org/elasticsearch/xpack/sql/optimizer/Optimizer.java:PruneLiteralsInGroupBy"
+      ],
+      "summary": "ES SQL removes constant literals from `GROUP BY` (`PruneLiteralsInGroupBy`); ES|QL 9.6 removes redundant/constant grouping keys via `PruneRedundantAggregateGroupings` (including shard-constant fields folded by `ReplaceFieldWithConstantOrNull`).",
+      "conditions": "Runs globally and on data nodes.",
+      "default": "always",
+      "notes": "PruneRedundantAggregateGroupings added in 9.6.",
+      "verified": true
+    },
+    {
+      "id": "sort.elim",
+      "support": {
+        "8.19": "partial",
+        "9.6": "partial"
+      },
+      "name": "PruneRedundantOrderBy / PruneRedundantSortClauses / IndexSort Early Termination",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PruneRedundantOrderBy.java:PruneRedundantOrderBy",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PruneRedundantSortClauses.java:PruneRedundantSortClauses",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PushDownAndCombineOrderBy.java:PushDownAndCombineOrderBy",
+        "server/src/main/java/org/elasticsearch/search/query/QueryPhase.java:canEarlyTerminate"
+      ],
+      "summary": "Drops superseded `SORT` operators (`SORT a | SORT b` -> `SORT b`), drops `SORT` before sort-agnostic operators (`STATS`), removes duplicate sort clauses, and skips full sorting in Lucene when `index.sort` matches the requested sort.",
+      "conditions": "Applies in ES|QL logical optimizer and Lucene `TopFieldCollector`.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- before\nFROM logs | SORT host | STATS COUNT(*) BY status\n-- after\nFROM logs | STATS COUNT(*) BY status  (OrderBy pruned)"
+    },
+    {
+      "id": "sort.limit-pushdown",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "PushDownAndCombineLimits / PushLimitToSource / PushLimitToKnn / PushDownLimitAndOrderByIntoMergePlan / PushDownFilterAndLimitIntoUnionAll",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PushDownAndCombineLimits.java:PushDownAndCombineLimits",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/local/PushLimitToSource.java:PushLimitToSource",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/local/PushLimitToExternalSource.java:PushLimitToExternalSource",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PushLimitToKnn.java:PushLimitToKnn",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PushDownLimitAndOrderByIntoMergePlan.java:PushDownLimitAndOrderByIntoMergePlan",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PushDownFilterAndLimitIntoUnionAll.java:PushDownFilterAndLimitIntoUnionAll",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/HoistRemoteEnrichLimit.java:HoistRemoteEnrichLimit"
+      ],
+      "summary": "Combines adjacent `LIMIT`s (`min(n1, n2)`), pushes `LIMIT` past `Project`/`Eval`/`Enrich` and into `EsQueryExec` (stopping Lucene collection early); 9.6 adds pushdown into `KNN`, `UnionAll`, `MergePlan`/`FORK`, and external Parquet/ORC sources.",
+      "conditions": "Pushes through 1-to-1 row-preserving operators and into leaf sources.",
+      "default": "always",
+      "notes": "9.6 adds PushLimitToKnn, PushLimitToExternalSource, PushDownLimitAndOrderByIntoMergePlan, PushDownFilterAndLimitIntoUnionAll, HoistRemoteEnrichLimit.",
+      "verified": true,
+      "example": "-- before (9.6)\nFROM logs | EVAL x = a + 1 | LIMIT 100 | LIMIT 10\n-- after\nEsQueryExec(limit=10) | EVAL x = a + 1"
+    },
+    {
+      "id": "sort.topn",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "ReplaceLimitAndSortAsTopN / PushTopNToSource / PushTopNIntoExternalSource / CombineLimitTopN",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/ReplaceLimitAndSortAsTopN.java:ReplaceLimitAndSortAsTopN",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/CombineLimitTopN.java:CombineLimitTopN",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/local/PushTopNToSource.java:PushTopNToSource",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/local/PushTopNIntoExternalSource.java:PushTopNIntoExternalSource",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/AddTopNPreFilterToAggregate.java:AddTopNPreFilterToAggregate"
+      ],
+      "summary": "Fuses `OrderBy` + `Limit` into `TopN` (heap-based `TopNOperator`), pushes `TopN` directly into Lucene `EsQueryExec` (including `ST_DISTANCE` geo-distance sorts!) and external Parquet/ORC sources (9.6), and shares competitive Top-K bounds across drivers (`LuceneMinCompetitiveTimestampTopN`).",
+      "conditions": "Runs in `LogicalPlanOptimizer.cleanup()` and `LocalPhysicalPlanOptimizer`.",
+      "default": "always",
+      "notes": "9.6 adds CombineLimitTopN, PushTopNIntoExternalSource, HoistRemoteEnrichTopN, and LuceneMinCompetitiveTimestampTopN.",
+      "verified": true,
+      "example": "-- before\nFROM logs | SORT @timestamp DESC | LIMIT 20\n-- after\nEsQueryExec(sort=@timestamp DESC, limit=20) + TopNOperator (merge)"
+    },
+    {
+      "id": "sort.incremental",
+      "support": {
+        "8.19": "none",
+        "9.6": "none"
+      },
+      "name": "Not supported",
+      "where": [],
+      "summary": "No incremental/partial sort operator exploiting a presorted key prefix.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.subquery-drop",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "PruneRedundantOrderBy / PruneOrderByForImplicitGrouping",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PruneRedundantOrderBy.java:PruneRedundantOrderBy",
+        "x-pack/plugin/sql/src/main/java/org/elasticsearch/xpack/sql/optimizer/Optimizer.java:PruneOrderByForImplicitGrouping"
+      ],
+      "summary": "Drops `OrderBy` below sort-agnostic operators (`Aggregate`, `TopN`, another `OrderBy`) in ES|QL and drops meaningless `ORDER BY` on implicit single-row aggregates in ES SQL.",
+      "conditions": "Fires whenever the parent operator is `SortAgnostic`.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "sort.key-reduce",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "PruneConstantSortKeysFromOrderBy / PruneRedundantSortClauses / PruneLiteralsInLimitBy",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PruneConstantSortKeysFromOrderBy.java:PruneConstantSortKeysFromOrderBy",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PruneRedundantSortClauses.java:PruneRedundantSortClauses",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PruneLiteralsInLimitBy.java:PruneLiteralsInLimitBy"
+      ],
+      "summary": "Removes constant/literal sort keys (`PruneConstantSortKeysFromOrderBy`, named `PruneLiteralsInOrderBy` in 8.19) and duplicate sort keys (`SORT a ASC, a DESC` -> `SORT a ASC`).",
+      "conditions": "Runs in `LogicalPlanOptimizer.operators()`.",
+      "default": "always",
+      "notes": "Renamed from PruneLiteralsInOrderBy (8.19) to PruneConstantSortKeysFromOrderBy (9.6); 9.6 adds PruneLiteralsInLimitBy.",
+      "verified": true,
+      "example": "-- before\nFROM logs | SORT 1, host ASC, host DESC\n-- after\nFROM logs | SORT host ASC"
+    },
+    {
+      "id": "setop.union-distinct",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "ES|QL 9.6 supports `FORK`/`MERGE` and `UnionAll` (bag union) without SQL `UNION` (distinct).",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.intersect-except-join",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "No SQL `INTERSECT` or `EXCEPT` set operations.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "setop.merge",
+      "support": {
+        "8.19": "none",
+        "9.6": "partial"
+      },
+      "name": "AlignMergeBranches / PruneEmptyMergeBranches",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/AlignMergeBranches.java:AlignMergeBranches",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PruneEmptyMergeBranches.java:PruneEmptyMergeBranches"
+      ],
+      "summary": "In 9.6, aligns and simplifies `MergePlan` branches and eliminates empty branches; does not pull common filters out of `UnionAll`.",
+      "conditions": "Applies to ES|QL 9.6 `FORK`/`MERGE`.",
+      "default": "always",
+      "notes": "Added in 9.6.",
+      "verified": true
+    },
+    {
+      "id": "setop.agg-pushdown",
+      "support": {
+        "8.19": "none",
+        "9.6": "full"
+      },
+      "name": "PushAggregateThroughUnionAll / PushDownFilterAndLimitIntoUnionAll / PushDownLimitAndOrderByIntoMergePlan",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PushAggregateThroughUnionAll.java:PushAggregateThroughUnionAll",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PushDownFilterAndLimitIntoUnionAll.java:PushDownFilterAndLimitIntoUnionAll",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PushDownLimitAndOrderByIntoMergePlan.java:PushDownLimitAndOrderByIntoMergePlan"
+      ],
+      "summary": "In 9.6, pushes `Aggregate` (`STATS`), `Filter`, `Limit`, and `OrderBy` down into `UnionAll` and `MergePlan` branches so each branch/source executes partial aggregation and Top-N independently.",
+      "conditions": "Applies to leaf `UnionAll` and `MergePlan` in ES|QL 9.6.",
+      "default": "always",
+      "notes": "Added in 9.6.",
+      "verified": true,
+      "example": "-- before (9.6)\nUnionAll(src1, src2) | STATS COUNT(*) BY host\n-- after\nAggregate[FINAL] -> UnionAll(Aggregate[INITIAL](src1), Aggregate[INITIAL](src2))"
+    },
+    {
+      "id": "win.merge",
+      "support": {
+        "8.19": "none",
+        "9.6": "partial"
+      },
+      "name": "InsertPartialWindowAggregates (sibling sharing)",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/InsertPartialWindowAggregates.java:InsertPartialWindowAggregates"
+      ],
+      "summary": "No general SQL `OVER (...)` window merging, but 9.6 `InsertPartialWindowAggregates` shares partial-bucket `WindowFilter` siblings across time-series rolling window aggregates with the same remainder over the same input.",
+      "conditions": "Applies to ES|QL 9.6 `TimeSeriesAggregate`.",
+      "default": "always",
+      "notes": "Added in 9.6.",
+      "verified": true
+    },
+    {
+      "id": "win.topn",
+      "support": {
+        "8.19": "none",
+        "9.6": "full"
+      },
+      "name": "PushDownAndCombineLimitBy / ReplaceLimitByExpressionWithEval / TopNBy / GroupedLimitOperator",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PushDownAndCombineLimitBy.java:PushDownAndCombineLimitBy",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/ReplaceLimitByExpressionWithEval.java:ReplaceLimitByExpressionWithEval",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PruneLiteralsInLimitBy.java:PruneLiteralsInLimitBy",
+        "x-pack/plugin/esql/compute/src/main/java/org/elasticsearch/compute/operator/GroupedLimitOperator.java:GroupedLimitOperator"
+      ],
+      "summary": "ES|QL 9.6 provides native per-group Top-N (`TOP_N_BY` / `LIMIT_BY` -> `GroupedLimitOperator` / `TopNBy`) with pushdown and literal-key pruning, equivalent to `ROW_NUMBER() OVER (PARTITION BY ... ORDER BY ...) <= N`.",
+      "conditions": "Applies to ES|QL 9.6 `LIMIT BY` / `TOP_N_BY`.",
+      "default": "always",
+      "notes": "Added in 9.6.",
+      "verified": true,
+      "example": "-- ES|QL 9.6\nFROM logs | SORT latency DESC | LIMIT 5 BY service\n-- executes via GroupedLimitOperator (bounded heap per service)"
+    },
+    {
+      "id": "win.to-agg",
+      "support": {
+        "8.19": "none",
+        "9.6": "none"
+      },
+      "name": "Not supported",
+      "where": [],
+      "summary": "No SQL window-to-aggregate+join rewrite.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "win.prune",
+      "support": {
+        "8.19": "none",
+        "9.6": "none"
+      },
+      "name": "Not supported",
+      "where": [],
+      "summary": "No general SQL window pruning.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.index-scan",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "Lucene Inverted Index / BKD Point Tree / Terms Dictionary",
+      "where": [
+        "server/src/main/java/org/elasticsearch/index/mapper/KeywordFieldMapper.java:KeywordFieldMapper",
+        "server/src/main/java/org/elasticsearch/index/mapper/NumberFieldMapper.java:NumberFieldMapper",
+        "server/src/main/java/org/elasticsearch/index/mapper/DateFieldMapper.java:DateFieldMapper",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/local/PushFiltersToSource.java:PushFiltersToSource"
+      ],
+      "summary": "Every indexed field in Elasticsearch maintains Lucene inverted indexes (keywords/text) or BKD point trees (numerics/dates/IPs/geo); both Search DSL and ES|QL `PushFiltersToSource` use index seeks automatically.",
+      "conditions": "Requires `index: true` (default) on field mapping.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.index-only",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "Doc-Values-Only Scan & Synthetic _source / EsStatsQueryExec",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/local/InsertFieldExtraction.java:InsertFieldExtraction",
+        "server/src/main/java/org/elasticsearch/index/mapper/SourceFieldMapper.java:Mode"
+      ],
+      "summary": "ES|QL and Search DSL aggregations read directly from columnar Lucene doc values without touching `_source` stored fields; `EsStatsQueryExec` answers `COUNT(*)` from index metadata alone.",
+      "conditions": "Applies when all referenced fields have `doc_values: true` (default for non-text fields).",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.bitmap",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "Lucene ConjunctionDISI / DisjunctionDISI / RoaringDocIdSet Query Cache",
+      "where": [
+        "server/src/main/java/org/elasticsearch/indices/IndicesQueryCache.java:IndicesQueryCache",
+        "server/src/main/java/org/elasticsearch/index/query/BoolQueryBuilder.java:doToQuery"
+      ],
+      "summary": "Lucene intersects and unions posting lists and cached `RoaringDocIdSet` bitsets across multiple field indexes (`MUST`/`FILTER`/`SHOULD`) natively in every `bool` query.",
+      "conditions": "Automatic for all multi-clause Lucene queries; frequently reused filters are cached as Roaring bitsets in `IndicesQueryCache`.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.skip-scan",
+      "support": {
+        "8.19": "none",
+        "9.6": "none"
+      },
+      "name": "Not supported",
+      "where": [],
+      "summary": "Lucene uses per-column inverted/BKD indexes rather than composite B-tree skip scans.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.icp",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "PushFiltersToSource / TwoPhaseIterator / IndexOrDocValuesQuery",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/local/PushFiltersToSource.java:PushFiltersToSource",
+        "server/src/main/java/org/elasticsearch/index/mapper/DateFieldMapper.java:DateFieldMapper"
+      ],
+      "summary": "Pushes filter predicates directly into Lucene segment readers and doc-values two-phase verification before row/block materialization or `_source` fetching.",
+      "conditions": "Automatic for all pushable predicates.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "access.partition-prune",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "CanMatchPreFilterSearchPhase / SelectSlicesFromFilter / Routing",
+      "where": [
+        "server/src/main/java/org/elasticsearch/action/search/CanMatchPreFilterSearchPhase.java:CanMatchPreFilterSearchPhase",
+        "server/src/main/java/org/elasticsearch/search/SearchService.java:canMatch",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/SelectSlicesFromFilter.java:SelectSlicesFromFilter"
+      ],
+      "summary": "Prunes non-matching shards/indices (e.g., time-based data streams) via `CanMatchPreFilterSearchPhase` using shard field min/max bounds (`can_match`), routes via `_routing`, and in 9.6 prunes shards/slices via `_slice` predicates (`SelectSlicesFromFilter`).",
+      "conditions": "CanMatchPreFilterSearchPhase triggers automatically when querying > `pre_filter_shard_size` (default 128) shards or on time-based indices.",
+      "default": "always",
+      "notes": "9.6 adds SelectSlicesFromFilter for `_slice` pruning.",
+      "verified": true,
+      "example": "-- ES|QL / Search DSL over 365 daily indices\nWHERE @timestamp >= \"2026-12-10\"\n-- CanMatchPreFilterSearchPhase skips 362 shards without running query phase"
+    },
+    {
+      "id": "access.zonemap",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "Lucene BKD Tree Min/Max + CanMatch Field Stats + Parquet ColumnIndexRowRangesComputer & SplitFilterClassifier",
+      "where": [
+        "server/src/main/java/org/elasticsearch/action/search/CanMatchPreFilterSearchPhase.java:CanMatchPreFilterSearchPhase",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/local/SplitFilterClassifier.java:SplitFilterClassifier",
+        "x-pack/plugin/esql-datasource-parquet/src/main/java/org/elasticsearch/xpack/esql/datasource/parquet/ColumnIndexRowRangesComputer.java:ColumnIndexRowRangesComputer"
+      ],
+      "summary": "Lucene BKD trees store min/max packed values per segment and internal block (pruning whole segments/blocks), `can_match` prunes shards via segment min/max stats, and 9.6 adds Parquet/ORC row-group & page-level min/max zone-map pruning (`SplitFilterClassifier`, `ColumnIndexRowRangesComputer`).",
+      "conditions": "Automatic for numeric/date/IP fields in Lucene and for Parquet/ORC external sources in 9.6.",
+      "default": "always",
+      "notes": "9.6 adds SplitFilterClassifier and Parquet ColumnIndexRowRangesComputer.",
+      "verified": true
+    },
+    {
+      "id": "access.sample",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "PushSampleToSource / ReplaceSampledStatsBySampleAndStats / SamplerAggregator",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/local/PushSampleToSource.java:PushSampleToSource",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PushDownAndCombineSample.java:PushDownAndCombineSample",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/ReplaceSampledStatsBySampleAndStats.java:ReplaceSampledStatsBySampleAndStats",
+        "server/src/main/java/org/elasticsearch/search/aggregations/bucket/sampler/SamplerAggregator.java:SamplerAggregator"
+      ],
+      "summary": "ES|QL supports `SAMPLE` pushed down to Lucene (`PushSampleToSource`), and 9.6 adds automatic approximate `STATS` via `ReplaceSampledStatsBySampleAndStats`; Search DSL supports `sampler` and `diversified_sampler` aggregations.",
+      "conditions": "Explicit via `SAMPLE` command or `approximate` pragma (9.6) / `sampler` agg.",
+      "default": "config: explicit SAMPLE / approximate pragma",
+      "notes": "9.6 adds ReplaceSampledStatsBySampleAndStats and ReplaceSampledStatsByExactStats.",
+      "verified": true,
+      "example": "-- ES|QL 9.6 approximate stats\nFROM logs | STATS AVG(latency) BY host  [approximate=true]\n-- rewritten to SampleExec + SampledAggregateExec"
+    },
+    {
+      "id": "mat.mv-rewrite",
+      "support": {
+        "8.19": "partial",
+        "9.6": "partial"
+      },
+      "name": "RollupRequestTranslator / Downsample (TSDB)",
+      "where": [
+        "x-pack/plugin/rollup/src/main/java/org/elasticsearch/xpack/rollup/RollupRequestTranslator.java:RollupRequestTranslator",
+        "x-pack/plugin/downsample/src/main/java/org/elasticsearch/xpack/downsample/DownsampleShardIndexer.java:DownsampleShardIndexer"
+      ],
+      "summary": "Supports querying downsampled TSDB indices (`aggregate_metric_double`) transparently alongside raw indices in date_histogram/metric aggregations, and legacy `_rollup_search` translation (`RollupRequestTranslator`), though not general SQL MV lattice rewriting.",
+      "conditions": "Downsampling requires `index.mode=time_series` and downsample ILM/API.",
+      "default": "config: downsample / rollup",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.subplan-reuse",
+      "support": {
+        "8.19": "none",
+        "9.6": "partial"
+      },
+      "name": "FORK / MergePlan",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PushDownFiltersIntoFork.java:PushDownFiltersIntoFork"
+      ],
+      "summary": "No automatic multi-query CSE, but ES|QL 9.6 `FORK` executes multiple analytical branches over a shared upstream pipeline/source.",
+      "conditions": "Explicit via `FORK` command in 9.6.",
+      "default": "always",
+      "notes": "Added in 9.6.",
+      "verified": true
+    },
+    {
+      "id": "mat.result-cache",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "IndicesRequestCache / IndicesQueryCache",
+      "where": [
+        "server/src/main/java/org/elasticsearch/indices/IndicesRequestCache.java:IndicesRequestCache",
+        "server/src/main/java/org/elasticsearch/indices/IndicesQueryCache.java:IndicesQueryCache"
+      ],
+      "summary": "Caches shard-level search/aggregation results for `size=0` queries in `IndicesRequestCache` (invalidated automatically on segment refresh) and caches frequent filter bitsets per segment in `IndicesQueryCache`.",
+      "conditions": "Enabled by default for `size=0` Search DSL queries (`index.requests.cache.enable: true`) and filter-context Lucene queries.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.plan-cache",
+      "support": {
+        "8.19": "none",
+        "9.6": "none"
+      },
+      "name": "Not supported",
+      "where": [],
+      "summary": "No prepared-statement query plan cache (ES|QL and Search DSL compile plans per request).",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "mat.partial",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "Batch/interactive search engine without continuous partial materialization.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.semi-naive",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "Elasticsearch does not support recursive CTEs or recursive queries.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.pred-pushdown",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "No recursive query support.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.magic-sets",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "No recursive query support.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.reach",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "No recursive query support.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.direction",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "No recursive query support.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.unroll",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "No recursive query support.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.cycle-elide",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "No recursive query support.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.using-key",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "No recursive query support.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.late-mat",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "No recursive query support.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "rec.distinct",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "No recursive query support.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.anchor",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "Elasticsearch is a search/columnar engine without a Cypher/Gremlin graph pattern planner (x-pack graph explore is statistical co-occurrence, not pattern matching).",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.expand-order",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "No graph pattern traversal planner.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.expand-into",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "No graph pattern traversal planner.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.varlength-prune",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "No graph pattern traversal planner.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.shortest-path",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "No graph pattern traversal planner.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.label-infer",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "No graph pattern traversal planner.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.rel-uniqueness",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "No graph pattern traversal planner.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.count-store",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "No graph pattern traversal planner.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.optional-elim",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "No graph pattern traversal planner.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.eager",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "No graph pattern traversal planner.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.triadic",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "No graph pattern traversal planner.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.filter-into-expand",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "No graph pattern traversal planner.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.matrix-traverse",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "No graph pattern traversal planner.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.or-leaf",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "No graph pattern traversal planner.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.cartesian-to-join",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "No graph pattern traversal planner.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.ordered",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "No graph pattern traversal planner.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "graph.cypher-to-sql",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "No graph pattern traversal planner.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.changelog-infer",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "Elasticsearch is a batch/interactive search & analytics engine, not a continuous streaming query processor.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.upsert-key",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "Not a streaming engine.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.minibatch",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "Not a streaming engine.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.local-global",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "Not a streaming engine (see agg.two-phase for batch distributed aggregation).",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.split-distinct",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "Not a streaming engine.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.window-agg",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "Not a streaming engine (see win.merge for batch time-series rolling windows in ES|QL 9.6).",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.window-join",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "Not a streaming engine.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.temporal-join",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "Not a streaming engine.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.dedup",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "Not a streaming engine (see agg.distinct-to-groupby for batch DEDUP in ES|QL 9.6).",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.topn",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "Not a streaming engine (see sort.topn).",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.watermark-pushdown",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "Not a streaming engine.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.state-ttl",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "Not a streaming engine.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.multi-join",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "Not a streaming engine.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.subplan-reuse",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "Not a streaming engine.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.async-lookup",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "Not a streaming engine (see phys.bka-mrr for batched ES|QL LOOKUP JOIN).",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "stream.incremental",
+      "support": {
+        "8.19": "n/a",
+        "9.6": "n/a"
+      },
+      "name": "N/A",
+      "where": [],
+      "summary": "Not a streaming engine.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.histograms",
+      "support": {
+        "8.19": "partial",
+        "9.6": "partial"
+      },
+      "name": "Lucene Segment Stats (docCount, BKD min/max, Terms docFreq) + SearchStats",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/LocalLogicalOptimizerContext.java:LocalLogicalOptimizerContext",
+        "server/src/main/java/org/elasticsearch/action/search/CanMatchPreFilterSearchPhase.java:CanMatchPreFilterSearchPhase"
+      ],
+      "summary": "Uses exact Lucene segment statistics (`numDocs`, `docCount`, BKD min/max packed values, term `docFreq`, `IndexOrDocValuesQuery` cost estimates) and ES|QL `SearchStats`, rather than relational equi-depth histograms or MCV lists.",
+      "conditions": "Always maintained automatically by Lucene segments.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.extended-stats",
+      "support": {
+        "8.19": "none",
+        "9.6": "none"
+      },
+      "name": "Not supported",
+      "where": [],
+      "summary": "No multi-column correlated statistics or functional dependency catalogs.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.feedback",
+      "support": {
+        "8.19": "none",
+        "9.6": "none"
+      },
+      "name": "Not supported",
+      "where": [],
+      "summary": "No cross-query cardinality feedback loop.",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.framework",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "Multi-Tier Fixpoint ParameterizedRuleExecutor (Global + Local Logical & Physical)",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/LogicalPlanOptimizer.java:LogicalPlanOptimizer",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/LocalLogicalPlanOptimizer.java:LocalLogicalPlanOptimizer",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/PhysicalPlanOptimizer.java:PhysicalPlanOptimizer",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/LocalPhysicalPlanOptimizer.java:LocalPhysicalPlanOptimizer",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/LogicalPlanPreOptimizer.java:LogicalPlanPreOptimizer",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/LookupLogicalOptimizer.java:LookupLogicalOptimizer",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/LookupPhysicalPlanOptimizer.java:LookupPhysicalPlanOptimizer"
+      ],
+      "summary": "Rule-based heuristic optimizer organized into sequential batches with fixpoint iteration (`ParameterizedRuleExecutor`), split across coordinator (global) and data-node (local, shard-stats-aware) logical and physical phases, verified after each phase by `LogicalVerifier`/`PhysicalVerifier`.",
+      "conditions": "9.6 adds LogicalPlanPreOptimizer, LookupLogicalOptimizer, and LookupPhysicalPlanOptimizer (expanding from 89 to 164 optimizer files).",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.metadata",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "Plan Properties (SortPreserving, SortAgnostic, DocPreserving, Nullability, SearchStats)",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/LogicalVerifier.java:LogicalVerifier",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/LocalLogicalOptimizerContext.java:LocalLogicalOptimizerContext",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PropagateNullable.java:PropagateNullable"
+      ],
+      "summary": "Tracks attribute nullability, constant/foldable values, `SortAgnostic`/`SortPreserving`/`DocPreserving` plan traits, and per-shard `SearchStats` (field existence, min/max, doc counts) to drive logical and physical rewrites.",
+      "conditions": "Verified by `LogicalVerifier` and `PhysicalVerifier` after optimization.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "cost.proof",
+      "support": {
+        "8.19": "none",
+        "9.6": "none"
+      },
+      "name": "Not supported",
+      "where": [],
+      "summary": "No machine-checked formal verification of optimizer rules (uses runtime `LogicalVerifier`/`PhysicalVerifier` and `PlanConsistencyChecker`).",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.dict-filter",
+      "support": {
+        "8.19": "partial",
+        "9.6": "partial"
+      },
+      "name": "Lucene SortedDocValues / Terms Dictionary Lookup & LuceneBulkLookup",
+      "where": [
+        "server/src/main/java/org/elasticsearch/index/mapper/KeywordFieldMapper.java:KeywordFieldMapper",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/local/LuceneBulkLookup.java:LuceneBulkLookup"
+      ],
+      "summary": "Lucene `SortedDocValues` / `SortedSetDocValues` store per-segment dictionaries and integer ordinals; `TermQuery`/doc-values filters resolve the target term once to its ordinal (`lookupTerm`) and compare integer ordinals per doc. In 9.6, `LuceneBulkLookup` probes the terms dictionary directly for `LOOKUP JOIN`.",
+      "conditions": "Applies to `keyword` fields with doc values or inverted index.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.dict-agg",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "GlobalOrdinalsStringTermsAggregator / OrdinalBytesRefBlock / GlobalOrdCardinalityAggregator",
+      "where": [
+        "server/src/main/java/org/elasticsearch/search/aggregations/bucket/terms/GlobalOrdinalsStringTermsAggregator.java:GlobalOrdinalsStringTermsAggregator",
+        "server/src/main/java/org/elasticsearch/search/aggregations/metrics/GlobalOrdCardinalityAggregator.java:GlobalOrdCardinalityAggregator",
+        "x-pack/plugin/esql/compute/src/main/java/org/elasticsearch/compute/data/OrdinalBytesRefBlock.java:OrdinalBytesRefBlock",
+        "x-pack/plugin/esql/compute/src/main/java/org/elasticsearch/compute/lucene/read/SingletonOrdinalsBuilder.java:SingletonOrdinalsBuilder"
+      ],
+      "summary": "Groups and aggregates `keyword` fields directly on compact integer ordinals (`SortedDocValues` / `OrdinalMap` global ordinals in Search DSL `terms`/`cardinality`/`composite` aggs, and `OrdinalBytesRefBlock` in ES|QL) before decoding `BytesRef` strings only for surviving buckets.",
+      "conditions": "Default for `terms` and `cardinality` aggregations on `keyword` fields and ES|QL `STATS ... BY keyword_field`.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- Search DSL & ES|QL\nFROM logs | STATS COUNT(*) BY service.name\n-- groups on integer ordinals via OrdinalBytesRefBlock / GlobalOrdinals, decodes strings only on final output"
+    },
+    {
+      "id": "col.global-dict",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "Shard-Wide Global Ordinals (OrdinalMap) for Aggregations & Composite",
+      "where": [
+        "server/src/main/java/org/elasticsearch/search/aggregations/bucket/terms/GlobalOrdinalsStringTermsAggregator.java:GlobalOrdinalsStringTermsAggregator",
+        "server/src/main/java/org/elasticsearch/search/aggregations/bucket/composite/GlobalOrdinalValuesSource.java:GlobalOrdinalValuesSource",
+        "server/src/main/java/org/elasticsearch/search/aggregations/metrics/GlobalOrdCardinalityAggregator.java:GlobalOrdCardinalityAggregator"
+      ],
+      "summary": "Builds a shard-wide `OrdinalMap` mapping per-segment keyword ordinals to shard-global integer ordinals (eagerly or lazily on first agg), enabling dense array-indexed bucket accumulation across all segments of a shard without hashing strings.",
+      "conditions": "Enabled by default for `keyword` aggregations (`eager_global_ordinals` configurable on mapping).",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.rle-exec",
+      "support": {
+        "8.19": "partial",
+        "9.6": "full"
+      },
+      "name": "ConstantNullBlock / ConstantBlockDetection (Parquet) / Lucene DocValues RLE",
+      "where": [
+        "x-pack/plugin/esql/compute/src/main/java/org/elasticsearch/compute/data/ConstantNullBlock.java:ConstantNullBlock",
+        "x-pack/plugin/esql-datasource-parquet/src/main/java/org/elasticsearch/xpack/esql/datasource/parquet/ConstantBlockDetection.java:ConstantBlockDetection",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/local/ReplaceFieldWithConstantOrNull.java:ReplaceFieldWithConstantOrNull"
+      ],
+      "summary": "ES|QL represents all-null columns as zero-allocation `ConstantNullBlock` and folds shard-constant fields (`ReplaceFieldWithConstantOrNull`); 9.6 adds `ConstantBlockDetection` for Parquet RLE/constant pages to avoid flat expansion.",
+      "conditions": "ConstantNullBlock always used; ConstantBlockDetection applies to Parquet external sources in 9.6.",
+      "default": "always",
+      "notes": "Upgraded to full in 9.6 with Parquet ConstantBlockDetection.",
+      "verified": true
+    },
+    {
+      "id": "col.bitpacked-simd",
+      "support": {
+        "8.19": "partial",
+        "9.6": "partial"
+      },
+      "name": "Lucene PackedInts / Java Vector API (Lucene SIMD) & Generated Primitive Evaluators",
+      "where": [
+        "x-pack/plugin/esql/compute/src/main/java/org/elasticsearch/compute/data/Block.java:Block",
+        "server/src/main/java/org/elasticsearch/index/mapper/vectors/DenseVectorFieldMapper.java:DenseVectorFieldMapper"
+      ],
+      "summary": "Underlying Lucene uses bit-packed `PackedInts`/FOR encoding for doc values and postings plus Panama Vector API SIMD for vector dot-product/cosine/BBQ Hamming distance and posting-list decoding; ES|QL compute uses typed primitive `Block`s and generated evaluators.",
+      "conditions": "Lucene SIMD active on JDK 21+ (default in ES 8.19/9.6).",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.late-decode",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "InsertFieldExtraction / InsertExternalFieldExtraction / TwoPhaseIterator",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/local/InsertFieldExtraction.java:InsertFieldExtraction",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/local/InsertExternalFieldExtraction.java:InsertExternalFieldExtraction",
+        "x-pack/plugin/esql-datasource-parquet/src/main/java/org/elasticsearch/xpack/esql/datasource/parquet/ParquetColumnExtractor.java:ParquetColumnExtractor"
+      ],
+      "summary": "Defers doc-values and Parquet column decoding until after filter/limit/TopN execution: `EsQueryExec` emits only `_doc` IDs, and `InsertFieldExtraction` (or `InsertExternalFieldExtraction` in 9.6) inserts `FieldExtractExec` at the latest point each column is referenced.",
+      "conditions": "Always applied by `LocalPhysicalPlanOptimizer`.",
+      "default": "always",
+      "notes": "9.6 adds InsertExternalFieldExtraction for Parquet/ORC.",
+      "verified": true,
+      "example": "-- ES|QL local physical plan\nFieldExtractExec(url, user) -> LimitExec(100) -> FilterExec(residual) -> FieldExtractExec(status) -> EsQueryExec(_doc)"
+    },
+    {
+      "id": "col.prewhere-stage",
+      "support": {
+        "8.19": "partial",
+        "9.6": "partial"
+      },
+      "name": "Two-Stage Lucene Index Pushdown -> Residual Compute Filter + TwoPhaseIterator Cost Ordering",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/local/PushFiltersToSource.java:PushFiltersToSource",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/local/InsertFieldExtraction.java:InsertFieldExtraction"
+      ],
+      "summary": "Splits `WHERE` predicates into Lucene index-pushable filters (executed first on inverted/BKD indexes with zero doc-values reads) and residual compute-engine filters (evaluated only on surviving `_doc`s with lazy `FieldExtractExec`), achieving ClickHouse-PREWHERE-like staging without explicit column-I/O cost reordering of residual predicates.",
+      "conditions": "Automatic in ES|QL `LocalPhysicalPlanOptimizer`.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.bloom-skip",
+      "support": {
+        "8.19": "none",
+        "9.6": "none"
+      },
+      "name": "Not supported",
+      "where": [],
+      "summary": "Elasticsearch/Lucene relies on FST term-dictionary prefixes and BKD trees rather than Bloom filters for block skipping (Lucene's legacy BloomFilterPostingsFormat is not used by default).",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.bitmap-index",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "Lucene RoaringDocIdSet Query Cache & Bitset Intersections",
+      "where": [
+        "server/src/main/java/org/elasticsearch/indices/IndicesQueryCache.java:IndicesQueryCache"
+      ],
+      "summary": "Caches filter query results per segment as compressed `RoaringDocIdSet` bitmaps in `IndicesQueryCache` and intersects them via Lucene `ConjunctionDISI` / `BitSetIterator`.",
+      "conditions": "Automatic via `IndicesQueryCache` LRU policy for filter-context clauses.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.inverted-skip",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "Lucene Inverted Index Posting Lists (Skip Lists + Block-Max)",
+      "where": [
+        "server/src/main/java/org/elasticsearch/index/mapper/KeywordFieldMapper.java:KeywordFieldMapper",
+        "server/src/main/java/org/elasticsearch/index/mapper/TextFieldMapper.java:TextFieldMapper",
+        "server/src/main/java/org/elasticsearch/index/query/TermsQueryBuilder.java:doToQuery"
+      ],
+      "summary": "Evaluates equality (`term`), `IN` (`terms`), and full-text (`match`) predicates directly over Lucene compressed inverted posting lists with multi-level skip lists for O(log N) `advance()`.",
+      "conditions": "Default for all `keyword` and `text` fields.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.bkd-range-skip",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "Lucene BKD Tree PointValues Range & Geo Pruning",
+      "where": [
+        "server/src/main/java/org/elasticsearch/index/mapper/NumberFieldMapper.java:NumberFieldMapper",
+        "server/src/main/java/org/elasticsearch/index/mapper/DateFieldMapper.java:DateFieldMapper",
+        "server/src/main/java/org/elasticsearch/index/mapper/IpFieldMapper.java:IpFieldMapper",
+        "server/src/main/java/org/elasticsearch/index/mapper/GeoPointFieldMapper.java:GeoPointFieldMapper",
+        "server/src/main/java/org/elasticsearch/search/aggregations/bucket/filter/MergedPointRangeQuery.java:MergedPointRangeQuery"
+      ],
+      "summary": "Uses Lucene's multi-dimensional BKD tree (`PointValues`) to prune entire index blocks/subtrees for numeric, date, IP, range, and geo bounding-box/distance queries (`CELL_OUTSIDE_QUERY` skip, `CELL_INSIDE_QUERY` bulk collect).",
+      "conditions": "Default for numeric, date, IP, geo_point, and range fields.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.fst-prefix-skip",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "Lucene FST Terms Dictionary + Prefix / Wildcard / Regexp Automaton & Match-Only/Wildcard Fields",
+      "where": [
+        "server/src/main/java/org/elasticsearch/index/query/PrefixQueryBuilder.java:PrefixQueryBuilder",
+        "server/src/main/java/org/elasticsearch/index/query/WildcardQueryBuilder.java:WildcardQueryBuilder",
+        "server/src/main/java/org/elasticsearch/index/query/RegexpQueryBuilder.java:RegexpQueryBuilder",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/ReplaceRegexMatch.java:ReplaceRegexMatch"
+      ],
+      "summary": "Accelerates prefix, wildcard, `LIKE`, and regex predicates via Lucene's in-memory FST terms index (`AutomatonQuery` intersection against the FST) and n-gram `wildcard` field type.",
+      "conditions": "Automatic for `keyword` and `wildcard` fields in Search DSL and ES|QL.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.page-index-prune",
+      "support": {
+        "8.19": "partial",
+        "9.6": "full"
+      },
+      "name": "Lucene BKD Leaf Block Pruning + Parquet ColumnIndexRowRangesComputer & SplitFilterClassifier",
+      "where": [
+        "x-pack/plugin/esql-datasource-parquet/src/main/java/org/elasticsearch/xpack/esql/datasource/parquet/ColumnIndexRowRangesComputer.java:ColumnIndexRowRangesComputer",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/local/SplitFilterClassifier.java:SplitFilterClassifier",
+        "x-pack/plugin/esql-datasource-parquet/src/main/java/org/elasticsearch/xpack/esql/datasource/parquet/PreloadedRowGroupMetadata.java:PreloadedRowGroupMetadata"
+      ],
+      "summary": "8.19 prunes Lucene BKD leaf blocks (~512 points) via per-block min/max; 9.6 adds full Parquet Page Index / Column Index min/max & null-count pruning (`ColumnIndexRowRangesComputer`) and row-group pruning (`SplitFilterClassifier`) for external Parquet/ORC/Iceberg sources.",
+      "conditions": "Automatic in Lucene BKD and ES|QL 9.6 external Parquet/ORC sources.",
+      "default": "always",
+      "notes": "Upgraded from partial (8.19) to full (9.6) with Parquet ColumnIndexRowRangesComputer.",
+      "verified": true
+    },
+    {
+      "id": "col.shard-segment-prune",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "CanMatchPreFilterSearchPhase / SelectSlicesFromFilter / Lucene Segment Min/Max Pruning",
+      "where": [
+        "server/src/main/java/org/elasticsearch/action/search/CanMatchPreFilterSearchPhase.java:CanMatchPreFilterSearchPhase",
+        "server/src/main/java/org/elasticsearch/search/SearchService.java:canMatch",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/SelectSlicesFromFilter.java:SelectSlicesFromFilter"
+      ],
+      "summary": "Coordinator runs a lightweight `can_match` pre-filter phase (`CanMatchPreFilterSearchPhase`) that checks shard/segment field min/max metadata (e.g., `@timestamp` ranges) and prunes non-matching shards before the query phase; 9.6 also prunes shards/slices via `_slice` filters (`SelectSlicesFromFilter`).",
+      "conditions": "Automatic when querying many shards or time-series data streams.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- Query over 30 daily indices\nGET logs-*/_search { \"query\": { \"range\": { \"@timestamp\": { \"gte\": \"now-1h\" } } } }\n-- CanMatchPreFilterSearchPhase skips 29 shards immediately"
+    },
+    {
+      "id": "col.delete-vector-push",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "Lucene LeafReader.getLiveDocs() Pushdown",
+      "where": [
+        "server/src/main/java/org/elasticsearch/search/aggregations/metrics/MinAggregator.java:getLeafCollector",
+        "server/src/main/java/org/elasticsearch/search/aggregations/bucket/filter/MergedPointRangeQuery.java:MergedPointRangeQuery"
+      ],
+      "summary": "Lucene pushes per-segment `liveDocs` tombstone bitsets directly into `BulkScorer`, `PointValues.intersect`, and `LeafCollector` execution, while fast-pathing segments with `liveDocs == null` (no deletions) for O(1) metadata counts and min/max.",
+      "conditions": "Always active in Lucene segment execution.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.sort-key-prefix",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "Index Sorting (index.sort) + TSDB (_tsid, @timestamp) + LOGSDB Routing/Sorting",
+      "where": [
+        "server/src/main/java/org/elasticsearch/search/query/QueryPhase.java:canEarlyTerminate",
+        "server/src/main/java/org/elasticsearch/index/IndexMode.java:LOGSDB",
+        "server/src/main/java/org/elasticsearch/index/IndexMode.java:TIME_SERIES",
+        "server/src/main/java/org/elasticsearch/search/aggregations/bucket/composite/CompositeAggregator.java:CompositeAggregator"
+      ],
+      "summary": "Physically sorts Lucene segments by `index.sort` (automatically configured for `TIME_SERIES` on `(_tsid, @timestamp)` and `LOGSDB` / `LOGSDB_COLUMNAR` on `(host.name, @timestamp)`), enabling early-terminating Top-N scans, ordered `composite` aggregations, and dramatically better doc-values compression.",
+      "conditions": "Configured via `index.sort.*` or automatically via `index.mode` (`time_series`, `logsdb`, `logsdb_columnar`).",
+      "default": "config: index.sort / index.mode",
+      "notes": "9.6 adds IndexMode.LOGSDB_COLUMNAR.",
+      "verified": true
+    },
+    {
+      "id": "col.rollup-rewrite",
+      "support": {
+        "8.19": "partial",
+        "9.6": "partial"
+      },
+      "name": "TSDB Downsampling (aggregate_metric_double) & RollupRequestTranslator",
+      "where": [
+        "x-pack/plugin/downsample/src/main/java/org/elasticsearch/xpack/downsample/DownsampleShardIndexer.java:DownsampleShardIndexer",
+        "x-pack/plugin/rollup/src/main/java/org/elasticsearch/xpack/rollup/RollupRequestTranslator.java:RollupRequestTranslator"
+      ],
+      "summary": "Downsamples TSDB indices into pre-aggregated `aggregate_metric_double` fields (`min`, `max`, `sum`, `value_count`) that Search DSL and ES|QL aggregations query transparently alongside raw indices; legacy `_rollup_search` rewrites queries to rollup indices.",
+      "conditions": "Requires explicit TSDB downsampling or legacy rollup jobs.",
+      "default": "config: downsample / rollup",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.star-tree",
+      "support": {
+        "8.19": "none",
+        "9.6": "none"
+      },
+      "name": "Not supported",
+      "where": [],
+      "summary": "Elasticsearch 8.19 and 9.6 do not include Star-Tree pre-aggregation indexes (unlike OpenSearch / Pinot).",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "Verified absent in both elasticsearch-8.19 and elasticsearch-9.6 checkouts.",
+      "verified": true
+    },
+    {
+      "id": "col.metadata-agg",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "BKD Min/Max + Match-All Count + PushStatsToSource + ParquetCountOnlyIterator + ExternalSourceAggregatePushdown",
+      "where": [
+        "server/src/main/java/org/elasticsearch/search/aggregations/metrics/MinAggregator.java:getLeafCollector",
+        "server/src/main/java/org/elasticsearch/search/aggregations/metrics/MaxAggregator.java:getLeafCollector",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/local/PushStatsToSource.java:PushStatsToSource",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/local/PushStatsToExternalSource.java:PushStatsToExternalSource",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/local/ExternalSourceAggregatePushdown.java:ExternalSourceAggregatePushdown",
+        "x-pack/plugin/esql-datasource-parquet/src/main/java/org/elasticsearch/xpack/esql/datasource/parquet/ParquetCountOnlyIterator.java:ParquetCountOnlyIterator"
+      ],
+      "summary": "Answers `COUNT(*)` from Lucene `LeafReader.numDocs()` / `Weight.count()`, `MIN`/`MAX` from BKD `PointValues.getMinPackedValue()`/`getMaxPackedValue()`, and (in 9.6) answers filtered `COUNT`/`MIN`/`MAX` on Parquet/ORC/Iceberg directly from row-group footer statistics when `SplitFilterClassifier` classifies all splits as `MATCH`/`MISS`.",
+      "conditions": "Requires `match_all` (or `SplitFilterClassifier` `MATCH`/`MISS` for Parquet/ORC) and no deletions for O(1) path.",
+      "default": "always",
+      "notes": "9.6 adds ParquetCountOnlyIterator, PushStatsToExternalSource, and ExternalSourceAggregatePushdown.",
+      "verified": true,
+      "example": "-- ES|QL 9.6 on Parquet\nFROM parquet_logs | WHERE day == \"2026-12-01\" | STATS COUNT(*), MAX(latency)\n-- resolved purely from Parquet footers via ExternalSourceAggregatePushdown"
+    },
+    {
+      "id": "col.topn-early-term",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "Block-Max WAND (track_total_hits) + LuceneMinCompetitiveTimestampTopN",
+      "where": [
+        "server/src/main/java/org/elasticsearch/search/query/QueryPhase.java:QueryPhase",
+        "server/src/main/java/org/elasticsearch/search/query/QueryPhaseCollectorManager.java:QueryPhaseCollectorManager",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/planner/LuceneMinCompetitiveTimestampTopN.java:LuceneMinCompetitiveTimestampTopN"
+      ],
+      "summary": "By default (`track_total_hits: 10000`), Search DSL uses Lucene's Block-Max WAND (`ScoreMode.TOP_SCORES`) and `TopFieldCollector` min-competitive-value pruning to skip non-competitive blocks and posting lists; 9.6 adds `LuceneMinCompetitiveTimestampTopN` to propagate cross-driver Top-K bounds back into ES|QL `LuceneSourceOperator`.",
+      "conditions": "Enabled by default whenever `track_total_hits` is finite (default 10,000).",
+      "default": "always",
+      "notes": "9.6 adds LuceneMinCompetitiveTimestampTopN for ES|QL.",
+      "verified": true,
+      "example": "-- Search DSL (default track_total_hits=10000)\nGET idx/_search { \"size\": 10, \"query\": { \"match\": { \"body\": \"search engine\" } } }\n-- Block-Max WAND skips blocks whose max score < 10th-best hit"
+    },
+    {
+      "id": "col.index-sort-early-term",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "QueryPhase.canEarlyTerminate / Lucene TopFieldCollector Early Termination",
+      "where": [
+        "server/src/main/java/org/elasticsearch/search/query/QueryPhase.java:canEarlyTerminate",
+        "server/src/main/java/org/elasticsearch/search/query/QueryPhaseCollectorManager.java:QueryPhaseCollectorManager",
+        "server/src/main/java/org/elasticsearch/search/aggregations/bucket/composite/CompositeAggregator.java:CompositeAggregator"
+      ],
+      "summary": "When the query's `sort` matches the segment's physical `index.sort` prefix and `track_total_hits` is bounded, Lucene's `TopFieldCollector` terminates each segment scan as soon as `size` matching documents are collected (`CollectionTerminatedException`).",
+      "conditions": "Requires `index.sort` matching query sort prefix and bounded `track_total_hits` (or ES|QL `SORT ... | LIMIT N` pushed to source).",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- Index sorted by @timestamp DESC\nFROM logs | SORT @timestamp DESC | LIMIT 50\n-- stops scanning each Lucene segment after 50 matches"
+    },
+    {
+      "id": "col.subcolumn-prune",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "Flattened / Object Dotted-Path Subcolumn Doc-Values + Parquet Subcolumn Pruning",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PruneColumns.java:PruneColumns",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/local/InsertFieldExtraction.java:InsertFieldExtraction",
+        "x-pack/plugin/esql-datasource-parquet/src/main/java/org/elasticsearch/xpack/esql/datasource/parquet/ParquetColumnExtractor.java:ParquetColumnExtractor"
+      ],
+      "summary": "JSON objects are decomposed at index time into individual typed Lucene subcolumn fields (e.g., `http.response.status_code`), so queries only read doc values for referenced leaf subfields (`PruneColumns` + `InsertFieldExtraction`); 9.6 also prunes nested Parquet struct subcolumns.",
+      "conditions": "Automatic for mapped JSON object hierarchies and Parquet structs.",
+      "default": "always",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.adaptive-cracking",
+      "support": {
+        "8.19": "none",
+        "9.6": "none"
+      },
+      "name": "Not supported",
+      "where": [],
+      "summary": "Elasticsearch builds Lucene inverted/BKD/doc-values indexes eagerly at segment flush/merge time (no adaptive database cracking or on-demand column imprints).",
+      "conditions": "",
+      "default": "n/a",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.colocated-shard",
+      "support": {
+        "8.19": "partial",
+        "9.6": "partial"
+      },
+      "name": "TSDB _tsid Routing & Custom _routing Shard Colocation",
+      "where": [
+        "server/src/main/java/org/elasticsearch/index/IndexMode.java:TIME_SERIES",
+        "server/src/main/java/org/elasticsearch/index/IndexMode.java:LOGSDB"
+      ],
+      "summary": "TSDB (`index.mode=time_series`) routes all documents sharing a `_tsid` to the same shard, and `LOGSDB` optionally routes on sort fields (`LOGSDB_ROUTE_ON_SORT_FIELDS`), allowing shard-local time-series aggregation without cross-shard series shuffling; no general colocated multi-table hash join.",
+      "conditions": "Applies to TSDB and routed indices.",
+      "default": "config: index.mode=time_series / _routing",
+      "notes": "",
+      "verified": true
+    },
+    {
+      "id": "col.vector-ann-filter",
+      "support": {
+        "8.19": "partial",
+        "9.6": "full"
+      },
+      "name": "HNSW Pre-Filter + ACORN Heuristic + PostFilterKnnQuery Selectivity Threshold + DiskBBQ IVF + PushDownConjunctionsToKnnPrefilters",
+      "where": [
+        "server/src/main/java/org/elasticsearch/index/mapper/vectors/DenseVectorFieldMapper.java:HNSW_FILTER_HEURISTIC",
+        "server/src/main/java/org/elasticsearch/index/mapper/vectors/DenseVectorFieldMapper.java:POST_FILTER_SELECTIVITY_THRESHOLD",
+        "server/src/main/java/org/elasticsearch/index/mapper/vectors/DenseVectorFieldMapper.java:HNSW_EARLY_TERMINATION",
+        "server/src/main/java/org/elasticsearch/search/vectors/KnnVectorQueryBuilder.java:KnnVectorQueryBuilder",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PushDownConjunctionsToKnnPrefilters.java:PushDownConjunctionsToKnnPrefilters",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/PushLimitToKnn.java:PushLimitToKnn"
+      ],
+      "summary": "8.19 supported filtered HNSW with automatic fallback to exact brute-force when filter matches <= `k`. 9.6 adds `ACORN` in-graph filter heuristic (default), `POST_FILTER_SELECTIVITY_THRESHOLD` (`PostFilterKnnQuery`: selectivity-based switch between pre-filter and post-filter with retry for HNSW and `bbq_disk` IVF), `HNSW_EARLY_TERMINATION`, and ES|QL `PushDownConjunctionsToKnnPrefilters` + `PushLimitToKnn`.",
+      "conditions": "Automatic per segment based on filter cardinality/selectivity and index settings.",
+      "default": "always",
+      "notes": "Major 9.6 upgrade: ACORN, PostFilterKnnQuery, HNSW_EARLY_TERMINATION, DiskBBQ IVF, and ES|QL kNN pushdowns.",
+      "verified": true,
+      "example": "-- ES|QL 9.6\nFROM docs | WHERE category == \"ml\" AND KNN(embedding, [0.1, ...]) | LIMIT 10\n-- PushDownConjunctionsToKnnPrefilters + PushLimitToKnn -> filtered HNSW/ACORN or PostFilterKnnQuery"
+    },
+    {
+      "id": "col.synthetic-source",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "SourceFieldMapper.Mode.SYNTHETIC & COLUMNAR_STORED (9.6)",
+      "where": [
+        "server/src/main/java/org/elasticsearch/index/mapper/SourceFieldMapper.java:Mode",
+        "server/src/main/java/org/elasticsearch/index/IndexMode.java:LOGSDB",
+        "server/src/main/java/org/elasticsearch/index/IndexMode.java:LOGSDB_COLUMNAR"
+      ],
+      "summary": "Eliminates row-oriented `_source` JSON blob storage by reconstructing `_source` on demand from columnar doc values and stored leaf fields (`_source.mode: synthetic`, default in `TIME_SERIES` and `LOGSDB`); 9.6 adds `COLUMNAR_STORED` for `LOGSDB_COLUMNAR`.",
+      "conditions": "Enabled by default for `index.mode=time_series` and `logsdb`; opt-in for `standard` indices.",
+      "default": "config: _source.mode=synthetic / index.mode",
+      "notes": "9.6 adds SourceFieldMapper.Mode.COLUMNAR_STORED and IndexMode.LOGSDB_COLUMNAR.",
+      "verified": true,
+      "example": "-- Mapping\n{ \"settings\": { \"index.mode\": \"logsdb\" } }\n-- _source reconstructed from doc values on FetchPhase, saving 40-65% disk space"
+    },
+    {
+      "id": "col.short-circuit-agg",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "DateHistogramAggregator -> RangeAggregator -> FilterByFilterAggregator + MergedPointRangeQuery + StringTermsAggregatorFromFilters + PushCountQueryAndTagsToSource",
+      "where": [
+        "server/src/main/java/org/elasticsearch/search/aggregations/bucket/histogram/DateHistogramAggregator.java:build",
+        "server/src/main/java/org/elasticsearch/search/aggregations/bucket/filter/FilterByFilterAggregator.java:FilterByFilterAggregator",
+        "server/src/main/java/org/elasticsearch/search/aggregations/bucket/filter/MergedPointRangeQuery.java:MergedPointRangeQuery",
+        "server/src/main/java/org/elasticsearch/search/aggregations/bucket/terms/StringTermsAggregatorFromFilters.java:adaptIntoFiltersOrNull",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/local/ReplaceRoundToWithQueryAndTags.java:ReplaceRoundToWithQueryAndTags",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/local/PushCountQueryAndTagsToSource.java:PushCountQueryAndTagsToSource"
+      ],
+      "summary": "Rewrites `date_histogram` and low-cardinality `terms` count-only aggregations into `FilterByFilterAggregator` using `MergedPointRangeQuery` (BKD point-count) and inverted-index `Weight.count()` without scanning doc values; 9.6 brings the same optimization to ES|QL via `ReplaceRoundToWithQueryAndTags` + `PushCountQueryAndTagsToSource`.",
+      "conditions": "Fires when there are no sub-aggregations (or count-only) and buckets map to index ranges/terms.",
+      "default": "always",
+      "notes": "9.6 adds ES|QL ReplaceRoundToWithQueryAndTags and PushCountQueryAndTagsToSource.",
+      "verified": true,
+      "example": "-- Search DSL & ES|QL 9.6\nFROM logs | STATS COUNT(*) BY DATE_TRUNC(1 day, @timestamp)\n-- rewritten to QueryAndTags + EsStatsQueryExec using Lucene BKD point counts"
+    },
+    {
+      "id": "col.io-coalesce",
+      "support": {
+        "8.19": "none",
+        "9.6": "full"
+      },
+      "name": "CoalescedRangeReader & PrefetchedPageReadStore (Parquet External Datasource)",
+      "where": [
+        "x-pack/plugin/esql-datasource-parquet/src/main/java/org/elasticsearch/xpack/esql/datasource/parquet/CoalescedRangeReader.java:CoalescedRangeReader",
+        "x-pack/plugin/esql-datasource-parquet/src/main/java/org/elasticsearch/xpack/esql/datasource/parquet/PrefetchedPageReadStore.java:PrefetchedPageReadStore"
+      ],
+      "summary": "Local Lucene segments rely on `mmap`/OS page cache; in 9.6, ES|QL's external Parquet datasource (`esql-datasource-parquet` over S3/GCS/Azure/HTTP) implements `CoalescedRangeReader` (merging adjacent column byte ranges into single HTTP/object-store GETs) and `PrefetchedPageReadStore` (async page prefetching).",
+      "conditions": "Automatic for ES|QL 9.6 external Parquet sources.",
+      "default": "always",
+      "notes": "Added in 9.6 with esql-datasource-parquet.",
+      "verified": true
+    },
+    {
+      "id": "col.topn-prefilter",
+      "support": {
+        "8.19": "none",
+        "9.6": "full"
+      },
+      "name": "AddTopNPreFilterToAggregate (Approximate Top-N Pre-Filter Before Aggregate)",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/AddTopNPreFilterToAggregate.java:AddTopNPreFilterToAggregate"
+      ],
+      "summary": "Inserts an approximate `TopNPreFilter` operator before a multi-key `STATS ... BY k, ... | SORT k | LIMIT N` (for `N <= 1000`) to drop rows whose primary grouping key cannot enter the final top-N groups, drastically reducing hash-table cardinality.",
+      "conditions": "Fires when `Limit <= 1000` sits above `Aggregate` (or `OrderBy` -> `Aggregate`) with >= 2 grouping keys and a supported primary key type (e.g., LONG/DATETIME).",
+      "default": "always",
+      "notes": "Added in 9.6.",
+      "verified": true,
+      "example": "-- before (ES|QL 9.6)\nFROM logs | STATS COUNT(*) BY @timestamp, host | SORT @timestamp | LIMIT 100\n-- after\nFROM logs | TopNPreFilter(@timestamp, 100) | STATS COUNT(*) BY @timestamp, host | TOPN(@timestamp, 100)"
+    },
+    {
+      "id": "col.blockloader-expr-pushdown",
+      "support": {
+        "8.19": "none",
+        "9.6": "full"
+      },
+      "name": "PushExpressionsToFieldLoad (Compute Expressions Inside Columnar Block Loader)",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/local/PushExpressionsToFieldLoad.java:PushExpressionsToFieldLoad"
+      ],
+      "summary": "Pushes eligible scalar expressions (e.g., `LENGTH(message)`) into `FieldExtractExec`'s Lucene doc-values `BlockLoader`, computing the expression on the fly while decoding doc values without ever materializing raw column values into a `Block`.",
+      "conditions": "Requires single `EsQueryExec` lineage and a `BlockLoaderExpression`; also deduplicates identical pushed expressions.",
+      "default": "always",
+      "notes": "Added in 9.6.",
+      "verified": true,
+      "example": "-- before (ES|QL 9.6)\nFROM logs | EVAL l = LENGTH(message) | STATS AVG(l)\n-- after\nFieldExtractExec($$message$LENGTH$$) -> AggregateExec(AVG)  (message bytes never materialized)"
+    },
+    {
+      "id": "col.lucene-bulk-lookup",
+      "support": {
+        "8.19": "none",
+        "9.6": "full"
+      },
+      "name": "LuceneBulkLookup (Direct Terms-Dictionary Bulk Keyword Lookup Join)",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/local/LuceneBulkLookup.java:LuceneBulkLookup",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/LookupPhysicalPlanOptimizer.java:LookupPhysicalPlanOptimizer"
+      ],
+      "summary": "For `LOOKUP JOIN` on a single `KEYWORD` equality key with no additional Lucene filter or alias filter, bypasses Lucene query construction/execution and performs batched direct terms-dictionary lookups (`BulkLookupMvFilterExec`).",
+      "conditions": "Requires single `KEYWORD` match field, no `AliasFilter`, and no extra pushed Lucene query.",
+      "default": "always",
+      "notes": "Added in 9.6.",
+      "verified": true,
+      "example": "-- ES|QL 9.6\nFROM events | LOOKUP JOIN hosts ON host.id\n-- LookupPhysicalPlanOptimizer selects LuceneBulkLookup over Lucene query execution"
+    },
+    {
+      "id": "col.tsdb-post-agg-dim-extract",
+      "support": {
+        "8.19": "none",
+        "9.6": "full"
+      },
+      "name": "ExtractDimensionFieldsAfterAggregation (Late TSDB Dimension Extraction)",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/local/ExtractDimensionFieldsAfterAggregation.java:ExtractDimensionFieldsAfterAggregation"
+      ],
+      "summary": "Exploits the TSDB invariant that dimension fields are constant per `_tsid`: rewrites `TS ... | STATS ... BY cluster, host, tbucket(1m)` to aggregate by `_tsid` + `FIRST_DOC_ID(_doc)` and read `cluster, host` once per series via `READ_DIMS` after aggregation.",
+      "conditions": "Fires on `TimeSeriesAggregateExec[INITIAL]` grouped by `_tsid`.",
+      "default": "always",
+      "notes": "Added in 9.6.",
+      "verified": true,
+      "example": "-- before (ES|QL 9.6)\nEXTRACT_FIELDS(r1, cluster, host) | STATS rate(r1), VALUES(cluster), VALUES(host) BY _tsid, tbucket(1m)\n-- after\nEXTRACT_FIELDS(r1) | STATS rate(r1), FIRST_DOC_ID(_doc) BY _tsid, tbucket(1m) | READ_DIMS(cluster, host)"
+    },
+    {
+      "id": "col.min-competitive-topn",
+      "support": {
+        "8.19": "none",
+        "9.6": "full"
+      },
+      "name": "LuceneMinCompetitiveTimestampTopN (Cross-Driver Global Top-K Bound Pushback)",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/planner/LuceneMinCompetitiveTimestampTopN.java:LuceneMinCompetitiveTimestampTopN"
+      ],
+      "summary": "Wires a shared `SharedGlobalTopK` / `SharedMinCompetitive` side-channel between `TopNOperator` and `LuceneSourceOperator` across all concurrent drivers so tighter global Top-K timestamp bounds dynamically prune remaining segments/blocks.",
+      "conditions": "Applies to `SORT @timestamp DESC | LIMIT N` over Lucene in ES|QL 9.6.",
+      "default": "always",
+      "notes": "Added in 9.6.",
+      "verified": true,
+      "example": "-- ES|QL 9.6\nFROM logs | SORT @timestamp DESC | LIMIT 50\n-- SharedGlobalTopK merges per-driver heaps and pushes tighter min-competitive timestamp into LuceneSourceOperator"
+    },
+    {
+      "id": "col.knn-bbq-quantization",
+      "support": {
+        "8.19": "partial",
+        "9.6": "full"
+      },
+      "name": "Better Binary Quantization (BBQ_HNSW, BBQ_FLAT, DiskBBQ IVF) with Oversampled Rescoring",
+      "where": [
+        "server/src/main/java/org/elasticsearch/index/mapper/vectors/DenseVectorFieldMapper.java:DenseVectorFieldMapper"
+      ],
+      "summary": "Compresses float32 vectors to 1-bit Better Binary Quantization (BBQ) for ~32x memory reduction with fast SIMD Hamming distance and automatic oversampled full-precision rescoring; 8.19 supports `bbq_hnsw`/`bbq_flat`, while 9.6 adds `bbq_disk` (IVF + DiskBBQ via `ES940DiskBBQVectorsFormat`/`ES950DiskBBQVectorsFormat`) and makes BBQ default for >= 64 dims.",
+      "conditions": "Requires `dense_vector` with >= 64 dimensions (`BBQ_MIN_DIMS`).",
+      "default": "always",
+      "notes": "8.19: bbq_hnsw / bbq_flat; 9.6: adds DiskBBQ IVF (bbq_disk) and makes BBQ default.",
+      "verified": true,
+      "example": "-- Mapping (9.6 default for >= 64 dims)\n\"embedding\": { \"type\": \"dense_vector\", \"dims\": 768, \"index_options\": { \"type\": \"bbq_hnsw\" } }"
+    },
+    {
+      "id": "col.date-trunc-query-tags",
+      "support": {
+        "8.19": "none",
+        "9.6": "full"
+      },
+      "name": "ReplaceDateTruncBucketWithRoundTo + ReplaceRoundToWithQueryAndTags",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/local/ReplaceDateTruncBucketWithRoundTo.java:ReplaceDateTruncBucketWithRoundTo",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/local/ReplaceRoundToWithQueryAndTags.java:ReplaceRoundToWithQueryAndTags",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/local/PushCountQueryAndTagsToSource.java:PushCountQueryAndTagsToSource"
+      ],
+      "summary": "Uses shard `SearchStats` min/max bounds to rewrite `DATE_TRUNC` grouping buckets into fixed `ROUND_TO` boundaries, then lowers them into per-bucket Lucene `QueryBuilderAndTags` range queries so `STATS COUNT(*) BY DATE_TRUNC(...)` executes via BKD range counts without reading doc values.",
+      "conditions": "Fires when number of buckets is below `ROUNDTO_PUSHDOWN_THRESHOLD` and aggregate is count-only.",
+      "default": "always",
+      "notes": "Added in 9.6.",
+      "verified": true,
+      "example": "-- before (ES|QL 9.6)\nFROM logs | STATS COUNT(*) BY d = DATE_TRUNC(1 day, @timestamp)\n-- after\nEsStatsQueryExec[QueryAndTags: per-day BKD RangeQueries]"
+    },
+    {
+      "id": "col.esql-sampled-stats",
+      "support": {
+        "8.19": "none",
+        "9.6": "full"
+      },
+      "name": "SubstituteApproximationPlan + ReplaceSampledStatsBySampleAndStats / ExactStats",
+      "where": [
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/logical/SubstituteApproximationPlan.java:SubstituteApproximationPlan",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/ReplaceSampledStatsBySampleAndStats.java:ReplaceSampledStatsBySampleAndStats",
+        "x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/optimizer/rules/physical/local/ReplaceSampledStatsByExactStats.java:ReplaceSampledStatsByExactStats"
+      ],
+      "summary": "Rewrites eligible ES|QL `STATS` queries into approximate `SAMPLE` + scaled `SampledAggregate` when approximation is enabled, and automatically falls back to exact `STATS` on data nodes (`ReplaceSampledStatsByExactStats`) when the shard is small enough that sampling saves nothing.",
+      "conditions": "Requires ES|QL approximate mode / pragma and supported aggregate functions.",
+      "default": "config: approximate pragma",
+      "notes": "Added in 9.6.",
+      "verified": true,
+      "example": "-- ES|QL 9.6 (approximate mode)\nFROM logs | STATS COUNT(*), AVG(bytes) BY host\n-- large shards: SampleExec -> SampledAggregateExec; small shards: exact AggregateExec"
+    },
+    {
+      "id": "col.index-or-docvalues-choice",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "Lucene IndexOrDocValuesQuery (Adaptive Per-Segment Index vs. Doc-Values Selection)",
+      "where": [
+        "server/src/main/java/org/elasticsearch/index/mapper/DateFieldMapper.java:DateFieldMapper",
+        "server/src/main/java/org/elasticsearch/index/mapper/NumberFieldMapper.java:NumberFieldMapper",
+        "server/src/main/java/org/elasticsearch/index/mapper/IpFieldMapper.java:IpFieldMapper",
+        "server/src/main/java/org/elasticsearch/index/mapper/GeoPointFieldMapper.java:GeoPointFieldMapper"
+      ],
+      "summary": "Wraps numeric, date, IP, geo, and range predicates in Lucene's `IndexOrDocValuesQuery`: if the clause leads a conjunction, Lucene traverses the BKD tree; if a more selective sibling clause leads, Lucene skips the BKD tree and verifies values via columnar doc values (`TwoPhaseIterator`).",
+      "conditions": "Automatic whenever a field has both `index: true` and `doc_values: true` (default).",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- Query: status == 500 AND @timestamp >= \"2026-01-01\"\n-- If status==500 matches 10 docs, @timestamp uses doc-values verification instead of scanning BKD tree"
+    },
+    {
+      "id": "col.agg-breadth-first-pruning",
+      "support": {
+        "8.19": "full",
+        "9.6": "full"
+      },
+      "name": "TermsAggregatorFactory SubAggCollectionMode (BREADTH_FIRST vs. DEPTH_FIRST)",
+      "where": [
+        "server/src/main/java/org/elasticsearch/search/aggregations/bucket/terms/TermsAggregatorFactory.java:TermsAggregatorFactory"
+      ],
+      "summary": "Supports `collect_mode: breadth_first` on `terms` aggregations (automatically chosen for high-cardinality nested sub-aggs when order is not by sub-agg) to collect top-level buckets first, prune to top `size` buckets, and only then evaluate expensive child aggregations.",
+      "conditions": "Automatic or explicit via `collect_mode: breadth_first` when bucket ordering does not depend on child aggs.",
+      "default": "always",
+      "notes": "",
+      "verified": true,
+      "example": "-- Search DSL\nterms(field=\"user_id\", size=10, collect_mode=\"breadth_first\") -> aggs: { terms(field=\"url\") }\n-- prunes 1M users to top 10 before building per-user URL buckets"
+    }
+  ],
+  "new_ids": [
+    {
+      "id": "col.topn-prefilter",
+      "category": "col",
+      "name": "Approximate Top-N Pre-Filter Before Aggregation",
+      "description": "Insert an approximate Top-N key pre-filter before multi-key GROUP BY ... ORDER BY key LIMIT N to drop non-competitive groups early."
+    },
+    {
+      "id": "col.blockloader-expr-pushdown",
+      "category": "col",
+      "name": "Expression Pushdown into Columnar Block Loader",
+      "description": "Evaluate unary/scalar expressions (e.g., LENGTH) directly during doc-values/column block decoding without materializing raw column values."
+    },
+    {
+      "id": "col.lucene-bulk-lookup",
+      "category": "col",
+      "name": "Direct Terms-Dictionary Bulk Keyword Lookup Join",
+      "description": "Bypass full query execution for single-keyword equality lookup joins by probing the segment terms dictionary in sorted bulk batches."
+    },
+    {
+      "id": "col.tsdb-post-agg-dim-extract",
+      "category": "col",
+      "name": "Post-Aggregation Time-Series Dimension Extraction",
+      "description": "Exploit constant-per-series dimension fields by aggregating on series ID + first doc ID and extracting dimension columns once per group after aggregation."
+    },
+    {
+      "id": "col.min-competitive-topn",
+      "category": "col",
+      "name": "Cross-Driver Min-Competitive Top-N Bound Pushback",
+      "description": "Aggregate local Top-K heaps across parallel scan drivers into a shared global competitive bound pushed back into storage/segment readers."
+    },
+    {
+      "id": "col.knn-bbq-quantization",
+      "category": "col",
+      "name": "Binary / DiskBBQ Vector Quantization with Oversampled Rescoring",
+      "description": "Use 1-bit binary quantization (BBQ in HNSW or DiskBBQ IVF) with SIMD Hamming distance and automatic oversampled full-precision rescoring."
+    },
+    {
+      "id": "col.date-trunc-query-tags",
+      "category": "col",
+      "name": "DATE_TRUNC / ROUND_TO Rewrite to Per-Bucket Range QueryAndTags",
+      "description": "Use shard min/max stats to convert time-bucketed COUNT(*) aggregations into per-bucket BKD range queries evaluated without doc-values scans."
+    },
+    {
+      "id": "col.esql-sampled-stats",
+      "category": "col",
+      "name": "Approximate Sampled Aggregation with Small-Shard Exact Fallback",
+      "description": "Rewrite eligible aggregations to sampled approximate execution on large shards while reverting to exact execution on small shards."
+    },
+    {
+      "id": "col.index-or-docvalues-choice",
+      "category": "col",
+      "name": "Adaptive Per-Segment Index vs. Doc-Values Filter Execution",
+      "description": "Defer choice between BKD/inverted index traversal (when leading) and columnar doc-values two-phase verification (when driven by a selective sibling) per segment."
+    },
+    {
+      "id": "col.agg-breadth-first-pruning",
+      "category": "col",
+      "name": "Breadth-First Top-K Bucket Pruning Before Child Aggregations",
+      "description": "Materialize and prune parent aggregation buckets to top-K before evaluating expensive nested sub-aggregations."
+    }
+  ]
+}
