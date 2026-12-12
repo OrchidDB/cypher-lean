@@ -149,21 +149,21 @@
 <rect x='570.6' y='578.2' width='10.8' height='10.8' rx='1.2' fill='#e879f9' stroke='#e879f9' stroke-width='0.0'/>
 <rect x='695.1' y='578.0' width='10.8' height='10.8' rx='1.2' fill='#e879f9' stroke='#e879f9' stroke-width='0.0'/>
 <rect x='819.6' y='578.3' width='10.8' height='10.8' rx='1.2' fill='#e879f9' stroke='#e879f9' stroke-width='0.0'/>
-<line x1='78.0' y1='589.5' x2='202.5' y2='553.8' stroke='#34d399' stroke-width='3.6' stroke-linecap='round'/>
-<line x1='202.5' y1='553.8' x2='327.0' y2='506.5' stroke='#34d399' stroke-width='3.6' stroke-linecap='round'/>
-<line x1='327.0' y1='506.5' x2='451.5' y2='413.6' stroke='#34d399' stroke-width='3.6' stroke-linecap='round'/>
-<line x1='451.5' y1='413.6' x2='576.0' y2='288.9' stroke='#34d399' stroke-width='3.6' stroke-linecap='round'/>
-<line x1='576.0' y1='288.9' x2='700.5' y2='172.8' stroke='#34d399' stroke-width='3.6' stroke-linecap='round'/>
-<line x1='700.5' y1='172.8' x2='825.0' y2='140.0' stroke='#34d399' stroke-width='3.6' stroke-linecap='round'/>
-<rect x='72.4' y='583.9' width='11.2' height='11.2' rx='1.2' fill='#34d399' stroke='#34d399' stroke-width='0.0'/>
-<rect x='196.9' y='548.2' width='11.2' height='11.2' rx='1.2' fill='#34d399' stroke='#34d399' stroke-width='0.0'/>
-<rect x='321.4' y='500.9' width='11.2' height='11.2' rx='1.2' fill='#34d399' stroke='#34d399' stroke-width='0.0'/>
-<rect x='445.9' y='408.0' width='11.2' height='11.2' rx='1.2' fill='#34d399' stroke='#34d399' stroke-width='0.0'/>
-<rect x='570.4' y='283.3' width='11.2' height='11.2' rx='1.2' fill='#34d399' stroke='#34d399' stroke-width='0.0'/>
-<rect x='694.9' y='167.2' width='11.2' height='11.2' rx='1.2' fill='#34d399' stroke='#34d399' stroke-width='0.0'/>
-<rect x='819.4' y='134.4' width='11.2' height='11.2' rx='1.2' fill='#34d399' stroke='#34d399' stroke-width='0.0'/>
-<rect x='842.4' y='130.9' width='9.2' height='9.2' rx='1.2' fill='#34d399' stroke='#34d399' stroke-width='0.0'/>
-<text x='860' y='140.0' font-size='15' font-weight='700' fill='#f1f5f9'>OrchidDB + Flink MV <tspan fill='#34d399' font-weight='700'>98.99M</tspan></text>
+<line x1='78.0' y1='587.6' x2='202.5' y2='551.9' stroke='#34d399' stroke-width='3.6' stroke-linecap='round'/>
+<line x1='202.5' y1='551.9' x2='327.0' y2='499.5' stroke='#34d399' stroke-width='3.6' stroke-linecap='round'/>
+<line x1='327.0' y1='499.5' x2='451.5' y2='410.4' stroke='#34d399' stroke-width='3.6' stroke-linecap='round'/>
+<line x1='451.5' y1='410.4' x2='576.0' y2='307.7' stroke='#34d399' stroke-width='3.6' stroke-linecap='round'/>
+<line x1='576.0' y1='307.7' x2='700.5' y2='185.6' stroke='#34d399' stroke-width='3.6' stroke-linecap='round'/>
+<line x1='700.5' y1='185.6' x2='825.0' y2='115.9' stroke='#34d399' stroke-width='3.6' stroke-linecap='round'/>
+<rect x='72.4' y='582.0' width='11.2' height='11.2' rx='1.2' fill='#34d399' stroke='#34d399' stroke-width='0.0'/>
+<rect x='196.9' y='546.3' width='11.2' height='11.2' rx='1.2' fill='#34d399' stroke='#34d399' stroke-width='0.0'/>
+<rect x='321.4' y='493.9' width='11.2' height='11.2' rx='1.2' fill='#34d399' stroke='#34d399' stroke-width='0.0'/>
+<rect x='445.9' y='404.8' width='11.2' height='11.2' rx='1.2' fill='#34d399' stroke='#34d399' stroke-width='0.0'/>
+<rect x='570.4' y='302.1' width='11.2' height='11.2' rx='1.2' fill='#34d399' stroke='#34d399' stroke-width='0.0'/>
+<rect x='694.9' y='180.0' width='11.2' height='11.2' rx='1.2' fill='#34d399' stroke='#34d399' stroke-width='0.0'/>
+<rect x='819.4' y='110.3' width='11.2' height='11.2' rx='1.2' fill='#34d399' stroke='#34d399' stroke-width='0.0'/>
+<rect x='842.4' y='106.8' width='9.2' height='9.2' rx='1.2' fill='#34d399' stroke='#34d399' stroke-width='0.0'/>
+<text x='860' y='115.9' font-size='15' font-weight='700' fill='#f1f5f9'>OrchidDB + Flink MV <tspan fill='#34d399' font-weight='700'>104.15M</tspan></text>
 <rect x='842.4' y='378.9' width='9.2' height='9.2' rx='1.2' fill='#e879f9' stroke='#e879f9' stroke-width='0.0'/>
 <text x='860' y='388.0' font-size='15' font-weight='700' fill='#f1f5f9'>PostgreSQL 19.0 + OrchidDB <tspan fill='#e879f9' font-weight='700'>3.98M</tspan></text>
 <circle cx='847.0' cy='407.5' r='4.6' fill='#38bdf8' stroke='#38bdf8' stroke-width='0.0'/>
