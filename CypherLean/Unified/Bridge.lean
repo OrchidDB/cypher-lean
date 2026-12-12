@@ -165,6 +165,11 @@ def partialAggToAggCall (pa : PartialAgg) (alias : String) : GraphIR.AggCall :=
     { kind := .engineFunction, alias, arg := some (.call "jsonb_obj_agg" args), distinct := false }
   | .arrayAgg e =>
     { kind := .engineFunction, alias, arg := some (.call "array_agg" [sqlExprToGraphExpr (fun _ c => .binding c) e]), distinct := false }
+  | .filtered inner pred =>
+    let innerCall := partialAggToAggCall inner alias
+    { kind := .engineFunction, alias,
+      arg := some (.call "agg_filter" [innerCall.arg.getD (.lit (.int 1)), sqlExprToGraphExpr (fun _ c => .binding c) pred]),
+      distinct := innerCall.distinct }
 
 def aggCallToPartialAgg? (ac : GraphIR.AggCall) : Option (PartialAgg × String) :=
   match ac.kind, ac.arg, ac.distinct with

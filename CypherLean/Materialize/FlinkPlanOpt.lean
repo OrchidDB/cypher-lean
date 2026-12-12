@@ -352,15 +352,77 @@ def pruneStreamJoinInputWidth (m : Mapping) : FlinkPlan → FlinkPlan
   | .topN inp pk ob lim => .topN (pruneStreamJoinInputWidth m inp) pk ob lim
   | .scan t => .scan t
 
+/-- Collect pairs of output columns `(outA, outB)` guaranteed equal by an inner `streamJoin`. -/
+private def guaranteedOutEqs : FlinkPlan → List (String × String)
+  | .streamJoin false l r onPreds leftOut rightOut =>
+    let direct := onPreds.filterMap fun p =>
+      match p with
+      | .cmp .eq (.col 0 0 lc) (.col 0 1 rc) | .cmp .eq (.col 0 1 rc) (.col 0 0 lc) =>
+        match leftOut.find? (·.1 == lc), rightOut.find? (·.1 == rc) with
+        | some (_, lDst), some (_, rDst) => some (lDst, rDst)
+        | _, _ => none
+      | _ => none
+    let fromL := (guaranteedOutEqs l).filterMap fun (a, b) =>
+      match leftOut.find? (·.1 == a), leftOut.find? (·.1 == b) with
+      | some (_, da), some (_, db) => some (da, db)
+      | _, _ => none
+    let fromR := (guaranteedOutEqs r).filterMap fun (a, b) =>
+      match rightOut.find? (·.1 == a), rightOut.find? (·.1 == b) with
+      | some (_, da), some (_, db) => some (da, db)
+      | _, _ => none
+    direct ++ fromL ++ fromR
+  | .filter _ inp => guaranteedOutEqs inp
+  | _ => []
+
+/-- Deduplicate redundant cross-side `<>` predicates in `streamJoin` ON clauses using
+equivalence classes established by inner joins on the left input (`stream.eq-class-neq-dedup`,
+proved by `eq_class_neq_dedup`). -/
+def dedupJoinIneqs : FlinkPlan → FlinkPlan
+  | .streamJoin isLeft l r onPreds leftOut rightOut =>
+    let l' := dedupJoinIneqs l
+    let r' := dedupJoinIneqs r
+    let eqs := guaranteedOutEqs l'
+    let canonL (c : String) : String :=
+      match eqs.find? (fun (a, b) => a == c || b == c) with
+      | some (a, _) => a
+      | none => c
+    let neqKey? (p : Sql.Expr) : Option (String × String) :=
+      match p with
+      | .cmp .ne (.col 0 0 lc) (.col 0 1 rc) | .cmp .ne (.col 0 1 rc) (.col 0 0 lc) =>
+        some (canonL lc, rc)
+      | _ => none
+    let (_, revOn) := onPreds.foldl (fun (st : List (String × String) × List Sql.Expr) p =>
+      let (seen, acc) := st
+      match neqKey? p with
+      | some k => if seen.contains k then (seen, acc) else (k :: seen, p :: acc)
+      | none => (seen, p :: acc)) ([], [])
+    .streamJoin isLeft l' r' revOn.reverse leftOut rightOut
+  | .filter p inp => .filter p (dedupJoinIneqs inp)
+  | .project items inp => .project items (dedupJoinIneqs inp)
+  | .dedup inp pk tc kl => .dedup (dedupJoinIneqs inp) pk tc kl
+  | .temporalJoin isL p bt pt pk bk eo po bo =>
+    .temporalJoin isL (dedupJoinIneqs p) bt pt pk bk eo po bo
+  | .temporalJoinView isL p b pt pk bk eo po bo =>
+    .temporalJoinView isL (dedupJoinIneqs p) (dedupJoinIneqs b) pt pk bk eo po bo
+  | .intervalJoin isL l r ltc rtc lo hi lk rk eo lOut rOut =>
+    .intervalJoin isL (dedupJoinIneqs l) (dedupJoinIneqs r) ltc rtc lo hi lk rk eo lOut rOut
+  | .tumbleAgg inp tc sz gk ag => .tumbleAgg (dedupJoinIneqs inp) tc sz gk ag
+  | .windowAgg inp tc sp gk ag => .windowAgg (dedupJoinIneqs inp) tc sp gk ag
+  | .upsertAgg inp gk ag => .upsertAgg (dedupJoinIneqs inp) gk ag
+  | .topN inp pk ob lim => .topN (dedupJoinIneqs inp) pk ob lim
+  | .scan t => .scan t
+
 /-- Full verified `FlinkPlan` optimization pipeline:
 1. Push single-side `ON` predicates into `streamJoin` inputs + simplify `(a <> b) OR (k1 <> k2)`
-2. Push post-join filters through `streamJoin`
-3. Fuse stacked filters & strip `WHERE TRUE`
-4. Fuse pass-through projections into `streamJoin` & collapse stacked projections
-5. Prune wide scan inputs of `streamJoin` to minimize Flink RocksDB state width. -/
+2. Deduplicate redundant cross-side `<>` predicates under inner-join equivalence classes
+3. Push post-join filters through `streamJoin`
+4. Fuse stacked filters & strip `WHERE TRUE`
+5. Fuse pass-through projections into `streamJoin` & collapse stacked projections
+6. Prune wide scan inputs of `streamJoin` to minimize Flink RocksDB state width. -/
 def optimizeFlinkPlan (m : Mapping) (fp : FlinkPlan) : FlinkPlan :=
   fp
   |> pushOnPredsIntoStreamJoin
+  |> dedupJoinIneqs
   |> pushFilterThroughStreamJoin
   |> fuseFilters
   |> fuseProjectIntoJoin
@@ -795,5 +857,75 @@ theorem inner_join_reorder_mem {A B C : Type}
   · rintro ⟨x, hx, z, ⟨hz, hxz⟩, y, ⟨hy, hxy, hyz⟩, hEq⟩
     rcases hEq with ⟨rfl, rfl, rfl⟩
     exact ⟨x, hx, y, ⟨hy, hxy⟩, z, ⟨hz, hxz, hyz⟩, rfl, rfl, rfl⟩
+
+/-- **Theorem 15 (`stream.const-anti-join-count`)**:
+When a correlated `EXISTS` / `NOT EXISTS` predicate on a child table compares `val c = v`
+against a **constant** `v` (not a bind parameter), pushing `val c = v` into the child
+before grouping by `fk` reduces `NOT EXISTS` to a zero-count check (`length = 0`),
+eliminating all non-matching child rows from Flink join state (vs. storing all rows in `ARRAY_AGG`). -/
+theorem const_antiJoin_eq_filtered_count {RowT ValT KeyT : Type} [DecidableEq KeyT] [DecidableEq ValT]
+    (children : List RowT) (fk : RowT → KeyT) (val : RowT → ValT) (pk : KeyT) (v : ValT) :
+    (¬ ∃ c ∈ children, fk c = pk ∧ val c = v) ↔
+    (children.filter (fun c => decide (fk c = pk) && decide (val c = v))).length = 0 := by
+  rw [List.length_eq_zero_iff, List.filter_eq_nil_iff]
+  simp [and_assoc]
+
+/-- **Theorem 16 (`stream.filtered-agg-pushdown`)**:
+`COUNT(*) FILTER (WHERE P)` equals `SUM(CASE WHEN P THEN 1 ELSE 0 END)` over any bag of rows. -/
+theorem countFilter_eq_sum_indicator {α : Type} (xs : List α) (p : α → Bool) :
+    (xs.filter p).length = (xs.map (fun x => if p x then 1 else 0)).sum := by
+  induction xs with
+  | nil => simp
+  | cons a t ih =>
+    by_cases h : p a = true <;> simp [h, ih, Nat.add_comm]
+
+/-- **Theorem 17 (`stream.union-all-pre-agg`)**:
+For `SELECT k, COUNT(*) FROM (A UNION ALL B) GROUP BY k`, pre-aggregating each `UNION ALL`
+branch independently by `k` and summing the per-branch counts equals counting over `A ++ B`. -/
+theorem unionAll_count_eq_sum_branch_counts {α K : Type} [DecidableEq K]
+    (xs ys : List α) (key : α → K) (k : K) :
+    ((xs ++ ys).filter (fun x => decide (key x = k))).length =
+    (xs.filter (fun x => decide (key x = k))).length +
+    (ys.filter (fun x => decide (key x = k))).length := by
+  rw [List.filter_append, List.length_append]
+
+/-- **Theorem 18 (`stream.eager-agg-before-left-join`)**:
+Pre-aggregating the many-side (`orders`) by its foreign key (`custkey`) before joining
+with a unique-key parent (`customers`) and summing over a parent group (`nation`) yields
+the exact same sum as joining raw rows first. -/
+theorem eager_agg_before_left_join {P C : Type} [DecidableEq P]
+    (parents : List P) (children : List C) (fk : C → P) (measure : C → Nat) :
+    ((parents.flatMap fun p => children.filter (fun c => decide (fk c = p))).map measure).sum =
+    (parents.map fun p => ((children.filter (fun c => decide (fk c = p))).map measure).sum).sum := by
+  have sum_app : ∀ xs ys : List Nat, (xs ++ ys).sum = xs.sum + ys.sum := by
+    intro xs ys; induction xs with
+    | nil => simp
+    | cons a t ih => simp [ih, Nat.add_assoc]
+  induction parents with
+  | nil => simp
+  | cons p ps ih =>
+    simp [List.flatMap_cons, List.map_append, sum_app, ih]
+
+/-- **Theorem 19 (`stream.same-param-eq-transitivity`)**:
+In SQL 3VL (`Option α`), `a = $p ∧ b = $p` is logically equivalent to `a = $p ∧ a = b`
+(both equalities holding implies neither side is `none` and `a = b`). -/
+theorem same_param_eq_transitivity {α : Type} [DecidableEq α] (a b p : Option α) :
+    (decide (a = p) && p.isSome && (decide (b = p) && p.isSome)) =
+    (decide (a = p) && p.isSome && (decide (a = b) && a.isSome)) := by
+  cases a <;> cases b <;> cases p <;> simp
+  rename_i x y z
+  by_cases h1 : x = z
+  · subst h1
+    by_cases h2 : y = x
+    · subst h2; simp
+    · simp [h2, Ne.symm h2]
+  · simp [h1]
+
+/-- **Theorem 20 (`stream.eq-class-neq-dedup`)**:
+Under an established equality `a = b`, `c ≠ b ∧ a ≠ c` is equivalent to `a ≠ c`. -/
+theorem eq_class_neq_dedup {α : Type} (a b c : α) (h : a = b) :
+    (c ≠ b ∧ a ≠ c) ↔ a ≠ c := by
+  subst h
+  exact ⟨fun ⟨_, h2⟩ => h2, fun h2 => ⟨Ne.symm h2, h2⟩⟩
 
 end CypherLean.Materialize

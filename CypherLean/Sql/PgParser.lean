@@ -578,7 +578,14 @@ private partial def parsePrimary : PM PgExpr := do
       let _ ← advance
       let s ← advance
       if s.kind != .str then throw s!"expected string after INTERVAL at pos {s.pos}"
-      pure (.interval s.text)
+      let nxt ← peek
+      let unitKws := ["YEAR", "YEARS", "MONTH", "MONTHS", "DAY", "DAYS",
+                      "HOUR", "HOURS", "MINUTE", "MINUTES", "SECOND", "SECONDS", "MILLISECOND", "MILLISECONDS"]
+      if nxt.kind == .word && unitKws.contains nxt.text.toUpper then
+        let uTok ← advance
+        pure (.interval s!"{s.text} {uTok.text.toLower}")
+      else
+        pure (.interval s.text)
     else if (u == "TIMESTAMP" || u == "DATE" || u == "TIME") && (← peekN 1).kind == .str then
       let _ ← advance
       let s ← advance

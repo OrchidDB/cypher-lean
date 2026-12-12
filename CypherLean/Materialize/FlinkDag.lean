@@ -85,6 +85,7 @@ def partialAggBeq : PartialAgg → PartialAgg → Bool
     fs1.length == fs2.length &&
       (fs1.zip fs2).all fun ((k1, e1), (k2, e2)) => k1 == k2 && sqlExprBeq e1 e2
   | .arrayAgg a, .arrayAgg b => sqlExprBeq a b
+  | .filtered a1 p1, .filtered a2 p2 => partialAggBeq a1 a2 && sqlExprBeq p1 p2
   | _, _ => false
 
 def partialAggNamedListBeq : List (PartialAgg × String) → List (PartialAgg × String) → Bool
@@ -677,7 +678,7 @@ structure MultiSplitConfig where
   exactCurrentState : Bool := false
   /-- Push unfiltered `ORDER BY ... LIMIT K` (`K ≤ 200`) into Flink `TopN`. -/
   pushTopN : Bool := false
-  skipSingleTableProject : Bool := false
+  skipSingleTableProject : Bool := true
   maxStreamJoinDepth : Nat := 0
   maxRegularJoinStateRows : Nat := 0
   materializeResidualCounts : Bool := false
@@ -1087,7 +1088,33 @@ private partial def registerQuery (cfg : MultiSplitConfig) (m : Mapping)
     match sp.flink with
     | none =>
       -- Recurse into uncorrelated derived FROM / LEFT JOIN subqueries (e.g. BSBM Q7)!
+      -- Also handle `SELECT k, COUNT(*) FROM (A UNION ALL B) GROUP BY k` by pre-aggregating
+      -- each UNION ALL branch independently (`stream.union-all-pre-agg`, proved by
+      -- `unionAll_count_eq_sum_branch_counts`)!
       match sp.postgres with
+      | .mk false [(.col 0 0 kCol, kAlias), (.countStar, cntAlias)]
+            [.item (.derived (.unionAll uNames brA brB))] [] (some [.col 0 0 gkCol]) ord off lim =>
+        if kCol == gkCol && uNames.contains kCol then
+          let keyIdx := uNames.findIdx (· == kCol)
+          let mkBranchAgg (br : Sql.Select) : Option Sql.Select :=
+            match br with
+            | .mk false bItems bFroms bFilter none [] 0 none =>
+              match bItems[keyIdx]? with
+              | some (kExpr, _) =>
+                some (.mk false [(kExpr, kCol), (.countStar, "__b_cnt")] bFroms bFilter (some [kExpr]) [] 0 none)
+              | none => none
+            | _ => none
+          match mkBranchAgg brA, mkBranchAgg brB with
+          | some aggA, some aggB =>
+            let (s1, p1, aggA') := registerQuery cfg m sinks pgs aggA stats
+            let (s2, p2, aggB') := registerQuery cfg m s1 p1 aggB stats
+            let u' := Sql.Select.unionAll [kCol, "__b_cnt"] aggA' aggB'
+            let outerQ : Sql.Select :=
+              .mk false [(.col 0 0 kCol, kAlias), (.agg .sum (.col 0 0 "__b_cnt"), cntAlias)]
+                [.item (.derived u')] [] (some [.col 0 0 kCol]) ord off lim
+            (s2, p2, outerQ)
+          | _, _ => (sinks, pgs, sp.postgres)
+        else (sinks, pgs, sp.postgres)
       | .mk d items froms filter grp ord off lim =>
         let (s', p', revFroms) := froms.foldl (fun (ss, pp, acc) fr =>
           match fr with
@@ -1873,8 +1900,32 @@ def compileMultiQuery (cfg : MultiSplitConfig) (m : Mapping) (queries : List Sql
         let sp := splitSelect qCfg m q stats
         match sp.flink with
         | none =>
-          -- Recurse into uncorrelated derived FROM / LEFT JOIN subqueries (e.g. BSBM Q7)!
+          -- Recurse into uncorrelated derived FROM / LEFT JOIN subqueries (e.g. BSBM Q7)
+          -- and `SELECT k, COUNT(*) FROM (A UNION ALL B) GROUP BY k` pre-aggregation!
           match sp.postgres with
+          | .mk false [(.col 0 0 kCol, kAlias), (.countStar, cntAlias)]
+                [.item (.derived (.unionAll uNames brA brB))] [] (some [.col 0 0 gkCol]) ord off lim =>
+            if kCol == gkCol && uNames.contains kCol then
+              let keyIdx := uNames.findIdx (· == kCol)
+              let mkBranchAgg (br : Sql.Select) : Option Sql.Select :=
+                match br with
+                | .mk false bItems bFroms bFilter none [] 0 none =>
+                  match bItems[keyIdx]? with
+                  | some (kExpr, _) =>
+                    some (.mk false [(kExpr, kCol), (.countStar, "__b_cnt")] bFroms bFilter (some [kExpr]) [] 0 none)
+                  | none => none
+                | _ => none
+              match mkBranchAgg brA, mkBranchAgg brB with
+              | some aggA, some aggB =>
+                let (s1, p1, aggA') := registerQuery cfg m sinks pgs aggA stats
+                let (s2, p2, aggB') := registerQuery cfg m s1 p1 aggB stats
+                let u' := Sql.Select.unionAll [kCol, "__b_cnt"] aggA' aggB'
+                let outerQ : Sql.Select :=
+                  .mk false [(.col 0 0 kCol, kAlias), (.agg .sum (.col 0 0 "__b_cnt"), cntAlias)]
+                    [.item (.derived u')] [] (some [.col 0 0 kCol]) ord off lim
+                (s2, p2.push (none, outerQ))
+              | _, _ => (sinks, pgs.push (none, sp.postgres))
+            else (sinks, pgs.push (none, sp.postgres))
           | .mk d items froms filter grp ord off lim =>
             let (s', p', revFroms) := froms.foldl (fun (ss, pp, acc) fr =>
               match fr with

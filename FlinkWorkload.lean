@@ -230,6 +230,8 @@ private def renderPgPartialAgg (colRef : Nat → String → String) : PartialAgg
     pure s!"COALESCE(jsonb_agg(jsonb_build_object({String.intercalate ", " pairs})), '[]'::jsonb)"
   | .arrayAgg e => do
     pure s!"array_agg({← renderPgExpr colRef e})"
+  | .filtered inner pred => do
+    pure s!"{← renderPgPartialAgg colRef inner} FILTER (WHERE {← renderPgExpr colRef pred})"
 
 /-- Render the equivalent quiescent PostgreSQL `SELECT` for a `FlinkPlan`, allowing
 live PostgreSQL benchmarks to populate the materialized sink tables directly. -/
@@ -277,6 +279,21 @@ private def renderPgBackfillSelect : FlinkPlan → Except String String
       let kSel ← gks.mapM fun (e, n) => do pure s!"{← renderPgExpr (fun _ c => pgQ c) e} AS {pgQ n}"
       let kGrp ← gks.mapM fun (e, _) => renderPgExpr (fun _ c => pgQ c) e
       pure s!"SELECT {String.intercalate ", " (kSel ++ aSel)} FROM ({sub}) AS \"u_in\" GROUP BY {String.intercalate ", " kGrp}"
+  | .intervalJoin isLeft left right ltc rtc loMs hiMs lKeys rKeys extraOn leftOut rightOut => do
+    let lSub ← renderPgBackfillSelect left
+    let rSub ← renderPgBackfillSelect right
+    let kw := if isLeft then "LEFT JOIN" else "INNER JOIN"
+    let lCols := leftOut.map fun (s, d) => s!"\"l\".{pgQ s} AS {pgQ d}"
+    let rCols := rightOut.map fun (s, d) => s!"\"r\".{pgQ s} AS {pgQ d}"
+    let eqPreds ← (lKeys.zip rKeys).mapM fun (le, re) => do
+      let ls ← renderPgExpr (fun _ c => s!"\"l\".{pgQ c}") le
+      let rs ← renderPgExpr (fun _ c => s!"\"r\".{pgQ c}") re
+      pure s!"{ls} = {rs}"
+    let boundPred := s!"\"r\".{pgQ rtc} BETWEEN \"l\".{pgQ ltc} + INTERVAL '{loMs} milliseconds' AND \"l\".{pgQ ltc} + INTERVAL '{hiMs} milliseconds'"
+    let exPreds ← extraOn.mapM fun oe =>
+      renderPgExpr (fun pos c => if pos == 0 then s!"\"l\".{pgQ c}" else s!"\"r\".{pgQ c}") oe
+    let onClause := String.intercalate " AND " (eqPreds ++ [boundPred] ++ exPreds)
+    pure s!"SELECT {String.intercalate ", " (lCols ++ rCols)} FROM ({lSub}) AS \"l\" {kw} ({rSub}) AS \"r\" ON {onClause}"
   | .streamJoin isLeft left right onPreds leftOut rightOut => do
     let lSub ← renderPgBackfillSelect left
     let rSub ← renderPgBackfillSelect right
@@ -386,7 +403,7 @@ private def handleWorkload (raw : String) : Except String WireValue := do
   let allowMutable := (cfgObj.getObjValAs? Bool "allowMutableDrive").toOption.getD false
   let exactCurr := (cfgObj.getObjValAs? Bool "exactCurrentState").toOption.getD false
   let pushTopN := (cfgObj.getObjValAs? Bool "pushTopN").toOption.getD true
-  let skipSingleTbl := (cfgObj.getObjValAs? Bool "skipSingleTableProject").toOption.getD false
+  let skipSingleTbl := (cfgObj.getObjValAs? Bool "skipSingleTableProject").toOption.getD true
   let maxSJDepth := (cfgObj.getObjValAs? Nat "maxStreamJoinDepth").toOption.getD 0
   let runSqlOpt := (cfgObj.getObjValAs? Bool "optimizeSql").toOption.getD true
   let srcStr := (cfgObj.getObjValAs? String "source").toOption.getD "postgres-cdc"

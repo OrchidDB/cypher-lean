@@ -184,6 +184,8 @@ def renderPartialAgg (colRef : Nat → String → String) : PartialAgg → Excep
     pure s!"JSON_ARRAYAGG(JSON_OBJECT({String.intercalate ", " pairs} NULL ON NULL) NULL ON NULL)"
   | .arrayAgg e => do
     pure s!"ARRAY_AGG({← renderFlinkExpr colRef e})"
+  | .filtered inner pred => do
+    pure s!"{← renderPartialAgg colRef inner} FILTER (WHERE {← renderFlinkExpr colRef pred})"
 
 /-- Render a projection item, omitting redundant `` `c` AS `c` `` when identity. -/
 private def renderProjItem (e : Sql.Expr) (outName : String) (useCypherUdfs : Bool := false) : Except String String := do

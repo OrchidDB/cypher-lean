@@ -5386,6 +5386,127 @@
       "summary": "Greedily absorbs inner tables connected via equi-join predicates (=, breaking ties by StreamMeta.estimatedRows) before non-equi joins (<>, <, >), preventing product x product Cartesian blowups in BSBM Q5. Proved exact (inner_join_reorder_mem).",
       "gap": "",
       "verified": true
+    },
+    {
+      "id": "stream.interval-join-time-bound",
+      "support": "full",
+      "name": "Bounded event-time interval join from SQL INTERVAL predicates",
+      "where": [
+        "CypherLean/Sql/PgParser.lean:parseAtom",
+        "CypherLean/Materialize/Split.lean:matchIntervalBound"
+      ],
+      "summary": "Compiles appendStream x appendStream joins with SQL INTERVAL 'n' UNIT event-time range predicates (e.g. Nexmark Q8) into bounded O(W) append-only Flink Interval Joins.",
+      "conditions": "Both inputs are appendStream with watermarks and bounded lower/upper event-time predicates.",
+      "default": "always",
+      "proved": "partial",
+      "proof": [
+        "CypherLean/Materialize/FlinkIR.lean:evalFlinkAt"
+      ],
+      "verified": true,
+      "gap": ""
+    },
+    {
+      "id": "stream.filtered-agg-pushdown",
+      "support": "full",
+      "name": "Filtered and COUNT(DISTINCT) aggregate pushdown into streaming upsertAgg",
+      "where": [
+        "CypherLean/Materialize/FlinkIR.lean:PartialAgg.filtered",
+        "CypherLean/Materialize/Split.lean:decomposeAggItem"
+      ],
+      "summary": "Pushes SQL FILTER (WHERE P) conditional aggregates and COUNT(DISTINCT) into Flink upsertAgg and automatically emits table.optimizer.distinct-agg.split.enabled = true.",
+      "conditions": "Unwindowed or windowed streaming aggregation with allowUpsertAgg = true.",
+      "default": "always",
+      "proved": "full",
+      "proof": [
+        "CypherLean/Materialize/FlinkPlanOpt.lean:countFilter_eq_sum_indicator"
+      ],
+      "verified": true,
+      "gap": ""
+    },
+    {
+      "id": "stream.distinct-on-dedup",
+      "support": "full",
+      "name": "PostgreSQL DISTINCT ON to Flink Stream Deduplication",
+      "where": [
+        "CypherLean/Materialize/Split.lean:trySplitDistinctOn"
+      ],
+      "summary": "Recognizes PostgreSQL SELECT DISTINCT ON (k) ... ORDER BY k, ts DESC/ASC and compiles it directly into Flink Stream Deduplication (1 row/key state, PK = k).",
+      "conditions": "Single streaming table with key-partitioned ROW_NUMBER() = 1 ordering.",
+      "default": "always",
+      "proved": "partial",
+      "proof": [
+        "CypherLean/Materialize/FlinkIR.lean:FlinkPlan.dedup"
+      ],
+      "verified": true,
+      "gap": ""
+    },
+    {
+      "id": "stream.const-anti-join-count",
+      "support": "full",
+      "name": "Constant-predicate correlated EXISTS / NOT EXISTS anti-join pushdown",
+      "where": [
+        "CypherLean/Materialize/Split.lean:splitSelectCore"
+      ],
+      "summary": "Pushes constant child predicates before FK grouping in correlated EXISTS/NOT EXISTS streaming semi/anti-joins, eliminating non-matching child rows from RocksDB state.",
+      "conditions": "Correlated EXISTS/NOT EXISTS with constant child filter and allowStreamToStreamJoin = true.",
+      "default": "always",
+      "proved": "full",
+      "proof": [
+        "CypherLean/Materialize/FlinkPlanOpt.lean:const_antiJoin_eq_filtered_count"
+      ],
+      "verified": true,
+      "gap": ""
+    },
+    {
+      "id": "stream.union-all-pre-agg",
+      "support": "full",
+      "name": "UNION ALL branch pre-aggregation pushdown",
+      "where": [
+        "CypherLean/Materialize/FlinkDag.lean:registerQuery"
+      ],
+      "summary": "Pre-aggregates each UNION ALL branch independently into O(G) Flink upsertAgg sinks before summing branch counts in the residual query.",
+      "conditions": "SELECT k, COUNT(*) FROM (A UNION ALL B) GROUP BY k over streaming sources.",
+      "default": "always",
+      "proved": "full",
+      "proof": [
+        "CypherLean/Materialize/FlinkPlanOpt.lean:unionAll_count_eq_sum_branch_counts"
+      ],
+      "verified": true,
+      "gap": ""
+    },
+    {
+      "id": "stream.same-param-eq-transitivity",
+      "support": "full",
+      "name": "3VL-exact same-parameter equality transitivity",
+      "where": [
+        "CypherLean/Materialize/Split.lean:inferSameParamEqualities"
+      ],
+      "summary": "Rewrites a = $k AND b = $k to a = $k AND a = b (3VL-exact), turning non-equi cross-joins and multi-key TopN partitions (e.g. BSBM Q5) into single-key equi-joins.",
+      "conditions": "WHERE conjunction binding two distinct columns to the same parameter $k.",
+      "default": "always",
+      "proved": "full",
+      "proof": [
+        "CypherLean/Materialize/FlinkPlanOpt.lean:same_param_eq_transitivity"
+      ],
+      "verified": true,
+      "gap": ""
+    },
+    {
+      "id": "stream.eq-class-neq-dedup",
+      "support": "full",
+      "name": "Equivalence-class join inequality deduplication",
+      "where": [
+        "CypherLean/Materialize/FlinkPlanOpt.lean:dedupJoinIneqs"
+      ],
+      "summary": "Eliminates redundant cross-side <> predicates in streamJoin ON clauses using inner-join column equivalence classes.",
+      "conditions": "Streaming inner join with multiple <> predicates over columns equated by an upstream inner join.",
+      "default": "always",
+      "proved": "full",
+      "proof": [
+        "CypherLean/Materialize/FlinkPlanOpt.lean:eq_class_neq_dedup"
+      ],
+      "verified": true,
+      "gap": ""
     }
   ],
   "new_ids": [
@@ -5688,6 +5809,48 @@
       "category": "stream",
       "name": "Equi-join-first streaming join ordering to avoid non-equi state blowup",
       "description": "Orders inner streaming joins to absorb equi-join-connected tables (smallest estimatedRows first) before non-equi joins, preventing Cartesian RocksDB state blowup (inner_join_reorder_mem)."
+    },
+    {
+      "id": "stream.interval-join-time-bound",
+      "category": "stream",
+      "name": "Bounded event-time interval join from SQL INTERVAL predicates",
+      "description": "Compiles appendStream x appendStream joins with SQL INTERVAL 'n' UNIT event-time range predicates (e.g. Nexmark Q8) into bounded O(W) append-only Flink Interval Joins."
+    },
+    {
+      "id": "stream.filtered-agg-pushdown",
+      "category": "stream",
+      "name": "Filtered and COUNT(DISTINCT) aggregate pushdown into streaming upsertAgg",
+      "description": "Pushes SQL FILTER (WHERE P) conditional aggregates and COUNT(DISTINCT) into Flink upsertAgg and automatically emits table.optimizer.distinct-agg.split.enabled = true."
+    },
+    {
+      "id": "stream.distinct-on-dedup",
+      "category": "stream",
+      "name": "PostgreSQL DISTINCT ON to Flink Stream Deduplication",
+      "description": "Recognizes PostgreSQL SELECT DISTINCT ON (k) ... ORDER BY k, ts DESC/ASC and compiles it directly into Flink Stream Deduplication (1 row/key state, PK = k)."
+    },
+    {
+      "id": "stream.const-anti-join-count",
+      "category": "stream",
+      "name": "Constant-predicate correlated EXISTS / NOT EXISTS anti-join pushdown",
+      "description": "Pushes constant child predicates before FK grouping in correlated EXISTS/NOT EXISTS streaming semi/anti-joins, eliminating non-matching child rows from RocksDB state."
+    },
+    {
+      "id": "stream.union-all-pre-agg",
+      "category": "stream",
+      "name": "UNION ALL branch pre-aggregation pushdown",
+      "description": "Pre-aggregates each UNION ALL branch independently into O(G) Flink upsertAgg sinks before summing branch counts in the residual query."
+    },
+    {
+      "id": "stream.same-param-eq-transitivity",
+      "category": "stream",
+      "name": "3VL-exact same-parameter equality transitivity",
+      "description": "Rewrites a = $k AND b = $k to a = $k AND a = b (3VL-exact), turning non-equi cross-joins and multi-key TopN partitions (e.g. BSBM Q5) into single-key equi-joins."
+    },
+    {
+      "id": "stream.eq-class-neq-dedup",
+      "category": "stream",
+      "name": "Equivalence-class join inequality deduplication",
+      "description": "Eliminates redundant cross-side <> predicates in streamJoin ON clauses using inner-join column equivalence classes."
     }
   ]
 }

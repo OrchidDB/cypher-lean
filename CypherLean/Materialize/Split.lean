@@ -61,7 +61,7 @@ structure SplitConfig where
   pushTopN : Bool := false
   /-- Skip single-table `project`-only sinks (no joins, no aggregation, no TopN) since
   PostgreSQL already serves indexed single-table reads in ~0.02 ms without CDC duplication. -/
-  skipSingleTableProject : Bool := false
+  skipSingleTableProject : Bool := true
   /-- Hard cap on the number of stateful regular `streamJoin` operators per Flink plan
   (`0` = unlimited). Excess joins stay in PostgreSQL to prevent RocksDB state blowup. -/
   maxStreamJoinDepth : Nat := 0
@@ -580,6 +580,67 @@ partial def decomposeAggItem (idx : Nat) (isGlobal : Bool) (allowCountDistinct :
           [{ name := sCol, type := .double, nullable := true },
            { name := cCol, type := .int64, nullable := false }])
       else none
+    | .fn "__pg_count_star_filter" [pred] =>
+      if isFlinkSafeExpr pred then
+        let col := s!"__cntf_{idx}"
+        let pgExpr :=
+          if isGlobal then
+            .caseWhen [(.isNull (.agg .sum (.col 0 0 col)), .lit (.int 0))] (.agg .sum (.col 0 0 col))
+          else .agg .sum (.col 0 0 col)
+        some ([(.filtered .countStar (rewriteToFlink pred), col)], (cntOut pgExpr, outName),
+          [{ name := col, type := .int64, nullable := false }])
+      else none
+    | .fn "__pg_distinct_count" [arg] =>
+      if allowCountDistinct && isFlinkSafeExpr arg then
+        let col := s!"__cntd_{idx}"
+        let pgExpr :=
+          if isGlobal then
+            .caseWhen [(.isNull (.agg .sum (.col 0 0 col)), .lit (.int 0))] (.agg .sum (.col 0 0 col))
+          else .agg .sum (.col 0 0 col)
+        some ([(.countDistinct (rewriteToFlink arg), col)], (cntOut pgExpr, outName),
+          [{ name := col, type := .int64, nullable := false }])
+      else none
+    | .fn "__pg_filter_count" [arg, pred] =>
+      if isFlinkSafeExpr arg && isFlinkSafeExpr pred then
+        let col := s!"__cntf_{idx}"
+        let pgExpr :=
+          if isGlobal then
+            .caseWhen [(.isNull (.agg .sum (.col 0 0 col)), .lit (.int 0))] (.agg .sum (.col 0 0 col))
+          else .agg .sum (.col 0 0 col)
+        some ([(.filtered (.count (rewriteToFlink arg)) (rewriteToFlink pred), col)], (cntOut pgExpr, outName),
+          [{ name := col, type := .int64, nullable := false }])
+      else none
+    | .fn "__pg_filter_sum" [arg, pred] =>
+      if isFlinkSafeExpr arg && isFlinkSafeExpr pred && (!exactTypes || exprTy arg == some .int64) then
+        let col := s!"__sumf_{idx}"
+        let pe : Sql.Expr := .agg .sum (.col 0 0 col)
+        some ([(.filtered (.sum (rewriteToFlink arg)) (rewriteToFlink pred), col)], (pe, outName),
+          [{ name := col, type := (exprTy arg).getD .double, nullable := true }])
+      else none
+    | .fn "__pg_distinct___pg_filter_count" [arg, pred] =>
+      if allowCountDistinct && isFlinkSafeExpr arg && isFlinkSafeExpr pred then
+        let col := s!"__cntdf_{idx}"
+        let pgExpr :=
+          if isGlobal then
+            .caseWhen [(.isNull (.agg .sum (.col 0 0 col)), .lit (.int 0))] (.agg .sum (.col 0 0 col))
+          else .agg .sum (.col 0 0 col)
+        some ([(.filtered (.countDistinct (rewriteToFlink arg)) (rewriteToFlink pred), col)], (cntOut pgExpr, outName),
+          [{ name := col, type := .int64, nullable := false }])
+      else none
+    | .caseWhen [(.isNotNull (.agg .sum arg), .agg .sum arg2)] fallback =>
+      if exprBeq arg arg2 && isFlinkSafeExpr arg && (collectLevel0Cols fallback).isEmpty && (!exactTypes || exprTy arg == some .int64) then
+        let col := s!"__sum_{idx}"
+        let pe : Sql.Expr := .agg .sum (.col 0 0 col)
+        let coalesced := Sql.Expr.caseWhen [(.isNotNull pe, pe)] fallback
+        some ([(.sum (rewriteToFlink arg), col)], (coalesced, outName),
+          [{ name := col, type := (exprTy arg).getD .double, nullable := true }])
+      else none
+    | .agg .collect arg | .agg .collectList arg =>
+      if isFlinkSafeExpr arg then
+        let col := s!"__arr_{idx}"
+        some ([(.arrayAgg (rewriteToFlink arg), col)], (.col 0 0 col, outName),
+          [{ name := col, type := .list ((exprTy arg).getD .text), nullable := true }])
+      else none
     | _ => none
 
 /-- Detect if a `Sql.From` item is a `SELECT DISTINCT ... FROM <streamTable>` derived table
@@ -593,14 +654,33 @@ def matchDistinctStreamView (m : Mapping) : Sql.From → Option (String × Strea
     else none
   | _ => none
 
-/-- Extract an integer literal from an expression (handling negative ints). -/
-def asIntLit : Sql.Expr → Option Int
+/-- Parse a SQL `INTERVAL` string (e.g. `"10 second"`, `"5 minutes"`, `"1 hour"`, `"2 days"`)
+into milliseconds for Flink event-time interval joins. -/
+def parseIntervalMs (s : String) : Option Int :=
+  let parts := (s.trim.splitOn " ").filter (· != "")
+  match parts with
+  | [numStr, unitStr] =>
+    match numStr.toInt? with
+    | some n =>
+      let u := unitStr.toLower
+      if u.startsWith "millisec" || u == "ms" then some n
+      else if u.startsWith "sec" then some (n * 1000)
+      else if u.startsWith "min" then some (n * 60000)
+      else if u.startsWith "hour" then some (n * 3600000)
+      else if u.startsWith "day" then some (n * 86400000)
+      else none
+    | none => none
+  | _ => none
+
+/-- Extract an integer or `INTERVAL` millisecond offset from an expression. -/
+def asIntervalOffsetMs : Sql.Expr → Option Int
   | .lit (.int i) => some i
+  | .fn "__pg_interval" [.lit (.string s)] => parseIntervalMs s
   | _ => none
 
 /-- Match an event-time bound between `rPos.rTime` and `lPos.lTime`:
-- `r.rt >= l.lt + k` or `r.rt >= l.lt - k` → lower bound `(true, delta)`
-- `r.rt <= l.lt + k` or `r.rt <= l.lt - k` → upper bound `(false, delta)` -/
+- `r.rt >= l.lt + k` or `l.lt + k <= r.rt` → lower bound `(true, delta)`
+- `r.rt <= l.lt + k` or `l.lt + k >= r.rt` → upper bound `(false, delta)` -/
 def matchIntervalBound (absPositions : List Nat) (lTime : String) (rPos : Nat) (rTime : String)
     (e : Sql.Expr) : Option (Bool × Int) :=
   let isLTime : Sql.Expr → Bool
@@ -610,14 +690,18 @@ def matchIntervalBound (absPositions : List Nat) (lTime : String) (rPos : Nat) (
     | .col 0 p c => p == rPos && c == rTime
     | _ => false
   let lTimeOffset : Sql.Expr → Option Int
-    | .arith .add a b => if isLTime a then asIntLit b else none
-    | .arith .sub a b => if isLTime a then (asIntLit b).map (- ·) else none
+    | .arith .add a b => if isLTime a then asIntervalOffsetMs b else none
+    | .arith .sub a b => if isLTime a then (asIntervalOffsetMs b).map (- ·) else none
     | x => if isLTime x then some 0 else none
   match e with
   | .cmp .ge a b =>
-    if isRTime a then (lTimeOffset b).map (true, ·) else none
+    if isRTime a then (lTimeOffset b).map (true, ·)
+    else if isRTime b then (lTimeOffset a).map (false, ·)
+    else none
   | .cmp .le a b =>
-    if isRTime a then (lTimeOffset b).map (false, ·) else none
+    if isRTime a then (lTimeOffset b).map (false, ·)
+    else if isRTime b then (lTimeOffset a).map (true, ·)
+    else none
   | _ => none
 
 /-- Extract `(lowerMs, upperMs, remainingConjuncts)` for an event-time interval join
@@ -670,6 +754,12 @@ private partial def stripRollupAgg : Sql.Expr → Sql.Expr
 private def colsAtPos (targetPos : Nat) (e : Sql.Expr) : List String :=
   (collectLevel0Cols e).filterMap fun (p, c) => if p == targetPos then some c else none
 
+private def partialAggCols0 : PartialAgg → List String
+  | .countStar => []
+  | .count e | .countDistinct e | .sum e | .min e | .max e | .arrayAgg e => colsAtPos 0 e
+  | .jsonbObjAgg fs => fs.flatMap fun (_, e) => colsAtPos 0 e
+  | .filtered inner pred => partialAggCols0 inner ++ colsAtPos 0 pred
+
 /-- **Projection Pushdown (Column Pruning) inside `FlinkPlan`**:
 Prunes unused output columns from `temporalJoin`, `temporalJoinView`, `intervalJoin`,
 and `streamJoin` so unused columns are dropped *at* the join instead of carried through
@@ -721,27 +811,15 @@ def pruneFlinkPlan (m : Mapping) (needed : List String) : FlinkPlan → FlinkPla
     let rNeed := dedupList (rKept.map (·.1) ++ onPreds.flatMap (colsAtPos 1))
     .streamJoin isLeft (pruneFlinkPlan m lNeed left) (pruneFlinkPlan m rNeed right) onPreds lKept rKept
   | .tumbleAgg input rt sz gk ag =>
-    let aggCols := ag.flatMap fun (a, _) =>
-      match a with
-      | .countStar => []
-      | .count e | .countDistinct e | .sum e | .min e | .max e | .arrayAgg e => colsAtPos 0 e
-      | .jsonbObjAgg fs => fs.flatMap fun (_, e) => colsAtPos 0 e
+    let aggCols := ag.flatMap fun (a, _) => partialAggCols0 a
     let childNeed := dedupList (rt :: gk.flatMap (fun (e, _) => colsAtPos 0 e) ++ aggCols)
     .tumbleAgg (pruneFlinkPlan m childNeed input) rt sz gk ag
   | .windowAgg input rt sp gk ag =>
-    let aggCols := ag.flatMap fun (a, _) =>
-      match a with
-      | .countStar => []
-      | .count e | .countDistinct e | .sum e | .min e | .max e | .arrayAgg e => colsAtPos 0 e
-      | .jsonbObjAgg fs => fs.flatMap fun (_, e) => colsAtPos 0 e
+    let aggCols := ag.flatMap fun (a, _) => partialAggCols0 a
     let childNeed := dedupList (rt :: gk.flatMap (fun (e, _) => colsAtPos 0 e) ++ aggCols)
     .windowAgg (pruneFlinkPlan m childNeed input) rt sp gk ag
   | .upsertAgg input gk ag =>
-    let aggCols := ag.flatMap fun (a, _) =>
-      match a with
-      | .countStar => []
-      | .count e | .countDistinct e | .sum e | .min e | .max e | .arrayAgg e => colsAtPos 0 e
-      | .jsonbObjAgg fs => fs.flatMap fun (_, e) => colsAtPos 0 e
+    let aggCols := ag.flatMap fun (a, _) => partialAggCols0 a
     let childNeed := dedupList (gk.flatMap (fun (e, _) => colsAtPos 0 e) ++ aggCols)
     .upsertAgg (pruneFlinkPlan m childNeed input) gk ag
   | .dedup input pk rt kl => .dedup input pk rt kl
@@ -1549,7 +1627,7 @@ private def splitSelectCore (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) (
             (fun (acc : FlinkPlan × List Sql.Expr × Bool × Nat) (entry : Sql.Expr × Nat) =>
               let (curP, keptF, usedSJ, sjCount) := acc
               let (e, idx) := entry
-              match (if canAddStreamJoin sjCount && (joinSideTtl m curP).isSome then
+              match (if canAddStreamJoin sjCount && ((joinSideTtl m curP).isSome || cfg.allowStreamToStreamJoin) then
                        extractCorrelatedExists m absPositions e
                      else none) with
               | some (isNot, cTable, corrPairs, pureChildPreds) =>
@@ -2394,9 +2472,109 @@ private def inferSameParamEqualities : Sql.Select → Sql.Select
     .mk d items froms revFilter.reverse grp ord off lim
   | other => other
 
+/-- Recognize PostgreSQL `DISTINCT ON (k1, ...) ... ORDER BY k1, ..., ts [DESC|ASC]`
+(lowered by `PgLower` as `SELECT outCols FROM (SELECT outCols, __pg_win("row_number", partKeys, ordExprs, ordDirs) AS __don_rn FROM t ...) WHERE __don_rn = 1`)
+and compile directly into Flink's Stream Deduplication operator (`FlinkPlan.dedup`,
+1 row per key in RocksDB state)! -/
+private def trySplitDistinctOn (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) : Option SplitPlan :=
+  let extracted? : Option (String × List (Sql.Expr × String) × List (Sql.Expr × String) × List Sql.Expr × List Sql.Expr × List Sql.Expr × List Sql.Expr × Nat × Option Nat) :=
+    match q with
+    | .mk false outerItems [.item (.derived (.mk false innerItems [.item (.table tbl)] innerFilter none [] 0 none))]
+          [.cmp .eq (.col 0 0 "__don_rn") (.lit (.int 1))] none [] offset limit =>
+      match innerItems.reverse with
+      | (.fn "__pg_win" [.lit (.string "row_number"), .array partKeys, .array ordExprs, .array ordDirs], "__don_rn") :: revBaseItems =>
+        some (tbl, revBaseItems.reverse, outerItems, innerFilter, partKeys, ordExprs, ordDirs, offset, limit)
+      | _ => none
+    | .mk false items [.item (.table tbl)] filters none [] offset limit =>
+      let isDonWin : Sql.Expr → Option (List Sql.Expr × List Sql.Expr × List Sql.Expr)
+        | .cmp .eq (.fn "__pg_win" [.lit (.string "row_number"), .array partKeys, .array ordExprs, .array ordDirs]) (.lit (.int 1)) =>
+          some (partKeys, ordExprs, ordDirs)
+        | _ => none
+      let rec findDon (acc : List Sql.Expr) : List Sql.Expr → Option (List Sql.Expr × List Sql.Expr × List Sql.Expr × List Sql.Expr)
+        | [] => none
+        | e :: es =>
+          match isDonWin e with
+          | some (pk, oe, od) => some (pk, oe, od, acc.reverse ++ es)
+          | none => findDon (e :: acc) es
+      match findDon [] filters with
+      | some (partKeys, ordExprs, ordDirs, otherFilters) =>
+        let outerItems := items.map fun (_, n) => (.col 0 0 n, n)
+        some (tbl, items, outerItems, otherFilters, partKeys, ordExprs, ordDirs, offset, limit)
+      | none => none
+    | _ => none
+  match extracted? with
+  | none => none
+  | some (tbl, baseItems, outerItems, innerFilter, partKeys, ordExprs, ordDirs, offset, limit) =>
+    let sm := tableStreamMeta m tbl
+    if sm.kind == .static || sm.primaryKey.isEmpty then none else
+    let partCols? := partKeys.mapM fun e => match e with | .col 0 0 c => some c | _ => none
+    let ordPairs := ordExprs.zip ordDirs
+    let timeOrd? := (ordPairs.reverse.find? fun (e, _) =>
+      match e with
+      | .col 0 0 c => !(partCols?.getD []).contains c
+      | _ => false).orElse (fun () => ordPairs.reverse.head?)
+    match partCols?, timeOrd? with
+    | some pCols, some (.col 0 0 timeCol, .lit (.string dirStr)) =>
+      if pCols.isEmpty then none else
+      let keepLast := dirStr.toLower.startsWith "desc"
+      let baseScan : FlinkPlan := innerFilter.foldl (fun acc p => .filter p acc) (.scan tbl)
+      let dedupPlan := FlinkPlan.dedup baseScan pCols timeCol keepLast
+      let projCols? : Option (List ((String × String) × Column)) := baseItems.mapM fun (e, outName) =>
+        match e with
+        | .col 0 0 c =>
+          let (ty, nul) := lookupColSchema m tbl c
+          some ((c, outName), { name := outName, type := ty, nullable := nul && !pCols.contains c : Column })
+        | _ => none
+      match projCols? with
+      | some pairs =>
+        let projItems := pairs.map fun ((src, dst), _) => (.col 0 0 src, dst)
+        let sinkCols := pairs.map (·.2)
+        let pkInSink := pCols.all fun pk => sinkCols.any (·.name == pk)
+        if !pkInSink then none else
+        let fp := FlinkPlan.project projItems dedupPlan
+        let sink : SinkSpec := {
+          tableName := cfg.sinkTable
+          columns := sinkCols
+          primaryKey := pCols
+          changelog := .upsert pCols
+          eventTimeCol := none
+        }
+        let pgSelect : Sql.Select :=
+          .mk false outerItems [.item (.table cfg.sinkTable)] [] none [] offset limit
+        some { flink := some (fp, sink), postgres := pgSelect }
+      | none => none
+    | _, _ => none
+
+/-- Handle `SELECT outerItems FROM (innerAgg WITH GROUP BY) WHERE outerFilter [ORDER BY ...] [LIMIT ...]`
+(e.g. PostgreSQL `HAVING`, Cypher `WITH ... WHERE ... RETURN ... ORDER BY ... LIMIT`, and
+nested aggregations like Nexmark Q4 `AVG(MAX(price))`) by splitting `innerAgg` into a Flink
+`upsertAgg` sink and keeping the outer `HAVING` / `ORDER BY` / `LIMIT` (or outer agg) cleanly
+over the materialized sink! -/
+private def trySplitDerivedAggWrapper (cfg : SplitConfig) (m : Mapping) (stats : Statistics) :
+    Sql.Select → Option SplitPlan
+  | .mk outerDist outerItems [.item (.derived innerQ@(.mk false _ _ _ (some _) _ _ _))]
+        outerFilter outerGrp outerOrd outerOff outerLim =>
+    let spInner := splitSelectCore cfg m (inferSameParamEqualities (flattenDerivedDistinctSelect (pullBatchAnyFromDerived innerQ))) stats
+    match spInner.flink with
+    | some (fpInner, sinkInner) =>
+      -- Rewrite outer query to read directly from the materialized inner query!
+      let outerPg : Sql.Select :=
+        .mk outerDist outerItems [.item (.derived spInner.postgres)]
+          outerFilter outerGrp outerOrd outerOff outerLim
+      some { flink := some (fpInner, sinkInner), postgres := outerPg }
+    | none => none
+  | _ => none
+
 /-- Split a `Sql.Select` into a Flink SQL continuous query + sink DDL + residual PostgreSQL query.
-Pulls `= ANY($ids)` batch filters out of eligible derived subqueries before splitting. -/
+Handles `DISTINCT ON` → Flink Stream Deduplication, `HAVING` / derived-agg wrappers,
+`= ANY($ids)` batch-filter pull-up, derived `DISTINCT` flattening, and same-parameter equality transitivity. -/
 def splitSelect (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) (stats : Statistics := {}) : SplitPlan :=
-  splitSelectCore cfg m (inferSameParamEqualities (flattenDerivedDistinctSelect (pullBatchAnyFromDerived q))) stats
+  match trySplitDistinctOn cfg m q with
+  | some sp => sp
+  | none =>
+    match trySplitDerivedAggWrapper cfg m stats q with
+    | some sp => sp
+    | none =>
+      splitSelectCore cfg m (inferSameParamEqualities (flattenDerivedDistinctSelect (pullBatchAnyFromDerived q))) stats
 
 end CypherLean.Materialize

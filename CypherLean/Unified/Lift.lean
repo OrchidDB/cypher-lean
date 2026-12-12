@@ -58,21 +58,40 @@ private def stripRedundantAsOfFilter : GraphIR.Node → GraphIR.Node
     | _, _ => .graphFilter cond inp'
   | n => n
 
-/-- Apply clean user-level `RETURN` aliases from `sp.postgres` onto `fp` when
-`sp.postgres` is a pure projection over the materialized sink table (no residual
-joins, filters, or grouping), eliminating PG-sink-only surrogate PK columns (`__t1_nr`)
-and internal prefixes (`__t1_label`) from direct Cypher/SQL → Flink queries. -/
+/-- Apply clean user-level `RETURN` aliases (and outer `HAVING` filter when reading directly
+from an `upsertAgg` sink) from `sp.postgres` onto `fp`, eliminating PG-sink-only surrogate PK
+columns (`__t1_nr`) and internal prefixes (`__t1_label`) from direct Cypher/SQL → Flink queries. -/
 private def applyResidualProjectionIfPure (sinkTable : String) (fp : FlinkPlan) (pg : Sql.Select) : FlinkPlan :=
   match pg with
   | .mk false items [.item (.table tbl)] [] none _ 0 none =>
     if tbl == sinkTable && !items.isEmpty && items.all (fun (e, n) => !n.isEmpty && exprUsesOnlyPos 0 e) then
-      -- Don't drop columns above `topN` / `upsertAgg` if items already match `fp` directly
       match fp with
       | .topN _ _ _ _ => .project items fp
       | .upsertAgg _ _ _ =>
         let isId := items.all fun (e, n) => match e with | .col 0 0 c => c == n | _ => false
         if isId then fp else .project items fp
       | _ => .project items fp
+    else fp
+  | .mk false outerItems [.item (.derived (.mk false innerItems [.item (.table tbl)] [] _ _ 0 none))]
+        outerFilter none _ 0 _ =>
+    let isAggFp := match fp with
+      | .upsertAgg _ _ _ | .tumbleAgg _ _ _ _ _ | .windowAgg _ _ _ _ _ => true
+      | _ => false
+    if isAggFp && tbl == sinkTable && !outerItems.isEmpty && outerItems.all (fun (e, n) => !n.isEmpty && exprUsesOnlyPos 0 e) then
+      -- Map inner output aliases back to sink columns
+      let mapToSink (e : Sql.Expr) : Sql.Expr :=
+        rewriteLevel0Expr (fun _ c =>
+          match innerItems.find? (·.2 == c) with
+          | some (ie, _) =>
+            match ie with
+            | .agg _ (.col 0 0 sc) => .col 0 0 sc
+            | .caseWhen [(.isNull (.agg _ (.col 0 0 sc)), _)] _ => .col 0 0 sc
+            | .col 0 0 sc => .col 0 0 sc
+            | other => other
+          | none => .col 0 0 c) e
+      let filteredFp := outerFilter.foldl (fun acc p => .filter (mapToSink p) acc) fp
+      let projItems := outerItems.map fun (e, n) => (mapToSink e, n)
+      .project projItems filteredFp
     else fp
   | _ => fp
 

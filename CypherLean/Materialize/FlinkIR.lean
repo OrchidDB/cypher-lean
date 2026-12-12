@@ -72,6 +72,8 @@ inductive PartialAgg where
   /-- Collects non-null child column values into a Flink `ARRAY_AGG(expr)` (PostgreSQL `ARRAY_AGG(expr)`)
   so correlated `IN`/`NOT IN`/`EXISTS` child checks become single-row array membership checks. -/
   | arrayAgg (expr : Sql.Expr)
+  /-- Conditional / filtered aggregate (`<agg> FILTER (WHERE <pred>)`, e.g. `COUNT(*) FILTER (WHERE price < 10000)`). -/
+  | filtered (inner : PartialAgg) (pred : Sql.Expr)
 
 /-- Windowing TVF specification supported by Flink SQL:
 - `tumble sizeMs`: non-overlapping fixed windows `[ws, ws + sizeMs)`
@@ -625,6 +627,12 @@ def FlinkPlan.temporalJoinCount : FlinkPlan → Nat
   | .intervalJoin _ l r _ _ _ _ _ _ _ _ _ => l.temporalJoinCount + r.temporalJoinCount
   | .streamJoin _ l r _ _ _ => l.temporalJoinCount + r.temporalJoinCount
 
+/-- Check whether a `PartialAgg` is (or wraps) `COUNT(DISTINCT ...)`. -/
+def PartialAgg.isCountDistinct : PartialAgg → Bool
+  | .countDistinct _ => true
+  | .filtered inner _ => inner.isCountDistinct
+  | _ => false
+
 /-- Check whether a `FlinkPlan` contains any `COUNT(DISTINCT ...)` partial aggregate. -/
 def FlinkPlan.hasCountDistinct : FlinkPlan → Bool
   | .scan _ => false
@@ -634,7 +642,7 @@ def FlinkPlan.hasCountDistinct : FlinkPlan → Bool
   | .intervalJoin _ l r _ _ _ _ _ _ _ _ _ => l.hasCountDistinct || r.hasCountDistinct
   | .streamJoin _ l r _ _ _ => l.hasCountDistinct || r.hasCountDistinct
   | .tumbleAgg i _ _ _ ag | .windowAgg i _ _ _ ag | .upsertAgg i _ ag =>
-    i.hasCountDistinct || ag.any fun (a, _) => match a with | .countDistinct _ => true | _ => false
+    i.hasCountDistinct || ag.any fun (a, _) => a.isCountDistinct
 
 /-- Tables whose rows the plan's regular joins keep in state (with repeats). -/
 def FlinkPlan.joinStateTables : FlinkPlan → List String
@@ -809,6 +817,8 @@ def evalPartialAgg {α : Type} [Scalar α] [DecidableEq α]
     Scalar.max vals
   | .jsonbObjAgg _ => none
   | .arrayAgg _ => none
+  | .filtered inner pred =>
+    evalPartialAgg db (rows.filter fun r => isTrue (Sql.evalExpr db [[r]] [] pred)) inner
 
 /-- Construct a `Row α` from an association list of `(colName, value)`. -/
 def rowOfPairs {α : Type} (pairs : List (String × Option α)) : Row α :=
