@@ -175,7 +175,14 @@ def extractMappingFromScript (script : StreamSql.Script)
   let harvestedNodes : List NodeMapping := createStmts.filterMap fun ct =>
     if existingNodeTables.contains ct.name then none
     else
-      let keyCols := if !ct.primaryKey.isEmpty then ct.primaryKey
+      -- ClickHouse MergeTree PRIMARY KEY is a sparse sorting index, NOT a uniqueness constraint;
+      -- only harvest MergeTree uniqueness from explicit UNIQUE constraints (or explicit Mapping).
+      let isNonUniqueMergeTree :=
+        match ct.engine? with
+        | some eng => (eng.toLower.splitOn "mergetree").length > 1
+        | none => false
+      let keyCols :=
+        if !ct.primaryKey.isEmpty && !isNonUniqueMergeTree && !ct.pkNotEnforced then ct.primaryKey
         else match ct.uniqueKeys with | k :: _ => k | [] => []
       if keyCols.isEmpty then none
       else
@@ -281,9 +288,15 @@ partial def elabStreamExpr : StreamSql.Expr → GraphIR.Expr
   | .rawInterval txt => .call "interval_raw" [.lit (.string txt)]
   | .cast e ty _ => .call "cast" [elabStreamExpr e, .lit (.string (StreamSql.Render.renderSqlType .flink ty))]
   | .binOp op a b =>
-    match binOpToGraph? op with
-    | some bop => .binary bop (elabStreamExpr a) (elabStreamExpr b)
-    | none => .call op [elabStreamExpr a, elabStreamExpr b]
+    match op.toUpper, a, b with
+    | "=", .lit (.int x), .lit (.int y) => .lit (.bool (x == y))
+    | "<>", .lit (.int x), .lit (.int y) | "!=", .lit (.int x), .lit (.int y) => .lit (.bool (x != y))
+    | "=", .lit (.string x), .lit (.string y) => .lit (.bool (x == y))
+    | "<>", .lit (.string x), .lit (.string y) | "!=", .lit (.string x), .lit (.string y) => .lit (.bool (x != y))
+    | _, _, _ =>
+      match binOpToGraph? op with
+      | some bop => .binary bop (elabStreamExpr a) (elabStreamExpr b)
+      | none => .call op [elabStreamExpr a, elabStreamExpr b]
   | .unOp op a =>
     if op.toUpper == "NOT" then .not (elabStreamExpr a)
     else .call op [elabStreamExpr a]

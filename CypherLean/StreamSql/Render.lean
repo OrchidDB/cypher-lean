@@ -466,7 +466,10 @@ partial def renderQuery (d : Dialect) : Query → String
       | some w =>
         if d == Dialect.clickhouse && isSingleBaseTable then
           let cs := flattenAndExpr w
-          let (pw, rw) := cs.partition (fun e => !exprHasSubquery e)
+          let isWideStringScan : Expr → Bool
+            | .like .. => true
+            | _ => false
+          let (pw, rw) := cs.partition (fun e => !exprHasSubquery e && !isWideStringScan e)
           let pwSorted := pw.mergeSort (fun a b => prewherePrio a ≤ prewherePrio b)
           let pwStr := if pwSorted.isEmpty then ""
             else "\nPREWHERE " ++ String.intercalate " AND " (pwSorted.map (renderExpr d))

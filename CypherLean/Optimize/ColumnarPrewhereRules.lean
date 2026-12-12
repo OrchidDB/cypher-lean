@@ -173,7 +173,7 @@ mutual
 aggregates, making it eligible for ClickHouse `PREWHERE` pushdown on single-table scans. -/
 def exprPrewhereEligible : Expr → Bool
   | .col _ _ _ | .lit _ => true
-  | .cmp _ a b | .arith _ a b | .and a b | .or a b | .strPred _ a b =>
+  | .cmp _ a b | .arith _ a b | .and a b | .or a b =>
     exprPrewhereEligible a && exprPrewhereEligible b
   | .not a | .isNull a | .isNotNull a | .size a | .abs a =>
     exprPrewhereEligible a
@@ -182,7 +182,8 @@ def exprPrewhereEligible : Expr → Bool
   | .fn name args =>
     !(nonDeterministicFns.contains name.toLower) && exprsPrewhereEligible args
   | .array xs => exprsPrewhereEligible xs
-  | .countStar | .agg _ _ | .exists _ | .sub _ => false
+  -- Keep expensive wide-column string scans (`positionUTF8`/`LIKE`) and subqueries in `WHERE`.
+  | .strPred _ _ _ | .countStar | .agg _ _ | .exists _ | .sub _ => false
 
 def armsPrewhereEligible : List (Expr × Expr) → Bool
   | [] => true

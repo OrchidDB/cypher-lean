@@ -518,7 +518,7 @@ partial def strPred (d : Dialect) (op : StringOp) (x y : Typed) : P Typed := do
         s!"ELSE substr({x.sql}, {len}({x.sql}) - {len}({y.sql}) + 1) = {y.sql} END)", .bool⟩
     | .contains => pure ⟨if d == .spark then s!"(instr({x.sql}, {y.sql}) > 0 OR {y.sql} = '')"
         else if d == .snowflake then s!"CONTAINS({x.sql}, {y.sql})"
-        else if d == .clickhouse then s!"(positionUTF8({x.sql}, {y.sql}) > 0 OR {y.sql} = '')"
+        else if d == .clickhouse then s!"positionUTF8({x.sql}, {y.sql}) > 0"
         else if d == .sqlite then s!"(instr({x.sql}, {y.sql}) > 0)"
         else s!"(strpos({x.sql}, {y.sql}) > 0 OR {y.sql} = '')", .bool⟩
   | _, _ => pure ⟨s!"CAST(NULL AS {d.boolType})", .bool⟩
