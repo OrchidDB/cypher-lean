@@ -69,6 +69,9 @@ inductive PartialAgg where
   | min (arg : Sql.Expr)
   | max (arg : Sql.Expr)
   | jsonbObjAgg (fields : List (String × Sql.Expr)) (orderBy : List (Sql.Expr × GraphIR.SortDir) := [])
+  /-- Collects child rows into a typed PostgreSQL composite-type array (`udt[]`) / Flink `ARRAY<ROW<...>>`,
+  avoiding JSONB key repetition and parsing overhead. -/
+  | rowArrayAgg (typeName : String) (fields : List (String × Ty × Sql.Expr)) (orderBy : List (Sql.Expr × GraphIR.SortDir) := [])
   /-- Collects non-null child column values into a Flink `ARRAY_AGG(expr)` (PostgreSQL `ARRAY_AGG(expr)`)
   so correlated `IN`/`NOT IN`/`EXISTS` child checks become single-row array membership checks. -/
   | arrayAgg (expr : Sql.Expr)
@@ -217,6 +220,11 @@ structure SinkSpec where
   /-- Event-time column carried into the materialized table, if any. -/
   eventTimeCol : Option String
   changelog : ChangelogMode
+  /-- PostgreSQL composite UDT definitions `(typeName, [(fieldName, fieldTy)])` required by this sink. -/
+  udtTypes : List (String × List (String × Ty)) := []
+  /-- When `compressBlobs` packs read-only columns into `__blob BYTEA`, records the packed field schema
+  for `clientResiduals` decoding. -/
+  blobFields : List (String × Ty) := []
   deriving Repr
 
 /-- A partially-materialized query plan:
@@ -816,6 +824,7 @@ def evalPartialAgg {α : Type} [Scalar α] [DecidableEq α]
     let vals := rows.filterMap fun r => Sql.evalExpr db [[r]] [] e
     Scalar.max vals
   | .jsonbObjAgg _ _ => none
+  | .rowArrayAgg _ _ _ => none
   | .arrayAgg _ => none
   | .filtered inner pred =>
     evalPartialAgg db (rows.filter fun r => isTrue (Sql.evalExpr db [[r]] [] pred)) inner

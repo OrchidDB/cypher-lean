@@ -8,6 +8,7 @@ import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.core.VertxOptions;
+import io.vertx.core.buffer.Buffer;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import io.vertx.pgclient.PgBuilder;
@@ -36,6 +37,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.zip.Inflater;
 
 /**
  * High-throughput BSBM Explore benchmark harness using Java + Vert.x PgPool
@@ -292,11 +294,118 @@ public class BsbmVertxBench {
     }
 
     /**
+     * Zero-allocation parser for PostgreSQL composite-array text format:
+     * `{"(f0,f1,...)","(f0,f1,...)"}` (or `Object[]` of tuple strings).
+     * Counts elements; if `cutoffIso != null`, filters by the last field (`validto > cutoffIso`).
+     */
+    private static int countPgCompositeArray(Object raw, String cutoffIso) {
+        if (raw == null) return 0;
+        if (raw instanceof Object[] arr) {
+            if (cutoffIso == null) return arr.length;
+            int cnt = 0;
+            for (Object elem : arr) {
+                if (elem != null && lastCompositeFieldAfter(elem.toString(), cutoffIso)) cnt++;
+            }
+            return cnt;
+        }
+        String s = raw.toString();
+        int len = s.length();
+        if (len < 2 || s.charAt(0) != '{' || s.charAt(1) == '}') return 0;
+        int cnt = 0;
+        int i = 1;
+        while (i < len - 1) {
+            char ch = s.charAt(i);
+            if (ch == ',') { i++; continue; }
+            int start = i;
+            if (ch == '"') {
+                i++;
+                while (i < len - 1) {
+                    char c = s.charAt(i);
+                    if (c == '\\') { i += 2; continue; }
+                    if (c == '"') { i++; break; }
+                    i++;
+                }
+            } else {
+                while (i < len - 1 && s.charAt(i) != ',') i++;
+            }
+            if (cutoffIso == null) {
+                cnt++;
+            } else if (lastCompositeFieldAfter(s, start, i, cutoffIso)) {
+                cnt++;
+            }
+        }
+        return cnt;
+    }
+
+    /** Check whether the last field of a PG composite tuple `"(...,\"2008-06-20 00:00:00\")"` is > `cutoffIso`. */
+    private static boolean lastCompositeFieldAfter(String s, String cutoffIso) {
+        return lastCompositeFieldAfter(s, 0, s.length(), cutoffIso);
+    }
+
+    private static boolean lastCompositeFieldAfter(String s, int start, int end, String cutoffIso) {
+        // Scan backwards from the closing ')' to the preceding ','
+        int close = end - 1;
+        while (close >= start && s.charAt(close) != ')') close--;
+        if (close <= start) return false;
+        int comma = close - 1;
+        while (comma >= start && s.charAt(comma) != ',') comma--;
+        if (comma < start) return false;
+        // Extract timestamp digits skipping quotes/backslashes (e.g. `\"2008-06-20 00:00:00\"`)
+        int fStart = comma + 1;
+        int fEnd = close;
+        while (fStart < fEnd && (s.charAt(fStart) == '"' || s.charAt(fStart) == '\\')) fStart++;
+        while (fEnd > fStart && (s.charAt(fEnd - 1) == '"' || s.charAt(fEnd - 1) == '\\')) fEnd--;
+        if (fEnd - fStart < 10) return false;
+        int cmpLen = Math.min(fEnd - fStart, cutoffIso.length());
+        for (int k = 0; k < cmpLen; k++) {
+            char a = s.charAt(fStart + k);
+            char b = cutoffIso.charAt(k);
+            if (a != b) return a > b;
+        }
+        return (fEnd - fStart) > cutoffIso.length();
+    }
+
+    private static final ThreadLocal<Inflater> TL_INFLATER = ThreadLocal.withInitial(Inflater::new);
+    private static final ThreadLocal<byte[]> TL_DECOMP_BUF = ThreadLocal.withInitial(() -> new byte[65536]);
+
+    /** Decompress a deflate-compressed `__blob` bytea and return its decoded row count. */
+    private static int decompressBlobRowCount(Buffer buf) {
+        if (buf == null || buf.length() == 0) return 0;
+        byte[] compressed = buf.getBytes();
+        Inflater inf = TL_INFLATER.get();
+        inf.reset();
+        inf.setInput(compressed);
+        byte[] out = TL_DECOMP_BUF.get();
+        int total = 0;
+        try {
+            while (!inf.finished()) {
+                int n = inf.inflate(out, total, out.length - total);
+                if (n == 0) {
+                    if (inf.needsInput() || inf.needsDictionary()) break;
+                    // Grow scratch buffer if payload > 64KB
+                    byte[] grown = Arrays.copyOf(out, out.length * 2);
+                    TL_DECOMP_BUF.set(grown);
+                    out = grown;
+                } else {
+                    total += n;
+                }
+            }
+        } catch (Exception e) {
+            return 0;
+        }
+        if (total < 4) return 0;
+        return (out[0] & 0xFF)
+             | ((out[1] & 0xFF) << 8)
+             | ((out[2] & 0xFF) << 16)
+             | ((out[3] & 0xFF) << 24);
+    }
+
+    /**
      * Count returned rows; when `--expand-arrays` is enabled:
      * - `__arr_*` columns (Q2): expand each wire row into `arr.length` flat tuples.
-     * - `__json_b1` + `__json_b2` (Q7): filter `__json_b2` by `__param_gt_validto` and expand
+     * - `__json_b1`/`__udt_b1` + `__json_b2`/`__udt_b2` (Q7): filter b2 by `__param_gt_validto` and expand
      *   the `LEFT JOIN` Cartesian product `max(1, R) * max(1, O)` in Java memory.
-     * - `__json_items` (Q9): expand each wire row into `items.size()` flat tuples.
+     * - `__json_items`/`__udt_items` (Q9): expand each wire row into `items.size()` flat tuples.
      */
     private static int countAndExpandRows(RowSet<Row> rs) {
         if (!expandArrays) {
@@ -313,16 +422,27 @@ public class BsbmVertxBench {
             return rowCount;
         }
         int arrIdx = -1, b1Idx = -1, b2Idx = -1, gtIdx = -1, jItemsIdx = -1;
+        int udtB1Idx = -1, udtB2Idx = -1, udtItemsIdx = -1, blobIdx = -1;
         for (int i = 0; i < colNames.size(); i++) {
             String cn = colNames.get(i);
             if (cn.startsWith("__arr_")) arrIdx = i;
             else if (cn.equals("__json_b1")) b1Idx = i;
             else if (cn.equals("__json_b2")) b2Idx = i;
+            else if (cn.equals("__udt_b1")) udtB1Idx = i;
+            else if (cn.equals("__udt_b2")) udtB2Idx = i;
             else if (cn.startsWith("__param_gt_")) gtIdx = i;
             else if (cn.equals("__json_items")) jItemsIdx = i;
+            else if (cn.equals("__udt_items")) udtItemsIdx = i;
+            else if (cn.equals("__blob")) blobIdx = i;
         }
         int rowCount = 0;
         int ncols = colNames.size();
+        if (blobIdx >= 0) {
+            for (Row r : rs) {
+                rowCount += decompressBlobRowCount(r.getBuffer(blobIdx));
+            }
+            return rowCount;
+        }
         if (arrIdx >= 0) {
             for (Row r : rs) {
                 Object raw = r.getValue(arrIdx);
@@ -337,6 +457,30 @@ public class BsbmVertxBench {
                 } else {
                     rowCount++;
                 }
+            }
+            return rowCount;
+        }
+        if (udtB1Idx >= 0 && udtB2Idx >= 0) {
+            for (Row r : rs) {
+                Object b1 = r.getValue(udtB1Idx);
+                Object b2 = r.getValue(udtB2Idx);
+                String cutoffIso = null;
+                if (gtIdx >= 0 && r.getValue(gtIdx) instanceof LocalDateTime ldt) {
+                    // Format as `YYYY-MM-DD HH:MM:SS` to match PG composite timestamp text
+                    cutoffIso = ldt.toString().replace('T', ' ');
+                    if (cutoffIso.length() == 16) cutoffIso = cutoffIso + ":00";
+                }
+                int rCnt = countPgCompositeArray(b1, null);
+                int oCnt = countPgCompositeArray(b2, cutoffIso);
+                rowCount += Math.max(1, rCnt) * Math.max(1, oCnt);
+            }
+            return rowCount;
+        }
+        if (udtItemsIdx >= 0) {
+            for (Row r : rs) {
+                Object raw = r.getValue(udtItemsIdx);
+                int n = countPgCompositeArray(raw, null);
+                rowCount += n;
             }
             return rowCount;
         }

@@ -163,6 +163,9 @@ def partialAggToAggCall (pa : PartialAgg) (alias : String) : GraphIR.AggCall :=
   | .jsonbObjAgg fields _ =>
     let args := fields.flatMap fun (k, e) => [.lit (.string k), sqlExprToGraphExpr (fun _ c => .binding c) e]
     { kind := .engineFunction, alias, arg := some (.call "jsonb_obj_agg" args), distinct := false }
+  | .rowArrayAgg _ fields _ =>
+    let args := fields.map fun (_, _, e) => sqlExprToGraphExpr (fun _ c => .binding c) e
+    { kind := .engineFunction, alias, arg := some (.call "row_array_agg" args), distinct := false }
   | .arrayAgg e =>
     { kind := .engineFunction, alias, arg := some (.call "array_agg" [sqlExprToGraphExpr (fun _ c => .binding c) e]), distinct := false }
   | .filtered inner pred =>

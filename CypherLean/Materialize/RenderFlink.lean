@@ -182,6 +182,9 @@ def renderPartialAgg (colRef : Nat → String → String) : PartialAgg → Excep
       let kEsc := k.replace "'" "''"
       pure s!"'{kEsc}' VALUE {← renderFlinkExpr colRef e}"
     pure s!"JSON_ARRAYAGG(JSON_OBJECT({String.intercalate ", " pairs} NULL ON NULL) NULL ON NULL)"
+  | .rowArrayAgg _ fields _ => do
+    let vals ← fields.mapM fun (_, _, e) => renderFlinkExpr colRef e
+    pure s!"ARRAY_AGG(ROW({String.intercalate ", " vals}))"
   | .arrayAgg e => do
     pure s!"ARRAY_AGG({← renderFlinkExpr colRef e})"
   | .filtered inner pred => do
@@ -547,7 +550,15 @@ def renderFlinkSinkDDLFor (target : MaterializeTarget) (sink : SinkSpec)
     | _, _ => !sink.primaryKey.isEmpty
   let colDefs := sink.columns.map fun c =>
     let nullStr := if c.nullable && !(includePk && sink.primaryKey.contains c.name) then "" else " NOT NULL"
-    s!"  {backtick c.name} {flinkTypeName c.type}{nullStr}"
+    let flinkTy :=
+      if c.sqlType == some "bytea" then "BYTES"
+      else match c.sqlType.bind (fun st =>
+        sink.udtTypes.find? fun (uName, _) => st == s!"{uName}[]") with
+      | some (_, uFields) =>
+        let fs := uFields.map fun (fn, ft) => s!"{backtick fn} {flinkTypeName ft}"
+        s!"ARRAY<ROW<{String.intercalate ", " fs}>>"
+      | none => flinkTypeName c.type
+    s!"  {backtick c.name} {flinkTy}{nullStr}"
   let pkDef := if !includePk then [] else
     [s!"  PRIMARY KEY ({String.intercalate ", " (sink.primaryKey.map backtick)}) NOT ENFORCED"]
   let body := String.intercalate ",\n" (colDefs ++ pkDef)
@@ -585,6 +596,15 @@ def renderFlinkSinkDDL (sink : SinkSpec) (jdbcUrl : String := "jdbc:postgresql:/
 `TEXT` columns declare `COLLATE "C"` so both `PRIMARY KEY` and secondary B-tree
 indexes natively match `Render.lean`'s `::TEXT COLLATE "C"` predicates. -/
 def renderPostgresSinkDDL (sink : SinkSpec) : String :=
+  let udtPrefix :=
+    if sink.udtTypes.isEmpty then ""
+    else
+      let stmts := sink.udtTypes.map fun (uName, uFields) =>
+        let fDefs := uFields.map fun (fn, ft) =>
+          let pgTy := if ft == Ty.text then "TEXT COLLATE \"C\"" else pgTypeName ft
+          s!"  {pgIdent fn} {pgTy}"
+        s!"DROP TYPE IF EXISTS {pgIdent uName} CASCADE;\nCREATE TYPE {pgIdent uName} AS (\n{String.intercalate ",\n" fDefs}\n);"
+      String.intercalate "\n" stmts ++ "\n"
   let colDefs := sink.columns.map fun c =>
     let nullStr := if c.nullable && !sink.primaryKey.contains c.name then "" else " NOT NULL"
     let tyStr := match c.sqlType with
@@ -594,7 +614,10 @@ def renderPostgresSinkDDL (sink : SinkSpec) : String :=
   let pkDef := if sink.primaryKey.isEmpty then [] else
     [s!"  PRIMARY KEY ({String.intercalate ", " (sink.primaryKey.map pgIdent)})"]
   let body := String.intercalate ",\n" (colDefs ++ pkDef)
-  s!"CREATE TABLE {pgIdent sink.tableName} (\n{body}\n);"
+  let extStorage :=
+    (sink.columns.filter fun c => c.sqlType == some "bytea").map fun c =>
+      s!"\nALTER TABLE {pgIdent sink.tableName} ALTER COLUMN {pgIdent c.name} SET STORAGE EXTERNAL;"
+  s!"{udtPrefix}CREATE TABLE {pgIdent sink.tableName} (\n{body}\n);{String.join extStorage}"
 
 private partial def collectSinkIndexSpecs (sink : SinkSpec) (q : Sql.Select) :
     List (Bool × List (String × GraphIR.SortDir)) :=

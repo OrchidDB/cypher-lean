@@ -235,6 +235,16 @@ private def renderPgPartialAgg (colRef : Nat → String → String) : PartialAgg
           pure s!"{s} {if dir == .desc then "DESC" else "ASC"}"
         pure s!" ORDER BY {String.intercalate ", " os}"
     pure s!"COALESCE(jsonb_agg(jsonb_build_object({String.intercalate ", " pairs}){ordClause}), '[]'::jsonb)"
+  | .rowArrayAgg typeName fields ordBy => do
+    let vals ← fields.mapM fun (_, _, e) => renderPgExpr colRef e
+    let ordClause ←
+      if ordBy.isEmpty then pure ""
+      else do
+        let os ← ordBy.mapM fun (oe, dir) => do
+          let s ← renderPgExpr colRef oe
+          pure s!"{s} {if dir == .desc then "DESC" else "ASC"}"
+        pure s!" ORDER BY {String.intercalate ", " os}"
+    pure s!"COALESCE(array_agg(ROW({String.intercalate ", " vals})::{pgQ typeName}{ordClause}), ARRAY[]::{pgQ typeName}[])"
   | .arrayAgg e => do
     pure s!"array_agg({← renderPgExpr colRef e})"
   | .filtered inner pred => do
@@ -463,6 +473,7 @@ private def handleWorkload (raw : String) : Except String WireValue := do
     materializeResidualCounts := (cfgObj.getObjValAs? Bool "materializeResidualCounts").toOption.getD false
     rollupDependentEntities := (cfgObj.getObjValAs? Bool "rollupDependentEntities").toOption.getD false
     wireRollup := (cfgObj.getObjValAs? Bool "wireRollup").toOption.getD false
+    compressBlobs := (cfgObj.getObjValAs? Bool "compressBlobs").toOption.getD false
     exactTemporalJoins := (cfgObj.getObjValAs? Bool "exactTemporalJoins").toOption.getD false
     requireBenefit := (cfgObj.getObjValAs? Bool "requireBenefit").toOption.getD false
     minAggregateRows := (cfgObj.getObjValAs? Nat "minAggregateRows").toOption.getD 0
@@ -595,6 +606,101 @@ private def handleWorkload (raw : String) : Except String WireValue := do
     (if anyUnbounded then
       ["-- WARNING: Some sinks contain stateful streamJoin or RetractableTopN operators. Do NOT apply a blanket state.ttl to slowly-changing dimension joins (it silently drops old dimension rows); prefer bounded temporalJoin, upsertAgg, or AppendOnlyTopN, or pass --state-ttl explicitly for ephemeral streams."]
      else [])
+  let clientResiduals : List WireValue :=
+    let rec tyToStr : Ty → String
+      | .int64 => "bigint"
+      | .double => "double"
+      | .decimal12_2 => "numeric"
+      | .boolean => "boolean"
+      | .text => "text"
+      | .date => "date"
+      | .timestamp => "timestamp"
+      | .jsonb => "jsonb"
+      | .list e => s!"array<{tyToStr e}>"
+    let allUdts : List (String × List (String × Ty)) :=
+      mp.dag.sinks.flatMap fun s => s.spec.udtTypes
+    let findUdtForCol (tbls : List String) (colName : String) : Option (String × List (String × Ty)) :=
+      tbls.findSome? fun tbl =>
+        (mp.dag.sinks.find? (·.spec.tableName == tbl)).bind fun s =>
+          (s.spec.columns.find? (·.name == colName)).bind fun c =>
+            c.sqlType.bind fun st =>
+              allUdts.find? fun (uName, _) => st == s!"{uName}[]"
+    let rec collectFromTables : List Sql.From → List String
+      | [] => []
+      | .item (.table t) :: rest => t :: collectFromTables rest
+      | .leftJoin is _ :: rest =>
+        (is.filterMap fun | .table t => some t | _ => none) ++ collectFromTables rest
+      | _ :: rest => collectFromTables rest
+    let rec collectFilterArrCols : Sql.Expr → List String
+      | .col _ _ c => if c.startsWith "__arr_" then [c] else []
+      | .cmp _ a b => collectFilterArrCols a ++ collectFilterArrCols b
+      | .and a b | .or a b => collectFilterArrCols a ++ collectFilterArrCols b
+      | .not a | .isNull a | .isNotNull a => collectFilterArrCols a
+      | .fn _ args => args.flatMap collectFilterArrCols
+      | _ => []
+    (mp.postgresQueries.zipIdx).map fun (pq, qIdx) =>
+      let (outNames, fromTbls, filterArrCols) : List String × List String × List String := match pq with
+        | .mk _ items froms filters _ _ _ _ =>
+          (items.map (·.2), collectFromTables froms, (filters.flatMap collectFilterArrCols).eraseDups)
+        | .unionAll ns _ _ => (ns, [], [])
+      let udtFieldsWire (fs : List (String × Ty)) : WireValue :=
+        .arr (fs.map fun (fn, ft) => WireValue.mkObj [("name", .str fn), ("type", .str (tyToStr ft))]).toArray
+      let scalarCols := outNames.filter fun n =>
+        !(n.startsWith "__arr_") && !(n.startsWith "__udt_") && !(n.startsWith "__json_") && !(n.startsWith "__param_") && n != "__blob"
+      let findBlobFields (tbls : List String) : List (String × Ty) :=
+        (tbls.findSome? fun tbl =>
+          (mp.dag.sinks.find? (·.spec.tableName == tbl)).bind fun s =>
+            if s.spec.blobFields.isEmpty then none else some s.spec.blobFields).getD []
+      let paramFilters : List WireValue := outNames.filterMap fun n =>
+        if n.startsWith "__param_gt_" then
+          some (WireValue.mkObj [
+            ("field", .str (n.drop "__param_gt_".length)),
+            ("op", .str ">"),
+            ("paramCol", .str n)
+          ])
+        else none
+      let baseFields : List (String × WireValue) :=
+        if outNames.contains "__blob" then
+          let bFields := findBlobFields fromTbls
+          [("mode", .str "decompressRows"),
+           ("encoding", .str "deflate"),
+           ("blobCol", .str "__blob"),
+           ("fields", udtFieldsWire bFields)]
+        else if outNames.contains "__udt_b1" && outNames.contains "__udt_b2" then
+          let (t1, f1) := (findUdtForCol fromTbls "__udt_b1").getD ("", [])
+          let (t2, f2) := (findUdtForCol fromTbls "__udt_b2").getD ("", [])
+          [("mode", .str "leftJoinProduct"),
+           ("encoding", .str "pgCompositeArray"),
+           ("b1", WireValue.mkObj [("col", .str "__udt_b1"), ("udtType", .str t1), ("fields", udtFieldsWire f1)]),
+           ("b2", WireValue.mkObj [("col", .str "__udt_b2"), ("udtType", .str t2), ("fields", udtFieldsWire f2)]),
+           ("filters", .arr paramFilters.toArray)]
+        else if outNames.contains "__udt_items" then
+          let (tn, fs) := (findUdtForCol fromTbls "__udt_items").getD ("", [])
+          [("mode", .str "unnestComposite"),
+           ("encoding", .str "pgCompositeArray"),
+           ("col", .str "__udt_items"),
+           ("udtType", .str tn),
+           ("fields", udtFieldsWire fs)]
+        else match outNames.find? (·.startsWith "__arr_") with
+          | some arrCol =>
+            [("mode", .str "unnestArray"),
+             ("encoding", .str "pgArray"),
+             ("arrayCol", .str arrCol)]
+          | none =>
+            [("mode", .str "direct")]
+      let skewField : List (String × WireValue) :=
+        if filterArrCols.length >= 2 then
+          [("skewRouting", WireValue.mkObj [
+            ("sinkTable", .str (fromTbls.headD "")),
+            ("arrayCols", .arr (filterArrCols.map .str).toArray),
+            ("strategies", .arr #[.str "bothGin", .str "typeFirst", .str "featFirst", .str "labelEarlyExit"])
+          ])]
+        else []
+      WireValue.mkObj (
+        [("queryIndex", toWire qIdx),
+         ("scalarCols", .arr (scalarCols.map .str).toArray)] ++
+        baseFields ++ skewField
+      )
   pure (WireValue.mkObj [
     ("dagNodes", toWire mp.dag.nodes.size),
     ("dagSinks", toWire mp.dag.sinks.length),
@@ -608,6 +714,7 @@ private def handleWorkload (raw : String) : Except String WireValue := do
     ("flinkStatementSet", match rendered.flinkStatementSet with | some s => .str s | none => .null),
     ("targetSinkDDLs", .arr (rendered.postgresSinkDDLs.map .str).toArray),
     ("residualQueries", .arr (rendered.postgresQuerySQLs.map .str).toArray),
+    ("clientResiduals", .arr clientResiduals.toArray),
     ("backfillSqls", .arr (backfillSqls.map .str).toArray)
   ])
 

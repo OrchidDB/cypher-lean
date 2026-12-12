@@ -768,6 +768,8 @@ private def partialAggCols0 : PartialAgg → List String
   | .count e | .countDistinct e | .sum e | .min e | .max e | .arrayAgg e => colsAtPos 0 e
   | .jsonbObjAgg fs ob =>
     (fs.flatMap fun (_, e) => colsAtPos 0 e) ++ (ob.flatMap fun (e, _) => colsAtPos 0 e)
+  | .rowArrayAgg _ fs ob =>
+    (fs.flatMap fun (_, _, e) => colsAtPos 0 e) ++ (ob.flatMap fun (e, _) => colsAtPos 0 e)
   | .filtered inner pred => partialAggCols0 inner ++ colsAtPos 0 pred
 
 /-- **Projection Pushdown (Column Pruning) inside `FlinkPlan`**:
@@ -2526,13 +2528,15 @@ private def splitSelectCore (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) (
           let keyColSpec := (baseSinkCols.find? (·.name == sinkKeyName)).getD
             { name := sinkKeyName, type := .int64, nullable := false }
           let guardedProj := FlinkPlan.filter (.isNotNull (.col 0 0 sinkKeyName)) rawProjFp
-          let objFields := nonKeyCols.map fun col => (col.name, Sql.Expr.col 0 0 col.name)
+          let udtName := s!"{cfg.sinkTable}_item_t"
+          let objFields := nonKeyCols.map fun col => (col.name, col.type, Sql.Expr.col 0 0 col.name)
+          let udtFields := nonKeyCols.map fun col => (col.name, col.type)
           let aggPlan : FlinkPlan := .upsertAgg guardedProj
             [(.col 0 0 sinkKeyName, sinkKeyName)]
-            [(.jsonbObjAgg objFields ordDet, "__json_items")]
+            [(.rowArrayAgg udtName objFields ordDet, "__udt_items")]
           let rollupSinkCols : List Column := [
             { keyColSpec with nullable := false },
-            { name := "__json_items", type := .jsonb, nullable := true, sqlType := some "jsonb" }
+            { name := "__udt_items", type := .jsonb, nullable := true, sqlType := some s!"{udtName}[]" }
           ]
           let rollupSink : SinkSpec := {
             tableName := cfg.sinkTable
@@ -2540,21 +2544,18 @@ private def splitSelectCore (cfg : SplitConfig) (m : Mapping) (q : Sql.Select) (
             primaryKey := [sinkKeyName]
             eventTimeCol := none
             changelog := .upsert [sinkKeyName]
+            udtTypes := [(udtName, udtFields)]
           }
           let rewriteRollupPg (e : Sql.Expr) : Sql.Expr :=
             rewriteLevel0Expr (fun p c =>
               if absPositions.contains p then
                 let mName := matColName drivePos p c
                 if mName == sinkKeyName then .col 0 0 sinkKeyName
-                else
-                  let rawText : Sql.Expr := .fn "__pg_jsonb_text" [.col 0 1 "val", .lit (.string mName)]
-                  match (nonKeyCols.find? (·.name == mName)).bind pgUnrollCastType with
-                  | some (some pgTy) => .fn "__pg_cast" [rawText, .lit (.string pgTy)]
-                  | _ => rawText
+                else .col 0 1 mName
               else .col 0 p c) e
           let pgFroms : List Sql.From := [
             .item (.table cfg.sinkTable),
-            .item (.unnest (.fn "__pg_jsonb_elements" [.col 0 0 "__json_items"]))
+            .item (.unnest (.fn "__pg_tvf" [.lit (.string "unnest"), .col 0 0 "__udt_items"]))
           ]
           let pgItems := items.map fun (e, n) => (rewriteRollupPg e, n)
           let pgFilter := remFilters.map rewriteRollupPg

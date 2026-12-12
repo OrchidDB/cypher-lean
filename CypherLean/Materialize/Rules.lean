@@ -189,6 +189,7 @@ private partial def checkNodeRules (rules : StreamingRules) (m : Mapping) (stats
     let rec aggArgCols : PartialAgg → List String
       | .min e | .max e | .countDistinct e | .count e | .sum e | .arrayAgg e => (collectLevel0Cols e).map (·.2)
       | .jsonbObjAgg fs _ => fs.flatMap fun (_, e) => (collectLevel0Cols e).map (·.2)
+      | .rowArrayAgg _ fs _ => fs.flatMap fun (_, _, e) => (collectLevel0Cols e).map (·.2)
       | .filtered inner pred => aggArgCols inner ++ (collectLevel0Cols pred).map (·.2)
       | .countStar => []
     let grpColsAll : List String := groupKeys.flatMap fun (e, _) => (collectLevel0Cols e).map (·.2)
@@ -210,7 +211,7 @@ private partial def checkNodeRules (rules : StreamingRules) (m : Mapping) (stats
           [{ rule := "noRetractCountDistinct", severity := "error", sink := some sinkName,
              message := s!"COUNT(DISTINCT) ('{outCol}') over updating stream keeps all distinct values in retract state" }]
         else []
-      | .jsonbObjAgg _ _ =>
+      | .jsonbObjAgg _ _ | .rowArrayAgg _ _ _ =>
         let appV :=
           if rules.noUnboundedJsonbRollup &&
              srcTbls.any (fun t => (tableStreamMeta m t).kind == .appendStream) then
