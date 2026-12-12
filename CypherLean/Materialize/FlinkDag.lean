@@ -695,6 +695,10 @@ structure MultiSplitConfig where
   pre-compressed `BYTEA` (`STORAGE EXTERNAL`) columns, offloading decompression to the client
   via `clientResiduals`. -/
   compressBlobs : Bool := false
+  /-- Opt-in label-ordered inverted covering index (`PRIMARY KEY (keyCol, ordCol, pk) INCLUDE (...)`),
+  `integer[]` array narrowing, and wide non-filter `text` column splitting for `ORDER BY ... LIMIT K`
+  queries over array-membership predicates (e.g. BSBM Q1/Q3/Q4). -/
+  invertOrderIndex : Bool := false
   exactTemporalJoins : Bool := false
   requireBenefit : Bool := false
   minAggregateRows : Nat := 0
@@ -2291,6 +2295,147 @@ def compileMultiQuery (cfg : MultiSplitConfig) (m : Mapping) (queries : List Sql
                 (ss', qs')
               else (ss, qs)
           | _ => (ss, qs)) (finalSinks, finalPgs)
+  let (finalSinks, finalPgs) :=
+    if !cfg.invertOrderIndex then (finalSinks, finalPgs)
+    else
+      -- Opt-in inverted order-preserving covering index + integer[] narrowing + wide-column split:
+      let rec findArrayAggSource (arrCol : String) : FlinkPlan → Option (String × String × String)
+        | .upsertAgg (.scan tbl) [(.col 0 0 fk, _)] [(.arrayAgg (.col 0 0 val), outC)] =>
+          if outC == arrCol then some (tbl, fk, val) else none
+        | .upsertAgg (.filter _ (.scan tbl)) [(.col 0 0 fk, _)] [(.arrayAgg (.col 0 0 val), outC)] =>
+          if outC == arrCol then some (tbl, fk, val) else none
+        | .streamJoin _ l r _ _ _ => findArrayAggSource arrCol l <|> findArrayAggSource arrCol r
+        | .project _ inp | .filter _ inp => findArrayAggSource arrCol inp
+        | _ => none
+      let extractArrOverlap (e : Sql.Expr) : Option (String × Sql.Expr) :=
+        match e with
+        | .fn "__pg_arr_contains" [.col 0 0 c, arg, _] => some (c, arg)
+        | _ => none
+      let rec rewriteInt4Arr (int4Cols : List String) : Sql.Expr → Sql.Expr
+        | .fn "__pg_arr_contains" [.col 0 0 c, arg, .lit (.string "bigint")] =>
+          if int4Cols.contains c then
+            .fn "__pg_arr_contains" [.col 0 0 c, arg, .lit (.string "integer")]
+          else .fn "__pg_arr_contains" [.col 0 0 c, arg, .lit (.string "bigint")]
+        | .cmp op a b => .cmp op (rewriteInt4Arr int4Cols a) (rewriteInt4Arr int4Cols b)
+        | .and a b => .and (rewriteInt4Arr int4Cols a) (rewriteInt4Arr int4Cols b)
+        | .or a b => .or (rewriteInt4Arr int4Cols a) (rewriteInt4Arr int4Cols b)
+        | .not a => .not (rewriteInt4Arr int4Cols a)
+        | .fn n args => .fn n (args.map (rewriteInt4Arr int4Cols))
+        | other => other
+      -- Group candidate `ORDER BY ordCol ASC LIMIT k` queries by `(sinkTable, arrKeyCol, ordCol)`
+      let candidates : List (Nat × String × String × String) :=
+        (List.range finalPgs.size).filterMap fun qi =>
+          match finalPgs[qi]? with
+          | some (_, Sql.Select.mk false items [.item (.table sTbl)] filters none [(ordIdx, .asc, _)] _ (some _)) =>
+            let ordCol? := match items[ordIdx]? with
+              | some (.col 0 0 c, _) => some c
+              | _ => none
+            let flatF := filters.flatMap splitConjuncts
+            let allFilterCols := filters.flatMap collectLevel0Cols
+            let overlaps := flatF.filterMap extractArrOverlap
+            -- Pick the array-overlap column referenced EXACTLY ONCE across the entire WHERE clause
+            -- (so Q1, Q3, and Q4 all unify onto the same `(producttype, label, nr)` covering index!).
+            let uniqueKeyCol? := overlaps.findSome? fun (c, _) =>
+              if (allFilterCols.filter (·.2 == c)).length == 1 && overlaps.length >= 2 then some c else none
+            match ordCol?, uniqueKeyCol? with
+            | some oc, some ak => some (qi, sTbl, ak, oc)
+            | _, _ => none
+          | _ => none
+      let groups : List (String × String × String) :=
+        candidates.foldl (fun acc (_, st, ak, oc) =>
+          if acc.contains (st, ak, oc) then acc else acc ++ [(st, ak, oc)]) []
+      groups.foldl (fun (ss, qs) (sTbl, arrKeyCol, ordCol) =>
+        match ss.findIdx? (·.sink.tableName == sTbl) with
+        | none => (ss, qs)
+        | some sIdx =>
+          match ss[sIdx]? with
+          | none => (ss, qs)
+          | some cs =>
+            if cs.sink.primaryKey.length != 1 then (ss, qs)
+            else
+              let pkCol := cs.sink.primaryKey.head!
+              match findArrayAggSource arrKeyCol cs.plan with
+              | none => (ss, qs)
+              | some (bridgeTbl, fkCol, valCol) =>
+                let qIdxs := candidates.filterMap fun (qi, st, ak, oc) =>
+                  if st == sTbl && ak == arrKeyCol && oc == ordCol then some qi else none
+                -- Collect columns used in WHERE or ORDER BY across all queries in the group
+                let filterCols : List String :=
+                  (qIdxs.flatMap fun qi =>
+                    match qs[qi]? with
+                    | some (_, Sql.Select.mk _ _ _ fs _ _ _ _) =>
+                      (fs.flatMap collectLevel0Cols).map (·.2)
+                    | _ => []).eraseDups.filter (· != arrKeyCol)
+                let coreColNames : List String := ([pkCol, ordCol] ++ filterCols).eraseDups
+                let int4ArrCols : List String :=
+                  coreColNames.filter fun c =>
+                    (cs.sink.columns.find? (·.name == c)).any fun col => col.type == .list .int64
+                let invIdx := ss.size
+                let invTbl := s!"{cfg.sinkPrefix}{invIdx}"
+                let (valTy, _) := lookupColSchema m bridgeTbl valCol
+                let coreSpecs : List Column := coreColNames.filterMap fun c =>
+                  (cs.sink.columns.find? (·.name == c)).map fun col =>
+                    if int4ArrCols.contains c then { col with sqlType := some "integer[]" }
+                    else if c == ordCol then { col with nullable := false }
+                    else col
+                let invCols : List Column :=
+                  { name := valCol, type := valTy, nullable := false, sqlType := some "integer" } :: coreSpecs
+                let incCols : List String := coreColNames.filter fun c => c != ordCol && c != pkCol
+                let invPlan : FlinkPlan :=
+                  .streamJoin false (.scan bridgeTbl) cs.plan
+                    [.cmp .eq (.col 0 0 fkCol) (.col 0 1 pkCol)]
+                    [(valCol, valCol)]
+                    (coreColNames.map fun c => (c, c))
+                let invSink : SinkSpec := {
+                  tableName := invTbl
+                  columns := invCols
+                  primaryKey := [valCol, ordCol, pkCol]
+                  eventTimeCol := none
+                  changelog := .upsert [valCol, ordCol, pkCol]
+                  coveringIndexes := [(s!"idx_{invTbl}_cover", [valCol, ordCol, pkCol], incCols)]
+                }
+                let ss' := ss.push { plan := invPlan, sink := invSink }
+                let qs' := qIdxs.foldl (fun qsAcc qi =>
+                  match qsAcc[qi]? with
+                  | some (owner?, Sql.Select.mk false items [.item (.table _)] filters none ord off lim) =>
+                    let flatF := filters.flatMap splitConjuncts
+                    let newFilters := flatF.map fun f =>
+                      match extractArrOverlap f with
+                      | some (c, arg) =>
+                        if c == arrKeyCol then Sql.Expr.cmp .eq (.col 0 0 valCol) arg
+                        else rewriteInt4Arr int4ArrCols f
+                      | none => rewriteInt4Arr int4ArrCols f
+                    let extraItems := items.filter fun (e, _) =>
+                      match e with
+                      | .col 0 0 c => !coreColNames.contains c
+                      | _ => false
+                    let newPg : Sql.Select :=
+                      if extraItems.isEmpty then
+                        .mk false items [.item (.table invTbl)] newFilters none ord off lim
+                      else
+                        -- Wide non-filter text column split: run narrow Index-Only Scan + LIMIT first,
+                        -- then PK-join the 10 winning rows back to `sTbl`!
+                        let innerItems : List (Sql.Expr × String) :=
+                          items.filter fun (e, _) => match e with | .col 0 0 c => coreColNames.contains c | _ => true
+                        let innerOrdIdx := (innerItems.findIdx? fun (e, _) => match e with | .col 0 0 c => c == ordCol | _ => false).getD 1
+                        let innerQ : Sql.Select :=
+                          .mk false innerItems [.item (.table invTbl)] newFilters none [(innerOrdIdx, .asc, .last)] off lim
+                        let outerItems : List (Sql.Expr × String) :=
+                          items.map fun (e, n) =>
+                            match e with
+                            | .col 0 0 c =>
+                              if coreColNames.contains c then (.col 0 0 n, n) else (.col 0 1 c, n)
+                            | _ => (e, n)
+                        let pkOutName := (innerItems.find? fun (e, _) => match e with | .col 0 0 c => c == pkCol | _ => false).map (·.2) |>.getD pkCol
+                        let ordOutName := (innerItems.find? fun (e, _) => match e with | .col 0 0 c => c == ordCol | _ => false).map (·.2) |>.getD ordCol
+                        let outerOrdIdx := (outerItems.findIdx? fun (_, n) => n == ordOutName).getD 1
+                        .mk false outerItems
+                          [.item (.derived innerQ), .item (.table sTbl)]
+                          [.cmp .eq (.col 0 1 pkCol) (.col 0 0 pkOutName)]
+                          none [(outerOrdIdx, .asc, .last)] 0 none
+                    if h : qi < qsAcc.size then qsAcc.set qi (owner?, newPg) else qsAcc
+                  | _ => qsAcc) qs
+                (ss', qs')) (finalSinks, finalPgs)
   let postgresQueries := finalPgs.toList.map (·.2)
   -- Step 3: Run projection pushdown (`pruneFlinkPlan`) + verified `FlinkPlanOpt` passes
   -- (ON-predicate pushdown, filter fusion, self-join edge-pred simplification, join input

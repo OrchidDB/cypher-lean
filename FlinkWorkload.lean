@@ -474,6 +474,7 @@ private def handleWorkload (raw : String) : Except String WireValue := do
     rollupDependentEntities := (cfgObj.getObjValAs? Bool "rollupDependentEntities").toOption.getD false
     wireRollup := (cfgObj.getObjValAs? Bool "wireRollup").toOption.getD false
     compressBlobs := (cfgObj.getObjValAs? Bool "compressBlobs").toOption.getD false
+    invertOrderIndex := (cfgObj.getObjValAs? Bool "invertOrderIndex").toOption.getD false
     exactTemporalJoins := (cfgObj.getObjValAs? Bool "exactTemporalJoins").toOption.getD false
     requireBenefit := (cfgObj.getObjValAs? Bool "requireBenefit").toOption.getD false
     minAggregateRows := (cfgObj.getObjValAs? Nat "minAggregateRows").toOption.getD 0
@@ -548,7 +549,15 @@ private def handleWorkload (raw : String) : Except String WireValue := do
     let some fp := mp.dag.toPlan s.nodeId
       | throw s!"missing nodeId {s.nodeId}"
     let sel ← renderPgBackfillSelect fp
-    pure s!"INSERT INTO {pgQ s.spec.tableName}\n{sel};"
+    let castCols := s.spec.columns.map fun c =>
+      if c.sqlType == some "integer[]" then s!"{pgQ c.name}::integer[] AS {pgQ c.name}"
+      else if c.sqlType == some "integer" then s!"{pgQ c.name}::integer AS {pgQ c.name}"
+      else pgQ c.name
+    let needsCast := s.spec.columns.any fun c => c.sqlType == some "integer[]" || c.sqlType == some "integer"
+    if needsCast then
+      pure s!"INSERT INTO {pgQ s.spec.tableName}\nSELECT {String.intercalate ", " castCols} FROM ({sel}) AS \"__bf\";"
+    else
+      pure s!"INSERT INTO {pgQ s.spec.tableName}\n{sel};"
   let sinkSummaries : List WireValue := mp.dag.sinks.map fun s =>
     let modeStr := match s.spec.changelog with
       | .appendOnly => "appendOnly"

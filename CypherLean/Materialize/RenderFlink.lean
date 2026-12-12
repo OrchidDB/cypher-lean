@@ -617,7 +617,12 @@ def renderPostgresSinkDDL (sink : SinkSpec) : String :=
   let extStorage :=
     (sink.columns.filter fun c => c.sqlType == some "bytea").map fun c =>
       s!"\nALTER TABLE {pgIdent sink.tableName} ALTER COLUMN {pgIdent c.name} SET STORAGE EXTERNAL;"
-  s!"{udtPrefix}CREATE TABLE {pgIdent sink.tableName} (\n{body}\n);{String.join extStorage}"
+  let coverIdxs :=
+    sink.coveringIndexes.map fun (idxName, keyCols, incCols) =>
+      let keys := String.intercalate ", " (keyCols.map pgIdent)
+      let inc := if incCols.isEmpty then "" else s!" INCLUDE ({String.intercalate ", " (incCols.map pgIdent)})"
+      s!"\nCREATE INDEX {pgIdent idxName} ON {pgIdent sink.tableName} ({keys}){inc};"
+  s!"{udtPrefix}CREATE TABLE {pgIdent sink.tableName} (\n{body}\n);{String.join extStorage}{String.join coverIdxs}"
 
 private partial def collectSinkIndexSpecs (sink : SinkSpec) (q : Sql.Select) :
     List (Bool × List (String × GraphIR.SortDir)) :=
@@ -691,12 +696,16 @@ private partial def collectSinkIndexSpecs (sink : SinkSpec) (q : Sql.Select) :
 3. Composite / single-column B-tree indexes for non-leading-PK scalar filter/group columns,
    recursing into derived subqueries (`FROM (SELECT ...)` / `LEFT JOIN (SELECT ...)`). -/
 def renderPostgresSinkIndexes (sink : SinkSpec) (queries : List Sql.Select) : List String :=
+  if !sink.coveringIndexes.isEmpty then []
+  else
   let specs := queries.foldl (fun acc q =>
     (collectSinkIndexSpecs sink q).foldl (fun a sp => if a.contains sp then a else a ++ [sp]) acc) []
   specs.map fun (isGin, cols) =>
     let idxSuffix := String.intercalate "_" (cols.map fun (c, d) => if d == .desc then s!"{c}_desc" else c)
     if isGin then
-      let colList := String.intercalate ", " (cols.map fun (c, _) => pgIdent c)
+      let colList := String.intercalate ", " (cols.map fun (c, _) =>
+        let isInt4Arr := (sink.columns.find? (·.name == c)).any (·.sqlType == some "integer[]")
+        if isInt4Arr then s!"{pgIdent c} gin__int_ops" else pgIdent c)
       s!"CREATE INDEX IF NOT EXISTS {pgIdent s!"idx_{sink.tableName}_{idxSuffix}_gin"} ON {pgIdent sink.tableName} USING GIN ({colList});"
     else
       let colList := String.intercalate ", " (cols.map fun (c, d) =>

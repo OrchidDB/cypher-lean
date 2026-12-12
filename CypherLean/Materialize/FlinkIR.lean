@@ -225,6 +225,9 @@ structure SinkSpec where
   /-- When `compressBlobs` packs read-only columns into `__blob BYTEA`, records the packed field schema
   for `clientResiduals` decoding. -/
   blobFields : List (String × Ty) := []
+  /-- Additional PostgreSQL covering B-tree indexes `(idxName, keyCols, includeCols)` enabling
+  order-preserving Index-Only Scans (`Heap Fetches: 0`, zero Sort). -/
+  coveringIndexes : List (String × List String × List String) := []
   deriving Repr
 
 /-- A partially-materialized query plan:
