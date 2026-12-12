@@ -30,7 +30,7 @@ CLIENTS = [1, 4, 8, 16, 32, 64, 128]
 ENGINES = {
     "orchiddb_flink_128": ("OrchidDB (Cypher)", "square"),
     "orchiddb_flink": ("OrchidDB + Flink MV", "square"),
-    "orchiddb": ("PostgreSQL 18.7 + OrchidDB", "square"),
+    "orchiddb": ("PostgreSQL 19.0 + OrchidDB", "square"),
     "fluree": ("Fluree v5.0.1", "circle"),
     "neo4j": ("Neo4j 5.26.33", "square"),
     "memgraph": ("Memgraph 3.11.0", "square"),

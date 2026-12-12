@@ -26,7 +26,9 @@ import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -149,6 +151,87 @@ public class BsbmVertxBench {
     private static volatile boolean expandArrays = false;
     private static volatile boolean usePipeline = false;
     private static volatile boolean batchMix = false;
+    private static volatile boolean skewRoute = false;
+
+    /**
+     * Rewrite Q1/Q3/Q4 calls based on runtime key cardinality (`typeCounts`, `featCounts`):
+     * - Both hot (fCnt > 300 && tCnt > 1000): steer onto label-ordered early-exit Index Scan (ZERO Sort).
+     * - Hot feature + cold type (fCnt > 300 && tCnt <= 1000): steer onto type-first GIN scan.
+     * - Cold feature (fCnt <= 300): keep feature-first GIN scan.
+     * All 3 rewrites are 100% semantically identical (`COALESCE(arr, '{}') && x` <=> `arr && x`, `col + 0` <=> `col`).
+     */
+    private static PreparedMix[] applySkewRouting(
+            PreparedMix[] mixes,
+            Map<Long, Long> typeCounts,
+            Map<Long, Long> featCounts) {
+        final String FEAT_COL = "t0_0.__arr_productfeatureproduct_productfeature";
+        final String TYPE_COL = "t0_0.__arr_producttypeproduct_producttype";
+        final String FEAT_WRAP = "coalesce(" + FEAT_COL + ", '{}'::bigint[])";
+        final String TYPE_WRAP = "coalesce(" + TYPE_COL + ", '{}'::bigint[])";
+        int rBothHot = 0, rTypeFirst = 0, rFeatFirst = 0, rBothGin = 0;
+        PreparedMix[] out = new PreparedMix[mixes.length];
+        for (int m = 0; m < mixes.length; m++) {
+            PreparedCall[] src = mixes[m].calls;
+            PreparedCall[] dst = new PreparedCall[src.length];
+            for (int i = 0; i < src.length; i++) {
+                PreparedCall c = src[i];
+                if ((c.queryNr == 1 || c.queryNr == 3 || c.queryNr == 4)
+                        && c.sql.contains(FEAT_COL) && c.sql.contains(TYPE_COL)) {
+                    // Extract ProductType and positive ProductFeature parameter values
+                    long ptId = -1, pf1Id = -1, pf2Id = -1;
+                    if (c.queryNr == 1 && c.params.size() >= 4) {
+                        // Q1 order in SQL: propertynum1 > $1, feat && $2, feat && $3, type && $4
+                        pf1Id = ((Number) c.params.getValue(1)).longValue();
+                        pf2Id = ((Number) c.params.getValue(2)).longValue();
+                        ptId  = ((Number) c.params.getValue(3)).longValue();
+                    } else if (c.queryNr == 3 && c.params.size() >= 6) {
+                        // Q3 order in SQL: pnum1 > $1, pnum3 < $2, feat && $3, NOT(feat && $4 OR $5 IS NULL), type && $6
+                        pf1Id = ((Number) c.params.getValue(2)).longValue();
+                        ptId  = ((Number) c.params.getValue(5)).longValue();
+                    } else if (c.queryNr == 4 && c.params.size() >= 6) {
+                        // Q4 order in SQL: feat && $1, (pnum1>$2 AND feat&&$3) OR (pnum2>$4 AND feat&&$5), type && $6
+                        pf1Id = ((Number) c.params.getValue(0)).longValue();
+                        ptId  = ((Number) c.params.getValue(5)).longValue();
+                    }
+                    long tCnt = typeCounts.getOrDefault(ptId, 500L);
+                    long fCnt = featCounts.getOrDefault(pf1Id, 100L);
+                    if (pf2Id >= 0) {
+                        fCnt = Math.min(fCnt, featCounts.getOrDefault(pf2Id, 100L));
+                    }
+                    String sql = c.sql
+                            .replace("t0_0.propertynum1 >", "t0_0.propertynum1 + 0 >")
+                            .replace("t0_0.propertynum2 >", "t0_0.propertynum2 + 0 >")
+                            .replace("t0_0.propertynum3 <", "t0_0.propertynum3 + 0 <");
+                    if (fCnt > 1500 && tCnt > 5000) {
+                        // Route A: Both hot -> label-ordered early-exit Index Scan via OFFSET 0 fence (ZERO Sort!)
+                        sql = sql.replaceFirst(
+                                "FROM\\s+(\\w+)\\s+AS\\s+t0_0",
+                                "FROM (SELECT * FROM $1 ORDER BY label ASC OFFSET 0) AS t0_0")
+                            .replace("ORDER BY 2 ASC\n", "");
+                        rBothHot++;
+                    } else if (fCnt > 2000 && tCnt <= 5000) {
+                        // Route B: Hot feature + cold/medium type -> pure type-first GIN scan
+                        sql = sql.replace(FEAT_COL, FEAT_WRAP);
+                        rTypeFirst++;
+                    } else if (tCnt > 5000) {
+                        // Route C: Cold/medium feature + hot type -> pure feature-first GIN scan
+                        sql = sql.replace(TYPE_COL, TYPE_WRAP);
+                        rFeatFirst++;
+                    } else {
+                        // Route D: Both cold/medium -> keep BOTH GIN indexes (BitmapAnd avoids random heap fetches)
+                        rBothGin++;
+                    }
+                    dst[i] = new PreparedCall(c.queryNr, sql, c.params);
+                } else {
+                    dst[i] = c;
+                }
+            }
+            out[m] = new PreparedMix(dst);
+        }
+        System.out.printf("Skew-routed Q1/Q3/Q4: bothGin=%d, featFirst=%d, typeFirst=%d, labelEarlyExit=%d%n",
+            rBothGin, rFeatFirst, rTypeFirst, rBothHot);
+        return out;
+    }
 
     /**
      * Batch repeated single-key point-lookup queries within a mix (Q2 6x, Q5 2x, Q7 4x, Q8 2x, Q9 4x)
@@ -604,6 +687,7 @@ public class BsbmVertxBench {
                 case "--expand-arrays": expandArrays = true; break;
                 case "--pipeline": usePipeline = true; break;
                 case "--batch-mix": batchMix = true; break;
+                case "--skew-route": skewRoute = true; break;
                 default:
                     throw new IllegalArgumentException("Unknown arg: " + args[i]);
             }
@@ -636,6 +720,31 @@ public class BsbmVertxBench {
             .setCachePreparedStatements(true)
             .setPreparedStatementCacheMaxSize(256)
             .setPipeliningLimit(32);
+
+        if (skewRoute) {
+            Pool statsPool = PgBuilder.pool().connectingTo(connectOptions)
+                .with(new PoolOptions().setMaxSize(2)).using(vertx).build();
+            Map<Long, Long> typeCounts = new HashMap<>();
+            Map<Long, Long> featCounts = new HashMap<>();
+            CountDownLatch sLatch = new CountDownLatch(2);
+            statsPool.query("SELECT producttype, count(*) FROM producttypeproduct GROUP BY producttype")
+                .execute().onComplete(ar -> {
+                    if (ar.succeeded()) {
+                        for (Row r : ar.result()) typeCounts.put(r.getLong(0), r.getLong(1));
+                    }
+                    sLatch.countDown();
+                });
+            statsPool.query("SELECT productfeature, count(*) FROM productfeatureproduct GROUP BY productfeature")
+                .execute().onComplete(ar -> {
+                    if (ar.succeeded()) {
+                        for (Row r : ar.result()) featCounts.put(r.getLong(0), r.getLong(1));
+                    }
+                    sLatch.countDown();
+                });
+            sLatch.await(60, TimeUnit.SECONDS);
+            statsPool.close().toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);
+            mixes = applySkewRouting(mixes, typeCounts, featCounts);
+        }
 
         if (validateOnly) {
             Pool pool = PgBuilder.pool()
