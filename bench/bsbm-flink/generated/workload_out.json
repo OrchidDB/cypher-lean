@@ -1,0 +1,213 @@
+{
+  "backfillSqls": [
+    "INSERT INTO \"bsbm_mat_0\"\nSELECT \"l\".\"nr\" AS \"nr\", \"l\".\"price\" AS \"price\", \"l\".\"validto\" AS \"validto\" FROM (SELECT \"nr\" AS \"nr\", \"price\" AS \"price\", \"validto\" AS \"validto\", \"vendor\" AS \"vendor\" FROM (SELECT * FROM (SELECT * FROM \"offer\") AS \"f_in\" WHERE ((\"product\" = 100) AND (\"deliverydays\" <= 3))) AS \"p_in\") AS \"l\" INNER JOIN (SELECT \"nr\" AS \"nr\", COUNT(*) AS \"__ex_cnt\" FROM (SELECT * FROM (SELECT * FROM \"vendor\") AS \"f_in\" WHERE ((\"country\" = 'US') AND (\"nr\" IS NOT NULL))) AS \"u_in\" GROUP BY \"nr\") AS \"r\" ON (\"l\".\"vendor\" = \"r\".\"nr\");",
+    "INSERT INTO \"bsbm_mat_1\"\nSELECT \"nr\" AS \"nr\", \"validfrom\" AS \"validfrom\", \"__t1_nr\" AS \"__t1_nr\", \"__t1_label\" AS \"__t1_label\", \"__t2_label\" AS \"__t2_label\", \"__t2_homepage\" AS \"__t2_homepage\", \"offerwebpage\" AS \"offerwebpage\", \"price\" AS \"price\", \"deliverydays\" AS \"deliverydays\", \"validto\" AS \"validto\" FROM (SELECT \"p\".\"nr\" AS \"nr\", \"p\".\"price\" AS \"price\", \"p\".\"validfrom\" AS \"validfrom\", \"p\".\"validto\" AS \"validto\", \"p\".\"deliverydays\" AS \"deliverydays\", \"p\".\"offerwebpage\" AS \"offerwebpage\", \"p\".\"__t1_nr\" AS \"__t1_nr\", \"p\".\"__t1_label\" AS \"__t1_label\", \"b\".\"label\" AS \"__t2_label\", \"b\".\"homepage\" AS \"__t2_homepage\" FROM (SELECT \"p\".\"nr\" AS \"nr\", \"p\".\"vendor\" AS \"vendor\", \"p\".\"price\" AS \"price\", \"p\".\"validfrom\" AS \"validfrom\", \"p\".\"validto\" AS \"validto\", \"p\".\"deliverydays\" AS \"deliverydays\", \"p\".\"offerwebpage\" AS \"offerwebpage\", \"b\".\"nr\" AS \"__t1_nr\", \"b\".\"label\" AS \"__t1_label\" FROM (SELECT * FROM (SELECT * FROM \"offer\") AS \"f_in\" WHERE (\"nr\" = 1000)) AS \"p\" INNER JOIN \"product\" AS \"b\" ON \"p\".\"product\" = \"b\".\"nr\") AS \"p\" INNER JOIN \"vendor\" AS \"b\" ON \"p\".\"vendor\" = \"b\".\"nr\") AS \"p_in\";",
+    "INSERT INTO \"bsbm_mat_2\"\nSELECT \"nr\" AS \"nr\", \"reviewdate\" AS \"reviewdate\", \"title\" AS \"title\", \"text\" AS \"text\", \"__t1_nr\" AS \"__t1_nr\", \"__t1_name\" AS \"__t1_name\", \"rating1\" AS \"rating1\", \"rating2\" AS \"rating2\", \"rating3\" AS \"rating3\", \"rating4\" AS \"rating4\" FROM (SELECT \"p\".\"nr\" AS \"nr\", \"p\".\"reviewdate\" AS \"reviewdate\", \"p\".\"title\" AS \"title\", \"p\".\"text\" AS \"text\", \"p\".\"rating1\" AS \"rating1\", \"p\".\"rating2\" AS \"rating2\", \"p\".\"rating3\" AS \"rating3\", \"p\".\"rating4\" AS \"rating4\", \"b\".\"nr\" AS \"__t1_nr\", \"b\".\"name\" AS \"__t1_name\" FROM (SELECT * FROM (SELECT * FROM \"review\") AS \"f_in\" WHERE ((\"product\" = 100) AND (\"language\" = 'en'))) AS \"p\" INNER JOIN \"person\" AS \"b\" ON \"p\".\"person\" = \"b\".\"nr\") AS \"p_in\";",
+    "INSERT INTO \"bsbm_mat_3\"\nSELECT \"nr\" AS \"nr\", \"__t1_product\" AS \"__t1_product\", \"__t1_productfeature\" AS \"__t1_productfeature\", \"label\" AS \"label\", \"comment\" AS \"comment\", \"producer\" AS \"producer\", \"propertytex1\" AS \"propertytex1\", \"propertytex2\" AS \"propertytex2\", \"propertytex3\" AS \"propertytex3\", \"propertynum1\" AS \"propertynum1\", \"propertynum2\" AS \"propertynum2\", \"propertytex4\" AS \"propertytex4\", \"propertytex5\" AS \"propertytex5\", \"propertynum4\" AS \"propertynum4\" FROM (SELECT \"l\".\"nr\" AS \"nr\", \"l\".\"label\" AS \"label\", \"l\".\"comment\" AS \"comment\", \"l\".\"producer\" AS \"producer\", \"l\".\"propertynum1\" AS \"propertynum1\", \"l\".\"propertynum2\" AS \"propertynum2\", \"l\".\"propertynum4\" AS \"propertynum4\", \"l\".\"propertytex1\" AS \"propertytex1\", \"l\".\"propertytex2\" AS \"propertytex2\", \"l\".\"propertytex3\" AS \"propertytex3\", \"l\".\"propertytex4\" AS \"propertytex4\", \"l\".\"propertytex5\" AS \"propertytex5\", \"r\".\"product\" AS \"__t1_product\", \"r\".\"productfeature\" AS \"__t1_productfeature\" FROM (SELECT \"nr\" AS \"nr\", \"label\" AS \"label\", \"comment\" AS \"comment\", \"producer\" AS \"producer\", \"propertynum1\" AS \"propertynum1\", \"propertynum2\" AS \"propertynum2\", \"propertynum4\" AS \"propertynum4\", \"propertytex1\" AS \"propertytex1\", \"propertytex2\" AS \"propertytex2\", \"propertytex3\" AS \"propertytex3\", \"propertytex4\" AS \"propertytex4\", \"propertytex5\" AS \"propertytex5\" FROM (SELECT * FROM (SELECT * FROM \"product\") AS \"f_in\" WHERE (\"nr\" = 100)) AS \"p_in\") AS \"l\" INNER JOIN (SELECT * FROM (SELECT * FROM \"productfeatureproduct\") AS \"f_in\" WHERE (\"product\" = 100)) AS \"r\" ON (\"l\".\"nr\" = \"r\".\"product\")) AS \"p_in\";",
+    "INSERT INTO \"bsbm_mat_4\"\nSELECT \"nr\" AS \"nr\", \"validfrom\" AS \"validfrom\", \"product\" AS \"product\", \"__t1_country\" AS \"__t1_country\", \"price\" AS \"price\" FROM (SELECT \"p\".\"nr\" AS \"nr\", \"p\".\"product\" AS \"product\", \"p\".\"price\" AS \"price\", \"p\".\"validfrom\" AS \"validfrom\", \"b\".\"country\" AS \"__t1_country\" FROM (SELECT * FROM (SELECT * FROM \"offer\") AS \"f_in\" WHERE (\"deliverydays\" <= 3)) AS \"p\" INNER JOIN \"vendor\" AS \"b\" ON \"p\".\"vendor\" = \"b\".\"nr\") AS \"p_in\";",
+    "INSERT INTO \"bsbm_mat_5\"\nSELECT \"producttype\" AS \"__g_0\", \"__t1_productfeature\" AS \"__g_1\", COUNT(*) AS \"__cnt_2\" FROM (SELECT \"l\".\"product\" AS \"product\", \"l\".\"producttype\" AS \"producttype\", \"r\".\"product\" AS \"__t1_product\", \"r\".\"productfeature\" AS \"__t1_productfeature\" FROM (SELECT * FROM \"producttypeproduct\") AS \"l\" INNER JOIN (SELECT * FROM \"productfeatureproduct\") AS \"r\" ON (\"l\".\"product\" = \"r\".\"product\")) AS \"u_in\" GROUP BY \"producttype\", \"__t1_productfeature\";"
+  ],
+  "dagNodes": 28,
+  "dagSinks": 6,
+  "flinkConfigStatements": [
+    "SET 'state.backend.type' = 'rocksdb';",
+    "SET 'state.backend.incremental' = 'true';",
+    "SET 'table.exec.mini-batch.enabled' = 'true';",
+    "SET 'table.exec.mini-batch.allow-latency' = '1 s';",
+    "SET 'table.exec.mini-batch.size' = '5000';",
+    "SET 'table.optimizer.agg-phase-strategy' = 'TWO_PHASE';",
+    "-- WARNING: Some sinks contain stateful streamJoin or RetractableTopN operators. Do NOT apply a blanket state.ttl to slowly-changing dimension joins (it silently drops old dimension rows); prefer bounded temporalJoin, upsertAgg, or AppendOnlyTopN, or pass --state-ttl explicitly for ephemeral streams."
+  ],
+  "flinkSinkDDLs": [
+    "CREATE TABLE `bsbm_mat_0` (\n  `nr` BIGINT NOT NULL,\n  `price` DOUBLE,\n  `validto` TIMESTAMP(6),\n  PRIMARY KEY (`nr`) NOT ENFORCED\n) WITH (\n  'connector' = 'jdbc',\n  'url' = 'jdbc:postgresql://postgres:5432/bsbm_flink',\n  'table-name' = 'bsbm_mat_0',\n  'sink.buffer-flush.max-rows' = '5000',\n  'sink.buffer-flush.interval' = '1s',\n  'password' = 'postgres',\n  'username' = 'postgres'\n);",
+    "CREATE TABLE `bsbm_mat_1` (\n  `nr` BIGINT NOT NULL,\n  `validfrom` TIMESTAMP(6),\n  `__t1_nr` BIGINT NOT NULL,\n  `__t1_label` STRING,\n  `__t2_label` STRING,\n  `__t2_homepage` STRING,\n  `offerwebpage` STRING,\n  `price` DOUBLE,\n  `deliverydays` BIGINT,\n  `validto` TIMESTAMP(6),\n  PRIMARY KEY (`nr`) NOT ENFORCED\n) WITH (\n  'connector' = 'jdbc',\n  'url' = 'jdbc:postgresql://postgres:5432/bsbm_flink',\n  'table-name' = 'bsbm_mat_1',\n  'sink.buffer-flush.max-rows' = '5000',\n  'sink.buffer-flush.interval' = '1s',\n  'password' = 'postgres',\n  'username' = 'postgres'\n);",
+    "CREATE TABLE `bsbm_mat_2` (\n  `nr` BIGINT NOT NULL,\n  `reviewdate` TIMESTAMP(6),\n  `title` STRING,\n  `text` STRING,\n  `__t1_nr` BIGINT NOT NULL,\n  `__t1_name` STRING,\n  `rating1` BIGINT,\n  `rating2` BIGINT,\n  `rating3` BIGINT,\n  `rating4` BIGINT,\n  PRIMARY KEY (`nr`) NOT ENFORCED\n) WITH (\n  'connector' = 'jdbc',\n  'url' = 'jdbc:postgresql://postgres:5432/bsbm_flink',\n  'table-name' = 'bsbm_mat_2',\n  'sink.buffer-flush.max-rows' = '5000',\n  'sink.buffer-flush.interval' = '1s',\n  'password' = 'postgres',\n  'username' = 'postgres'\n);",
+    "CREATE TABLE `bsbm_mat_3` (\n  `nr` BIGINT NOT NULL,\n  `__t1_product` BIGINT NOT NULL,\n  `__t1_productfeature` BIGINT NOT NULL,\n  `label` STRING,\n  `comment` STRING,\n  `producer` BIGINT,\n  `propertytex1` STRING,\n  `propertytex2` STRING,\n  `propertytex3` STRING,\n  `propertynum1` BIGINT,\n  `propertynum2` BIGINT,\n  `propertytex4` STRING,\n  `propertytex5` STRING,\n  `propertynum4` BIGINT,\n  PRIMARY KEY (`nr`, `__t1_product`, `__t1_productfeature`) NOT ENFORCED\n) WITH (\n  'connector' = 'jdbc',\n  'url' = 'jdbc:postgresql://postgres:5432/bsbm_flink',\n  'table-name' = 'bsbm_mat_3',\n  'sink.buffer-flush.max-rows' = '5000',\n  'sink.buffer-flush.interval' = '1s',\n  'password' = 'postgres',\n  'username' = 'postgres'\n);",
+    "CREATE TABLE `bsbm_mat_4` (\n  `nr` BIGINT NOT NULL,\n  `validfrom` TIMESTAMP(6),\n  `product` BIGINT,\n  `__t1_country` STRING,\n  `price` DOUBLE,\n  PRIMARY KEY (`nr`) NOT ENFORCED\n) WITH (\n  'connector' = 'jdbc',\n  'url' = 'jdbc:postgresql://postgres:5432/bsbm_flink',\n  'table-name' = 'bsbm_mat_4',\n  'sink.buffer-flush.max-rows' = '5000',\n  'sink.buffer-flush.interval' = '1s',\n  'password' = 'postgres',\n  'username' = 'postgres'\n);",
+    "CREATE TABLE `bsbm_mat_5` (\n  `__g_0` BIGINT NOT NULL,\n  `__g_1` BIGINT NOT NULL,\n  `__cnt_2` BIGINT NOT NULL,\n  PRIMARY KEY (`__g_0`, `__g_1`) NOT ENFORCED\n) WITH (\n  'connector' = 'jdbc',\n  'url' = 'jdbc:postgresql://postgres:5432/bsbm_flink',\n  'table-name' = 'bsbm_mat_5',\n  'sink.buffer-flush.max-rows' = '5000',\n  'sink.buffer-flush.interval' = '1s',\n  'password' = 'postgres',\n  'username' = 'postgres'\n);"
+  ],
+  "flinkSourceDDLs": [
+    "CREATE TABLE `offer` (\n  `nr` BIGINT NOT NULL,\n  `product` BIGINT,\n  `producer` BIGINT,\n  `vendor` BIGINT,\n  `price` DOUBLE,\n  `validfrom` TIMESTAMP(3),\n  `validto` TIMESTAMP(6),\n  `deliverydays` BIGINT,\n  `offerwebpage` STRING,\n  WATERMARK FOR `validfrom` AS `validfrom` - INTERVAL '0 00:00:05.000' DAY TO SECOND(3),\n  PRIMARY KEY (`nr`) NOT ENFORCED\n) WITH (\n  'connector' = 'postgres-cdc',\n  'hostname' = 'postgres',\n  'port' = '5432',\n  'username' = 'postgres',\n  'password' = 'postgres',\n  'database-name' = 'bsbm_flink',\n  'schema-name' = 'public',\n  'table-name' = 'offer',\n  'decoding.plugin.name' = 'pgoutput',\n  'slot.name' = 'bsbm_cdc_offer',\n  'debezium.database.server.name' = 'bsbm_cdc_offer',\n  'changelog-mode' = 'all',\n  'debezium.publication.name' = 'bsbm_pub',\n  'debezium.publication.autocreate.mode' = 'disabled',\n  'debezium.skipped.operations' = 'u,d'\n);",
+    "CREATE TABLE `vendor` (\n  `nr` BIGINT NOT NULL,\n  `label` STRING,\n  `comment` STRING,\n  `homepage` STRING,\n  `country` STRING,\n  `op_ts_ltz` TIMESTAMP_LTZ(3) METADATA FROM 'op_ts' VIRTUAL,\n  `op_ts` AS CAST(`op_ts_ltz` AS TIMESTAMP(3)),\n  WATERMARK FOR `op_ts` AS `op_ts` - INTERVAL '0 00:00:05.000' DAY TO SECOND(3),\n  PRIMARY KEY (`nr`) NOT ENFORCED\n) WITH (\n  'connector' = 'postgres-cdc',\n  'hostname' = 'postgres',\n  'port' = '5432',\n  'username' = 'postgres',\n  'password' = 'postgres',\n  'database-name' = 'bsbm_flink',\n  'schema-name' = 'public',\n  'table-name' = 'vendor',\n  'decoding.plugin.name' = 'pgoutput',\n  'slot.name' = 'bsbm_cdc_vendor',\n  'debezium.database.server.name' = 'bsbm_cdc_vendor',\n  'changelog-mode' = 'all',\n  'debezium.publication.name' = 'bsbm_pub',\n  'debezium.publication.autocreate.mode' = 'disabled'\n);",
+    "CREATE TABLE `product` (\n  `nr` BIGINT NOT NULL,\n  `label` STRING,\n  `comment` STRING,\n  `producer` BIGINT,\n  `propertynum1` BIGINT,\n  `propertynum2` BIGINT,\n  `propertynum4` BIGINT,\n  `propertytex1` STRING,\n  `propertytex2` STRING,\n  `propertytex3` STRING,\n  `propertytex4` STRING,\n  `propertytex5` STRING,\n  `op_ts_ltz` TIMESTAMP_LTZ(3) METADATA FROM 'op_ts' VIRTUAL,\n  `op_ts` AS CAST(`op_ts_ltz` AS TIMESTAMP(3)),\n  WATERMARK FOR `op_ts` AS `op_ts` - INTERVAL '0 00:00:05.000' DAY TO SECOND(3),\n  PRIMARY KEY (`nr`) NOT ENFORCED\n) WITH (\n  'connector' = 'postgres-cdc',\n  'hostname' = 'postgres',\n  'port' = '5432',\n  'username' = 'postgres',\n  'password' = 'postgres',\n  'database-name' = 'bsbm_flink',\n  'schema-name' = 'public',\n  'table-name' = 'product',\n  'decoding.plugin.name' = 'pgoutput',\n  'slot.name' = 'bsbm_cdc_product',\n  'debezium.database.server.name' = 'bsbm_cdc_product',\n  'changelog-mode' = 'all',\n  'debezium.publication.name' = 'bsbm_pub',\n  'debezium.publication.autocreate.mode' = 'disabled'\n);",
+    "CREATE TABLE `review` (\n  `nr` BIGINT NOT NULL,\n  `product` BIGINT,\n  `producer` BIGINT,\n  `person` BIGINT,\n  `reviewdate` TIMESTAMP(3),\n  `title` STRING,\n  `text` STRING,\n  `language` STRING,\n  `rating1` BIGINT,\n  `rating2` BIGINT,\n  `rating3` BIGINT,\n  `rating4` BIGINT,\n  WATERMARK FOR `reviewdate` AS `reviewdate` - INTERVAL '0 00:00:05.000' DAY TO SECOND(3),\n  PRIMARY KEY (`nr`) NOT ENFORCED\n) WITH (\n  'connector' = 'postgres-cdc',\n  'hostname' = 'postgres',\n  'port' = '5432',\n  'username' = 'postgres',\n  'password' = 'postgres',\n  'database-name' = 'bsbm_flink',\n  'schema-name' = 'public',\n  'table-name' = 'review',\n  'decoding.plugin.name' = 'pgoutput',\n  'slot.name' = 'bsbm_cdc_review',\n  'debezium.database.server.name' = 'bsbm_cdc_review',\n  'changelog-mode' = 'all',\n  'debezium.publication.name' = 'bsbm_pub',\n  'debezium.publication.autocreate.mode' = 'disabled',\n  'debezium.skipped.operations' = 'u,d'\n);",
+    "CREATE TABLE `person` (\n  `nr` BIGINT NOT NULL,\n  `name` STRING,\n  `country` STRING,\n  `op_ts_ltz` TIMESTAMP_LTZ(3) METADATA FROM 'op_ts' VIRTUAL,\n  `op_ts` AS CAST(`op_ts_ltz` AS TIMESTAMP(3)),\n  WATERMARK FOR `op_ts` AS `op_ts` - INTERVAL '0 00:00:05.000' DAY TO SECOND(3),\n  PRIMARY KEY (`nr`) NOT ENFORCED\n) WITH (\n  'connector' = 'postgres-cdc',\n  'hostname' = 'postgres',\n  'port' = '5432',\n  'username' = 'postgres',\n  'password' = 'postgres',\n  'database-name' = 'bsbm_flink',\n  'schema-name' = 'public',\n  'table-name' = 'person',\n  'decoding.plugin.name' = 'pgoutput',\n  'slot.name' = 'bsbm_cdc_person',\n  'debezium.database.server.name' = 'bsbm_cdc_person',\n  'changelog-mode' = 'all',\n  'debezium.publication.name' = 'bsbm_pub',\n  'debezium.publication.autocreate.mode' = 'disabled'\n);",
+    "CREATE TABLE `productfeatureproduct` (\n  `product` BIGINT NOT NULL,\n  `productfeature` BIGINT NOT NULL,\n  `op_ts_ltz` TIMESTAMP_LTZ(3) METADATA FROM 'op_ts' VIRTUAL,\n  `op_ts` AS CAST(`op_ts_ltz` AS TIMESTAMP(3)),\n  WATERMARK FOR `op_ts` AS `op_ts` - INTERVAL '0 00:00:05.000' DAY TO SECOND(3),\n  PRIMARY KEY (`product`, `productfeature`) NOT ENFORCED\n) WITH (\n  'connector' = 'postgres-cdc',\n  'hostname' = 'postgres',\n  'port' = '5432',\n  'username' = 'postgres',\n  'password' = 'postgres',\n  'database-name' = 'bsbm_flink',\n  'schema-name' = 'public',\n  'table-name' = 'productfeatureproduct',\n  'decoding.plugin.name' = 'pgoutput',\n  'slot.name' = 'bsbm_cdc_productfeatureproduct',\n  'debezium.database.server.name' = 'bsbm_cdc_productfeatureproduct',\n  'changelog-mode' = 'all',\n  'debezium.publication.name' = 'bsbm_pub',\n  'debezium.publication.autocreate.mode' = 'disabled'\n);",
+    "CREATE TABLE `producttypeproduct` (\n  `product` BIGINT NOT NULL,\n  `producttype` BIGINT NOT NULL,\n  `op_ts_ltz` TIMESTAMP_LTZ(3) METADATA FROM 'op_ts' VIRTUAL,\n  `op_ts` AS CAST(`op_ts_ltz` AS TIMESTAMP(3)),\n  WATERMARK FOR `op_ts` AS `op_ts` - INTERVAL '0 00:00:05.000' DAY TO SECOND(3),\n  PRIMARY KEY (`product`, `producttype`) NOT ENFORCED\n) WITH (\n  'connector' = 'postgres-cdc',\n  'hostname' = 'postgres',\n  'port' = '5432',\n  'username' = 'postgres',\n  'password' = 'postgres',\n  'database-name' = 'bsbm_flink',\n  'schema-name' = 'public',\n  'table-name' = 'producttypeproduct',\n  'decoding.plugin.name' = 'pgoutput',\n  'slot.name' = 'bsbm_cdc_producttypeproduct',\n  'debezium.database.server.name' = 'bsbm_cdc_producttypeproduct',\n  'changelog-mode' = 'all',\n  'debezium.publication.name' = 'bsbm_pub',\n  'debezium.publication.autocreate.mode' = 'disabled'\n);"
+  ],
+  "flinkStatementSet": "SET 'table.exec.mini-batch.enabled' = 'true';\nSET 'table.exec.mini-batch.allow-latency' = '1 s';\nSET 'table.exec.mini-batch.size' = '5000';\nSET 'table.optimizer.agg-phase-strategy' = 'TWO_PHASE';\nSET 'table.exec.source.idle-timeout' = '10 s';\nBEGIN STATEMENT SET;\n  INSERT INTO `bsbm_mat_0`\n  SELECT `l`.`nr` AS `nr`, `l`.`price` AS `price`, `l`.`validto` AS `validto` FROM (SELECT `nr` AS `nr`, `price` AS `price`, `validto` AS `validto`, `vendor` AS `vendor` FROM (SELECT * FROM `__v_0` WHERE ((`product` = 100) AND (`deliverydays` <= 3))) AS `p_in`) AS `l` JOIN (SELECT `nr` AS `nr`, COUNT(*) AS `__ex_cnt` FROM (SELECT * FROM (SELECT * FROM `vendor`) AS `f_in` WHERE ((`country` = 'US') AND (`nr` IS NOT NULL))) AS `u_in` GROUP BY `nr`) AS `r` ON (`l`.`vendor` = `r`.`nr`);\n  INSERT INTO `bsbm_mat_1`\n  SELECT `nr` AS `nr`, `validfrom` AS `validfrom`, `__t1_nr` AS `__t1_nr`, `__t1_label` AS `__t1_label`, `__t2_label` AS `__t2_label`, `__t2_homepage` AS `__t2_homepage`, `offerwebpage` AS `offerwebpage`, `price` AS `price`, `deliverydays` AS `deliverydays`, `validto` AS `validto` FROM (SELECT `p`.`nr` AS `nr`, `p`.`price` AS `price`, `p`.`validfrom` AS `validfrom`, `p`.`validto` AS `validto`, `p`.`deliverydays` AS `deliverydays`, `p`.`offerwebpage` AS `offerwebpage`, `p`.`__t1_nr` AS `__t1_nr`, `p`.`__t1_label` AS `__t1_label`, `b`.`label` AS `__t2_label`, `b`.`homepage` AS `__t2_homepage` FROM (SELECT `p`.`nr` AS `nr`, `p`.`vendor` AS `vendor`, `p`.`price` AS `price`, `p`.`validfrom` AS `validfrom`, `p`.`validto` AS `validto`, `p`.`deliverydays` AS `deliverydays`, `p`.`offerwebpage` AS `offerwebpage`, `b`.`nr` AS `__t1_nr`, `b`.`label` AS `__t1_label` FROM (SELECT * FROM `__v_0` WHERE (`nr` = 1000)) AS `p` JOIN `product` FOR SYSTEM_TIME AS OF `p`.`validfrom` AS `b` ON `p`.`product` = `b`.`nr`) AS `p` JOIN `vendor` FOR SYSTEM_TIME AS OF `p`.`validfrom` AS `b` ON `p`.`vendor` = `b`.`nr`) AS `p_in`;\n  INSERT INTO `bsbm_mat_2`\n  SELECT `nr` AS `nr`, `reviewdate` AS `reviewdate`, `title` AS `title`, `text` AS `text`, `__t1_nr` AS `__t1_nr`, `__t1_name` AS `__t1_name`, `rating1` AS `rating1`, `rating2` AS `rating2`, `rating3` AS `rating3`, `rating4` AS `rating4` FROM (SELECT `p`.`nr` AS `nr`, `p`.`reviewdate` AS `reviewdate`, `p`.`title` AS `title`, `p`.`text` AS `text`, `p`.`rating1` AS `rating1`, `p`.`rating2` AS `rating2`, `p`.`rating3` AS `rating3`, `p`.`rating4` AS `rating4`, `b`.`nr` AS `__t1_nr`, `b`.`name` AS `__t1_name` FROM (SELECT * FROM (SELECT * FROM `review`) AS `f_in` WHERE ((`product` = 100) AND (`language` = 'en'))) AS `p` JOIN `person` FOR SYSTEM_TIME AS OF `p`.`reviewdate` AS `b` ON `p`.`person` = `b`.`nr`) AS `p_in`;\n  INSERT INTO `bsbm_mat_3`\n  SELECT `nr` AS `nr`, `__t1_product` AS `__t1_product`, `__t1_productfeature` AS `__t1_productfeature`, `label` AS `label`, `comment` AS `comment`, `producer` AS `producer`, `propertytex1` AS `propertytex1`, `propertytex2` AS `propertytex2`, `propertytex3` AS `propertytex3`, `propertynum1` AS `propertynum1`, `propertynum2` AS `propertynum2`, `propertytex4` AS `propertytex4`, `propertytex5` AS `propertytex5`, `propertynum4` AS `propertynum4` FROM (SELECT `l`.`nr` AS `nr`, `l`.`label` AS `label`, `l`.`comment` AS `comment`, `l`.`producer` AS `producer`, `l`.`propertynum1` AS `propertynum1`, `l`.`propertynum2` AS `propertynum2`, `l`.`propertynum4` AS `propertynum4`, `l`.`propertytex1` AS `propertytex1`, `l`.`propertytex2` AS `propertytex2`, `l`.`propertytex3` AS `propertytex3`, `l`.`propertytex4` AS `propertytex4`, `l`.`propertytex5` AS `propertytex5`, `r`.`product` AS `__t1_product`, `r`.`productfeature` AS `__t1_productfeature` FROM (SELECT `nr` AS `nr`, `label` AS `label`, `comment` AS `comment`, `producer` AS `producer`, `propertynum1` AS `propertynum1`, `propertynum2` AS `propertynum2`, `propertynum4` AS `propertynum4`, `propertytex1` AS `propertytex1`, `propertytex2` AS `propertytex2`, `propertytex3` AS `propertytex3`, `propertytex4` AS `propertytex4`, `propertytex5` AS `propertytex5` FROM (SELECT * FROM (SELECT * FROM `product`) AS `f_in` WHERE (`nr` = 100)) AS `p_in`) AS `l` JOIN (SELECT * FROM `__v_18` WHERE (`product` = 100)) AS `r` ON (`l`.`nr` = `r`.`product`)) AS `p_in`;\n  INSERT INTO `bsbm_mat_4`\n  SELECT `nr` AS `nr`, `validfrom` AS `validfrom`, `product` AS `product`, `__t1_country` AS `__t1_country`, `price` AS `price` FROM (SELECT `p`.`nr` AS `nr`, `p`.`product` AS `product`, `p`.`price` AS `price`, `p`.`validfrom` AS `validfrom`, `b`.`country` AS `__t1_country` FROM (SELECT * FROM `__v_0` WHERE (`deliverydays` <= 3)) AS `p` JOIN `vendor` FOR SYSTEM_TIME AS OF `p`.`validfrom` AS `b` ON `p`.`vendor` = `b`.`nr`) AS `p_in`;\n  INSERT INTO `bsbm_mat_5`\n  SELECT `producttype` AS `__g_0`, `__t1_productfeature` AS `__g_1`, COUNT(*) AS `__cnt_2` FROM (SELECT `l`.`product` AS `product`, `l`.`producttype` AS `producttype`, `r`.`product` AS `__t1_product`, `r`.`productfeature` AS `__t1_productfeature` FROM (SELECT * FROM `producttypeproduct`) AS `l` JOIN `__v_18` AS `r` ON (`l`.`product` = `r`.`product`)) AS `u_in` GROUP BY `producttype`, `__t1_productfeature`;\nEND;",
+  "flinkViewDDLs": [
+    "CREATE TEMPORARY VIEW `__v_0` AS\nSELECT * FROM `offer`;",
+    "CREATE TEMPORARY VIEW `__v_18` AS\nSELECT * FROM `productfeatureproduct`;"
+  ],
+  "optimizedQueryIndices": [
+    0,
+    3,
+    5
+  ],
+  "residualQueries": [
+    "SELECT DISTINCT t0_0.nr AS nr,\n  t0_0.price AS price\nFROM\n  bsbm_mat_0 AS t0_0\nWHERE (t0_0.validto > CAST('2008-06-20 00:00:00' AS timestamp))\nORDER BY 2 ASC\nLIMIT 10",
+    "SELECT t0_0.__t1_nr AS productnr,\n  t0_0.__t1_label AS productlabel,\n  t0_0.__t2_label AS vendorname,\n  t0_0.__t2_homepage AS vendorhomepage,\n  t0_0.offerwebpage AS offerurl,\n  t0_0.price AS price,\n  t0_0.deliverydays AS deliverydays,\n  t0_0.validto AS validto\nFROM\n  bsbm_mat_1 AS t0_0",
+    "SELECT t0_0.title AS title,\n  t0_0.text AS text,\n  t0_0.reviewdate AS reviewdate,\n  t0_0.__t1_nr AS nr,\n  t0_0.__t1_name AS name,\n  t0_0.rating1 AS rating1,\n  t0_0.rating2 AS rating2,\n  t0_0.rating3 AS rating3,\n  t0_0.rating4 AS rating4\nFROM\n  bsbm_mat_2 AS t0_0\nORDER BY 3 DESC\nLIMIT 20",
+    "SELECT t0_0.label AS label,\n  t0_0.comment AS comment,\n  t0_0.producer AS producer,\n  t0_0.__t1_productfeature AS productfeature,\n  t0_0.propertytex1 AS propertytex1,\n  t0_0.propertytex2 AS propertytex2,\n  t0_0.propertytex3 AS propertytex3,\n  t0_0.propertynum1 AS propertynum1,\n  t0_0.propertynum2 AS propertynum2,\n  t0_0.propertytex4 AS propertytex4,\n  t0_0.propertytex5 AS propertytex5,\n  t0_0.propertynum4 AS propertynum4\nFROM\n  bsbm_mat_3 AS t0_0",
+    "SELECT t0_0.product AS product,\n  t0_0.__t1_country AS country,\n  count(*) AS offer_cnt,\n  min(t0_0.price) AS min_price\nFROM\n  bsbm_mat_4 AS t0_0\nGROUP BY t0_0.product, t0_0.__t1_country",
+    "SELECT t0_0.product AS product,\n  t0_0.language AS language,\n  count(*) AS review_cnt,\n  sum(t0_0.rating1) AS sum_rating1\nFROM\n  review AS t0_0\nGROUP BY t0_0.product, t0_0.language",
+    "SELECT t0_0.__g_0 AS producttype,\n  t0_0.__g_1 AS productfeature,\n  t0_0.__cnt_2 AS prod_cnt\nFROM\n  bsbm_mat_5 AS t0_0"
+  ],
+  "ruleReport": {
+    "mode": "warn",
+    "passed": true,
+    "rejectedSinks": [],
+    "violationCount": 1,
+    "violations": [
+      {
+        "message": "regular streamJoin on appendStream 'offer' without retentionMs has unbounded RocksDB state",
+        "rule": "noUnboundedAppendStreamJoin",
+        "severity": "error",
+        "sink": "bsbm_mat_0",
+        "table": "offer"
+      }
+    ]
+  },
+  "sinkSummaries": [
+    {
+      "changelog": "upsert",
+      "estimatedRegularJoinStateRows": 5699390,
+      "hasCountDistinct": false,
+      "intervalJoin": false,
+      "numCols": 3,
+      "primaryKey": [
+        "nr"
+      ],
+      "rootOp": "streamJoin",
+      "sourceTables": [
+        "offer",
+        "vendor"
+      ],
+      "stateBounded": false,
+      "stateClass": "O(N)_stream_join",
+      "stateNote": "1 regular join(s) keep event rows of offer (UNBOUNDED)",
+      "streamJoinCount": 1,
+      "tableName": "bsbm_mat_0",
+      "temporalJoins": 0
+    },
+    {
+      "changelog": "appendOnly",
+      "estimatedRegularJoinStateRows": 0,
+      "hasCountDistinct": false,
+      "intervalJoin": false,
+      "numCols": 10,
+      "primaryKey": [
+        "nr"
+      ],
+      "rootOp": "project",
+      "sourceTables": [
+        "offer",
+        "product",
+        "vendor"
+      ],
+      "stateBounded": true,
+      "stateClass": "O(D)_temporal",
+      "stateNote": "2 event-time temporal join(s): keep the build tables' latest versions below the watermark plus probe rows not yet past it (bounded)",
+      "streamJoinCount": 0,
+      "tableName": "bsbm_mat_1",
+      "temporalJoins": 2
+    },
+    {
+      "changelog": "appendOnly",
+      "estimatedRegularJoinStateRows": 0,
+      "hasCountDistinct": false,
+      "intervalJoin": false,
+      "numCols": 10,
+      "primaryKey": [
+        "nr"
+      ],
+      "rootOp": "project",
+      "sourceTables": [
+        "review",
+        "person"
+      ],
+      "stateBounded": true,
+      "stateClass": "O(D)_temporal",
+      "stateNote": "1 event-time temporal join(s): keep the build tables' latest versions below the watermark plus probe rows not yet past it (bounded)",
+      "streamJoinCount": 0,
+      "tableName": "bsbm_mat_2",
+      "temporalJoins": 1
+    },
+    {
+      "changelog": "upsert",
+      "estimatedRegularJoinStateRows": 5818488,
+      "hasCountDistinct": false,
+      "intervalJoin": false,
+      "numCols": 14,
+      "primaryKey": [
+        "nr",
+        "__t1_product",
+        "__t1_productfeature"
+      ],
+      "rootOp": "project",
+      "sourceTables": [
+        "product",
+        "productfeatureproduct"
+      ],
+      "stateBounded": true,
+      "stateClass": "O(N)_stream_join",
+      "stateNote": "1 regular join(s) keep live rows of product, productfeatureproduct",
+      "streamJoinCount": 1,
+      "tableName": "bsbm_mat_3",
+      "temporalJoins": 0
+    },
+    {
+      "changelog": "appendOnly",
+      "estimatedRegularJoinStateRows": 0,
+      "hasCountDistinct": false,
+      "intervalJoin": false,
+      "numCols": 5,
+      "primaryKey": [
+        "nr"
+      ],
+      "rootOp": "project",
+      "sourceTables": [
+        "offer",
+        "vendor"
+      ],
+      "stateBounded": true,
+      "stateClass": "O(D)_temporal",
+      "stateNote": "1 event-time temporal join(s): keep the build tables' latest versions below the watermark plus probe rows not yet past it (bounded)",
+      "streamJoinCount": 0,
+      "tableName": "bsbm_mat_4",
+      "temporalJoins": 1
+    },
+    {
+      "changelog": "upsert",
+      "estimatedRegularJoinStateRows": 6957962,
+      "hasCountDistinct": false,
+      "intervalJoin": false,
+      "numCols": 3,
+      "primaryKey": [
+        "__g_0",
+        "__g_1"
+      ],
+      "rootOp": "upsertAgg",
+      "sourceTables": [
+        "producttypeproduct",
+        "productfeatureproduct"
+      ],
+      "stateBounded": true,
+      "stateClass": "O(N)_join_O(G)_agg",
+      "stateNote": "Output is O(G); 1 regular join(s) keep live rows of producttypeproduct, productfeatureproduct",
+      "streamJoinCount": 1,
+      "tableName": "bsbm_mat_5",
+      "temporalJoins": 0
+    }
+  ],
+  "targetSinkDDLs": [
+    "CREATE TABLE \"bsbm_mat_0\" (\n  \"nr\" BIGINT NOT NULL,\n  \"price\" DOUBLE PRECISION,\n  \"validto\" TIMESTAMP,\n  PRIMARY KEY (\"nr\")\n);\nCREATE INDEX IF NOT EXISTS \"idx_bsbm_mat_0_validto\" ON \"bsbm_mat_0\" (\"validto\");",
+    "CREATE TABLE \"bsbm_mat_1\" (\n  \"nr\" BIGINT NOT NULL,\n  \"validfrom\" TIMESTAMP,\n  \"__t1_nr\" BIGINT NOT NULL,\n  \"__t1_label\" TEXT COLLATE \"C\",\n  \"__t2_label\" TEXT COLLATE \"C\",\n  \"__t2_homepage\" TEXT COLLATE \"C\",\n  \"offerwebpage\" TEXT COLLATE \"C\",\n  \"price\" DOUBLE PRECISION,\n  \"deliverydays\" BIGINT,\n  \"validto\" TIMESTAMP,\n  PRIMARY KEY (\"nr\")\n);",
+    "CREATE TABLE \"bsbm_mat_2\" (\n  \"nr\" BIGINT NOT NULL,\n  \"reviewdate\" TIMESTAMP,\n  \"title\" TEXT COLLATE \"C\",\n  \"text\" TEXT COLLATE \"C\",\n  \"__t1_nr\" BIGINT NOT NULL,\n  \"__t1_name\" TEXT COLLATE \"C\",\n  \"rating1\" BIGINT,\n  \"rating2\" BIGINT,\n  \"rating3\" BIGINT,\n  \"rating4\" BIGINT,\n  PRIMARY KEY (\"nr\")\n);\nCREATE INDEX IF NOT EXISTS \"idx_bsbm_mat_2_reviewdate\" ON \"bsbm_mat_2\" (\"reviewdate\");",
+    "CREATE TABLE \"bsbm_mat_3\" (\n  \"nr\" BIGINT NOT NULL,\n  \"__t1_product\" BIGINT NOT NULL,\n  \"__t1_productfeature\" BIGINT NOT NULL,\n  \"label\" TEXT COLLATE \"C\",\n  \"comment\" TEXT COLLATE \"C\",\n  \"producer\" BIGINT,\n  \"propertytex1\" TEXT COLLATE \"C\",\n  \"propertytex2\" TEXT COLLATE \"C\",\n  \"propertytex3\" TEXT COLLATE \"C\",\n  \"propertynum1\" BIGINT,\n  \"propertynum2\" BIGINT,\n  \"propertytex4\" TEXT COLLATE \"C\",\n  \"propertytex5\" TEXT COLLATE \"C\",\n  \"propertynum4\" BIGINT,\n  PRIMARY KEY (\"nr\", \"__t1_product\", \"__t1_productfeature\")\n);",
+    "CREATE TABLE \"bsbm_mat_4\" (\n  \"nr\" BIGINT NOT NULL,\n  \"validfrom\" TIMESTAMP,\n  \"product\" BIGINT,\n  \"__t1_country\" TEXT COLLATE \"C\",\n  \"price\" DOUBLE PRECISION,\n  PRIMARY KEY (\"nr\")\n);\nCREATE INDEX IF NOT EXISTS \"idx_bsbm_mat_4_product___t1_country\" ON \"bsbm_mat_4\" (\"product\", \"__t1_country\");",
+    "CREATE TABLE \"bsbm_mat_5\" (\n  \"__g_0\" BIGINT NOT NULL,\n  \"__g_1\" BIGINT NOT NULL,\n  \"__cnt_2\" BIGINT NOT NULL,\n  PRIMARY KEY (\"__g_0\", \"__g_1\")\n);"
+  ],
+  "skipped": []
+}
