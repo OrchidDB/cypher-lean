@@ -1,0 +1,15 @@
+SELECT t0_0.label AS label,
+  t0_0.comment AS comment,
+  t0_0.producer AS producer,
+  t0_0.__t1_productfeature AS productfeature,
+  t0_0.propertytex1 AS propertytex1,
+  t0_0.propertytex2 AS propertytex2,
+  t0_0.propertytex3 AS propertytex3,
+  t0_0.propertynum1 AS propertynum1,
+  t0_0.propertynum2 AS propertynum2,
+  t0_0.propertytex4 AS propertytex4,
+  t0_0.propertytex5 AS propertytex5,
+  t0_0.propertynum4 AS propertynum4
+FROM
+  bsbm_mat_1 AS t0_0
+WHERE (t0_0.nr = $$@ProductXYZ@$$)

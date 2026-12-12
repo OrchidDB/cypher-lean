@@ -1,4 +1,5 @@
 import CypherLean.Materialize.Split
+import CypherLean.Materialize.FlinkPlanOpt
 
 /-!
 # Multi-Query Flink DAG IR, Common Subplan Elimination, and Sink Coalescing
@@ -83,6 +84,7 @@ def partialAggBeq : PartialAgg → PartialAgg → Bool
   | .jsonbObjAgg fs1, .jsonbObjAgg fs2 =>
     fs1.length == fs2.length &&
       (fs1.zip fs2).all fun ((k1, e1), (k2, e2)) => k1 == k2 && sqlExprBeq e1 e2
+  | .arrayAgg a, .arrayAgg b => sqlExprBeq a b
   | _, _ => false
 
 def partialAggNamedListBeq : List (PartialAgg × String) → List (PartialAgg × String) → Bool
@@ -272,14 +274,98 @@ structure MultiSplitPlan where
 def FlinkDag.findOp? (dag : FlinkDag) (op : DagOp) : Option NodeId :=
   dag.nodes.findIdx? (dagOpBeq · op)
 
+/-- Helper: merge two `(src, dst)` projection lists when every shared `dst` maps to the
+same `src` (so widening a shared `streamJoin` node preserves all existing column lookups). -/
+private def mergeJoinOut? (existing added : List (String × String)) : Option (List (String × String)) :=
+  added.foldlM (fun acc (s, d) =>
+    match acc.find? (·.2 == d) with
+    | some (s0, _) => if s0 == s then some acc else none
+    | none => some (acc ++ [(s, d)])) existing
+
 /-- Intern a `DagOp` into `dag`, returning its existing `NodeId` if already present
-(CSE) or appending it as a new node. -/
+(CSE) or appending it as a new node. For `.streamJoin` with identical
+`(isLeft, lId, rId, onPreds)` whose column mappings are compatible (no `dst` conflict)
+and which is not directly a positional sink root, unifies the two joins into one shared
+DAG node (`stream.dag-subjoin-cse`), eliminating duplicate RocksDB join state! -/
 def FlinkDag.intern (dag : FlinkDag) (op : DagOp) : FlinkDag × NodeId :=
   match dag.findOp? op with
   | some id => (dag, id)
   | none =>
-    let id := dag.nodes.size
-    ({ dag with nodes := dag.nodes.push op }, id)
+    match op with
+    | .streamJoin isLeft lId rId onPreds leftOut rightOut =>
+      let sinkNodeIds := dag.sinks.map (·.nodeId)
+      let matchIdx? := (List.range dag.nodes.size).findSome? fun idx =>
+        if sinkNodeIds.contains idx then none
+        else
+          match dag.nodes[idx]? with
+          | some (DagOp.streamJoin isL2 l2 r2 on2 lOut2 rOut2) =>
+            if isL2 == isLeft && l2 == lId && r2 == rId && sqlExprListBeq on2 onPreds then
+              match mergeJoinOut? lOut2 leftOut, mergeJoinOut? rOut2 rightOut with
+              | some lMerged, some rMerged =>
+                let allDsts := lMerged.map (·.2) ++ rMerged.map (·.2)
+                if allDsts.Nodup then some (idx, lMerged, rMerged) else none
+              | _, _ => none
+            else none
+          | _ => none
+      match matchIdx? with
+      | some (idx, lMerged, rMerged) =>
+        let updatedOp := DagOp.streamJoin isLeft lId rId onPreds lMerged rMerged
+        ({ dag with nodes := dag.nodes.set! idx updatedOp }, idx)
+      | none =>
+        -- Filter-relaxation CSE (`stream.dag-filter-relax-cse`):
+        -- If `isLeft == false` and `lId` (or `rId`) is a `.filter p base`, check if an
+        -- existing unfiltered non-sink `.streamJoin false lBase rBase onPreds ...` already
+        -- exists in `dag`. If so, share it and emit a stateless `.filter` on top!
+        let unwrapFilter (nid : NodeId) : NodeId × Option Sql.Expr :=
+          match dag.nodes[nid]? with
+          | some (DagOp.filter p base) => (base, some p)
+          | _ => (nid, none)
+        let (lBase, lPred?) := unwrapFilter lId
+        let (rBase, rPred?) := unwrapFilter rId
+        let relaxMatch? :=
+          if !isLeft && (lPred?.isSome || rPred?.isSome) then
+            (List.range dag.nodes.size).findSome? fun idx =>
+              if sinkNodeIds.contains idx then none
+              else
+                match dag.nodes[idx]? with
+                | some (DagOp.streamJoin false l2 r2 on2 lOut2 rOut2) =>
+                  if l2 == lBase && r2 == rBase && sqlExprListBeq on2 onPreds then
+                    -- Ensure all columns referenced by lPred?/rPred? are carried out of the shared join
+                    let lPredCols : List String := match lPred? with | some p => (exprLevel0Cols p).map (·.2) | none => []
+                    let rPredCols : List String := match rPred? with | some p => (exprLevel0Cols p).map (·.2) | none => []
+                    let lExtra : List (String × String) := lPredCols.map fun c => (c, c)
+                    let rExtra : List (String × String) := rPredCols.map fun c => (c, s!"__fr_{c}")
+                    match mergeJoinOut? lOut2 (leftOut ++ lExtra), mergeJoinOut? rOut2 (rightOut ++ rExtra) with
+                    | some lMerged, some rMerged =>
+                      let allDsts := lMerged.map (·.2) ++ rMerged.map (·.2)
+                      if allDsts.Nodup then
+                        let pLRew : Option Sql.Expr := lPred?.map (rewriteExprLevel0 fun _ c =>
+                          match lMerged.find? (·.1 == c) with | some (_, d) => .col 0 0 d | none => .col 0 0 c)
+                        let pRRew : Option Sql.Expr := rPred?.map (rewriteExprLevel0 fun _ c =>
+                          match rMerged.find? (·.1 == c) with | some (_, d) => .col 0 0 d | none => .col 0 0 c)
+                        let combPred? : Option Sql.Expr := match pLRew, pRRew with
+                          | some a, some b => some (Sql.Expr.and a b)
+                          | some a, none => some a
+                          | none, some b => some b
+                          | none, none => none
+                        combPred?.map fun cp => (idx, lMerged, rMerged, cp)
+                      else none
+                    | _, _ => none
+                  else none
+                | _ => none
+          else none
+        match relaxMatch? with
+        | some (idx, lMerged, rMerged, cp) =>
+          let updatedOp := DagOp.streamJoin false lBase rBase onPreds lMerged rMerged
+          let dag1 := { dag with nodes := dag.nodes.set! idx updatedOp }
+          let fId := dag1.nodes.size
+          ({ dag1 with nodes := dag1.nodes.push (.filter cp idx) }, fId)
+        | none =>
+          let id := dag.nodes.size
+          ({ dag with nodes := dag.nodes.push op }, id)
+    | _ =>
+      let id := dag.nodes.size
+      ({ dag with nodes := dag.nodes.push op }, id)
 
 /-- Insert a `FlinkPlan` bottom-up into `dag` with automatic CSE. -/
 def FlinkDag.insertPlan (dag : FlinkDag) : FlinkPlan → FlinkDag × NodeId
@@ -626,9 +712,22 @@ def MultiSplitConfig.toSplit (cfg : MultiSplitConfig) (sinkTable : String)
   queryName := queryName
 }
 
+/-- True if `q` references table `tbl` anywhere in its `FROM` tree. -/
+private partial def selectReferencesTable (tbl : String) : Sql.Select → Bool
+  | .unionAll _ a b => selectReferencesTable tbl a || selectReferencesTable tbl b
+  | .mk _ _ froms _ _ _ _ _ =>
+    froms.any fun fr => match fr with
+      | .item (.table t) => t == tbl
+      | .item (.derived sub) => selectReferencesTable tbl sub
+      | .leftJoin is _ => is.any fun i => match i with
+        | .table t => t == tbl
+        | .derived sub => selectReferencesTable tbl sub
+        | _ => false
+      | _ => false
+
 /-- Replace table name `oldTbl` with `newTbl` and optionally rename level-0 pos-0 columns
 and prepend extra `WHERE` predicates in a residual PostgreSQL `Sql.Select`. -/
-def rewriteResidualSelect (oldTbl newTbl : String)
+partial def rewriteResidualSelect (oldTbl newTbl : String)
     (colRenames : List (String × String) := [])
     (extraWhere : List Sql.Expr := []) : Sql.Select → Sql.Select
   | .unionAll ns a b =>
@@ -636,11 +735,20 @@ def rewriteResidualSelect (oldTbl newTbl : String)
       (rewriteResidualSelect oldTbl newTbl colRenames extraWhere a)
       (rewriteResidualSelect oldTbl newTbl colRenames extraWhere b)
   | .mk d items froms filter grp ord off lim =>
-    match froms with
-    | [.item (.derived innerQ)] =>
-      .mk d items [.item (.derived (rewriteResidualSelect oldTbl newTbl colRenames extraWhere innerQ))]
-        filter grp ord off lim
-    | _ =>
+    let hasDirectOld := froms.any fun f => match f with
+      | .item (.table t) => t == oldTbl
+      | _ => false
+    if !hasDirectOld then
+      let rewriteDerived (sub : Sql.Select) : Sql.Select :=
+        if selectReferencesTable oldTbl sub then
+          rewriteResidualSelect oldTbl newTbl colRenames extraWhere sub
+        else sub
+      let froms' := froms.map fun f => match f with
+        | .item (.derived sub) => .item (.derived (rewriteDerived sub))
+        | .leftJoin [.derived sub] onExpr => .leftJoin [.derived (rewriteDerived sub)] onExpr
+        | other => other
+      .mk d items froms' filter grp ord off lim
+    else
       let renameCol (p : Nat) (c : String) : Sql.Expr :=
         if p == 0 then
           match colRenames.find? (·.1 == c) with
@@ -962,9 +1070,10 @@ private def tryCoalesceSink (cfg : MultiSplitConfig) (m : Mapping) (stats : Stat
     else none
   | _, _ => none
 
-/-- Register one `Sql.Select` (recursing into `unionAll` branches!) into the coalescing
-sink array, returning `(updatedSinks, updatedPgs, rewrittenSelect)`. -/
-private def registerQuery (cfg : MultiSplitConfig) (m : Mapping)
+/-- Register one `Sql.Select` (recursing into `unionAll` branches and uncorrelated
+derived `FROM` / `LEFT JOIN` subqueries!) into the coalescing sink array,
+returning `(updatedSinks, updatedPgs, rewrittenSelect)`. -/
+private partial def registerQuery (cfg : MultiSplitConfig) (m : Mapping)
     (sinks : Array CoalescedSink) (pgs : Array (Option Nat × Sql.Select))
     (q : Sql.Select) (stats : Statistics := {}) : Array CoalescedSink × Array (Option Nat × Sql.Select) × Sql.Select :=
   match q with
@@ -976,7 +1085,21 @@ private def registerQuery (cfg : MultiSplitConfig) (m : Mapping)
     let qCfg : SplitConfig := cfg.toSplit s!"{cfg.sinkPrefix}{sinks.size}"
     let sp := splitSelect qCfg m q stats
     match sp.flink with
-    | none => (sinks, pgs, sp.postgres)
+    | none =>
+      -- Recurse into uncorrelated derived FROM / LEFT JOIN subqueries (e.g. BSBM Q7)!
+      match sp.postgres with
+      | .mk d items froms filter grp ord off lim =>
+        let (s', p', revFroms) := froms.foldl (fun (ss, pp, acc) fr =>
+          match fr with
+          | .item (.derived sub) =>
+            let (ss', pp', sub') := registerQuery cfg m ss pp sub stats
+            (ss', pp', .item (.derived sub') :: acc)
+          | .leftJoin [.derived sub] onExpr =>
+            let (ss', pp', sub') := registerQuery cfg m ss pp sub stats
+            (ss', pp', .leftJoin [.derived sub'] onExpr :: acc)
+          | other => (ss, pp, other :: acc)) (sinks, pgs, [])
+        (s', p', .mk d items revFroms.reverse filter grp ord off lim)
+      | other => (sinks, pgs, other)
     | some (fp, sink) =>
       let rec tryAll (idx : Nat) : Option (Nat × CoalescedSink × Sql.Select × List Sql.Expr) :=
         if h : idx < sinks.size then
@@ -992,7 +1115,7 @@ private def registerQuery (cfg : MultiSplitConfig) (m : Mapping)
           if extraForExisting.isEmpty then pgs
           else
             pgs.map fun (owner?, pq) =>
-              if owner? == some idx then
+              if owner? == some idx || (owner?.isNone && selectReferencesTable updated.sink.tableName pq) then
                 (owner?, rewriteResidualSelect updated.sink.tableName updated.sink.tableName [] extraForExisting pq)
               else (owner?, pq)
         (sinks', pgs', pg')
@@ -1749,7 +1872,21 @@ def compileMultiQuery (cfg : MultiSplitConfig) (m : Mapping) (queries : List Sql
         let qCfg : SplitConfig := cfg.toSplit s!"{cfg.sinkPrefix}{sinks.size}" qName?
         let sp := splitSelect qCfg m q stats
         match sp.flink with
-        | none => (sinks, pgs.push (none, sp.postgres))
+        | none =>
+          -- Recurse into uncorrelated derived FROM / LEFT JOIN subqueries (e.g. BSBM Q7)!
+          match sp.postgres with
+          | .mk d items froms filter grp ord off lim =>
+            let (s', p', revFroms) := froms.foldl (fun (ss, pp, acc) fr =>
+              match fr with
+              | .item (.derived sub) =>
+                let (ss', pp', sub') := registerQuery cfg m ss pp sub stats
+                (ss', pp', .item (.derived sub') :: acc)
+              | .leftJoin [.derived sub] onExpr =>
+                let (ss', pp', sub') := registerQuery cfg m ss pp sub stats
+                (ss', pp', .leftJoin [.derived sub'] onExpr :: acc)
+              | other => (ss, pp, other :: acc)) (sinks, pgs, [])
+            (s', p'.push (none, .mk d items revFroms.reverse filter grp ord off lim))
+          | other => (sinks, pgs.push (none, other))
         | some (fp, sink) =>
           let rec tryAll (idx : Nat) : Option (Nat × CoalescedSink × Sql.Select × List Sql.Expr) :=
             if h : idx < sinks.size then
@@ -1765,7 +1902,7 @@ def compileMultiQuery (cfg : MultiSplitConfig) (m : Mapping) (queries : List Sql
               if extraForExisting.isEmpty then pgs
               else
                 pgs.map fun (owner?, pq) =>
-                  if owner? == some idx then
+                  if owner? == some idx || (owner?.isNone && selectReferencesTable updated.sink.tableName pq) then
                     (owner?, rewriteResidualSelect updated.sink.tableName updated.sink.tableName [] extraForExisting pq)
                   else (owner?, pq)
             (sinks', pgs'.push (some idx, pg'))
@@ -1785,10 +1922,13 @@ def compileMultiQuery (cfg : MultiSplitConfig) (m : Mapping) (queries : List Sql
     else (finalSinks, finalPgs)
   let (finalSinks, finalPgs) := coalesceBatchGroupSinks m stats finalSinks finalPgs queryNames
   let postgresQueries := finalPgs.toList.map (·.2)
-  -- Step 3: Run projection pushdown (`pruneFlinkPlan`) on each coalesced sink, then intern into `FlinkDag` (CSE!).
+  -- Step 3: Run projection pushdown (`pruneFlinkPlan`) + verified `FlinkPlanOpt` passes
+  -- (ON-predicate pushdown, filter fusion, self-join edge-pred simplification, join input
+  -- width pruning), then intern into `FlinkDag` with cross-sink `streamJoin` unification!
   let dag := finalSinks.foldl (fun (d : FlinkDag) (cs : CoalescedSink) =>
     let prunedPlan := pruneFlinkPlan m (cs.sink.columns.map (·.name)) cs.plan
-    let (d1, nodeId) := d.insertPlan prunedPlan
+    let optPlan := optimizeFlinkPlan m prunedPlan
+    let (d1, nodeId) := d.insertPlan optPlan
     { d1 with sinks := d1.sinks ++ [{ nodeId, spec := cs.sink }] }) {}
   { dag, postgresQueries }
 

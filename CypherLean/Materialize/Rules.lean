@@ -187,7 +187,7 @@ private partial def checkNodeRules (rules : StreamingRules) (m : Mapping) (stats
     let srcTbls := (dagSubgraphTables dag i).eraseDups
     -- Check whether a single-table source is promoted append-only (never hard-deleted + all referenced cols immutable).
     let aggArgCols : PartialAgg → List String
-      | .min e | .max e | .countDistinct e | .count e | .sum e => (collectLevel0Cols e).map (·.2)
+      | .min e | .max e | .countDistinct e | .count e | .sum e | .arrayAgg e => (collectLevel0Cols e).map (·.2)
       | .jsonbObjAgg fs => fs.flatMap fun (_, e) => (collectLevel0Cols e).map (·.2)
       | .countStar => []
     let grpColsAll : List String := groupKeys.flatMap fun (e, _) => (collectLevel0Cols e).map (·.2)

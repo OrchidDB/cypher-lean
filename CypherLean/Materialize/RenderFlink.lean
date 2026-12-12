@@ -67,46 +67,91 @@ def pgTypeName : Ty → String
   | .jsonb => "JSONB"
   | .list elem => s!"{pgTypeName elem}[]"
 
-/-- Render a Flink-safe `Sql.Expr` with a column-resolution callback `colRef pos col`. -/
-partial def renderFlinkExpr (colRef : Nat → String → String) : Sql.Expr → Except String String
+/-- Render a Flink-safe `Sql.Expr` with a column-resolution callback `colRef pos col`.
+When `useCypherUdfs := true`, Cypher-specific functions that lack exact stock Flink SQL
+equivalents are emitted as calls to the separately published `flink-cypher-udfs` package. -/
+partial def renderFlinkExpr (colRef : Nat → String → String) (e : Sql.Expr)
+    (useCypherUdfs : Bool := false) : Except String String :=
+  match e with
   | .col 0 p c => pure (colRef p c)
   | .col l p c => throw s!"correlated column reference (lvl={l}, pos={p}, col={c}) is not supported in Flink SQL"
   | .lit v => pure (flinkSqlLit v)
   | .cmp op a b => do
-    pure s!"({← renderFlinkExpr colRef a} {flinkCmpOp op} {← renderFlinkExpr colRef b})"
+    pure s!"({← renderFlinkExpr colRef a useCypherUdfs} {flinkCmpOp op} {← renderFlinkExpr colRef b useCypherUdfs})"
   | .arith op a b => do
-    let sa ← renderFlinkExpr colRef a
-    let sb ← renderFlinkExpr colRef b
+    let sa ← renderFlinkExpr colRef a useCypherUdfs
+    let sb ← renderFlinkExpr colRef b useCypherUdfs
     match op with
     | .pow => pure s!"POWER({sa}, {sb})"
     | _ => pure s!"({sa} {flinkArithOp op} {sb})"
-  | .and a b => do pure s!"({← renderFlinkExpr colRef a} AND {← renderFlinkExpr colRef b})"
-  | .or a b => do pure s!"({← renderFlinkExpr colRef a} OR {← renderFlinkExpr colRef b})"
-  | .not a => do pure s!"(NOT {← renderFlinkExpr colRef a})"
-  | .isNull a => do pure s!"({← renderFlinkExpr colRef a} IS NULL)"
-  | .isNotNull a => do pure s!"({← renderFlinkExpr colRef a} IS NOT NULL)"
+  | .and a b => do pure s!"({← renderFlinkExpr colRef a useCypherUdfs} AND {← renderFlinkExpr colRef b useCypherUdfs})"
+  | .or a b => do pure s!"({← renderFlinkExpr colRef a useCypherUdfs} OR {← renderFlinkExpr colRef b useCypherUdfs})"
+  | .not a => do pure s!"(NOT {← renderFlinkExpr colRef a useCypherUdfs})"
+  | .isNull a => do pure s!"({← renderFlinkExpr colRef a useCypherUdfs} IS NULL)"
+  | .isNotNull a => do pure s!"({← renderFlinkExpr colRef a useCypherUdfs} IS NOT NULL)"
   | .caseWhen arms d => do
     let armStrs ← arms.mapM fun (c, v) => do
-      pure s!"WHEN {← renderFlinkExpr colRef c} THEN {← renderFlinkExpr colRef v}"
-    let sd ← renderFlinkExpr colRef d
+      pure s!"WHEN {← renderFlinkExpr colRef c useCypherUdfs} THEN {← renderFlinkExpr colRef v useCypherUdfs}"
+    let sd ← renderFlinkExpr colRef d useCypherUdfs
     pure s!"(CASE {String.intercalate " " armStrs} ELSE {sd} END)"
-  | .size a => do pure s!"CARDINALITY({← renderFlinkExpr colRef a})"
-  | .abs a => do pure s!"ABS({← renderFlinkExpr colRef a})"
+  | .size a => do pure s!"CARDINALITY({← renderFlinkExpr colRef a useCypherUdfs})"
+  | .abs a => do pure s!"ABS({← renderFlinkExpr colRef a useCypherUdfs})"
   | .strPred op a b => do
-    let sa ← renderFlinkExpr colRef a
-    let sb ← renderFlinkExpr colRef b
+    let sa ← renderFlinkExpr colRef a useCypherUdfs
+    let sb ← renderFlinkExpr colRef b useCypherUdfs
+    -- Use `LEFT`/`RIGHT` + `CHAR_LENGTH` instead of `LIKE CONCAT(...)` so `%` and `_`
+    -- in the pattern are treated literally (matching Cypher `STARTS WITH` / `ENDS WITH`!).
     match op with
-    | .startsWith => pure s!"({sa} LIKE CONCAT({sb}, '%'))"
-    | .endsWith => pure s!"({sa} LIKE CONCAT('%', {sb}))"
+    | .startsWith => pure s!"(LEFT({sa}, CHAR_LENGTH({sb})) = {sb})"
+    | .endsWith => pure s!"(RIGHT({sa}, CHAR_LENGTH({sb})) = {sb})"
     | .contains => pure s!"(INSTR({sa}, {sb}) > 0)"
   | .fn name args => do
-    let sArgs ← args.mapM (renderFlinkExpr colRef)
+    let sArgs ← args.mapM (renderFlinkExpr colRef · useCypherUdfs)
     match name, args, sArgs with
     | "__flink_cast_str", [_], [a] => pure s!"CAST({a} AS STRING)"
     | "date_trunc", [.lit (.string u), _], [_, a] => pure s!"FLOOR({a} TO {u.toUpper})"
+    -- Standard Cypher built-in functions lowered directly to stock Flink SQL
+    | "toLower", [_], [a] => pure s!"LOWER({a})"
+    | "toUpper", [_], [a] => pure s!"UPPER({a})"
+    | "log", [_], [a] => pure s!"LN({a})"
+    | "log10", [_], [a] => pure s!"LOG10({a})"
+    | "regex_match", [_, _], [a, b] => pure s!"REGEXP({a}, {b})"
+    | "substring", [_, _], [s, start] => pure s!"SUBSTRING({s}, ({start}) + 1)"
+    | "substring", [_, _, _], [s, start, len] => pure s!"SUBSTRING({s}, ({start}) + 1, {len})"
+    | "left", [_, _], [s, n] => pure s!"LEFT({s}, {n})"
+    | "right", [_, _], [s, n] => pure s!"RIGHT({s}, {n})"
+    | "ltrim", [_], [s] => pure s!"LTRIM({s})"
+    | "rtrim", [_], [s] => pure s!"RTRIM({s})"
+    | "trim", [_], [s] => pure s!"TRIM({s})"
+    | "reverse", [_], [s] => pure s!"REVERSE({s})"
+    | "replace", [_, _, _], [s, a, b] => pure s!"REPLACE({s}, {a}, {b})"
+    | "split", [_, _], [s, d] => pure s!"SPLIT({s}, {d})"
+    | "toInteger", [_], [a] => pure s!"CAST({a} AS BIGINT)"
+    | "toFloat", [_], [a] => pure s!"CAST({a} AS DOUBLE)"
+    | "toString", [_], [a] => pure s!"CAST({a} AS STRING)"
+    | "toBoolean", [_], [a] => pure s!"CAST({a} AS BOOLEAN)"
+    -- Optional separately-published `flink-cypher-udfs` conformance functions
+    | "cypher_subscript", [_, _], [arr, idx] =>
+      if useCypherUdfs then pure s!"cypher_subscript({arr}, {idx})"
+      else pure s!"ELEMENT_AT({arr}, ({idx}) + 1)"
+    | "cypher_slice", [_, _, _], [arr, s, e] =>
+      if useCypherUdfs then pure s!"cypher_slice({arr}, {s}, {e})"
+      else pure s!"ARRAY_SLICE({arr}, ({s}) + 1, {e})"
+    | "cypher_range", _, _ =>
+      if useCypherUdfs then pure s!"cypher_range({String.intercalate ", " sArgs})"
+      else pure s!"cypher_range({String.intercalate ", " sArgs})"
+    | "cypher_in", [_, _], [v, arr] =>
+      if useCypherUdfs then pure s!"cypher_in({v}, {arr})"
+      else pure s!"ARRAY_CONTAINS({arr}, {v})"
+    | "round", [_], [a] =>
+      if useCypherUdfs then pure s!"cypher_round({a})"
+      else pure s!"ROUND({a})"
+    | "haversin", [_], [a] =>
+      if useCypherUdfs then pure s!"cypher_haversin({a})"
+      else pure s!"((1.0 - COS({a})) / 2.0)"
     | _, _, _ => pure s!"{name}({String.intercalate ", " sArgs})"
   | .array xs => do
-    let sXs ← xs.mapM (renderFlinkExpr colRef)
+    let sXs ← xs.mapM (renderFlinkExpr colRef · useCypherUdfs)
     pure s!"ARRAY[{String.intercalate ", " sXs}]"
   | .countStar | .agg _ _ => throw "aggregate expression outside Flink aggregation operator"
   | .exists _ | .sub _ => throw "subquery expression is not supported inside Flink operator"
@@ -137,80 +182,114 @@ def renderPartialAgg (colRef : Nat → String → String) : PartialAgg → Excep
       let kEsc := k.replace "'" "''"
       pure s!"'{kEsc}' VALUE {← renderFlinkExpr colRef e}"
     pure s!"JSON_ARRAYAGG(JSON_OBJECT({String.intercalate ", " pairs} NULL ON NULL) NULL ON NULL)"
+  | .arrayAgg e => do
+    pure s!"ARRAY_AGG({← renderFlinkExpr colRef e})"
 
-/-- Render a `FlinkPlan` into a Flink SQL `SELECT` query. -/
-def renderFlinkSelect : FlinkPlan → Except String String
+/-- Render a projection item, omitting redundant `` `c` AS `c` `` when identity. -/
+private def renderProjItem (e : Sql.Expr) (outName : String) (useCypherUdfs : Bool := false) : Except String String := do
+  match e with
+  | .col 0 0 c =>
+    if c == outName then pure (backtick c)
+    else pure s!"{backtick c} AS {backtick outName}"
+  | _ => pure s!"{← renderFlinkExpr (fun _ c => backtick c) e useCypherUdfs} AS {backtick outName}"
+
+/-- Render a `FlinkPlan` into a clean, flattened Flink SQL `SELECT` query
+(collapsing `project(filter(scan))`, `project(scan)`, `filter(scan)`, and
+inlining bare `.scan t` as direct `FROM` / `JOIN` table references without
+redundant `(SELECT * FROM t)` subquery wrappers). -/
+partial def renderFlinkSelect (fp : FlinkPlan) (useCypherUdfs : Bool := false) : Except String String := do
+  let renderFrom (alias : String) (child : FlinkPlan) : Except String String :=
+    match child with
+    | .scan t => pure s!"{backtick t} AS {backtick alias}"
+    | _ => do pure s!"({← renderFlinkSelect child useCypherUdfs}) AS {backtick alias}"
+  match fp with
   | .scan table => pure s!"SELECT * FROM {backtick table}"
+  | .filter pred (.scan table) => do
+    let pStr ← renderFlinkExpr (fun _ c => backtick c) pred useCypherUdfs
+    pure s!"SELECT * FROM {backtick table} WHERE {pStr}"
   | .filter pred input => do
-    let sub ← renderFlinkSelect input
-    let pStr ← renderFlinkExpr (fun _ c => backtick c) pred
+    let sub ← renderFlinkSelect input useCypherUdfs
+    let pStr ← renderFlinkExpr (fun _ c => backtick c) pred useCypherUdfs
     pure s!"SELECT * FROM ({sub}) AS `f_in` WHERE {pStr}"
+  | .project items (.scan table) => do
+    let projStrs ← items.mapM fun (e, outName) => renderProjItem e outName useCypherUdfs
+    pure s!"SELECT {String.intercalate ", " projStrs} FROM {backtick table}"
+  | .project items (.filter pred (.scan table)) => do
+    let projStrs ← items.mapM fun (e, outName) => renderProjItem e outName useCypherUdfs
+    let pStr ← renderFlinkExpr (fun _ c => backtick c) pred useCypherUdfs
+    pure s!"SELECT {String.intercalate ", " projStrs} FROM {backtick table} WHERE {pStr}"
   | .project items input => do
-    let sub ← renderFlinkSelect input
-    let projStrs ← items.mapM fun (e, outName) => do
-      pure s!"{← renderFlinkExpr (fun _ c => backtick c) e} AS {backtick outName}"
+    let sub ← renderFlinkSelect input useCypherUdfs
+    let projStrs ← items.mapM fun (e, outName) => renderProjItem e outName useCypherUdfs
     pure s!"SELECT {String.intercalate ", " projStrs} FROM ({sub}) AS `p_in`"
   | .temporalJoin isLeft probe buildTable probeTimeCol probeKeys buildKeys extraOn probeOut buildOut => do
-    let pSub ← renderFlinkSelect probe
+    let pFrom ← renderFrom "p" probe
     let joinKw := if isLeft then "LEFT JOIN" else "JOIN"
     let pCols := probeOut.map fun (src, dst) => s!"`p`.{backtick src} AS {backtick dst}"
     let bCols := buildOut.map fun (src, dst) => s!"`b`.{backtick src} AS {backtick dst}"
     let pkPreds ← (probeKeys.zip buildKeys).mapM fun (pe, bk) => do
-      let ps ← renderFlinkExpr (fun _ c => s!"`p`.{backtick c}") pe
+      let ps ← renderFlinkExpr (fun _ c => s!"`p`.{backtick c}") pe useCypherUdfs
       pure s!"{ps} = `b`.{backtick bk}"
     let extraPreds ← extraOn.mapM fun oe =>
-      renderFlinkExpr (fun pos c => if pos == 0 then s!"`p`.{backtick c}" else s!"`b`.{backtick c}") oe
+      renderFlinkExpr (fun pos c => if pos == 0 then s!"`p`.{backtick c}" else s!"`b`.{backtick c}") oe useCypherUdfs
     let onClause := String.intercalate " AND " (pkPreds ++ extraPreds)
-    pure s!"SELECT {String.intercalate ", " (pCols ++ bCols)} FROM ({pSub}) AS `p` {joinKw} {backtick buildTable} FOR SYSTEM_TIME AS OF `p`.{backtick probeTimeCol} AS `b` ON {onClause}"
+    pure s!"SELECT {String.intercalate ", " (pCols ++ bCols)} FROM {pFrom} {joinKw} {backtick buildTable} FOR SYSTEM_TIME AS OF `p`.{backtick probeTimeCol} AS `b` ON {onClause}"
   | .tumbleAgg input timeCol windowSizeMs groupKeys aggs => do
-    let sub ← renderFlinkSelect input
+    let tblArg ← match input with
+      | .scan t => pure s!"TABLE {backtick t}"
+      | _ => do pure s!"TABLE ({← renderFlinkSelect input useCypherUdfs})"
     let winSelect := ["`window_start`", "`window_end`", "`window_time`"]
-    let keySelect ← groupKeys.mapM fun (e, outName) => do
-      pure s!"{← renderFlinkExpr (fun _ c => backtick c) e} AS {backtick outName}"
+    let keySelect ← groupKeys.mapM fun (e, outName) => renderProjItem e outName useCypherUdfs
     let aggSelect ← aggs.mapM fun (a, outName) => do
       pure s!"{← renderPartialAgg (fun _ c => backtick c) a} AS {backtick outName}"
-    let keyGrp ← groupKeys.mapM fun (e, _) => renderFlinkExpr (fun _ c => backtick c) e
+    let keyGrp ← groupKeys.mapM fun (e, _) => renderFlinkExpr (fun _ c => backtick c) e useCypherUdfs
     let grpCols := winSelect ++ keyGrp
-    pure s!"SELECT {String.intercalate ", " (winSelect ++ keySelect ++ aggSelect)} FROM TABLE(TUMBLE(TABLE ({sub}), DESCRIPTOR({backtick timeCol}), {flinkIntervalMs (windowSizeMs)})) GROUP BY {String.intercalate ", " grpCols}"
+    pure s!"SELECT {String.intercalate ", " (winSelect ++ keySelect ++ aggSelect)} FROM TABLE(TUMBLE({tblArg}, DESCRIPTOR({backtick timeCol}), {flinkIntervalMs (windowSizeMs)})) GROUP BY {String.intercalate ", " grpCols}"
   | .upsertAgg input groupKeys aggs => do
-    let sub ← renderFlinkSelect input
+    let fromClause ← match input with
+      | .scan t => pure (backtick t)
+      | .filter pred (.scan t) => do
+        let pStr ← renderFlinkExpr (fun _ c => backtick c) pred useCypherUdfs
+        pure s!"{backtick t} WHERE {pStr}"
+      | _ => do pure s!"({← renderFlinkSelect input useCypherUdfs}) AS `u_in`"
     let aggSelect ← aggs.mapM fun (a, outName) => do
       pure s!"{← renderPartialAgg (fun _ c => backtick c) a} AS {backtick outName}"
     if groupKeys.isEmpty then
       let sel := "CAST(1 AS BIGINT) AS `__pk`" :: aggSelect
-      pure s!"SELECT {String.intercalate ", " sel} FROM ({sub}) AS `u_in`"
+      pure s!"SELECT {String.intercalate ", " sel} FROM {fromClause}"
     else
-      let keySelect ← groupKeys.mapM fun (e, outName) => do
-        pure s!"{← renderFlinkExpr (fun _ c => backtick c) e} AS {backtick outName}"
-      let keyGrp ← groupKeys.mapM fun (e, _) => renderFlinkExpr (fun _ c => backtick c) e
-      pure s!"SELECT {String.intercalate ", " (keySelect ++ aggSelect)} FROM ({sub}) AS `u_in` GROUP BY {String.intercalate ", " keyGrp}"
+      let keySelect ← groupKeys.mapM fun (e, outName) => renderProjItem e outName useCypherUdfs
+      let keyGrp ← groupKeys.mapM fun (e, _) => renderFlinkExpr (fun _ c => backtick c) e useCypherUdfs
+      pure s!"SELECT {String.intercalate ", " (keySelect ++ aggSelect)} FROM {fromClause} GROUP BY {String.intercalate ", " keyGrp}"
   | .dedup input partitionKeys timeCol keepLast => do
-    let sub ← renderFlinkSelect input
+    let fromClause ← match input with
+      | .scan t => pure (backtick t)
+      | _ => do pure s!"({← renderFlinkSelect input useCypherUdfs}) AS `d_in`"
     let partStr := String.intercalate ", " (partitionKeys.map backtick)
     let dir := if keepLast then "DESC" else "ASC"
-    pure s!"SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY {partStr} ORDER BY {backtick timeCol} {dir}) AS `__rn` FROM ({sub}) AS `d_in`) AS `d_rn` WHERE `__rn` = 1"
+    pure s!"SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY {partStr} ORDER BY {backtick timeCol} {dir}) AS `__rn` FROM {fromClause}) AS `d_rn` WHERE `__rn` = 1"
   | .temporalJoinView isLeft probe build probeTimeCol probeKeys buildKeys extraOn probeOut buildOut => do
-    let pSub ← renderFlinkSelect probe
-    let bSub ← renderFlinkSelect build
+    let pFrom ← renderFrom "p" probe
+    let bSub ← renderFlinkSelect build useCypherUdfs
     let joinKw := if isLeft then "LEFT JOIN" else "JOIN"
     let pCols := probeOut.map fun (src, dst) => s!"`p`.{backtick src} AS {backtick dst}"
     let bCols := buildOut.map fun (src, dst) => s!"`b`.{backtick src} AS {backtick dst}"
     let pkPreds ← (probeKeys.zip buildKeys).mapM fun (pe, bk) => do
-      let ps ← renderFlinkExpr (fun _ c => s!"`p`.{backtick c}") pe
+      let ps ← renderFlinkExpr (fun _ c => s!"`p`.{backtick c}") pe useCypherUdfs
       pure s!"{ps} = `b`.{backtick bk}"
     let extraPreds ← extraOn.mapM fun oe =>
-      renderFlinkExpr (fun pos c => if pos == 0 then s!"`p`.{backtick c}" else s!"`b`.{backtick c}") oe
+      renderFlinkExpr (fun pos c => if pos == 0 then s!"`p`.{backtick c}" else s!"`b`.{backtick c}") oe useCypherUdfs
     let onClause := String.intercalate " AND " (pkPreds ++ extraPreds)
-    pure s!"WITH `__ver_view` AS ({bSub}) SELECT {String.intercalate ", " (pCols ++ bCols)} FROM ({pSub}) AS `p` {joinKw} `__ver_view` FOR SYSTEM_TIME AS OF `p`.{backtick probeTimeCol} AS `b` ON {onClause}"
+    pure s!"WITH `__ver_view` AS ({bSub}) SELECT {String.intercalate ", " (pCols ++ bCols)} FROM {pFrom} {joinKw} `__ver_view` FOR SYSTEM_TIME AS OF `p`.{backtick probeTimeCol} AS `b` ON {onClause}"
   | .intervalJoin isLeft left right leftTimeCol rightTimeCol lowerMs upperMs leftKeys rightKeys extraOn leftOut rightOut => do
-    let lSub ← renderFlinkSelect left
-    let rSub ← renderFlinkSelect right
+    let lFrom ← renderFrom "l" left
+    let rFrom ← renderFrom "r" right
     let joinKw := if isLeft then "LEFT JOIN" else "JOIN"
     let lCols := leftOut.map fun (src, dst) => s!"`l`.{backtick src} AS {backtick dst}"
     let rCols := rightOut.map fun (src, dst) => s!"`r`.{backtick src} AS {backtick dst}"
     let keyPreds ← (leftKeys.zip rightKeys).mapM fun (le, re) => do
-      let ls ← renderFlinkExpr (fun _ c => s!"`l`.{backtick c}") le
-      let rs ← renderFlinkExpr (fun _ c => s!"`r`.{backtick c}") re
+      let ls ← renderFlinkExpr (fun _ c => s!"`l`.{backtick c}") le useCypherUdfs
+      let rs ← renderFlinkExpr (fun _ c => s!"`r`.{backtick c}") re useCypherUdfs
       pure s!"{ls} = {rs}"
     let offsetStr (ms : Int) : String :=
       if ms == 0 then s!"`l`.{backtick leftTimeCol}"
@@ -218,42 +297,45 @@ def renderFlinkSelect : FlinkPlan → Except String String
       else s!"`l`.{backtick leftTimeCol} - {flinkIntervalMs (-ms)}"
     let timePred := s!"`r`.{backtick rightTimeCol} BETWEEN {offsetStr lowerMs} AND {offsetStr upperMs}"
     let extraPreds ← extraOn.mapM fun oe =>
-      renderFlinkExpr (fun pos c => if pos == 0 then s!"`l`.{backtick c}" else s!"`r`.{backtick c}") oe
+      renderFlinkExpr (fun pos c => if pos == 0 then s!"`l`.{backtick c}" else s!"`r`.{backtick c}") oe useCypherUdfs
     let onClause := String.intercalate " AND " (keyPreds ++ [timePred] ++ extraPreds)
-    pure s!"SELECT {String.intercalate ", " (lCols ++ rCols)} FROM ({lSub}) AS `l` {joinKw} ({rSub}) AS `r` ON {onClause}"
+    pure s!"SELECT {String.intercalate ", " (lCols ++ rCols)} FROM {lFrom} {joinKw} {rFrom} ON {onClause}"
   | .streamJoin isLeft left right onPreds leftOut rightOut => do
-    let lSub ← renderFlinkSelect left
-    let rSub ← renderFlinkSelect right
+    let lFrom ← renderFrom "l" left
+    let rFrom ← renderFrom "r" right
     let joinKw := if isLeft then "LEFT JOIN" else "JOIN"
     let lCols := leftOut.map fun (src, dst) => s!"`l`.{backtick src} AS {backtick dst}"
     let rCols := rightOut.map fun (src, dst) => s!"`r`.{backtick src} AS {backtick dst}"
     let preds ← onPreds.mapM fun oe =>
-      renderFlinkExpr (fun pos c => if pos == 0 then s!"`l`.{backtick c}" else s!"`r`.{backtick c}") oe
+      renderFlinkExpr (fun pos c => if pos == 0 then s!"`l`.{backtick c}" else s!"`r`.{backtick c}") oe useCypherUdfs
     let onClause := if preds.isEmpty then "TRUE" else String.intercalate " AND " preds
-    pure s!"SELECT {String.intercalate ", " (lCols ++ rCols)} FROM ({lSub}) AS `l` {joinKw} ({rSub}) AS `r` ON {onClause}"
+    pure s!"SELECT {String.intercalate ", " (lCols ++ rCols)} FROM {lFrom} {joinKw} {rFrom} ON {onClause}"
   | .windowAgg input timeCol spec groupKeys aggs => do
-    let sub ← renderFlinkSelect input
+    let tblArg ← match input with
+      | .scan t => pure s!"TABLE {backtick t}"
+      | _ => do pure s!"TABLE ({← renderFlinkSelect input useCypherUdfs})"
     let winSelect := ["`window_start`", "`window_end`", "`window_time`"]
-    let keySelect ← groupKeys.mapM fun (e, outName) => do
-      pure s!"{← renderFlinkExpr (fun _ c => backtick c) e} AS {backtick outName}"
+    let keySelect ← groupKeys.mapM fun (e, outName) => renderProjItem e outName useCypherUdfs
     let aggSelect ← aggs.mapM fun (a, outName) => do
       pure s!"{← renderPartialAgg (fun _ c => backtick c) a} AS {backtick outName}"
-    let keyGrp ← groupKeys.mapM fun (e, _) => renderFlinkExpr (fun _ c => backtick c) e
+    let keyGrp ← groupKeys.mapM fun (e, _) => renderFlinkExpr (fun _ c => backtick c) e useCypherUdfs
     let grpCols := winSelect ++ keyGrp
     let tvf := match spec with
-      | .tumble sz => s!"TUMBLE(TABLE ({sub}), DESCRIPTOR({backtick timeCol}), {flinkIntervalMs (sz)})"
-      | .hop slide sz => s!"HOP(TABLE ({sub}), DESCRIPTOR({backtick timeCol}), {flinkIntervalMs (slide)}, {flinkIntervalMs (sz)})"
-      | .cumulate step sz => s!"CUMULATE(TABLE ({sub}), DESCRIPTOR({backtick timeCol}), {flinkIntervalMs (step)}, {flinkIntervalMs (sz)})"
+      | .tumble sz => s!"TUMBLE({tblArg}, DESCRIPTOR({backtick timeCol}), {flinkIntervalMs (sz)})"
+      | .hop slide sz => s!"HOP({tblArg}, DESCRIPTOR({backtick timeCol}), {flinkIntervalMs (slide)}, {flinkIntervalMs (sz)})"
+      | .cumulate step sz => s!"CUMULATE({tblArg}, DESCRIPTOR({backtick timeCol}), {flinkIntervalMs (step)}, {flinkIntervalMs (sz)})"
     pure s!"SELECT {String.intercalate ", " (winSelect ++ keySelect ++ aggSelect)} FROM TABLE({tvf}) GROUP BY {String.intercalate ", " grpCols}"
   | .topN input partitionKeys orderBy limit => do
-    let sub ← renderFlinkSelect input
+    let fromClause ← match input with
+      | .scan t => pure (backtick t)
+      | _ => do pure s!"({← renderFlinkSelect input useCypherUdfs}) AS `t_in`"
     let partClause :=
       if partitionKeys.isEmpty then ""
       else s!"PARTITION BY {String.intercalate ", " (partitionKeys.map backtick)} "
     let ordClause := String.intercalate ", " (orderBy.map fun (c, d) =>
       let dir := match d with | .asc => "ASC" | .desc => "DESC"
       s!"{backtick c} {dir}")
-    pure s!"SELECT * FROM (SELECT *, ROW_NUMBER() OVER ({partClause}ORDER BY {ordClause}) AS `__rn` FROM ({sub}) AS `t_in`) AS `t_rn` WHERE `__rn` <= {limit}"
+    pure s!"SELECT * FROM (SELECT *, ROW_NUMBER() OVER ({partClause}ORDER BY {ordClause}) AS `__rn` FROM {fromClause}) AS `t_rn` WHERE `__rn` <= {limit}"
 
 /-- Wire format for Kafka / Upsert-Kafka sinks and ksqlDB. -/
 inductive KafkaFormat where

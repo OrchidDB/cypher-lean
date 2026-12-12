@@ -1,0 +1,12 @@
+SELECT t0_0.__t1_nr AS nr,
+  t0_0.__t1_name AS name,
+  t0_0.__t1_mbox_sha1sum AS mbox_sha1sum,
+  t0_0.__t1_country AS country,
+  t0_1.nr AS nr,
+  t0_1.product AS product,
+  t0_1.title AS title
+FROM
+  bsbm_mat_5 AS t0_0
+  CROSS JOIN review AS t0_1
+WHERE (t0_1.person = t0_0.__t1_nr)
+  AND (t0_0.nr = $$@ReviewXYZ@$$)

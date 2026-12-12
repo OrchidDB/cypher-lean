@@ -228,6 +228,8 @@ private def renderPgPartialAgg (colRef : Nat → String → String) : PartialAgg
       let kEsc := k.replace "'" "''"
       pure s!"'{kEsc}', {← renderPgExpr colRef e}"
     pure s!"COALESCE(jsonb_agg(jsonb_build_object({String.intercalate ", " pairs})), '[]'::jsonb)"
+  | .arrayAgg e => do
+    pure s!"array_agg({← renderPgExpr colRef e})"
 
 /-- Render the equivalent quiescent PostgreSQL `SELECT` for a `FlinkPlan`, allowing
 live PostgreSQL benchmarks to populate the materialized sink tables directly. -/

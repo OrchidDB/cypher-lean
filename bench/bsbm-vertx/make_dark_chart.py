@@ -29,7 +29,7 @@ CLIENTS = [1, 4, 8, 16, 32, 64, 128]
 #   circle = RDF / SPARQL, square = graph / Cypher, triangle = relational / SQL, diamond = document / MQL
 ENGINES = {
     "orchiddb_flink_128": ("OrchidDB (Cypher)", "square"),
-    "orchiddb_flink": ("OrchidDB (SPARQL)", "circle"),
+    "orchiddb_flink": ("OrchidDB + Flink MV", "square"),
     "orchiddb": ("PostgreSQL 18.7 + OrchidDB", "square"),
     "fluree": ("Fluree v5.0.1", "circle"),
     "neo4j": ("Neo4j 5.26.33", "square"),

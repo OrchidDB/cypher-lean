@@ -1,0 +1,15 @@
+SELECT t0_0.nr AS nr,
+  t0_0.label AS label
+FROM
+  bsbm_mat_2 AS t0_0
+WHERE (t0_0.__t1_producttype = $$@ProductType@$$)
+  AND (t0_0.propertynum1 > $$@x@$$)
+  AND (t0_0.propertynum3 < $$@y@$$)
+  AND (t0_0.__arr_productfeatureproduct_productfeature && ARRAY[$$@ProductFeature1@$$]::bigint[])
+  AND (NOT EXISTS (SELECT 1 AS _one
+FROM
+  productfeatureproduct AS t1_0
+WHERE (t1_0.product = t0_0.nr)
+  AND (($$@ProductFeature2@$$ = t1_0.productfeature) OR ($$@ProductFeature2@$$ IS NULL))))
+ORDER BY 2 ASC
+LIMIT 10

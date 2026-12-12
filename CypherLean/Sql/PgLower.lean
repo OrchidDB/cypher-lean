@@ -348,16 +348,21 @@ private partial def lowerFromNode (ctx : LowerCtx) (accFroms : List From) (accSc
     | .left =>
       let (f1, s1, w1) ← lowerFromNode ctx accFroms accScope accWhere left
       let (rFroms, s2, rWhere) ← lowerFromNode ctx [] s1 [] right
-      let mut items : Array Item := #[]
-      for rf in rFroms do
-        match rf with
-        | .item it => items := items.push it
-        | .leftJoin _ _ => throw "nested LEFT JOIN inside right operand of LEFT JOIN not supported"
       let onExpr ← match on? with
         | some cond => lowerExpr ctx s2 cond
         | none => pure (.lit (.bool true))
       let combinedOn := rWhere.foldl Expr.and onExpr
-      pure (f1 ++ [.leftJoin items.toList combinedOn], s2, w1)
+      let mut items : Array Item := #[]
+      let mut nestedLJs : Array From := #[]
+      for rf in rFroms do
+        match rf with
+        | .item it => items := items.push it
+        | .leftJoin subItems subOn =>
+          -- Support `A LEFT JOIN (B LEFT JOIN C ON c) ON cond` (e.g., BSBM stock-sql Q7
+          -- `p LEFT JOIN (ov RIGHT JOIN rpn ON 1=1) ON 1=1`) by emitting `B` then `C` as
+          -- sequential `LEFT JOIN`s guarded by `combinedOn`.
+          nestedLJs := nestedLJs.push (.leftJoin subItems (Expr.and subOn combinedOn))
+      pure (f1 ++ [.leftJoin items.toList combinedOn] ++ nestedLJs.toList, s2, w1)
     | .right =>
       -- `A RIGHT JOIN B ON cond` is semantically identical to `B LEFT JOIN A ON cond`
       lowerFromNode ctx accFroms accScope accWhere (.join .left right left on?)

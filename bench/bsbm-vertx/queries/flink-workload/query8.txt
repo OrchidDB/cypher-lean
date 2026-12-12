@@ -1,0 +1,14 @@
+SELECT t0_0.title AS title,
+  t0_0.text AS text,
+  t0_0.reviewdate AS reviewdate,
+  t0_0.__t1_nr AS nr,
+  t0_0.__t1_name AS name,
+  t0_0.rating1 AS rating1,
+  t0_0.rating2 AS rating2,
+  t0_0.rating3 AS rating3,
+  t0_0.rating4 AS rating4
+FROM
+  bsbm_mat_7 AS t0_0
+WHERE (t0_0.product = $$@ProductXYZ@$$)
+ORDER BY 3 DESC
+LIMIT 20

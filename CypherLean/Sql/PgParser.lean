@@ -278,7 +278,7 @@ private def isClauseKw (u : String) : Bool :=
 private def parseIdent : PM String := do
   let t ← peek
   match t.kind with
-  | .word => let _ ← advance; pure t.text
+  | .word => let _ ← advance; pure t.text.toLower
   | .qident => let _ ← advance; pure t.text
   | _ => throw s!"expected identifier at pos {t.pos}, got '{t.text}'"
 
@@ -290,7 +290,7 @@ private def parseOptAlias : PM (Option String) := do
     if t.kind == .qident then
       let _ ← advance; pure (some t.text)
     else if t.kind == .word && !isClauseKw t.text.toUpper then
-      let _ ← advance; pure (some t.text)
+      let _ ← advance; pure (some t.text.toLower)
     else
       pure none
 
@@ -579,6 +579,10 @@ private partial def parsePrimary : PM PgExpr := do
       let s ← advance
       if s.kind != .str then throw s!"expected string after INTERVAL at pos {s.pos}"
       pure (.interval s.text)
+    else if (u == "TIMESTAMP" || u == "DATE" || u == "TIME") && (← peekN 1).kind == .str then
+      let _ ← advance
+      let s ← advance
+      pure (.cast (.lit (.string s.text)) u.toLower)
     else if u == "EXISTS" then
       let _ ← advance
       expectSym "("

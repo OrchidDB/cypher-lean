@@ -3,6 +3,7 @@ import CypherLean.Mapping
 import CypherLean.Sql
 import CypherLean.Materialize.Split
 import CypherLean.Materialize.FlinkDag
+import CypherLean.Materialize.FlinkPlanOpt
 import CypherLean.Unified.Bridge
 
 /-!
@@ -57,17 +58,43 @@ private def stripRedundantAsOfFilter : GraphIR.Node → GraphIR.Node
     | _, _ => .graphFilter cond inp'
   | n => n
 
+/-- Apply clean user-level `RETURN` aliases from `sp.postgres` onto `fp` when
+`sp.postgres` is a pure projection over the materialized sink table (no residual
+joins, filters, or grouping), eliminating PG-sink-only surrogate PK columns (`__t1_nr`)
+and internal prefixes (`__t1_label`) from direct Cypher/SQL → Flink queries. -/
+private def applyResidualProjectionIfPure (sinkTable : String) (fp : FlinkPlan) (pg : Sql.Select) : FlinkPlan :=
+  match pg with
+  | .mk false items [.item (.table tbl)] [] none _ 0 none =>
+    if tbl == sinkTable && !items.isEmpty && items.all (fun (e, n) => !n.isEmpty && exprUsesOnlyPos 0 e) then
+      -- Don't drop columns above `topN` / `upsertAgg` if items already match `fp` directly
+      match fp with
+      | .topN _ _ _ _ => .project items fp
+      | .upsertAgg _ _ _ =>
+        let isId := items.all fun (e, n) => match e with | .col 0 0 c => c == n | _ => false
+        if isId then fp else .project items fp
+      | _ => .project items fp
+    else fp
+  | _ => fp
+
 /-- Lift a relational `Sql.Select` into a streaming `GraphIR.Plan` using `Mapping`'s
-`StreamMeta` and `Materialize.splitSelect`. -/
+`StreamMeta` and `Materialize.splitSelect`. Runs the verified `FlinkPlanOpt` passes
+(`optimizeFlinkPlan`) to push predicates before joins, prune RocksDB join state width,
+simplify self-join edge predicates, and eliminate redundant projection wrappers. -/
 def liftSqlToStream (m : Mapping) (q : Sql.Select)
     (cfg : SplitConfig := { allowUpsertAgg := true, allowStreamToStreamJoin := true,
-                            allowMutableDrive := true, pushTopN := true })
+                            allowMutableDrive := true, pushTopN := true,
+                            allowNullableDistinct := true })
     (lang : GraphIR.Language := .flink) : StreamLiftResult :=
   let sp := splitSelect cfg m q
   match sp.flink with
   | some (fp, sink) =>
-    let outFields := sink.columns.map (·.name)
-    let rawPlan := flinkPlanToPlan fp outFields lang
+    let fpAliased := applyResidualProjectionIfPure sink.tableName fp sp.postgres
+    let fpOpt := optimizeFlinkPlan m fpAliased
+    let outFields := match fpOpt with
+      | .project items _ => items.map (·.2)
+      | .streamJoin _ _ _ _ lOut rOut => lOut.map (·.2) ++ rOut.map (·.2)
+      | _ => sink.columns.map (·.name)
+    let rawPlan := flinkPlanToPlan fpOpt outFields lang
     let cleanPlan := { rawPlan with root := stripRedundantAsOfFilter rawPlan.root }
     { streamPlan := some cleanPlan
       sinkSpec := some sink

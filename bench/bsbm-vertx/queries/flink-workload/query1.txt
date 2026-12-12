@@ -1,0 +1,10 @@
+SELECT DISTINCT t0_0.nr AS nr,
+  t0_0.label AS label
+FROM
+  bsbm_mat_0 AS t0_0
+WHERE (t0_0.propertynum1 > $$@x@$$)
+  AND (t0_0.__arr_productfeatureproduct_productfeature && ARRAY[$$@ProductFeature1@$$]::bigint[])
+  AND (t0_0.__arr_productfeatureproduct_productfeature && ARRAY[$$@ProductFeature2@$$]::bigint[])
+  AND (t0_0.__arr_producttypeproduct_producttype && ARRAY[$$@ProductType@$$]::bigint[])
+ORDER BY 2 ASC
+LIMIT 10

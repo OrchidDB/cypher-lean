@@ -1,0 +1,33 @@
+SELECT t0_0.label AS label,
+  t0_1.rnr AS rnr,
+  t0_1.title AS title,
+  t0_1.pnnr AS pnnr,
+  t0_1.name AS name,
+  t0_1.rating1 AS rating1,
+  t0_1.rating2 AS rating2,
+  t0_2.onr AS onr,
+  t0_2.price AS price,
+  t0_2.vnr AS vnr,
+  t0_2.label AS label
+FROM
+  (SELECT t1_0.label AS label
+FROM
+  bsbm_mat_4 AS t1_0
+WHERE (t1_0.nr = $$@ProductXYZ@$$)) AS t0_0
+  LEFT JOIN (SELECT t1_0.nr AS rnr,
+  t1_0.title AS title,
+  t1_0.__t1_nr AS pnnr,
+  t1_0.__t1_name AS name,
+  t1_0.rating1 AS rating1,
+  t1_0.rating2 AS rating2
+FROM
+  bsbm_mat_5 AS t1_0
+WHERE (t1_0.product = $$@ProductXYZ@$$)) AS t0_1 ON (1 = 1)
+  LEFT JOIN (SELECT t1_0.nr AS onr,
+  t1_0.price AS price,
+  t1_0.__t1_nr AS vnr,
+  t1_0.__t1_label AS label
+FROM
+  bsbm_mat_6 AS t1_0
+WHERE ($$@ProductXYZ@$$ = t1_0.product)
+  AND (t1_0.validto > $$@currentDate@$$)) AS t0_2 ON ((1 = 1) AND (1 = 1))

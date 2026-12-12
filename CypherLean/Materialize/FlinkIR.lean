@@ -69,6 +69,9 @@ inductive PartialAgg where
   | min (arg : Sql.Expr)
   | max (arg : Sql.Expr)
   | jsonbObjAgg (fields : List (String × Sql.Expr))
+  /-- Collects non-null child column values into a Flink `ARRAY_AGG(expr)` (PostgreSQL `ARRAY_AGG(expr)`)
+  so correlated `IN`/`NOT IN`/`EXISTS` child checks become single-row array membership checks. -/
+  | arrayAgg (expr : Sql.Expr)
 
 /-- Windowing TVF specification supported by Flink SQL:
 - `tumble sizeMs`: non-overlapping fixed windows `[ws, ws + sizeMs)`
@@ -805,6 +808,7 @@ def evalPartialAgg {α : Type} [Scalar α] [DecidableEq α]
     let vals := rows.filterMap fun r => Sql.evalExpr db [[r]] [] e
     Scalar.max vals
   | .jsonbObjAgg _ => none
+  | .arrayAgg _ => none
 
 /-- Construct a `Row α` from an association list of `(colName, value)`. -/
 def rowOfPairs {α : Type} (pairs : List (String × Option α)) : Row α :=

@@ -1,0 +1,9 @@
+SELECT DISTINCT t0_0.nr AS nr,
+  t0_0.price AS price
+FROM
+  bsbm_mat_8 AS t0_0
+WHERE (t0_0.product = $$@ProductXYZ@$$)
+  AND (t0_0.validto > $$@currentDate@$$)
+  AND (t0_0.__arr_vendor_country && ARRAY['US']::text[])
+ORDER BY 2 ASC
+LIMIT 10

@@ -1,0 +1,11 @@
+SELECT t0_0.__t1_nr AS productnr,
+  t0_0.__t1_label AS productlabel,
+  t0_0.__t2_label AS vendorname,
+  t0_0.__t2_homepage AS vendorhomepage,
+  t0_0.offerwebpage AS offerurl,
+  t0_0.price AS price,
+  t0_0.deliverydays AS deliverydays,
+  t0_0.validto AS validto
+FROM
+  bsbm_mat_9 AS t0_0
+WHERE (t0_0.nr = $$@OfferXYZ@$$)

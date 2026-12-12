@@ -158,6 +158,8 @@ partial def renderFn (base depth : Nat) (name : String) (args : List Sql.Expr) :
   | "current_timestamp", [], _ => pure "CURRENT_TIMESTAMP"
   | "current_date", [], _ => pure "CURRENT_DATE"
   | "extract", [.lit (.string field), _], [_, x] => pure s!"EXTRACT({field} FROM {x})"
+  | "__pg_arr_contains", [_, _, .lit (.string elemTy)], [arr, val, _] =>
+    pure s!"({arr} && ARRAY[{val}]::{elemTy}[])"
   | n, _, _ =>
     if n.startsWith "__pg_op_" then
       let op := n.drop "__pg_op_".length
